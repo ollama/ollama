@@ -208,7 +208,8 @@ func writeManifestListFixture(t *testing.T, name string, children ...manifestLis
 	refs := make([]manifest.Manifest, 0, len(children))
 	manifests := make([]*manifest.Manifest, 0, len(children))
 	for _, child := range children {
-		m, err := manifest.ParseNamedManifestForRunner(model.ParseName(child.name), child.runner)
+		// The runner on the list entry can differ from the child's own runner.
+		m, err := manifest.ParseNamedManifest(model.ParseName(child.name))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -220,15 +221,7 @@ func writeManifestListFixture(t *testing.T, name string, children ...manifestLis
 		refs = append(refs, ref)
 	}
 
-	parentData, err := json.Marshal(manifest.Manifest{
-		SchemaVersion: 2,
-		MediaType:     manifest.MediaTypeManifestList,
-		Manifests:     refs,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := manifest.WriteManifestData(model.ParseName(name), parentData); err != nil {
+	if _, err := manifest.WriteManifestList(model.ParseName(name), refs); err != nil {
 		t.Fatal(err)
 	}
 
@@ -345,6 +338,26 @@ func TestListShowsPreferredManifestListChild(t *testing.T) {
 	}
 }
 
+func TestListRunnerRoundTrip(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	ref := manifestListFixtureChild{name: "child", runner: manifest.RunnerGGML, format: manifest.FormatGGUF}
+	writeShowManifestVariant(t, ref.name, manifest.RunnerLlamaCPP, ref.format, model.ConfigV2{ModelFormat: ref.format}, nil)
+	child := writeManifestListFixture(t, "runner-test", ref)[0]
+
+	row := listedModel(t, "runner-test:latest")
+	if row.Details.Runner != ref.runner || row.Digest != child.Digest() {
+		t.Errorf("listed runner/digest = %s/%s, want %s/%s", row.Details.Runner, row.Digest, ref.runner, child.Digest())
+	}
+
+	shown, err := GetModelInfo(api.ShowRequest{Model: row.Model, Runner: row.Details.Runner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shown.Details.Runner != child.Runner {
+		t.Fatalf("resolved runner = %q, want %q", shown.Details.Runner, child.Runner)
+	}
+}
+
 func TestBuildModelListSummaryRejectsInvalidRunner(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
@@ -361,7 +374,7 @@ func TestBuildModelListSummaryRejectsInvalidRunner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = displayRunnerForManifest(mf)
+	_, err = describeModelFromManifest(model.ParseName("test-invalid"), mf)
 	if err == nil || err.Error() != `unknown runner "bad"` {
 		t.Fatalf("error = %v, want unknown runner", err)
 	}

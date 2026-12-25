@@ -5,9 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
-	"os"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -37,143 +35,46 @@ func listModels(ctx context.Context) ([]api.ListModelResponse, error) {
 			continue
 		}
 
-		rows, err := describeModelRows(name, mf)
+		row, err := describeModelFromManifest(name, mf)
 		if err != nil {
 			slog.Warn("failed to describe model", "model", name.String(), "error", err)
 			continue
 		}
-		models = append(models, rows...)
+		models = append(models, row)
 	}
 
 	sortListModelResponses(models)
 	return models, nil
 }
 
-// describeModelRows describes one named manifest for /api/tags. A manifest
-// list describes its selected child, keyed by the child digest and
-// carrying the parent's modification time; every other manifest describes
-// itself.
-func describeModelRows(name model.Name, mf *manifest.Manifest) ([]api.ListModelResponse, error) {
-	parent, modified, ok, err := readManifestList(name)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		runner, err := displayRunnerForManifest(mf)
-		if err != nil {
-			return nil, err
-		}
-
-		m, err := GetModel(name.String())
-		if err != nil {
-			slog.Warn("could not load model to describe it", "model", name.String(), "error", err)
-			m = nil
-		}
-
-		row, err := describeModelFromManifest(name, mf, runner, m)
-		if err != nil {
-			return nil, err
-		}
-		return []api.ListModelResponse{row}, nil
-	}
-
-	rows := make([]api.ListModelResponse, 0, len(parent.Manifests))
-	for _, child := range parent.Manifests {
-		digest, err := manifest.ChildManifestDigest(child)
-		if err != nil {
-			return nil, err
-		}
-		if !manifest.SameDigest(digest, mf.SelectedDigest()) {
-			continue
-		}
-		resolved, ok, err := resolveLocalShowManifestChild(child)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-
-		runner, err := normalizeRunner(child.Runner)
-		if err != nil {
-			return nil, err
-		}
-
-		m, err := GetModelForRunner(name.String(), child.Runner)
-		if err != nil {
-			slog.Warn("could not load model to describe it", "model", name.String(), "runner", child.Runner, "error", err)
-			m = nil
-		}
-
-		row, err := describeModelFromManifest(name, resolved, runner, m)
-		if err != nil {
-			return nil, err
-		}
-		row.Digest = strings.TrimPrefix(digest, "sha256:")
-		row.Size = resolved.Size()
-		if !modified.IsZero() {
-			row.ModifiedAt = modified
-		}
-		rows = append(rows, row)
-	}
-
-	return rows, nil
-}
-
-// readManifestList returns the named manifest parsed as a manifest list along
-// with its modification time. It reports ok=false when the name is not a
-// manifest list.
-func readManifestList(name model.Name) (*manifest.Manifest, time.Time, bool, error) {
-	data, err := manifest.ReadManifestData(name)
-	if err != nil {
-		return nil, time.Time{}, false, err
-	}
-
-	var parent manifest.Manifest
-	if err := json.Unmarshal(data, &parent); err != nil {
-		return nil, time.Time{}, false, err
-	}
-	if parent.MediaType != manifest.MediaTypeManifestList {
-		return nil, time.Time{}, false, nil
-	}
-
-	path, err := manifest.ResolvePathForName(name)
-	if err != nil {
-		return nil, time.Time{}, false, err
-	}
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return nil, time.Time{}, false, err
-	}
-
-	return &parent, fi.ModTime(), true, nil
-}
-
-// displayRunnerForManifest returns the runner /api/tags reports for a
-// manifest. Legacy manifests predate runner metadata; those report the
-// default the scheduler applies for the config's weight format.
-func displayRunnerForManifest(mf *manifest.Manifest) (string, error) {
-	runner := mf.Runner
-	if runner == "" {
-		cfg, err := readModelListConfig(mf)
-		if err != nil {
-			return "", err
-		}
-		runner, _ = manifest.MetadataForConfig(cfg)
-	}
-	if runner != "" {
-		return normalizeRunner(runner)
-	}
-	return "", nil
-}
-
-// describeModelFromManifest describes one manifest, enriching the row from
-// the loaded model when one is available. Capabilities come from the same
-// Model.Capabilities() the inference path uses, so the two cannot drift.
-func describeModelFromManifest(name model.Name, mf *manifest.Manifest, runner string, m *Model) (api.ListModelResponse, error) {
-	cfg, err := readModelListConfig(mf)
+// Manifests already resolved the preferred child and retained the named
+// manifest's file info. Use that snapshot for the entire row, even if the
+// tag is updated while we're listing models.
+func describeModelFromManifest(name model.Name, mf *manifest.Manifest) (api.ListModelResponse, error) {
+	// Clients pass the list entry's runner back to /api/show. The resolved
+	// child may declare a different runner.
+	entry := mf.SelectedEntry()
+	runner, err := normalizeRunner(entry.Runner)
 	if err != nil {
 		return api.ListModelResponse{}, err
+	}
+
+	var cfg model.ConfigV2
+	m, err := modelFromManifest(name, mf)
+	if err != nil {
+		// Keep models with broken templates or other layers visible for removal.
+		slog.Warn("could not load model to describe it", "model", name.String(), "error", err)
+		cfg, err = readModelListConfig(mf)
+		if err != nil {
+			return api.ListModelResponse{}, err
+		}
+	} else {
+		cfg = m.Config
+	}
+
+	// Legacy manifests predate runner metadata. Use the scheduler's default.
+	if runner == "" {
+		runner, _ = manifest.MetadataForConfig(cfg)
 	}
 
 	var modified time.Time
@@ -187,7 +88,7 @@ func describeModelFromManifest(name model.Name, mf *manifest.Manifest, runner st
 		RemoteModel: cfg.RemoteModel,
 		RemoteHost:  cfg.RemoteHost,
 		Size:        mf.Size(),
-		Digest:      strings.TrimPrefix(mf.Digest(), "sha256:"),
+		Digest:      entry.Digest(),
 		ModifiedAt:  modified,
 		Details: api.ModelDetails{
 			Format:            cfg.ModelFormat,
@@ -201,8 +102,6 @@ func describeModelFromManifest(name model.Name, mf *manifest.Manifest, runner st
 		},
 	}
 
-	// A model that will not load is the one a user most needs to see, in
-	// order to remove it. Report what the manifest says.
 	if m == nil {
 		return summary, nil
 	}

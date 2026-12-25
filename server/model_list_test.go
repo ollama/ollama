@@ -65,6 +65,40 @@ func TestListModelsDescribesModel(t *testing.T) {
 	}
 }
 
+func TestDescribeModelUsesSelectedManifest(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	name := model.ParseName("moving-tag")
+	// A known list entry keeps the model visible even if this version of
+	// Ollama doesn't recognize the runner declared by the child.
+	ref := manifestListFixtureChild{name: "child", runner: manifest.RunnerLlamaCPP, format: manifest.FormatGGUF}
+	writeShowManifestVariant(t, ref.name, "future-runner", ref.format, model.ConfigV2{
+		ModelFormat:  ref.format,
+		Capabilities: []string{"embedding"},
+	}, nil)
+	selected := writeManifestListFixture(t, name.String(), ref)[0]
+	mf, err := manifest.ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Retagging after enumeration must not mix the new model with the old digest.
+	next := makeManifestListConfig(t, manifest.FormatSafetensors)
+	if err := manifest.WriteManifestWithMetadata(name, next, nil, manifest.RunnerMLX, manifest.FormatSafetensors); err != nil {
+		t.Fatal(err)
+	}
+	got, err := describeModelFromManifest(name, mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Digest != selected.Digest() || got.Details.Format != manifest.FormatGGUF ||
+		got.Details.Runner != ref.runner || !slices.Contains(got.Capabilities, model.CapabilityEmbedding) {
+		t.Fatalf("expected original GGUF child %s, got %+v", selected.Digest(), got)
+	}
+	if current := listedModel(t, "moving-tag:latest"); current.Details.Runner != manifest.RunnerMLX {
+		t.Fatalf("next listing did not pick up replacement: %+v", current)
+	}
+}
+
 // Listing reads the manifests every time, so a model created or deleted after
 // the last call shows up without anything needing to be told about it.
 func TestListModelsFollowsManifestChanges(t *testing.T) {
