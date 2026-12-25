@@ -235,7 +235,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				config.RemoteHost = ru
 				remote = true
 			} else {
-				ctx, cancel := context.WithCancel(c.Request.Context())
+				ctx, cancel := context.WithCancel(reqCtx)
 				defer cancel()
 
 				var baseConfig model.ConfigV2
