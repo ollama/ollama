@@ -97,3 +97,49 @@ func TestByteLevelMapping(t *testing.T) {
 		t.Error("decodeByteLevelRune accepted a rune outside the byte alphabet")
 	}
 }
+
+func TestBPEMergeIDIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		vocab  map[string]int32
+		merges map[string]int
+		input  string
+		want   []int32
+	}{
+		{
+			// "a  b" splits as both "a"+" b" and "a "+"b"; the string lookup
+			// matches the pair either way, so the ID index must too.
+			name:   "tokens with spaces",
+			vocab:  map[string]int32{"a": 1, " ": 2, "b": 3, "a ": 4, "a b": 5, " b": 6},
+			merges: map[string]int{"a  ": 0, "a  b": 1},
+			input:  "a b",
+			want:   []int32{5},
+		},
+		{
+			// "b" and "c" share an ID, so "a c" must not use the "a b" rule.
+			name:   "tokens sharing an ID",
+			vocab:  map[string]int32{"a": 1, "b": 2, "c": 2, "ab": 3},
+			merges: map[string]int{"a b": 0},
+			input:  "acab",
+			want:   []int32{1, 2, 3},
+		},
+		{
+			// Rules joining tokens outside the vocabulary use the string lookup.
+			name:   "token outside the vocabulary",
+			vocab:  map[string]int32{"b": 2, "xb": 3},
+			merges: map[string]int{"x b": 0},
+			input:  "xb",
+			want:   []int32{3},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tok := &Tokenizer{vocab: &Vocabulary{Reverse: tc.vocab, Merges: tc.merges}}
+			for i := range tok.vocab.byteTokens {
+				tok.vocab.byteTokens[i] = -1
+			}
+			if got := tok.encodeBPEMerge(tc.input, nil); !slices.Equal(got, tc.want) {
+				t.Fatalf("encodeBPEMerge(%q) = %v, want %v", tc.input, got, tc.want)
+			}
+		})
+	}
+}

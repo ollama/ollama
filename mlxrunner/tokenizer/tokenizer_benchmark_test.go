@@ -114,6 +114,44 @@ func BenchmarkTokenizerEncodeBPE(b *testing.B) {
 	}
 }
 
+// BenchmarkTokenizerEncodeLlama32 encodes with a full Llama 3.2 vocabulary,
+// whose 280K merges make merge lookups a large share of encoding time.
+func BenchmarkTokenizerEncodeLlama32(b *testing.B) {
+	tok := loadLlama32FromGGMLFixture(b)
+	text := `Ollama runs large language models locally. Call the API with curl:
+
+    curl http://localhost:11434/api/generate -d '{"model": "llama3.2", "prompt": "Why is the sky blue?"}'
+
+func (s *Server) GenerateHandler(c *gin.Context) {
+	var req api.GenerateRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+}
+
+Résumé: naïve café owners in São Paulo serve 42 crêpes at 7:30 a.m., 漢字 and emoji 🙂 included.
+`
+
+	for _, input := range []struct {
+		name string
+		text string
+	}{
+		{name: "short", text: text},
+		{name: "long", text: strings.Repeat(text, 64)},
+	} {
+		b.Run(input.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(input.text)))
+			b.ResetTimer()
+
+			for range b.N {
+				benchmarkSinkIDs = tok.Encode(input.text, false)
+			}
+		})
+	}
+}
+
 func BenchmarkTokenizerDecodeBPE(b *testing.B) {
 	tok := benchmarkLoadMiniLlama(b)
 

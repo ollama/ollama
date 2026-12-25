@@ -7,13 +7,102 @@ type bpeMergeNode struct {
 	prev  int
 	next  int
 	token string
+	id    int32 // vocabulary ID of token, or -1 if it is not in the vocabulary
 }
 
 type bpePair struct {
 	left  int
 	right int
 	rank  int
-	value string
+	id    int32 // vocabulary ID of the merged token
+	end   int   // byte offset just past the merged token
+}
+
+// bpeMerge is a merge rule for a pair of token IDs.
+type bpeMerge struct {
+	rank int32
+	id   int32
+}
+
+func bpePairKey(left, right int32) uint64 {
+	return uint64(uint32(left))<<32 | uint64(uint32(right))
+}
+
+// pairMerges returns Merges keyed by the IDs of the two tokens each rule
+// joins, so the merge loop can find a pair's rank and merged ID with one
+// integer-keyed lookup instead of building and hashing "left right" and the
+// merged string. Rules whose tokens are not all in the vocabulary are left
+// out; the merge loop looks those up by string as before. It returns nil, and
+// the merge loop uses strings throughout, if two tokens share an ID.
+func (v *Vocabulary) pairMerges() map[uint64]bpeMerge {
+	v.buildMergeIndex()
+	return v.pairMergesByID
+}
+
+// runeID returns the vocabulary ID of the single-rune token r, or -1.
+// buildMergeIndex must have run.
+func (v *Vocabulary) runeID(token string, r rune) int32 {
+	if r >= 0 && int(r) < len(v.runeIDs) {
+		return v.runeIDs[r]
+	}
+	if id, ok := v.Reverse[token]; ok {
+		return id
+	}
+	return -1
+}
+
+// lowRuneIDs is the size of the rune table: it covers every GPT-2 byte-level
+// rune (all below U+0144) and the Latin, Greek and Cyrillic runes common in
+// SentencePiece input. Other runes are looked up in Reverse.
+const lowRuneIDs = 0x400
+
+// buildMergeIndex builds runeIDs and pairMergesByID from Reverse and Merges.
+// The loaders call it once those are complete.
+func (v *Vocabulary) buildMergeIndex() {
+	v.mergeIndexOnce.Do(func() {
+		v.runeIDs = make([]int32, lowRuneIDs)
+		for r := range v.runeIDs {
+			id, ok := v.Reverse[string(rune(r))]
+			if !ok {
+				id = -1
+			}
+			v.runeIDs[r] = id
+		}
+
+		seen := make(map[int32]struct{}, len(v.Reverse))
+		for _, id := range v.Reverse {
+			if _, dup := seen[id]; dup {
+				return
+			}
+			seen[id] = struct{}{}
+		}
+
+		pairs := make(map[uint64]bpeMerge, len(v.Merges))
+		for key, rank := range v.Merges {
+			// Tokens can contain spaces, so try each split of the key, as the
+			// string lookup would match any of them.
+			for i := range len(key) {
+				if key[i] != ' ' {
+					continue
+				}
+				left, right := key[:i], key[i+1:]
+				leftID, ok := v.Reverse[left]
+				if !ok {
+					continue
+				}
+				rightID, ok := v.Reverse[right]
+				if !ok {
+					continue
+				}
+				id, ok := v.Reverse[left+right]
+				if !ok {
+					continue
+				}
+				pairs[bpePairKey(leftID, rightID)] = bpeMerge{rank: int32(rank), id: id}
+			}
+		}
+		v.pairMergesByID = pairs
+	})
 }
 
 type bpePairHeap []bpePair
@@ -67,15 +156,20 @@ func (t *Tokenizer) encodeBPEMerge(encoded string, ids []int32) []int32 {
 	if !utf8.ValidString(encoded) {
 		encoded = string([]rune(encoded))
 	}
+	pairMerges := t.vocab.pairMerges()
+
 	// Most pretokenized pieces fit here; append grows for longer pieces.
 	nodes := make([]bpeMergeNode, 0, 32)
 	for offset, r := range encoded {
 		i := len(nodes)
+		token := encoded[offset : offset+utf8.RuneLen(r)]
+		id := t.vocab.runeID(token, r)
 		nodes = append(nodes, bpeMergeNode{
 			start: offset,
 			prev:  i - 1,
 			next:  i + 1,
-			token: encoded[offset : offset+utf8.RuneLen(r)],
+			token: token,
+			id:    id,
 		})
 	}
 
@@ -87,24 +181,25 @@ func (t *Tokenizer) encodeBPEMerge(encoded string, ids []int32) []int32 {
 			return bpePair{}, false
 		}
 
-		leftToken, rightToken := nodes[left].token, nodes[right].token
-		rank, ok := t.vocab.Merges[leftToken+" "+rightToken]
+		// Merged tokens remain contiguous spans of the encoded input.
+		end := nodes[right].start + len(nodes[right].token)
+		if pairMerges != nil && nodes[left].id >= 0 && nodes[right].id >= 0 {
+			merge, ok := pairMerges[bpePairKey(nodes[left].id, nodes[right].id)]
+			if !ok {
+				return bpePair{}, false
+			}
+			return bpePair{left: left, right: right, rank: int(merge.rank), id: merge.id, end: end}, true
+		}
+
+		rank, ok := t.vocab.Merges[nodes[left].token+" "+nodes[right].token]
 		if !ok {
 			return bpePair{}, false
 		}
-
-		// Merged tokens remain contiguous spans of the encoded input.
-		value := encoded[nodes[left].start : nodes[right].start+len(rightToken)]
-		if _, ok := t.vocab.Reverse[value]; !ok {
+		id, ok := t.vocab.Reverse[encoded[nodes[left].start:end]]
+		if !ok {
 			return bpePair{}, false
 		}
-
-		return bpePair{
-			left:  left,
-			right: right,
-			rank:  rank,
-			value: value,
-		}, true
+		return bpePair{left: left, right: right, rank: rank, id: id, end: end}, true
 	}
 
 	pairs := make(bpePairHeap, 0, 32)
@@ -124,11 +219,13 @@ func (t *Tokenizer) encodeBPEMerge(encoded string, ids []int32) []int32 {
 		if left.next != pair.right || right.prev != pair.left {
 			continue
 		}
-		if left.token+right.token != pair.value {
+		// The right token has grown since this pair was queued.
+		if right.start+len(right.token) != pair.end {
 			continue
 		}
 
-		nodes[pair.left].token = pair.value
+		nodes[pair.left].token = encoded[left.start:pair.end]
+		nodes[pair.left].id = pair.id
 		nodes[pair.right].token = ""
 		nodes[pair.left].next = right.next
 		if right.next < len(nodes) {
@@ -148,8 +245,8 @@ func (t *Tokenizer) encodeBPEMerge(encoded string, ids []int32) []int32 {
 			continue
 		}
 
-		if id, ok := t.vocab.Reverse[node.token]; ok {
-			ids = append(ids, id)
+		if node.id >= 0 {
+			ids = append(ids, node.id)
 			continue
 		}
 

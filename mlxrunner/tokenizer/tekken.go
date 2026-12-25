@@ -138,5 +138,7 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 	if pad, ok := t.specialTokens["<pad>"]; ok {
 		t.vocab.PAD = pad
 	}
+	// Build now so the first request does not pay for it.
+	t.vocab.buildMergeIndex()
 	return t, nil
 }

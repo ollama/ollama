@@ -113,6 +113,8 @@ func LoadTiktoken(data []byte, pattern string, reserved int, config *TokenizerCo
 	}
 	initByteTokens(t)
 	loadSpecialTokenConfigFromBytes(t, config)
+	// Build now so the first request does not pay for it.
+	t.vocab.buildMergeIndex()
 	return t, nil
 }
 
