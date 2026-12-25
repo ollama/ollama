@@ -169,6 +169,7 @@ type taskSession struct {
 	systemSet, autoVerify                              bool
 	allocated, window                                  int
 	skills                                             *agent.SkillCatalog
+	trustSkills                                        *bool
 	conversation                                       taskConversation
 	outputs                                            tools.ShellOutputs
 	approvals                                          agent.ApprovalState
@@ -397,12 +398,12 @@ func (t *taskSession) loadSkills(ctx context.Context, human agent.ApprovalPrompt
 		return nil
 	}
 	project := ""
-	if human != nil && !inHome(t.dir) && agent.HasProjectSkills(t.dir) {
-		answer, err := human.PromptApproval(ctx, agent.ApprovalRequest{WorkingDir: t.dir, ProjectSkillTrust: true})
+	if !inHome(t.dir) && agent.HasProjectSkills(t.dir) {
+		trusted, err := t.trustProjectSkills(ctx, human)
 		if err != nil {
 			return err
 		}
-		if answer.Decision == agent.ApproveOnce {
+		if trusted {
 			project = t.dir
 		}
 	}
@@ -417,6 +418,22 @@ func (t *taskSession) loadSkills(ctx context.Context, human agent.ApprovalPrompt
 		t.skills.ExcludeNames(reserved)
 	}
 	return nil
+}
+
+func (t *taskSession) trustProjectSkills(ctx context.Context, human agent.ApprovalPrompter) (bool, error) {
+	if t.trustSkills != nil {
+		return *t.trustSkills, nil
+	}
+	if human == nil {
+		return false, nil
+	}
+	answer, err := human.PromptApproval(ctx, agent.ApprovalRequest{WorkingDir: t.dir, ProjectSkillTrust: true})
+	if err != nil {
+		return false, err
+	}
+	trusted := answer.Decision == agent.ApproveOnce
+	t.trustSkills = &trusted
+	return trusted, nil
 }
 
 func (t *taskSession) allocationRefresh() chatui.SessionRefresh {
