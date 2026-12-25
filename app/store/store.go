@@ -43,44 +43,6 @@ type Message struct {
 	ThinkingTimeEnd   *time.Time       `json:"thinkingTimeEnd,omitempty"`
 }
 
-// MessageOptions contains optional parameters for creating a Message
-type MessageOptions struct {
-	Model             string
-	Attachments       []File
-	Stream            bool
-	Thinking          string
-	ToolCalls         []ToolCall
-	ToolCall          *ToolCall
-	ToolResult        *json.RawMessage
-	ThinkingTimeStart *time.Time
-	ThinkingTimeEnd   *time.Time
-}
-
-// NewMessage creates a new Message with the given options
-func NewMessage(role, content string, opts *MessageOptions) Message {
-	now := time.Now()
-	msg := Message{
-		Role:      role,
-		Content:   content,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-
-	if opts != nil {
-		msg.Model = opts.Model
-		msg.Attachments = opts.Attachments
-		msg.Stream = opts.Stream
-		msg.Thinking = opts.Thinking
-		msg.ToolCalls = opts.ToolCalls
-		msg.ToolCall = opts.ToolCall
-		msg.ToolResult = opts.ToolResult
-		msg.ThinkingTimeStart = opts.ThinkingTimeStart
-		msg.ThinkingTimeEnd = opts.ThinkingTimeEnd
-	}
-
-	return msg
-}
-
 type ToolCall struct {
 	Type     string       `json:"type"`
 	Function ToolFunction `json:"function"`
@@ -137,15 +99,6 @@ type Change struct {
 	Mode uint32
 	// Undone says the file was put back as it was before.
 	Undone bool
-}
-
-// NewChat creates a new Chat with the ID, with CreatedAt timestamp initialized
-func NewChat(id string) *Chat {
-	return &Chat{
-		ID:        id,
-		Messages:  []Message{},
-		CreatedAt: time.Now(),
-	}
 }
 
 type Settings struct {
@@ -528,15 +481,11 @@ func (s *Store) Chats() ([]Chat, error) {
 }
 
 func (s *Store) Chat(id string) (*Chat, error) {
-	return s.ChatWithOptions(id, true)
-}
-
-func (s *Store) ChatWithOptions(id string, loadAttachmentData bool) (*Chat, error) {
 	if err := s.ensureDB(); err != nil {
 		return nil, err
 	}
 
-	chat, err := s.db.getChatWithOptions(id, loadAttachmentData)
+	chat, err := s.db.getChat(id)
 	if err != nil {
 		return nil, fmt.Errorf("%w: chat %s", not.Found, id)
 	}

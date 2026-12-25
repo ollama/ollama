@@ -629,7 +629,7 @@ func TestFolderAndChanges(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("changes (-want +got):\n%s", diff)
 	}
-	if chat, err := db.getChatWithOptions("a", true); err != nil || chat.Folder != "/work" {
+	if chat, err := db.getChat("a"); err != nil || chat.Folder != "/work" {
 		t.Errorf("chat = %+v, %v", chat, err)
 	}
 	if list, err := db.getAllChats(); err != nil || len(list) != 1 || list[0].Folder != "/work" {

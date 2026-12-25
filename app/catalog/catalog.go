@@ -225,27 +225,6 @@ func (c Catalog) Find(name string) (Model, bool) {
 	return Model{}, false
 }
 
-// Fallback is the model on this computer to offer when the cloud can't
-// answer for model: one installed, or else one to download.
-func (c Catalog) Fallback(model string) (Model, bool) {
-	var download *Model
-	for _, m := range c.All() {
-		if m.Cloud || m.Name == Short(model) {
-			continue
-		}
-		if m.Installed {
-			return m, true
-		}
-		if download == nil {
-			download = &m
-		}
-	}
-	if download != nil {
-		return *download, true
-	}
-	return Model{}, false
-}
-
 // Suggested is the model to start with: the first recommended one.
 func (c Catalog) Suggested() (Model, bool) {
 	if len(c.Recommended) == 0 {

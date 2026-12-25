@@ -134,7 +134,7 @@ func (h *history) list() []Summary {
 // read returns a kept chat, its blocks, what the model sees of it, and the
 // files it changed.
 func (h *history) read(id string) (chat, []Block, []api.Message, []store.Change, error) {
-	c, err := h.store.ChatWithOptions(id, true)
+	c, err := h.store.Chat(id)
 	if err != nil {
 		return chat{}, nil, nil, nil, err
 	}

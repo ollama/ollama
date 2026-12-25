@@ -20,7 +20,7 @@ import { Sent } from "./Blocks";
 import { Icon, Spinner, askCard, byPower, modelName } from "./ui";
 
 // Answer is one of a question's answers: what it does, and a word on it.
-export type Answer = { label: string; note?: string; onPick(): void };
+type Answer = { label: string; note?: string; onPick(): void };
 
 // Ask is a question Ollama asks in the chat: a card with what it's about,
 // then numbered answers, the first the one to pick.

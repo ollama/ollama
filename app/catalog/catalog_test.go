@@ -53,9 +53,6 @@ func TestBuild(t *testing.T) {
 	if m, _ := c.Find("gpt-oss:120b-cloud"); m.Label != "gpt-oss:120b" || !m.Cloud || !m.Recommended {
 		t.Errorf("gpt-oss:120b-cloud = %+v", m)
 	}
-	if m, _ := c.Fallback("glm-5.3-flash:cloud"); m.Name != "gemma4:12b" {
-		t.Errorf("fallback = %s", m.Name)
-	}
 
 	// With nothing here, the largest that fits leads, and on a big computer
 	// gpt-oss:120b runs here.

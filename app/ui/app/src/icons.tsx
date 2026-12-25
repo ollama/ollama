@@ -24,8 +24,6 @@ const drawings: Record<string, string> = {
     '<path d="M15.9 4.1a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3L8.4 19.6l-5 1 1-5zM13.6 6.4l4 4"/>',
   person:
     '<circle cx="12" cy="8" r="4"/><path d="M4.5 20.5c.9-3.7 3.8-5.5 7.5-5.5s6.6 1.8 7.5 5.5"/>',
-  "bubble.left":
-    '<path d="M20 11.5a7.5 7.5 0 0 1-11.1 6.6L4 19.5l1.3-4.4A7.5 7.5 0 1 1 20 11.5z"/>',
   "square.grid.2x2":
     '<rect x="3.6" y="3.6" width="6.9" height="6.9" rx="2"/><rect x="3.6" y="13.5" width="6.9" height="6.9" rx="2"/><rect x="13.5" y="3.6" width="6.9" height="6.9" rx="2"/><rect x="13.5" y="13.5" width="6.9" height="6.9" rx="2"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
@@ -45,10 +43,7 @@ const drawings: Record<string, string> = {
     '<path d="M3.6 7.1Q3.6 5.6 4.77 6.54L10.65 11.31Q11.5 12 10.65 12.69L4.77 17.46Q3.6 18.4 3.6 16.9zM12.7 7.1Q12.7 5.6 13.87 6.54L19.75 11.31Q20.6 12 19.75 12.69L13.87 17.46Q12.7 18.4 12.7 16.9z"/>',
   "hand.raised":
     '<path d="M7.9 12.6V6.3a1.55 1.55 0 0 1 3.1 0v-1.5a1.55 1.55 0 0 1 3.1 0v1.5a1.55 1.55 0 0 1 3.1 0v2.4a1.55 1.55 0 0 1 3.1 0v5.6a7 7 0 0 1-7 7h-.9a6.6 6.6 0 0 1-5.4-2.8l-3-4.4a1.6 1.6 0 0 1 2.5-2z M11 6.3v5M14.1 6.3v5M17.2 8.7v3.2"/>',
-  "hand.raised.slash":
-    '<path d="M8.5 12.5V6.8a1.4 1.4 0 0 1 2.8 0v4.7M11.3 11V5.4a1.4 1.4 0 0 1 2.8 0V11M14.1 11V6.6a1.4 1.4 0 0 1 2.8 0v5.9M16.9 10a1.4 1.4 0 0 1 2.8 0v4.2a6.8 6.8 0 0 1-6.8 6.8h-1a6.3 6.3 0 0 1-5.3-2.9l-2.4-3.8a1.5 1.5 0 0 1 2.5-1.7l1.8 2.3M4 4l16 16"/>',
   cube: '<path d="M10.35 3.75Q12 2.8 13.65 3.75L18.32 6.45Q19.97 7.4 19.97 9.3L19.97 14.7Q19.97 16.6 18.32 17.55L13.65 20.25Q12 21.2 10.35 20.25L5.68 17.55Q4.03 16.6 4.03 14.7L4.03 9.3Q4.03 7.4 5.68 6.45zM4.48 7.7L12 12l7.52 -4.3M12 12v8.8"/>',
-  cpu: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/><path d="M10 10h4v4h-4zM9.5 3v3.5M14.5 3v3.5M9.5 17.5V21M14.5 17.5V21M3 9.5h3.5M3 14.5h3.5M17.5 9.5H21M17.5 14.5H21"/>',
   cloud:
     '<path d="M7.5 19h9.5a4.5 4.5 0 0 0 .4-9 6 6 0 0 0-11.6 1.6A3.8 3.8 0 0 0 7.5 19z"/>',
   gearshape:
@@ -58,7 +53,6 @@ const drawings: Record<string, string> = {
   magnifyingglass: '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.6-4.6"/>',
   globe:
     '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 3.8 5.6 3.8 9s-1.3 6.5-3.8 9c-2.5-2.5-3.8-5.6-3.8-9S9.5 5.5 12 3z"/>',
-  exclamationmark: '<path d="M12 6.5v8M12 18h.01"/>',
   "square.on.square":
     '<rect x="8.5" y="8.5" width="12" height="12" rx="2.6"/><path d="M15.5 8.5V6.1a2.6 2.6 0 0 0-2.6-2.6H6.1a2.6 2.6 0 0 0-2.6 2.6v6.8a2.6 2.6 0 0 0 2.6 2.6h2.4"/>',
   terminal:
@@ -78,22 +72,15 @@ const drawings: Record<string, string> = {
   wifi: '<path d="M2.6 9.2a13.6 13.6 0 0 1 18.8 0M5.8 12.7a9 9 0 0 1 12.4 0M9 16.1a4.4 4.4 0 0 1 6 0"/><circle cx="12" cy="19.4" r="1.1" fill="currentColor" stroke="none"/>',
   "arrow.down.circle":
     '<circle cx="12" cy="12" r="9"/><path d="M12 7.6v8.6M8.4 12.7l3.6 3.6 3.6-3.6"/>',
-  "slider.horizontal.3":
-    '<path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/>',
   sparkle:
     '<path d="M12 4l1.8 5.2L19 11l-5.2 1.8L12 18l-1.8-5.2L5 11l5.2-1.8z"/>',
-  "arrow.clockwise":
-    '<path d="M19 12a7 7 0 1 1-2-4.9"/><path d="M19.5 3.5v4.5H15"/>',
   "exclamationmark.triangle":
     '<path d="M12 4.5l8.5 15h-17z"/><path d="M12 10v4.5M12 17h.01"/>',
   "arrow.up.left.and.arrow.down.right":
     '<path d="M10.5 10.5L5 5M5 9.5V5h4.5M13.5 13.5L19 19M19 14.5V19h-4.5"/>',
   "arrow.down.right.and.arrow.up.left":
     '<path d="M5 5l5.5 5.5M10.5 6v4.5H6M19 19l-5.5-5.5M13.5 18v-4.5H18"/>',
-  laptopcomputer:
-    '<rect x="5" y="5.5" width="14" height="10" rx="1.8"/><path d="M3 18.5h18"/>',
   clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
-  gauge: '<path d="M5.6 17.5a8.5 8.5 0 1 1 12.8 0"/><path d="M12 13l3.5-4"/>',
   "person.crop.circle":
     '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="10" r="3"/><path d="M6.5 18.2a6.5 6.5 0 0 1 11 0"/>',
 };

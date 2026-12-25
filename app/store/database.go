@@ -805,7 +805,7 @@ func (db *database) searchChats(text string) ([]Found, error) {
 	return found, rows.Err()
 }
 
-func (db *database) getChatWithOptions(id string, loadAttachmentData bool) (*Chat, error) {
+func (db *database) getChat(id string) (*Chat, error) {
 	query := `
 		SELECT id, title, created_at, browser_state,
 			COALESCE((SELECT folder FROM chat_folders WHERE chat_id = chats.id), ''),
@@ -843,7 +843,7 @@ func (db *database) getChatWithOptions(id string, loadAttachmentData bool) (*Cha
 		}
 	}
 
-	messages, err := db.getMessages(id, loadAttachmentData)
+	messages, err := db.getMessages(id)
 	if err != nil {
 		return nil, fmt.Errorf("get messages: %w", err)
 	}
@@ -989,7 +989,7 @@ func (db *database) getChanges(chatID string) ([]Change, error) {
 	return changes, rows.Err()
 }
 
-func (db *database) getMessages(chatID string, loadAttachmentData bool) ([]Message, error) {
+func (db *database) getMessages(chatID string) ([]Message, error) {
 	query := `
 		SELECT id, role, content, thinking, stream, model_name, created_at, updated_at, thinking_time_start, thinking_time_end, tool_result
 		FROM messages
@@ -1028,7 +1028,7 @@ func (db *database) getMessages(chatID string, loadAttachmentData bool) ([]Messa
 			return nil, fmt.Errorf("scan message: %w", err)
 		}
 
-		attachments, err := db.getAttachments(messageID, loadAttachmentData)
+		attachments, err := db.getAttachments(messageID)
 		if err != nil {
 			return nil, fmt.Errorf("get attachments: %w", err)
 		}
@@ -1131,23 +1131,13 @@ func (db *database) insertMessage(tx *sql.Tx, chatID string, msg Message) (int64
 	return messageID, nil
 }
 
-func (db *database) getAttachments(messageID int64, loadData bool) ([]File, error) {
-	var query string
-	if loadData {
-		query = `
-			SELECT filename, data
-			FROM attachments
-			WHERE message_id = ?
-			ORDER BY id ASC
-		`
-	} else {
-		query = `
-			SELECT filename, '' as data
-			FROM attachments
-			WHERE message_id = ?
-			ORDER BY id ASC
-		`
-	}
+func (db *database) getAttachments(messageID int64) ([]File, error) {
+	query := `
+		SELECT filename, data
+		FROM attachments
+		WHERE message_id = ?
+		ORDER BY id ASC
+	`
 
 	rows, err := db.conn.Query(query, messageID)
 	if err != nil {
