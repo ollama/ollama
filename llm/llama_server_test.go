@@ -27,6 +27,7 @@ import (
 	"github.com/ollama/ollama/ml"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/errtypes"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -986,9 +987,9 @@ func TestLlamaServerCompletionWithMediaUsesRunnerMarker(t *testing.T) {
 
 	opts := api.DefaultOptions()
 	err := runner.Completion(t.Context(), CompletionRequest{
-		Prompt:  "look [img-7] now",
+		Prompt:  "look [img-8] and [img-7] now",
 		Options: &opts,
-		Media:   []MediaData{NewMediaData(7, []byte("media-bytes"))},
+		Media:   []MediaData{NewMediaData(7, []byte("seven")), NewMediaData(8, []byte("eight"))},
 	}, func(cr CompletionResponse) {})
 	if err != nil {
 		t.Fatalf("Completion error: %v", err)
@@ -998,18 +999,20 @@ func TestLlamaServerCompletionWithMediaUsesRunnerMarker(t *testing.T) {
 	if !ok {
 		t.Fatalf("prompt = %T, want multimodal prompt object", capturedReq.Prompt)
 	}
-	if got, want := promptObj["prompt_string"], "look "+mediaMarker+" now"; got != want {
+	if got, want := promptObj["prompt_string"], "look "+mediaMarker+" and "+mediaMarker+" now"; got != want {
 		t.Fatalf("prompt_string = %q, want %q", got, want)
 	}
 	data, ok := promptObj["multimodal_data"].([]any)
 	if !ok {
 		t.Fatalf("multimodal_data = %T, want array", promptObj["multimodal_data"])
 	}
-	if len(data) != 1 {
-		t.Fatalf("multimodal_data len = %d, want 1", len(data))
+	if len(data) != 2 {
+		t.Fatalf("multimodal_data len = %d, want 2", len(data))
 	}
-	if got, want := data[0], base64.StdEncoding.EncodeToString([]byte("media-bytes")); got != want {
-		t.Fatalf("multimodal_data[0] = %q, want %q", got, want)
+	for i, media := range []string{"eight", "seven"} {
+		if got, want := data[i], base64.StdEncoding.EncodeToString([]byte(media)); got != want {
+			t.Fatalf("multimodal_data[%d] = %q, want %q", i, got, want)
+		}
 	}
 }
 
@@ -1050,6 +1053,23 @@ func TestLlamaServerCompletionLengthStop(t *testing.T) {
 	}
 	if lastResp.DoneReason != DoneReasonLength {
 		t.Errorf("DoneReason = %v, want %v", lastResp.DoneReason, DoneReasonLength)
+	}
+}
+
+func TestLlamaServerContextError(t *testing.T) {
+	runner := &llamaServerRunner{}
+	for _, kind := range []string{"exceed_context_size_error", "invalid_request_error"} {
+		body := fmt.Sprintf(`{"error":{"type":%q,"message":"runner rejection","n_prompt_tokens":5010,"n_ctx":4096}}`, kind)
+		err := runner.generationError(http.StatusBadRequest, []byte(body))
+		var status api.StatusError
+		if !errors.As(err, &status) || status.StatusCode != 400 || status.ErrorMessage != "runner rejection" {
+			t.Fatalf("lost native error: %v", err)
+		}
+		var tooLong errtypes.PromptTooLongError
+		if ok := errors.As(err, &tooLong); ok != (kind == "exceed_context_size_error") ||
+			ok && (tooLong.PromptTokens != 5010 || tooLong.ContextLength != 4096) {
+			t.Fatalf("%s: unexpected overflow details: %+v", kind, tooLong)
+		}
 	}
 }
 
@@ -3910,12 +3930,29 @@ func TestAccumulatedToolCallsRejectsInvalidArguments(t *testing.T) {
 			name:      "weather",
 			arguments: `{"city":`,
 		},
-	})
+	}, false)
 	if err == nil {
 		t.Fatal("expected invalid tool call arguments to return an error")
 	}
 	if !strings.Contains(err.Error(), "weather") {
 		t.Fatalf("expected function name in error, got %v", err)
+	}
+}
+
+func TestAccumulatedToolCallsAtLimit(t *testing.T) {
+	calls := map[int]*llamaServerToolCallAccumulator{
+		0: {name: "first", arguments: `{}`},
+		1: {name: "weather", arguments: `{"city":"San Fran`},
+		2: {name: "web_search"},
+	}
+	got, err := accumulatedToolCalls(calls, true)
+	if err != nil || len(got) != 1 || got[0].Function.Name != "first" {
+		t.Fatalf("expected only the complete call, got %v, %v", got, err)
+	}
+
+	calls[1].arguments = `{"city":!}`
+	if _, err := accumulatedToolCalls(calls, true); err == nil {
+		t.Fatal("expected malformed arguments to remain an error")
 	}
 }
 
@@ -4230,9 +4267,13 @@ func TestNoShiftNumPredict(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := noShiftNumPredict(tt.numPredict, 8, tt.promptTokens)
 			if tt.wantErr {
+				var tooLong errtypes.PromptTooLongError
+				if !errors.As(err, &tooLong) || tooLong.PromptTokens != tt.promptTokens || tooLong.ContextLength != 8 {
+					t.Fatalf("expected overflow counts for %d tokens in an 8 token window, got %#v", tt.promptTokens, err)
+				}
 				var serr api.StatusError
-				if !errors.As(err, &serr) || serr.StatusCode != http.StatusBadRequest {
-					t.Fatalf("err = %v, want 400 status error", err)
+				if !errors.As(err, &serr) || serr.StatusCode != http.StatusBadRequest || serr.ErrorMessage != promptTooLongMessage {
+					t.Fatalf("err = %v, want 400 %q", err, promptTooLongMessage)
 				}
 				return
 			}
@@ -4378,5 +4419,18 @@ func TestLlamaServerPreservesNestedToolHistory(t *testing.T) {
 				t.Fatalf("prepared tool history = %#v, want %s", got, arguments)
 			}
 		})
+	}
+}
+
+func TestLlamaServerRejectsMediaWithTokenizedPrompt(t *testing.T) {
+	runner, _, generated := noShiftTestServer(t, 3)
+	opts := api.DefaultOptions()
+	err := runner.Completion(t.Context(), CompletionRequest{
+		Prompt: "[img-0] describe", Options: &opts, Shift: false,
+		Media: []MediaData{NewMediaData(0, []byte("image"))},
+	}, func(CompletionResponse) {})
+	var status api.StatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest || *generated {
+		t.Fatalf("generated %v, error %v", *generated, err)
 	}
 }

@@ -1095,6 +1095,13 @@ func TestToMessagesResponse_WithThinking(t *testing.T) {
 	}
 }
 
+func TestToMessagesResponse_EmptyAtLimit(t *testing.T) {
+	result := ToMessagesResponse("msg_123", api.ChatResponse{DoneReason: "model_context_window_exceeded"})
+	if result.Content == nil || len(result.Content) != 0 {
+		t.Fatal("expected an empty content array")
+	}
+}
+
 func TestMapStopReason(t *testing.T) {
 	tests := []struct {
 		reason       string
@@ -1103,6 +1110,8 @@ func TestMapStopReason(t *testing.T) {
 	}{
 		{"stop", false, "end_turn"},
 		{"length", false, "max_tokens"},
+		{"model_context_window_exceeded", false, "model_context_window_exceeded"},
+		{"model_context_window_exceeded", true, "model_context_window_exceeded"},
 		{"stop", true, "tool_use"},
 		{"length", true, "max_tokens"},
 		{"other", false, "stop_sequence"},
@@ -1113,6 +1122,34 @@ func TestMapStopReason(t *testing.T) {
 		got := mapStopReason(tt.reason, tt.hasToolCalls)
 		if got != tt.want {
 			t.Errorf("mapStopReason(%q, %v) = %q, want %q", tt.reason, tt.hasToolCalls, got, tt.want)
+		}
+	}
+}
+
+func TestPromptTooLongMessageFullWindow(t *testing.T) {
+	if got := PromptTooLongMessage(16, 16); got != "prompt is too long: 16 tokens > 15 maximum" {
+		t.Fatal(got)
+	}
+}
+
+func TestIsPromptTooLong(t *testing.T) {
+	const remote = "The prompt is too long: 5010, model maximum context length: 4096 (ref: fixture)"
+	for _, tt := range []struct {
+		code    int
+		message string
+		want    bool
+	}{
+		{400, remote, true},
+		{400, "request (5010 tokens) exceeds the available context size (4096 tokens), try increasing it", false},
+		{400, "encoder: input length (4096 tokens) exceeds the model's maximum context length (4096 tokens)", false},
+		{400, "The prompt is too long: 42, model maximum context length: 4096", false},
+		{400, "invalid model: " + remote, false},
+		{400, "invalid tool arguments", false},
+		{500, remote, false},
+	} {
+		err := api.StatusError{StatusCode: tt.code, ErrorMessage: tt.message}
+		if got := IsPromptTooLong(err); got != tt.want {
+			t.Errorf("IsPromptTooLong(%d, %q) = %t, want %t", tt.code, tt.message, got, tt.want)
 		}
 	}
 }

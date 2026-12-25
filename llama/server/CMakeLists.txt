@@ -263,6 +263,11 @@ file(WRITE "${CMAKE_BINARY_DIR}/ollama-vendor-licenses/LLAMA_CPP_VENDORS_LICENSE
 unset(_reg_text)
 unset(_llama_cpp_root)
 
+# macOS 14 only returns a default Metal device when CoreGraphics is linked.
+if(APPLE AND TARGET ggml-metal)
+    target_link_libraries(ggml-metal PRIVATE "-framework CoreGraphics")
+endif()
+
 # Link the Ollama-compat source files into the fetched llama target.
 # Kept separate from the hook patch so our .cpp/.h stay
 # on-disk in llama/compat/ rather than being copied into _deps/.
