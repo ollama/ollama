@@ -659,6 +659,23 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 	}
 }
 
+func TestHomeFolderIsNotAProject(t *testing.T) {
+	parent := t.TempDir()
+	home := filepath.Join(parent, "me")
+	project := filepath.Join(home, "project")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for dir, want := range map[string]bool{parent: false, home: false, project: true} {
+		args := map[string]any{"path": "Library/LaunchAgents/agent.plist"}
+		if got := (&Write{}).IsProjectEdit(args, dir); got != want {
+			t.Errorf("project edit in %s = %t, want %t", dir, got, want)
+		}
+	}
+}
+
 func TestReadDefaultsToEntireFile(t *testing.T) {
 	dir := t.TempDir()
 	content := "one\ntwo\nthree\n"

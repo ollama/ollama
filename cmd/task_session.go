@@ -190,7 +190,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		if !terminal {
 			return errors.New("run from a project folder to use tools without a terminal")
 		}
-		ok, err := tui.RunConfirm(fmt.Sprintf("You're in your home folder, so %s could read or edit your files.\nWork here anyway?", tui.TerminalText(opts.Model)))
+		ok, err := tui.RunConfirm(fmt.Sprintf("You're in your home folder, so %s could read any of your files.\nWork here anyway?", tui.TerminalText(opts.Model)))
 		if errors.Is(err, tui.ErrCancelled) || err == nil && !ok {
 			return nil
 		}
@@ -642,7 +642,7 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 			return errors.New("confirm home folder access in a terminal")
 		}
 		req := agent.ApprovalRequest{WorkingDir: t.dir}
-		req.AddToolCall("", "Work in your home folder? The model could read or edit your files.", "", map[string]any{"path": t.dir})
+		req.AddToolCall("", "Work in your home folder? The model could read your files.", "", map[string]any{"path": t.dir})
 		a, err := human.PromptApproval(ctx, req)
 		if err != nil {
 			return err
