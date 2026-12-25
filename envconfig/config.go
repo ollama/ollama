@@ -59,10 +59,10 @@ func Host() *url.URL {
 	}
 }
 
-// ConnectableHost returns Host() with unspecified bind addresses (0.0.0.0, ::)
-// replaced by the corresponding loopback address (127.0.0.1, ::1).
-// Unspecified addresses are valid for binding a server socket but not for
-// connecting as a client, which fails on Windows.
+// ConnectableHost returns Host() with unspecified bind addresses (0.0.0.0, ::,
+// or an empty host) replaced by the corresponding loopback address
+// (127.0.0.1, ::1). Unspecified addresses are valid for binding a server
+// socket but not for connecting as a client, which fails on Windows.
 func ConnectableHost() *url.URL {
 	u := Host()
 	host, port, err := net.SplitHostPort(u.Host)
@@ -70,7 +70,9 @@ func ConnectableHost() *url.URL {
 		return u
 	}
 
-	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+	if host == "" {
+		u.Host = net.JoinHostPort("127.0.0.1", port)
+	} else if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
 		if ip.To4() != nil {
 			host = "127.0.0.1"
 		} else {

@@ -71,6 +71,7 @@ func TestConnectableHost(t *testing.T) {
 		"hostname":                 {"example.com", "http://example.com:11434"},
 		"hostname and port":        {"example.com:1234", "http://example.com:1234"},
 		"https unspecified + port": {"https://0.0.0.0:4321", "https://127.0.0.1:4321"},
+		"only port":                {":1234", "http://127.0.0.1:1234"},
 	}
 
 	for name, tt := range cases {
