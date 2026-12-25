@@ -2,10 +2,12 @@ package chat
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"unicode"
 
+	"github.com/mattn/go-runewidth"
 	coreagent "github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/internal/filedata"
@@ -44,6 +46,11 @@ func (m *composer) addPromptHistory(prompt string) {
 }
 
 func (m *composer) movePromptHistory(delta int) bool {
+	if delta < 0 && len(m.input) == 0 && len(m.dropped.input) > 0 {
+		m.draft, m.dropped = m.dropped, draft{}
+		m.inputCursor, m.inputCursorSet = len(m.input), true
+		return true
+	}
 	if len(m.promptHistory) == 0 || delta == 0 {
 		return false
 	}
@@ -93,6 +100,7 @@ func (m *composer) insertInputRunesFromKey(runes []rune, pasted, multimodal bool
 	if len(runes) == 0 {
 		return nil
 	}
+	runes = normalizeInputRunes(runes) // Terminals paste line ends as CR.
 	if multimodal && (pasted || len(runes) > 1) {
 		if handled, err := m.insertInputFilePlaceholders(string(runes)); handled || err != nil {
 			return err
@@ -119,17 +127,21 @@ func (m *composer) insertInputFilePlaceholders(input string) (bool, error) {
 		}
 	}
 	for _, file := range files {
-		kind := filedata.Kind(file.Path)
-		placeholder := m.nextInputAttachmentPlaceholder(kind)
-		m.inputAttachments = append(m.inputAttachments, chatInputAttachment{
-			placeholder: placeholder,
-			kind:        kind,
-			data:        file.Data,
-		})
-		parts = append(parts, placeholder)
+		parts = append(parts, m.hold(filedata.Kind(file.Path), file.Data))
 	}
 	m.insertInputRunes([]rune(strings.Join(parts, " ")))
 	return true, nil
+}
+
+// hold keeps an attachment with the draft and returns the text that stands for it.
+func (m *composer) hold(kind string, data api.ImageData) string {
+	placeholder := m.nextInputAttachmentPlaceholder(kind)
+	m.inputAttachments = append(m.inputAttachments, chatInputAttachment{placeholder: placeholder, kind: kind, data: data})
+	return placeholder
+}
+
+func (m *composer) attach(kind string, data api.ImageData) {
+	m.insertInputRunes([]rune(m.hold(kind, data)))
 }
 
 func (m *composer) insertPastedTextPlaceholder(input string) bool {
@@ -242,6 +254,22 @@ func (m *composer) deleteInputForward() {
 	start, end, ok := m.placeholderRangeForForwardDelete(cursor)
 	if !ok {
 		start, end = cursor, cursor+1
+	}
+	m.deleteInputRange(start, end)
+}
+
+func (m *composer) deleteInputWordForward() {
+	start := m.normalizedInputCursor()
+	end := start
+	for end < len(m.input) && unicode.IsSpace(m.input[end]) {
+		end++
+	}
+	if _, after, ok := m.placeholderRangeForForwardDelete(end); ok {
+		end = after
+	} else {
+		for end < len(m.input) && !unicode.IsSpace(m.input[end]) {
+			end++
+		}
 	}
 	m.deleteInputRange(start, end)
 }
@@ -490,38 +518,71 @@ func (m *composer) handleInputAltRunes(runes []rune) bool {
 	case 'f', 'F':
 		m.moveInputCursorWord(1)
 		return true
+	case 'd', 'D':
+		m.deleteInputWordForward()
+		return true
 	default:
 		return false
 	}
 }
 
+// moveInputCursorVertical goes by the rows on screen, so it works inside a long
+// line too.
 func (m *composer) moveInputCursorVertical(delta int) bool {
-	if delta == 0 || len(m.input) == 0 {
+	cursor, rows := m.normalizedInputCursor(), inputRows(m.input, m.width)
+	at := 0
+	for i, row := range rows {
+		if row.start <= cursor {
+			at = i
+		}
+	}
+	to := at + delta
+	if delta == 0 || to < 0 || to >= len(rows) {
 		return false
 	}
-	cursor := m.normalizedInputCursor()
-	lineStart, lineEnd := inputLineBounds(m.input, cursor)
-	column := cursor - lineStart
-	var targetStart, targetEnd int
-	if delta < 0 {
-		if lineStart == 0 {
-			return false
-		}
-		targetEnd = lineStart - 1
-		targetStart, _ = inputLineBounds(m.input, targetEnd)
-	} else {
-		if lineEnd >= len(m.input) {
-			return false
-		}
-		targetStart = lineEnd + 1
-		_, targetEnd = inputLineBounds(m.input, targetStart)
+	column := runewidth.StringWidth(string(m.input[rows[at].start:cursor]))
+	target, end := rows[to].start, rows[to].end
+	if to+1 < len(rows) && rows[to+1].start == end {
+		end-- // A word cut in two has no place for the cursor after its first half.
 	}
-	target := min(targetStart+column, targetEnd)
+	for target < end && runewidth.StringWidth(string(m.input[rows[to].start:target+1])) <= column {
+		target++
+	}
 	m.inputCursor = target
 	m.inputCursorSet = true
 	m.resetPromptHistoryCursor()
 	m.complete = 0
 	return true
+}
+
+type inputRow struct{ start, end int }
+
+// inputRows finds where the prompt wraps, which drops the spaces it wraps at.
+func inputRows(input []rune, width int) (rows []inputRow) {
+	if width == 0 {
+		width = math.MaxInt
+	}
+	at := 0
+	for _, line := range strings.Split(string(input), "\n") {
+		end := at + len([]rune(line))
+		wrapped := wrapChatText(line, width)
+		for i, text := range wrapped {
+			start := at
+			if len(wrapped) > 1 {
+				for at < end && unicode.IsSpace(input[at]) {
+					at++
+				}
+				if i > 0 {
+					start = at
+				}
+				at += len([]rune(text))
+			}
+			rows = append(rows, inputRow{start, at})
+		}
+		rows[len(rows)-1].end = end
+		at = end + 1
+	}
+	return rows
 }
 
 func inputLineBounds(input []rune, cursor int) (int, int) {

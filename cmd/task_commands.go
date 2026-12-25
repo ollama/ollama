@@ -13,17 +13,17 @@ import (
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/cmd/internal/filedata"
 	"github.com/ollama/ollama/cmd/tui"
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/types/model"
 )
 
-const hotkeys = "Shift+Tab  Cycle permissions     Ctrl+R  Switch model\nShift+Enter / Ctrl+J  New line   Ctrl+O  Tool output and approvals\nPgUp       View history          @       Complete a file path\nCtrl+T     Open editor           Ctrl+G  Open diff viewer\n↑ ↓        Prompt history        Tab     Complete a command\nEsc        Stop generation       Ctrl+D twice  Exit"
-
 func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.EventSink, human agent.ApprovalPrompter) (reply chatui.Reply, err error) {
 	defer func() { reply.State = t.state() }()
+	if in.Back > 0 {
+		t.conversation.back(in.Back)
+	}
 	if in.ThinkingEffort != "" {
 		if err := t.setThinkingEffort(in.ThinkingEffort); err != nil {
 			return reply, err
@@ -37,11 +37,7 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 	case chatui.Skill:
 		skill, in.Text = command.Name, command.Prompt
 	case nil:
-		cmd, _ := chatui.SplitCommand(in.Text)
 		skill, in.Text = t.skillInvocation(in.Text)
-		if skill == "" && strings.HasPrefix(cmd, "/") && len(in.Images) == 0 && !(t.opts.MultiModal && len(filedata.ExtractNames(cmd)) > 0) {
-			return reply, fmt.Errorf("unknown command %s. Use /help for commands", cmd)
-		}
 	default:
 		return reply, errors.New("terminal command cannot execute on the session worker")
 	}
@@ -82,6 +78,12 @@ func (t *taskSession) thinkingArguments() []string {
 	args = append(args, "auto")
 	if t.opts.ThinkingControls.Valid() {
 		for _, v := range t.opts.ThinkingControls.Values {
+			switch v {
+			case true:
+				v = "on"
+			case false:
+				v = "off"
+			}
 			args = append(args, fmt.Sprint(v))
 		}
 	} else {
@@ -105,20 +107,6 @@ func (t *taskSession) setThinkingEffort(arg string) error {
 		}
 	}
 	return setInteractiveThinking(&t.opts, "think", arg)
-}
-
-func (t *taskSession) commandTools(_ context.Context, _, arg string) (reply chatui.Result, err error) {
-	if arg == "" {
-		arg = "on"
-		if t.enabled() {
-			arg = "off"
-		}
-	}
-	reply.Text, err = t.set("tools " + arg)
-	if err == nil {
-		reply.Text = "Tools " + arg
-	}
-	return reply, err
 }
 
 func (t *taskSession) commandSystem(_ context.Context, name, arg string) (reply chatui.Result, err error) {
@@ -163,6 +151,20 @@ func (t *taskSession) commandModel(ctx context.Context, _, arg string) (reply ch
 	}
 	if movingToCloud && len(t.conversation.prompt) > 0 {
 		reply.Text += "\nYour next message sends this conversation to Ollama Cloud."
+	}
+	return reply, err
+}
+
+func (t *taskSession) commandTools(_ context.Context, _, arg string) (reply chatui.Result, err error) {
+	if arg == "" {
+		arg = "on"
+		if t.enabled() {
+			arg = "off"
+		}
+	}
+	reply.Text, err = t.set("tools " + arg)
+	if err == nil {
+		reply.Text = "Tools " + arg
 	}
 	return reply, err
 }
@@ -267,6 +269,9 @@ func (t *taskSession) commandClear(context.Context, string, string) (chatui.Resu
 }
 
 func (t *taskSession) commandCompact(ctx context.Context, _, _ string) (reply chatui.Result, err error) {
+	if len(t.conversation.prompt) == 0 {
+		return chatui.Result{Text: "Nothing to compact yet"}, nil
+	}
 	session, opts := t.core()
 	if session.Compactor == nil {
 		session.Compactor = t.compactor()
@@ -281,6 +286,10 @@ func (t *taskSession) commandCompact(ctx context.Context, _, _ string) (reply ch
 		reply.Action = chatui.Compaction{Summary: result.Summary, Stats: result.CompactionStats}
 	}
 	return reply, nil
+}
+
+func skillDescription(text string) string {
+	return ansi.Truncate(tui.TerminalText(strings.Join(strings.Fields(text), " ")), 56, "…")
 }
 
 func (t *taskSession) commandSkills(_ context.Context, _, arg string) (reply chatui.Result, err error) {
@@ -303,10 +312,6 @@ func (t *taskSession) commandSkills(_ context.Context, _, arg string) (reply cha
 	return reply, nil
 }
 
-func skillDescription(text string) string {
-	return ansi.Truncate(tui.TerminalText(strings.Join(strings.Fields(text), " ")), 56, "…")
-}
-
 func (t *taskSession) skillList() chatui.Local {
 	if !t.enabled() || t.skills == nil {
 		return textResult("No skills available")
@@ -317,8 +322,12 @@ func (t *taskSession) skillList() chatui.Local {
 	}
 	return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
 		var lines []string
+		width := 18
 		for _, sk := range skills {
-			line := "/" + sk.Name + "  " + skillDescription(sk.Description)
+			width = max(width, len(sk.Name)+1)
+		}
+		for _, sk := range skills {
+			line := fmt.Sprintf("%-*s  %s", width, "/"+sk.Name, skillDescription(sk.Description))
 			if s.Width > 0 {
 				line = ansi.Truncate(line, s.Width, "…")
 			}
@@ -331,10 +340,33 @@ func (t *taskSession) skillList() chatui.Local {
 	}}
 }
 
+func (t *taskSession) modelInfo() string {
+	rows := [][2]string{
+		{"Model", t.modelLabel()},
+		{"Family", t.info.Details.Family},
+		{"Parameters", t.info.Details.ParameterSize},
+		{"Quantization", t.info.Details.QuantizationLevel},
+	}
+	if t.window > 0 {
+		rows = append(rows, [2]string{"Context", fmt.Sprintf("%dK", t.window/1024)})
+	}
+	var abilities []string
+	for _, c := range t.info.Capabilities {
+		abilities = append(abilities, c.String())
+	}
+	rows = append(rows, [2]string{"Can do", strings.Join(abilities, ", ")})
+	var lines []string
+	for _, row := range rows {
+		if row[1] != "" {
+			lines = append(lines, fmt.Sprintf("%-14s%s", row[0], tui.TerminalText(row[1])))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (t *taskSession) modelFields() map[string]chatui.Local {
-	info := fmt.Sprintf("%s · %s %s · %d tokens\n%v", t.modelLabel(), t.info.Details.Family, t.info.Details.ParameterSize, t.window, t.info.Capabilities)
 	fields := map[string]chatui.Local{
-		"info": textResult(info), "license": textResult(t.info.License), "modelfile": textResult(t.info.Modelfile),
+		"info": textResult(t.modelInfo()), "license": textResult(t.info.License), "modelfile": textResult(t.info.Modelfile),
 		"parameters": textResult(t.info.Parameters), "system": textResult(t.opts.System), "template": textResult(t.info.Template),
 	}
 	if len(t.opts.Options) > 0 {

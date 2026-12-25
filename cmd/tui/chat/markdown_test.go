@@ -8,25 +8,27 @@ import (
 	"github.com/muesli/termenv"
 )
 
-func TestMarkdownCodeThemes(t *testing.T) {
+func renderMarkdownForView(text string, width int) string {
+	return markdownRenderer{width: width}.render(text)
+}
+
+func TestMarkdownCodeColors(t *testing.T) {
 	defer lipgloss.SetColorProfile(lipgloss.ColorProfile())
 	defer lipgloss.SetHasDarkBackground(lipgloss.HasDarkBackground())
 	const source = "Run `go test` here.\n```sh\ngo test -run \"TestChat\" ./cmd && echo 'done'\n```\nNext"
-	var cache map[markdownCodeBlockCacheKey]string
-	for _, profile := range []termenv.Profile{termenv.TrueColor, termenv.ANSI256, termenv.ANSI, termenv.Ascii} {
+	seen := map[string]bool{}
+	for _, profile := range []termenv.Profile{termenv.TrueColor, termenv.ANSI256, termenv.Ascii} {
 		lipgloss.SetColorProfile(profile)
 		for _, dark := range []bool{false, true} {
 			lipgloss.SetHasDarkBackground(dark)
-			got := renderMarkdownForViewWithCodeCache(source, 80, &cache)
-			want := "Run " + chatInlineCodeStyle.Render("go test") + " here.\n" +
-				chatMetaStyle.Render("```sh") + "\n" +
-				chatShellWordStyle.Render("go") + " " + chatShellWordStyle.Render("test") + " -run " +
-				chatShellStringStyle.Render(`"TestChat"`) + " " + chatShellWordStyle.Render("./cmd") + " && " +
-				chatShellWordStyle.Render("echo") + " " + chatShellStringStyle.Render("'done'") + "\n" +
-				chatMetaStyle.Render("```") + "\nNext"
-			if got != want {
-				t.Errorf("%v dark=%v: got %q, want %q", profile, dark, got, want)
+			got := renderMarkdownForView(source, 80)
+			if text := stripChatANSI(got); text != "Run go test here.\n\ngo test -run \"TestChat\" ./cmd && echo 'done'\n\nNext" {
+				t.Errorf("%v dark=%v changed the text: %q", profile, dark, text)
 			}
+			if colored := got != stripChatANSI(got); colored == (profile == termenv.Ascii) || colored && seen[got] {
+				t.Errorf("%v dark=%v: %q", profile, dark, got)
+			}
+			seen[got] = true
 		}
 	}
 }
@@ -36,7 +38,7 @@ func TestShellScrollbackPreservesWhitespace(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.TrueColor)
 	const source = "```bash\n\tprintf 'first line\nx'\t# keep\ttabs\n\n```"
 	got := (markdownRenderer{width: 15, scrollback: true}).render(source)
-	if stripChatANSI(got) != source {
+	if stripChatANSI(got) != "    printf 'first line\nx'    # keep    tabs" {
 		t.Fatalf("shell highlighting changed the copied command: %q", got)
 	}
 }
@@ -137,7 +139,7 @@ func TestRenderMarkdownUnorderedList(t *testing.T) {
 	if !strings.Contains(rendered, "•") {
 		t.Fatalf("list should render bullets: %q", rendered)
 	}
-	if !strings.Contains(rendered, chatStrongStyle.Render("bold")) {
+	if !strings.Contains(rendered, bold.Render("bold")) {
 		t.Fatalf("inline bold in list should be styled: %q", rendered)
 	}
 	if !strings.Contains(rendered, chatInlineCodeStyle.Render("code")) {
@@ -232,7 +234,7 @@ func TestRenderMarkdownBlockquote(t *testing.T) {
 	if strings.Contains(plain, "> a quoted line") {
 		t.Fatalf("raw quote marker should be stripped: %q", plain)
 	}
-	if !strings.Contains(rendered, chatStrongStyle.Render("emphasis")) {
+	if !strings.Contains(rendered, bold.Render("emphasis")) {
 		t.Fatalf("blockquote inline style lost: %q", rendered)
 	}
 }

@@ -536,10 +536,9 @@ func (m selectorModel) renderContent() string {
 func (m selectorModel) RenderCompactContent(maxItems int) string {
 	var s strings.Builder
 
-	s.WriteString(selectorTitleStyle.Render(m.title))
-	s.WriteString(" ")
+	s.WriteString("  " + selectorTitleStyle.Render(m.title) + "   ")
 	if m.filter == "" {
-		s.WriteString(selectorFilterStyle.Render("Type to filter..."))
+		s.WriteString(selectorFilterStyle.Render("type to filter"))
 	} else {
 		s.WriteString(selectorInputStyle.Render(m.filter))
 	}
@@ -565,25 +564,19 @@ func (m selectorModel) RenderCompactContent(maxItems int) string {
 		}
 		end := min(len(filtered), start+maxItems)
 		if start > 0 {
-			s.WriteString(selectorMoreStyle.Render(fmt.Sprintf("... %d more above", start)))
+			s.WriteString(selectorMoreStyle.Render(fmt.Sprintf("%d more above", start)))
 			s.WriteString("\n")
 		}
 		for idx := start; idx < end; idx++ {
 			m.renderCompactItem(&s, filtered[idx], idx)
 		}
 		if remaining := len(filtered) - end; remaining > 0 {
-			s.WriteString(selectorMoreStyle.Render(fmt.Sprintf("... and %d more", remaining)))
+			s.WriteString(selectorMoreStyle.Render(fmt.Sprintf("%d more", remaining)))
 			s.WriteString("\n")
 		}
 	}
 
-	help := "↑/↓ navigate • enter select • esc cancel"
-	if m.helpText != "" {
-		help = m.helpText
-	}
-	s.WriteString(selectorHelpStyle.Render(help))
-
-	return s.String()
+	return strings.TrimSuffix(s.String(), "\n")
 }
 
 func (m selectorModel) View() string {

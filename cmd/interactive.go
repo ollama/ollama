@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -16,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/cmd/tui"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/readline"
@@ -797,26 +797,6 @@ func extractFileData(input string) (string, []api.ImageData, error) {
 }
 
 func editInExternalEditor(content string) (string, error) {
-	editor := envconfig.Editor()
-	if editor == "" {
-		editor = os.Getenv("VISUAL")
-	}
-	if editor == "" {
-		editor = os.Getenv("EDITOR")
-	}
-	if editor == "" {
-		editor = defaultEditor
-	}
-
-	// Check that the editor binary exists
-	args := strings.Fields(editor)
-	if len(args) == 0 {
-		return "", fmt.Errorf("no editor configured, set OLLAMA_EDITOR to the path of your preferred editor")
-	}
-	if _, err := exec.LookPath(args[0]); err != nil {
-		return "", fmt.Errorf("editor %q not found, set OLLAMA_EDITOR to the path of your preferred editor", args[0])
-	}
-
 	tmpFile, err := os.CreateTemp("", "ollama-prompt-*.txt")
 	if err != nil {
 		return "", fmt.Errorf("creating temp file: %w", err)
@@ -831,8 +811,10 @@ func editInExternalEditor(content string) (string, error) {
 	}
 	tmpFile.Close()
 
-	args = append(args, tmpFile.Name())
-	cmd := exec.Command(args[0], args[1:]...)
+	cmd, err := tui.EditorCommand(tmpFile.Name())
+	if err != nil {
+		return "", err
+	}
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

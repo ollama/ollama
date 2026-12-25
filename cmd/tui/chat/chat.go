@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -25,7 +26,6 @@ type SessionRefresh func(context.Context) func() SessionState
 type State struct {
 	SessionState
 	Preferences
-	InitialSuggestion Suggest
 	InitialAllocation SessionRefresh
 	DiscoverAccount   SessionRefresh
 }
@@ -46,6 +46,8 @@ type Input struct {
 	Command        Invocation
 	Images         []api.ImageData
 	ThinkingEffort string
+	ID             int // numbers the messages sent to the model
+	Back           int // the message this one replaces, with everything after it
 }
 
 type Reply struct {
@@ -68,14 +70,15 @@ type Load []api.Message
 
 func (messages Load) apply(m *chatModel) tea.Cmd {
 	m.loadTranscript(messages)
-	return nil
+	return m.transcript.print()
 }
 
 type Clear struct{}
 
 func (Clear) apply(m *chatModel) tea.Cmd {
-	m.transcript.load(nil)
-	return tea.ClearScreen
+	m.transcript.load(nil, m.header())
+	m.sent, m.back = nil, goingBack{}
+	return tea.Sequence(tea.ClearScreen, m.transcript.print())
 }
 
 // Execute runs on a worker. The UI owns the terminal and serializes commands,
@@ -94,10 +97,21 @@ type chatModel struct {
 	layout     layout
 
 	notice, armedKey string
+	queued           []draft
+	sent             []sent
+	sentID           int
+	back             goingBack
+	input            *keyInput
+	output           *inlineOutput
+	colors           terminalColors
+	watching         watching
+	sized            bool
 	pendingEffort    string
-	suggestion       *suggestionRequest
 	pendingAccount   accountMsg
 	allocation       *allocationRequest
+	typed            time.Time    // the last key meant for the prompt
+	asking           *approvalMsg // a question waiting for a pause in typing
+	quitting         bool
 }
 
 func Run(ctx context.Context, state State, initial []api.Message, exec Execute) error {
@@ -105,22 +119,40 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 	defer cancel()
 	m := &chatModel{
 		ctx: ctx, exec: exec, state: state,
-		composer:   newComposer(state.History),
-		transcript: transcript{tmux: os.Getenv("TMUX") != ""},
-		layout:     newLayout(80, 24),
+		composer: newComposer(state.History),
+		layout:   newLayout(80, 24),
 	}
-	if len(initial) != 0 {
-		m.state.InitialSuggestion = nil
-	}
-	m.loadTranscript(initial)
-	output := &inlineOutput{File: os.Stdout}
-	opts := []tea.ProgramOption{tea.WithContext(ctx), tea.WithoutSignalHandler(), tea.WithOutput(output)}
+	m.transcript.size = m.layout
+	m.transcript.show.thinking = !state.HideThinking
+	m.colors = readColors()
+	m.loadTranscript(initial, m.header())
+	fmt.Print(saveTitle)
+	defer fmt.Print(restoreTitle)
+	m.output, m.watching.dark = &inlineOutput{File: os.Stdout}, systemDark()
+	options := []tea.ProgramOption{tea.WithOutput(m.output), tea.WithContext(ctx), tea.WithoutSignalHandler()}
 	if interactiveTerminal() {
-		output.kitty = kittyTerminal()
-		opts = append(opts, tea.WithInput(&keyInput{File: os.Stdin, kitty: output.kitty}))
+		m.output.kitty = kittyTerminal()
+		m.input = &keyInput{File: os.Stdin, kitty: m.output.kitty}
+		options = append(options, tea.WithInput(m.input), tea.WithReportFocus())
 	}
-	_, err := tea.NewProgram(m, opts...).Run()
+	p := tea.NewProgram(m, options...)
+	if m.input != nil {
+		m.input.send = p.Send
+	}
+	_, err := p.Run()
 	return err
+}
+
+// Some terminals keep a stack of titles. In the others, an empty one brings back
+// their own.
+const (
+	saveTitle    = "\x1b[22;0t"
+	restoreTitle = "\x1b]0;\a\x1b[23;0t"
+)
+
+// title names the tab by its folder.
+func (m *chatModel) title() tea.Cmd {
+	return tea.SetWindowTitle("ollama - " + tui.TerminalText(filepath.Base(shortPath(m.state.Dir))))
 }
 
 // --hidethinking hides reasoning in the transcript and preview while preserving the model history.
@@ -135,26 +167,20 @@ func (s State) displayMessages(messages []api.Message) []api.Message {
 	return visible
 }
 
-func (m *chatModel) loadTranscript(messages []api.Message) {
-	m.transcript.load(m.state.displayMessages(messages))
+func (m *chatModel) loadTranscript(messages []api.Message, before ...block) {
+	m.loadSent(messages, m.transcript.load(m.state.displayMessages(messages), before...))
 	if m.state.History {
 		m.composer.loadHistory(messages)
 	}
 }
 
 func (m *chatModel) Init() tea.Cmd {
-	header := m.transcript.printBlock(m.layout, chatHeaderStyle.Render("Ollama")+"  "+tui.TerminalText(m.state.Model)+"\n"+chatMetaStyle.Render(tui.TerminalText(m.state.Dir))+"\n")
-	suggest := m.requestSuggestion(m.state.InitialSuggestion)
-	m.state.InitialSuggestion = nil
-	var account, allocation tea.Cmd
+	var account tea.Cmd
 	if discover := m.state.DiscoverAccount; discover != nil {
 		account = func() tea.Msg { return accountMsg(discover(m.ctx)) }
 		m.state.DiscoverAccount = nil
 	}
-	if suggest == nil {
-		allocation = m.refreshAllocation(m.state.InitialAllocation)
-	}
-	return tea.Batch(header, suggest, account, allocation)
+	return tea.Batch(m.title(), account, m.refreshAllocation(m.state.InitialAllocation), m.watchColors())
 }
 
 type accountMsg func() SessionState
@@ -186,7 +212,6 @@ func (m *chatModel) start(in Input) tea.Cmd {
 		m.allocation.cancel()
 		m.allocation = nil
 	}
-	m.dismissSuggestion()
 	m.notice = ""
 	in.ThinkingEffort, m.pendingEffort = m.pendingEffort, ""
 	work, _ := in.Command.(Work)
@@ -194,24 +219,19 @@ func (m *chatModel) start(in Input) tea.Cmd {
 	if work.BeforeStart != nil {
 		before = work.BeforeStart.apply(m)
 	}
-	if !work.Picker {
+	if !work.Opens {
 		m.transcript.live.status = "Working…"
 	}
+	m.transcript.tally = tally{}
 	m.turn = startTurn(m.ctx, m.exec, in)
 	if before != nil {
-		return tea.Sequence(before, m.turn.wait())
+		return tea.Batch(m.turn.tick(), tea.Sequence(before, m.turn.wait()))
 	}
-	return m.turn.wait()
+	return tea.Batch(m.turn.tick(), m.turn.wait())
 }
 
 func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch v := msg.(type) {
-	case suggestionMsg:
-		if v.request == m.suggestion && v.request != nil {
-			m.suggestion = nil
-			m.composer.suggestion = v.text
-		}
-		return m, m.refreshAllocation(m.state.InitialAllocation)
 	case allocationMsg:
 		if m.allocation == v.request && m.turn == nil {
 			m.allocation = nil
@@ -224,17 +244,32 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.state.SessionState = v()
 		}
 	case tea.WindowSizeMsg:
+		before := m.layout.width
 		m.layout = newLayout(v.Width, v.Height)
+		m.transcript.size = m.layout
+		if m.sized && before != m.layout.width && m.transcript.done > 0 {
+			m.transcript.stale, m.transcript.resized = true, true
+		}
+		m.sized = true
 		if m.transcript.history != nil {
 			m.layoutHistory()
 			return m, nil
 		}
-		if reader := m.transcript.toolView; reader != nil {
-			reader.reflow(m.layout)
-		}
-		return m, m.transcript.reflow(m.state, m.layout)
+		return m, tea.Sequence(m.transcript.print(), m.transcript.reflow(m.state, m.layout))
 	case tea.MouseMsg:
 		m.scrollWheel(v)
+	case tea.FocusMsg:
+		m.watching.away = false
+		if m.input != nil && !m.input.waiting() {
+			m.input.asked.Store(0)
+		}
+		return m, m.checkColors()
+	case tea.BlurMsg:
+		m.watching.away = true
+	case colorTick:
+		return m, tea.Batch(m.checkColors(), m.watchColors())
+	case terminalColors:
+		return m, m.recolor(v)
 	case tea.KeyMsg:
 		return m, m.key(v)
 	case api.ChatRequest:
@@ -244,11 +279,19 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a := &modelActivity{started: time.Now()}
 		m.transcript.live.activity = a
+		budget := agent.NewPromptBudget(0, 0, "", v.Tools, string(v.Format))
+		m.transcript.tally.reading = max(0, budget.Estimate(v.Messages)-m.transcript.tokens)
 		m.transcript.live.status = "Working…"
 		if m.transcript.live.verifying {
 			m.transcript.live.status = "Verifying…"
 		}
 		return m, tea.Batch(m.turn.wait(), a.tick(300*time.Millisecond))
+	case turnTick:
+		if v.turn == m.turn && m.turn != nil {
+			m.turn.elapsed = v.at.Sub(m.turn.started)
+			m.transcript.tally.roll()
+			return m, m.turn.tick()
+		}
 	case activityTick:
 		if a := m.transcript.live.activity; a != nil && a == v.request {
 			a.elapsed = v.at.Sub(a.started)
@@ -261,11 +304,12 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case approvalMsg:
 		if m.turn.ctx.Err() == nil {
 			m.transcript.live.activity = nil
-			closeViewer := m.transcript.closeReader()
-			m.overlay = overlay{approval: newApprovalPrompt(v)}
-			return m, tea.Sequence(closeViewer, m.turn.wait())
+			m.asking = &v
+			return m, tea.Batch(m.ask(), m.turn.wait())
 		}
 		return m, m.turn.wait()
+	case askMsg:
+		return m, m.ask()
 	case streamFrame:
 		print := m.transcript.event(v.delta, m.state, m.layout)
 		if v.next != nil {
@@ -285,7 +329,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.state.SessionState = m.pendingAccount()
 			m.pendingAccount = nil
 		}
-		m.overlay.approval = nil
+		m.overlay.approval, m.asking = nil, nil
 		m.notice = ""
 		var closeViewer, action tea.Cmd
 		if v.err == nil && v.reply.Action != nil {
@@ -296,6 +340,17 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			action = v.reply.Action.apply(m)
 		}
 		m.turn = nil
+		if m.quitting {
+			return m, tea.Sequence(closeViewer, finish, m.leave(tea.Quit))
+		}
+		if len(m.queued) > 0 {
+			if v.err != nil {
+				m.giveBack()
+			}
+			if len(m.queued) > 0 {
+				return m, tea.Sequence(closeViewer, finish, action, m.sendQueued())
+			}
+		}
 		return m, tea.Batch(tea.Sequence(closeViewer, finish, action), m.refreshAllocation(v.reply.RefreshAllocation))
 	case pickerItemsMsg:
 		if v.picker == m.overlay.picker {
@@ -306,11 +361,26 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				v.picker.SetItems(v.items, v.current)
 			}
 		}
-	case externalClosedMsg:
-		m.notice = ""
+	case editedMsg:
+		m.watching.leaving = false
 		if v.err != nil {
 			m.notice = v.err.Error()
+		} else {
+			m.composer.replace(v.text)
 		}
+		return m, m.title()
+	case imageMsg:
+		if v.err != nil {
+			m.notice = v.err.Error()
+		} else {
+			m.composer.attach("image", v.data)
+		}
+	case filesMsg:
+		m.composer.listedFiles(v)
+	case tea.ResumeMsg:
+		m.watching.leaving = false
+		m.transcript.leftScreen()
+		return m, m.title()
 	case chatClipboardCopiedMsg:
 		m.notice = fmt.Sprintf("Copied %d characters", v.chars)
 	case chatClipboardErrorMsg:
@@ -332,38 +402,26 @@ func (m *chatModel) scrollWheel(msg tea.MouseMsg) {
 		p.move(-delta, m.layout)
 		return
 	}
-	if v := m.transcript.toolView; v != nil {
-		v.move(-delta, m.layout)
-		return
-	}
 	if p := m.overlay.approval; p != nil {
 		p.offset = clamp(p.offset-delta, 0, p.maxOffset)
 		return
 	}
 	if h := m.transcript.history; h != nil {
 		h.scroll = clamp(h.scroll+delta, 0, h.limit())
-	} else if live := &m.transcript.live; live.screen == liveReader {
-		page, _ := m.liveViewport(len(m.composer.box(m.layout, false)))
-		live.scroll = clamp(live.scroll+delta, 0, max(0, len(live.lines)-max(1, page)))
 	}
 }
 
+// keyName is empty for typed words. A word can arrive in one read, and "up" or
+// "enter" must not act as a key.
+func keyName(k tea.KeyMsg) string {
+	if k.Type == tea.KeyRunes && !k.Alt && len(k.Runes) > 1 {
+		return ""
+	}
+	return k.String()
+}
+
 func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
-	key := k.String()
-	if key == "tab" && !k.Paste && m.composer.suggestion != "" && m.canSuggest() {
-		m.composer.insertInputRunes([]rune(m.composer.suggestion))
-		m.dismissSuggestion()
-		return nil
-	}
-	switch key {
-	case "up", "down", "left", "right":
-	case "enter":
-		if len(m.composer.input) != 0 {
-			m.dismissSuggestion()
-		}
-	default:
-		m.dismissSuggestion()
-	}
+	key := keyName(k)
 	if m.armedKey != "" && m.armedKey != key {
 		m.armedKey, m.notice = "", ""
 	}
@@ -381,11 +439,8 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 		page.key(k, m.layout)
 		return nil
 	}
-	if m.transcript.toolView != nil {
-		return m.toolViewKey(k)
-	}
-	if key == "ctrl+o" && m.overlay.approval == nil && (m.turn == nil || m.turn.ctx.Err() == nil) {
-		return m.openToolView()
+	if (key == "ctrl+o" || key == "ctrl+t") && m.overlay.approval == nil {
+		return m.toggle(key == "ctrl+o")
 	}
 	if m.transcript.history != nil {
 		return m.transcript.historyKey(k)
@@ -393,12 +448,17 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 
 	running := m.turn != nil
 	if running && (key == "esc" || key == "ctrl+c") {
-		m.turn.cancel()
-		m.transcript.live.activity = nil
-		m.transcript.live.status = ""
-		m.overlay.approval = nil
-		m.notice = "Stopping…"
+		return m.stop()
+	}
+	if m.asking != nil && key == "shift+tab" {
+		m.typed = time.Time{}
+		return m.ask()
+	}
+	if m.overlay.approval != nil && time.Since(m.overlay.asked) < answerAfter {
 		return nil
+	}
+	if m.overlay.approval == nil {
+		m.typed = time.Now()
 	}
 	if m.overlay.approval != nil || key == "shift+tab" {
 		if m.permissionKey(k) {
@@ -408,61 +468,128 @@ func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 	}
 	if running {
 		switch key {
-		case "ctrl+home", "ctrl+end", "pgup", "pgdown":
-			page, _ := m.liveViewport(len(m.composer.box(m.layout, false)))
-			m.transcript.liveKey(key, page)
-			return nil
-		case "ctrl+d", "ctrl+r", "ctrl+l", "ctrl+g", "ctrl+t":
-			return nil
+		case "up":
+			if len(m.queued) > 0 && len(m.composer.input) == 0 {
+				m.unqueue(false)
+				return nil
+			}
 		}
 	}
 	switch key {
 	case "ctrl+c", "ctrl+d":
 		if len(m.composer.input) > 0 {
 			if key == "ctrl+c" {
-				m.composer.reset()
+				m.composer.drop()
 				m.notice = ""
+				return m.leaveBack()
 			}
 			return nil
 		}
 		if m.armedKey == key {
-			return tea.Quit
+			return Exit{}.apply(m)
 		}
-		m.armedKey, m.notice = key, "press "+key+" again to quit"
+		m.armedKey, m.notice = key, "Press "+key+" again to quit"
 	case "esc":
-		if len(m.composer.input) > 0 && m.armedKey != key {
-			m.armedKey, m.notice = key, "press esc again to clear input"
+		typed := len(m.composer.input) > 0
+		switch {
+		case m.back.on:
+			m.composer.reset()
+			return m.leaveBack()
+		case !typed && len(m.sent) == 0:
+			return nil
+		case m.armedKey != key:
+			m.armedKey, m.notice = key, "Press esc again to clear"
+			if !typed {
+				m.notice = "Press esc again to edit your last message"
+			}
 			return nil
 		}
 		m.armedKey, m.notice = "", ""
-		m.composer.reset()
-	case "ctrl+home", "pgup":
-		return m.openHistory(key)
+		if !typed {
+			return m.goBack(len(m.sent) - 1)
+		}
+		m.composer.drop()
 	case "ctrl+l":
-		m.transcript.recent = nil
+		m.transcript.leftScreen()
 		return tea.ClearScreen
 	case "ctrl+r":
 		return m.dispatch(Input{Text: "/model"}, false)
-	case "ctrl+g", "ctrl+t":
-		cmd, notice := openExternal(key, m.state.Dir)
-		m.notice = notice
+	case "ctrl+g":
+		cmd, err := m.editPrompt()
+		if err != nil {
+			m.notice = err.Error()
+		}
 		return cmd
+	case "ctrl+v", "alt+v":
+		if !m.state.MultiModal {
+			m.notice = tui.TerminalText(m.state.Model) + " can’t see images"
+			return nil
+		}
+		m.notice = ""
+		return clipboardImageCmd(m.ctx)
+	case "ctrl+z":
+		return tea.Sequence(tea.SetWindowTitle(""), m.leave(tea.Suspend))
 	case "enter":
 		return m.submit()
 	default:
 		if !running || m.turn.ctx.Err() == nil {
 			m.notice = ""
 		}
+		if delta := map[string]int{"up": -1, "ctrl+p": -1, "down": 1, "ctrl+n": 1}[key]; m.back.on && delta != 0 {
+			if m.composer.moveCompletion(m.state, delta) || m.composer.moveInputCursorVertical(delta) {
+				return nil
+			}
+			return m.moveBack(delta)
+		}
 		if err := m.composer.edit(k, m.state); err != nil {
 			m.notice = err.Error()
 		}
+		return m.composer.listFiles(m.ctx, m.state.Dir)
 	}
 	return nil
 }
 
+func (m *chatModel) stop() tea.Cmd {
+	m.turn.cancel()
+	m.transcript.live.activity = nil
+	m.transcript.live.status = ""
+	m.overlay.approval, m.asking = nil, nil
+	m.notice = "Stopping…"
+	return nil
+}
+
+const (
+	typingPause = time.Second
+	answerAfter = 400 * time.Millisecond
+)
+
+type askMsg struct{}
+
+// ask shows a question once the person stops typing. A key meant for the prompt
+// must never answer it.
+func (m *chatModel) ask() tea.Cmd {
+	if m.asking == nil {
+		return nil
+	}
+	if wait := typingPause - time.Since(m.typed); wait > 0 || m.overlay.picker != nil {
+		return tea.Tick(max(wait, 100*time.Millisecond), func(time.Time) tea.Msg { return askMsg{} })
+	}
+	closeViewer := m.transcript.closeReader()
+	m.overlay = overlay{approval: newApprovalPrompt(*m.asking), asked: time.Now()}
+	m.asking = nil
+	return closeViewer
+}
+
 func (m *chatModel) submit() tea.Cmd {
 	raw := strings.TrimSpace(string(m.composer.input))
-	if raw == "" || m.turn != nil && !strings.HasPrefix(raw, "/") {
+	if raw == "" {
+		return nil
+	}
+	if m.turn != nil && m.back.on {
+		return nil
+	}
+	if m.turn != nil && !strings.HasPrefix(raw, "/") {
+		m.enqueue()
 		return nil
 	}
 	if m.composer.completeInput(m.state) {

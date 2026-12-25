@@ -1,9 +1,7 @@
 package chat
 
 import (
-	"os"
-	"path/filepath"
-	"sort"
+	"fmt"
 	"strings"
 	"unicode"
 
@@ -19,33 +17,34 @@ type chatCompletion struct {
 	directory   bool
 }
 
-func (m *composer) completionLines(s State, l layout) []string {
-	return renderCompletions(m.completions(s), m.complete, l.width, max(1, l.height-5))
-}
+const menuRows = 6
 
-func renderCompletions(completions []chatCompletion, selected, width, limit int) []string {
+// menuLines opens under the box, so the box stays where it is.
+func (m *composer) menuLines(s State, width int) []string {
+	completions := m.completions(s)
 	if len(completions) == 0 {
 		return nil
 	}
-	selected = clamp(selected, 0, len(completions)-1)
-	start, end := completionWindow(len(completions), selected, min(6, limit))
-	completions = completions[start:end]
-
+	selected := clamp(m.complete, 0, len(completions)-1)
+	start, end := completionWindow(len(completions), selected, menuRows)
 	nameWidth := 0
-	for _, completion := range completions {
-		nameWidth = max(nameWidth, lipgloss.Width(completion.label))
+	for _, c := range completions[start:end] {
+		nameWidth = max(nameWidth, lipgloss.Width(c.label))
 	}
-
-	lines := make([]string, 0, len(completions))
-	for i, completion := range completions {
-		marker := "  "
-		if start+i == selected {
-			marker = "› "
+	var lines []string
+	for i, c := range completions[start:end] {
+		style, mark := gray, "  "
+		if start+i == selected && c.value != "" {
+			style, mark = bold, "▸ "
 		}
-		name := chatCommandNameStyle.Render(tui.TerminalText(completion.label))
-		padding := strings.Repeat(" ", max(1, nameWidth-lipgloss.Width(completion.label)+2))
-		line := marker + name + padding + chatMetaStyle.Render(tui.TerminalText(completion.description))
-		lines = append(lines, ansi.Truncate(line, width, "…"))
+		label := tui.TerminalText(c.label)
+		pad := strings.Repeat(" ", nameWidth-lipgloss.Width(c.label)+4)
+		description := ansi.Truncate(tui.TerminalText(c.description), max(0, width-nameWidth-10), "…")
+		row := style.Render(mark+label+pad) + gray.Render(description)
+		lines = append(lines, ansi.Truncate(row, width, "…"))
+	}
+	if more := len(completions) - end; more > 0 {
+		lines = append(lines, gray.Render(fmt.Sprintf("  ↓ %d more", more)))
 	}
 	return lines
 }
@@ -79,76 +78,6 @@ func (m *composer) completions(s State) []chatCompletion {
 	return m.mentionCompletions(s.Dir)
 }
 
-func (m *composer) mentionCompletions(workingDir string) []chatCompletion {
-	_, query, ok := activeMentionToken(m.input, m.normalizedInputCursor())
-	if !ok {
-		return nil
-	}
-
-	if strings.TrimSpace(workingDir) == "" {
-		var err error
-		workingDir, err = os.Getwd()
-		if err != nil {
-			return []chatCompletion{{label: "No working directory"}}
-		}
-	}
-
-	dirPart, prefix := splitMentionQuery(query)
-	root, err := os.OpenRoot(workingDir)
-	if err != nil {
-		return nil
-	}
-	defer root.Close()
-	dir, err := root.Open(filepath.Clean(dirPart))
-	if err != nil {
-		return nil
-	}
-	defer dir.Close()
-	entries, err := dir.ReadDir(-1)
-	if err != nil {
-		return []chatCompletion{{label: "No matching files"}}
-	}
-	sort.SliceStable(entries, func(i, j int) bool {
-		if entries[i].IsDir() != entries[j].IsDir() {
-			return entries[i].IsDir()
-		}
-		return strings.ToLower(entries[i].Name()) < strings.ToLower(entries[j].Name())
-	})
-
-	includeHidden := strings.HasPrefix(prefix, ".")
-	completions := make([]chatCompletion, 0, 8)
-	for _, entry := range entries {
-		name := entry.Name()
-		if !includeHidden && strings.HasPrefix(name, ".") {
-			continue
-		}
-		if !strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix)) {
-			continue
-		}
-		value := filepath.ToSlash(filepath.Join(dirPart, name))
-		label := "@" + value
-		description := "file"
-		if entry.IsDir() {
-			value += "/"
-			label += "/"
-			description = "directory"
-		}
-		completions = append(completions, chatCompletion{
-			value:       value,
-			label:       label,
-			description: description,
-			directory:   entry.IsDir(),
-		})
-		if len(completions) >= 8 {
-			break
-		}
-	}
-	if len(completions) == 0 {
-		return []chatCompletion{{label: "No matching files"}}
-	}
-	return completions
-}
-
 func activeMentionToken(input []rune, cursor int) (int, string, bool) {
 	cursor = clamp(cursor, 0, len(input))
 	start := cursor
@@ -160,15 +89,6 @@ func activeMentionToken(input []rune, cursor int) (int, string, bool) {
 		return 0, "", false
 	}
 	return start, token[1:], true
-}
-
-func splitMentionQuery(query string) (string, string) {
-	query = filepath.ToSlash(query)
-	index := strings.LastIndex(query, "/")
-	if index < 0 {
-		return ".", query
-	}
-	return query[:index+1], query[index+1:]
 }
 
 func (m *composer) moveCompletion(s State, delta int) bool {
@@ -199,8 +119,8 @@ func (m *composer) applyCompletion(completions []chatCompletion) bool {
 		return true
 	}
 
-	start, _, ok := activeMentionToken(m.input, cursor)
-	if !ok {
+	start, token, ok := activeMentionToken(m.input, cursor)
+	if !ok || token == selected.value {
 		return false
 	}
 	completed := []rune("@" + selected.value)

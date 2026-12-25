@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -116,5 +117,28 @@ func TestKittyKeyboardLifecycle(t *testing.T) {
 	t.Setenv("TMUX", "session")
 	if kittyTerminal() {
 		t.Fatal("inherited Kitty environment overrode tmux")
+	}
+}
+
+func TestColorAnswersAreNotTyped(t *testing.T) {
+	const text, back = "\x1b]10;rgb:ffff/ffff/ffff\x1b\\", "\x1b]11;rgb:1e1e/1e1e/1e1e\x07"
+	input := "ab" + text + back + "c\x1b[Ad"
+	for cut := range len(input) {
+		got := make(chan tea.Msg, 1)
+		in := keyInput{}
+		in.send = func(msg tea.Msg) { got <- msg }
+		in.asked.Store(time.Now().UnixNano())
+		var typed string
+		for _, part := range []string{input[:cut], input[cut:]} {
+			buf := append(in.pending, part...)
+			in.pending = nil
+			typed += string(buf[:in.translate(buf)])
+		}
+		if typed != "abc\x1b[Ad" {
+			t.Fatalf("cut at %d: typed %q", cut, typed)
+		}
+		if c := (<-got).(terminalColors); !c.dark() || !c.named || in.waiting() {
+			t.Fatalf("cut at %d: colors %+v", cut, c)
+		}
 	}
 }

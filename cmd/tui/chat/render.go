@@ -2,13 +2,8 @@ package chat
 
 import (
 	"fmt"
-	"slices"
 	"strings"
-
-	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/x/ansi"
-	"github.com/ollama/ollama/agent"
-	"github.com/ollama/ollama/cmd/tui"
+	"time"
 )
 
 type layout struct {
@@ -23,77 +18,75 @@ func newLayout(width, height int) layout {
 func (l layout) contentRows(boxHeight int) int { return max(0, l.height-boxHeight-1) }
 
 func (m *chatModel) View() string {
-	return inlineStart + m.view()
+	view := m.view()
+	if !m.transcript.reading() && m.transcript.history == nil {
+		// One blank row between the conversation and what's live, unless it's
+		// the next step in a list.
+		if !m.transcript.continuesList() {
+			view = "\n" + view
+		}
+		m.transcript.viewRows = strings.Count(view, "\n") + 1
+	}
+	return inlineStart + view
 }
 
 func (m *chatModel) view() string {
 	l := m.layout
 	if picker := m.overlay.picker; picker != nil {
-		return picker.RenderCompactContent(max(2, min(9, l.height-6)))
+		list := picker.RenderCompactContent(max(2, min(9, l.height-6)))
+		return list + "\n\n" + keys(l.width, "enter", "to choose", "esc", "to close")
 	}
 	if p := m.transcript.page; p != nil {
 		return p.render(l)
 	}
-	if v := m.transcript.toolView; v != nil {
-		return v.view(l)
-	}
 	approving := m.overlay.approval != nil
 	running := m.turn != nil
-	box := m.composer.box(l, approving)
-	available := l.contentRows(len(box))
+	m.composer.first = m.turn == nil && len(m.transcript.blocks) <= 1
+	m.composer.hint = ""
+	if m.turn == nil && len(m.sent) == 0 {
+		m.composer.hint = "Send a message (/? for help)"
+	}
+	box := m.composer.box(l)
+	available := l.contentRows(len(box) + 1)
 	var lines []string
-	notice := m.notice
 	switch {
 	case approving:
-		if available < 5 {
-			return strings.Join(m.overlay.approval.lines(l.width, l.height), "\n")
+		lines := hang(groupRows(m.transcript.live.explored, l.width-gutter, m.transcript.show, true))
+		card := m.overlay.approval.lines(l.width, l.height-1)
+		if len(lines) > 0 && len(lines)+1+len(card) < l.height {
+			card = append(append(lines, ""), card...)
 		}
-		lines = m.overlay.approval.lines(l.width, available)
-		notice = ""
+		return strings.Join(card, "\n")
 	case m.transcript.history != nil:
 		lines = m.transcript.visibleLines(l.width, available)
-		notice = ""
 	case running:
 		page, controls := m.liveViewport(len(box))
 		lines = m.transcript.visibleLines(l.width, page)
-		if len(controls) == 0 && len(lines) > 0 && len(lines) < page {
+		if len(lines) > 0 && len(lines) < page && lines[len(lines)-1] != "" {
 			lines = append(lines, "")
 		}
-		if m.transcript.live.screen == livePreview && len(lines) < page {
-			recent := m.transcript.recent
-			recent = recent[max(0, len(recent)-(page-len(lines))):]
-			lines = append(slices.Clip(recent), lines...)
-		}
 		lines = append(lines, controls...)
-		notice = ""
-	default:
-		lines = m.composer.completionLines(m.state, l)
-	}
-	if notice != "" {
-		lines = append(lines, chatMetaStyle.Render(ansi.Truncate(tui.TerminalText(notice), l.width, "…")))
 	}
 	lines = lines[max(0, len(lines)-available):]
 	lines = append(lines, box...)
-	lines = append(lines, l.footer(m.state, &m.transcript, running, approving))
-	return strings.Join(lines, "\n")
+	if menu := m.composer.menuLines(m.state, l.width); len(menu) > 0 && m.transcript.history == nil {
+		return strings.Join(append(lines, menu...), "\n")
+	}
+	if m.transcript.history != nil {
+		return strings.Join(append(lines, keys(l.width, "ctrl+o", "output", "ctrl+t", "thinking", "esc", "close")), "\n")
+	}
+	return strings.Join(append(lines, m.footer(l.width)), "\n")
 }
 
 // Scrolling and rendering share the rows left above the live controls.
 func (m *chatModel) liveViewport(boxHeight int) (int, []string) {
 	l := m.layout
-	available := l.contentRows(boxHeight)
-	suggestions := renderCompletions(m.composer.slashCompletions(m.state), m.composer.complete, l.width, max(1, available-2))
-	var controls []string
-	if live := &m.transcript.live; len(suggestions) < available {
-		if live.activity != nil && live.activity.elapsed > 0 {
-			controls = append(controls, live.activity.line(l.width, live.verifying))
-		} else if live.status != "" {
-			controls = append(controls, chatMetaStyle.Render(ansi.Truncate(tui.TerminalText(live.status), l.width, "…")))
-		}
-	}
-	controls = append(controls, suggestions...)
-	if m.notice != "" {
-		controls = append(controls, chatMetaStyle.Render(ansi.Truncate(tui.TerminalText(m.notice), l.width, "…")))
+	available := l.contentRows(boxHeight + 1)
+	controls := m.queuedRows(l.width)
+	// Words arriving speak for themselves. When they stop, say it's still going.
+	if live := &m.transcript.live; !live.speaking || time.Since(live.heard) >= time.Second {
+		status := append([]string{m.statusLine(l.width - gutter)}, m.transcript.outputTail(l.width-gutter)...)
+		controls = append(append(hang(status), ""), controls...)
 	}
 	controls = controls[max(0, len(controls)-available):]
 	return available - len(controls), controls
@@ -108,68 +101,4 @@ func contextLabel(tokens int) string {
 	default:
 		return fmt.Sprint(tokens)
 	}
-}
-
-func (l layout) footer(s State, t *transcript, running, approving bool) string {
-	width := l.width
-	footer := tui.TerminalText(s.Model)
-	mode := ""
-	if s.Permissions != nil {
-		mode = s.Permissions.EffectiveMode(s.Reviewer != "").String()
-		if s.ReviewerPending && !approving && s.Permissions.Mode() == agent.ApprovalModeAuto {
-			mode = "auto"
-		}
-		footer += "  ·  " + mode
-	}
-	context := ""
-	if s.Context > 0 {
-		percent := 100 * t.tokens / s.Context
-		usage := fmt.Sprintf("%d%%", percent)
-		if t.estimated {
-			usage = "~" + usage
-			if percent == 0 {
-				usage = "<1%"
-			}
-		}
-		context = fmt.Sprintf("  ·  %s of %s", usage, contextLabel(s.Context))
-	}
-	hint := "shift+tab permissions"
-	if mode == "" {
-		hint = "/ for commands"
-	}
-	if running {
-		hint = "esc stop"
-		if t.live.screen == liveReader && lipgloss.Width(footer+context)+32 < width {
-			hint = "pgup/pgdn scroll   esc stop"
-		}
-	}
-	if approving {
-		hint = ""
-	}
-	if mode == "auto" && s.Reviewer != "" {
-		reviewer := " (" + tui.TerminalText(s.Reviewer) + ")"
-		if lipgloss.Width(footer+reviewer+context) <= width {
-			footer += reviewer
-		}
-	}
-	footer += context
-	if t.history != nil {
-		hint = "pgup/pgdn scroll   ctrl+o tools   esc close"
-	}
-	if running && lipgloss.Width(footer)+len(hint)+3 > width {
-		hint = "esc stop"
-		footer = strings.ReplaceAll(footer, "  ·  ", " · ")
-	}
-	const metricsSeparator = "  ·  "
-	spaceForMetrics := width - lipgloss.Width(footer+metricsSeparator)
-	if hint != "" {
-		spaceForMetrics -= len(hint) + 2
-	}
-	if metrics := t.turnMetricsStatus(spaceForMetrics); metrics != "" {
-		footer += metricsSeparator + metrics
-	}
-	if space := width - lipgloss.Width(footer) - len(hint); hint != "" && space >= 2 {
-		footer += strings.Repeat(" ", space) + hint
-	}
-	return chatFooterStyle.Render(ansi.Truncate(tui.TerminalText(footer), width, "…"))
 }

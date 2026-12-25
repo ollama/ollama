@@ -1,18 +1,11 @@
 package chat
 
 import (
-	"regexp"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/mattn/go-runewidth"
 )
-
-var chatANSISequencePattern = regexp.MustCompile(`\x1b\[[0-9;:]*[A-Za-z]`)
-
-func stripChatANSI(s string) string {
-	return chatANSISequencePattern.ReplaceAllString(s, "")
-}
 
 func truncateRunes(value string, limit int) string {
 	runes := []rune(value)
@@ -34,7 +27,7 @@ func wrapPlainText(text string, width int, scrollback bool) []string {
 			out = append(out, line)
 			continue
 		}
-		runes := appendMarkdownRunes(nil, line, markdownPlain)
+		runes := appendMarkdownRunes(nil, line, 0)
 		out = append(out, wrapInlineRunes(runes, width, scrollback)...)
 	}
 	return out

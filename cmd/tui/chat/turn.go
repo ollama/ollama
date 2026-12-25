@@ -26,6 +26,8 @@ type doneMsg struct {
 }
 
 type turn struct {
+	started           time.Time
+	elapsed           time.Duration
 	permissionsEdited bool // Owned by the event loop.
 	request           *api.ChatRequest
 	parent            context.Context //nolint:containedctx // The UI drains final outcomes until the program exits.
@@ -75,7 +77,7 @@ func (t *turn) ReportRequest(ctx context.Context, req api.ChatRequest) error {
 // Esc cancels the worker. Keep draining on the parent context until doneMsg arrives.
 func startTurn(parent context.Context, exec Execute, in Input) *turn {
 	ctx, cancel := context.WithCancel(parent)
-	t := &turn{parent: parent, ctx: ctx, cancel: cancel, events: make(chan tea.Msg, 32)}
+	t := &turn{started: time.Now(), parent: parent, ctx: ctx, cancel: cancel, events: make(chan tea.Msg, 32)}
 	go func() {
 		reply, err := exec(ctx, in, t, t)
 		_ = t.send(parent, doneMsg{reply, err})

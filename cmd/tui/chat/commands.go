@@ -2,7 +2,8 @@ package chat
 
 import (
 	"context"
-	"fmt"
+	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -47,27 +48,18 @@ func (c Catalog) Resolve(text string) Invocation {
 	return cmd.Resolve(cmd.Name, arg)
 }
 
-func (c Catalog) help() string {
-	var b strings.Builder
-	for _, cmd := range c {
-		names := strings.Join(append([]string{cmd.Name}, cmd.Aliases...), " ")
-		fmt.Fprintf(&b, "%-18s  %s\n", names, cmd.Description)
-	}
-	return strings.TrimSuffix(b.String(), "\n")
-}
-
 // Local handlers only see values captured on the event loop.
 type Snapshot struct {
 	Preferences
-	Request                       *api.ChatRequest
-	Width                         int
-	Model, Reviewer, Effort, Help string
-	Mode, EffectiveMode           agent.ApprovalMode
-	SuppressThinking              bool
+	Request                 *api.ChatRequest
+	Width                   int
+	Model, Reviewer, Effort string
+	Mode, EffectiveMode     agent.ApprovalMode
+	SuppressThinking        bool
 }
 
 func (s State) Snapshot() Snapshot {
-	v := Snapshot{Preferences: s.Preferences, Model: s.Model, Reviewer: s.Reviewer, Effort: s.ThinkingEffort, SuppressThinking: s.SuppressThinking, Help: s.Commands.help()}
+	v := Snapshot{Preferences: s.Preferences, Model: s.Model, Reviewer: s.Reviewer, Effort: s.ThinkingEffort, SuppressThinking: s.SuppressThinking}
 	if s.Permissions != nil {
 		v.Mode = s.Permissions.Mode()
 		v.EffectiveMode = s.Permissions.EffectiveMode(s.Reviewer != "")
@@ -85,7 +77,7 @@ type Local struct {
 
 type Work struct {
 	Run         func(context.Context) (Result, error)
-	Picker      bool
+	Opens       bool // It shows something to look at, and prints nothing.
 	BeforeStart ReplyAction
 }
 
@@ -111,8 +103,9 @@ type DisplayChange struct {
 func (d DisplayChange) apply(m *chatModel) tea.Cmd {
 	before := m.state.Preferences
 	m.state.Preferences, m.notice = d.Preferences, d.Notice
+	m.transcript.show.thinking, m.transcript.stale = !d.HideThinking, before.HideThinking != d.HideThinking
 	if before.WordWrap != d.WordWrap || before.HideThinking != d.HideThinking {
-		return m.transcript.reflow(m.state, m.layout)
+		return tea.Sequence(m.transcript.print(), m.transcript.reflow(m.state, m.layout))
 	}
 	return nil
 }
@@ -163,7 +156,7 @@ type NextEffort string
 
 func (effort NextEffort) apply(m *chatModel) tea.Cmd {
 	m.pendingEffort = string(effort)
-	return Notice("Model effort " + effort + " for the next request").apply(m)
+	return nil
 }
 
 type CopyAnswer struct{}
@@ -177,7 +170,14 @@ func (CopyAnswer) apply(m *chatModel) tea.Cmd {
 
 type Exit struct{}
 
-func (Exit) apply(*chatModel) tea.Cmd { return tea.Quit }
+// Exit stops the answer first, so what it did so far is on screen.
+func (Exit) apply(m *chatModel) tea.Cmd {
+	if m.turn == nil || m.quitting {
+		return m.leave(tea.Quit)
+	}
+	m.quitting = true
+	return m.stop()
+}
 
 // Picker selections and shortcuts keep the composer's existing draft.
 func (m *chatModel) dispatch(in Input, fromComposer bool) tea.Cmd {
@@ -185,29 +185,66 @@ func (m *chatModel) dispatch(in Input, fromComposer bool) tea.Cmd {
 	if len(in.Images) == 0 {
 		invocation = m.state.Commands.Resolve(in.Text)
 	}
+	if m.back.on && fromComposer && !toModel(invocation) {
+		return tea.Sequence(m.leaveBack(), m.dispatch(in, true))
+	}
 	if local, ok := invocation.(Local); ok && (!local.IdleOnly || m.turn == nil) {
 		if m.turn != nil || local.WhenIdle == nil {
 			return m.runLocal(local, in.Text, fromComposer)
 		}
 		invocation = *local.WhenIdle
 	}
+	if name, _ := SplitCommand(in.Text); invocation == nil && mistyped(name) {
+		m.notice = "No command " + name
+		return nil
+	}
 	if m.turn != nil {
-		if invocation != nil {
-			name, _ := SplitCommand(in.Text)
-			m.notice = "Press enter after this response to run " + name
+		if fromComposer {
+			m.enqueue()
+			return nil
 		}
+		m.queued = append(m.queued, draft{input: []rune(in.Text)})
 		return nil
 	}
 	in.Command = invocation
 	if !fromComposer {
 		return m.start(in)
 	}
-	raw := strings.TrimSpace(string(m.composer.input))
+	raw, d := strings.TrimSpace(string(m.composer.input)), m.composer.draft
 	m.composer.reset()
 	if m.state.History {
 		m.composer.remember(in.Text)
 	}
-	return tea.Sequence(m.transcript.user(raw, m.layout), m.start(in))
+	if work, ok := invocation.(Work); ok && work.Opens {
+		return m.start(in)
+	}
+	if !toModel(invocation) {
+		return tea.Sequence(m.transcript.user(raw, m.layout), m.start(in))
+	}
+	if m.back.on {
+		in.Back = m.replaceSent()
+	}
+	var print tea.Cmd
+	in.ID, print = m.send(d, raw)
+	return tea.Sequence(print, m.start(in))
+}
+
+var commandName = regexp.MustCompile(`^/[a-z][a-z_-]*$`)
+
+// mistyped is a command that doesn't exist, rather than a message about a path.
+func mistyped(name string) bool {
+	if !commandName.MatchString(name) {
+		return false
+	}
+	_, err := os.Stat(name)
+	return err != nil
+}
+
+// toModel reports whether the model gets a message, rather than a command
+// running here.
+func toModel(invocation Invocation) bool {
+	_, skill := invocation.(Skill)
+	return invocation == nil || skill
 }
 
 func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cmd {
@@ -233,10 +270,6 @@ func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cm
 			echo = m.transcript.user(text, m.layout)
 		}
 		print = m.transcript.commandText(result.Text, m.layout)
-		if m.transcript.live.screen == liveReader && result.Action == nil {
-			name, _ := SplitCommand(text)
-			action = m.openCommandPage(name, result.Text)
-		}
 	}
 	if result.Action != nil {
 		action = result.Action.apply(m)
