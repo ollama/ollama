@@ -202,11 +202,7 @@ func TestCloudPassthroughMiddleware_ZstdBody(t *testing.T) {
 func TestCloudPassthroughMiddleware_ZstdBodyTooLarge(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	// Create a body that exceeds the 20MB limit
-	oversized := make([]byte, maxDecompressedBodySize+1024)
-	for i := range oversized {
-		oversized[i] = 'A'
-	}
+	oversized := bytes.Repeat([]byte("A"), maxDecompressedBodySize+1024)
 
 	var compressed bytes.Buffer
 	w, err := zstd.NewWriter(&compressed)

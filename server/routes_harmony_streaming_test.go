@@ -199,8 +199,6 @@ func TestChatHarmonyParserStreamingRealtime(t *testing.T) {
 				CompletionFn: func(ctx context.Context, r llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
 					for _, step := range tc.steps {
 						fn(step.input)
-						// Give the handler time to process each response
-						time.Sleep(30 * time.Millisecond)
 					}
 					return nil
 				},
