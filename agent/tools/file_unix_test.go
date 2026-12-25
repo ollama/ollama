@@ -189,3 +189,26 @@ func TestWriteFileModes(t *testing.T) {
 	}
 	write("code.go", 0o751)
 }
+
+func TestWriteReplacesWriteOnlyFile(t *testing.T) {
+	tc := agent.ToolContext{WorkingDir: t.TempDir()}
+	path := filepath.Join(tc.WorkingDir, "note")
+	if err := os.WriteFile(path, []byte("old"), 0o200); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(path); err == nil {
+		t.Skip("process can read write-only files")
+	} else if !os.IsPermission(err) {
+		t.Fatal(err)
+	}
+	result, err := (&Write{}).Execute(t.Context(), tc, map[string]any{"path": "note", "content": "new"})
+	if err != nil || result.Content != "Wrote 3 bytes to note" {
+		t.Fatalf("write = %q, %v", result.Content, err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "new" {
+		t.Fatalf("content = %q, %v", data, err)
+	}
+}

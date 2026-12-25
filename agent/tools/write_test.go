@@ -73,6 +73,10 @@ func TestWriteReportsReplacementDiff(t *testing.T) {
 	if got := write("note", strings.Repeat("change\n", 500)); !strings.Contains(got, "diff lines elided") {
 		t.Fatal("expected a bounded diff")
 	}
+	write("data", "plain")
+	if got := write("data", "a\x00b"); got != "Wrote 3 bytes to data" {
+		t.Errorf("unexpected diff for binary replacement: %q", got)
+	}
 	for _, tt := range []struct{ name, old string }{
 		{".env", "private"}, {"secrets.json", "private"}, {"secrets/config.json", "private"},
 		{"config/app.env", "private"}, {"binary", "a\x00b"}, {"large", strings.Repeat("x", editDiffMaxBytes+1)},

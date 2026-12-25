@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/agent"
@@ -63,19 +64,8 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 		}
 	case err != nil:
 		return result, err
-	case !privateWritePath(rel) && info.Size() <= editDiffMaxBytes && len(content) <= editDiffMaxBytes:
-		file, err := root.Open(rel)
-		if err != nil {
-			return result, err
-		}
-		original, err := readAllWithinLimit(file, editDiffMaxBytes)
-		file.Close()
-		if err != nil {
-			return result, err
-		}
-		if utf8.Valid(original) && !bytes.ContainsRune(original, 0) {
-			diff = editUnifiedDiff(rel, string(original), content)
-		}
+	default:
+		diff = writeDiff(root, rel, info, content)
 	}
 	if err := writeRootFileAtomic(root, rel, []byte(content), info); err != nil {
 		return result, err
@@ -85,4 +75,24 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 		result.Content += "\n" + diff
 	}
 	return result, nil
+}
+
+// Replacing a file can succeed without permission to read its previous contents.
+func writeDiff(root *os.Root, rel string, info os.FileInfo, content string) string {
+	if info.Size() > editDiffMaxBytes || len(content) > editDiffMaxBytes || privateWritePath(rel) {
+		return ""
+	}
+	if !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
+		return ""
+	}
+	file, err := root.Open(rel)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	original, err := readAllWithinLimit(file, editDiffMaxBytes)
+	if err != nil || !utf8.Valid(original) || bytes.ContainsRune(original, 0) {
+		return ""
+	}
+	return editUnifiedDiff(rel, string(original), content)
 }
