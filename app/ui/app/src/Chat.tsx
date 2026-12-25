@@ -84,7 +84,7 @@ export function Chat() {
     const f = follow.current;
     // Room for the last reply's model and time, which take none of their own,
     // and some air above the box.
-    const foot = box.offsetHeight + 36;
+    const foot = box.offsetHeight + 48;
     const line = box.querySelector("textarea")!.offsetHeight;
     const typed = line > f.line;
     const tall = room.offsetTop;
