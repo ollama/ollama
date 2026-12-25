@@ -212,6 +212,8 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		Ollama   *Ollama `json:"ollama"`
 		// Files come with a message.
 		Files []upload `json:"files"`
+		// Language is the person's.
+		Language string `json:"language"`
 	}
 	if err := decode(args, &a); err != nil {
 		return nil, err
@@ -219,6 +221,9 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 
 	switch op {
 	case "app.state":
+		if a.Language != "" {
+			personLanguage.Store(a.Language)
+		}
 		return s.state(ctx), nil
 	case "chat.list":
 		return s.list(), nil

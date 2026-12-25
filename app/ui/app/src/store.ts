@@ -348,7 +348,8 @@ export function toast(message: unknown, undo: State["undo"] = null) {
 export async function boot() {
   try {
     const [app, chats] = await Promise.all([
-      call<AppState>("app.state"),
+      // The language tells how text from before Unicode was likely saved.
+      call<AppState>("app.state", { language: navigator.language }),
       call<Summary[]>("chat.list"),
     ]);
     set({ app, chats });

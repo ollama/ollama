@@ -403,22 +403,20 @@ const maxFiles = 10;
 const maxData = 20 << 20;
 
 // readable says a file pasted or dropped is one Ollama can read without its
-// path: an image, a PDF or text. What kind it's said to be isn't enough: code
-// is often of none.
+// path: an image, a PDF, a Word document or text. What kind it's said to be
+// isn't enough: code is often of none. Text has no zeros, unless it starts by
+// saying it's UTF-16.
 async function readable(f: File): Promise<boolean> {
   if (/^image\/|^application\/pdf$/.test(f.type)) return true;
-  try {
-    const bytes = await f.arrayBuffer();
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return !!text && !text.includes("\0");
-  } catch {
-    return false;
-  }
+  if (/\.do[ct][xm]$/i.test(f.name)) return true;
+  const bytes = new Uint8Array(await f.arrayBuffer().catch(() => []));
+  const wide = /^(255,254|254,255)$/.test(String(bytes.slice(0, 2)));
+  return bytes.length > 0 && (wide || !bytes.includes(0));
 }
 
-// dropped reads the images, PDFs and text files pasted or dropped, to send
-// as data. Other files have no path here, so for agent mode to work on them,
-// they're added with +.
+// dropped reads the files pasted or dropped that can be, to send as data.
+// Others have no path here, so for agent mode to work on them, they're added
+// with +.
 async function dropped(list: File[]): Promise<Outgoing[]> {
   const small = list.filter((f) => f.size <= maxData);
   const can = await Promise.all(small.map(readable));
@@ -429,7 +427,7 @@ async function dropped(list: File[]): Promise<Outgoing[]> {
     toast(
       agentMode(get())
         ? `Add ${not.name} with + instead.`
-        : `${not.name} isn't a photo, PDF or text file.`,
+        : `${not.name} isn't a photo, PDF, Word or text file.`,
     );
   return Promise.all(
     files.map(

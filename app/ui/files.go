@@ -3,10 +3,12 @@
 package ui
 
 import (
+	"archive/zip"
 	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"image"
@@ -14,16 +16,21 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/ledongthuc/pdf"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
+	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/language"
 
 	"github.com/ollama/ollama/api"
 )
@@ -85,8 +92,9 @@ func (s *Server) pickFiles() ([]Attached, error) {
 }
 
 // attach turns what the page sent with a message into what the chat
-// shows and what the model gets: the images it sees, the text of PDFs and
-// text files, and in agent mode, where the files are, to work on them.
+// shows and what the model gets: the images it sees, the text of PDFs, Word
+// documents and text files, and in agent mode, where the files are, to work on
+// them.
 func (s *Server) attach(ctx context.Context, model string, agentMode bool, uploads []upload) (message, error) {
 	if len(uploads) > maxFiles {
 		return message{}, fmt.Errorf("a message can have up to %d files", maxFiles)
@@ -124,7 +132,7 @@ func (s *Server) attach(ctx context.Context, model string, agentMode bool, uploa
 				return message{}, fmt.Errorf("%s isn't a file Ollama can read. Add it with + instead", f.Name)
 			}
 			if !agentMode {
-				return message{}, fmt.Errorf("%s isn't a photo, PDF or text file", f.Name)
+				return message{}, fmt.Errorf("%s isn't a photo, PDF, Word or text file", f.Name)
 			}
 		}
 	}
@@ -192,8 +200,9 @@ func readFile(path string) ([]byte, bool) {
 	return data, err == nil
 }
 
-// textOf is the text in a file: a PDF's, or the file's own if it's text,
-// up to maxText bytes. ok is false for other files, such as images.
+// textOf is the text in a file: a PDF's or a Word document's, or the file's own
+// if it's text, up to maxText bytes. ok is false for other files, such as
+// images.
 func textOf(name string, data []byte) (text string, ok bool) {
 	switch {
 	case len(data) == 0:
@@ -203,15 +212,134 @@ func textOf(name string, data []byte) (text string, ok bool) {
 		if strings.TrimSpace(text) == "" {
 			return "[No text could be read from this PDF.]", true
 		}
-	case strings.HasPrefix(http.DetectContentType(data), "text/") && utf8.Valid(data):
-		text = string(data)
+	case bytes.HasPrefix(data, []byte("PK\x03\x04")):
+		if text, ok = wordText(data); !ok {
+			return "", false
+		}
+		if strings.TrimSpace(text) == "" {
+			return "[There's no text in this document.]", true
+		}
 	default:
-		return "", false
+		if text, ok = plainText(data); !ok {
+			return "", false
+		}
 	}
 	if len(text) > maxText {
 		text = strings.ToValidUTF8(text[:maxText], "") + "\n[The rest is left out.]"
 	}
 	return text, true
+}
+
+// personLanguage is the person's language, as the page says it, such as ja-JP.
+var personLanguage atomic.Value
+
+// plainText is a text file's text, however it was saved: in UTF-8, in UTF-16
+// with the mark that says so, or as Windows saved text before Unicode, in a way
+// of its own for each language. ok is false if it isn't text.
+func plainText(data []byte) (text string, ok bool) {
+	wide := bytes.HasPrefix(data, []byte{0xff, 0xfe}) || bytes.HasPrefix(data, []byte{0xfe, 0xff})
+	if !strings.HasPrefix(http.DetectContentType(data), "text/") || !wide && bytes.IndexByte(data, 0) >= 0 {
+		return "", false
+	}
+	switch {
+	case wide:
+		data, _ = unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder().Bytes(data)
+	case !utf8.Valid(data):
+		name, _ := personLanguage.Load().(string)
+		old, err := htmlindex.Get(htmlindex.LanguageDefault(language.Make(name)))
+		if err != nil {
+			return "", false
+		}
+		if data, err = old.NewDecoder().Bytes(data); err != nil {
+			return "", false
+		}
+	}
+	return strings.TrimPrefix(string(data), "\ufeff"), true
+}
+
+// maxDocument is how much of a Word document is read, unpacked.
+const maxDocument = 64 << 20
+
+// wordText is the text of a Word document (.docx) as Markdown: a paragraph to
+// a line, with its headings, lists and tables marked. ok is false if it isn't
+// one.
+func wordText(data []byte) (text string, ok bool) {
+	z, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return "", false
+	}
+	f, err := z.Open("word/document.xml")
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	var b strings.Builder
+	d := xml.NewDecoder(io.LimitReader(f, maxDocument))
+	words, cells := false, 0
+	for b.Len() <= maxText {
+		t, err := d.Token()
+		if err != nil {
+			break
+		}
+		switch t := t.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "Fallback", "tabs":
+				// What's in a shape comes twice, and these tabs are only where
+				// tabs stop.
+				d.Skip()
+			case "pStyle":
+				if n, ok := strings.CutPrefix(attribute(t, "val"), "Heading"); ok && len(n) == 1 && n >= "1" && n <= "6" {
+					b.WriteString(strings.Repeat("#", int(n[0]-'0')) + " ")
+				}
+			case "numPr":
+				b.WriteString("- ")
+			case "t":
+				words = true
+			case "tab":
+				b.WriteByte('\t')
+			case "br", "cr":
+				b.WriteByte('\n')
+			case "tr":
+				b.WriteString("|")
+			case "tc":
+				b.WriteByte(' ')
+				cells++
+			}
+		case xml.CharData:
+			if words {
+				b.Write(t)
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "t":
+				words = false
+			case "p":
+				// A cell is one line, however many paragraphs it has.
+				if cells > 0 {
+					b.WriteByte(' ')
+				} else {
+					b.WriteByte('\n')
+				}
+			case "tc":
+				b.WriteString("|")
+				cells--
+			case "tr":
+				b.WriteByte('\n')
+			}
+		}
+	}
+	return b.String(), true
+}
+
+// attribute is one of an element's attributes, by name.
+func attribute(e xml.StartElement, name string) string {
+	for _, a := range e.Attr {
+		if a.Name.Local == name {
+			return a.Value
+		}
+	}
+	return ""
 }
 
 // pdfText is the text on a PDF's pages, or "" if it has none that can be

@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -66,6 +68,45 @@ func TestTextOf(t *testing.T) {
 		if text, ok := textOf(name, data); ok {
 			t.Errorf("%s = %q", name, text)
 		}
+	}
+}
+
+// A Word document reads as Markdown, and text as itself, however it was saved.
+func TestReadsOldFiles(t *testing.T) {
+	var doc bytes.Buffer
+	z := zip.NewWriter(&doc)
+	f, _ := z.Create("word/document.xml")
+	io.WriteString(f, `<w:document xmlns:w="w"><w:body>
+<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:tabs><w:tab w:val="left"/></w:tabs></w:pPr><w:r><w:t>Project plan</w:t></w:r></w:p>
+<w:p><w:r><w:t xml:space="preserve">Launch moves </w:t></w:r><w:r><w:t>to Friday &amp; stays.</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr/></w:pPr><w:r><w:t>Call Sam</w:t></w:r></w:p>
+<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Who</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>When</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+</w:body></w:document>`)
+	z.Close()
+	want := "# Project plan\nLaunch moves to Friday & stays.\n- Call Sam\n| Who | When |\n"
+	if text, ok := textOf("plan.docx", doc.Bytes()); !ok || text != want {
+		t.Errorf("Word document = %q, %v, want %q", text, ok, want)
+	}
+	if text, ok := textOf("cut.docx", doc.Bytes()[:doc.Len()/2]); ok {
+		t.Errorf("half a Word document = %q", text)
+	}
+
+	defer personLanguage.Store("")
+	for _, tt := range []struct{ language, data, want string }{
+		{"", "\xef\xbb\xbfcaf\u00e9", "caf\u00e9"},
+		{"", "\xff\xfec\x00a\x00f\x00\xe9\x00", "caf\u00e9"},
+		{"", "\xfe\xff\x00c\x00a\x00f\x00\xe9", "caf\u00e9"},
+		{"en-US", "caf\xe9 costs \x803", "caf\u00e9 costs \u20ac3"},
+		{"ja-JP", "\x93\xfa\x96\x7b", "\u65e5\u672c"},
+		{"ru", "\xcf\xf0\xe8\xe2\xe5\xf2", "\u041f\u0440\u0438\u0432\u0435\u0442"},
+	} {
+		personLanguage.Store(tt.language)
+		if text, ok := textOf("old.txt", []byte(tt.data)); !ok || text != tt.want {
+			t.Errorf("%q in %q = %q, %v, want %q", tt.data, tt.language, text, ok, tt.want)
+		}
+	}
+	if text, ok := textOf("data.bin", []byte("text at first\x00\x01\x02")); ok {
+		t.Errorf("a file with zeros in it = %q", text)
 	}
 }
 
