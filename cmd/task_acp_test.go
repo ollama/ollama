@@ -7,9 +7,100 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ollama/ollama/agent"
 )
+
+func TestACPTerminalCreation(t *testing.T) {
+	for _, mode := range []string{"slow approval", "cancel", "timeout", "client error"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var out bytes.Buffer
+				server := &acpServer{out: json.NewEncoder(&out), pending: make(map[string]acpPending)}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				turn := &acpTurn{
+					server: server, session: &acpSession{id: "session"}, cancel: cancel,
+					calls: map[string]*acpCall{"call": {id: "wire"}},
+				}
+				next := func(method string) acpMessage {
+					t.Helper()
+					synctest.Wait()
+					server.outMu.Lock()
+					line, err := out.ReadBytes('\n')
+					server.outMu.Unlock()
+					if err != nil {
+						t.Fatalf("missing %s: %v", method, err)
+					}
+					var msg acpMessage
+					if err := json.Unmarshal(line, &msg); err != nil || msg.Method != method {
+						t.Fatalf("want %s, got %+v (%v)", method, msg, err)
+					}
+					return msg
+				}
+				respond := func(msg acpMessage, result string) {
+					server.resolveRequest(acpMessage{ID: msg.ID, Result: json.RawMessage(result)})
+				}
+				command, stop := context.WithTimeout(ctx, time.Minute)
+				defer stop()
+				done := make(chan error, 1)
+				go func() {
+					_, err := turn.terminal(command, agent.ToolContext{ToolCallID: "call"}, []string{"bash", "-c", "echo ok"})
+					done <- err
+				}()
+				create := next("terminal/create")
+				switch mode {
+				case "slow approval":
+					time.Sleep(10 * time.Second)
+					respond(create, `{"terminalId":"one"}`)
+					next("session/update")
+					respond(next("terminal/wait_for_exit"), `{"exitCode":0}`)
+					respond(next("terminal/output"), `{"output":"ok"}`)
+					respond(next("terminal/release"), `{}`)
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+				case "cancel", "timeout":
+					if mode == "cancel" {
+						cancel()
+					} else {
+						time.Sleep(time.Minute)
+					}
+					notification := next("$/cancel_request")
+					if !bytes.Contains(notification.Params, create.ID) {
+						t.Fatalf("cancelled wrong request: %s", notification.Params)
+					}
+					if err := <-done; err != command.Err() {
+						t.Fatalf("got %v, want %v", err, command.Err())
+					}
+					if ctx.Err() == nil {
+						t.Fatal("turn can retry a command with unknown launch status")
+					}
+					time.Sleep(10 * time.Second)
+					respond(create, `{"terminalId":"late"}`)
+					for _, method := range []string{"terminal/kill", "terminal/release"} {
+						msg := next(method)
+						if !bytes.Contains(msg.Params, []byte(`"terminalId":"late"`)) {
+							t.Fatalf("wrong terminal: %s", msg.Params)
+						}
+						respond(msg, `{}`)
+					}
+				case "client error":
+					server.resolveRequest(acpMessage{ID: create.ID, Error: json.RawMessage(`{"message":"refused"}`)})
+					if err := <-done; err == nil || !strings.Contains(err.Error(), "refused") {
+						t.Fatalf("terminal/create: %v", err)
+					}
+				}
+				synctest.Wait()
+				if out.Len() != 0 || len(server.pending) != 0 {
+					t.Fatalf("unexpected messages %s, pending %d", out.Bytes(), len(server.pending))
+				}
+			})
+		})
+	}
+}
 
 func TestACPFlags(t *testing.T) {
 	for flag, want := range map[string]string{"--auto": "auto", "--yolo": "full", "--permission-mode=ask": "ask", "--review-model=judge": "auto"} {
@@ -105,7 +196,7 @@ func TestACPPermission(t *testing.T) {
 			defer out.Close()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			a := &acpServer{out: json.NewEncoder(out), pending: make(map[string]chan acpMessage)}
+			a := &acpServer{out: json.NewEncoder(out), pending: make(map[string]acpPending)}
 			turn := &acpTurn{server: a, session: &acpSession{id: "s"}, calls: map[string]*acpCall{"local": {id: "wire"}}, cancel: cancel}
 			var req agent.ApprovalRequest
 			req.AddToolCall("local", "write", "", map[string]any{"path": "note"})

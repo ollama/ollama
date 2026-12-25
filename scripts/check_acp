@@ -642,6 +642,29 @@ class Checks(unittest.TestCase):
         c.finish(self.sid, c.prompt(self.sid, "check"), ["allow"], "cancelled")
         self.assertEqual(actions[-2:], ["terminal/kill", "terminal/release"])
 
+    def test_cancel_pending_terminal_creation(self):
+        c = self.launch(capabilities={"terminal": True})
+        seq = c.prompt(self.sid, "check")
+        self.assertEqual(c.receive()["params"]["update"]["status"], "pending")
+        c.answer(c.receive(), "allow")
+        self.assertEqual(c.receive()["params"]["update"]["status"], "in_progress")
+        create = c.receive()
+        self.assertEqual(create["method"], "terminal/create")
+        c.send(method="session/cancel", params={"sessionId": self.sid})
+        self.assertEqual(c.receive(), {"jsonrpc": "2.0", "method": "$/cancel_request",
+                                       "params": {"requestId": create["id"]}})
+        c.finish(self.sid, seq, reason="cancelled")
+        self.turn("recovered")
+
+        c.send(id=create["id"], result={"terminalId": "late"})
+        for method in ("terminal/kill", "terminal/release"):
+            msg = c.receive()
+            self.assertEqual(msg["method"], method)
+            self.assertEqual(msg["params"], {"sessionId": self.sid, "terminalId": "late"})
+            c.send(id=msg["id"], result={})
+        c.send(id=create["id"], result={"terminalId": "duplicate"})
+        self.turn("still usable")
+
     def test_permission_config_and_isolation(self):
         c = self.launch()
         preview = c.rpc("session/options", cwd=str(self.project))
