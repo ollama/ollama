@@ -196,6 +196,7 @@ export function Chat() {
     <div className="relative min-w-0 flex-1">
       <div
         ref={scroller}
+        data-scroller
         onScroll={(e) => {
           const el = e.currentTarget;
           const f = follow.current;

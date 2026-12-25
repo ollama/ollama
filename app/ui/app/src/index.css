@@ -542,7 +542,8 @@
    (Veils): it's gone by --from, and all there --soft below. Black over white
    would turn to a gradient in it, so the person's messages sit over it, and
    each dissolves as one as it nears the top. Where that can't be done, they
-   just slide under. */
+   just slide under. WebKit looks at every such animation each time anything on
+   the page changes, so only those near what's in view have one (useNear). */
 @utility veil {
   background: linear-gradient(
     to bottom,
@@ -560,9 +561,11 @@
   position: relative;
   z-index: 2;
   @supports (animation-timeline: view()) {
-    animation: dissolve linear both;
-    animation-timeline: view(block calc(var(--bar) + 12px) 0px);
-    animation-range: exit-crossing calc(100% - 48px) exit-crossing 100%;
+    &[data-near]:not([data-incognito] *) {
+      animation: dissolve linear both;
+      animation-timeline: view(block calc(var(--bar) + 12px) 0px);
+      animation-range: exit-crossing calc(100% - 48px) exit-crossing 100%;
+    }
   }
 }
 @keyframes dissolve {

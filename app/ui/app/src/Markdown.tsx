@@ -124,19 +124,70 @@ export const Markdown = memo(function Markdown({
           </p>
         }
       >
-        <ReactMarkdown
-          remarkPlugins={plugins}
-          rehypePlugins={formulas}
-          components={components}
-        >
-          {moving
-            ? apart(math(shown, true), (t) => tidy(t))
-            : apart(math(text, false), (t) => tidy(t, true))}
-        </ReactMarkdown>
+        {pieces(moving ? shown : text).map((piece, i, all) => (
+          <Piece key={i} text={piece} live={moving && i === all.length - 1} />
+        ))}
       </Guard>
     </div>
   );
 });
+
+// Piece is a part of a reply, drawn again only as it changes.
+const Piece = memo(function Piece({
+  text,
+  live,
+}: {
+  text: string;
+  live: boolean;
+}) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={plugins}
+      rehypePlugins={formulas}
+      components={components}
+    >
+      {apart(math(text, live), (t) => tidy(t, !live))}
+    </ReactMarkdown>
+  );
+});
+
+// pieces are a reply's parts, of enough characters or more: each starts with
+// a block that has nothing to do with what's before it. So while a long reply
+// streams in, only its end is drawn again. Where it's split depends only on
+// what's before, so it stays as more comes. One with a link's address set
+// apart, which can be used anywhere in it, is all one, and so is one with HTML
+// that can have empty lines in it.
+const enough = 1000;
+const whole = /^ {0,3}\[[^\]]+\]:|<(?:!--|pre|script|style|textarea)/i;
+export function pieces(text: string): string[] {
+  const out: string[] = [];
+  let from = 0;
+  let fence = "";
+  let formula = false;
+  let empty = false;
+  for (let at = 0, end; (end = text.indexOf("\n", at)) >= 0; at = end + 1) {
+    const line = text.slice(at, end);
+    // One in a list may go on with it.
+    const starts = empty && /^(?![-*+](\s|$)|\d+[.)])\S/.test(line);
+    if (starts && !fence && !formula && at - from >= enough) {
+      out.push(text.slice(from, at));
+      from = at;
+    }
+    empty = !line.trim();
+    const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1] ?? "";
+    if (fence) {
+      if (mark.startsWith(fence) && line.trim() === mark) fence = "";
+    } else if (mark) {
+      fence = mark;
+    } else if (whole.test(line)) {
+      return [text];
+    } else if (/\$\$|\\[[\]]/.test(line)) {
+      for (const [m] of line.replace(/`[^`]*`/g, "").matchAll(/\$\$|\\[[\]]/g))
+        formula = m === "$$" ? !formula : m === "\\[";
+    }
+  }
+  return [...out, text.slice(from)];
+}
 
 // useSteady is how much of a reply to show, and whether it's still
 // moving. While the reply streams in, what's shown catches up with what's

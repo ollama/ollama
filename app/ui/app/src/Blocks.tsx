@@ -274,6 +274,28 @@ export function Sent({
   );
 }
 
+// useNear marks what it's on with data-near while it's in view, or within a
+// screen of it.
+let near: IntersectionObserver | undefined;
+function useNear() {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = ref.current!;
+    const root = el.closest("[data-scroller]");
+    if (near?.root !== root)
+      near = new IntersectionObserver(
+        (seen) => {
+          for (const { target, isIntersecting } of seen)
+            target.toggleAttribute("data-near", isIntersecting);
+        },
+        { root, rootMargin: "100% 0px" },
+      );
+    near!.observe(el);
+    return () => near!.unobserve(el);
+  }, []);
+  return ref;
+}
+
 // Said is a message in the transcript. Under it, while the pointer's there,
 // are when it was, and buttons to change it and to copy it. The one last
 // changed says so there, and can be as it was. They take no room, so nothing
@@ -287,8 +309,9 @@ const Said = memo(function Said({
   chat: string;
   edited: boolean;
 }) {
+  const box = useNear();
   return (
-    <div className="dissolves group flex flex-col items-end in-[[data-incognito]]:animate-none">
+    <div ref={box} className="dissolves group flex flex-col items-end">
       <div className="max-w-[calc(100%-56px)]">
         <Sent text={b.text} files={b.files} />
       </div>
