@@ -130,6 +130,11 @@ func (t *Tokenizer) encodeTextSegments(segments []Segment) []int32 {
 		for _, part := range next {
 			if n := len(parts); n > 0 && !part.isSpecial && !parts[n-1].isSpecial {
 				parts[n-1].text += part.text
+				// NFC isn't closed under concatenation. A leading combining mark
+				// can compose with the preceding segment's last character.
+				if t.normalizeNFC && !norm.NFC.PropertiesString(part.text).BoundaryBefore() {
+					parts[n-1].text = norm.NFC.String(parts[n-1].text)
+				}
 				continue
 			}
 			parts = append(parts, part)

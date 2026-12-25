@@ -85,3 +85,29 @@ func TestEncodeSegmentsMatchesEncode(t *testing.T) {
 		})
 	}
 }
+
+func TestEncodeSegmentsNFC(t *testing.T) {
+	tok, err := LoadFromBytes([]byte(`{
+		"normalizer":{"type":"NFC"},
+		"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":false},
+		"model":{"type":"BPE","vocab":{"e":0,"Ã":1,"©":2,"Ã©":3,"Ì":4,"ģ":5},"merges":[["Ã","©"]]},
+		"added_tokens":[{"id":6,"content":"<x>","special":true}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, literal := range []bool{false, true} {
+		segments := []Segment{{Text: "e", Literal: literal}, {Text: "\u0301", Literal: !literal}}
+		if got, want := tok.EncodeSegments(segments, false), tok.Encode("é", false); !slices.Equal(got, want) {
+			t.Errorf("first literal=%v: got %v, want %v", literal, got, want)
+		}
+	}
+	// An added token or a pre-encoded span must still separate the two characters.
+	for _, sep := range []Segment{{Text: "<x>"}, {Text: "x", Tokens: []int32{6}}} {
+		segments := []Segment{{Text: "e"}, sep, {Text: "\u0301"}}
+		if got, want := tok.EncodeSegments(segments, false), []int32{0, 6, 4, 5}; !slices.Equal(got, want) {
+			t.Errorf("separator %v: got %v, want %v", sep, got, want)
+		}
+	}
+}
