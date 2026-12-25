@@ -3521,6 +3521,62 @@ func TestMemoryParsingWriterDraftModel(t *testing.T) {
 	}
 }
 
+func TestMemoryParsingDraftWithFullMainOffload(t *testing.T) {
+	const mainLog = "load_tensors: offloaded 10/10 layers to GPU\n" +
+		"load_tensors: CUDA0 model buffer size = 700 MiB\n" +
+		"sched_reserve: CUDA_Host compute buffer size = 12 MiB\n" +
+		"common_speculative_init_result: loading draft model 'draft.gguf'\n"
+	for _, tt := range []struct {
+		name, draft string
+		total, vram uint64
+	}{
+		{
+			name: "CPU draft",
+			draft: "load_tensors: offloaded 0/5 layers to GPU\n" +
+				"load_tensors: CPU_Mapped model buffer size = 300 MiB\n" +
+				"llama_kv_cache: CPU KV buffer size = 50 MiB\n",
+			total: 1050, vram: 700,
+		},
+		{
+			name: "partially offloaded draft",
+			draft: "load_tensors: offloaded 2/5 layers to GPU\n" +
+				"load_tensors: CPU model buffer size = 200 MiB\n" +
+				"load_tensors: CUDA0 model buffer size = 100 MiB\n" +
+				"draft_sched_reserve: CPU compute buffer size = 10 MiB\n",
+			total: 1010, vram: 800,
+		},
+		{
+			name: "GPU draft and projector",
+			draft: "load_tensors: offloaded 5/5 layers to GPU\n" +
+				"load_tensors: CPU_Mapped model buffer size = 30 MiB\n" +
+				"load_tensors: CUDA0 model buffer size = 300 MiB\n" +
+				"mtmd_backends: using CUDA0 backend\n" +
+				"mtmd_context: CPU compute buffer size = 8 MiB\n",
+			total: 1020, vram: 1020,
+		},
+		{
+			name: "released CPU draft with CPU projector",
+			draft: "load_tensors: offloaded 0/5 layers to GPU\n" +
+				"load_tensors: CPU model buffer size = 300 MiB\n" +
+				"mtmd_backends: using CPU backend\n" +
+				"mtmd_context: CPU compute buffer size = 80 MiB\n" +
+				"spec common_specu: no implementations specified for speculative decoding\n",
+			total: 800, vram: 700,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &llamaServerRunner{
+				status: NewStatusWriter(io.Discard),
+				launch: llamaServerLaunchConfig{mmprojMemory: 20 << 20},
+			}
+			_, _ = io.WriteString(r.newLoadWriter(), mainLog+tt.draft+"srv  server_run_i: model loaded\n")
+			if total, vram := r.MemorySize(); total != tt.total<<20 || vram != tt.vram<<20 {
+				t.Errorf("total/VRAM = %d/%d MiB, want %d/%d", total>>20, vram>>20, tt.total, tt.vram)
+			}
+		})
+	}
+}
+
 func TestMemoryParsingRetry(t *testing.T) {
 	r := &llamaServerRunner{
 		status: NewStatusWriter(io.Discard),
@@ -3542,12 +3598,13 @@ func TestMemoryParsingRetry(t *testing.T) {
 	_, _ = io.WriteString(retry, " MiB\nload_tensors: offloaded 10/10 layers to GPU\n"+
 		"load_tensors: CUDA0 model buffer size = 700 MiB\n"+
 		"sched_reserve: CUDA_Host compute buffer size = 12 MiB\n"+
-		"mtmd_backends: using CPU backend\n")
+		"mtmd_backends: using CPU backend\n"+
+		"mtmd_context: CPU compute buffer size = 80 MiB\n")
 	if r.gpuLayers != 10 || r.totalLayers != 10 {
 		t.Fatalf("after retry offloaded %d/%d layers, want 10/10", r.gpuLayers, r.totalLayers)
 	}
-	if total, vram := r.MemorySize(); total != 720<<20 || vram != 700<<20 {
-		t.Fatalf("after retry got total %d, VRAM %d MiB, want 720, 700", total>>20, vram>>20)
+	if total, vram := r.MemorySize(); total != 800<<20 || vram != 700<<20 {
+		t.Fatalf("after retry got total %d, VRAM %d MiB, want 800, 700", total>>20, vram>>20)
 	}
 }
 
@@ -3652,6 +3709,19 @@ func TestMemoryParsingPerDevice(t *testing.T) {
 		lines      []string
 		wantDevice map[string]uint64 // device name → expected MiB
 	}{
+		{
+			name: "DeepSeek V4 compressor state and MoE cache",
+			lines: []string{
+				"llama_dsv4_comp_state: CUDA0 DSV4 csa state buffer size = 100 MiB\n",
+				"sched_reserve: flash attention disabled, recreating the memory with transposed V\n",
+				"llama_kv_cache: CUDA0 KV buffer size = 64 MiB\n",
+				"llama_dsv4_comp_state: CUDA0 DSV4 csa state buffer size = 12 MiB\n",
+				"llama_dsv4_comp_state: CUDA0 DSV4 hca state buffer size = 48 MiB\n",
+				"llama_dsv4_comp_state: CUDA0 DSV4 lid state buffer size = 4 MiB\n",
+				"impl: CUDA1 MoE cache size = 256.00 MiB for 400.00 MiB of host experts, 0% of the misses on the CPU\n",
+			},
+			wantDevice: map[string]uint64{"CUDA0": 64 + 12 + 48 + 4, "CUDA1": 256},
+		},
 		{
 			name: "CUDA multi-GPU all buffer types",
 			lines: []string{

@@ -156,7 +156,7 @@ type llamaServerRunner struct {
 	memoryMu           sync.RWMutex
 	memTotal           uint64 // actual total buffer size parsed from llama-server logs (bytes)
 	memGPU             uint64 // actual GPU buffer size parsed from llama-server logs (bytes)
-	memCPUProjector    uint64 // projector weights on CPU, independent of text layer placement
+	memAuxCPU          uint64 // CPU draft and projector allocations independent of text layer placement
 	memModelFileBacked uint64 // model weight bytes whose buffers mirror the on-disk file (mmap views + direct device copies); excludes repacked copies like CPU_REPACK
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
@@ -1303,7 +1303,7 @@ func (s *llamaServerRunner) newLoadWriter() *memoryParsingWriter {
 	defer s.memoryMu.Unlock()
 
 	s.memTotal, s.memGPU = 0, 0
-	s.memCPUProjector = 0
+	s.memAuxCPU = 0
 	s.memModelFileBacked, s.memCPUMappedModel = 0, 0
 	s.totalLayers = s.launch.modelLayers
 	s.gpuLayers, s.gpuLayerOverflow = 0, 0
@@ -3030,12 +3030,12 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 }
 
 // MemorySize returns total and GPU memory usage parsed from llama-server's
-// post-load log output. A CPU projector can remain even with all text layers on GPU.
+// post-load log output. The draft and projector can run on CPU even with all text layers on GPU.
 func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	s.memoryMu.RLock()
 	memTotal := s.memTotal
 	memGPU := s.memGPU
-	memCPUProjector := s.memCPUProjector
+	memAuxCPU := s.memAuxCPU
 	memModelFileBacked := s.memModelFileBacked
 	memCPUMappedModel := s.memCPUMappedModel
 	totalLayers := s.totalLayers
@@ -3059,7 +3059,7 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 			}
 		}
 		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 {
-			total = vram + memCPUProjector
+			total = vram + memAuxCPU
 		}
 		return total, vram
 	}
@@ -3116,6 +3116,7 @@ type memoryParsingWriter struct {
 	buffers       map[memoryBufferKey]uint64
 	partial       strings.Builder
 	loadingDraft  bool
+	draftOnCPU    bool
 	sawContext    bool
 	sharedCompute bool
 }
@@ -3138,7 +3139,8 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
 var projectorBackendRegex = regexp.MustCompile(`mtmd_backends: using (\S+) backend`)
 
 // Different components (e.g. llama_context and mtmd) can own buffers of the same kind.
-var bufferSizeRegex = regexp.MustCompile(`^[^:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|h_nextn|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
+var bufferSizeRegex = regexp.MustCompile(`^[^:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+` +
+	`(layer input|rotation|h_nextn|model|KV|compute|output|RS|DSV4 (?:csa|hca|lid) state|MoE cache)(?:\s+buffer)? size\s*=\s*([\d.]+)\s*MiB`)
 
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
@@ -3196,7 +3198,7 @@ func (w *memoryParsingWriter) parseLineLocked(line string) {
 	switch {
 	case strings.Contains(line, "common_speculative_init_result: loading draft model"),
 		strings.Contains(line, "common_speculative_init_result: creating MTP draft context"):
-		w.loadingDraft, w.sharedCompute = true, false
+		w.loadingDraft, w.draftOnCPU, w.sharedCompute = true, false, false
 	case w.loadingDraft && (strings.Contains(line, "no implementations specified for speculative decoding") ||
 		strings.Contains(line, "speculative decoding not supported by this context") ||
 		strings.Contains(line, "failed to initialize speculative decoding context")):
@@ -3219,7 +3221,7 @@ func (w *memoryParsingWriter) parseLineLocked(line string) {
 			}
 		}
 		w.updateRunnerMemoryLocked()
-	case strings.Contains(line, "buffer size"):
+	case strings.Contains(line, "buffer size"), strings.Contains(line, "MoE cache size"):
 		m := bufferSizeRegex.FindStringSubmatch(line)
 		if m == nil {
 			return
@@ -3233,23 +3235,31 @@ func (w *memoryParsingWriter) parseLineLocked(line string) {
 		if m := projectorBackendRegex.FindStringSubmatch(line); m != nil {
 			w.recordBufferLocked(memoryBufferKey{backend: m[1], kind: "projector"}, r.launch.mmprojMemory)
 		}
-	case !w.loadingDraft:
-		// The draft reports free memory after the main model has loaded.
-		r.parsePlacementLocked(line)
+	default:
+		w.parsePlacementLocked(line)
 	}
 }
 
-func (s *llamaServerRunner) parsePlacementLocked(line string) {
-	if m := deviceFreeRegex.FindStringSubmatch(line); m != nil {
-		if mib, err := strconv.ParseUint(m[2], 10, 64); err == nil {
-			s.systemFreeAtLoad[m[1]] = mib * bytesPerMiB
-		}
-	}
+func (w *memoryParsingWriter) parsePlacementLocked(line string) {
+	s := w.runner
 	if m := offloadedLayersRegex.FindStringSubmatch(line); m != nil {
 		loaded, loadedErr := strconv.ParseUint(m[1], 10, 64)
 		total, totalErr := strconv.ParseUint(m[2], 10, 64)
 		if loadedErr == nil && totalErr == nil {
-			s.gpuLayers, s.totalLayers = loaded, total
+			if w.loadingDraft {
+				w.draftOnCPU = loaded < total
+			} else {
+				s.gpuLayers, s.totalLayers = loaded, total
+			}
+		}
+	}
+	// The draft reports free memory after the main model has loaded.
+	if w.loadingDraft {
+		return
+	}
+	if m := deviceFreeRegex.FindStringSubmatch(line); m != nil {
+		if mib, err := strconv.ParseUint(m[2], 10, 64); err == nil {
+			s.systemFreeAtLoad[m[1]] = mib * bytesPerMiB
 		}
 	}
 	if m := fitOverflowingLayersRegex.FindStringSubmatch(line); m != nil {
@@ -3272,6 +3282,10 @@ func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint6
 	w.sawContext = key.kind != "model"
 	if w.buffers == nil {
 		w.buffers = make(map[memoryBufferKey]uint64)
+	}
+	// DeepSeek V4 recreates its compressor states along with the KV cache.
+	if strings.HasPrefix(key.kind, "DSV4 ") {
+		key.kind = "KV"
 	}
 	switch key.kind {
 	case "model", "KV", "rotation", "RS":
@@ -3301,7 +3315,7 @@ func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint6
 }
 
 func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
-	var total, gpu, modelFileBacked, cpuMappedModel, cpuProjector uint64
+	var total, gpu, modelFileBacked, cpuMappedModel, auxCPU uint64
 	byDevice := make(map[string]uint64)
 
 	for key, buffer := range w.buffers {
@@ -3323,14 +3337,18 @@ func (w *memoryParsingWriter) updateRunnerMemoryLocked() {
 		if onGPU {
 			gpu += buffer
 			byDevice[deviceName(key.backend)] += buffer
+		} else if key.draft && w.draftOnCPU {
+			auxCPU += buffer
 		} else if key.kind == "projector" {
-			cpuProjector += buffer
+			// A GPU projector also logs a host buffer. Include CPU compute only
+			// when the projector itself runs on CPU.
+			auxCPU += buffer + w.buffers[memoryBufferKey{component: "mtmd_context", backend: key.backend, kind: "compute"}]
 		}
 	}
 
 	w.runner.memTotal = total
 	w.runner.memGPU = gpu
-	w.runner.memCPUProjector = cpuProjector
+	w.runner.memAuxCPU = auxCPU
 	w.runner.memModelFileBacked = modelFileBacked
 	w.runner.memCPUMappedModel = cpuMappedModel
 	w.runner.vramByDevice = byDevice
