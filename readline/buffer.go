@@ -351,11 +351,12 @@ func (b *Buffer) Remove() {
 					fmt.Print(CursorLeft)
 				}
 
+				// printing over the last column would leave a pending line wrap, and terminals
+				// disagree on where moving left from there ends up
 				if rLength == 2 {
-					fmt.Print(CursorLeft + "  " + CursorLeftN(2))
-				} else {
-					fmt.Print(" " + CursorLeft)
+					fmt.Print(CursorLeft)
 				}
+				fmt.Print(ClearToEOL)
 			} else if (b.DisplayPos-rLength)%b.LineWidth == 0 && hasSpace {
 				fmt.Print(CursorBOL + ClearToEOL + CursorUp + CursorBOL + CursorRightN(b.Width))
 
