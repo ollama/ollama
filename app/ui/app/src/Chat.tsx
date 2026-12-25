@@ -30,8 +30,9 @@ export function Chat() {
   // or in an incognito chat, what that means.
   const quiet = useStore(blank);
   const scroller = useRef<HTMLDivElement>(null);
-  const pad = useRef<HTMLDivElement>(null);
+  // content is the chat with room for the message box, and inner without.
   const content = useRef<HTMLDivElement>(null);
+  const inner = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLFormElement>(null);
   const follow = useRef({
     on: true,
@@ -78,18 +79,18 @@ export function Chat() {
   const stick = (fresh = false) => {
     const el = scroller.current;
     const all = content.current;
-    const room = pad.current;
+    const has = inner.current;
     const box = composer.current;
-    if (!el || !all || !room || !box) return;
+    if (!el || !all || !has || !box) return;
     const f = follow.current;
     // Room for the last reply's model and time, which take none of their own,
     // and some air above the box.
-    const foot = box.offsetHeight + 48;
+    const foot = box.offsetHeight + 64;
     const line = box.querySelector("textarea")!.offsetHeight;
     const typed = line > f.line;
-    const tall = room.offsetTop;
+    const tall = has.offsetTop + has.offsetHeight;
     // What's in it takes a moment to fit a new width.
-    if (room.offsetWidth !== f.wide) f.since = performance.now();
+    if (has.offsetWidth !== f.wide) f.since = performance.now();
     if (performance.now() - f.since < 100 || editing.current) fresh = true;
     if (fresh) f.sent = false;
     // So does the room the box had, for the message that left it.
@@ -99,7 +100,7 @@ export function Chat() {
     f.tall = fresh ? tall : Math.max(tall, Math.min(f.tall, seen));
     f.foot = foot;
     f.line = line;
-    f.wide = room.offsetWidth;
+    f.wide = has.offsetWidth;
     // It's the least the chat is tall, so as something goes, it isn't shorter
     // for even a moment, which would stop the bounce too.
     all.style.minHeight = `max(100% + 1px, ${foot + f.tall}px)`;
@@ -197,7 +198,8 @@ export function Chat() {
       mark();
     });
     fit.observe(box);
-    if (content.current) fit.observe(content.current);
+    // Not content, which stays as tall while it has room.
+    if (inner.current) fit.observe(inner.current);
     if (scroller.current) fit.observe(scroller.current);
     return () => fit.disconnect();
   }, []);
@@ -244,20 +246,21 @@ export function Chat() {
           ref={content}
           data-find
           data-beside
-          className={`mx-auto flex min-h-[calc(100%+1px)] max-w-[760px] flex-col gap-4 px-6 ${incognito ? "pt-10" : "pt-[calc(var(--bar)+28px)]"}`}
+          className={`mx-auto min-h-[calc(100%+1px)] max-w-[760px] px-6 ${incognito ? "pt-10" : "pt-[calc(var(--bar)+28px)]"}`}
         >
-          {open && blocks.length > 0 && (
-            <div
-              key={`thread:${open.chat.id}`}
-              data-thread
-              onClickCapture={opens}
-            >
-              <Thread chat={open.chat} blocks={blocks} />
-            </div>
-          )}
-          <CloudAsk />
-          <DownloadAsk />
-          <div ref={pad} className="shrink-0" />
+          <div ref={inner} className="flex flex-col gap-4">
+            {open && blocks.length > 0 && (
+              <div
+                key={`thread:${open.chat.id}`}
+                data-thread
+                onClickCapture={opens}
+              >
+                <Thread chat={open.chat} blocks={blocks} />
+              </div>
+            )}
+            <CloudAsk />
+            <DownloadAsk />
+          </div>
         </div>
       </div>
       <Composer
