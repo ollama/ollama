@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"math/rand"
 	"net"
@@ -418,29 +419,49 @@ func logThinkingOnFailure(t *testing.T) func(string) {
 	}
 }
 
-// defaultNumPredict bounds requests that do not set num_predict, so thinking loops fail instead of generating to the context limit.
 const defaultNumPredict = 8192
 
-func DoGenerate(ctx context.Context, t *testing.T, client *api.Client, genReq api.GenerateRequest, anyResp []string, initialTimeout, streamTimeout time.Duration) []int {
-	capped := false
-	if _, set := genReq.Options["num_predict"]; !set {
-		capped = true
-		if genReq.Options == nil {
-			genReq.Options = map[string]any{}
-		}
-		genReq.Options["num_predict"] = defaultNumPredict
+// Copy options so reused requests keep the implicit limit.
+func withDefaultNumPredict(options map[string]any) (map[string]any, bool) {
+	if _, set := options["num_predict"]; set {
+		return options, false
 	}
+	opts := make(map[string]any, len(options)+1)
+	maps.Copy(opts, options)
+	opts["num_predict"] = defaultNumPredict
+	return opts, true
+}
+
+func predictionLengthError(capped bool, doneReason string, evalCount int) error {
+	if !capped || doneReason != "length" {
+		return nil
+	}
+
+	count := "unknown"
+	if evalCount > 0 {
+		count = strconv.Itoa(evalCount)
+	}
+	return fmt.Errorf("done_reason %q (eval_count=%s, requested num_predict=%d)", doneReason, count, defaultNumPredict)
+}
+
+func DoGenerate(ctx context.Context, t *testing.T, client *api.Client, genReq api.GenerateRequest, anyResp []string, initialTimeout, streamTimeout time.Duration) []int {
+	var capped bool
+	genReq.Options, capped = withDefaultNumPredict(genReq.Options)
 	thinking := logThinkingOnFailure(t)
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stallTimer := time.NewTimer(initialTimeout)
+	defer stallTimer.Stop()
+
 	var buf bytes.Buffer
 	var context []int
-	var doneReason string
+	var lengthErr error
 	fn := func(response api.GenerateResponse) error {
-		// fmt.Print(".")
 		thinking(response.Thinking)
 		buf.Write([]byte(response.Response))
 		if response.Done {
-			doneReason = response.DoneReason
+			lengthErr = predictionLengthError(capped, response.DoneReason, response.EvalCount)
 		}
 		if !stallTimer.Reset(streamTimeout) {
 			return errors.New("stall was detected while streaming response, aborting")
@@ -453,19 +474,16 @@ func DoGenerate(ctx context.Context, t *testing.T, client *api.Client, genReq ap
 
 	stream := true
 	genReq.Stream = &stream
-	done := make(chan int)
-	var genErr error
+	done := make(chan error, 1)
 	go func() {
-		genErr = client.Generate(ctx, &genReq, fn)
-		done <- 0
+		done <- client.Generate(ctx, &genReq, fn)
 	}()
 
 	var response string
 	verify := func() {
-		// Verify the response contains the expected data
 		response = buf.String()
-		if capped && doneReason == "length" {
-			t.Fatalf("%s: never stopped and hit the default num_predict cap of %d tokens (done_reason %q) in %s request prompt %s", genReq.Model, defaultNumPredict, doneReason, response, genReq.Prompt)
+		if lengthErr != nil {
+			t.Fatalf("%s: %v in %s request prompt %s", genReq.Model, lengthErr, response, genReq.Prompt)
 		}
 		if !containsExpectedResponse(response, anyResp) {
 			t.Fatalf("%s: none of %v found in %s", genReq.Model, anyResp, response)
@@ -474,12 +492,14 @@ func DoGenerate(ctx context.Context, t *testing.T, client *api.Client, genReq ap
 
 	select {
 	case <-stallTimer.C:
+		cancel()
+		<-done
 		if buf.Len() == 0 {
 			t.Errorf("generate never started.  Timed out after :%s", initialTimeout.String())
 		} else {
 			t.Errorf("generate stalled.  Response so far:%s", buf.String())
 		}
-	case <-done:
+	case genErr := <-done:
 		if genErr != nil && strings.Contains(genErr.Error(), "model requires more system memory") {
 			slog.Warn("model is too large for the target test system", "model", genReq.Model, "error", genErr)
 			return context
@@ -490,9 +510,8 @@ func DoGenerate(ctx context.Context, t *testing.T, client *api.Client, genReq ap
 		verify()
 		slog.Info("test pass", "model", genReq.Model, "prompt", genReq.Prompt, "contains", anyResp, "response", response)
 	case <-ctx.Done():
-		// On slow systems, we might timeout before some models finish rambling, so check what we have so far to see
-		// if it's considered a pass - the stallTimer will detect hangs, but we want to consider slow systems a pass
-		// if they are still generating valid responses
+		<-done
+		// Slow models can still pass with a valid partial response.
 		slog.Warn("outer test context done while waiting for generate")
 		verify()
 	}
@@ -579,26 +598,24 @@ func summarizeMessages(msgs []api.Message) string {
 }
 
 func DoChat(ctx context.Context, t *testing.T, client *api.Client, req api.ChatRequest, anyResp []string, initialTimeout, streamTimeout time.Duration) *api.Message {
-	capped := false
-	if _, set := req.Options["num_predict"]; !set {
-		capped = true
-		if req.Options == nil {
-			req.Options = map[string]any{}
-		}
-		req.Options["num_predict"] = defaultNumPredict
-	}
+	var capped bool
+	req.Options, capped = withDefaultNumPredict(req.Options)
 	thinking := logThinkingOnFailure(t)
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stallTimer := time.NewTimer(initialTimeout)
+	defer stallTimer.Stop()
+
 	var buf bytes.Buffer
 	role := "assistant"
-	var doneReason string
+	var lengthErr error
 	fn := func(response api.ChatResponse) error {
-		// fmt.Print(".")
 		thinking(response.Message.Thinking)
 		role = response.Message.Role
 		buf.Write([]byte(response.Message.Content))
 		if response.Done {
-			doneReason = response.DoneReason
+			lengthErr = predictionLengthError(capped, response.DoneReason, response.EvalCount)
 		}
 		if !stallTimer.Reset(streamTimeout) {
 			return errors.New("stall was detected while streaming response, aborting")
@@ -608,19 +625,16 @@ func DoChat(ctx context.Context, t *testing.T, client *api.Client, req api.ChatR
 
 	stream := true
 	req.Stream = &stream
-	done := make(chan int)
-	var genErr error
+	done := make(chan error, 1)
 	go func() {
-		genErr = client.Chat(ctx, &req, fn)
-		done <- 0
+		done <- client.Chat(ctx, &req, fn)
 	}()
 
 	var response string
 	verify := func() {
-		// Verify the response contains the expected data
 		response = buf.String()
-		if capped && doneReason == "length" {
-			t.Fatalf("%s: never stopped and hit the default num_predict cap of %d tokens (done_reason %q) in %q -- request was:%s", req.Model, defaultNumPredict, doneReason, response, summarizeMessages(req.Messages))
+		if lengthErr != nil {
+			t.Fatalf("%s: %v in %q -- request was:%s", req.Model, lengthErr, response, summarizeMessages(req.Messages))
 		}
 		if !containsExpectedResponse(response, anyResp) {
 			t.Fatalf("%s: none of %v found in \"%s\" -- request was:%s", req.Model, anyResp, response, summarizeMessages(req.Messages))
@@ -629,12 +643,14 @@ func DoChat(ctx context.Context, t *testing.T, client *api.Client, req api.ChatR
 
 	select {
 	case <-stallTimer.C:
+		cancel()
+		<-done
 		if buf.Len() == 0 {
 			t.Errorf("generate never started.  Timed out after :%s", initialTimeout.String())
 		} else {
 			t.Errorf("generate stalled.  Response so far:%s", buf.String())
 		}
-	case <-done:
+	case genErr := <-done:
 		if genErr != nil && strings.Contains(genErr.Error(), "model requires more system memory") {
 			slog.Warn("model is too large for the target test system", "model", req.Model, "error", genErr)
 			return nil
@@ -645,9 +661,8 @@ func DoChat(ctx context.Context, t *testing.T, client *api.Client, req api.ChatR
 		verify()
 		slog.Info("test pass", "model", req.Model, "messages", summarizeMessages(req.Messages), "contains", anyResp, "response", response)
 	case <-ctx.Done():
-		// On slow systems, we might timeout before some models finish rambling, so check what we have so far to see
-		// if it's considered a pass - the stallTimer will detect hangs, but we want to consider slow systems a pass
-		// if they are still generating valid responses
+		<-done
+		// Slow models can still pass with a valid partial response.
 		slog.Warn("outer test context done while waiting for chat")
 		verify()
 	}
@@ -905,4 +920,40 @@ func getTimeouts(t *testing.T) (soft time.Duration, hard time.Duration) {
 		return time.Duration(0), time.Duration(0)
 	}
 	return -time.Since(deadline.Add(-2 * time.Minute)), -time.Since(deadline.Add(-20 * time.Second))
+}
+
+func TestDefaultNumPredict(t *testing.T) {
+	options := map[string]any{"num_ctx": 128}
+	for range 2 {
+		opts, capped := withDefaultNumPredict(options)
+		if !capped || opts["num_predict"] != defaultNumPredict || opts["num_ctx"] != 128 {
+			t.Fatalf("reused request: options=%v capped=%v", opts, capped)
+		}
+	}
+	if opts, capped := withDefaultNumPredict(nil); !capped || opts["num_predict"] != defaultNumPredict {
+		t.Fatalf("nil options: options=%v capped=%v", opts, capped)
+	}
+	options["num_predict"] = defaultNumPredict
+	if _, capped := withDefaultNumPredict(options); capped {
+		t.Fatal("explicit limit matching the default treated as implicit")
+	}
+}
+
+func TestPredictionLengthError(t *testing.T) {
+	requested := fmt.Sprintf("num_predict=%d", defaultNumPredict)
+	for count, want := range map[int]string{1280: "eval_count=1280", 0: "eval_count=unknown"} {
+		err := predictionLengthError(true, "length", count)
+		if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), requested) {
+			t.Errorf("expected %s and %s, got %v", want, requested, err)
+		}
+	}
+	if predictionLengthError(true, "length", defaultNumPredict) == nil {
+		t.Error("expected failure at the full default limit")
+	}
+	if err := predictionLengthError(false, "length", 10); err != nil {
+		t.Errorf("explicit num_predict: %v", err)
+	}
+	if err := predictionLengthError(true, "stop", 10); err != nil {
+		t.Errorf("normal stop: %v", err)
+	}
 }
