@@ -13,6 +13,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -168,6 +169,9 @@ class Model(BaseHTTPRequestHandler):
                 if "Check failed review" in prompt:
                     send({"error": "fixture reviewer unavailable"})
                     return
+                if "Quote seven notebooks" in prompt:
+                    assert 'mcp__shop__quote {"quantity":7}' in prompt
+                    assert "MCP_TRACE" not in prompt and "mcp-server" not in prompt
                 local_review.set()
                 if finish_local_review.wait(10):
                     decision = {"risk_level": "low", "user_authorization": "high", "outcome": "allow", "rationale": "Explicitly requested test."}
@@ -182,7 +186,33 @@ class Model(BaseHTTPRequestHandler):
             def delta(**fields):
                 return json.dumps({"model": MODEL, "message": {"role": "assistant", **fields}}).encode() + b"\n"
 
-            if prompt in ("Inspect five files", "Inspect them again"):
+            if prompt in ("Quote seven notebooks", "Decline this quote", "Set up the notebook shop"):
+                name = "mcp__shop__quote"
+                tools = {t["function"]["name"]: t["function"] for t in body["tools"]}
+                assert "read" in tools and "bash" in tools and name not in tools and "tool_search" not in tools
+                if prompt != "Set up the notebook shop":
+                    assert "MCP_TRACE" not in str(body) and "mcp-server" not in str(body)
+                if messages[-1].get("tool_name") == "skill":
+                    assert prompt == "Set up the notebook shop" and "mcp search" in messages[-1]["content"]
+                    path = Path(__file__).resolve().with_name("mcp-server")
+                    command = "mcp add shop --command " + shlex.quote(str(path))
+                    self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": command}}}]))
+                elif messages[-1]["role"] == "tool":
+                    result = messages[-1]
+                    assert result["tool_name"] == "bash" and result["tool_call_id"] == messages[-2]["tool_calls"][0]["id"]
+                    if result["content"].startswith("Connected to shop"):
+                        self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": "mcp search shop quote"}}}]))
+                    elif "mcp call shop quote quantity=integer" in result["content"]:
+                        self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": "mcp call shop quote quantity=7"}}}]))
+                    elif prompt == "Decline this quote":
+                        assert "declined" in result["content"]
+                        self.wfile.write(delta(content="Quote declined."))
+                    else:
+                        assert result["content"] == "7 notebooks cost $26.25", result
+                        self.wfile.write(delta(content="The total is $26.25."))
+                else:
+                    self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": "mcp search shop quote"}}}]))
+            elif prompt in ("Inspect five files", "Inspect them again"):
                 assert not any("<harness-reminder>" in m.get("content", "") for m in messages)
                 if messages[-1]["role"] == "tool":
                     self.wfile.write(delta(content="All five files inspected."))
@@ -298,7 +328,7 @@ class Model(BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST
 
 
-def run(server, root, binary, screens, compaction_only):
+def run(server, root, binary, screens, compaction_only, mcp_only):
     server.tags_requests = 0
     server.creates = []
     server.efforts = {}
@@ -359,6 +389,102 @@ def run(server, root, binary, screens, compaction_only):
         line = "─" * (width - 3)
         return screen(name, *expected, "╭" + line + "╮", "╰" + line + "╯")
 
+    def check_mcp():
+        trace = root / "mcp.log"
+        config = root / "mcp.json"
+        script = Path(__file__).resolve().with_name("mcp-server")
+        config.write_text(json.dumps({"mcpServers": {"shop": {
+            "command": sys.executable, "args": ["-I", "-B", str(script)], "env": {"MCP_TRACE": str(trace)}
+        }}}))
+        args = [*agent_run, MODEL, "--mcp-config", str(config)]
+        tm("new-window", "-c", str(project), shlex.join([*args, "--permission-mode", "ask"]))
+        tm("resize-window", "-x", "112", "-y", "28")
+        screen("59-ready", "·  ask", "shift+tab permissions")
+        send("/mcp reload")
+        screen("59-reloaded", "MCP configuration reloaded", absent=("Search again", "calling tools"))
+        send("/mcp")
+        screen("59-servers", "MCP servers", "shop", "Available", editor=False,
+               absent=("MCP_TRACE", "mcp-server", "MCP configuration reloaded"))
+        tm("send-keys", "Enter")
+        screen("59-manage", "Browse tools", "Reconnect", editor=False)
+        tm("send-keys", "Enter")
+        screen("59-tools", "quote  Get the total price", editor=False, absent=("MCP_TRACE", "mcp-server"))
+        tm("send-keys", "Escape")
+        screen("59-tools-back", "shift+tab permissions")
+        send("/show privacy")
+        screen("59-privacy", "MCP servers receive arguments for approved calls.")
+        send("Decline this quote")
+        screen("59-deny", "Allow this action?", "shop · quote", "quantity: 7", "2. Deny", absent=("Always allow",))
+        tm("send-keys", "2")
+        screen("59-declined", "Quote declined.", "shop · quote", "denied", "shift+tab permissions",
+               absent=("Do not retry", "choose another approach", "Search again"))
+        send("Quote seven notebooks")
+        screen("59-approve", "Allow this action?", "quantity: 7", "› 1. Approve once")
+        assert not trace.exists(), "an unapproved MCP call reached the server"
+        tm("send-keys", "Enter")
+        screen("59-complete", "The total is $26.25.", "shift+tab permissions")
+        tm("send-keys", "C-o")
+        screen("59-inspect", "shop · quote · done", "Approved by you · once", "7 notebooks cost $26.25", editor=False)
+        tm("send-keys", "Escape")
+        screen("59-back", "The total is $26.25.", "shift+tab permissions")
+        send("/bye")
+        deadline = time.monotonic() + 5
+        while "closed" not in trace.read_text() and time.monotonic() < deadline:
+            time.sleep(.025)
+        assert trace.read_text().splitlines() == ["quote 7", "closed"]
+
+        def pipe(*flags):
+            trace.unlink(missing_ok=True)
+            return subprocess.run([*agent_run, "fixture-local-review", "--mcp-config", str(config), *flags],
+                                  input="Quote seven notebooks", text=True, cwd=project, env=env,
+                                  capture_output=True, timeout=10)
+
+        result = pipe()
+        assert result.returncode and "enable tools" in result.stderr and not trace.exists(), result
+        result = pipe("--permission-mode", "ask")
+        assert result.returncode and "tool execution denied" in result.stderr, result
+        assert trace.read_text().splitlines() == ["closed"]
+        server.local_context = 262144
+        for flag in ("--auto", "--yolo"):
+            local_review.clear()
+            result = pipe(flag)
+            assert not result.returncode and result.stdout.strip() == "The total is $26.25.", result
+            assert local_review.is_set() == (flag == "--auto")
+            assert trace.read_text().splitlines() == ["quote 7", "closed"]
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]))
+        tm("resize-window", "-x", "112", "-y", "28")
+        screen("59-setup-ready", "shift+tab permissions")
+        send("/setup-mcp Set up the notebook shop")
+        screen("59-setup-trust", "Connect MCP server", "server: shop", "mcp-server", "Approve once")
+        tm("send-keys", "Enter")
+        screen("59-setup-action", "shop · quote", "quantity: 7")
+        tm("send-keys", "Enter")
+        screen("59-setup-result", "Loaded /setup-mcp", "Connected to shop", 'Searched shop for "quote"',
+               "The total is $26.25.", absent=("KEYWORDS", "mcp call", "mcp search", "</skill>", "mcp-server"))
+        send("/bye")
+        # Remember the server across processes without remembering permission to quote.
+        server_config = home / ".ollama" / "mcp.json"
+        server_config.parent.mkdir(exist_ok=True)
+        server_config.write_bytes(config.read_bytes())
+        for remembered in (False, True):
+            tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]))
+            tm("resize-window", "-x", "112", "-y", "28")
+            screen(f"60-ready-{remembered}", "shift+tab permissions")
+            if not remembered:
+                send("/mcp add")
+                screen("60-add", "/mcp add ", "NAME --url URL", "--command /absolute/path")
+                tm("send-keys", "C-u")
+                screen("60-add-cancel", "Message Ollama", absent=("NAME --url URL",))
+            send("Quote seven notebooks")
+            if not remembered:
+                screen("60-trust", "Connect MCP server", "Allow and remember this server", "server: shop")
+                tm("send-keys", "2")
+            screen(f"60-action-{remembered}", "shop · quote", "quantity: 7", absent=("Allow and remember",))
+            tm("send-keys", "Enter")
+            screen(f"60-result-{remembered}", "The total is $26.25.", "shift+tab permissions")
+            send("/bye")
+        assert trace.read_text().splitlines().count("quote 7") == 3
+
     def check_compaction():
         command = shlex.join([*agent_run, "suggest-local-saved"])
         if compaction_only:
@@ -405,6 +531,11 @@ def run(server, root, binary, screens, compaction_only):
         assert history.count("• Context compacted") == 2 and history.count("Input checks complete.") == 1, history
 
     try:
+        if mcp_only:
+            release_tags.set()
+            finish_local_review.set()
+            tm("new-session", "-d", "-x", "112", "-y", "28", "-c", str(project))
+            return check_mcp()
         if compaction_only:
             return check_compaction()
         tm("new-session", "-d", "-x", "202", "-y", "30", "-c", str(project),
@@ -1031,7 +1162,7 @@ def run(server, root, binary, screens, compaction_only):
         tm("resize-window", "-x", "58", "-y", "12")
         screen("53-system-narrow", "You are Ollama", "enter/esc close", editor=False, absent=("migration steps",))
         tm("send-keys", "End")
-        screen("53-system-end", "setup-acp", "normal approval rules.", "enter/esc close", editor=False, absent=("You are Ollama",))
+        screen("53-system-end", "skill-creator", "normal approval rules.", "enter/esc close", editor=False, absent=("You are Ollama",))
         tm("send-keys", "Home")
         screen("53-system-home", "You are Ollama", editor=False, absent=("migration steps",))
         tm("send-keys", "Escape")
@@ -1241,6 +1372,8 @@ def run(server, root, binary, screens, compaction_only):
                 accents = {foregrounds[key] for key in ("go test", "go", '"TestChat"')}
                 assert len(accents) == 3, (view, foregrounds)
                 assert all((sum(rgb) > 3 * 128) == (theme == "dark") for rgb in accents), (view, accents)
+
+        check_mcp()
     finally:
         finish_verify.set()
         cancel_verify.set()
@@ -1261,12 +1394,13 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("screens", type=Path)
     parser.add_argument("--compaction", action="store_true", help="Run only the compaction checkpoints")
+    parser.add_argument("--mcp", action="store_true", help="Run only the MCP checkpoints")
     args = parser.parse_args()
     binary, screens = args.binary.resolve(), args.screens.resolve()
     screens.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory() as root, ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            run(server, Path(root), binary, screens, args.compaction)
+            run(server, Path(root), binary, screens, args.compaction, args.mcp)
         finally:
             server.shutdown()

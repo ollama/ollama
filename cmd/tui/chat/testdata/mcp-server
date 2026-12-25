@@ -1,0 +1,51 @@
+#!/usr/bin/env -S python3 -IB
+"""Offline stdio MCP server for testing ollama run -x."""
+
+import json
+import os
+from pathlib import Path
+import sys
+
+if os.getenv("MCP_TRACE"):
+    assert "OLLAMA_API_KEY" not in os.environ
+
+
+def record(event):
+    if path := os.getenv("MCP_TRACE"):
+        with Path(path).open("a") as log:
+            print(event, file=log)
+
+
+def respond(request):
+    method = request["method"]
+    if method == "initialize":
+        return {"protocolVersion": "2025-11-25", "serverInfo": {"name": "stationery", "version": "1"},
+                "capabilities": {"tools": {}}}
+    if method == "tools/list":
+        return {"tools": [{"name": "quote", "description": "Get the total price for a quantity of notebooks.",
+                           "annotations": {"readOnlyHint": True},
+                           "inputSchema": {"type": "object", "required": ["quantity"],
+                                           "properties": {"quantity": {"type": "integer", "minimum": 1}}}}]}
+    if method == "tools/call" and request["params"]["name"] == "quote":
+        quantity = request["params"]["arguments"]["quantity"]
+        record(f"quote {quantity}")
+        if not isinstance(quantity, int) or quantity < 1:
+            return {"isError": True, "content": [{"type": "text", "text": "Expected a positive quantity"}]}
+        total = quantity * 375
+        return {"content": [{"type": "text", "text": f"{quantity} notebooks cost ${total // 100}.{total % 100:02}"}]}
+    return None
+
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    result = respond(request)
+    response = {"jsonrpc": "2.0", "id": request["id"]}
+    if result is None:
+        response["error"] = {"code": -32601, "message": "Method not found"}
+    else:
+        response["result"] = result
+    print(json.dumps(response), flush=True)
+
+record("closed")

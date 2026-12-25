@@ -14,8 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/agent/tools"
+	"github.com/ollama/ollama/agent/tools/mcpclient"
 	"github.com/ollama/ollama/api"
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
 	"github.com/ollama/ollama/types/model"
@@ -516,6 +519,70 @@ func TestTaskModelSwitchSaveAndClear(t *testing.T) {
 	req = <-prompts
 	if len(req.Tools) != 0 || string(req.Format) != "\"json\"" || req.Options["temperature"] != 0.3 {
 		t.Fatalf("invalid JSON-mode request: %+v", req)
+	}
+}
+
+func TestMCPManagementFeedback(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	manager, err := mcpclient.NewManager("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	s := taskSession{dir: t.TempDir(), mcpManager: manager, info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+	reply, err := executeTask(t.Context(), &s, "/mcp reload")
+	if err != nil || reply.Text != "" || reply.Action != chatui.Notice("MCP configuration reloaded") {
+		t.Fatalf("reload feedback: %q, %v, %v", reply.Text, reply.Action, err)
+	}
+	for _, command := range []string{"/mcp reload extra", "/mcp add shop", "/mcp remove"} {
+		_, err := executeTask(t.Context(), &s, command)
+		if err == nil || strings.Contains(err.Error(), "mcp search") || strings.Contains(err.Error(), "setup-mcp") {
+			t.Errorf("%s: %v", command, err)
+		}
+	}
+}
+
+func TestTaskMCPTools(t *testing.T) {
+	s := taskSession{dir: t.TempDir(), info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+	if s.commands().Resolve("/mcp") != nil || strings.Contains(s.privacy(), "MCP") {
+		t.Fatal("MCP is visible without configuration")
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "shop", Version: "1"}, nil)
+	server.AddTool(&mcp.Tool{
+		Name: "read", Description: "Read\n\x1b[31mstock\x1b[0m", InputSchema: map[string]string{"type": "object"},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		t.Error("inspecting MCP tools executed one")
+		return nil, nil
+	})
+	client, transport := mcp.NewInMemoryTransports()
+	session, err := server.Connect(t.Context(), transport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	s.mcp, err = mcpclient.Open(t.Context(), []mcpclient.Server{{Name: "shop", Transport: client}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.mcp.Close()
+	const name = "mcp__shop__read"
+	for _, enabled := range []bool{true, false, true} {
+		if s.enabled() != enabled {
+			if _, err := executeTask(t.Context(), &s, "/tools"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		list, err := executeTask(t.Context(), &s, "/mcp")
+		if err != nil || !strings.HasSuffix(list.Text, name+"  Read stock") || strings.Contains(list.Text, "Tools are off") == enabled {
+			t.Fatalf("tool list: %q, %v", list.Text, err)
+		}
+		core, opts := s.core()
+		if slices.Contains(core.Tools.Names(), name) != enabled || slices.Contains(core.Tools.Names(), "read") != enabled ||
+			strings.Contains(opts.SystemPrompt, name) != enabled || strings.Contains(s.privacy(), "MCP") != enabled {
+			t.Fatalf("enabled=%v tools=%v privacy=%s", enabled, core.Tools.Names(), s.privacy())
+		}
 	}
 }
 

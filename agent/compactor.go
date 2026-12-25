@@ -36,7 +36,7 @@ const (
 
 	maxCompactionSummaryRunes = 16 * 1024
 
-	compactionSystemPrompt = "Summarize the archived part of an Ollama agent conversation. Preserve user goals, decisions, files, commands, tool results, and unresolved tasks needed to continue. Omit private reasoning and return only the summary."
+	compactionSystemPrompt = "Summarize the archived part of an Ollama agent conversation. Preserve user goals, decisions, files, commands, tool results, and unresolved tasks needed to continue. Be concise. Describe completed work and the next action in plain text. Do not copy the transcript, tool schemas, skill instructions or private reasoning. Return only the summary."
 )
 
 type Compactor interface {
@@ -92,6 +92,7 @@ type CompactionResult struct {
 }
 
 type SimpleCompactor struct {
+	Skills  *SkillCatalog
 	Client  ChatClient
 	Options CompactionOptions
 }
@@ -117,6 +118,7 @@ func (c *SimpleCompactor) MaybeCompact(ctx context.Context, req CompactionReques
 		return result, nil
 	}
 
+	hint := c.Skills.continuation(archive, suffix, previousSummary)
 	var chopped bool
 	if limit := c.chopHistoryTokens(); limit >= 0 && estimateMessagesTokens(req.Messages) > limit {
 		archive, chopped = chopArchiveToolExchanges(archive)
@@ -154,14 +156,18 @@ func (c *SimpleCompactor) MaybeCompact(ctx context.Context, req CompactionReques
 			}
 		}
 	}
-	compacted = append(compacted, CompactionSummaryMessages(summary, req.ContinueTask)...)
+	contextSummary := summary
+	if hint != "" && !strings.Contains(summary, hint) {
+		contextSummary += "\n\n" + hint
+	}
+	compacted = append(compacted, CompactionSummaryMessages(contextSummary, req.ContinueTask)...)
 	compacted = append(compacted, suffix...)
 	window := req.Budget.ContextWindow()
 	if window <= 0 {
 		window = c.ContextWindowTokens(req.Options)
 	}
 	before, after := req.Budget.Estimate(req.Messages), req.Budget.Estimate(compacted)
-	if after >= window || after >= before {
+	if after >= window || after >= before || hint != "" && before-after < 64 {
 		result.Reason = "compaction did not free enough context"
 		return result, nil
 	}

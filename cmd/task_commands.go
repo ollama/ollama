@@ -31,6 +31,9 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 	}
 	var skill string
 	switch command := in.Command.(type) {
+	case chatui.InteractiveWork:
+		reply.Result, err = command(ctx, human)
+		return reply, err
 	case chatui.Work:
 		reply.Result, err = command.Run(ctx)
 		return reply, err
@@ -105,6 +108,21 @@ func (t *taskSession) setThinkingEffort(arg string) error {
 		}
 	}
 	return setInteractiveThinking(&t.opts, "think", arg)
+}
+
+func (t *taskSession) mcpList() string {
+	if len(t.mcp.Tools) == 0 {
+		return "No MCP tools available"
+	}
+	var lines []string
+	if !t.enabled() {
+		lines = append(lines, "Tools are off")
+	}
+	for _, tool := range t.mcp.Tools {
+		desc := strings.Join(strings.Fields(tui.TerminalText(ansi.Strip(tool.Description()))), " ")
+		lines = append(lines, strings.TrimSpace(tool.Name()+"  "+ansi.Truncate(desc, 80, "…")))
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (t *taskSession) commandTools(_ context.Context, _, arg string) (reply chatui.Result, err error) {

@@ -15,6 +15,9 @@ func (a *acpServer) commands(s *acpSession) {
 		{"name": "compact", "description": "Summarize older messages"},
 		{"name": "system", "description": "Show the active system prompt"},
 	}
+	if s.task.mcp != nil {
+		commands = append(commands, acpObject{"name": "mcp", "description": "List MCP tools"})
+	}
 	if s.task.enabled() {
 		commands = append(commands, acpObject{"name": "skills", "description": "List available skills"})
 		for _, skill := range s.task.skills.List() {
@@ -55,8 +58,11 @@ func (t *acpTurn) command(ctx context.Context, text string, core *agent.Session,
 	task := &t.session.task
 	fields := strings.Fields(text)
 	cmd := fields[0]
+	if cmd == "/mcp" && task.mcp == nil {
+		return false, nil
+	}
 	switch cmd {
-	case "/clear", "/compact", "/system", "/skills":
+	case "/clear", "/compact", "/system", "/skills", "/mcp":
 		if len(fields) > 1 {
 			return true, t.message("Use " + cmd + " without arguments.")
 		}
@@ -64,6 +70,8 @@ func (t *acpTurn) command(ctx context.Context, text string, core *agent.Session,
 		return false, nil
 	}
 	switch cmd {
+	case "/mcp":
+		return true, t.message(task.mcpList())
 	case "/clear":
 		_, _ = task.commandClear(ctx, cmd, "")
 		if err := t.usage(0); err != nil {

@@ -1010,8 +1010,8 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	}
 	tools := opts.Format == "" && agent.SupportsTasks(info.Capabilities)
 	if taskFlag != "" && !(agentChat && tools) {
-		if taskFlag == "x-auto-verify" && mode == "off" && tools {
-			return errors.New("enable tools with --permission-mode, --auto or --yolo to use --x-auto-verify for a one-shot run")
+		if (taskFlag == "x-auto-verify" || taskFlag == "mcp-config") && mode == "off" && tools {
+			return fmt.Errorf("enable tools with --permission-mode, --auto or --yolo to use --%s for a one-shot run", taskFlag)
 		}
 		if taskFlag == "review-model" && mode == "off" && tools {
 			return errors.New("use --auto with --review-model for a one-shot run")

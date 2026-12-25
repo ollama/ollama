@@ -855,6 +855,9 @@ class Checks(unittest.TestCase):
         c = self.launch(servers=[{"name": "demo", "command": sys.executable,
                                  "args": [str(Path(__file__).resolve()), "--stub"],
                                  "env": [{"name": "SECRET", "value": "only-for-mcp"}]}])
+        self.assertIn("mcp__demo__label  Label a note.", str(self.turn("/mcp")))
+        self.assertIn("mcp", c.commands[self.sid])
+        self.assertFalse(any(p == "/api/chat" for p, _ in server.requests))
         self.turn("mcp", "reject")
         self.assertFalse((self.project / "label").exists())
         events = self.turn("mcp", "allow")

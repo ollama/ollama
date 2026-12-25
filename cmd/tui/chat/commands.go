@@ -89,6 +89,10 @@ type Work struct {
 	BeforeStart ReplyAction
 }
 
+type InteractiveWork func(context.Context, agent.ApprovalPrompter) (Result, error)
+
+func (InteractiveWork) invocation() {}
+
 // Skills enter the normal model turn with its event sink and approval prompter.
 type Skill struct{ Name, Prompt string }
 

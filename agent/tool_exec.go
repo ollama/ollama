@@ -15,7 +15,12 @@ const (
 	toolSkippedBatchDenied = "Tool execution skipped because another tool call in this batch was denied."
 )
 
+// CommandResolver may bind a shell request to a session action before approval.
+// A nil tool and nil error leave the original shell command untouched.
+type CommandResolver func(command string) (Tool, map[string]any, error)
+
 type toolCallPlan struct {
+	err      error
 	call     api.ToolCall
 	tool     Tool // nil when the model named an unknown tool
 	toolName string
@@ -97,7 +102,7 @@ func (s *Session) newToolBatch(runID string, opts RunOptions, budget PromptBudge
 }
 
 func (b *toolBatch) settle(ctx context.Context, plan toolCallPlan, out toolSettlement) error {
-	msg := b.budget.FitToolResult(plan.toolName, plan.call.ID, out.content, b.baseTokens, CeilingThreshold)
+	msg := b.budget.FitToolResult(plan.call.Function.Name, plan.call.ID, out.content, b.baseTokens, CeilingThreshold)
 	msg.Images = out.images
 	if err := b.session.emitIgnoringCanceled(ctx, b.meta.event(&ToolFinished{
 		ToolStatus: out.status,
@@ -113,7 +118,7 @@ func (b *toolBatch) settle(ctx context.Context, plan toolCallPlan, out toolSettl
 	b.result.messages = append(b.result.messages, msg)
 	b.baseTokens += estimateMessagesTokens([]api.Message{msg})
 	if toolOutputFullyOmitted(msg.Content) {
-		b.result.overflows = append(b.result.overflows, toolOutputOverflow{toolName: plan.toolName, toolCallID: plan.call.ID, content: out.content})
+		b.result.overflows = append(b.result.overflows, toolOutputOverflow{toolName: plan.call.Function.Name, toolCallID: plan.call.ID, content: out.content})
 	}
 	return nil
 }
@@ -139,6 +144,15 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 	}
 	for i, call := range calls {
 		plan := s.planToolCall(call, workingDir)
+		if s.ResolveCommand != nil && plan.tool != nil && (plan.toolName == "bash" || plan.toolName == "powershell") {
+			command, _ := plan.args["command"].(string)
+			tool, args, err := s.ResolveCommand(command)
+			if err != nil {
+				plan.tool, plan.err = nil, err
+			} else if tool != nil {
+				plan.tool, plan.toolName, plan.args = tool, tool.Name(), args
+			}
+		}
 		plans = append(plans, plan)
 		_, wasDenied := denied[toolArgsKey(plan.toolName, plan.args)]
 		if wasDenied || plan.tool == nil || !plan.tool.RequiresApproval(plan.args, workingDir) {
@@ -217,6 +231,9 @@ func (b *toolBatch) deny(ctx context.Context, plans []toolCallPlan, prompted []b
 
 func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[string]string) error {
 	s := b.session
+	if plan.err != nil {
+		return b.settle(ctx, plan, toolFailed(plan.err, ""))
+	}
 	if plan.tool == nil {
 		return b.settle(ctx, plan, toolUnknown(plan.toolName))
 	}
@@ -234,7 +251,7 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 		return err
 	}
 	b.result.executed++
-	result, err := s.Tools.Execute(ctx, ToolContext{
+	result, err := plan.tool.Execute(ctx, ToolContext{
 		WorkingDir:     plan.workingDir,
 		SupportsImages: s.SupportsImages,
 		ToolCallID:     plan.call.ID,
@@ -242,7 +259,7 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 		Output: func(chunk string) {
 			_ = s.emit(b.meta.event(&ToolOutput{ToolCallID: plan.call.ID, ToolName: plan.toolName, Content: chunk}))
 		},
-	}, plan.call)
+	}, plan.args)
 	if err != nil {
 		return b.settle(ctx, plan, toolFailed(err, result.Content))
 	}

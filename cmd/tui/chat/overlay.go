@@ -133,7 +133,7 @@ func (m *chatModel) permissionKey(k tea.KeyMsg) bool {
 	o, s := &m.overlay, m.state
 	var decision *agent.Approval
 	if k.Type == tea.KeyShiftTab && s.Permissions != nil && !k.Paste {
-		if o.approval != nil && len(approvalScopes(o.approval.req)) == 0 {
+		if o.approval != nil && (len(approvalScopes(o.approval.req)) == 0 || strings.HasPrefix(o.approval.req.Calls[0].ApprovalScope, "mcp-trust\x00")) {
 			return false
 		}
 		if m.cyclePermissions() == agent.ApprovalModeFull && o.approval != nil {
@@ -150,6 +150,9 @@ func (m *chatModel) permissionKey(k tea.KeyMsg) bool {
 		label = "Denied by you"
 	} else if _, scoped := decision.Decision.(agent.ApproveScopes); scoped {
 		label = "Approved by you · session"
+		if strings.HasPrefix(o.approval.req.Calls[0].ApprovalScope, "mcp-trust\x00") {
+			label = "Server trusted by you"
+		}
 	} else if k.Type == tea.KeyShiftTab {
 		label = "Approved by you · full"
 	}
@@ -220,4 +223,23 @@ func (m *textPage) render(l layout) string {
 	}
 	lines = append(lines, footer)
 	return renderFrameLines(lines, width, height)
+}
+
+// Draft inserts a command for editing without executing it.
+type Draft struct{ Text, Hint string }
+
+func (d Draft) apply(m *chatModel) tea.Cmd {
+	if len(m.composer.input) > 0 {
+		return Notice(d.Text).apply(m)
+	}
+	m.composer.insertInputRunes([]rune(d.Text))
+	return Notice(d.Hint).apply(m)
+}
+
+type ToolList struct{ Title, Text string }
+
+func (p ToolList) apply(m *chatModel) tea.Cmd {
+	return m.openPage(p.Title, "MCP tools", func(width int) []string {
+		return strings.Split(ansi.Hardwrap(tui.TerminalText(p.Text), width, true), "\n")
+	})
 }
