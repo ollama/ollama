@@ -286,7 +286,7 @@ func TestGlimmerParserValues(t *testing.T) {
 // A call's cost must not grow with the square of its length.
 func TestGlimmerParserLongCall(t *testing.T) {
 	tools := glimmerTools(t, glimmerEdit)
-	for _, line := range []string{"if a < b {\n", "<|eom|>\n", glimmerBlock("read", "path", "a") + glimmerNext + " to=user<|message|>Hi\n", "</atem:parameter>\n"} {
+	for _, line := range []string{"if a < b {\n", "<|eom|>\n", glimmerBlock("read", "path", "a") + glimmerNext + " to=user<|message|>Hi\n", "</atem:parameter>\n", "<|eom|>" + strings.Repeat(" ", 1<<19)} {
 		text := strings.Repeat(line, 1<<20/len(line))
 		input := glimmerCall("edit", "old", text)
 		var chunks []string
@@ -295,10 +295,10 @@ func TestGlimmerParserLongCall(t *testing.T) {
 		}
 		start := time.Now()
 		if got := parseGlimmer(tools, nil, append(chunks, input)...); len(got.calls) != 1 || got.calls[0] != glimmerJSON("edit", "old", text) {
-			t.Errorf("%q: wrong call, error %q", line, got.err)
+			t.Errorf("%.40q: wrong call, error %q", line, got.err)
 		}
 		if d := time.Since(start); d > 5*time.Second {
-			t.Errorf("%q: took %v", line, d)
+			t.Errorf("%.40q: took %v", line, d)
 		}
 	}
 }
