@@ -165,6 +165,7 @@ func TestGemma4ToolGrammar(t *testing.T) {
 		`<|tool_call>call:record  card{"a:b":"say \"hi\" \u2603","":"<tool_call|>",x:["true",null]}<tool_call|><eos>`,
 		`<|tool_call>call<|tool_call>call:record{"a\"b":"c\\d"}<tool_call|><eos>`,
 		`<é<|tool_call>call:数量{é:"☃",rows:[1,{数量:true}]}<tool_call|><eos>`,
+		`<|tool_call>call:f{a:[{},{b:[[],{c:1]},{d:2,e:3],g:null}<tool_call|><eos>`, // "]" closing open objects
 	}
 	// Each ends at the first token the grammar must refuse.
 	rejected := []string{
@@ -184,6 +185,7 @@ func TestGemma4ToolGrammar(t *testing.T) {
 		"<|tool_call>call:f{a: ",                                    // space after a key
 		"<|tool_call>call:f{a:1,}",                                  // trailing comma
 		"<|tool_call>call:f{rows:[1,]",                              // nested trailing comma
+		"<|tool_call>call:f{rows:[{a:1,]",                           // trailing comma in an open object
 		"<|tool_call>call:f{a:\"a\n",                                // unescaped newline
 		"<|tool_call>call:f\t",                                      // control character in name
 		"<|tool_call>call:f{}<eos>",                                 // missing close tag
@@ -198,6 +200,29 @@ func TestGemma4ToolGrammar(t *testing.T) {
 	for _, s := range rejected {
 		checkGemma4Grammar(t, req, s, false)
 	}
+}
+
+// gemma4:12b left out the "}" before "]" in this edit. The grammar has to let it
+// through: blocked there, the model fills the list with junk or never ends it.
+func TestGemma4ToolGrammarUnclosedEdit(t *testing.T) {
+	const oldText = "func greet(w io.Writer, name string) error {\n\t_, err := fmt.Fprintf(w, \"Helo, %s!\\n\", name)\n\treturn err\n}"
+	newText := strings.Replace(oldText, "Helo", "Hello", 1)
+	raw := `<|tool_call>call:edit{edits:[{newText:<|"|>` + newText + `<|"|>,oldText:<|"|>` + oldText + `<|"|>],path:<|"|>greet.go<|"|>}<tool_call|>`
+
+	p := parsers.ParserForName("gemma4").(*parsers.Gemma4Parser)
+	p.Init(api.Tools{{Type: "function", Function: api.ToolFunction{Name: "edit"}}}, nil, nil)
+	var req llm.CompletionRequest
+	req.Grammar, req.GrammarPrefix = p.ToolCallGrammar("", true)
+
+	_, _, calls, err := p.Add(raw, true)
+	if err != nil || len(calls) != 1 {
+		t.Fatalf("calls %v, error %v", calls, err)
+	}
+	want := map[string]any{"edits": []any{map[string]any{"newText": newText, "oldText": oldText}}, "path": "greet.go"}
+	if diff := cmp.Diff(want, calls[0].Function.Arguments.ToMap()); diff != "" {
+		t.Errorf("arguments (-want +got):\n%s", diff)
+	}
+	checkGemma4Grammar(t, req, raw+"<eos>", true)
 }
 
 func TestGemma4ToolGrammarReuse(t *testing.T) {

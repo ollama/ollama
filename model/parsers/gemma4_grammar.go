@@ -60,11 +60,19 @@ const (
 // tN, cN and sN track prefixes of the tool opener, channel opener and
 // string delimiter. Keep mismatches directly tail recursive so the previous
 // state can be discarded.
+//
+// A list's "]" may also close an object the model left open. gemma4:12b often
+// drops that "}" after code that ends in one, and the parser puts it back.
+// Keep the list rules unambiguous, or llama.cpp's stacks multiply with nesting.
 const gemma4ToolCallRules = `call ::= "<|tool_call>call:" ` + gemma4Name + ` object "<tool_call|>"
 object ::= "{" (key value ("," key value)*)? "}"
-array ::= "[" (value ("," value)*)? "]"
+array ::= "[" "]" | "[" item
+item ::= "{" "}" more | "{" key value fields | non-object more
+fields ::= "," key value fields | "}" more | "]"
+more ::= "," item | "]"
 key ::= json-string ":" | ` + gemma4KeyChar + ` ([^:,{}<>"\\\x5B\x5D\x00-\x1F]* ` + gemma4KeyChar + `)? ":"
-value ::= string | json-string | number | object | array | "true" | "false" | "null"
+value ::= object | non-object
+non-object ::= string | json-string | number | array | "true" | "false" | "null"
 number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
 json-string ::= "\"" json-text
 json-text ::= [^"\\\x00-\x1f] json-text | "\\" ["\\/bfnrt] json-text | "\\u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] json-text | "\""
