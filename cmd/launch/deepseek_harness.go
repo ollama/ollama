@@ -142,19 +142,20 @@ func ensureDeepSeekHarnessInstalled() (string, error) {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		if _, npxErr := deepSeekHarnessLookPath("npx"); npxErr != nil {
-			return "", fmt.Errorf("failed to install deepseek harness: %w", err)
+	installErr := cmd.Run()
+	if installErr == nil {
+		if path, err := deepSeekHarnessLookPath("dsh"); err == nil {
+			fmt.Fprintf(os.Stderr, "%sDeepSeek Harness installed successfully%s\n\n", ansiGreen, ansiReset)
+			return path, nil
 		}
+	}
+	if _, err := deepSeekHarnessLookPath("npx"); err == nil {
 		return "", nil
 	}
-
-	path, err := deepSeekHarnessLookPath("dsh")
-	if err != nil {
-		return "", fmt.Errorf("deepseek harness was installed but dsh was not found on PATH\n\nYou may need to restart your shell")
+	if installErr != nil {
+		return "", fmt.Errorf("failed to install deepseek harness: %w", installErr)
 	}
-	fmt.Fprintf(os.Stderr, "%sDeepSeek Harness installed successfully%s\n\n", ansiGreen, ansiReset)
-	return path, nil
+	return "", fmt.Errorf("deepseek harness was installed but dsh was not found on PATH\n\nYou may need to restart your shell")
 }
 
 func deepSeekHarnessExecutableCommand(bin string, args []string) (*exec.Cmd, error) {
