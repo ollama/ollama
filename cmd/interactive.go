@@ -39,6 +39,36 @@ func thinkingValuesLabel(thinking *model.Thinking) string {
 	return strings.Join(values, ", ")
 }
 
+// enabledThinkingValue is the value a bare /set think requests. The model's
+// default is used when it turns thinking on; a model that does not think by
+// default gets true, or its first advertised level when true is not offered.
+func enabledThinkingValue(thinking *model.Thinking) any {
+	if !thinking.Valid() {
+		return true
+	}
+	enables := func(value any) bool {
+		switch v := value.(type) {
+		case bool:
+			return v
+		case string:
+			return !slices.Contains(thinking.Disabled, v)
+		}
+		return false
+	}
+	if enables(thinking.Default) {
+		return thinking.Default
+	}
+	if thinking.Supports(true) {
+		return true
+	}
+	for _, value := range thinking.Values {
+		if enables(value) {
+			return value
+		}
+	}
+	return true
+}
+
 func writeSetUsage(w io.Writer, thinking *model.Thinking, noThinking bool) {
 	fmt.Fprintln(w, "Available Commands:")
 	fmt.Fprintln(w, "  /set parameter ...     Set a parameter")
@@ -53,7 +83,7 @@ func writeSetUsage(w io.Writer, thinking *model.Thinking, noThinking bool) {
 	fmt.Fprintln(w, "  /set quiet             Disable LLM stats")
 	if !noThinking {
 		if thinking.Valid() {
-			fmt.Fprintf(w, "  /set think             Enable thinking (default: %v)\n", thinking.Default)
+			fmt.Fprintf(w, "  /set think             Enable thinking (default: %v)\n", enabledThinkingValue(thinking))
 			fmt.Fprintf(w, "  /set think <value>     Set thinking mode (%s)\n", thinkingValuesLabel(thinking))
 		} else {
 			fmt.Fprintln(w, "  /set think             Enable thinking")
@@ -72,11 +102,7 @@ func setInteractiveThinking(opts *runOptions, command, raw string) error {
 	case command == "nothink" || raw == "false":
 		value = false
 	case raw == "":
-		if opts.ThinkingControls.Valid() {
-			value = opts.ThinkingControls.Default
-		} else {
-			value = true
-		}
+		value = enabledThinkingValue(opts.ThinkingControls)
 	case raw == "true":
 		value = true
 	default:
@@ -463,7 +489,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 					} else if maybeLevel != "" {
 						fmt.Printf("Set 'think' mode to '%s'.\n", maybeLevel)
 					} else if opts.ThinkingControls.Valid() {
-						fmt.Printf("Set 'think' mode (default '%v').\n", opts.ThinkingControls.Default)
+						fmt.Printf("Set 'think' mode (default '%v').\n", opts.Think.Value)
 					} else {
 						fmt.Println("Set 'think' mode.")
 					}
