@@ -47,23 +47,26 @@ type pageMessage struct {
 	Args json.RawMessage `json:"args,omitempty"`
 }
 
-// show is the page to show for one of the app's paths, as the menus and
-// ollama:// links name them.
-func show(path string) string {
-	switch strings.TrimSuffix(path, "/") {
+// show has the page show one of the app's paths, as the menus and ollama://
+// links name them. "/" leaves it as it is.
+func show(path string) {
+	if page == nil {
+		return
+	}
+	switch path {
 	case "/settings":
-		return "settings"
-	case "/connect", "/apps":
-		return "apps"
+		page.Show("settings")
+	case "/connect":
+		page.Show("apps")
 	case "/c/new":
-		return "new"
+		page.Show("new")
 	case "/c/incognito":
-		return "incognito"
+		page.Show("incognito")
+	default:
+		if id, ok := strings.CutPrefix(path, "/c/"); ok {
+			page.Show("chat/" + id)
+		}
 	}
-	if id, ok := strings.CutPrefix(path, "/c/"); ok {
-		return "chat/" + id
-	}
-	return "chat"
 }
 
 // pickFiles asks the person to choose files.

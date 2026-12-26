@@ -344,7 +344,8 @@ static NSImage *ollamaApplicationIcon(void) {
         if (hidden || startHidden) {
             darwinStartHiddenTasks();
         } else {
-            // The chat, where onboarding happens too the first time.
+            // A new chat, where onboarding happens too the first time, or
+            // what an ollama:// link asked for.
             StartUI("/");
         }
     });

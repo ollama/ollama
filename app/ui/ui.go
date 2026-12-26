@@ -669,8 +669,8 @@ func (s *Server) state(ctx context.Context) State {
 	}
 }
 
-// Show asks the page to show a page: chat, a chat by its ID as in chat/ID,
-// new, incognito, settings or apps.
+// Show asks the page to show a page: a chat by its ID as in chat/ID, new,
+// incognito, settings or apps.
 func (s *Server) Show(page string) {
 	s.mu.Lock()
 	s.page = page

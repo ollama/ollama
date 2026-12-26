@@ -28,11 +28,10 @@ func init() {
 // pageFiles are the page's built files.
 var pageFiles = ui.Page()
 
-// openUI shows the window at one of the app's paths, such as /settings.
+// openUI shows the window at one of the app's paths, such as /settings, or
+// as it is with "/".
 func openUI(p string) {
-	if page != nil {
-		page.Show(show(p))
-	}
+	show(p)
 	var dev *C.char
 	if devMode {
 		dev = C.CString("http://localhost:5173/")
