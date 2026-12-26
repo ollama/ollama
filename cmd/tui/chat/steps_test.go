@@ -125,11 +125,19 @@ func TestWaitingIsAStep(t *testing.T) {
 			t.Fatalf("%s: got\n%s\nwant\n%s", when, got, want)
 		}
 	}
+	wait := func(d time.Duration) {
+		live.since, live.doingSince = live.since.Add(-d), live.doingSince.Add(-d)
+		m.wait()
+	}
 	m.Update(api.ChatRequest{})
-	see("at once", "Working.")
+	m.wait()
+	see("at once", "")
+	wait(time.Second)
+	see("after a second", "Working...   1s")
 	emit(&agent.ThinkingDelta{Thinking: "Hm."})
-	see("thinking", "Thinking.")
-	live.since = time.Now().Add(-4 * time.Second)
+	m.wait()
+	see("a moment later", "Working...   1s")
+	wait(3 * time.Second)
 	m.transcript.tally.shown = 40
 	see("after a while", "Thinking..    4s   40 tokens")
 	for _, id := range []string{"a", "b", "c", "d"} {
@@ -141,31 +149,32 @@ func TestWaitingIsAStep(t *testing.T) {
 		emit(&agent.ToolFinished{ToolCallID: id, ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: args})
 		m.Update(api.ChatRequest{})
 		if id == "b" {
-			see("after it", "Ran go test ./a\nRan go test ./b\nWorking.")
+			see("after it", "Ran go test ./a\nRan go test ./b\nThinking.")
 		}
 	}
-	see("many steps", "Ran 2 commands\nRan go test ./c\nRan go test ./d\nWorking.")
+	see("many steps", "Ran 2 commands\nRan go test ./c\nRan go test ./d\nThinking.")
 	emit(&agent.MessageDelta{Content: "Hello"})
 	see("words", "Hello")
-	live.since = time.Now().Add(-2 * time.Second)
+	wait(2 * time.Second)
 	see("a pause", "Hello\n\nWorking...   2s")
 }
 
 func TestSaysWhenTheModelLoads(t *testing.T) {
-	m := chatModel{layout: newLayout(80, 30), turn: testTurn(t)}
+	m := chatModel{turn: testTurn(t)}
 	m.state.Model = "qwen4"
 	check := func(want string) {
 		t.Helper()
-		if view := ansi.Strip(m.View()); !strings.Contains(view, want) {
-			t.Fatalf("want %q:\n%s", want, view)
+		m.wait()
+		if got := m.transcript.live.doing; got != want {
+			t.Fatalf("got %q, want %q", got, want)
 		}
 	}
 	m.Update(api.ChatRequest{})
-	check("Loading qwen4.")
+	check("Loading qwen4")
 	m.Update(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "Hm."}})
-	check("Thinking.")
+	check("Thinking")
 	m.Update(api.ChatRequest{})
-	check("Working.")
+	check("Working")
 	m.state.Model, m.state.Loaded = "gemma3", true
-	check("Working.")
+	check("Working")
 }

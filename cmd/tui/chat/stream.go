@@ -48,6 +48,9 @@ type liveResponse struct {
 	verifying        bool
 	status, output   string
 	running          *chatEntry // the step in progress
+	word             string     // what a wait is called on screen
+	doing            string     // what the model is doing
+	doingSince       time.Time
 	thinking, answer string
 	printed          int       // how much of answer is in the scrollback
 	since            time.Time // the last words, or when the model was asked
@@ -290,7 +293,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		}
 		m.live.answer += data.Content
 		if strings.TrimSpace(data.Content) != "" {
-			m.live.since = time.Now()
+			m.live.since, m.live.word = time.Now(), ""
 		}
 		m.tally.runes += utf8.RuneCountInString(data.Content)
 		return tea.Sequence(print, m.commit(s), m.reflow(s, l))

@@ -408,32 +408,50 @@ func keys(width int, pairs ...string) string {
 // step is what's happening now, as the last row of the steps: a command, or the
 // model when no words are coming.
 func (m *chatModel) step() *chatEntry {
-	live, doing := &m.transcript.live, "Working"
-	if live.status == "Thinking…" {
-		doing = "Thinking"
-	} else if !m.state.Loaded && m.answered != m.state.Model {
-		doing = "Loading " + tui.TerminalText(m.state.Model)
+	live := &m.transcript.live
+	now, word := chatEntry{role: "tool", status: agent.ToolStatusRunning}, live.word
+	if strings.HasPrefix(live.status, "Compacting") {
+		word = "Compacting"
 	}
-	now := chatEntry{role: "tool", label: doing, status: agent.ToolStatusRunning, started: live.since, tokens: m.transcript.tally.shown}
 	switch {
 	case m.turn.ctx.Err() != nil:
-		return &chatEntry{role: "tool", label: "Stopping", status: agent.ToolStatusRunning}
+		now.label = "Stopping"
 	case m.asking != nil:
-		return &chatEntry{role: "tool", label: "Waiting to ask you something", status: agent.ToolStatusRunning}
+		now.label = "Waiting to ask you something"
 	case strings.HasPrefix(live.status, "Retrying"):
-		return &chatEntry{role: "tool", label: strings.TrimSuffix(live.status, "…"), status: agent.ToolStatusRunning}
+		now.label = strings.TrimSuffix(live.status, "…")
 	case live.running != nil:
 		now = *live.running
-	case strings.HasPrefix(live.status, "Compacting"):
-		now.label, now.tokens = "Compacting", 0
-	case (live.speaking || live.printed > 0) && time.Since(live.since) < time.Second:
+		now.took = time.Since(now.started)
+	case word == "":
 		return nil
-	}
-	now.took = time.Since(now.started)
-	if now.label != "" {
-		now.label += fmt.Sprintf("%-3s", "..."[:1+now.took/(400*time.Millisecond)%3])
+	default:
+		now.took, now.tokens = time.Since(live.since), m.transcript.tally.shown
+		now.label = word + fmt.Sprintf("%-3s", "..."[:1+now.took/(400*time.Millisecond)%3])
 	}
 	return &now
+}
+
+// wait picks the word for a wait. One that's over within a second needs none,
+// and what doesn't last a second doesn't change it, so nothing flashes by.
+func (m *chatModel) wait() {
+	live, word := &m.transcript.live, "Working"
+	switch {
+	case live.status == "Thinking…":
+		word = "Thinking"
+	case !m.state.Loaded && m.answered != m.state.Model:
+		word = "Loading " + tui.TerminalText(m.state.Model)
+	}
+	if word != live.doing {
+		live.doing, live.doingSince = word, time.Now()
+	}
+	from := live.doingSince
+	if live.word == "" {
+		from = live.since
+	}
+	if time.Since(from) >= time.Second {
+		live.word = word
+	}
 }
 
 // header opens a conversation with where Ollama will be working.
