@@ -67,8 +67,6 @@ func approvalScopeLabel(req agent.ApprovalRequest) string {
 		return "Always allow this command, even after edits"
 	case "read", "write", "edit":
 		return "Always allow " + name + " on this file"
-	case "skill":
-		return "Always allow this skill"
 	case "web_search":
 		return "Always allow web searches"
 	case "web_fetch":
