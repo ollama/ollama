@@ -25,7 +25,7 @@ type toolApproval struct {
 
 func (a toolApproval) lines(width int) []string {
 	var lines []string
-	if a.review != nil {
+	if a.review != nil && a.review.Outcome == "allow" { // Others are always shown.
 		lines = reviewLines(a.review, width)
 	}
 	if a.manual != "" {
@@ -42,31 +42,31 @@ type approvalPrompt struct {
 
 func newApprovalPrompt(msg approvalMsg) *approvalPrompt {
 	p := &approvalPrompt{approvalMsg: msg}
-	p.choices = append(p.choices, approvalChoice{"Approve once", agent.Approval{Decision: agent.ApproveOnce}})
+	p.choices = append(p.choices, approvalChoice{"Yes", agent.Approval{Decision: agent.ApproveOnce}})
 	if scopes := approvalScopes(msg.req); len(scopes) > 0 {
 		p.choices = append(p.choices, approvalChoice{approvalScopeLabel(msg.req), agent.Approval{Decision: agent.ApproveScopes(scopes)}})
 	}
-	p.choices = append(p.choices, approvalChoice{"Deny", agent.Approval{Decision: agent.DenyAndContinue, Reason: "The user declined this action."}})
+	p.choices = append(p.choices, approvalChoice{"No", agent.Approval{Decision: agent.DenyAndContinue, Reason: "The user declined this action."}})
 	return p
 }
 
 func approvalScopeLabel(req agent.ApprovalRequest) string {
-	if len(req.Calls) != 1 {
-		return "Always allow these requests"
+	if len(req.Calls) > 1 {
+		return "Yes, and don’t ask again for these"
 	}
 	switch name := req.Calls[0].ToolName; name {
 	case "bash", "powershell":
-		return "Always allow this command"
+		return "Yes, and don’t ask again for this command"
 	case "read", "write", "edit":
-		return "Always allow " + name + " on this file"
+		return "Yes, and don’t ask again for this file"
 	case "skill":
-		return "Always allow this skill"
+		return "Yes, and don’t ask again for this skill"
 	case "web_search":
-		return "Always allow web searches"
+		return "Yes, and don’t ask again for searches"
 	case "web_fetch":
-		return "Always allow web fetches"
+		return "Yes, and don’t ask again for web pages"
 	default:
-		return "Always allow " + tui.TerminalText(name)
+		return "Yes, and don’t ask again for " + tui.TerminalText(name)
 	}
 }
 
@@ -85,20 +85,6 @@ func approvalScopes(request agent.ApprovalRequest) []string {
 		scopes = append(scopes, scope)
 	}
 	return scopes
-}
-
-func approvalLines(req agent.ApprovalRequest, width int) []string {
-	var lines []string
-	if req.DeniedReview != nil {
-		lines = reviewLines(req.DeniedReview, width)
-	}
-	for _, c := range req.Calls {
-		if len(lines) > 0 {
-			lines = append(lines, "")
-		}
-		lines = append(lines, toolCallLines(c.ToolName, c.Args, "", width)...)
-	}
-	return lines
 }
 
 func reviewLines(review *agent.ReviewDecision, width int) []string {
@@ -226,43 +212,38 @@ func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
 	return nil
 }
 
+// lines draws the question in the box the person types in. Long details page.
 func (p *approvalPrompt) lines(width, height int) []string {
-	detail := approvalLines(p.req, width)
-	room := height - len(p.choices)
-	p.page = max(1, room-2)
+	inner := width - gutter
+	detail := approvalBody(p.req, inner)
+	room := height - len(p.choices) - 3
+	p.page = clamp(room-3, 1, max(1, len(detail)))
 	p.maxOffset = max(0, len(detail)-p.page)
 	p.offset = min(p.offset, p.maxOffset)
-	var lines []string
+	var body []string
 	if room >= 2 {
-		title := "Allow this action?"
-		if room == 2 && p.maxOffset > 0 {
-			title = "Allow?  pgup/pgdn"
-		}
-		lines = append(lines, chatHeaderStyle.Render(ansi.Truncate(title, width, "…")))
-		if len(detail)+2 <= p.page {
-			lines = append(lines, "")
-		}
+		body = append(body, bold.Render(approvalTitle(p.req)))
 	}
-	lines = append(lines, detail[p.offset:min(len(detail), p.offset+p.page)]...)
-	if len(lines)+len(p.choices)+1 < height {
-		lines = append(lines, "")
+	if room >= p.page+2 {
+		body = append(body, "")
+	}
+	body = append(body, detail[p.offset:min(len(detail), p.offset+p.page)]...)
+	if room >= p.page+3 {
+		body = append(body, "")
 	}
 	for i, choice := range p.choices {
-		label := fmt.Sprintf("%d. %s", i+1, choice.label)
+		label := ansi.Truncate(fmt.Sprintf("%d. %s", i+1, choice.label), inner-2, "…")
 		if i == p.cursor {
-			lines = append(lines, chatPickerSelectedStyle.Render(ansi.Truncate("› "+label, width, "…")))
+			body = append(body, bold.Render("▸ "+label))
 		} else {
-			lines = append(lines, ansi.Truncate("  "+label, width, "…"))
+			body = append(body, "  "+label)
 		}
 	}
-	if room >= 3 {
-		hint := "↑↓ move   enter select   esc stop"
-		if p.maxOffset > 0 {
-			hint = fmt.Sprintf("pgup/pgdn %d/%d   enter select   esc stop", p.offset+p.page, len(detail))
-		}
-		lines = append(lines, chatMetaStyle.Render(ansi.Truncate(hint, width, "…")))
+	pairs := []string{"enter", "to choose"}
+	if p.maxOffset > 0 {
+		pairs = append([]string{"pgup/pgdn", fmt.Sprintf("%d of %d lines", p.offset+p.page, len(detail))}, pairs...)
 	}
-	return lines
+	return append(hang(append(body, "")), keys(width, pairs...))
 }
 
 // TerminalApproval uses the same selector when a single prompt runs in a TTY.

@@ -623,11 +623,9 @@ func TestTaskSkillDescriptionDisplay(t *testing.T) {
 	}
 	s := taskSession{dir: dir, skills: skills, info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
 	want := "Review changes " + strings.Repeat("界", 20) + "…"
-	for _, name := range []string{"/skills", "/help"} {
-		reply, err := executeTask(t.Context(), &s, name)
-		if err != nil || !strings.Contains(reply.Text, want) || strings.Contains(reply.Text, "including tests") {
-			t.Fatalf("%s: %q, %v", name, reply.Text, err)
-		}
+	reply, err := executeTask(t.Context(), &s, "/skills")
+	if err != nil || !strings.Contains(reply.Text, want) || strings.Contains(reply.Text, "including tests") {
+		t.Fatalf("%q, %v", reply.Text, err)
 	}
 	_, opts := s.core()
 	if !strings.Contains(opts.SystemPrompt, "Review\nchanges "+strings.Repeat("界", 40)+" including tests.") {
@@ -741,9 +739,6 @@ func TestTaskCommandCatalog(t *testing.T) {
 		if names[name] || slices.Contains(strings.Fields(help.Text), name) || help.State.Commands.Resolve(name+" writer") != nil {
 			t.Errorf("obsolete model command %q is still available", name)
 		}
-		if _, err := executeTask(t.Context(), &s, name+" writer"); err == nil || !strings.Contains(err.Error(), "unknown command") {
-			t.Errorf("%s should be unknown, got %v", name, err)
-		}
 	}
 }
 
@@ -780,8 +775,8 @@ func TestTaskCommandInvocation(t *testing.T) {
 		{"/reviewer full", chatui.PermissionMode(agent.ApprovalModeFull), ""},
 		{"/reviewer full extra", chatui.Notice(reviewerUsage), ""},
 		{"/reviewer model name extra", chatui.Notice(reviewerUsage), ""},
-		{"/set nohistory extra", chatui.Notice("use /set nohistory without arguments"), ""},
-		{"/new extra", chatui.Notice("use /clear without arguments"), ""},
+		{"/set nohistory extra", chatui.Notice("Use /set nohistory without arguments"), ""},
+		{"/new extra", chatui.Notice("Use /clear without arguments"), ""},
 		{"/? show", nil, showHelp},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
@@ -805,9 +800,13 @@ func TestTaskCommandInvocation(t *testing.T) {
 		{"/reviewer model writer", false},
 		{"/set parameter temperature 0.2", false},
 		{"/show prompt", false},
-		{"/new", false},
+		{"/new", true},
 	} {
-		if work, ok := state.Commands.Resolve(tc.text).(chatui.Work); !ok || work.Run == nil || work.Picker != tc.picker {
+		invocation := state.Commands.Resolve(tc.text)
+		if local, ok := invocation.(chatui.Local); ok && local.WhenIdle != nil {
+			invocation = *local.WhenIdle
+		}
+		if work, ok := invocation.(chatui.Work); !ok || work.Run == nil || work.Opens != tc.picker {
 			t.Errorf("%s: expected worker, picker=%v", tc.text, tc.picker)
 		}
 	}

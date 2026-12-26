@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/x/ansi"
 	coreagent "github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/tui"
@@ -23,146 +22,16 @@ type chatEntry struct {
 	args     map[string]any
 	tools    []chatEntry
 	metrics  *api.Metrics
-
-	renderKey   chatEntryRenderKey
-	renderLines []string
-	codeBlocks  map[markdownCodeBlockCacheKey]string
+	dir      string // where a step ran
+	started  time.Time
+	took     time.Duration
+	tokens   int // written in it so far
 }
 
 const (
-	chatMessageIndent     = "  "
-	chatUserMessagePrefix = ""
-	maxToolPreviewRunes   = 400
-
 	defaultViewWidth  = 80
 	defaultViewHeight = 24
 )
-
-type chatEntryRenderKey struct {
-	wordWrap bool
-	width    int
-}
-
-func (m *transcript) renderTranscript(width int) string {
-	var b strings.Builder
-	first := true
-	for index, entry := range m.entries {
-		prefix, body := renderEntry(entry)
-		prefixWidth := lipgloss.Width(prefix)
-		continuation := ""
-		if prefixWidth > 0 {
-			continuation = strings.Repeat(" ", prefixWidth)
-		}
-		lines := m.renderEntryLinesCached(index, entry, body, width-prefixWidth)
-		if len(lines) == 0 {
-			continue
-		}
-		if !first {
-			b.WriteByte('\n')
-		}
-		first = false
-		for i, line := range lines {
-			if i == 0 {
-				b.WriteString(prefix)
-				b.WriteString(line)
-			} else {
-				b.WriteString(continuation)
-				b.WriteString(line)
-			}
-			b.WriteByte('\n')
-		}
-	}
-	return b.String()
-}
-
-func (m *transcript) renderEntryLinesCached(index int, entry chatEntry, body string, width int) []string {
-	cached := &m.entries[index]
-	key := chatEntryRenderKey{width: width, wordWrap: m.wordWrap}
-	if cached.renderKey == key && cached.renderLines != nil {
-		return cached.renderLines
-	}
-	lines := m.renderEntryLines(entry, body, width, &cached.codeBlocks)
-	cached.renderKey = key
-	cached.renderLines = lines
-	return lines
-}
-
-func (m *transcript) transcriptLines(width int) []string {
-	transcript := m.renderTranscript(width)
-	transcript = strings.TrimRight(transcript, "\n")
-	if transcript == "" {
-		return nil
-	}
-	return strings.Split(transcript, "\n")
-}
-
-func renderEntry(entry chatEntry) (string, string) {
-	switch entry.role {
-	case "review":
-		prefix := chatMetaStyle.Render("⟳ ") + " "
-		return prefix, entry.label
-	case "slash":
-		return chatMetaStyle.Render("•") + " ", entry.content
-	case "tool":
-		prefix := chatMessageIndent + toolStatusStyle(entry.status).Render("•") + " "
-		return prefix, toolStatusLine(entry)
-	case "tool_group":
-		prefix := chatMessageIndent + toolGroupPrefixStyle(entry).Render("•") + " "
-		return prefix, chatToolOutputStyle.Render(toolGroupStatusLine(entry))
-	case "error":
-		return chatErrorStyle.Render("err ") + " ", entry.content
-	default:
-		return "", tui.TerminalText(entry.content)
-	}
-}
-
-func (m *transcript) renderEntryLines(entry chatEntry, body string, width int, codeCache *map[markdownCodeBlockCacheKey]string) []string {
-	if entry.role == "compaction_summary" {
-		return compactionPreview(entry, width)
-	}
-	if entry.role == "metrics" {
-		return renderMetricsLines(entry.metrics, width)
-	}
-	if width < 20 {
-		width = 20
-	}
-	switch entry.role {
-	case "assistant":
-		if !m.wordWrap {
-			return splitRenderedBody(ansi.Hardwrap(tui.TerminalText(body), width, true))
-		}
-		innerWidth := max(1, width-lipgloss.Width(chatMessageIndent))
-		return indentLines(splitRenderedBody(renderMarkdownForViewWithCodeCache(body, innerWidth, codeCache)), chatMessageIndent)
-	case "thinking":
-		return nil
-	case "tool", "tool_group":
-		return strings.Split(ansi.Wrap(body, width, ""), "\n")
-	case "system", "slash":
-		return splitRenderedBody(renderMarkdownForViewWithCodeCache(body, width, codeCache))
-	case "user":
-		return renderUserMessageLines(body, width)
-	default:
-		return wrapChatText(body, width)
-	}
-}
-
-func renderUserMessageLines(content string, width int) []string {
-	if width < 20 {
-		width = 20
-	}
-	firstPrefix := chatMessageIndent + chatUserMessagePrefix
-	continuationPrefix := chatMessageIndent + strings.Repeat(" ", lipgloss.Width(chatUserMessagePrefix))
-	innerWidth := max(1, width-lipgloss.Width(firstPrefix))
-	lines := wrapChatText(content, innerWidth)
-	for i, line := range lines {
-		prefix := continuationPrefix
-		if i == 0 {
-			prefix = firstPrefix
-		}
-		lines[i] = chatUserBlockStyle.Render(padRenderedLine(prefix+line, width))
-	}
-	return lines
-}
 
 func renderMetricsLines(metrics *api.Metrics, width int) []string {
 	if metrics == nil {
@@ -213,55 +82,6 @@ func formatTokenCount(count int) string {
 		return "1 token"
 	}
 	return fmt.Sprintf("%d tokens", count)
-}
-
-func (m *transcript) turnMetricsStatus(width int) string {
-	metrics := m.lastTurnMetrics
-	if metrics == nil || width <= 0 {
-		return ""
-	}
-	var input, output, cache, speed string
-	if metrics.PromptEvalCount > 0 {
-		input = formatInteger(metrics.PromptEvalCount) + " in"
-		if cached := metrics.PromptEvalCachedCount; cached != nil && *cached >= 0 && *cached <= metrics.PromptEvalCount {
-			cache = fmt.Sprintf("%.0f%% cached", 100*float64(*cached)/float64(metrics.PromptEvalCount))
-		}
-	}
-	if metrics.EvalCount > 0 {
-		output = formatInteger(metrics.EvalCount) + " out"
-		if metrics.EvalDuration > 0 {
-			rate := float64(metrics.EvalCount) / metrics.EvalDuration.Seconds()
-			switch {
-			case rate < 0.01:
-				speed = "<0.01 tok/s"
-			case rate < 1:
-				speed = fmt.Sprintf("%.2f tok/s", rate)
-			case rate < 10:
-				speed = fmt.Sprintf("%.1f tok/s", rate)
-			default:
-				speed = fmt.Sprintf("%.0f tok/s", rate)
-			}
-		}
-	}
-
-	const separator = " · "
-	remaining := width + lipgloss.Width(separator)
-	for _, field := range []*string{&speed, &input, &output, &cache} {
-		cost := lipgloss.Width(*field) + lipgloss.Width(separator)
-		if cost > remaining {
-			*field = ""
-		}
-		if *field != "" {
-			remaining -= cost
-		}
-	}
-	var fields []string
-	for _, field := range []string{input, output, cache, speed} {
-		if field != "" {
-			fields = append(fields, field)
-		}
-	}
-	return strings.Join(fields, separator)
 }
 
 func formatInteger(value int) string {
@@ -380,14 +200,6 @@ func indentLines(lines []string, prefix string) []string {
 		}
 	}
 	return out
-}
-
-func splitRenderedBody(body string) []string {
-	body = strings.TrimRight(body, "\n")
-	if body == "" {
-		return []string{""}
-	}
-	return strings.Split(body, "\n")
 }
 
 // Stored model messages predate typed tool events. Only interpret text

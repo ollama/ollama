@@ -8,80 +8,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/cmd/tui"
 )
-
-func toolPreview(entry chatEntry, width int) []string {
-	prefix, label := renderEntry(entry)
-	indent := strings.Repeat(" ", lipgloss.Width(prefix))
-	width = max(1, width-len(indent))
-	output := strings.TrimSpace(entry.content)
-	if entry.status != agent.ToolStatusRunning {
-		output = stripInternalToolTruncationMarkers(output)
-		diff := looksLikeUnifiedDiff(output)
-		if entry.status != agent.ToolStatusDone || diff {
-			lines := strings.Split(ansi.Hardwrap(label, width, true), "\n")
-			if output != "" {
-				lines = append(lines, toolDetailPreview(output, width, diff)...)
-			}
-			lines[0] = prefix + lines[0]
-			for i := 1; i < len(lines); i++ {
-				lines[i] = indent + lines[i]
-			}
-			return lines
-		}
-	}
-
-	last := strings.LastIndexByte(output, '\n')
-	tail := strings.ReplaceAll(strings.TrimSpace(output[last+1:]), "\t", "    ")
-	hint := ""
-	if last >= 0 || ansi.StringWidth(tail) > width || ansi.StringWidth(label) > width {
-		if width >= 32 {
-			hint = chatMetaStyle.Render("  ctrl+o to expand")
-		} else if width >= 18 {
-			hint = chatMetaStyle.Render("  ctrl+o")
-		}
-	}
-	lines := []string{prefix + ansi.Truncate(label, width-lipgloss.Width(hint), "…") + hint}
-	if tail != "" {
-		lines = append(lines, indent+chatToolOutputStyle.Render(ansi.Truncate(tail, width, "…")))
-	}
-	return lines
-}
-
-func toolDetailPreview(output string, width int, diff bool) []string {
-	runes := []rune(output)
-	truncated := len(runes) > maxToolPreviewRunes
-	if truncated {
-		output = string(runes[:maxToolPreviewRunes])
-	}
-	var rows []string
-	limit := 5
-	if diff {
-		limit = 10
-		rows = splitRenderedBody(renderDiffForView(output, width))
-	} else {
-		rows = styledRows(output, width, chatToolOutputStyle)
-	}
-	if len(rows) > limit {
-		rows = rows[:limit]
-		truncated = true
-	}
-	if truncated {
-		rows = append(rows, chatMetaStyle.Render(ansi.Truncate("… ctrl+o to expand", width, "…")))
-	}
-	return rows
-}
-
-func styleLines(lines []string, style lipgloss.Style) []string {
-	for i := range lines {
-		lines[i] = style.Render(lines[i])
-	}
-	return lines
-}
 
 func stripInternalToolTruncationMarkers(output string) string {
 	if !strings.Contains(output, "[tool output truncated: ") {
@@ -118,68 +48,12 @@ func looksLikeUnifiedDiff(output string) bool {
 	return hasHunk || (hasOldFile && hasNewFile)
 }
 
-func renderDiffForView(diff string, width int) string {
-	lines := strings.Split(strings.TrimRight(diff, "\n"), "\n")
-	rendered := make([]string, 0, len(lines))
-	for _, line := range lines {
-		style := diffLineStyle(line)
-		rendered = append(rendered, styledRows(line, width, style)...)
-	}
-	return strings.Join(rendered, "\n")
-}
-
-func diffLineStyle(line string) lipgloss.Style {
-	switch {
-	case strings.HasPrefix(line, "diff --git "),
-		strings.HasPrefix(line, "--- "),
-		strings.HasPrefix(line, "+++ "):
-		return chatDiffFileStyle
-	case strings.HasPrefix(line, "@@ "):
-		return chatDiffHunkStyle
-	case strings.HasPrefix(line, "+"):
-		return chatDiffAddStyle
-	case strings.HasPrefix(line, "-"):
-		return chatDiffDeleteStyle
-	case strings.HasPrefix(line, "index "),
-		strings.HasPrefix(line, "new file "),
-		strings.HasPrefix(line, "deleted file "),
-		strings.HasPrefix(line, "similarity index "),
-		strings.HasPrefix(line, "rename from "),
-		strings.HasPrefix(line, "rename to "),
-		strings.HasPrefix(line, "\\ "):
-		return chatDiffMetaStyle
-	default:
-		return chatToolStyle
-	}
-}
-
 func isToolResultStatus(status agent.ToolStatus) bool {
 	switch status {
 	case agent.ToolStatusDone, agent.ToolStatusFailed, agent.ToolStatusDenied, agent.ToolStatusDisabled, agent.ToolStatusSkipped:
 		return true
 	}
 	return false
-}
-
-func toolStatusLine(entry chatEntry) string {
-	label := chatToolOutputStyle.Render(toolInvocationLabel(entry.detail, entry.args))
-	style := toolStatusStyle(entry.status).Bold(true)
-	switch entry.status {
-	case agent.ToolStatusFailed:
-		return label + " " + style.Render("failed")
-	case agent.ToolStatusDenied:
-		return label + " " + style.Render("denied")
-	case agent.ToolStatusSkipped, agent.ToolStatusDisabled:
-		return label + " " + style.Render("skipped")
-	}
-	return label
-}
-
-func toolGroupStatusLine(entry chatEntry) string {
-	if entry.label == "" || strings.HasPrefix(entry.label, "Tool calls (") {
-		return toolGroupSummary(entry.tools)
-	}
-	return entry.label
 }
 
 func toolGroupSummary(tools []chatEntry) string {
@@ -341,52 +215,6 @@ func lowerInitial(s string) string {
 	runes := []rune(s)
 	runes[0] = []rune(strings.ToLower(string(runes[0])))[0]
 	return string(runes)
-}
-
-func toolGroupPrefixStyle(entry chatEntry) lipgloss.Style {
-	var success, other bool
-	for _, tool := range entry.tools {
-		if tool.status == agent.ToolStatusDone {
-			success = true
-		} else {
-			other = true
-		}
-	}
-	if success && other {
-		return chatToolMixedStyle
-	}
-	return toolStatusStyle(entry.status)
-}
-
-func toolStatusStyle(status agent.ToolStatus) lipgloss.Style {
-	switch status {
-	case agent.ToolStatusRunning:
-		return chatToolRunningStyle
-	case agent.ToolStatusDone:
-		return chatToolDoneStyle
-	case agent.ToolStatusFailed:
-		return chatErrorStyle
-	case agent.ToolStatusDenied, agent.ToolStatusDisabled, agent.ToolStatusSkipped:
-		return chatToolMixedStyle
-	default:
-		return chatMetaStyle
-	}
-}
-
-func toolInvocationLabel(name string, args map[string]any) string {
-	displayName := tui.TerminalText(toolDisplayName(name))
-	for _, key := range []string{"query", "url", "command", "path", "name"} {
-		if value, ok := rawStringArg(args, key); ok {
-			if isShellToolName(name) && key == "command" {
-				value = truncateRunes(value, 100)
-			}
-			return fmt.Sprintf("%s(%s)", displayName, strconv.Quote(value))
-		}
-	}
-	if len(args) == 0 {
-		return displayName
-	}
-	return fmt.Sprintf("%s(%s)", displayName, tui.TerminalText(formatDisplayArgs(args)))
 }
 
 func toolDisplayName(name string) string {

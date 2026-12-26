@@ -31,7 +31,7 @@ func TestPromptScreens(t *testing.T) {
 				t.Fatalf("missing heading or close controls:\n%s", view)
 			}
 			m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
-			if m.transcript.toolView != nil || m.transcript.page == nil {
+			if m.transcript.page == nil {
 				t.Fatal("Ctrl+O replaced the screen")
 			}
 			m.key(tea.KeyMsg{Type: tea.KeyEnd})
@@ -45,28 +45,6 @@ func TestPromptScreens(t *testing.T) {
 			}
 			if cmd := m.key(tea.KeyMsg{Type: tea.KeyEsc}); cmd == nil || m.transcript.page != nil || string(m.composer.input) != "draft" {
 				t.Fatal("Escape did not leave the reader with the draft intact")
-			}
-		})
-	}
-}
-
-func TestReaderMouseCapture(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		open func(*chatModel) tea.Cmd
-	}{
-		{"prompt", Preview{}.apply},
-		{"tools", (*chatModel).openToolView},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m := chatModel{layout: newLayout(80, 24)}
-			m.transcript.entries = []chatEntry{{role: "tool", detail: "read", content: "result"}}
-			m.transcript.live.screen = liveReader
-			if cmd := tc.open(&m); cmd == nil || cmd() != tea.DisableMouse() {
-				t.Fatal("opening over a long response should release mouse drags to the terminal")
-			}
-			if cmd := m.key(tea.KeyMsg{Type: tea.KeyEsc}); cmd == nil || cmd() != tea.EnableMouseCellMotion() {
-				t.Fatal("returning to the long response should restore wheel scrolling")
 			}
 		})
 	}
@@ -99,7 +77,7 @@ func TestLivePromptStaysOnOpenedRequest(t *testing.T) {
 	second := api.ChatRequest{Messages: []api.Message{{Role: "assistant", Content: "second round", Thinking: "private"}}}
 	m.Update(second)
 	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: strings.Repeat("line\n", 30) + "live tail"}})
-	if m.View() != initial || len(m.transcript.committed) == 0 {
+	if m.View() != initial {
 		t.Fatal("tool result or next request replaced the open snapshot or printed into it")
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
@@ -115,7 +93,7 @@ func TestLivePromptStaysOnOpenedRequest(t *testing.T) {
 	if m.View() != current || m.turn != nil || m.transcript.lastAnswer == "" {
 		t.Fatal("turn did not finish behind the preview")
 	}
-	if cmd := m.key(tea.KeyMsg{Type: tea.KeyEnter}); cmd == nil || m.transcript.reading() || len(m.transcript.committed) != 0 {
+	if cmd := m.key(tea.KeyMsg{Type: tea.KeyEnter}); cmd == nil || m.transcript.reading() {
 		t.Fatal("closing the preview did not flush the buffered output")
 	}
 }

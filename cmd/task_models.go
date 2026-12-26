@@ -44,7 +44,11 @@ type modelRefresh struct {
 	err       error
 }
 
-const modelInventoryTTL = 30 * time.Second
+const (
+	modelInventoryTTL = 30 * time.Second
+	pickModel         = "Select a model"
+	pickReviewer      = "Select a reviewer"
+)
 
 func (t *taskSession) replaceInventory(inv modelInventory) {
 	if p := t.modelRefresh; p != nil {
@@ -70,25 +74,52 @@ func (t *taskSession) refreshModels(installed *api.ListResponse) {
 	ctx, cancel := context.WithTimeout(t.sessionCtx, 5*time.Second)
 	pending := &modelRefresh{ready: make(chan struct{}), cancel: cancel, inventory: t.inventory}
 	t.modelRefresh = pending
-	client, cloud := t.client, t.cloudEnabled
+	client, cloud, inv := t.client, t.cloudEnabled, t.inventory
 	go func() {
 		defer close(pending.ready)
 		defer cancel()
-		if installed == nil {
-			list, err := client.List(ctx)
-			if err != nil {
-				pending.err = err
-				return
-			}
-			pending.inventory.list = list
-		}
-		if cloud {
-			if recs, err := client.ModelRecommendationsExperimental(ctx); err == nil {
-				pending.inventory.recommendations = recs.Recommendations
-			}
-		}
-		pending.inventory.expires = time.Now().Add(modelInventoryTTL)
+		pending.inventory, pending.err = inv.fetch(ctx, client, cloud, installed)
 	}()
+}
+
+func (inv modelInventory) fetch(ctx context.Context, client *api.Client, cloud bool, installed *api.ListResponse) (modelInventory, error) {
+	if installed == nil {
+		list, err := client.List(ctx)
+		if err != nil {
+			return inv, err
+		}
+		inv.list = list
+	}
+	if cloud {
+		if recs, err := client.ModelRecommendationsExperimental(ctx); err == nil {
+			inv.recommendations = recs.Recommendations
+		}
+	}
+	inv.expires = time.Now().Add(modelInventoryTTL)
+	return inv, nil
+}
+
+// pickerNow opens the list during an answer, from what was known when it began.
+func (t *taskSession) pickerNow(cmd, title, current string) func(chatui.Snapshot) chatui.Result {
+	inv, client, cloud, session := t.inventory, t.client, t.cloudEnabled, t.sessionCtx
+	return func(chatui.Snapshot) chatui.Result {
+		items, _ := inv.items(cloud)
+		picker := chatui.Picker{Command: cmd, Title: title, Current: agent.InteractiveModelID(current, false), Items: items}
+		if time.Now().After(inv.expires) {
+			picker.RefreshItems = func() ([]tui.SelectItem, error) {
+				ctx, cancel := context.WithTimeout(session, 5*time.Second)
+				defer cancel()
+				latest, err := inv.fetch(ctx, client, cloud, nil)
+				if err != nil && len(items) > 0 {
+					return items, nil
+				} else if err != nil {
+					return nil, err
+				}
+				return latest.items(cloud)
+			}
+		}
+		return chatui.Result{Action: picker}
+	}
 }
 
 func (t *taskSession) modelLabel() string {
@@ -104,7 +135,7 @@ func (t *taskSession) modelLabel() string {
 
 func (t *taskSession) reviewerPicker(cmd string) (chatui.Picker, error) {
 	picker, err := t.modelPicker(cmd)
-	picker.Title, picker.Current = "Select a reviewer", agent.InteractiveModelID(t.reviewer(), false)
+	picker.Title, picker.Current = pickReviewer, agent.InteractiveModelID(t.reviewer(), false)
 	return picker, err
 }
 
@@ -121,7 +152,7 @@ func (t *taskSession) modelPicker(cmd string) (chatui.Picker, error) {
 	}
 	cloud := t.cloudEnabled
 	items, err := t.inventory.items(cloud)
-	picker := chatui.Picker{Command: cmd, Title: "Select a model", Current: agent.InteractiveModelID(t.opts.Model, false), Items: items}
+	picker := chatui.Picker{Command: cmd, Title: pickModel, Current: agent.InteractiveModelID(t.opts.Model, false), Items: items}
 	if p := t.modelRefresh; p != nil {
 		picker.RefreshItems = func() ([]tui.SelectItem, error) {
 			<-p.ready

@@ -4,9 +4,6 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/x/ansi"
-	"github.com/ollama/ollama/agent"
-	"github.com/ollama/ollama/cmd/launch"
 )
 
 const activityInterval = 80 * time.Millisecond
@@ -22,31 +19,16 @@ type activityTick struct {
 	at      time.Time
 }
 
-func (a *modelActivity) tick(delay time.Duration) tea.Cmd {
-	return tea.Tick(delay, func(at time.Time) tea.Msg { return activityTick{a, at} })
+// turnTick keeps the status line moving for the whole turn, tools included.
+type turnTick struct {
+	turn *turn
+	at   time.Time
 }
 
-func (a *modelActivity) line(width int, verifying bool) string {
-	frame := launch.SpinnerFrames[int(a.elapsed/activityInterval)%len(launch.SpinnerFrames)]
-	label := "Waiting for model…"
-	if verifying {
-		label = "Verifying…"
-	} else if a.runes > 0 {
-		label = "Thinking…"
-	}
-	title := frame + " " + label
-	detail := "  <1s"
-	if a.elapsed >= time.Second {
-		detail = "  " + a.elapsed.Truncate(time.Second).String()
-	}
-	if n := agent.ApproximateTokens(a.runes); n > 0 {
-		count := "  ·  ~" + formatInteger(n) + " token"
-		if n != 1 {
-			count += "s"
-		}
-		if ansi.StringWidth(title+detail+count) <= width {
-			detail += count
-		}
-	}
-	return ansi.Truncate(title+chatMetaStyle.Render(detail), width, "…")
+func (t *turn) tick() tea.Cmd {
+	return tea.Tick(activityInterval, func(at time.Time) tea.Msg { return turnTick{t, at} })
+}
+
+func (a *modelActivity) tick(delay time.Duration) tea.Cmd {
+	return tea.Tick(delay, func(at time.Time) tea.Msg { return activityTick{a, at} })
 }

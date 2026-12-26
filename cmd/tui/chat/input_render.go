@@ -6,15 +6,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/mattn/go-runewidth"
+	"github.com/charmbracelet/x/ansi"
 )
 
 const (
-	chatPromptPrefix          = ""
-	inputBoxHorizontalPadding = 1
-	inputCursorGlyph          = "█"
-	inputCursorMarker         = "\x00"
-	maxInputBoxBodyLines      = 12
+	inputCursorGlyph     = "█"
+	inputCursorMarker    = "\x00"
+	maxInputBoxBodyLines = 12
 )
 
 func inputWithCursor(input []rune, cursor int) string {
@@ -26,7 +24,10 @@ func inputWithCursor(input []rune, cursor int) string {
 	return string(next)
 }
 
-func renderInputBoxLines(input string, cursor int, width, maxBodyLines int, placeholder string) []string {
+// renderInputBoxLines draws the rows of a long prompt from top, moved just enough
+// to show the cursor, and returns where they start now. The hint is what an empty
+// prompt says.
+func renderInputBoxLines(input, hint string, cursor int, width, maxBodyLines, top int) ([]string, int) {
 	if width < 12 {
 		width = 12
 	}
@@ -34,57 +35,29 @@ func renderInputBoxLines(input string, cursor int, width, maxBodyLines int, plac
 		maxBodyLines = 1
 	}
 
-	prefix := chatPromptPrefix
-	continuationPrefix := strings.Repeat(" ", lipgloss.Width(prefix))
-	prefixWidth := lipgloss.Width(prefix)
-	innerWidth := max(1, width-2)
-	contentWidth := max(1, innerWidth-inputBoxHorizontalPadding*2)
-	bodyWidth := max(1, contentWidth-prefixWidth)
-
-	var raw []string
-	placeholderMode := input == "" && strings.TrimSpace(placeholder) != ""
-	if input == "" && strings.TrimSpace(placeholder) != "" {
-		raw = renderInputPromptRawLines(inputWithCursor([]rune(placeholder), 0), prefix, continuationPrefix, bodyWidth)
-	} else {
-		if cursor >= 0 {
-			input = inputWithCursor([]rune(input), cursor)
-		}
-		raw = renderInputPromptRawLines(input, prefix, continuationPrefix, bodyWidth)
+	if cursor >= 0 {
+		input = inputWithCursor([]rune(input), cursor)
 	}
-	if len(raw) > maxBodyLines {
-		raw = slices.Clone(raw[len(raw)-maxBodyLines:])
-		raw[0] = truncateInputLine(continuationPrefix+trimInputPromptPrefix(raw[0]), contentWidth)
+	raw := wrapChatText(input, width-gutter)
+	if len(raw) == 0 {
+		raw = []string{""}
 	}
-
-	lines := make([]string, 0, len(raw)+2)
-	lines = append(lines, chatInputBorderStyle.Render(inputBoxTopBorderLine(width)))
-	for i, line := range raw {
-		rendered := line
-		if placeholderMode {
-			if i == 0 && strings.HasPrefix(line, prefix) {
-				rest := strings.TrimPrefix(line, prefix)
-				if strings.HasPrefix(rest, inputCursorMarker) {
-					rendered = chatUserStyle.Render(prefix) + renderInputTextWithCursorStyle(rest, chatInputPlaceholderStyle)
-					lines = append(lines, renderInputBoxBodyLine(rendered, contentWidth))
-					continue
-				}
-				rendered = chatUserStyle.Render(prefix) + chatInputPlaceholderStyle.Render(rest)
-				lines = append(lines, renderInputBoxBodyLine(rendered, contentWidth))
-				continue
-			}
-			if strings.HasPrefix(line, continuationPrefix) {
-				rendered = chatInputPlaceholderStyle.Render(continuationPrefix + strings.TrimPrefix(line, continuationPrefix))
-				lines = append(lines, renderInputBoxBodyLine(rendered, contentWidth))
-				continue
-			}
-			rendered = chatInputPlaceholderStyle.Render(line)
-			lines = append(lines, renderInputBoxBodyLine(rendered, contentWidth))
-			continue
-		}
-		lines = append(lines, renderInputBoxBodyLine(renderInputTextWithCursor(rendered), contentWidth))
+	at := max(0, slices.IndexFunc(raw, func(row string) bool { return strings.Contains(row, inputCursorMarker) }))
+	top = clamp(top, at-maxBodyLines+1, at)
+	top = clamp(top, 0, max(0, len(raw)-maxBodyLines))
+	var lines []string
+	if input == inputCursorMarker && hint != "" {
+		hint = ansi.Truncate(hint, width-gutter-1, "…")
+		raw = nil
+		lines = []string{renderInputCursorCell(hint[:1]) + gray.Render(hint[1:])}
 	}
-	lines = append(lines, chatInputBorderStyle.Render(inputBoxBottomBorderLine(width)))
-	return lines
+	for _, line := range raw[min(top, len(raw)):min(len(raw), top+maxBodyLines)] {
+		lines = append(lines, renderInputTextWithCursor(line))
+	}
+	if hasGrays() {
+		lines = slices.Concat([]string{""}, lines, []string{""})
+	}
+	return banded(lines), top
 }
 
 func renderInputTextWithCursor(line string) string {
@@ -118,57 +91,6 @@ func renderInputCursorCell(cell string) string {
 	return chatCursorStyle.Render(cell)
 }
 
-func renderInputPromptRawLines(text, prefix, continuationPrefix string, width int) []string {
-	if width <= 0 {
-		width = 1
-	}
-	text = string(normalizeInputRunes([]rune(text)))
-	body := wrapChatText(text, width)
-	for i, line := range body {
-		if i == 0 {
-			body[i] = prefix + line
-			continue
-		}
-		body[i] = continuationPrefix + line
-	}
-	if len(body) == 0 {
-		return []string{prefix}
-	}
-	return body
-}
-
-func trimInputPromptPrefix(line string) string {
-	for _, prefix := range []string{chatPromptPrefix, strings.Repeat(" ", lipgloss.Width(chatPromptPrefix))} {
-		if prefix == "" {
-			continue
-		}
-		if strings.HasPrefix(line, prefix) {
-			return strings.TrimPrefix(line, prefix)
-		}
-	}
-	return strings.TrimSpace(line)
-}
-
-func inputBoxTopBorderLine(width int) string {
-	return inputBoxBorderLine(width, "╭", "╮")
-}
-
-func inputBoxBottomBorderLine(width int) string {
-	return inputBoxBorderLine(width, "╰", "╯")
-}
-
-func inputBoxBorderLine(width int, left, right string) string {
-	if width < 4 {
-		width = 4
-	}
-	return left + strings.Repeat("─", max(0, width-2)) + right
-}
-
-func renderInputBoxBodyLine(line string, width int) string {
-	padding := strings.Repeat(" ", inputBoxHorizontalPadding)
-	return chatInputBorderStyle.Render("│") + padding + padRenderedLine(line, width) + padding + chatInputBorderStyle.Render("│")
-}
-
 func padRenderedLine(line string, width int) string {
 	if width <= 0 {
 		return line
@@ -177,14 +99,4 @@ func padRenderedLine(line string, width int) string {
 		return line + strings.Repeat(" ", width-renderedWidth)
 	}
 	return line
-}
-
-func truncateInputLine(line string, width int) string {
-	if width <= 0 {
-		return line
-	}
-	if runewidth.StringWidth(line) <= width {
-		return line
-	}
-	return runewidth.Truncate(line, width, "")
 }

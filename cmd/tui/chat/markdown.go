@@ -1,21 +1,17 @@
 package chat
 
 import (
+	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/alecthomas/chroma/v2"
-	"github.com/alecthomas/chroma/v2/lexers"
-	"github.com/alecthomas/chroma/v2/quick"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
 	"github.com/muesli/termenv"
 )
-
-func renderMarkdownForView(markdown string, width int) string {
-	return renderMarkdownForViewWithCodeCache(markdown, width, nil)
-}
 
 type markdownCodeBlockCacheKey struct {
 	language  string
@@ -24,14 +20,10 @@ type markdownCodeBlockCacheKey struct {
 	style     string
 }
 
-func renderMarkdownForViewWithCodeCache(markdown string, width int, codeCache *map[markdownCodeBlockCacheKey]string) string {
-	return markdownRenderer{width: width, codeCache: codeCache}.render(markdown)
-}
-
 type markdownRenderer struct {
 	width      int
-	scrollback bool
-	codeCache  *map[markdownCodeBlockCacheKey]string
+	scrollback bool // Long words and lines of code stay whole, so they copy in one piece.
+	live       *liveCode
 }
 
 func (r markdownRenderer) render(markdown string) string {
@@ -41,9 +33,14 @@ func (r markdownRenderer) render(markdown string) string {
 	inCodeBlock := false
 	codeLanguage := ""
 	var codeLines []string
+	afterBlock := false
 	for i := 0; i < len(source); i++ {
 		line := strings.TrimRight(source[i], "\r")
 		trimmed := strings.TrimSpace(line)
+		if afterBlock && trimmed != "" {
+			rendered = markdownGap(rendered)
+		}
+		afterBlock = false
 
 		if strings.HasPrefix(trimmed, "```") {
 			if inCodeBlock {
@@ -51,11 +48,12 @@ func (r markdownRenderer) render(markdown string) string {
 				codeLines = nil
 				inCodeBlock = false
 				codeLanguage = ""
+				afterBlock = true
 			} else {
 				inCodeBlock = true
+				rendered = markdownGap(rendered)
 				codeLanguage = markdownCodeFenceLanguage(trimmed)
 			}
-			rendered = append(rendered, chatMetaStyle.Render(line))
 			continue
 		}
 		if inCodeBlock {
@@ -64,8 +62,9 @@ func (r markdownRenderer) render(markdown string) string {
 		}
 
 		if table, consumed := renderMarkdownTable(source[i:], r.width); consumed > 0 {
-			rendered = append(rendered, table...)
+			rendered = append(markdownGap(rendered), table...)
 			i += consumed - 1
+			afterBlock = true
 			continue
 		}
 
@@ -80,24 +79,20 @@ func (r markdownRenderer) render(markdown string) string {
 				continue
 			}
 		}
-		if item, ok := markdownListItemMatch(line); ok {
-			if r.scrollback {
-				prefix := item.prefix()
-				body := wrapInlineRunes(parseMarkdownInline(item.content), max(1, r.width-ansi.StringWidth(prefix)), true)
-				body[0] = prefix + body[0]
-				rendered = append(rendered, body...)
-				continue
-			}
-			if listed, consumed := renderMarkdownList(source[i:], r.width); consumed > 0 {
-				rendered = append(rendered, listed...)
+		if _, ok := markdownListItemMatch(line); ok {
+			if listed, consumed := r.list(source[i:]); consumed > 0 {
+				rendered = append(markdownGap(rendered), listed...)
 				i += consumed - 1
+				if last := listed[len(listed)-1]; strings.TrimSpace(source[i]) == "" && strings.TrimSpace(last) != "" {
+					rendered = append(rendered, "")
+				}
 				continue
 			}
 		}
 
 		if heading, ok := markdownHeading(trimmed); ok {
-			head := wrapInlineRunes(parseMarkdownInline(heading), r.width, r.scrollback)
-			rendered = append(rendered, styleLines(head, chatHeaderStyle)...)
+			head := wrapInlineRunes(parseMarkdownInline(heading, markdownStrong), r.width, r.scrollback)
+			rendered = append(markdownGap(rendered), head...)
 			continue
 		}
 
@@ -106,19 +101,22 @@ func (r markdownRenderer) render(markdown string) string {
 			continue
 		}
 		if strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
-			if !r.scrollback {
-				line = ansi.Hardwrap(line, r.width, true)
-			}
-			rendered = append(rendered, line)
+			rendered = append(rendered, r.codeBlock([]string{line}, "")...)
 			continue
 		}
-		rendered = append(rendered, wrapInlineRunes(parseMarkdownInline(line), r.width, r.scrollback)...)
+		rendered = append(rendered, r.wrap(line, r.width)...)
 	}
 	if inCodeBlock {
-		// Avoid re-lexing the growing block on every streamed delta.
-		rendered = append(rendered, r.codeBlock(codeLines, "")...)
+		rendered = append(rendered, r.openBlock(codeLines, codeLanguage)...)
 	}
 	return strings.Join(rendered, "\n")
+}
+
+func markdownGap(rows []string) []string {
+	if n := len(rows); n > 0 && strings.TrimSpace(rows[n-1]) != "" {
+		return append(rows, "")
+	}
+	return rows
 }
 
 func markdownHeading(line string) (string, bool) {
@@ -135,11 +133,12 @@ func markdownHeading(line string) (string, bool) {
 	return strings.TrimSpace(line[level:]), true
 }
 
+// Styles combine, so bold text can hold code.
 type markdownInlineStyle uint8
 
 const (
-	markdownPlain markdownInlineStyle = iota
-	markdownStrong
+	markdownStrong markdownInlineStyle = 1 << iota
+	markdownEmphasis
 	markdownCode
 	markdownLink
 	markdownImage
@@ -151,8 +150,8 @@ type markdownInlineRune struct {
 }
 
 // Parse emphasis before wrapping so delimiters can span visual lines.
-func wrapMarkdownInline(line string, width int) []string {
-	return wrapInlineRunes(parseMarkdownInline(line), width, false)
+func (r markdownRenderer) wrap(line string, width int) []string {
+	return wrapInlineRunes(parseMarkdownInline(line, 0), width, r.scrollback)
 }
 
 // Replace only the separating space. Leave long tokens intact in scrollback
@@ -168,7 +167,7 @@ func wrapInlineRunes(runes []markdownInlineRune, width int, scrollback bool) []s
 			cells = 4
 		}
 		columns += cells
-		if cluster == " " && runes[i].style != markdownCode && i > start && runes[i-1].r != ' ' && rest != "" {
+		if cluster == " " && runes[i].style&markdownCode == 0 && i > start && runes[i-1].r != ' ' && rest != "" {
 			space, spaceColumn = i, columns
 		}
 		if columns > width {
@@ -187,26 +186,26 @@ func wrapInlineRunes(runes []markdownInlineRune, width int, scrollback bool) []s
 	return append(lines, renderMarkdownRunes(runes[start:]))
 }
 
-func parseMarkdownInline(line string) []markdownInlineRune {
+func parseMarkdownInline(line string, style markdownInlineStyle) []markdownInlineRune {
 	var out []markdownInlineRune
 	for len(line) > 0 {
 		if strings.HasPrefix(line, "![") {
 			if text, rest, ok := markdownImageParts(line); ok {
-				out = appendMarkdownRunes(out, text, markdownImage)
+				out = appendMarkdownRunes(out, text, style|markdownImage)
 				line = rest
 				continue
 			}
 		}
 		if strings.HasPrefix(line, "[") {
 			if text, rest, ok := markdownLinkParts(line); ok {
-				out = appendMarkdownRunes(out, text, markdownLink)
+				out = appendMarkdownRunes(out, text, style|markdownLink)
 				line = rest
 				continue
 			}
 		}
 		if strings.HasPrefix(line, "`") {
 			if end := strings.Index(line[1:], "`"); end >= 0 {
-				out = appendMarkdownRunes(out, line[1:end+1], markdownCode)
+				out = appendMarkdownRunes(out, line[1:end+1], style|markdownCode)
 				line = line[end+2:]
 				continue
 			}
@@ -214,17 +213,47 @@ func parseMarkdownInline(line string) []markdownInlineRune {
 		if (strings.HasPrefix(line, "**") || strings.HasPrefix(line, "__")) && canOpenMarkdownStrong(out) {
 			delimiter := line[:2]
 			if end := strings.Index(line[2:], delimiter); end >= 0 {
-				out = appendMarkdownRunes(out, line[2:end+2], markdownStrong)
+				if strings.HasPrefix(line[end+4:], delimiter[:1]) {
+					end++ // ***both***: the outer pair closes last.
+				}
+				out = append(out, parseMarkdownInline(line[2:end+2], style|markdownStrong)...)
 				line = line[end+4:]
 				continue
 			}
 		}
+		if inner, rest, ok := markdownEmphasisParts(out, line); ok {
+			out = append(out, parseMarkdownInline(inner, style|markdownEmphasis)...)
+			line = rest
+			continue
+		}
 
 		r, size := utf8.DecodeRuneInString(line)
-		out = append(out, markdownInlineRune{r: r, style: markdownPlain})
+		out = append(out, markdownInlineRune{r: r, style: style})
 		line = line[size:]
 	}
 	return out
+}
+
+// markdownEmphasisParts is strict about what surrounds the marks, so globs,
+// pointers and snake_case stay as they are.
+func markdownEmphasisParts(out []markdownInlineRune, line string) (inner, rest string, ok bool) {
+	if line[0] != '*' && line[0] != '_' {
+		return "", "", false
+	}
+	if len(out) > 0 && !unicode.IsSpace(out[len(out)-1].r) && !strings.ContainsRune("([{\"'“‘—", out[len(out)-1].r) {
+		return "", "", false
+	}
+	end := strings.IndexByte(line[1:], line[0])
+	if end <= 0 {
+		return "", "", false
+	}
+	inner, rest = line[1:end+1], line[end+2:]
+	first, _ := utf8.DecodeRuneInString(inner)
+	last, _ := utf8.DecodeLastRuneInString(inner)
+	next, _ := utf8.DecodeRuneInString(rest)
+	ok = !unicode.IsSpace(first) && !unicode.IsSpace(last) &&
+		(rest == "" || !unicode.IsLetter(next) && !unicode.IsDigit(next) && next != rune(line[0]))
+	return inner, rest, ok
 }
 
 func markdownLinkParts(line string) (string, string, bool) {
@@ -309,6 +338,17 @@ func markdownText(runes []markdownInlineRune) string {
 	return b.String()
 }
 
+func trimMarkdownSpace(runes []markdownInlineRune) []markdownInlineRune {
+	start, end := 0, len(runes)
+	for start < end && unicode.IsSpace(runes[start].r) {
+		start++
+	}
+	for end > start && unicode.IsSpace(runes[end-1].r) {
+		end--
+	}
+	return runes[start:end]
+}
+
 func renderMarkdownRunes(runes []markdownInlineRune) string {
 	var b strings.Builder
 	for start := 0; start < len(runes); {
@@ -316,22 +356,29 @@ func renderMarkdownRunes(runes []markdownInlineRune) string {
 		for end < len(runes) && runes[end].style == runes[start].style {
 			end++
 		}
-		text := markdownText(runes[start:end])
-		switch runes[start].style {
-		case markdownStrong:
-			b.WriteString(chatStrongStyle.Render(text))
-		case markdownCode:
-			b.WriteString(chatInlineCodeStyle.Render(text))
-		case markdownLink:
-			b.WriteString(chatLinkStyle.Render(text))
-		case markdownImage:
-			b.WriteString(chatImageStyle.Render(text))
-		default:
-			b.WriteString(text)
-		}
+		b.WriteString(markdownStyle(runes[start].style).Render(markdownText(runes[start:end])))
 		start = end
 	}
 	return b.String()
+}
+
+func markdownStyle(on markdownInlineStyle) lipgloss.Style {
+	style := lipgloss.NewStyle()
+	switch {
+	case on&markdownCode != 0:
+		style = chatInlineCodeStyle
+	case on&markdownLink != 0:
+		style = chatLinkStyle
+	case on&markdownImage != 0:
+		style = chatImageStyle
+	}
+	if on&markdownStrong != 0 {
+		style = style.Bold(true)
+	}
+	if on&markdownEmphasis != 0 {
+		style = style.Italic(true)
+	}
+	return style
 }
 
 func markdownThematicBreak(line string) bool {
@@ -440,7 +487,7 @@ func markdownListItemMatch(line string) (markdownListMarker, bool) {
 	}
 }
 
-func renderMarkdownList(lines []string, width int) ([]string, int) {
+func (r markdownRenderer) list(lines []string) ([]string, int) {
 	first, ok := markdownListItemMatch(lines[0])
 	if !ok {
 		return nil, 0
@@ -457,7 +504,7 @@ func renderMarkdownList(lines []string, width int) ([]string, int) {
 				break
 			}
 			if item.indent > baseIndent {
-				sub, subConsumed := renderMarkdownList(lines[consumed:], width)
+				sub, subConsumed := r.list(lines[consumed:])
 				if subConsumed > 0 {
 					rendered = append(rendered, sub...)
 					consumed += subConsumed
@@ -466,10 +513,10 @@ func renderMarkdownList(lines []string, width int) ([]string, int) {
 				}
 			}
 			if pendingBlank {
-				rendered = append(rendered, "")
+				rendered = markdownGap(rendered)
 				pendingBlank = false
 			}
-			itemLines, itemConsumed := renderMarkdownListItem(lines[consumed:], width)
+			itemLines, itemConsumed := r.listItem(lines[consumed:])
 			rendered = append(rendered, itemLines...)
 			consumed += itemConsumed
 			continue
@@ -488,13 +535,13 @@ func (item markdownListMarker) prefix() string {
 	return strings.Repeat(" ", item.indent) + markdownListBullet(item) + " "
 }
 
-func renderMarkdownListItem(lines []string, width int) ([]string, int) {
+func (r markdownRenderer) listItem(lines []string) ([]string, int) {
 	item, _ := markdownListItemMatch(lines[0])
 	contentIndent := item.indent + len(item.marker) + 1
-	textWidth := max(1, width-contentIndent)
+	textWidth := max(1, r.width-contentIndent)
 
 	var rendered []string
-	first := wrapMarkdownInline(item.content, textWidth)
+	first := r.wrap(item.content, textWidth)
 	if len(first) == 0 {
 		first = []string{""}
 	}
@@ -507,6 +554,11 @@ func renderMarkdownListItem(lines []string, width int) ([]string, int) {
 	consumed := 1
 	for consumed < len(lines) {
 		line := lines[consumed]
+		if held, heldConsumed := r.listBlock(lines[consumed:], contentIndent); heldConsumed > 0 {
+			rendered = append(append(markdownGap(rendered), held...), "")
+			consumed += heldConsumed
+			continue
+		}
 		if strings.TrimSpace(line) == "" {
 			next := consumed + 1
 			for next < len(lines) && strings.TrimSpace(lines[next]) == "" {
@@ -519,17 +571,19 @@ func renderMarkdownListItem(lines []string, width int) ([]string, int) {
 			nextItem, isNextItem := markdownListItemMatch(nextLine)
 			if isNextItem && nextItem.indent >= contentIndent {
 				consumed = next
-				sub, subConsumed := renderMarkdownList(lines[consumed:], width)
+				sub, subConsumed := r.list(lines[consumed:])
 				rendered = append(rendered, sub...)
 				consumed += subConsumed
 				continue
 			}
 			if !isNextItem && indentOf(nextLine) >= contentIndent {
-				consumed++
-				para, paraConsumed := markdownContinuationParagraph(lines[consumed:], contentIndent, width)
+				consumed = next
+				if _, held := r.listBlock(lines[consumed:], contentIndent); held > 0 {
+					continue
+				}
+				para, paraConsumed := r.continuationParagraph(lines[consumed:], contentIndent)
 				if paraConsumed > 0 {
-					rendered = append(rendered, "")
-					rendered = append(rendered, para...)
+					rendered = append(markdownGap(rendered), para...)
 					consumed += paraConsumed
 					continue
 				}
@@ -539,13 +593,13 @@ func renderMarkdownListItem(lines []string, width int) ([]string, int) {
 		}
 		nested, isNested := markdownListItemMatch(line)
 		if isNested && nested.indent >= contentIndent {
-			sub, subConsumed := renderMarkdownList(lines[consumed:], width)
+			sub, subConsumed := r.list(lines[consumed:])
 			rendered = append(rendered, sub...)
 			consumed += subConsumed
 			continue
 		}
 		if !isNested && indentOf(line) >= contentIndent {
-			para, paraConsumed := markdownContinuationParagraph(lines[consumed:], contentIndent, width)
+			para, paraConsumed := r.continuationParagraph(lines[consumed:], contentIndent)
 			if paraConsumed > 0 {
 				rendered = append(rendered, para...)
 				consumed += paraConsumed
@@ -557,11 +611,37 @@ func renderMarkdownListItem(lines []string, width int) ([]string, int) {
 	return rendered, consumed
 }
 
-func markdownContinuationParagraph(lines []string, contentIndent, width int) ([]string, int) {
+// listBlock renders code or a table that belongs to a list item.
+func (r markdownRenderer) listBlock(lines []string, contentIndent int) ([]string, int) {
+	indent := indentOf(lines[0])
+	if indent < contentIndent {
+		return nil, 0
+	}
+	var consumed int
+	if strings.HasPrefix(lines[0][indent:], "```") {
+		for consumed = 1; consumed < len(lines); consumed++ {
+			if strings.HasPrefix(strings.TrimSpace(lines[consumed]), "```") {
+				consumed++
+				break
+			}
+		}
+	} else if _, consumed = renderMarkdownTable(lines, r.width); consumed == 0 {
+		return nil, 0
+	}
+	inner := make([]string, consumed)
+	for i, line := range lines[:consumed] {
+		inner[i] = line[min(indent, indentOf(line)):]
+	}
+	r.width -= contentIndent
+	rows := strings.Split(r.render(strings.Join(inner, "\n")), "\n")
+	return indentLines(rows, strings.Repeat(" ", contentIndent)), consumed
+}
+
+func (r markdownRenderer) continuationParagraph(lines []string, contentIndent int) ([]string, int) {
 	var para []string
 	consumed := 0
 	pad := strings.Repeat(" ", contentIndent)
-	textWidth := max(1, width-contentIndent)
+	textWidth := max(1, r.width-contentIndent)
 	for consumed < len(lines) {
 		line := lines[consumed]
 		if strings.TrimSpace(line) == "" {
@@ -583,7 +663,7 @@ func markdownContinuationParagraph(lines []string, contentIndent, width int) ([]
 	if len(para) == 0 {
 		return nil, 0
 	}
-	wrapped := wrapMarkdownInline(strings.Join(para, " "), textWidth)
+	wrapped := r.wrap(strings.Join(para, " "), textWidth)
 	out := make([]string, len(wrapped))
 	for i, l := range wrapped {
 		out[i] = pad + l
@@ -614,15 +694,27 @@ func indentOf(line string) int {
 	return n
 }
 
+const wholeLines = 1 << 20
+
 func (r markdownRenderer) codeBlock(source []string, language string) []string {
-	if len(source) == 0 {
-		return nil
-	}
-	code := highlightMarkdownCodeBlock(language, strings.Join(source, "\n"), r.codeCache)
+	code := strings.ReplaceAll(strings.Join(source, "\n"), "\t", "    ")
+	highlighted := highlightMarkdownCodeBlock(language, code, r.live)
 	if r.scrollback {
-		return []string{code}
+		return wrapHighlightedMarkdownCode(highlighted, wholeLines)
 	}
-	return wrapHighlightedMarkdownCode(strings.ReplaceAll(code, "\t", "    "), r.width)
+	return wrapHighlightedMarkdownCode(highlighted, max(1, r.width))
+}
+
+// openBlock draws code that's still being written.
+func (r markdownRenderer) openBlock(source []string, language string) []string {
+	if r.live == nil || len(source) == 0 {
+		return r.codeBlock(source, language)
+	}
+	lines := strings.Split(strings.ReplaceAll(strings.Join(source, "\n"), "\t", "    "), "\n")
+	done, last := lines[:len(lines)-1], lines[len(lines)-1]
+	writing, _ := colorCode(language, last)
+	rows := append(slices.Clone(r.live.color(language, done)), writing)
+	return wrapHighlightedMarkdownCode(strings.Join(rows, "\n"), max(1, r.width))
 }
 
 func markdownCodeFenceLanguage(fence string) string {
@@ -633,7 +725,7 @@ func markdownCodeFenceLanguage(fence string) string {
 	return strings.Fields(info)[0]
 }
 
-func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdownCodeBlockCacheKey]string) string {
+func highlightMarkdownCodeBlock(language, source string, live *liveCode) string {
 	if language == "" || source == "" || lipgloss.ColorProfile() == termenv.Ascii {
 		return source
 	}
@@ -644,62 +736,23 @@ func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdown
 		formatter: markdownCodeFormatter(),
 		style:     markdownCodeStyle(),
 	}
-	if codeCache != nil {
-		if highlighted, ok := (*codeCache)[key]; ok {
+	if live != nil {
+		if highlighted, ok := live.blocks[key]; ok {
 			return highlighted
 		}
 	}
 
-	var rendered strings.Builder
-	if lexer := lexers.Get(language); lexer != nil && lexer.Config().Name == "Bash" {
-		if err := highlightShell(&rendered, lexer, source); err != nil {
-			return source
-		}
-	} else if err := quick.Highlight(&rendered, source, language, key.formatter, key.style); err != nil {
+	highlighted, ok := colorCode(language, source)
+	if !ok {
 		return source
 	}
-	highlighted := rendered.String()
-	if !strings.HasSuffix(source, "\n") {
-		highlighted = strings.TrimSuffix(highlighted, "\n")
-	}
-	if codeCache != nil {
-		if *codeCache == nil {
-			*codeCache = make(map[markdownCodeBlockCacheKey]string)
+	if live != nil {
+		if live.blocks == nil {
+			live.blocks = make(map[markdownCodeBlockCacheKey]string)
 		}
-		(*codeCache)[key] = highlighted
+		live.blocks[key] = highlighted
 	}
 	return highlighted
-}
-
-// Bash emits words, whitespace and flags as separate Text tokens. The quick
-// formatter coalesces them, losing the boundaries we need for coloring.
-func highlightShell(out *strings.Builder, lexer chroma.Lexer, source string) error {
-	next, err := lexer.Tokenise(nil, source)
-	if err != nil {
-		return err
-	}
-	for token := next(); token != chroma.EOF; token = next() {
-		value := token.Value
-		var style lipgloss.Style
-		switch {
-		case token.Type == chroma.NameBuiltin,
-			token.Type == chroma.Text && !strings.HasPrefix(value, "-") && strings.Trim(value, " \t\n<>$") != "":
-			style = chatShellWordStyle
-		case token.Type.InSubCategory(chroma.LiteralString):
-			style = chatShellStringStyle
-		case token.Type == chroma.NameVariable || token.Type == chroma.Keyword:
-			style = chatInlineCodeStyle
-		case token.Type.InCategory(chroma.Comment):
-			style = chatMetaStyle
-		default:
-			out.WriteString(value)
-			continue
-		}
-		// Rendering a multiline token as a single box would pad shorter lines.
-		lines := styleLines(strings.Split(value, "\n"), style.TabWidth(lipgloss.NoTabConversion))
-		out.WriteString(strings.Join(lines, "\n"))
-	}
-	return nil
 }
 
 func wrapHighlightedMarkdownCode(highlighted string, width int) []string {
@@ -761,168 +814,203 @@ func markdownCodeFormatter() string {
 
 func markdownCodeStyle() string {
 	if lipgloss.HasDarkBackground() {
-		return "github-dark"
+		return "ollama-dark"
 	}
-	return "github"
+	return "ollama-light"
 }
 
+// A cell is the lines its <br> tags split it into.
+type markdownCell [][]markdownInlineRune
+
+var markdownBreak = regexp.MustCompile(`(?i)<br\s*/?>`)
+
+func newMarkdownCell(text string, style markdownInlineStyle) (cell markdownCell) {
+	text = strings.ReplaceAll(text, "\ufe0f", "") // Terminals disagree on how wide it makes a symbol.
+	for _, line := range markdownBreak.Split(text, -1) {
+		cell = append(cell, parseMarkdownInline(strings.TrimSpace(line), style))
+	}
+	return cell
+}
+
+// widths are the cell's longest line and its longest word.
+func (cell markdownCell) widths() (line, word int) {
+	for _, runes := range cell {
+		row, run := 0, 0
+		for _, item := range runes {
+			w := runewidth.RuneWidth(item.r)
+			row += w
+			if run += w; unicode.IsSpace(item.r) {
+				run = 0
+			}
+			word = max(word, run)
+		}
+		line = max(line, row)
+	}
+	return line, word
+}
+
+func (cell markdownCell) wrap(width int) (rows []string) {
+	for _, runes := range cell {
+		rows = append(rows, wrapInlineRunes(runes, width, false)...)
+	}
+	return rows
+}
+
+// renderMarkdownTable draws a grid with cells that wrap. A table too wide for
+// that becomes a list, one row after another.
 func renderMarkdownTable(lines []string, width int) ([]string, int) {
-	if len(lines) < 2 || !looksLikeMarkdownTableRow(lines[0]) || !isMarkdownTableSeparator(lines[1]) {
+	if len(lines) < 2 || !strings.Contains(lines[0], "|") || !isMarkdownTableSeparator(lines[1]) {
 		return nil, 0
 	}
-
-	var rows [][]string
+	var rows [][]markdownCell
+	var natural, words []int
 	consumed := 0
-	for consumed < len(lines) && looksLikeMarkdownTableRow(lines[consumed]) {
-		if consumed == 1 && isMarkdownTableSeparator(lines[consumed]) {
-			consumed++
+	for ; consumed < len(lines) && strings.Contains(lines[consumed], "|"); consumed++ {
+		if consumed == 1 {
 			continue
 		}
-		rows = append(rows, parseMarkdownTableRow(lines[consumed]))
-		consumed++
-	}
-	if len(rows) == 0 {
-		return nil, 0
+		var row []markdownCell
+		style := markdownInlineStyle(0)
+		if consumed == 0 {
+			style = markdownStrong
+		}
+		for i, text := range parseMarkdownTableRow(lines[consumed]) {
+			row = append(row, newMarkdownCell(text, style))
+			if i == len(natural) {
+				natural, words = append(natural, 1), append(words, 1)
+			}
+			line, word := row[i].widths()
+			natural[i], words[i] = max(natural[i], line), max(words[i], word)
+		}
+		rows = append(rows, row)
 	}
 
-	columnCount := 0
-	for _, row := range rows {
-		columnCount = max(columnCount, len(row))
+	columns := len(natural)
+	available := width - 3*columns - 1
+	widths := markdownTableWidths(natural, words, available)
+	if widths == nil {
+		for i := range words {
+			words[i] = min(words[i], 12) // Break long words before giving up on the grid.
+		}
+		widths = markdownTableWidths(natural, words, available)
 	}
-	naturalWidths := make([]int, columnCount)
-	for _, row := range rows {
-		for i := range columnCount {
-			cell := ""
-			if i < len(row) {
-				cell = row[i]
-			}
-			naturalWidths[i] = max(naturalWidths[i], markdownInlineWidth(cell))
+	wrapped := make([][][]string, len(rows))
+	tall := false
+	for i, row := range rows {
+		for c := range min(len(row), len(widths)) {
+			text := row[c].wrap(widths[c])
+			tall = tall || len(text) > 6 && widths[c] < 24
+			wrapped[i] = append(wrapped[i], text)
 		}
 	}
-	widths := markdownTableColumnWidths(naturalWidths, width)
+	if widths == nil || tall {
+		return markdownTableList(rows, width), consumed
+	}
 
-	var rendered []string
-	for rowIndex, row := range rows {
-		wrappedCells := make([][]string, columnCount)
-		rowHeight := 1
-		for i := range columnCount {
-			cell := ""
-			if i < len(row) {
-				cell = row[i]
-			}
-			wrappedCells[i] = wrapMarkdownTableCell(cell, widths[i])
-			rowHeight = max(rowHeight, len(wrappedCells[i]))
+	aligns := parseMarkdownTableRow(lines[1])
+	rule := func(left, middle, right string) string {
+		parts := make([]string, columns)
+		for i, w := range widths {
+			parts[i] = strings.Repeat("─", w+2)
 		}
-		for lineIndex := range rowHeight {
-			cells := make([]string, columnCount)
-			for i := range columnCount {
-				cellLine := ""
-				if lineIndex < len(wrappedCells[i]) {
-					cellLine = wrappedCells[i][lineIndex]
+		return chatTableBorderStyle.Render(left + strings.Join(parts, middle) + right)
+	}
+	bar := chatTableBorderStyle.Render("│")
+	rendered := []string{rule("┌", "┬", "┐")}
+	if strings.Trim(lines[0], "| \t") == "" {
+		wrapped = wrapped[1:]
+	}
+	for i, row := range wrapped {
+		if i > 0 {
+			rendered = append(rendered, rule("├", "┼", "┤"))
+		}
+		height := 1
+		for _, cell := range row {
+			height = max(height, len(cell))
+		}
+		for y := range height {
+			line := bar
+			for c, w := range widths {
+				text, align := "", ""
+				if c < len(row) && y < len(row[c]) {
+					text = row[c][y]
 				}
-				cells[i] = padPlainLine(cellLine, widths[i])
-			}
-			line := strings.Join(cells, chatTableBorderStyle.Render(" | "))
-			if rowIndex == 0 {
-				line = chatHeaderStyle.Render(stripANSIForWidth(line))
+				if c < len(aligns) {
+					align = aligns[c]
+				}
+				line += " " + alignMarkdownCell(text, align, w) + " " + bar
 			}
 			rendered = append(rendered, line)
 		}
 	}
-	return rendered, consumed
+	return append(rendered, rule("└", "┴", "┘")), consumed
 }
 
-func markdownTableColumnWidths(naturalWidths []int, width int) []int {
-	if len(naturalWidths) == 0 {
-		return nil
-	}
-	separatorWidth := max(0, len(naturalWidths)-1) * lipglossWidth(" | ")
-	available := max(1, width-separatorWidth)
-	widths := make([]int, len(naturalWidths))
-	minWidths := make([]int, len(naturalWidths))
-	for i, natural := range naturalWidths {
-		widths[i] = max(1, natural)
-		minWidth := min(widths[i], 12)
-		if i == 0 {
-			minWidth = min(widths[i], 4)
+func alignMarkdownCell(text, align string, width int) string {
+	space := max(0, width-lipgloss.Width(text))
+	left := 0
+	if strings.HasSuffix(align, ":") {
+		left = space
+		if strings.HasPrefix(align, ":") {
+			left = space / 2
 		}
-		minWidths[i] = max(1, minWidth)
 	}
+	return strings.Repeat(" ", left) + text + strings.Repeat(" ", space-left)
+}
 
-	for sumInts(widths) > available {
-		index := widestShrinkableColumn(widths, minWidths)
-		if index < 0 {
-			break
-		}
-		widths[index]--
+// markdownTableWidths narrows the widest columns until the table fits. It
+// returns nil if that takes a column below its least width.
+func markdownTableWidths(natural, least []int, available int) []int {
+	widths, total := slices.Clone(natural), 0
+	for _, w := range widths {
+		total += w
 	}
-	for sumInts(widths) > available {
-		index := widestColumn(widths)
-		if index < 0 || widths[index] <= 1 {
-			break
+	for ; total > available; total-- {
+		widest := -1
+		for i, w := range widths {
+			if w > least[i] && (widest < 0 || w > widths[widest]) {
+				widest = i
+			}
 		}
-		widths[index]--
+		if widest < 0 {
+			return nil
+		}
+		widths[widest]--
 	}
 	return widths
 }
 
-func widestShrinkableColumn(widths, minWidths []int) int {
-	index := -1
-	for i, width := range widths {
-		if width <= minWidths[i] {
-			continue
+func markdownTableList(rows [][]markdownCell, width int) (rendered []string) {
+	oneLine := func(cell markdownCell) (runes []markdownInlineRune) {
+		for _, line := range cell {
+			runes = append(append(runes, line...), markdownInlineRune{r: ' '})
 		}
-		if index < 0 || width > widths[index] {
-			index = i
+		return trimMarkdownSpace(runes)
+	}
+	for i, row := range rows[1:] {
+		if i > 0 {
+			rendered = append(rendered, "")
+		}
+		for c, cell := range row {
+			var label []markdownInlineRune
+			if c < len(rows[0]) {
+				label = oneLine(rows[0][c])
+			}
+			if len(label) > 0 {
+				label = appendMarkdownRunes(label, ": ", markdownStrong)
+			}
+			rendered = append(rendered, wrapInlineRunes(append(label, oneLine(cell)...), width, false)...)
 		}
 	}
-	return index
-}
-
-func widestColumn(widths []int) int {
-	index := -1
-	for i, width := range widths {
-		if index < 0 || width > widths[index] {
-			index = i
-		}
-	}
-	return index
-}
-
-func sumInts(values []int) int {
-	sum := 0
-	for _, value := range values {
-		sum += value
-	}
-	return sum
-}
-
-func wrapMarkdownTableCell(cell string, width int) []string {
-	lines := wrapInlineRunes(parseMarkdownInline(cell), max(1, width), false)
-	if len(lines) == 0 {
-		return []string{""}
-	}
-	return lines
-}
-
-func markdownInlineWidth(cell string) int {
-	return ansi.StringWidth(markdownText(parseMarkdownInline(cell)))
-}
-
-func looksLikeMarkdownTableRow(line string) bool {
-	line = strings.TrimSpace(line)
-	return strings.Contains(line, "|") && strings.Count(line, "|") >= 1
+	return rendered
 }
 
 func isMarkdownTableSeparator(line string) bool {
-	cells := parseMarkdownTableRow(line)
-	if len(cells) == 0 {
+	if !strings.Contains(line, "|") {
 		return false
 	}
-	for _, cell := range cells {
-		cell = strings.TrimSpace(cell)
-		cell = strings.TrimPrefix(cell, ":")
-		cell = strings.TrimSuffix(cell, ":")
+	for _, cell := range parseMarkdownTableRow(line) {
+		cell = strings.TrimSuffix(strings.TrimPrefix(cell, ":"), ":")
 		if cell == "" || strings.Trim(cell, "-") != "" {
 			return false
 		}
@@ -930,29 +1018,30 @@ func isMarkdownTableSeparator(line string) bool {
 	return true
 }
 
-func parseMarkdownTableRow(line string) []string {
-	line = strings.TrimSpace(line)
-	line = strings.TrimPrefix(line, "|")
-	line = strings.TrimSuffix(line, "|")
-	raw := strings.Split(line, "|")
-	cells := make([]string, 0, len(raw))
-	for _, cell := range raw {
-		cells = append(cells, strings.TrimSpace(cell))
+// parseMarkdownTableRow keeps a | that is escaped or inside code.
+func parseMarkdownTableRow(line string) (cells []string) {
+	line = strings.TrimPrefix(strings.TrimSpace(line), "|")
+	start, code := 0, false
+	add := func(end int) {
+		cells = append(cells, strings.ReplaceAll(strings.TrimSpace(line[start:end]), `\|`, "|"))
+		start = end + 1
+	}
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '\\':
+			if i+1 < len(line) && line[i+1] == '|' {
+				i++
+			}
+		case '`':
+			code = !code && strings.Contains(line[i+1:], "`")
+		case '|':
+			if !code {
+				add(i)
+			}
+		}
+	}
+	if start < len(line) {
+		add(len(line))
 	}
 	return cells
-}
-
-func padPlainLine(line string, width int) string {
-	if extra := width - lipglossWidth(line); extra > 0 {
-		return line + strings.Repeat(" ", extra)
-	}
-	return line
-}
-
-func stripANSIForWidth(line string) string {
-	return stripChatANSI(line)
-}
-
-func lipglossWidth(line string) int {
-	return lipgloss.Width(line)
 }

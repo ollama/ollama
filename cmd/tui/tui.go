@@ -14,6 +14,7 @@ import (
 
 // TerminalText preserves line breaks and tabs while replacing untrusted terminal controls.
 func TerminalText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return strings.Map(func(r rune) rune {
 		if r != '\n' && r != '\t' && unicode.IsControl(r) {
 			return '�'

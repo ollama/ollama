@@ -220,7 +220,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		t.selectModel(ctx, opts.Model, info, true)
 		state := chatui.State{SessionState: t.state(), Preferences: chatui.Preferences{
 			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap,
-			HideThinking: opts.HideThinking,
+			HideThinking: opts.HideThinking || !cmd.Flags().Changed("think") && !cmd.Flags().Changed("verbose"),
 		}}
 		if discover {
 			state.DiscoverAccount = t.discoverAccount()
@@ -228,7 +228,6 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		} else {
 			t.refreshModels(installed)
 		}
-		state.InitialSuggestion = t.suggestion()
 		state.InitialAllocation = t.allocationRefresh()
 		return chatui.Run(ctx, state, t.conversation.prompt, t.execute)
 	}
@@ -503,10 +502,14 @@ func (t *taskSession) state() chatui.SessionState {
 		Model: t.modelLabel(), Dir: t.dir, Context: t.window,
 		MultiModal:       t.opts.MultiModal,
 		SuppressThinking: t.opts.HideThinking,
+		Loaded:           t.cloud || t.allocated > 0,
 		Commands:         t.commands(),
 	}
 	if t.opts.Think != nil {
 		s.ThinkingEffort = fmt.Sprint(t.opts.Think.Value)
+	}
+	if controls := t.opts.ThinkingControls; controls != nil {
+		s.DefaultEffort, _ = controls.Default.(string)
 	}
 	if t.enabled() {
 		s.Permissions = &t.approvals
@@ -645,6 +648,7 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 		in.Text = text
 		in.Images = append(in.Images, imgs...)
 	}
+	t.conversation.sent = append(t.conversation.sent, sentMessage{in.ID, t.conversation.prompt})
 	s, options := t.core()
 	// Only the conversation client participates. Review and compaction have private prompts.
 	if reporter, ok := sink.(requestReporter); ok {
