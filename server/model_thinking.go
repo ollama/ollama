@@ -8,6 +8,7 @@ import (
 
 	"github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/model/renderers"
+	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -102,8 +103,22 @@ func (m *Model) genericThinking() *model.Thinking {
 	return m.Thinking()
 }
 
+// usesNativeChatTemplate reports whether llama.cpp will render this model's
+// embedded GGUF chat template. "xhigh" is forwarded verbatim because those
+// templates reject Ollama's legacy alias "max".
+func (m *Model) usesNativeChatTemplate() bool {
+	return m != nil && m.HasChatTemplate && chatModeForModel(m) == chatExecutionModeNative
+}
+
+// allowsNativeTemplateThink reports whether a legacy-invalid think value is
+// the effort name an embedded chat template accepts verbatim.
+func (m *Model) allowsNativeTemplateThink(think *model.ThinkValue) bool {
+	return m.usesNativeChatTemplate() && think != nil && think.String() == "xhigh"
+}
+
 // lookupThinking lets compatibility middleware preserve named efforts only for
-// local generic renderers. Other models keep the existing protocol conversions.
+// local generic renderers. Native chat templates keep "xhigh"; other models
+// keep the existing protocol conversions.
 func lookupThinking(name string) *model.Thinking {
 	ref, err := parseAndValidateModelRef(name)
 	if err != nil || ref.Source == modelSourceCloud {
@@ -116,6 +131,9 @@ func lookupThinking(name string) *model.Thinking {
 	m, err := GetModel(canonical.String())
 	if err != nil {
 		return nil
+	}
+	if m.usesNativeChatTemplate() {
+		return openai.NativeChatTemplateThinking()
 	}
 	return m.genericThinking()
 }
