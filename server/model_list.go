@@ -94,14 +94,14 @@ func describeModelRows(name model.Name, mf *manifest.Manifest) ([]api.ListModelR
 			continue
 		}
 
-		runner, err := normalizeRunner(child.Runner)
+		runner, err := normalizeRunner(resolved.Runner)
 		if err != nil {
 			return nil, err
 		}
 
-		m, err := GetModelForRunner(name.String(), child.Runner)
+		m, err := GetModelForRunner(name.String(), resolved.Runner)
 		if err != nil {
-			slog.Warn("could not load model to describe it", "model", name.String(), "runner", child.Runner, "error", err)
+			slog.Warn("could not load model to describe it", "model", name.String(), "runner", resolved.Runner, "error", err)
 			m = nil
 		}
 

@@ -345,6 +345,50 @@ func TestListShowsPreferredManifestListChild(t *testing.T) {
 	}
 }
 
+func TestListUsesResolvedManifestListChildRunner(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	cfg := makeManifestListConfig(t, manifest.FormatGGUF)
+	weights, err := manifest.NewLayer(bytes.NewReader([]byte("weights")), "application/vnd.ollama.image.model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.WriteManifestWithMetadata(model.ParseName("resolved-child"), cfg, []manifest.Layer{weights}, manifest.RunnerGGML, manifest.FormatGGUF); err != nil {
+		t.Fatal(err)
+	}
+	child, err := manifest.ParseNamedManifest(model.ParseName("resolved-child"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A manifest-list entry is written with its own runner/format metadata. It
+	// can disagree with the child blob it points at, for example when another
+	// client wrote the list. Listing must describe the child that is actually
+	// resolved, as /api/show does.
+	ref, err := manifest.NewManifestReference(child.BlobDigest(), manifest.RunnerLlamaCPP, manifest.FormatGGUF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentData, err := json.Marshal(manifest.Manifest{
+		SchemaVersion: 2,
+		MediaType:     manifest.MediaTypeManifestList,
+		Manifests:     []manifest.Manifest{ref},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.WriteManifestData(model.ParseName("resolved-list"), parentData); err != nil {
+		t.Fatal(err)
+	}
+
+	got := listedModel(t, "resolved-list:latest")
+	if got.Details.Runner != manifest.RunnerGGML {
+		t.Fatalf("runner = %q, want %q from the resolved child manifest", got.Details.Runner, manifest.RunnerGGML)
+	}
+}
+
 func TestBuildModelListSummaryRejectsInvalidRunner(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
