@@ -51,6 +51,20 @@ func TestTopKIndicesMatchesSingleSort(t *testing.T) {
 	})
 }
 
+func TestSortedTopKIndices(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		const k = 20
+		for _, width := range []int{100, topKChunk, 2*topKChunk + 7} {
+			scores := distinctValues(2, width)
+			got := SortedTopKIndices(scores, k)
+			want := scores.Negative().ArgsortAxis(-1).Slice(Slice(), Slice(0, k))
+			if !slices.Equal(got.Ints(), want.AsType(DTypeInt32).Ints()) {
+				t.Errorf("width %d: indices differ from descending score order", width)
+			}
+		}
+	})
+}
+
 // A row with fewer finite values than k still returns unique, in-range indices.
 func TestTopKIndicesMaskedRow(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
