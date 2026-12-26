@@ -1,120 +1,918 @@
 @import "tailwindcss";
-@plugin "@tailwindcss/typography";
-@import "katex/dist/katex.min.css";
 
-@custom-variant dark {
-  @media (prefers-color-scheme: dark) {
-    &:not(.light-only, .light-only *) {
-      @slot;
+/* Ollama's own fonts, version 1.6, from github.com/ollama/ollama-font, with every
+   weight in each file. They cover Latin, Greek and Cyrillic; other scripts come
+   from the system's fonts. */
+@font-face {
+  font-family: "Ollama";
+  src: url("./fonts/Ollama.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: block;
+}
+@font-face {
+  font-family: "Ollama";
+  src: url("./fonts/Ollama-Italic.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: block;
+}
+@font-face {
+  font-family: "Ollama Mono";
+  src: url("./fonts/OllamaMono.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: block;
+}
+
+/* Ollama's look: white surfaces, near-black text, thin
+   neutral borders, round pills, 15-point reading text, plain replies and
+   gray message bubbles, and floating glass for what's over the page.
+   Components use these names (bg-bubble, text-muted, border-line, ...)
+   rather than raw colors, so the look changes here. */
+
+@theme {
+  --font-sans:
+    "Ollama", -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+  /* Monospace looks bigger than the text around it, so it's set smaller:
+     13.5px in replies and for commands, 13px in blocks of code, and 12px for
+     output and diffs. */
+  --font-mono:
+    "Ollama Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* How long what's beside something takes to make room for it. */
+  --pane: 0.32s;
+  /* The middle of the window's top row: its own buttons on a Mac
+     (window_darwin.m), which stay put as the page zooms, the sidebar's, the
+     chat's name, and the header of what's at the right. --bar is how tall the
+     top is. */
+  --row: calc(24px / var(--zoom, 1));
+  --bar: calc(var(--row) + 26px);
+
+  --color-page: #fff;
+  --color-ink: rgb(10, 10, 10);
+  --color-text2: rgb(64, 64, 64);
+  /* Small text beside the rest, and what matters least, such as hints and
+     line numbers. Both can be read on the page (4.5:1). */
+  --color-muted: rgb(82, 82, 82);
+  --color-subtle: rgb(115, 115, 115);
+  --color-line: rgb(230, 230, 230);
+  --color-line2: rgb(212, 212, 212);
+  /* Under the chat, which is the sidebar's. */
+  --color-side: rgb(236, 236, 236);
+  /* The bubbles that float over the page (float). */
+  --color-float: #fff;
+  --color-card: #fff;
+  /* The message box, which is what's nearest (raised). */
+  --color-raised: #fff;
+  --color-hover: rgb(245, 245, 245);
+  --color-active: rgb(236, 236, 236);
+  --color-glass-hover: rgba(0, 0, 0, 0.04);
+  --color-glass-active: rgba(0, 0, 0, 0.1);
+  --color-bubble: rgb(242, 242, 242);
+  /* The system's accent color, for the caret and check marks. */
+  --color-accent: var(--system);
+  --color-blue: rgb(37, 99, 235);
+  --color-orange: rgb(245, 158, 11);
+  --color-blue-bg: rgb(239, 246, 255);
+  --color-cyan: rgb(14, 116, 144);
+  --color-cyan-bg: rgb(236, 254, 255);
+  --color-green: rgb(20, 120, 69);
+  --color-green-bg: rgb(235, 250, 240);
+  --color-red: rgb(185, 28, 28);
+  --color-red-bg: rgb(254, 241, 241);
+  /* The parts of a chart. */
+  --color-chart-blue: #1a6dff;
+  --color-chart-green: #34c274;
+  --color-chart-purple: #b795f7;
+
+  /* Springs as SwiftUI's spring(response:dampingFraction:)
+     moves: press (0.22, 0.5), arrive (0.35, 0.75), card (0.35, 0.86),
+     pop (0.42, 0.55) and pane (0.42, 0.86). Each runs for as long as its
+     spring takes to settle. WKWebView and WebView2 both know linear(). */
+  --ease-press: linear(
+    0,
+    0.057,
+    0.188,
+    0.358,
+    0.566,
+    0.737,
+    0.884,
+    0.999,
+    1.081,
+    1.132,
+    1.155,
+    1.156,
+    1.14,
+    1.116,
+    1.088,
+    1.059,
+    1.033,
+    1.009,
+    0.993,
+    0.983,
+    0.977,
+    0.975,
+    0.976,
+    0.979,
+    0.984,
+    0.988,
+    0.993,
+    0.997,
+    1,
+    1.002,
+    1.003,
+    1.004,
+    1.004,
+    1.004,
+    1.003,
+    1.002,
+    1.002,
+    1.001,
+    1,
+    1,
+    1
+  );
+  --ease-arrive: linear(
+    0,
+    0.023,
+    0.077,
+    0.163,
+    0.251,
+    0.343,
+    0.435,
+    0.535,
+    0.616,
+    0.69,
+    0.755,
+    0.819,
+    0.866,
+    0.906,
+    0.938,
+    0.967,
+    0.986,
+    1,
+    1.011,
+    1.019,
+    1.023,
+    1.025,
+    1.026,
+    1.025,
+    1.024,
+    1.022,
+    1.019,
+    1.017,
+    1.014,
+    1.012,
+    1.01,
+    1.008,
+    1.006,
+    1.005,
+    1.003,
+    1.002,
+    1.002,
+    1.001,
+    1,
+    1,
+    1
+  );
+  --ease-card: linear(
+    0,
+    0.023,
+    0.075,
+    0.146,
+    0.227,
+    0.311,
+    0.396,
+    0.477,
+    0.553,
+    0.622,
+    0.683,
+    0.738,
+    0.786,
+    0.827,
+    0.861,
+    0.891,
+    0.915,
+    0.935,
+    0.951,
+    0.964,
+    0.973,
+    0.982,
+    0.988,
+    0.993,
+    0.997,
+    0.999,
+    1.001,
+    1.002,
+    1.003,
+    1.004,
+    1.004,
+    1.004,
+    1.004,
+    1.003,
+    1.003,
+    1.003,
+    1.002,
+    1.002,
+    1.002,
+    1.002,
+    1
+  );
+  --ease-pane: linear(
+    0,
+    0.02,
+    0.068,
+    0.133,
+    0.209,
+    0.29,
+    0.37,
+    0.458,
+    0.532,
+    0.6,
+    0.661,
+    0.716,
+    0.764,
+    0.806,
+    0.843,
+    0.873,
+    0.9,
+    0.921,
+    0.939,
+    0.954,
+    0.966,
+    0.977,
+    0.984,
+    0.99,
+    0.994,
+    0.998,
+    1,
+    1.002,
+    1.003,
+    1.003,
+    1.004,
+    1.004,
+    1.004,
+    1.004,
+    1.003,
+    1.003,
+    1.003,
+    1.003,
+    1.002,
+    1.002,
+    1
+  );
+
+  --animate-arrive: arrive 0.36s var(--ease-arrive);
+  --animate-rise: rise 0.22s ease-out;
+  --animate-grow: grow 0.3s var(--ease-card);
+  --animate-peek: peek 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) 0.2s backwards;
+  --animate-pop: pop 0.5s var(--ease-press) backwards;
+  --animate-fade: fade 0.2s;
+  --animate-menu: menu 0.14s ease-out;
+  --animate-spin: spin 0.8s linear infinite;
+  --animate-typing: typing 1.3s cubic-bezier(0.4, 0, 0.5, 1) infinite both;
+  --animate-blink: blink 0.4s ease-in-out;
+  --animate-blinks: blinks 6s ease-in-out infinite;
+
+  @keyframes blinks {
+    0%,
+    95%,
+    100% {
+      transform: none;
+    }
+    97.5% {
+      transform: scaleY(0.05);
+    }
+  }
+  @keyframes blink {
+    15% {
+      transform: scaleY(0.4);
+    }
+    40% {
+      transform: scaleY(0.01);
+    }
+    65% {
+      transform: scaleY(0.4);
+    }
+  }
+
+  @keyframes typing {
+    0%,
+    65%,
+    100% {
+      opacity: 0.3;
+      transform: scale(0.8);
+    }
+    28% {
+      opacity: 0.95;
+      transform: none;
+    }
+  }
+
+  @keyframes arrive {
+    from {
+      opacity: 0;
+      transform: scale(0.9);
+    }
+  }
+  @keyframes rise {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+  @keyframes peek {
+    from {
+      transform: translateY(100%);
+    }
+  }
+  @keyframes grow {
+    from {
+      opacity: 0;
+      transform: scale(0.96);
+    }
+  }
+  @keyframes pop {
+    from {
+      opacity: 0;
+      transform: scale(0.4);
+    }
+  }
+  @keyframes fade {
+    from {
+      opacity: 0;
+    }
+  }
+  @keyframes menu {
+    from {
+      opacity: 0;
+      transform: scale(0.97);
     }
   }
 }
 
-@theme {
-  --font-sans: ui-sans-serif, system-ui, "Segoe UI", sans-serif;
-  --font-rounded:
-    "SF Pro Rounded", ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+/* --system is the accent color as the system has it. */
+:root {
+  --system: #007aff;
+}
+@supports (color: AccentColor) {
+  :root {
+    --system: AccentColor;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-page: rgb(22, 22, 22);
+    --color-ink: rgb(245, 245, 245);
+    --color-text2: rgb(200, 200, 200);
+    --color-muted: rgb(163, 163, 163);
+    --color-subtle: rgb(146, 146, 146);
+    --color-line: rgb(48, 48, 48);
+    --color-line2: rgb(64, 64, 64);
+    --color-side: rgb(38, 38, 38);
+    --color-float: rgb(34, 34, 35);
+    --color-card: rgb(38, 38, 38);
+    --color-raised: rgb(42, 42, 42);
+    --color-hover: rgb(38, 38, 38);
+    --color-active: rgb(48, 48, 48);
+    --color-glass-hover: rgba(255, 255, 255, 0.06);
+    --color-glass-active: rgba(255, 255, 255, 0.11);
+    --color-bubble: rgb(42, 42, 42);
+    --color-accent: color-mix(in srgb, var(--system) 85%, white);
+    --color-blue: rgb(96, 165, 250);
+    --color-orange: rgb(251, 191, 36);
+    --color-blue-bg: rgba(96, 165, 250, 0.14);
+    --color-cyan: rgb(103, 232, 249);
+    --color-cyan-bg: rgba(103, 232, 249, 0.12);
+    --color-green: rgb(74, 222, 128);
+    --color-green-bg: rgba(74, 222, 128, 0.12);
+    --color-red: rgb(248, 113, 113);
+    --color-red-bg: rgba(248, 113, 113, 0.14);
+    --color-chart-blue: #4a8bff;
+    --color-chart-green: #21ad60;
+    --color-chart-purple: #8a45e0;
+  }
+}
+
+/* win: styles what differs on Windows, where the page sits under a native
+   title bar instead of running under the window's buttons (bridge.ts sets
+   data-platform). */
+@custom-variant win (&:where([data-platform="windows"], [data-platform="windows"] *));
+
+/* Hover shows what the pointer is over, whatever the device says it is: a
+   Windows laptop with a touch screen can say it has no hover, which would
+   keep the buttons that show on hover hidden. */
+@custom-variant hover (&:hover);
+
+/* A bubble that floats over the page, as the rail and what opens by it do. */
+@utility float {
+  background: var(--color-float);
+  box-shadow:
+    0 0 0 0.5px rgba(0, 0, 0, 0.09),
+    0 8px 24px rgba(0, 0, 0, 0.07),
+    0 1px 4px rgba(0, 0, 0, 0.06);
+  @media (prefers-color-scheme: dark) {
+    box-shadow:
+      0 0 0 0.5px rgba(255, 255, 255, 0.13),
+      0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+}
+
+/* A message that shows for a moment: black, in light and dark, with a line
+   that shows where what's under it is dark too. */
+@utility toast {
+  background: rgb(10, 10, 10);
+  color: #fff;
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.16),
+    0 10px 28px rgba(0, 0, 0, 0.22),
+    0 2px 6px rgba(0, 0, 0, 0.14);
+}
+
+/* A box to write in, lifted off the page: by its shadow, or in dark mode,
+   where a shadow can't be seen, by being lighter. */
+@utility raised {
+  border: 1px solid var(--color-line);
+  background: var(--color-raised);
+  box-shadow:
+    0 4px 16px rgba(0, 0, 0, 0.07),
+    0 1px 3px rgba(0, 0, 0, 0.05);
+  @media (prefers-color-scheme: dark) {
+    border-color: rgb(60, 60, 60);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  }
+}
+
+/* What's in the middle of the window, clear of the bubbles at its sides,
+   which App.tsx's Room measures, and --inset more. */
+@utility beside {
+  padding-left: calc(var(--left, 0px) + var(--inset, 0px));
+  padding-right: calc(var(--right, 0px) + var(--inset, 0px));
+}
+
+/* Floating glass, for what's over the page, after macOS's Liquid Glass. */
+@utility glass {
+  background: color-mix(in srgb, var(--color-page) 70%, transparent);
+  backdrop-filter: blur(20px) saturate(1.9) brightness(1.04);
+  -webkit-backdrop-filter: blur(20px) saturate(1.9) brightness(1.04);
+  border: 0.5px solid rgba(0, 0, 0, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.6),
+    0 8px 24px rgba(0, 0, 0, 0.08),
+    0 1px 3px rgba(0, 0, 0, 0.05);
+  @media (prefers-color-scheme: dark) {
+    background: color-mix(in srgb, var(--color-float) 80%, transparent);
+    border-color: rgba(255, 255, 255, 0.13);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+}
+
+/* A light passes over text, for what's at work now, such as Thinking. */
+@keyframes shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+@utility shimmer {
+  background: linear-gradient(
+      90deg,
+      var(--color-muted) 35%,
+      var(--color-ink) 50%,
+      var(--color-muted) 65%
+    )
+    0 0 / 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: shimmer 1.8s linear infinite;
+}
+
+/* Where the find box goes: the window's top right corner, or the chat's with
+   the panel open. Under what's in the corner, if something is, and under the
+   chat's name where the two would meet; beside the chat's environment; and
+   on the panel, where it covers the chat. */
+@utility find-corner {
+  top: 8px;
+  right: calc(var(--panel, 0px) + 8px);
+  @media (max-width: 820px) {
+    top: calc(var(--bar) + 4px);
+  }
+  :where(:has([data-corner] button)) & {
+    top: calc(var(--bar) + 4px);
+    right: calc(var(--panel, 0px) + 14px);
+  }
+  [data-roomy] & {
+    top: 8px;
+    right: 244px;
+  }
+  [data-covered] & {
+    top: calc(var(--bar) + 96px);
+    right: 24px;
+  }
+}
+
+/* 28px buttons in the window's top row. */
+@utility title-row {
+  top: calc(var(--row) - 14px);
+}
+
+/* What scrolls under the window's top fades into the page, softly
+   (Veils): it's gone by --from, and all there --soft below. Black over white
+   would turn to a gradient in it, so the person's messages sit over it, and
+   each dissolves as one as it nears the top. Where that can't be done, they
+   just slide under. WebKit looks at every such animation each time anything on
+   the page changes, so only those near what's in view have one (useNear). */
+@utility veil {
+  background: linear-gradient(
+    to bottom,
+    var(--color-page) var(--from),
+    color-mix(in srgb, var(--color-page) 84%, transparent)
+      calc(var(--from) + var(--soft) * 0.25),
+    color-mix(in srgb, var(--color-page) 50%, transparent)
+      calc(var(--from) + var(--soft) * 0.5),
+    color-mix(in srgb, var(--color-page) 16%, transparent)
+      calc(var(--from) + var(--soft) * 0.75),
+    transparent calc(var(--from) + var(--soft))
+  );
+}
+@utility dissolves {
+  position: relative;
+  z-index: 2;
+  @supports (animation-timeline: view()) {
+    &[data-near]:not([data-incognito] *) {
+      animation: dissolve linear both;
+      animation-timeline: view(block calc(var(--bar) + 12px) 0px);
+      animation-range: exit-crossing calc(100% - 48px) exit-crossing 100%;
+    }
+  }
+}
+@keyframes dissolve {
+  to {
+    opacity: 0;
+  }
+}
+
+/* The chat ends behind the middle of the message box, a clean edge: --cut,
+   which the chat sets, is how far that is from the bottom. A mask cuts it,
+   rather than its size, so the scroll bar's strip at the right (10px) runs
+   the window's full height. */
+@utility edges {
+  mask-image:
+    linear-gradient(
+      to bottom,
+      #000 calc(100% - var(--cut, 38px)),
+      transparent calc(100% - var(--cut, 38px))
+    ),
+    linear-gradient(#000, #000);
+  mask-size:
+    calc(100% - 10px) 100%,
+    10px 100%;
+  mask-position:
+    0 0,
+    100% 0;
+  mask-repeat: no-repeat;
+}
+
+/* Windows has a title bar of its own above the page. */
+:root[data-platform="windows"] {
+  --row: 24px;
+  --bar: 50px;
+  --color-side: var(--color-page);
+}
+
+/* A chat's name sweeps in from the left as its model gives it (useName). */
+@property --sweep {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 130%;
+}
+@keyframes sweep {
+  from {
+    --sweep: 0%;
+  }
+  to {
+    --sweep: 130%;
+  }
+}
+@utility sweep {
+  mask-image: linear-gradient(
+    to right,
+    #000 calc(var(--sweep) - 30%),
+    transparent var(--sweep)
+  );
+  animation: sweep 0.9s cubic-bezier(0.45, 0.05, 0.3, 1) both;
+}
+
+/* How dark a scroll bar is, which fades. */
+@property --thumb {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 0%;
 }
 
 @layer base {
-  :root {
-    color-scheme: light dark;
+  * {
+    overscroll-behavior: contain;
   }
-
-  .light-only {
-    color-scheme: light;
+  /* In a chat, though, the chat scrolls on from code and output. */
+  [data-thread] * {
+    overscroll-behavior-y: auto;
   }
-
-  a[href],
-  button:not(:disabled),
-  [role="button"]:not([aria-disabled="true"]) {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  /* The page behaves like a Mac window, not a web page. Its text is drawn
+     thin (antialiased). */
+  body {
+    @apply bg-side font-sans text-[14px] leading-[1.4] text-ink antialiased;
+    cursor: default;
+    user-select: none;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  textarea,
+  input,
+  select {
+    user-select: text;
+  }
+  /* The caret is the accent color, as in a native text field. */
+  textarea,
+  input {
+    caret-color: var(--color-accent);
+  }
+  a {
+    cursor: default;
+  }
+  img,
+  svg {
+    -webkit-user-drag: none;
+  }
+  /* Every button squeezes while it's pressed and springs back. */
+  button {
+    cursor: default;
+    transition: transform 0.3s var(--ease-press);
+  }
+  /* Text that can be selected has the text cursor. */
+  .select-text,
+  .md {
+    cursor: auto;
+  }
+  /* What's underlined is a link, so it has the hand. */
+  .underline {
     cursor: pointer;
   }
-
-  button:disabled,
-  [role="button"][aria-disabled="true"] {
-    cursor: not-allowed;
+  /* A switch only slides, and rows of a list only change color (data-row),
+     as a Mac's do. */
+  button:active:not(:disabled, [role="switch"], [data-row], [data-row] *) {
+    transform: scale(0.95);
+  }
+  button:disabled {
+    opacity: 0.5;
+  }
+  button:focus:not(:focus-visible) {
+    outline: none;
+  }
+  :is(button, a, [role="slider"]):focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--color-blue) 55%, transparent);
+    outline-offset: 1px;
+  }
+  /* Scroll bars are thin, show while something scrolls and then fade
+     (scrollbars.ts). */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    border: 3px solid transparent;
+    border-radius: 5px;
+    background-clip: padding-box;
+  }
+  [data-scrolling]::-webkit-scrollbar-thumb {
+    background-color: color-mix(
+      in srgb,
+      var(--color-ink) var(--thumb),
+      transparent
+    );
+  }
+  [data-scrolling="on"] {
+    --thumb: 18%;
+  }
+  [data-scrolling="off"] {
+    --thumb: 0%;
+    transition: --thumb 0.3s;
+  }
+  ::-webkit-scrollbar-thumb:active {
+    background-color: color-mix(in srgb, var(--color-ink) 32%, transparent);
   }
 }
 
-/* messaging-style typing indicator animation */
-@keyframes typing {
-  0%,
-  60%,
-  100% {
-    opacity: 0;
+/* Markdown in a reply. */
+@layer components {
+  /* A formula can draw anywhere around itself, and shouldn't over what isn't
+     the reply's, such as a command waiting to be allowed. */
+  .md {
+    overflow: clip;
+    user-select: text;
   }
-  30% {
-    opacity: 1;
+  .md > :first-child {
+    margin-top: 0;
+  }
+  .md > :last-child {
+    margin-bottom: 0;
+  }
+  .md p {
+    margin: 0 0 12px;
+  }
+  .md :is(h1, h2, h3, h4) {
+    margin: 20px 0 8px;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--color-ink);
+  }
+  .md h1 {
+    font-size: 18px;
+  }
+  .md h2 {
+    font-size: 16px;
+  }
+  .md :is(ul, ol) {
+    margin: 0 0 12px;
+    padding-inline-start: 22px;
+  }
+  .md ul {
+    list-style: disc;
+  }
+  .md ol {
+    list-style: decimal;
+  }
+  .md li + li {
+    margin-top: 8px;
+  }
+  .md li > :is(ul, ol) {
+    margin: 8px 0 0;
+  }
+  /* A list of things to do has boxes in place of its bullets. */
+  .md .task-list-item {
+    list-style: none;
+  }
+  .md .task-list-item input {
+    appearance: none;
+    box-sizing: border-box;
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    margin-inline: -22px 7px;
+    border: 1.5px solid var(--color-subtle);
+    border-radius: 4px;
+    vertical-align: -2px;
+  }
+  .md .task-list-item input:checked {
+    border-color: var(--color-ink);
+    background: var(--color-ink);
+    mask: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 15 15"><path fill="%23000" fill-rule="evenodd" d="M0 0h15v15H0zM11.6 4.1 6.2 9.6 3.6 7 2.6 8l3.6 3.7 6.5-6.6z"/></svg>');
+  }
+  .md hr {
+    margin: 20px 0;
+    border: 0;
+    border-top: 1px solid var(--color-line);
+  }
+  .md strong {
+    font-weight: 600;
+    color: var(--color-ink);
+  }
+  .md code {
+    border-radius: 5px;
+    background: rgba(127, 127, 127, 0.12);
+    padding: 1px 4px;
+    font: 13.5px var(--font-mono);
+  }
+  .md .code {
+    position: relative;
+    margin: 0 0 12px;
+  }
+  .md pre {
+    margin: 0;
+    /* Its scroll bar's 10px are the rest of the space under it. */
+    overflow-x: scroll;
+    border: 1px solid var(--color-line);
+    border-radius: 8px;
+    background: var(--color-page);
+    padding: 12px 12px 2px;
+    line-height: 21px;
+  }
+  .md pre code {
+    background: none;
+    padding: 0;
+    font-size: 13px;
+  }
+  /* Code's colors are the app's own, and few, so most of it stays ink. */
+  .md :is(.hljs-comment, .hljs-quote, .hljs-meta) {
+    color: var(--color-muted);
+  }
+  .md :is(.hljs-keyword, .hljs-name, .hljs-section, .hljs-selector-tag) {
+    color: var(--color-blue);
+  }
+  .md :is(.hljs-string, .hljs-regexp, .hljs-link, .hljs-addition) {
+    color: var(--color-green);
+  }
+  .md
+    :is(
+      .hljs-number,
+      .hljs-literal,
+      .hljs-literal .hljs-keyword,
+      .hljs-symbol,
+      .hljs-type,
+      .hljs-attr,
+      .hljs-attribute,
+      .hljs-title.class_
+    ) {
+    color: var(--color-cyan);
+  }
+  .md .hljs-subst {
+    color: var(--color-ink);
+  }
+  .md .hljs-deletion {
+    color: var(--color-red);
+  }
+  /* A formula too wide for the chat scrolls by itself, as a table does. */
+  .md .katex-display {
+    overflow: auto hidden;
+    padding: 3px 0;
+  }
+  .md blockquote {
+    margin: 0 0 12px;
+    border-inline-start: 3px solid var(--color-line2);
+    padding-inline-start: 12px;
+  }
+  /* A link is as tall as its line, so its underline is part of it. */
+  .md a {
+    padding-block: 3px;
+    cursor: pointer;
+    text-decoration: underline;
+    text-decoration-color: var(--color-subtle);
+    text-underline-offset: 3px;
+  }
+  .md a:hover {
+    text-decoration-color: currentColor;
+  }
+  .md .table {
+    display: block;
+    margin: 0 0 12px;
+    overflow-x: auto;
+  }
+  /* Its words stay whole, and a number stays with its unit. */
+  .md table {
+    overflow-wrap: normal;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+  .md :is(th, td) {
+    border-bottom: 1px solid var(--color-line);
+    padding: 8px 24px 8px 0;
+    text-align: left;
+    vertical-align: baseline;
+  }
+  .md :is(th, td):last-child {
+    padding-right: 0;
+  }
+  .md :is(th, td)[style*="right"] {
+    white-space: nowrap;
+  }
+  /* One with many columns scrolls rather than squeeze them, which would make its
+     rows as tall as the longest words out of view. */
+  .md .many {
+    width: max-content;
+  }
+  .md .many :is(th, td) {
+    max-width: 240px;
+  }
+  .md th {
+    font-weight: 400;
+    color: var(--color-muted);
+  }
+  .md tr:last-child td {
+    border-bottom: 0;
   }
 }
 
-@keyframes claude-connected-backdrop-in {
-  from {
-    opacity: 0;
-  }
-}
-
-@keyframes claude-connected-dialog-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.98);
-  }
-}
-
-.claude-connected-backdrop {
-  animation: claude-connected-backdrop-in 280ms ease-in-out both;
-}
-
-.claude-connected-dialog {
-  animation: claude-connected-dialog-in 345ms cubic-bezier(0.4, 0, 0.2, 1) both;
-  will-change: opacity, transform;
-}
-
-.apps-copy-hint {
-  transition:
-    opacity 320ms ease-in-out,
-    transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.apps-copy-hint[data-closed] {
-  opacity: 0;
-  transform: translateX(16px);
-}
-
-.apps-copy-hint[data-leave] {
-  transition-duration: 400ms;
-  transition-timing-function: ease-in-out;
-}
-
-@keyframes apps-copy-card-flash {
-  0%,
-  100% {
-    opacity: 0;
-  }
-  25%,
-  50% {
-    opacity: 1;
-  }
-}
-
-.apps-copy-card-feedback {
-  animation: apps-copy-card-flash 1800ms ease-in-out both;
+/* What's beside a bubble keeps up with its edge while it's dragged. */
+[data-resizing] * {
+  transition: none !important;
+  cursor: col-resize;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .claude-connected-backdrop,
-  .claude-connected-dialog,
-  .apps-copy-card-feedback {
-    animation: none;
-  }
-
-  .apps-copy-hint,
-  .apps-copy-hint[data-leave] {
-    transition: none;
-  }
-
-  .apps-copy-hint[data-closed] {
-    transform: none;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
   }
 }

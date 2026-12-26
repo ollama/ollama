@@ -1044,6 +1044,21 @@ type ModelRecommendationsResponse struct {
 	Mappings        *ModelRecommendationMappings `json:"mappings,omitempty"`
 }
 
+// RunPickerResponse combines an optional server-sized pick with the cached catalog.
+type RunPickerResponse struct {
+	Local           *LocalModelRecommendation `json:"local,omitempty"`
+	Recommendations []ModelRecommendation     `json:"recommendations"`
+	// VRAM is the GPU memory available for models, or 0 without a GPU.
+	VRAM uint64 `json:"vram"`
+}
+
+// LocalModelRecommendation pairs a model with a suggested window on this server.
+type LocalModelRecommendation struct {
+	Model         string `json:"model"`
+	ContextLength int    `json:"context_length"`
+	VRAMBytes     int64  `json:"vram_bytes,omitempty"`
+}
+
 // ModelRecommendationMapping defines one app-specific route preference.
 type ModelRecommendationMapping struct {
 	Model        string `json:"model"`
