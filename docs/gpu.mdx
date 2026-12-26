@@ -52,6 +52,20 @@ your NVIDIA GPU, and fallback to running on the CPU. You can workaround this
 driver bug by reloading the NVIDIA UVM driver with `sudo rmmod nvidia_uvm &&
 sudo modprobe nvidia_uvm`
 
+### Disabling CUDA graphs
+
+Some GPU models and driver combinations crash during generation when the
+inference engine captures CUDA graphs. Setting `GGML_CUDA_DISABLE_GRAPHS`
+disables graph capture at runtime, without rebuilding:
+
+```bash
+GGML_CUDA_DISABLE_GRAPHS=1 ollama serve
+```
+
+The variable is checked for presence only, so any value disables graphs. The
+ROCm backend reads the same variable. Disabling graphs may slightly reduce
+token generation performance.
+
 ## AMD Radeon
 
 Ollama supports the following AMD GPUs via the ROCm library:
