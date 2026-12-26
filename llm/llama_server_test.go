@@ -4711,6 +4711,57 @@ func TestLoadStopsWhenContextDoesNotFit(t *testing.T) {
 	}
 }
 
+// If llama.cpp rewords the lines above, a model that doesn't fit is still
+// caught, only later: after it has loaded with a smaller context.
+func TestLoadStopsWithoutFitLogs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"ok","default_generation_settings":{"n_ctx":58368}}`)
+	}))
+	defer srv.Close()
+
+	for _, requireFull := range []bool{true, false} {
+		s := &llamaServerRunner{
+			port:     srv.Listener.Addr().(*net.TCPAddr).Port,
+			cmd:      fakeRunningCmd(),
+			metadata: loadTestGGUF(t, gguftest.KV{"general.architecture": "llama", "llama.context_length": uint32(131072)}),
+		}
+		s.launch.config.FitContext = true
+		_, err := s.Load(t.Context(), ml.SystemInfo{}, nil, requireFull)
+		if errors.Is(err, ErrLoadRequiredFull) != requireFull {
+			t.Errorf("requireFull=%t: got %v", requireFull, err)
+		}
+	}
+}
+
+func TestLoadFailureReportsAttemptedContext(t *testing.T) {
+	for _, tt := range []struct {
+		name, log string
+		want      int
+	}{
+		{"reduced", "common_params_fit_impl: context size reduced from 131072 to 58368 -> need 8192 MiB less memory in total\n", 58368},
+		{"full context fits", "common_params_fit_impl: will leave 2048 >= 1024 MiB of free device memory, no changes needed\n", 131072},
+		{"reworded", "fit: shrank context to 58368\n", 131072}, // halving starts higher, so it takes more tries
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			done := make(chan struct{})
+			close(done)
+			s := &llamaServerRunner{
+				done:     done,
+				status:   NewStatusWriter(io.Discard),
+				metadata: loadTestGGUF(t, gguftest.KV{"general.architecture": "llama", "llama.context_length": uint32(131072)}),
+			}
+			s.launch.config.FitContext = true
+			fmt.Fprint(s.newLoadWriter(), tt.log+"ggml_backend_cuda_buffer_type_alloc_buffer: allocating 9000.00 MiB on device 0: cudaMalloc failed: out of memory\n")
+			if _, err := s.Load(t.Context(), ml.SystemInfo{}, nil, false); !IsOutOfMemory(err) {
+				t.Fatalf("got %v, want out of memory", err)
+			}
+			if got := s.ContextLength(); got != tt.want {
+				t.Errorf("context length = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoadReportsFittedContext(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"status":"ok","default_generation_settings":{"n_ctx":58368}}`)
