@@ -141,18 +141,28 @@ func (p *CohereParser) eat(done bool) (content string, thinking string, calls []
 		return "", thinking, nil, false
 
 	case cohereAwaitingBlock:
-		// Between blocks: look for the next text or action opener, skipping
+		// Between blocks: look for the earliest text or action opener, skipping
 		// whitespace and the end-of-turn token.
-		for _, open := range []string{cohereStartText, cohereStartResponse} {
-			if idx := strings.Index(buf, open); idx != -1 {
-				p.resetBuffer(buf[idx+len(open):])
-				p.state = cohereCollectingContent
-				return "", "", nil, true
+		earliestIdx := -1
+		var earliestOpen string
+		var nextState cohereParserState
+		for _, cand := range []struct {
+			tag   string
+			state cohereParserState
+		}{
+			{cohereStartText, cohereCollectingContent},
+			{cohereStartResponse, cohereCollectingContent},
+			{cohereStartAction, cohereCollectingAction},
+		} {
+			if idx := strings.Index(buf, cand.tag); idx != -1 && (earliestIdx == -1 || idx < earliestIdx) {
+				earliestIdx = idx
+				earliestOpen = cand.tag
+				nextState = cand.state
 			}
 		}
-		if idx := strings.Index(buf, cohereStartAction); idx != -1 {
-			p.resetBuffer(buf[idx+len(cohereStartAction):])
-			p.state = cohereCollectingAction
+		if earliestIdx != -1 {
+			p.resetBuffer(buf[earliestIdx+len(earliestOpen):])
+			p.state = nextState
 			return "", "", nil, true
 		}
 		trimmed := strings.TrimLeftFunc(buf, unicode.IsSpace)
