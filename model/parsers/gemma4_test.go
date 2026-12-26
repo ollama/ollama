@@ -1642,4 +1642,52 @@ func TestGemma4ParserDropsUnmatchedThinkingCloseTag(t *testing.T) {
 			t.Errorf("content = %q, want %q", content, "the answer")
 		}
 	})
+
+	// The buffer can hold a stray close tag and another tag at once. The tag
+	// that starts first has to be handled first, whichever kind it is.
+	for _, tt := range []struct {
+		name, in, content, thinking string
+		calls                       int
+	}{
+		{
+			name:     "stray close before thinking",
+			in:       "a<channel|>b<|channel>thought\nweighing it\n<channel|>done",
+			content:  "abdone",
+			thinking: "weighing it",
+		},
+		{
+			name:    "stray close before tool call",
+			in:      "a<channel|>b<|tool_call>call:f{}<tool_call|>",
+			content: "ab",
+			calls:   1,
+		},
+		{
+			name:    "tool call before stray close",
+			in:      "x<|tool_call>call:f{}<tool_call|>y<channel|>z",
+			content: "xyz",
+			calls:   1,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &Gemma4Parser{hasThinkingSupport: true}
+			p.Init(nil, nil, &api.ThinkValue{Value: true})
+
+			content, thinking, calls, err := p.Add(tt.in, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(content, gemma4ThinkingCloseTag) || strings.Contains(content, gemma4ToolCallOpenTag) {
+				t.Errorf("content leaked a tag: %q", content)
+			}
+			if content != tt.content {
+				t.Errorf("content = %q, want %q", content, tt.content)
+			}
+			if thinking != tt.thinking {
+				t.Errorf("thinking = %q, want %q", thinking, tt.thinking)
+			}
+			if len(calls) != tt.calls {
+				t.Errorf("calls = %d, want %d", len(calls), tt.calls)
+			}
+		})
+	}
 }
