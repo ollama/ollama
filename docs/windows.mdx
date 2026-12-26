@@ -30,7 +30,9 @@ The Ollama install does not require Administrator, and installs in your home dir
 
 ### Changing Install Location
 
-To install the Ollama application in a location different than your home directory, start the installer with the following flag
+During a normal (interactive) install, the installer shows a _Select Destination Location_ page where you can browse to and choose where Ollama is installed. The folder must be writable by your user account, since the installer runs without elevated (Administrator) privileges; the default remains in your home directory.
+
+To silently install the Ollama application in a specific location, or for scripted installs, start the installer with the following flag
 
 ```powershell
 OllamaSetup.exe /DIR="d:\some\location"
