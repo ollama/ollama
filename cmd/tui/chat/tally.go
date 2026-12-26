@@ -17,50 +17,37 @@ const tokensAfter = time.Second // A short wait needs no numbers.
 
 // tally counts the tokens the model has written since the last message. The
 // step in progress is an estimate from its text until the final count arrives.
-// On a longer wait for the first word, it counts what was sent instead.
 type tally struct {
 	wrote, runes int
-	sent         int // to read before the next word
-	asked        time.Time
-	up, down     int // as shown
+	shown        int
+	asked        time.Time // when the model was last sent something to read
 }
-
-func (t *tally) ask(tokens int) { t.sent, t.asked, t.up = tokens, time.Now(), 0 }
 
 func (t *tally) settle(metrics *api.Metrics) {
 	t.wrote += metrics.EvalCount
-	t.runes, t.sent = 0, 0
-}
-
-func (t *tally) reading() bool {
-	return t.sent >= 100 && t.runes == 0 && time.Since(t.asked) >= time.Second
+	t.runes, t.asked = 0, time.Time{}
 }
 
 // roll moves the shown count toward the real one. It trails a little, so it
-// keeps climbing between steps, and it never drops. Nobody says how far a model
-// has read, so that count takes its time.
+// keeps climbing between steps, and it never drops.
 func (t *tally) roll() {
-	climb := func(shown *int, to, ease int) {
-		if to > *shown {
-			*shown += (to - *shown + ease - 1) / ease
-		}
-	}
-	if t.reading() {
-		climb(&t.up, t.sent, 40)
-	} else {
-		climb(&t.down, t.wrote+agent.ApproximateTokens(t.runes), 12)
+	if to := t.wrote + agent.ApproximateTokens(t.runes); to > t.shown {
+		t.shown += (to - t.shown + 11) / 12
 	}
 }
 
+// tokens is one number that only grows. The arrow turns up on a longer wait for
+// the model to read.
 func (m *chatModel) tokens() string {
 	t := &m.transcript.tally
-	switch {
-	case t.reading() && t.up > 0:
-		return "  ↑ " + formatInteger(t.up) + " tokens"
-	case t.down > 0 || t.up > 0:
-		return "  ↓ " + formatInteger(max(1, t.down)) + " tokens"
+	if t.shown == 0 {
+		return ""
 	}
-	return ""
+	arrow := "↓"
+	if t.runes == 0 && !t.asked.IsZero() && time.Since(t.asked) >= time.Second {
+		arrow = "↑"
+	}
+	return "  " + arrow + " " + formatInteger(t.shown) + " tokens"
 }
 
 func tookText(took time.Duration) string {
