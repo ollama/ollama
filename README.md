@@ -270,6 +270,7 @@ console.log(response.message.content);
 - [Stakpak](https://github.com/stakpak/agent) - Open source DevOps agent
 - [Hexabot](https://github.com/hexastack/hexabot) - Conversational AI builder
 - [Neuro SAN](https://github.com/cognizant-ai-lab/neuro-san-studio) - Multi-agent orchestration ([docs](https://github.com/cognizant-ai-lab/neuro-san-studio/blob/main/docs/user_guide.md#ollama))
+- [RocketRide](https://github.com/rocketride-org/rocketride-server) - Open source AI meta-harness. Build, test and run AI agents and MCP tools in production, with any model and no vendor lock-in, from Python, TypeScript, a CLI or an MCP server ([docs](https://docs.rocketride.ai/nodes/llm_ollama/))
 
 ### RAG & Knowledge Bases
 
