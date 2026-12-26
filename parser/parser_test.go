@@ -722,6 +722,11 @@ MESSAGE assistant Hello, I want to parse all the things!
 FROM foo
 SYSTEM ""
 `,
+		`
+FROM foo
+SYSTEM """"Hello" is all you say."""
+PARAMETER stop """""""
+`,
 	}
 
 	for _, c := range cases {
