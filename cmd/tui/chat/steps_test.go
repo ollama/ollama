@@ -114,13 +114,13 @@ func TestCountGivesWayToWords(t *testing.T) {
 	m := chatModel{layout: newLayout(80, 30), state: State{Preferences: Preferences{WordWrap: true, HideThinking: true}}, turn: testTurn(t)}
 	m.transcript.size = m.layout
 	m.turn.elapsed = 5 * time.Second
-	m.transcript.tally = tally{up: 1200, down: 30}
+	m.transcript.tally = tally{shown: 1200}
 	emit := func(p agent.EventPayload) { m.Update(agent.Event{Payload: p}) }
 	prompt := 0
 	see := func(when string, counts bool) {
 		t.Helper()
 		view := ansi.Strip(m.View())
-		if strings.Contains(view, "Thinking 5s  ↑ 1,200  ↓ 30 tokens") != counts {
+		if strings.Contains(view, "Thinking 5s  ↓ 1,200 tokens") != counts {
 			t.Fatalf("%s: count shown is not %v:\n%s", when, counts, view)
 		}
 		if at := m.transcript.sent + strings.Count(view, "\n"); at < prompt {
@@ -138,30 +138,31 @@ func TestCountGivesWayToWords(t *testing.T) {
 		see("ran", true)
 	}
 	emit(&agent.MessageDelta{Content: "Hello"})
-	see("words", false)
+	see("a remark", true)
+	m.transcript.live.began = time.Now().Add(-time.Second)
+	see("an answer", false)
 	m.transcript.live.heard = time.Now().Add(-2 * time.Second)
 	see("a pause", true)
 	emit(&agent.MessageDelta{Content: " again"})
 	see("more words", false)
 }
 
-func TestCountsTakeTurns(t *testing.T) {
-	c := tally{reading: 1000}
+func TestCountClimbs(t *testing.T) {
+	c := tally{runes: 400}
 	for _, step := range []func(){
 		func() {},
-		func() { c.runes = 400 },
-		func() { c.settle(&api.Metrics{PromptEvalCount: 1200, EvalCount: 150}, 0) },
-		func() { c.reading = 500 },
+		func() { c.settle(&api.Metrics{EvalCount: 80}) }, // fewer than it looked
+		func() { c.runes = 800 },
 	} {
 		step()
 		for range 100 {
-			before := c
-			if c.roll(); c.up < before.up || c.down < before.down || c.up > before.up && c.down > before.down {
-				t.Fatalf("one count at a time, never down: %+v then %+v", before, c)
+			before := c.shown
+			if c.roll(); c.shown < before {
+				t.Fatalf("dropped from %d to %d", before, c.shown)
 			}
 		}
 	}
-	if c.up != 1700 || c.down != 150 {
-		t.Fatalf("got ↑ %d ↓ %d", c.up, c.down)
+	if c.shown != 280 {
+		t.Fatalf("got %d", c.shown)
 	}
 }

@@ -52,7 +52,7 @@ type liveResponse struct {
 	running          *chatEntry // the step in progress
 	thinking, answer string
 	printed          int       // how much of answer is in the scrollback
-	heard            time.Time // when answer last grew
+	began, heard     time.Time // when answer started and last grew
 	speaking         bool      // answer has something to show, not just "**"
 	pending          []api.ToolCall
 	approvals        map[string]toolApproval
@@ -155,10 +155,13 @@ func (l *liveResponse) steps() []chatEntry {
 	return append(slices.Clone(l.explored), running)
 }
 
-// talking reports whether words of an answer are arriving. They take the status
-// line's place until they pause.
+// answering reports whether words of an answer are on screen.
+func (l *liveResponse) answering() bool { return l.speaking || l.printed > 0 }
+
+// talking reports whether an answer is under way. A short remark between steps
+// isn't one, and neither is a pause.
 func (l *liveResponse) talking() bool {
-	return (l.speaking || l.printed > 0) && time.Since(l.heard) < time.Second
+	return l.answering() && l.heard.Sub(l.began) > time.Second/2 && time.Since(l.heard) < time.Second
 }
 
 func (m *transcript) reflow(s State, l layout) tea.Cmd {
@@ -302,6 +305,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		m.live.status = ""
 		var print tea.Cmd
 		if m.live.answer == "" {
+			m.live.began = time.Now()
 			m.think()
 			m.settle()
 			print = m.print()
@@ -312,7 +316,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		return tea.Sequence(print, m.commit(s), m.reflow(s, l))
 	case *agent.MetricsEvent:
 		if data.Metrics != nil {
-			m.tally.settle(data.Metrics, m.tokens)
+			m.tally.settle(data.Metrics)
 			m.tokens = data.Metrics.PromptEvalCount + data.Metrics.EvalCount
 			m.estimated = false
 			if s.Verbose {

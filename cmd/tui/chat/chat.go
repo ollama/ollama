@@ -279,8 +279,6 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a := &modelActivity{started: time.Now()}
 		m.transcript.live.activity = a
-		budget := agent.NewPromptBudget(0, 0, "", v.Tools, string(v.Format))
-		m.transcript.tally.reading = max(0, budget.Estimate(v.Messages)-m.transcript.tokens)
 		m.transcript.live.status = "Working…"
 		if m.transcript.live.verifying {
 			m.transcript.live.status = "Verifying…"

@@ -13,56 +13,33 @@ import (
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-const tokensAfter = 2 * time.Second // A short wait needs no numbers.
+const tokensAfter = time.Second // A short wait needs no numbers.
 
-// tally counts the tokens one turn has moved: what the model newly read and
-// what it wrote. The step in progress is an estimate from its text until the
-// final counts arrive.
+// tally counts the tokens the model has written since the last message. The
+// step in progress is an estimate from its text until the final count arrives.
 type tally struct {
-	read, wrote    int
-	reading, runes int
-	up, down       int // as shown
+	wrote, runes int
+	shown        int
 }
 
-func (t *tally) settle(metrics *api.Metrics, context int) {
-	read := metrics.PromptEvalCount
-	if cached := metrics.PromptEvalCachedCount; cached != nil {
-		read -= *cached
-	} else {
-		read -= context // Without a cached count, leave out what it had already seen.
-	}
-	t.read += max(0, read)
+func (t *tally) settle(metrics *api.Metrics) {
 	t.wrote += metrics.EvalCount
-	t.reading, t.runes = 0, 0
+	t.runes = 0
 }
 
-// roll moves the shown counts toward the real ones, so they climb and never
-// drop. They take turns, as the model does: it reads, then it writes.
+// roll moves the shown count toward the real one. It trails a little, so it
+// keeps climbing between steps, and it never drops.
 func (t *tally) roll() {
-	climb := func(shown *int, to, ease int) {
-		if to > *shown {
-			*shown += (to - *shown + ease - 1) / ease
-		}
-	}
-	switch reading := t.reading > 0 && t.runes == 0; {
-	case reading && t.down < t.wrote:
-		t.down = t.wrote
-	case reading:
-		climb(&t.up, t.read+t.reading, 12)
-	case t.up < t.read+t.reading && (t.runes > 0 || t.up == 0):
-		t.up = t.read + t.reading
-	default:
-		climb(&t.down, t.wrote+agent.ApproximateTokens(t.runes), 6)
+	if to := t.wrote + agent.ApproximateTokens(t.runes); to > t.shown {
+		t.shown += (to - t.shown + 11) / 12
 	}
 }
 
-// tokens is what went up to the model and came back down this turn.
 func (m *chatModel) tokens() string {
-	t := m.transcript.tally
-	if t.up+t.down == 0 {
-		return ""
+	if shown := m.transcript.tally.shown; shown > 0 {
+		return "  ↓ " + formatInteger(shown) + " tokens"
 	}
-	return "  ↑ " + formatInteger(t.up) + "  ↓ " + formatInteger(t.down) + " tokens"
+	return ""
 }
 
 func tookText(took time.Duration) string {
