@@ -97,7 +97,7 @@ func TestHeadlessRunOutput(t *testing.T) {
 				args := api.NewToolCallFunctionArguments()
 				args.Set("command", "go test ./...")
 				call := api.ToolCall{Function: api.ToolCallFunction{Name: (&tools.Bash{}).Name(), Arguments: args}}
-				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{call}}})
+				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "Running tests.", ToolCalls: []api.ToolCall{call}}})
 				return
 			}
 			if strings.HasPrefix(last.Content, "<harness-reminder>") {
@@ -133,8 +133,8 @@ func TestHeadlessRunOutput(t *testing.T) {
 		{"agent hidden", "hello", []string{"-x", "--yolo", "--think", "--hidethinking", "--verbose"}, "agent"},
 		{"verify", "verify", []string{"-x", "--auto", "--x-auto-verify", "--hidethinking"}, "agent"},
 		{"correction", "correct", []string{"-x", "--permission-mode", "ask", "--x-auto-verify", "--hidethinking"}, "agent\n\nI missed a file."},
-		{"ask skips", "test", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "agent"},
-		{"auto skips without a reviewer", "test", []string{"-x", "--auto", "--hidethinking"}, "agent"},
+		{"ask skips", "test", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "Running tests.\n\nagent"},
+		{"auto skips without a reviewer", "test", []string{"-x", "--auto", "--hidethinking"}, "Running tests.\n\nagent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			verifications.Store(0)

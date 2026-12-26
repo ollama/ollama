@@ -253,6 +253,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	}
 	var display displayResponseState
 	separate := false
+	var text string
 	startOutput := func() {
 		if separate {
 			fmt.Print("\n\n")
@@ -267,6 +268,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		switch data := e.Payload.(type) {
 		case *agent.VerificationStarted:
 			display.endThinking(plainText)
+			text = ""
 			separate = !terminal
 			if terminal {
 				fmt.Println()
@@ -283,14 +285,15 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		case *agent.MessageDelta:
 			display.endThinking(plainText)
 			startOutput()
+			text += data.Content
 			if opts.WordWrap && opts.Format == "" {
 				displayResponse(tui.TerminalText(data.Content), true, &display)
 			} else {
-				text := data.Content
+				content := data.Content
 				if terminal {
-					text = tui.TerminalText(text)
+					content = tui.TerminalText(content)
 				}
-				_, err := fmt.Fprint(os.Stdout, text)
+				_, err := fmt.Fprint(os.Stdout, content)
 				return err
 			}
 		case *agent.ThinkingDelta:
@@ -300,6 +303,12 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 			}
 		case *agent.ToolCallDetected:
 			display.endThinking(plainText)
+			if strings.TrimSpace(text) != "" {
+				newlines := len(text) - len(strings.TrimRight(text, "\n"))
+				fmt.Print(strings.Repeat("\n", max(0, 2-newlines)))
+				display = displayResponseState{}
+			}
+			text = ""
 		case *agent.MetricsEvent:
 			if data.Metrics != nil {
 				metrics = *data.Metrics
