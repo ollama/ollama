@@ -31,9 +31,7 @@ func (p *Prompt) placeholder() string {
 }
 
 type Terminal struct {
-	reader  *bufio.Reader
-	rawmode bool
-	termios any
+	reader *bufio.Reader
 }
 
 type Instance struct {
@@ -64,15 +62,12 @@ func New(prompt Prompt) (*Instance, error) {
 }
 
 func (i *Instance) Readline() (string, error) {
-	if !i.Terminal.rawmode {
-		fd := os.Stdin.Fd()
-		termios, err := SetRawMode(fd)
-		if err != nil {
-			return "", err
-		}
-		i.Terminal.rawmode = true
-		i.Terminal.termios = termios
+	fd := os.Stdin.Fd()
+	termios, err := SetRawMode(fd)
+	if err != nil {
+		return "", err
 	}
+	defer UnsetRawMode(fd, termios)
 
 	prompt := i.Prompt.prompt()
 	if i.Pasting {
@@ -80,13 +75,6 @@ func (i *Instance) Readline() (string, error) {
 		prompt = i.Prompt.AltPrompt
 	}
 	fmt.Print(prompt)
-
-	defer func() {
-		fd := os.Stdin.Fd()
-		//nolint:errcheck
-		UnsetRawMode(fd, i.Terminal.termios)
-		i.Terminal.rawmode = false
-	}()
 
 	buf, _ := NewBuffer(i.Prompt)
 
@@ -297,8 +285,7 @@ func (i *Instance) Readline() (string, error) {
 			i.Prompt.UseAlt = false
 			return output, ErrEditPrompt
 		case CharCtrlZ:
-			fd := os.Stdin.Fd()
-			return handleCharCtrlZ(fd, i.Terminal.termios)
+			return handleCharCtrlZ(fd, termios)
 		case CharCtrlJ:
 			// If not draining cooked-mode input, treat as multiline
 			if !draining {
@@ -389,49 +376,4 @@ func (t *Terminal) Read() (rune, error) {
 		return 0, err
 	}
 	return r, nil
-}
-
-// SetRawModeOn enables raw terminal mode and keeps it on.
-// Call SetRawModeOff to restore when done.
-func (i *Instance) SetRawModeOn() error {
-	if i.Terminal.rawmode {
-		return nil
-	}
-	fd := os.Stdin.Fd()
-	termios, err := SetRawMode(fd)
-	if err != nil {
-		return err
-	}
-	i.Terminal.rawmode = true
-	i.Terminal.termios = termios
-	return nil
-}
-
-// SetRawModeOff restores the terminal to its previous mode.
-func (i *Instance) SetRawModeOff() {
-	if !i.Terminal.rawmode {
-		return
-	}
-	fd := os.Stdin.Fd()
-	//nolint:errcheck
-	UnsetRawMode(fd, i.Terminal.termios)
-	i.Terminal.rawmode = false
-}
-
-// ReadRaw reads a single rune. If the terminal is already in raw mode
-// (via SetRawModeOn), it reads directly. Otherwise it temporarily enters
-// raw mode for the read.
-func (i *Instance) ReadRaw() (rune, error) {
-	if !i.Terminal.rawmode {
-		fd := os.Stdin.Fd()
-		termios, err := SetRawMode(fd)
-		if err != nil {
-			return 0, err
-		}
-		defer func() {
-			//nolint:errcheck
-			UnsetRawMode(fd, termios)
-		}()
-	}
-	return i.Terminal.Read()
 }

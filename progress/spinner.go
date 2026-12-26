@@ -18,7 +18,6 @@ type Spinner struct {
 
 	value int
 
-	started time.Time
 	stopped time.Time
 
 	stopOnce sync.Once
@@ -31,8 +30,7 @@ func NewSpinner(message string) *Spinner {
 		parts: []string{
 			"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏",
 		},
-		started: time.Now(),
-		done:    make(chan struct{}),
+		done: make(chan struct{}),
 	}
 	s.SetMessage(message)
 	go s.start()

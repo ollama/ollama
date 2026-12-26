@@ -12,7 +12,6 @@ func TestQwen3VLThinkingRenderer(t *testing.T) {
 	tests := []struct {
 		name     string
 		msgs     []api.Message
-		images   []api.ImageData
 		tools    []api.Tool
 		expected string
 	}{

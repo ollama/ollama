@@ -4,10 +4,14 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
-	"strings"
 	"syscall"
 )
+
+func shellLogHint(start, end int64) string {
+	return fmt.Sprintf("sed -n '%d,%dp' FILE or grep -n 'pattern' FILE", start, end)
+}
 
 func shellToolName() string {
 	return "bash"
@@ -21,15 +25,10 @@ func shellCommandDescription() string {
 	return "The bash command to execute."
 }
 
-func newBashCommand(ctx context.Context, command, cwdPath string) *exec.Cmd {
-	script := command + "\n__ollama_status=$?\npwd -P > " + shellQuote(cwdPath) + "\nexit $__ollama_status"
-	cmd := exec.CommandContext(ctx, "bash", "-c", script)
+func newBashCommand(ctx context.Context, command string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "bash", "-c", command)
 	configureBashCommand(cmd)
 	return cmd
-}
-
-func shellQuote(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
 func configureBashCommand(cmd *exec.Cmd) {

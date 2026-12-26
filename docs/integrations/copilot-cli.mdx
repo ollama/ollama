@@ -4,7 +4,7 @@ title: Copilot CLI
 
 GitHub Copilot CLI is GitHub's AI coding agent for the terminal. It can understand your codebase, make edits, run commands, and help you build software faster.
 
-Open models can be used with Copilot CLI through Ollama, enabling you to use models such as `qwen3.5`, `glm-5.1:cloud`, `kimi-k2.5:cloud`.
+Open models can be used with Copilot CLI through Ollama, enabling you to use models such as `qwen3.5`, `glm-5.3:cloud`, `kimi-k3:cloud` See all supported models [here](https://ollama.com/search).
 
 ## Install
 
@@ -41,26 +41,15 @@ ollama launch copilot
 ### Run directly with a model
 
 ```shell
-ollama launch copilot --model kimi-k2.5:cloud
+ollama launch copilot --model deepseek-v4.1-flash:cloud
 ```
-
-## Recommended Models
-
-- `kimi-k2.5:cloud`
-- `glm-5:cloud`
-- `minimax-m2.7:cloud`
-- `qwen3.5:cloud`
-- `glm-4.7-flash`
-- `qwen3.5`
-
-Cloud models are also available at [ollama.com/search?c=cloud](https://ollama.com/search?c=cloud).
 
 ## Non-interactive (headless) mode
 
 Run Copilot CLI without interaction for use in Docker, CI/CD, or scripts:
 
 ```shell
-ollama launch copilot --model kimi-k2.5:cloud --yes -- -p "how does this repository work?"
+ollama launch copilot --model deepseek-v4.1-flash:cloud --yes -- -p "how does this repository work?"
 ```
 
 The `--yes` flag auto-pulls the model, skips selectors, and requires `--model` to be specified. Arguments after `--` are passed directly to Copilot CLI.

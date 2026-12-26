@@ -15,7 +15,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/fs/ggml"
 )
 
 func TestNamed(t *testing.T) {
@@ -34,9 +33,8 @@ func TestNamed(t *testing.T) {
 
 		for k, v := range ss {
 			t.Run(k, func(t *testing.T) {
-				kv := ggml.KV{"tokenizer.chat_template": v}
-				s := kv.ChatTemplate()
-				r, err := Named(s)
+				t.Parallel()
+				r, err := Named(v)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -60,6 +58,9 @@ func TestNamed(t *testing.T) {
 				}
 			})
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
 	}
 }
 

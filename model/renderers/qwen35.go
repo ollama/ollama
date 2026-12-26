@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
+	"github.com/ollama/ollama/types/model"
 )
 
 const (
@@ -47,6 +49,7 @@ type qwen35RendererVariant int
 const (
 	qwen35RendererDefault qwen35RendererVariant = iota
 	qwen35Renderer38
+	qwen35RendererMolmoWeb2
 )
 
 type Qwen35Renderer struct {
@@ -126,10 +129,10 @@ func qwen38ReasoningInstructions(think *api.ThinkValue) (string, error) {
 		return qwen38LowReasoningInstructions, nil
 	case "medium":
 		return "", nil
-	case "high", "max":
+	case "xhigh":
 		return qwen38XHighReasoningInstructions, nil
 	default:
-		return "", fmt.Errorf("unsupported Qwen3.8 reasoning effort %q", think.String())
+		return qwen38XHighReasoningInstructions, nil
 	}
 }
 
@@ -213,8 +216,9 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 
 	var sb strings.Builder
 
+	// MolmoWeb2 was trained with a closed, empty think block on every generation prompt.
 	isThinking := r.isThinking
-	if think != nil && think.Value != nil {
+	if r.variant != qwen35RendererMolmoWeb2 && think != nil && think.Value != nil {
 		isThinking = think.Bool()
 	}
 	reasoningInstructions := ""
@@ -300,10 +304,10 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 				content,
 				message.Thinking,
 				renderAssistantThinkBlock,
-				r.variant != qwen35Renderer38,
+				r.variant == qwen35RendererDefault,
 			)
 
-			if renderAssistantThinkBlock {
+			if renderAssistantThinkBlock || (prefill && r.variant == qwen35RendererMolmoWeb2) {
 				sb.WriteString(imStartTag + message.Role + "\n<think>\n" + contentReasoning + "\n</think>\n\n" + content)
 			} else {
 				sb.WriteString(imStartTag + message.Role + "\n" + content)
@@ -320,7 +324,7 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 					}
 
 					sb.WriteString("<tool_call>\n<function=" + toolCall.Function.Name + ">\n")
-					for name, value := range toolCall.Function.Arguments.All() {
+					for name, value := range toolargs.RenderValues(&toolCall.Function.Arguments) {
 						sb.WriteString("<parameter=" + name + ">\n")
 						sb.WriteString(formatToolCallArgument(value))
 						sb.WriteString("\n</parameter>\n")
@@ -357,4 +361,14 @@ func (r *Qwen35Renderer) Render(messages []api.Message, tools []api.Tool, think 
 	}
 
 	return sb.String(), nil
+}
+
+func (r *Qwen35Renderer) Thinking() *model.Thinking {
+	if r.variant == qwen35RendererMolmoWeb2 {
+		return nil
+	}
+	if r.variant == qwen35Renderer38 {
+		return &model.Thinking{Values: []any{false, "low", "medium", "xhigh"}, Default: "xhigh"}
+	}
+	return &model.Thinking{Values: []any{false, true}, Default: r.isThinking}
 }

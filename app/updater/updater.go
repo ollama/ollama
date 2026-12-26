@@ -224,20 +224,24 @@ func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateRespo
 		}
 	}
 
-	payload, err := io.ReadAll(resp.Body)
+	// Stream to disk, the installer is too large to hold in memory. It only gets
+	// its final name once complete, so getStagedUpdate never picks up a partial
+	// download.
+	partialFilename := stageFilename + ".partial"
+	fp, err := os.OpenFile(partialFilename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
 	if err != nil {
-		return fmt.Errorf("failed to read body response: %w", err)
+		return fmt.Errorf("write payload %s: %w", partialFilename, err)
 	}
-	fp, err := os.OpenFile(stageFilename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
-	if err != nil {
-		return fmt.Errorf("write payload %s: %w", stageFilename, err)
-	}
-	if n, err := fp.Write(payload); err != nil || n != len(payload) {
+	defer os.Remove(partialFilename) // no-op once renamed
+	if _, err := io.Copy(fp, resp.Body); err != nil {
 		_ = fp.Close()
-		return fmt.Errorf("write payload %s: %d vs %d -- %w", stageFilename, n, len(payload), err)
+		return fmt.Errorf("write payload %s: %w", partialFilename, err)
 	}
 	if err := fp.Close(); err != nil {
-		return fmt.Errorf("close payload %s: %w", stageFilename, err)
+		return fmt.Errorf("close payload %s: %w", partialFilename, err)
+	}
+	if err := os.Rename(partialFilename, stageFilename); err != nil {
+		return fmt.Errorf("stage payload %s: %w", stageFilename, err)
 	}
 	slog.Info("new update downloaded " + stageFilename)
 
@@ -323,6 +327,22 @@ func cleanupOldDownloads(stageDir string) {
 	}
 }
 
+// cleanupPartialDownloads removes downloads left behind when the app was killed
+// before they finished. No download may be running.
+func cleanupPartialDownloads(stageDir string) {
+	files, err := filepath.Glob(filepath.Join(stageDir, "*", "*.partial"))
+	if err != nil {
+		slog.Warn("failed to look up partial update downloads", "error", err)
+		return
+	}
+	for _, file := range files {
+		slog.Debug("removing partial update download", "file", file)
+		if err := os.Remove(file); err != nil {
+			slog.Warn("failed to remove partial update download", "error", err)
+		}
+	}
+}
+
 type Updater struct {
 	Store              *store.Store
 	cancelDownload     context.CancelFunc
@@ -353,11 +373,24 @@ func (u *Updater) TriggerImmediateCheck() {
 }
 
 func (u *Updater) StartBackgroundUpdaterChecker(ctx context.Context, cb func(string) error) {
+	u.startBackgroundUpdaterChecker(ctx, cb)
+}
+
+func (u *Updater) startBackgroundUpdaterChecker(ctx context.Context, cb func(string) error) <-chan struct{} {
 	u.checkNow = make(chan struct{}, 1)
 	u.checkNow <- struct{}{} // Trigger first check after initial delay
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		cleanupPartialDownloads(UpdateStageDir)
 		// Don't blast an update message immediately after startup
-		time.Sleep(UpdateCheckInitialDelay)
+		initialDelay := time.NewTimer(UpdateCheckInitialDelay)
+		defer initialDelay.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-initialDelay.C:
+		}
 		slog.Info("beginning update checker", "interval", UpdateCheckInterval)
 		ticker := time.NewTicker(UpdateCheckInterval)
 		defer ticker.Stop()
@@ -406,4 +439,5 @@ func (u *Updater) StartBackgroundUpdaterChecker(ctx context.Context, cb func(str
 			}
 		}
 	}()
+	return done
 }

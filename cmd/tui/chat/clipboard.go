@@ -15,16 +15,20 @@ type chatClipboardErrorMsg struct {
 	err error
 }
 
-var writeClipboard = writeSystemClipboard
+type chatClipboardCopiedMsg struct {
+	chars int
+}
 
-func copyTextCmd(ctx context.Context, text string) tea.Cmd {
+func copyCountedCmd(ctx context.Context, text string) tea.Cmd {
 	return func() tea.Msg {
 		if err := writeClipboard(ctx, text); err != nil {
 			return chatClipboardErrorMsg{err: err}
 		}
-		return nil
+		return chatClipboardCopiedMsg{chars: len([]rune(text))}
 	}
 }
+
+var writeClipboard = writeSystemClipboard
 
 func writeSystemClipboard(ctx context.Context, text string) error {
 	if ctx == nil {

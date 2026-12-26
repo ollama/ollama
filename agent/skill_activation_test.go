@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -61,8 +62,17 @@ func TestSessionSkillActivationPreservesCallAndResultOrder(t *testing.T) {
 	}
 	var skillEvents []EventType
 	for _, event := range events.events {
-		if event.ToolName == "skill" || event.Type == EventToolCallDetected {
-			skillEvents = append(skillEvents, event.Type)
+		switch payload := event.Payload.(type) {
+		case *ToolCallDetected:
+			skillEvents = append(skillEvents, event.Type())
+		case *ToolStarted:
+			if payload.ToolName == "skill" && payload.ToolCallID == call.ToolCalls[0].ID {
+				skillEvents = append(skillEvents, event.Type())
+			}
+		case *ToolFinished:
+			if payload.ToolName == "skill" && payload.ToolCallID == call.ToolCalls[0].ID {
+				skillEvents = append(skillEvents, event.Type())
+			}
 		}
 	}
 	if len(skillEvents) < 3 {
@@ -70,5 +80,59 @@ func TestSessionSkillActivationPreservesCallAndResultOrder(t *testing.T) {
 	}
 	if got, want := strings.Join([]string{string(skillEvents[0]), string(skillEvents[1]), string(skillEvents[2])}, ","), "tool_call_detected,tool_started,tool_finished"; got != want {
 		t.Fatalf("skill event order = %#v, want %s", skillEvents, want)
+	}
+}
+
+func TestSkillActivationSurvivesContextRetry(t *testing.T) {
+	client := &scriptedClient{steps: []scriptedStep{
+		{err: api.StatusError{StatusCode: 400, ErrorMessage: "context window exceeded"}},
+		{responses: []api.ChatResponse{{Done: true, Message: api.Message{Content: "prior discussion"}}}},
+		{responses: []api.ChatResponse{{Done: true, Message: api.Message{Content: "done"}}}},
+	}}
+	s := Session{Client: client, Skills: testSkillCatalog(t), Compactor: &SimpleCompactor{Client: client}}
+	_, err := s.Run(t.Context(), RunOptions{
+		Model: "test", SkillName: "release-notes",
+		Messages:    []api.Message{{Role: "user", Content: strings.Repeat("history ", 120)}},
+		NewMessages: []api.Message{{Role: "user", Content: "draft release notes"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(client.requests) != 3 {
+		t.Fatalf("expected initial request, summary, retry, got %d", len(client.requests))
+	}
+	turn := client.requests[0].Messages[1:]
+	retry := client.requests[2].Messages
+	if len(turn) != 3 || len(retry) != 5 || !reflect.DeepEqual(retry[2:], turn) {
+		t.Fatalf("retry lost the request or skill exchange: %#v", retry)
+	}
+	if strings.Contains(client.requests[1].Messages[1].Content, "draft release notes") {
+		t.Fatal("the current request was sent to the summarizer")
+	}
+}
+
+func TestSkillFitsAfterPreflightCompaction(t *testing.T) {
+	client := &scriptedClient{steps: []scriptedStep{
+		{responses: []api.ChatResponse{{Done: true, Message: api.Message{Content: "earlier work"}}}},
+		{responses: []api.ChatResponse{{Done: true, Message: api.Message{Content: "done"}}}},
+	}}
+	s := Session{Client: client, Skills: testSkillCatalog(t), Compactor: &SimpleCompactor{Client: client}}
+	history := api.Message{Role: "user", Content: strings.Repeat("earlier ", 500)}
+	task := api.Message{Role: "user", Content: "draft release notes"}
+	// The request fits until the skill exchange is added.
+	window := PromptBudget{}.Estimate([]api.Message{history, task}) + 10
+	_, err := s.Run(t.Context(), RunOptions{
+		Model: "test", SkillName: "release-notes", Options: map[string]any{"num_ctx": window},
+		Messages: []api.Message{history}, NewMessages: []api.Message{task},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(client.requests) != 2 {
+		t.Fatalf("expected preflight compaction and one request, got %d", len(client.requests))
+	}
+	msgs := client.requests[1].Messages
+	if len(msgs) != 5 || msgs[2].Content != task.Content || len(msgs[3].ToolCalls) != 1 || msgs[3].ToolCalls[0].ID != msgs[4].ToolCallID {
+		t.Fatalf("missing request or skill exchange: %#v", msgs)
 	}
 }

@@ -52,6 +52,13 @@ func (p *Qwen3Parser) HasThinkingSupport() bool {
 	return p.hasThinkingSupport
 }
 
+func (p *Qwen3Parser) ThinkingClose() []string {
+	if p.state == qwen3ParserStateCollectingThinking {
+		return []string{qwen3ThinkingCloseTag}
+	}
+	return nil
+}
+
 func (p *Qwen3Parser) PreservedTokens() []string {
 	return []string{
 		qwen3ThinkingOpenTag,
@@ -160,10 +167,6 @@ func (p *Qwen3Parser) eatLeadingWhitespaceAndTransitionTo(nextState qwen3ParserS
 	return nil, true
 }
 
-func (p *Qwen3Parser) splitAtTag(tag string, trimAfter bool) (string, string) {
-	return splitAtTag(&p.buffer, tag, trimAfter)
-}
-
 func (p *Qwen3Parser) eat() ([]qwen3Event, bool) {
 	var events []qwen3Event
 
@@ -223,7 +226,7 @@ func (p *Qwen3Parser) eat() ([]qwen3Event, bool) {
 		// If a tool call starts before </think>, treat that as the end of thinking
 		// for parsing purposes and continue in tool-call mode.
 		if toolOpenIdx != -1 && (thinkingCloseIdx == -1 || toolOpenIdx < thinkingCloseIdx) {
-			before, after := p.splitAtTag(qwen3ToolOpenTag, true)
+			before, after := splitAtTag(&p.buffer, qwen3ToolOpenTag, true)
 			if len(before) > 0 {
 				events = append(events, qwen3EventThinkingContent{content: before})
 			}
@@ -236,7 +239,7 @@ func (p *Qwen3Parser) eat() ([]qwen3Event, bool) {
 		}
 
 		if strings.Contains(acc, qwen3ThinkingCloseTag) {
-			thinking, remaining := p.splitAtTag(qwen3ThinkingCloseTag, true)
+			thinking, remaining := splitAtTag(&p.buffer, qwen3ThinkingCloseTag, true)
 			if len(thinking) > 0 {
 				events = append(events, qwen3EventThinkingContent{content: thinking})
 			}
@@ -278,7 +281,7 @@ func (p *Qwen3Parser) eat() ([]qwen3Event, bool) {
 	case qwen3ParserStateCollectingContent:
 		acc := p.buffer.String()
 		if strings.Contains(acc, qwen3ToolOpenTag) {
-			before, after := p.splitAtTag(qwen3ToolOpenTag, true)
+			before, after := splitAtTag(&p.buffer, qwen3ToolOpenTag, true)
 			if len(before) > 0 {
 				events = append(events, qwen3EventContent{content: before})
 			}
@@ -320,7 +323,7 @@ func (p *Qwen3Parser) eat() ([]qwen3Event, bool) {
 	case qwen3ParserStateCollectingToolContent:
 		acc := p.buffer.String()
 		if strings.Contains(acc, qwen3ToolCloseTag) {
-			toolContent, _ := p.splitAtTag(qwen3ToolCloseTag, true)
+			toolContent, _ := splitAtTag(&p.buffer, qwen3ToolCloseTag, true)
 			if len(toolContent) == 0 {
 				slog.Warn("qwen3 tool call closing tag found but no content before it")
 			}

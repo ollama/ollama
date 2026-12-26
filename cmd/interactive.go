@@ -31,13 +31,93 @@ const (
 	MultilineSystem
 )
 
+func thinkingValuesLabel(thinking *model.Thinking) string {
+	values := make([]string, len(thinking.Values))
+	for i, value := range thinking.Values {
+		values[i] = fmt.Sprint(value)
+	}
+	return strings.Join(values, ", ")
+}
+
+func writeSetUsage(w io.Writer, thinking *model.Thinking, noThinking bool) {
+	fmt.Fprintln(w, "Available Commands:")
+	fmt.Fprintln(w, "  /set parameter ...     Set a parameter")
+	fmt.Fprintln(w, "  /set system <string>   Set system message")
+	fmt.Fprintln(w, "  /set history           Enable history")
+	fmt.Fprintln(w, "  /set nohistory         Disable history")
+	fmt.Fprintln(w, "  /set wordwrap          Enable wordwrap")
+	fmt.Fprintln(w, "  /set nowordwrap        Disable wordwrap")
+	fmt.Fprintln(w, "  /set format json       Enable JSON mode")
+	fmt.Fprintln(w, "  /set noformat          Disable formatting")
+	fmt.Fprintln(w, "  /set verbose           Show LLM stats")
+	fmt.Fprintln(w, "  /set quiet             Disable LLM stats")
+	if !noThinking {
+		if thinking.Valid() {
+			fmt.Fprintf(w, "  /set think             Enable thinking (default: %v)\n", thinking.Default)
+			fmt.Fprintf(w, "  /set think <value>     Set thinking mode (%s)\n", thinkingValuesLabel(thinking))
+		} else {
+			fmt.Fprintln(w, "  /set think             Enable thinking")
+		}
+		fmt.Fprintln(w, "  /set nothink           Disable thinking")
+	}
+	fmt.Fprintln(w)
+}
+
+func setInteractiveThinking(opts *runOptions, command, raw string) error {
+	if opts.NoThinking {
+		return fmt.Errorf("%q does not support thinking", opts.Model)
+	}
+	var value any
+	switch {
+	case command == "nothink" || raw == "false":
+		value = false
+	case raw == "":
+		if opts.ThinkingControls.Valid() {
+			value = opts.ThinkingControls.Default
+		} else {
+			value = true
+		}
+	case raw == "true":
+		value = true
+	default:
+		if !opts.ThinkingControls.Valid() {
+			return fmt.Errorf("cannot validate thinking level %q: model does not advertise levels", raw)
+		}
+		if !opts.ThinkingControls.Supports(raw) {
+			return fmt.Errorf("unsupported thinking level %q (supported: %s)", raw, thinkingValuesLabel(opts.ThinkingControls))
+		}
+		value = raw
+	}
+	opts.Think = &api.ThinkValue{Value: value}
+	return nil
+}
+
+func supportsInteractiveChat(caps []model.Capability) bool {
+	return len(caps) == 0 || slices.Contains(caps, model.CapabilityCompletion) || slices.Contains(caps, model.CapabilityDecision)
+}
+
+func resetThinkingForLoadedModel(opts *runOptions, caps []model.Capability) error {
+	think, err := inferThinkingOption(&caps, opts, false)
+	if err != nil {
+		return err
+	}
+	opts.Think = think
+	return nil
+}
+
 func generateInteractive(cmd *cobra.Command, opts runOptions) error {
+	experimental := experimentalChat(cmd)
 	usage := func() {
 		fmt.Fprintln(os.Stderr, "Available Commands:")
 		fmt.Fprintln(os.Stderr, "  /set            Set session variables")
 		fmt.Fprintln(os.Stderr, "  /show           Show model information")
-		fmt.Fprintln(os.Stderr, "  /load <model>   Load a session or model")
-		fmt.Fprintln(os.Stderr, "  /save <model>   Save your current session")
+		if experimental {
+			fmt.Fprintln(os.Stderr, "  /load [name]    "+loadChatHelp)
+			fmt.Fprintln(os.Stderr, "  /save [name]    "+saveChatHelp)
+		} else {
+			fmt.Fprintln(os.Stderr, "  /load <model>   Load a session or model")
+			fmt.Fprintln(os.Stderr, "  /save <name>    Save as a model or export to <name>.json")
+		}
 		fmt.Fprintln(os.Stderr, "  /clear          Clear session context")
 		fmt.Fprintln(os.Stderr, "  /bye            Exit")
 		fmt.Fprintln(os.Stderr, "  /?, /help       Help for a command")
@@ -54,20 +134,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 	}
 
 	usageSet := func() {
-		fmt.Fprintln(os.Stderr, "Available Commands:")
-		fmt.Fprintln(os.Stderr, "  /set parameter ...     Set a parameter")
-		fmt.Fprintln(os.Stderr, "  /set system <string>   Set system message")
-		fmt.Fprintln(os.Stderr, "  /set history           Enable history")
-		fmt.Fprintln(os.Stderr, "  /set nohistory         Disable history")
-		fmt.Fprintln(os.Stderr, "  /set wordwrap          Enable wordwrap")
-		fmt.Fprintln(os.Stderr, "  /set nowordwrap        Disable wordwrap")
-		fmt.Fprintln(os.Stderr, "  /set format json       Enable JSON mode")
-		fmt.Fprintln(os.Stderr, "  /set noformat          Disable formatting")
-		fmt.Fprintln(os.Stderr, "  /set verbose           Show LLM stats")
-		fmt.Fprintln(os.Stderr, "  /set quiet             Disable LLM stats")
-		fmt.Fprintln(os.Stderr, "  /set think             Enable thinking")
-		fmt.Fprintln(os.Stderr, "  /set nothink           Disable thinking")
-		fmt.Fprintln(os.Stderr, "")
+		writeSetUsage(os.Stderr, opts.ThinkingControls, opts.NoThinking)
 	}
 
 	usageShortcuts := func() {
@@ -118,7 +185,6 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 	scanner, err := readline.New(readline.Prompt{
 		Prompt:         ">>> ",
 		AltPrompt:      "... ",
-		Placeholder:    "Send a message (/? for help)",
 		AltPlaceholder: "Press Enter to send",
 	})
 	if err != nil {
@@ -134,10 +200,27 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 
 	var sb strings.Builder
 	var multiline MultilineState
-	var thinkExplicitlySet bool = opts.Think != nil
+	// Decision models retain the first message and answer questions about it.
+	var decisionState *api.Message
 
 	for {
+		switch {
+		case !opts.Decision:
+			scanner.Prompt.Placeholder = "Send a message (/? for help)"
+		case opts.Questions.Len() > 0:
+			scanner.Prompt.Placeholder = "Enter text to evaluate (/? for help)"
+		case decisionState != nil:
+			scanner.Prompt.Placeholder = "Ask yes/no questions about the text, one per line (/? for help)"
+		default:
+			scanner.Prompt.Placeholder = "Enter text to evaluate, then ask yes/no questions (/? for help)"
+		}
 		line, err := scanner.Readline()
+		if err != nil {
+			// Ctrl+C, Ctrl+G and other readline exits abandon any partial
+			// input, including an open """ block.
+			sb.Reset()
+			multiline = MultilineNone
+		}
 		switch {
 		case errors.Is(err, io.EOF):
 			fmt.Println()
@@ -148,11 +231,9 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			}
 
 			scanner.Prompt.UseAlt = false
-			sb.Reset()
 
 			continue
 		case errors.Is(err, readline.ErrEditPrompt):
-			sb.Reset()
 			content, err := editInExternalEditor(line)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -208,6 +289,25 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			}
 		case strings.HasPrefix(line, "/load"):
 			args := strings.Fields(line)
+			if experimental {
+				if len(args) > 2 || args[0] != "/load" {
+					fmt.Println("Usage:\n  /load [name]")
+					continue
+				}
+				messages, text, err := loadChatJSON(".", strings.TrimSpace(strings.TrimPrefix(line, "/load")))
+				if err != nil {
+					fmt.Printf("error: %v\n", err)
+					continue
+				}
+				decisionState = nil
+				opts.LoadedMessages = nil
+				opts.Messages = messages
+				if opts.System != "" {
+					opts.Messages = slices.Insert(opts.Messages, 0, api.Message{Role: "system", Content: opts.System})
+				}
+				fmt.Println(text)
+				continue
+			}
 			if len(args) != 2 {
 				fmt.Println("Usage:\n  /load <modelname>")
 				continue
@@ -224,7 +324,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			opts.Messages = []api.Message{}
 			opts.LoadedMessages = nil
 			fmt.Printf("Loading model '%s'\n", opts.Model)
-			info, err := client.Show(cmd.Context(), &api.ShowRequest{Model: opts.Model})
+			info, err := client.Show(cmd.Context(), &api.ShowRequest{Model: opts.Model, Runner: opts.Runner})
 			if err != nil {
 				if strings.Contains(err.Error(), "not found") {
 					fmt.Printf("Couldn't find model '%s'\n", opts.Model)
@@ -233,10 +333,20 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				}
 				return err
 			}
+			if !supportsInteractiveChat(info.Capabilities) {
+				fmt.Printf("error: %q does not support chat\n", opts.Model)
+				opts = origOpts.Copy()
+				continue
+			}
 			applyShowResponseToRunOptions(&opts, info)
-			opts.Think, err = inferThinkingOption(&info.Capabilities, &opts, thinkExplicitlySet)
-			if err != nil {
+			if err := resetThinkingForLoadedModel(&opts, info.Capabilities); err != nil {
 				return err
+			}
+			opts.Decision = slices.Contains(info.Capabilities, model.CapabilityDecision)
+			decisionState = nil
+			if opts.Decision {
+				// Decision models can't generate; the first answer loads the model.
+				continue
 			}
 			if err := loadOrUnloadModel(cmd, &opts); err != nil {
 				if strings.Contains(err.Error(), "not found") {
@@ -246,6 +356,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				}
 				if strings.Contains(err.Error(), "does not support thinking") {
 					fmt.Printf("error: %v\n", err)
+					opts = origOpts.Copy()
 					continue
 				}
 				return err
@@ -253,8 +364,33 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			continue
 		case strings.HasPrefix(line, "/save"):
 			args := strings.Fields(line)
-			if len(args) != 2 {
-				fmt.Println("Usage:\n  /save <modelname>")
+			if args[0] != "/save" || len(args) > 2 || !experimental && len(args) == 1 {
+				if experimental {
+					fmt.Println("Usage:\n  /save [name]")
+				} else {
+					fmt.Println("Usage:\n  /save <modelname>\n  /save <file>.json")
+				}
+				continue
+			}
+			var name string
+			if len(args) == 2 {
+				name = args[1]
+			}
+			if experimental || isChatJSON(name) {
+				if experimental {
+					name, err = taskChatFilename(name)
+					if err != nil {
+						fmt.Printf("error: %v\n", err)
+						continue
+					}
+				}
+				req := opts.chatRequest()
+				req.Messages = slices.Concat(opts.LoadedMessages, opts.Messages)
+				if err := saveChatJSON(".", name, req, opts.HideThinking); err != nil {
+					fmt.Printf("error: %v\n", err)
+				} else {
+					fmt.Printf("Saved %s\n", name)
+				}
 				continue
 			}
 
@@ -264,19 +400,21 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				return err
 			}
 
-			req := NewCreateRequest(args[1], opts)
+			req := NewCreateRequest(name, opts)
 			fn := func(resp api.ProgressResponse) error { return nil }
 			err = client.Create(cmd.Context(), req, fn)
 			if err != nil {
 				if strings.Contains(err.Error(), errtypes.InvalidModelNameErrMsg) {
-					fmt.Printf("error: The model name '%s' is invalid\n", args[1])
+					fmt.Printf("error: The model name '%s' is invalid\n", name)
 					continue
 				}
 				return err
 			}
-			fmt.Printf("Created new model '%s'\n", args[1])
+			fmt.Printf("Created new model '%s'\n", name)
 			continue
 		case strings.HasPrefix(line, "/clear"):
+			decisionState = nil
+			opts.LoadedMessages = nil
 			opts.Messages = []api.Message{}
 			if opts.System != "" {
 				newMessage := api.Message{Role: "system", Content: opts.System}
@@ -308,35 +446,27 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 						return err
 					}
 					fmt.Println("Set 'quiet' mode.")
-				case "think":
-					thinkValue := api.ThinkValue{Value: true}
+				case "think", "nothink":
 					var maybeLevel string
 					if len(args) > 2 {
 						maybeLevel = args[2]
 					}
-					if maybeLevel != "" {
-						// TODO(drifkin): validate the level, could be model dependent
-						// though... It will also be validated on the server once a call is
-						// made.
-						thinkValue.Value = maybeLevel
+					if err := setInteractiveThinking(&opts, args[1], maybeLevel); err != nil {
+						fmt.Printf("error: %v\n", err)
+						continue
 					}
-					opts.Think = &thinkValue
-					thinkExplicitlySet = true
 					if client, err := api.ClientFromEnvironment(); err == nil {
-						ensureThinkingSupport(cmd.Context(), client, opts.Model)
+						ensureThinkingSupport(cmd.Context(), client, opts.Model, opts.Runner)
 					}
-					if maybeLevel != "" {
+					if args[1] == "nothink" {
+						fmt.Println("Set 'nothink' mode.")
+					} else if maybeLevel != "" {
 						fmt.Printf("Set 'think' mode to '%s'.\n", maybeLevel)
+					} else if opts.ThinkingControls.Valid() {
+						fmt.Printf("Set 'think' mode (default '%v').\n", opts.ThinkingControls.Default)
 					} else {
 						fmt.Println("Set 'think' mode.")
 					}
-				case "nothink":
-					opts.Think = &api.ThinkValue{Value: false}
-					thinkExplicitlySet = true
-					if client, err := api.ClientFromEnvironment(); err == nil {
-						ensureThinkingSupport(cmd.Context(), client, opts.Model)
-					}
-					fmt.Println("Set 'nothink' mode.")
 				case "format":
 					if len(args) < 3 || args[2] != "json" {
 						fmt.Println("Invalid or missing format. For 'json' mode use '/set format json'")
@@ -414,6 +544,7 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				}
 				req := &api.ShowRequest{
 					Name:    opts.Model,
+					Runner:  opts.Runner,
 					System:  opts.System,
 					Options: opts.Options,
 				}
@@ -427,10 +558,10 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				case "info":
 					_ = showInfo(resp, false, os.Stderr)
 				case "license":
-					if resp.License == "" {
-						fmt.Println("No license was specified for this model.")
+					if len(showLicenses(resp)) > 0 {
+						printLicense(os.Stdout, resp)
 					} else {
-						fmt.Println(resp.License)
+						fmt.Println("No license was specified for this model.")
 					}
 				case "modelfile":
 					fmt.Println(resp.Modelfile)
@@ -512,18 +643,46 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 		}
 
 		if sb.Len() > 0 && multiline == MultilineNone {
-			newMessage := api.Message{Role: "user", Content: sb.String()}
-
-			if opts.MultiModal {
-				msg, images, err := extractFileData(sb.String())
-				if err != nil {
-					return err
+			input := sb.String()
+			sb.Reset()
+			if opts.Decision && decisionState != nil {
+				// Each line is a question, so pasting several asks them together.
+				var questions []string
+				for _, line := range strings.Split(input, "\n") {
+					if line = strings.TrimSpace(line); line != "" {
+						questions = append(questions, line)
+					}
 				}
-
-				newMessage.Content = msg
-				newMessage.Images = images
+				if len(questions) > 0 {
+					if err := decide(cmd, opts, *decisionState, yesNoQuestions(questions...)); err != nil {
+						fmt.Printf("error: %v\n", err)
+					}
+				}
+				continue
 			}
 
+			newMessage := api.Message{Role: "user", Content: input}
+
+			if opts.MultiModal {
+				if newMessage.Content, newMessage.Images, err = extractFileData(input); err != nil {
+					return err
+				}
+			}
+
+			if opts.Decision {
+				newMessage.Content = strings.TrimSpace(newMessage.Content)
+				switch {
+				case newMessage.Content == "" && len(newMessage.Images) == 0:
+				case opts.Questions.Len() > 0:
+					// With --ask, every message is a state to answer the questions about.
+					if err := decide(cmd, opts, newMessage, opts.Questions); err != nil {
+						fmt.Printf("error: %v\n", err)
+					}
+				default:
+					decisionState = &newMessage
+				}
+				continue
+			}
 			opts.Messages = append(opts.Messages, newMessage)
 
 			assistant, err := chat(cmd, opts)
@@ -531,7 +690,6 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				if strings.Contains(err.Error(), "does not support thinking") ||
 					strings.Contains(err.Error(), "invalid think value") {
 					fmt.Printf("error: %v\n", err)
-					sb.Reset()
 					continue
 				}
 				return err
@@ -539,8 +697,6 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			if assistant != nil {
 				opts.Messages = append(opts.Messages, *assistant)
 			}
-
-			sb.Reset()
 		}
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -13,8 +12,9 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
-	"github.com/ollama/ollama/fs/ggml"
+	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/ml"
+	"github.com/ollama/ollama/types/model"
 )
 
 var ErrLoadRequiredFull = errors.New("unable to load full model on GPU")
@@ -64,7 +64,7 @@ type LlamaServer interface {
 	Completion(ctx context.Context, req CompletionRequest, fn func(CompletionResponse)) error
 	Chat(ctx context.Context, req ChatRequest, fn func(ChatResponse)) error
 	ApplyChatTemplate(ctx context.Context, req ChatRequest) (string, error)
-	Embedding(ctx context.Context, input string) ([]float32, int, error)
+	Embedding(ctx context.Context, input string, media [][]byte) ([]float32, int, error)
 	Tokenize(ctx context.Context, content string) ([]int, error)
 	Detokenize(ctx context.Context, tokens []int) (string, error)
 	Close() error
@@ -78,34 +78,33 @@ type LlamaServer interface {
 }
 
 type LlamaServerConfig struct {
-	DisableJinja   bool
-	ContextShift   bool
-	EnableMTP      bool
-	DraftModelPath string
+	DisableJinja         bool
+	ContextShift         bool
+	EnableMTP            bool
+	ManifestDigest       string
+	DraftModelPath       string
+	DraftModelShardPaths []string
 }
 
-// LoadModel will load a model from disk. The model must be in the GGML format.
+// IsLlamaCPP reports whether the server is backed by the llama.cpp
+// llama-server runner implementation.
+func IsLlamaCPP(s LlamaServer) bool {
+	_, ok := s.(*llamaServerRunner)
+	return ok
+}
+
+// LoadModel loads GGUF model metadata from disk.
 //
 // It collects array values for arrays with a size less than or equal to
 // maxArraySize. If maxArraySize is 0, the default value of 1024 is used. If
 // the maxArraySize is negative, all arrays are collected.
-func LoadModel(model string, maxArraySize int) (*ggml.GGML, error) {
-	if _, err := os.Stat(model); err != nil {
-		return nil, err
-	}
-
-	f, err := os.Open(model)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	return ggml.Decode(f, maxArraySize)
+func LoadModel(model string, maxArraySize int, shards ...string) (*gguf.Model, error) {
+	return gguf.ReadModel(model, maxArraySize, shards...)
 }
 
 // NewLlamaServer creates a new llama-server runner for the given model.
-// All GGML models are served via the upstream llama-server subprocess.
-func NewLlamaServer(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *ggml.GGML, adapters, projectors []string, opts api.Options, numParallel int, config LlamaServerConfig) (LlamaServer, error) {
+// All GGUF models are served via the upstream llama-server subprocess.
+func NewLlamaServer(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters, projectors []string, opts api.Options, numParallel int, config LlamaServerConfig) (LlamaServer, error) {
 	slog.Info("using llama-server for model", "model", modelPath)
 
 	// Verify the requested context size is <= the model training size
@@ -149,11 +148,6 @@ func (s ServerStatus) String() string {
 	}
 }
 
-type ServerStatusResponse struct {
-	Status   ServerStatus `json:"status"`
-	Progress float32      `json:"progress"`
-}
-
 // Request/Response types
 
 const (
@@ -174,12 +168,13 @@ type MediaData struct {
 	Data []byte `json:"data"`
 	ID   int    `json:"id"`
 	Kind MediaKind
+	// TagOffsets are the byte offsets of this attachment's tags, in prompt order.
+	TagOffsets []int `json:"tag_offsets,omitempty"`
 }
 
 type Message struct {
 	Role       string
 	Content    string
-	Thinking   string
 	Media      []MediaData
 	ToolCalls  []api.ToolCall
 	ToolName   string
@@ -195,7 +190,6 @@ func MessageFromAPI(msg api.Message) Message {
 	return Message{
 		Role:       msg.Role,
 		Content:    msg.Content,
-		Thinking:   msg.Thinking,
 		Media:      media,
 		ToolCalls:  msg.ToolCalls,
 		ToolName:   msg.ToolName,
@@ -203,17 +197,42 @@ func MessageFromAPI(msg api.Message) Message {
 	}
 }
 
+// PromptSegment is a piece of a rendered prompt. Content segments are
+// message text, which runners tokenize as plain text so that spelling a
+// special token such as "[INST]" can't produce it; the rest is markup.
+type PromptSegment struct {
+	Text    string
+	Content bool
+	// Tokens, if set, are Text's token IDs, which runners use as they are.
+	Tokens []int `json:",omitempty"`
+}
+
+// SegmentTokenizer counts the tokens a runner will use for a segmented
+// prompt, which can differ from those of its flat text.
+type SegmentTokenizer interface {
+	TokenizeSegments(ctx context.Context, prompt string, segments []PromptSegment) ([]int, error)
+}
+
 type CompletionRequest struct {
-	Prompt  string
-	Format  json.RawMessage
-	Media   []MediaData
-	Options *api.Options
+	Prompt string
+	// Segments, if set, splits Prompt into markup and content.
+	Segments []PromptSegment
+	Format   json.RawMessage
+	Media    []MediaData
+	Options  *api.Options
+	// JSONDocument selects model-decoded content instead of a JSON sampling grammar.
+	JSONDocument bool
 
 	Shift           bool
 	Truncate        bool
 	PreservedTokens []string // parser tokens to render as text; ignored by non-llama-server runners
 	ToolCallTag     string   // raw generic tool parser tag, if any
 	LeadingBOS      string   // textual BOS emitted by Go rendering, if any
+	// ThinkingClose holds the strings any of which ends the thinking the
+	// response begins with, which Format leaves free; none when the response
+	// starts in content.
+	ThinkingClose []string
+	FormatFrames  *model.StructuredOutputFrames // MLX framed structured output, when the parser supplies it
 
 	// Logprobs specifies whether to include log probabilities in the response
 	Logprobs bool
@@ -230,19 +249,23 @@ type ChatRequest struct {
 	Think    *api.ThinkValue
 	Shift    bool
 
+	// Omit unfinished calls when generation hits a token limit.
+	DropIncompleteToolCalls bool
+
 	Logprobs    bool
 	TopLogprobs int
 }
 
 type ChatResponse struct {
-	Message            api.Message   `json:"message"`
-	DoneReason         DoneReason    `json:"done_reason"`
-	Done               bool          `json:"done"`
-	PromptEvalCount    int           `json:"prompt_eval_count"`
-	PromptEvalDuration time.Duration `json:"prompt_eval_duration"`
-	EvalCount          int           `json:"eval_count"`
-	EvalDuration       time.Duration `json:"eval_duration"`
-	Logprobs           []Logprob     `json:"logprobs,omitempty"`
+	Message               api.Message   `json:"message"`
+	DoneReason            DoneReason    `json:"done_reason"`
+	Done                  bool          `json:"done"`
+	PromptEvalCount       int           `json:"prompt_eval_count"`
+	PromptEvalCachedCount *int          `json:"prompt_eval_cached_count,omitempty"`
+	PromptEvalDuration    time.Duration `json:"prompt_eval_duration"`
+	EvalCount             int           `json:"eval_count"`
+	EvalDuration          time.Duration `json:"eval_duration"`
+	Logprobs              []Logprob     `json:"logprobs,omitempty"`
 }
 
 // DoneReason represents the reason why a completion response is done
@@ -251,7 +274,6 @@ type DoneReason int
 const (
 	DoneReasonStop DoneReason = iota
 	DoneReasonLength
-	DoneReasonConnectionClosed
 )
 
 func (d DoneReason) String() string {
@@ -278,13 +300,14 @@ type Logprob struct {
 }
 
 type CompletionResponse struct {
-	Content            string        `json:"content"`
-	DoneReason         DoneReason    `json:"done_reason"`
-	Done               bool          `json:"done"`
-	PromptEvalCount    int           `json:"prompt_eval_count"`
-	PromptEvalDuration time.Duration `json:"prompt_eval_duration"`
-	EvalCount          int           `json:"eval_count"`
-	EvalDuration       time.Duration `json:"eval_duration"`
+	Content               string        `json:"content"`
+	DoneReason            DoneReason    `json:"done_reason"`
+	Done                  bool          `json:"done"`
+	PromptEvalCount       int           `json:"prompt_eval_count"`
+	PromptEvalCachedCount *int          `json:"prompt_eval_cached_count,omitempty"`
+	PromptEvalDuration    time.Duration `json:"prompt_eval_duration"`
+	EvalCount             int           `json:"eval_count"`
+	EvalDuration          time.Duration `json:"eval_duration"`
 
 	// Logprobs contains log probability information if requested
 	Logprobs []Logprob `json:"logprobs,omitempty"`

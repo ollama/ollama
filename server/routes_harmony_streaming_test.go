@@ -4,7 +4,6 @@ package server
 // opposed to harmonyparser_test.go, which tests the parser in isolation)
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -14,9 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/fs/ggml"
 	"github.com/ollama/ollama/llm"
-	"github.com/ollama/ollama/ml"
 )
 
 func getTestTools() []api.Tool {
@@ -58,34 +55,6 @@ func getTestTools() []api.Tool {
 	}
 }
 
-func createHarmonyTestModel(t *testing.T) (string, string) {
-	t.Helper()
-
-	return createBinFile(t, ggml.KV{
-		"general.architecture":          "gptoss",
-		"llama.block_count":             uint32(1),
-		"llama.context_length":          uint32(8192),
-		"llama.embedding_length":        uint32(4096),
-		"llama.attention.head_count":    uint32(32),
-		"llama.attention.head_count_kv": uint32(8),
-		"tokenizer.ggml.tokens":         []string{""},
-		"tokenizer.ggml.scores":         []float32{0},
-		"tokenizer.ggml.token_type":     []int32{0},
-	}, []*ggml.Tensor{
-		{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_down.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_gate.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_up.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_k.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_q.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_v.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-	})
-}
-
 // TestChatHarmonyParserStreamingRealtime verifies that chunks are emitted as soon as they're available
 func TestChatHarmonyParserStreamingRealtime(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -100,7 +69,6 @@ func TestChatHarmonyParserStreamingRealtime(t *testing.T) {
 	testCases := []struct {
 		name  string
 		steps []step
-		only  bool
 	}{
 		{
 			name: "content streams as it arrives",
@@ -222,62 +190,24 @@ func TestChatHarmonyParserStreamingRealtime(t *testing.T) {
 		},
 	}
 
-	anyOnlies := false
 	for _, tc := range testCases {
-		if tc.only {
-			anyOnlies = true
-		}
-	}
-
-	for _, tc := range testCases {
-		if anyOnlies && !tc.only {
-			continue
-		}
-
 		t.Run(tc.name, func(t *testing.T) {
 			var chunks []api.ChatResponse
 			chunkIdx := 0
 
-			mockResponses := make([]llm.CompletionResponse, len(tc.steps))
-			for i, step := range tc.steps {
-				mockResponses[i] = step.input
-			}
-
 			mock := mockRunner{
 				CompletionFn: func(ctx context.Context, r llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
-					for _, resp := range mockResponses {
-						fn(resp)
-						// Give the handler time to process each response
-						time.Sleep(30 * time.Millisecond)
+					for _, step := range tc.steps {
+						fn(step.input)
 					}
 					return nil
 				},
 			}
 
-			s := Server{
-				sched: &Scheduler{
-					pendingReqCh:    make(chan *LlmRequest, 1),
-					finishedReqCh:   make(chan *LlmRequest, 1),
-					expiredCh:       make(chan *runnerRef, 1),
-					unloadedCh:      make(chan any, 1),
-					loaded:          make(map[string]*runnerRef),
-					newServerFn:     newMockServer(&mock),
-					getGpuFn:        getGpuFn,
-					getSystemInfoFn: getSystemInfoFn,
-					waitForRecovery: 100 * time.Millisecond,
-					loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-						req.successCh <- &runnerRef{
-							llama: &mock,
-						}
-						return false
-					},
-				},
-			}
-
-			go s.sched.Run(t.Context())
+			s := newServerWithMockRunnerTiming(t, &mock, 0, 100*time.Millisecond)
 
 			// Create a simple test model
-			_, digest := createHarmonyTestModel(t)
+			digest := createGenerationTestBlob(t, "gptoss")
 
 			streamFalse := false
 			w := createRequest(t, s.CreateHandler, api.CreateRequest{
@@ -405,30 +335,10 @@ func TestChatHarmonyParserStreamingSimple(t *testing.T) {
 		},
 	}
 
-	s := Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 100 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				req.successCh <- &runnerRef{
-					llama: &mock,
-				}
-				return false
-			},
-		},
-	}
-
-	go s.sched.Run(t.Context())
+	s := newServerWithMockRunnerTiming(t, &mock, 0, 100*time.Millisecond)
 
 	// Create model
-	_, digest := createHarmonyTestModel(t)
+	digest := createGenerationTestBlob(t, "gptoss")
 	streamFalse := false
 	w := createRequest(t, s.CreateHandler, api.CreateRequest{
 		Model:    "gpt-oss",
@@ -499,18 +409,11 @@ func TestChatHarmonyParserStreamingSimple(t *testing.T) {
 func TestChatHarmonyParserStreaming(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	type expectedChunk struct {
-		afterResponse int    // Which mock response this chunk should appear after
-		content       string // Expected content in this chunk
-		thinking      string // Expected thinking in this chunk
-	}
-
 	testCases := []struct {
-		name           string
-		mockResponses  []llm.CompletionResponse
-		expectedChunks []expectedChunk
-		wantContent    string
-		wantThinking   string
+		name          string
+		mockResponses []llm.CompletionResponse
+		wantContent   string
+		wantThinking  string
 	}{
 		{
 			name: "simple message without thinking",
@@ -518,10 +421,6 @@ func TestChatHarmonyParserStreaming(t *testing.T) {
 				{Content: "<|start|>assistant<|message|>Hello, ", Done: false},
 				{Content: "how can I help?", Done: false},
 				{Content: "<|end|>", Done: true, DoneReason: llm.DoneReasonStop},
-			},
-			expectedChunks: []expectedChunk{
-				{afterResponse: 1, content: "Hello, "},
-				{afterResponse: 2, content: "how can I help?"},
 			},
 			wantContent: "Hello, how can I help?",
 		},
@@ -536,12 +435,6 @@ func TestChatHarmonyParserStreaming(t *testing.T) {
 				{Content: "The answer ", Done: false},
 				{Content: "is 42", Done: false},
 				{Content: "<|end|>", Done: true, DoneReason: llm.DoneReasonStop},
-			},
-			expectedChunks: []expectedChunk{
-				{afterResponse: 2, thinking: "Let me think "},
-				{afterResponse: 3, thinking: "about this problem..."},
-				{afterResponse: 6, content: "The answer "},
-				{afterResponse: 7, content: "is 42"},
 			},
 			wantContent:  "The answer is 42",
 			wantThinking: "Let me think about this problem...",
@@ -559,12 +452,6 @@ func TestChatHarmonyParserStreaming(t *testing.T) {
 				{Content: "computed<|e", Done: false},
 				{Content: "nd|>", Done: true, DoneReason: llm.DoneReasonStop},
 			},
-			expectedChunks: []expectedChunk{
-				{afterResponse: 4, thinking: "Think"},
-				{afterResponse: 5, thinking: "ing deeply..."},
-				{afterResponse: 7, content: "Result "},
-				{afterResponse: 8, content: "computed"},
-			},
 			wantContent:  "Result computed",
 			wantThinking: "Thinking deeply...",
 		},
@@ -572,45 +459,19 @@ func TestChatHarmonyParserStreaming(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Channel to synchronize mock responses with chunk verification
-			responsesSent := make(chan int, len(tc.mockResponses))
-
 			mock := mockRunner{
 				CompletionFn: func(ctx context.Context, r llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
-					// Send mock responses one at a time, notifying when each is sent
-					for i, resp := range tc.mockResponses {
+					for _, resp := range tc.mockResponses {
 						fn(resp)
-						responsesSent <- i + 1
 					}
-					close(responsesSent)
 					return nil
 				},
 			}
 
-			s := Server{
-				sched: &Scheduler{
-					pendingReqCh:    make(chan *LlmRequest, 1),
-					finishedReqCh:   make(chan *LlmRequest, 1),
-					expiredCh:       make(chan *runnerRef, 1),
-					unloadedCh:      make(chan any, 1),
-					loaded:          make(map[string]*runnerRef),
-					newServerFn:     newMockServer(&mock),
-					getGpuFn:        getGpuFn,
-					getSystemInfoFn: getSystemInfoFn,
-					waitForRecovery: 250 * time.Millisecond,
-					loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-						req.successCh <- &runnerRef{
-							llama: &mock,
-						}
-						return false
-					},
-				},
-			}
-
-			go s.sched.Run(t.Context())
+			s := newServerWithMockRunner(t, &mock)
 
 			// Create a minimal model
-			_, digest := createHarmonyTestModel(t)
+			digest := createGenerationTestBlob(t, "gptoss")
 
 			// Create model with passthrough template
 			stream := false

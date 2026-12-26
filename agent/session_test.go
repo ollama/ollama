@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/api"
 )
@@ -16,10 +18,12 @@ type fakeClient struct {
 	calls     int
 	responses [][]api.ChatResponse
 	requests  []*api.ChatRequest
+	delay     time.Duration
 	err       error
 }
 
 func (c *fakeClient) Chat(ctx context.Context, req *api.ChatRequest, fn api.ChatResponseFunc) error {
+	time.Sleep(c.delay)
 	c.requests = append(c.requests, req)
 	if c.calls >= len(c.responses) {
 		return nil
@@ -34,7 +38,13 @@ func (c *fakeClient) Chat(ctx context.Context, req *api.ChatRequest, fn api.Chat
 	return c.err
 }
 
-type staticTool struct{}
+// These fixtures exercise model output and cancellation without prompting.
+type unpromptedTestTool struct{}
+
+func (unpromptedTestTool) RequiresApproval(map[string]any, string) bool  { return false }
+func (unpromptedTestTool) ApprovalScopeIn(map[string]any, string) string { return "" }
+
+type staticTool struct{ unpromptedTestTool }
 
 type approvalTestTool struct {
 	called *bool
@@ -44,13 +54,23 @@ type namedApprovalTestTool struct {
 	name string
 }
 
+type contextScopedApprovalTestTool struct {
+	namedApprovalTestTool
+}
+
+func (t contextScopedApprovalTestTool) ApprovalScopeIn(args map[string]any, workingDir string) string {
+	command, _ := args["command"].(string)
+	return t.name + "\x00" + workingDir + "\x00" + strings.TrimSpace(command)
+}
+
 type cwdTestTool struct{}
 
-type largeTool struct{}
+type largeTool struct{ unpromptedTestTool }
 
-type preTruncatedTool struct{}
+type preTruncatedTool struct{ unpromptedTestTool }
 
 type cancelingTool struct {
+	unpromptedTestTool
 	cancel context.CancelFunc
 }
 
@@ -77,16 +97,16 @@ func (s *recordingEventSink) Emit(event Event) error {
 
 func hasEventType(events []Event, eventType EventType) bool {
 	for _, event := range events {
-		if event.Type == eventType {
+		if event.Type() == eventType {
 			return true
 		}
 	}
 	return false
 }
 
-func hasEventWithTokens(events []Event, eventType EventType, tokens int) bool {
+func hasCompactionProgress(events []Event, tokens int) bool {
 	for _, event := range events {
-		if event.Type == eventType && event.Tokens == tokens {
+		if progress, ok := event.Payload.(*CompactionProgress); ok && progress.Tokens == tokens {
 			return true
 		}
 	}
@@ -100,7 +120,7 @@ func TestSessionEmitsToAllSinksAfterError(t *testing.T) {
 	events := &recordingEventSink{}
 	session := &Session{EventSinks: []EventSink{errSink, events}}
 
-	err := session.emit(Event{Type: EventRunFinished})
+	err := session.emit(Event{Payload: &RunFinished{}})
 	if err == nil {
 		t.Fatal("emit should return the first sink error")
 	}
@@ -140,7 +160,7 @@ func (c *recordingCompactor) ContextWindowTokens(options map[string]any) int {
 	return ResolveContextWindowTokens(options, 0)
 }
 func (c *recordingCompactor) Threshold() float64 { return 0 }
-func (c *recordingCompactor) ShouldCompact(_ CompactionRequest) (string, bool) {
+func (c *recordingCompactor) ShouldCompact(_ CompactionRequest) (CompactionTrigger, bool) {
 	return "", false
 }
 
@@ -159,7 +179,7 @@ func (c *oversizedCompactor) ContextWindowTokens(options map[string]any) int {
 	return ResolveContextWindowTokens(options, 0)
 }
 func (c *oversizedCompactor) Threshold() float64 { return 0 }
-func (c *oversizedCompactor) ShouldCompact(_ CompactionRequest) (string, bool) {
+func (c *oversizedCompactor) ShouldCompact(_ CompactionRequest) (CompactionTrigger, bool) {
 	return "", false
 }
 
@@ -288,7 +308,9 @@ func (t approvalTestTool) Schema() api.ToolFunction {
 	}
 }
 
-func (t approvalTestTool) RequiresApproval(map[string]any) bool {
+func (t approvalTestTool) ApprovalScopeIn(map[string]any, string) string { return t.Name() }
+
+func (t approvalTestTool) RequiresApproval(map[string]any, string) bool {
 	return true
 }
 
@@ -317,7 +339,7 @@ func (t namedApprovalTestTool) Schema() api.ToolFunction {
 	}
 }
 
-func (t namedApprovalTestTool) RequiresApproval(map[string]any) bool {
+func (t namedApprovalTestTool) RequiresApproval(map[string]any, string) bool {
 	return true
 }
 
@@ -325,9 +347,8 @@ func (t namedApprovalTestTool) Execute(context.Context, ToolContext, map[string]
 	return ToolResult{Content: "approved"}, nil
 }
 
-// ApprovalScope mimics the Bash tool's command-scoping behavior so tests can
-// exercise the shell approval flow without importing the tools package.
-func (t namedApprovalTestTool) ApprovalScope(args map[string]any) string {
+// Match Bash grant semantics without importing the tools package.
+func (t namedApprovalTestTool) ApprovalScopeIn(args map[string]any, _ string) string {
 	if t.name == "bash" || t.name == "powershell" {
 		if cmd, ok := args["command"].(string); ok {
 			cmd = strings.TrimSpace(cmd)
@@ -342,7 +363,7 @@ func (t namedApprovalTestTool) ApprovalScope(args map[string]any) string {
 func (p *recordingApprovalPrompter) PromptApproval(_ context.Context, req ApprovalRequest) (Approval, error) {
 	p.requests = append(p.requests, req)
 	if len(p.results) == 0 {
-		return Approval{Allow: true}, nil
+		return Approval{Decision: ApproveOnce}, nil
 	}
 	result := p.results[0]
 	p.results = p.results[1:]
@@ -371,7 +392,9 @@ func (cwdTestTool) Schema() api.ToolFunction {
 	}
 }
 
-func (cwdTestTool) RequiresApproval(map[string]any) bool {
+func (t cwdTestTool) ApprovalScopeIn(map[string]any, string) string { return t.Name() }
+
+func (cwdTestTool) RequiresApproval(map[string]any, string) bool {
 	return true
 }
 
@@ -648,7 +671,7 @@ func TestSessionCancellationKeepsPartialResultWhenUISinkCancels(t *testing.T) {
 		},
 		EventSinks: []EventSink{
 			EventSinkFunc(func(event Event) error {
-				if event.Type == EventRunFinished {
+				if event.Type() == EventRunFinished {
 					return context.Canceled
 				}
 				return nil
@@ -747,10 +770,10 @@ func TestSessionDisabledToolsOmitToolsAndReturnsDisabledResults(t *testing.T) {
 	}
 	var sawDetected, sawDisabled bool
 	for _, event := range events.events {
-		if event.Type == EventToolCallDetected {
+		if event.Type() == EventToolCallDetected {
 			sawDetected = true
 		}
-		if event.Type == EventToolFinished && event.ToolStatus == ToolStatusDisabled && event.Content == toolExecutionDisabledMessage {
+		if done, ok := event.Payload.(*ToolFinished); ok && done.ToolStatus == ToolStatusDisabled && done.Content == toolExecutionDisabledMessage {
 			sawDisabled = true
 		}
 	}
@@ -828,10 +851,10 @@ func TestSessionCancellationDuringToolExecutionAppendsToolMessage(t *testing.T) 
 	if !strings.Contains(result.Messages[2].Content, "context canceled") {
 		t.Fatalf("tool content = %q", result.Messages[2].Content)
 	}
-	var finished *Event
-	for i := range events.events {
-		if events.events[i].Type == EventRunFinished {
-			finished = &events.events[i]
+	var finished *RunFinished
+	for _, event := range events.events {
+		if done, ok := event.Payload.(*RunFinished); ok {
+			finished = done
 		}
 	}
 	if finished == nil {
@@ -985,7 +1008,8 @@ func TestSessionLocalToolLoopStopsAtDefaultRoundCap(t *testing.T) {
 		Model:       "test:local",
 		NewMessages: []api.Message{{Role: "user", Content: "keep going"}},
 	})
-	if err == nil || !strings.Contains(err.Error(), "tool round limit reached after 100 rounds") {
+	wantErr := fmt.Sprintf("tool round limit reached after %d rounds", defaultMaxToolRounds)
+	if err == nil || !strings.Contains(err.Error(), wantErr) {
 		t.Fatalf("error = %v, want default tool round limit", err)
 	}
 	if client.calls != defaultMaxToolRounds+1 {
@@ -1312,9 +1336,6 @@ func TestSessionCompactsAfterToolResultsBeforeContinuing(t *testing.T) {
 	if len(firstCompaction.Messages) == 0 || firstCompaction.Messages[len(firstCompaction.Messages)-1].Role != "tool" {
 		t.Fatalf("first compaction should happen after tool result, got %#v", firstCompaction.Messages)
 	}
-	// Auto-compaction happens while the session is still satisfying the current
-	// user request, so the synthetic compaction tool result should tell the
-	// model to continue without surfacing compaction.
 	if !firstCompaction.ContinueTask {
 		t.Fatal("automatic compaction should request a continue-task tool result")
 	}
@@ -1368,7 +1389,7 @@ func TestSessionStopsWhenCompactedHistoryStillExceedsContext(t *testing.T) {
 		t.Fatalf("error = %q, want actionable post-compaction guidance", err.Error())
 	}
 	if result == nil {
-		t.Fatal("expected partial result with compacted messages")
+		t.Fatal("expected partial result with original messages")
 	}
 	if client.calls != 1 || len(client.requests) != 1 {
 		t.Fatalf("client calls = %d requests = %d, want no request after oversized compaction", client.calls, len(client.requests))
@@ -1376,14 +1397,14 @@ func TestSessionStopsWhenCompactedHistoryStillExceedsContext(t *testing.T) {
 	if len(compactor.requests) != 1 {
 		t.Fatalf("compactor requests = %d, want 1", len(compactor.requests))
 	}
-	if !hasEventType(events.events, EventCompacted) {
-		t.Fatalf("events missing compacted event: %#v", events.events)
+	if hasEventType(events.events, EventCompacted) || !hasEventType(events.events, EventCompactionSkipped) {
+		t.Fatal("oversized compaction was not reported as skipped")
 	}
 	if !hasEventType(events.events, EventError) {
 		t.Fatalf("events missing post-compaction error: %#v", events.events)
 	}
-	if len(result.Messages) == 0 || !strings.Contains(result.Messages[len(result.Messages)-1].Content, "Conversation summary:") {
-		t.Fatalf("result should retain compacted summary messages: %#v", result.Messages)
+	if len(result.Messages) != 3 || result.Messages[0].Content != "use a tool" || result.Messages[2].ToolCallID != "call-1" {
+		t.Fatalf("result should retain original messages: %#v", result.Messages)
 	}
 }
 
@@ -1435,6 +1456,23 @@ func TestSessionContextCapsToolResultBeforeCompaction(t *testing.T) {
 	}
 }
 
+func singleCompaction(t *testing.T, events []Event) *Compacted {
+	t.Helper()
+	var result *Compacted
+	for _, e := range events {
+		if c, ok := e.Payload.(*Compacted); ok {
+			if result != nil {
+				t.Fatal("duplicate compaction event")
+			}
+			result = c
+		}
+	}
+	if result == nil {
+		t.Fatal("missing compaction event")
+	}
+	return result
+}
+
 func TestSessionCompactsThenReattachesFullyOmittedToolResult(t *testing.T) {
 	args := api.NewToolCallFunctionArguments()
 	client := &fakeClient{
@@ -1448,7 +1486,7 @@ func TestSessionCompactsThenReattachesFullyOmittedToolResult(t *testing.T) {
 					},
 				}}},
 			}},
-			{{Message: api.Message{Role: "assistant", Content: "older history summarized"}}},
+			{{Done: true, Message: api.Message{Role: "assistant", Content: "older history summarized"}}},
 			{{Message: api.Message{Role: "assistant", Content: "done with result"}}},
 		},
 	}
@@ -1464,11 +1502,14 @@ func TestSessionCompactsThenReattachesFullyOmittedToolResult(t *testing.T) {
 		}},
 	}
 
-	result, err := session.Run(context.Background(), RunOptions{
+	events := &recordingEventSink{}
+	session.EventSinks = []EventSink{events}
+	opts := RunOptions{
 		Model:       "model",
 		Messages:    []api.Message{{Role: "user", Content: strings.Repeat("history ", 2000)}},
 		NewMessages: []api.Message{{Role: "user", Content: "use a large tool"}},
-	})
+	}
+	result, err := session.Run(context.Background(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1480,9 +1521,14 @@ func TestSessionCompactsThenReattachesFullyOmittedToolResult(t *testing.T) {
 	}
 
 	nextRequestMessages := client.requests[2].Messages
-	if len(nextRequestMessages) != 4 {
-		t.Fatalf("next model request messages = %#v, want summary pair plus tool call/result", nextRequestMessages)
+	compacted := singleCompaction(t, events.events)
+	if compacted.AfterTokens != session.PromptBudget(opts).Estimate(nextRequestMessages) || compacted.Content != "older history summarized" {
+		t.Fatalf("compaction omitted refitted tool output: %+v", compacted.CompactionStats)
 	}
+	if len(nextRequestMessages) != 5 || nextRequestMessages[0].Content != "use a large tool" {
+		t.Fatalf("want active request, summary and tool exchange, got %#v", nextRequestMessages)
+	}
+	nextRequestMessages = nextRequestMessages[1:]
 	if nextRequestMessages[0].Role != "assistant" || len(nextRequestMessages[0].ToolCalls) != 1 || nextRequestMessages[0].ToolCalls[0].Function.Name != CompactionToolName {
 		t.Fatalf("first message should be compaction summary tool call: %#v", nextRequestMessages[0])
 	}
@@ -1515,6 +1561,7 @@ func TestSessionEmitsAutoCompactionActivityEvents(t *testing.T) {
 	client := &fakeClient{
 		responses: [][]api.ChatResponse{
 			{{
+				Metrics: api.Metrics{PromptEvalCount: 600},
 				Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
 					ID: "call-1",
 					Function: api.ToolCallFunction{
@@ -1523,7 +1570,7 @@ func TestSessionEmitsAutoCompactionActivityEvents(t *testing.T) {
 					},
 				}}},
 			}},
-			{{Message: api.Message{Role: "assistant", Content: "summary"}, Metrics: api.Metrics{EvalCount: 7}}},
+			{{Done: true, Message: api.Message{Role: "assistant", Content: "summary"}, Metrics: api.Metrics{EvalCount: 7}}},
 			{{Message: api.Message{Role: "assistant", Content: "done"}}},
 		},
 	}
@@ -1536,13 +1583,14 @@ func TestSessionEmitsAutoCompactionActivityEvents(t *testing.T) {
 		Tools:         registry,
 		ApprovalState: approvalStateForTest(true, nil),
 		Compactor: &SimpleCompactor{Client: client, Options: CompactionOptions{
-			ContextWindowTokens: 300,
-			Threshold:           0.3,
+			ContextWindowTokens: 1024,
+			Threshold:           0.5,
 		}},
 	}
 
 	if _, err := session.Run(context.Background(), RunOptions{
 		Model:       "model",
+		Messages:    []api.Message{{Role: "user", Content: strings.Repeat("earlier ", 50)}},
 		NewMessages: []api.Message{{Role: "user", Content: "use a tool"}},
 	}); err != nil {
 		t.Fatal(err)
@@ -1551,7 +1599,7 @@ func TestSessionEmitsAutoCompactionActivityEvents(t *testing.T) {
 	if !hasEventType(events.events, EventCompactionStarted) {
 		t.Fatalf("events missing compaction start: %#v", events.events)
 	}
-	if !hasEventWithTokens(events.events, EventCompactionProgress, 7) {
+	if !hasCompactionProgress(events.events, 7) {
 		t.Fatalf("events missing compaction progress tokens: %#v", events.events)
 	}
 	if !hasEventType(events.events, EventCompacted) {
@@ -1640,7 +1688,8 @@ func TestSessionPreflightIgnoresRawImageBytes(t *testing.T) {
 		}},
 	}
 	session := &Session{
-		Client: client,
+		SupportsImages: true,
+		Client:         client,
 		Compactor: &SimpleCompactor{Client: nil, Options: CompactionOptions{
 			ContextWindowTokens: 128,
 		}},
@@ -1708,7 +1757,7 @@ func TestSessionFreezesBatchToolWorkingDirAfterApproval(t *testing.T) {
 	}
 	registry := &Registry{}
 	registry.Register(cwdTestTool{})
-	prompter := &recordingApprovalPrompter{results: []Approval{{Allow: true}}}
+	prompter := &recordingApprovalPrompter{results: []Approval{{Decision: ApproveOnce}}}
 	session := &Session{
 		Client:           client,
 		Tools:            registry,
@@ -1881,6 +1930,122 @@ func TestSessionDeniesWithoutApprovalPrompter(t *testing.T) {
 	}
 }
 
+func TestSessionDenialWithContinueFeedsSyntheticResultAndContinues(t *testing.T) {
+	args := api.NewToolCallFunctionArguments()
+	args.Set("value", "should not run")
+	client := &fakeClient{
+		responses: [][]api.ChatResponse{
+			{
+				{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{
+					{ID: "call-1", Function: api.ToolCallFunction{Name: "approval_tool", Arguments: args}},
+				}}},
+			},
+			{
+				{Message: api.Message{Role: "assistant", Content: "took another route"}},
+			},
+		},
+	}
+	called := false
+	registry := &Registry{}
+	registry.Register(approvalTestTool{called: &called})
+	prompter := &recordingApprovalPrompter{
+		results: []Approval{{Reason: "user denied this", Decision: DenyAndContinue}},
+	}
+	session := &Session{
+		Client:           client,
+		Tools:            registry,
+		ApprovalPrompter: prompter,
+	}
+
+	result, err := session.Run(context.Background(), RunOptions{
+		Model:       "model",
+		NewMessages: []api.Message{{Role: "user", Content: "use tools"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if called {
+		t.Fatal("tool ran despite denial")
+	}
+	if client.calls != 2 {
+		t.Fatalf("client calls = %d, want 2 (run continues past denial)", client.calls)
+	}
+	if len(result.Messages) != 4 {
+		t.Fatalf("messages = %#v", result.Messages)
+	}
+	denial := result.Messages[2]
+	if denial.Role != "tool" || denial.ToolCallID != "call-1" {
+		t.Fatalf("denial tool message = %#v", denial)
+	}
+	if !strings.Contains(denial.Content, "user denied this") || !strings.Contains(denial.Content, "did not run") {
+		t.Fatalf("denial content = %q, want the refusal plus the continue hint", denial.Content)
+	}
+	if result.Messages[3].Role != "assistant" || result.Messages[3].Content != "took another route" {
+		t.Fatalf("continuation message = %#v", result.Messages[3])
+	}
+}
+
+func TestSessionDenialWithContinueRefusesRepeatWithoutPrompt(t *testing.T) {
+	first := api.NewToolCallFunctionArguments()
+	first.Set("value", "rm -rf build")
+	client := &fakeClient{
+		responses: [][]api.ChatResponse{
+			{
+				{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{
+					{ID: "call-1", Function: api.ToolCallFunction{Name: "approval_tool", Arguments: first}},
+				}}},
+			},
+			{
+				{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{
+					{ID: "call-2", Function: api.ToolCallFunction{Name: "approval_tool", Arguments: first}},
+				}}},
+			},
+			{
+				{Message: api.Message{Role: "assistant", Content: "stopping here"}},
+			},
+		},
+	}
+	called := false
+	registry := &Registry{}
+	registry.Register(approvalTestTool{called: &called})
+	prompter := &recordingApprovalPrompter{
+		results: []Approval{{Reason: "denied once", Decision: DenyAndContinue}},
+	}
+	session := &Session{
+		Client:           client,
+		Tools:            registry,
+		ApprovalPrompter: prompter,
+	}
+
+	result, err := session.Run(context.Background(), RunOptions{
+		Model:       "model",
+		NewMessages: []api.Message{{Role: "user", Content: "use tools"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if called {
+		t.Fatal("tool ran despite denial")
+	}
+	if len(prompter.requests) != 1 {
+		t.Fatalf("approval prompts = %d, want 1 (repeat refusal must not re-prompt)", len(prompter.requests))
+	}
+	if client.calls != 3 {
+		t.Fatalf("client calls = %d, want 3", client.calls)
+	}
+	if len(result.Messages) != 6 {
+		t.Fatalf("messages = %#v", result.Messages)
+	}
+	for _, msg := range []api.Message{result.Messages[2], result.Messages[4]} {
+		if msg.Role != "tool" || !strings.Contains(msg.Content, "denied once") {
+			t.Fatalf("denial tool message = %#v", msg)
+		}
+	}
+	if result.Messages[5].Role != "assistant" || result.Messages[5].Content != "stopping here" {
+		t.Fatalf("continuation message = %#v", result.Messages[5])
+	}
+}
+
 func TestSessionPromptsOnceForApprovalBatch(t *testing.T) {
 	args := api.NewToolCallFunctionArguments()
 	client := &fakeClient{
@@ -1912,7 +2077,7 @@ func TestSessionPromptsOnceForApprovalBatch(t *testing.T) {
 	registry := &Registry{}
 	registry.Register(approvalTestTool{called: &called})
 	prompter := &recordingApprovalPrompter{
-		results: []Approval{{Reason: "denied"}},
+		results: []Approval{{Decision: Deny, Reason: "denied"}},
 	}
 	session := &Session{
 		Client:           client,
@@ -1974,7 +2139,7 @@ func TestSessionRunsFullApprovedToolBatchBeforeNextModelStep(t *testing.T) {
 	registry := &Registry{}
 	registry.Register(approvalTestTool{})
 	prompter := &recordingApprovalPrompter{
-		results: []Approval{{Allow: true}},
+		results: []Approval{{Decision: ApproveOnce}},
 	}
 	events := &recordingEventSink{}
 	session := &Session{
@@ -2009,11 +2174,11 @@ func TestSessionRunsFullApprovedToolBatchBeforeNextModelStep(t *testing.T) {
 
 	var finishedBeforeDelta []string
 	for _, event := range events.events {
-		if event.Type == EventMessageDelta && event.Content == "done" {
+		if delta, ok := event.Payload.(*MessageDelta); ok && delta.Content == "done" {
 			break
 		}
-		if event.Type == EventToolFinished {
-			finishedBeforeDelta = append(finishedBeforeDelta, event.ToolCallID)
+		if done, ok := event.Payload.(*ToolFinished); ok {
+			finishedBeforeDelta = append(finishedBeforeDelta, done.ToolCallID)
 		}
 	}
 	if strings.Join(finishedBeforeDelta, ",") != "call-1,call-2" {
@@ -2054,7 +2219,7 @@ func TestSessionAllowAllApprovalSkipsFuturePrompts(t *testing.T) {
 	registry := &Registry{}
 	registry.Register(approvalTestTool{})
 	prompter := &recordingApprovalPrompter{
-		results: []Approval{{AllowAll: true}},
+		results: []Approval{{Decision: ApproveAll}},
 	}
 	session := &Session{
 		Client:           client,
@@ -2111,7 +2276,7 @@ func TestSessionAllowToolApprovalSkipsFuturePromptForSameTool(t *testing.T) {
 	registry := &Registry{}
 	registry.Register(approvalTestTool{})
 	prompter := &recordingApprovalPrompter{
-		results: []Approval{{AllowScopes: []string{"approval_tool"}}},
+		results: []Approval{{Decision: ApproveScopes{"approval_tool"}}},
 	}
 	session := &Session{
 		Client:           client,
@@ -2187,8 +2352,8 @@ func TestSessionAllowShellApprovalScopesToExactCommand(t *testing.T) {
 	registry.Register(namedApprovalTestTool{name: "bash"})
 	prompter := &recordingApprovalPrompter{
 		results: []Approval{
-			{AllowScopes: []string{toolApprovalScope(namedApprovalTestTool{name: "bash"}, "bash", map[string]any{"command": "pwd"})}},
-			{Allow: true},
+			{Decision: ApproveScopes{"bash\x00pwd"}},
+			{Decision: ApproveOnce},
 		},
 	}
 	session := &Session{
@@ -2219,6 +2384,64 @@ func TestSessionAllowShellApprovalScopesToExactCommand(t *testing.T) {
 	}
 	if got := prompter.requests[1].Calls[0].ApprovalScope; got != "bash\x00ls" {
 		t.Fatalf("second approval scope = %q, want ls command scope", got)
+	}
+}
+
+func TestSessionApprovalScopeIncludesWorkingDir(t *testing.T) {
+	args := api.NewToolCallFunctionArguments()
+	args.Set("command", "pwd")
+	toolCall := func(id string) api.Message {
+		return api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
+			ID:       id,
+			Function: api.ToolCallFunction{Name: "bash", Arguments: args},
+		}}}
+	}
+	done := api.Message{Role: "assistant", Content: "done"}
+	client := &fakeClient{responses: [][]api.ChatResponse{
+		{{Message: toolCall("call-1")}},
+		{{Message: done}},
+		{{Message: toolCall("call-2")}},
+		{{Message: done}},
+		{{Message: toolCall("call-3")}},
+		{{Message: done}},
+	}}
+	registry := &Registry{}
+	registry.Register(contextScopedApprovalTestTool{namedApprovalTestTool{name: "bash"}})
+	prompter := &recordingApprovalPrompter{results: []Approval{
+		{Decision: ApproveScopes{"bash\x00/one\x00pwd"}},
+		{Decision: ApproveOnce},
+	}}
+	session := &Session{
+		Client:           client,
+		Tools:            registry,
+		ApprovalPrompter: prompter,
+		WorkingDir:       "/one",
+	}
+
+	for range 2 {
+		if _, err := session.Run(context.Background(), RunOptions{
+			Model:       "model",
+			NewMessages: []api.Message{{Role: "user", Content: "check the directory"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(prompter.requests) != 1 {
+		t.Fatalf("approval prompts = %d, want 1", len(prompter.requests))
+	}
+
+	session.WorkingDir = "/two"
+	if _, err := session.Run(context.Background(), RunOptions{
+		Model:       "model",
+		NewMessages: []api.Message{{Role: "user", Content: "check the directory again"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(prompter.requests) != 2 {
+		t.Fatalf("approval prompts = %d, want a re-prompt after the directory change", len(prompter.requests))
+	}
+	if got := prompter.requests[1].Calls[0].ApprovalScope; got != "bash\x00/two\x00pwd" {
+		t.Fatalf("second approval scope = %q, want the /two scope", got)
 	}
 }
 
@@ -2261,5 +2484,119 @@ func TestSessionAllowAllToolsExecutesApprovalTool(t *testing.T) {
 	}
 	if result.Messages[2].Content != "approved" {
 		t.Fatalf("tool content = %q, want approved", result.Messages[2].Content)
+	}
+}
+
+type imageTool struct{ unpromptedTestTool }
+
+func (imageTool) Name() string {
+	return "image_tool"
+}
+
+func (imageTool) Description() string {
+	return "returns an image when the model supports images"
+}
+
+func (imageTool) Schema() api.ToolFunction {
+	return api.ToolFunction{
+		Name:        "image_tool",
+		Description: "returns an image when the model supports images",
+		Parameters: api.ToolFunctionParameters{
+			Type:       "object",
+			Properties: api.NewToolPropertiesMap(),
+		},
+	}
+}
+
+func (imageTool) Execute(_ context.Context, toolCtx ToolContext, _ map[string]any) (ToolResult, error) {
+	if !toolCtx.SupportsImages {
+		return ToolResult{Content: "images not supported"}, nil
+	}
+	return ToolResult{Content: "[image attached]", Images: []api.ImageData{[]byte("fake-image-bytes")}}, nil
+}
+
+func TestSessionAttachesToolResultImagesWhenModelSupportsImages(t *testing.T) {
+	responses := [][]api.ChatResponse{
+		{{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
+			ID:       "call-1",
+			Function: api.ToolCallFunction{Name: "image_tool"},
+		}}}}},
+		{{Message: api.Message{Role: "assistant", Content: "done"}}},
+	}
+
+	t.Run("supported", func(t *testing.T) {
+		client := &fakeClient{responses: responses}
+		registry := &Registry{}
+		registry.Register(imageTool{})
+		session := &Session{
+			Client:         client,
+			Tools:          registry,
+			ApprovalState:  approvalStateForTest(true, nil),
+			SupportsImages: true,
+		}
+
+		if _, err := session.Run(context.Background(), RunOptions{
+			ChatID:      "chat-1",
+			Model:       "model",
+			NewMessages: []api.Message{{Role: "user", Content: "show me"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(client.requests) != 2 {
+			t.Fatalf("requests = %d, want 2", len(client.requests))
+		}
+		msgs := client.requests[1].Messages
+		if len(msgs) != 3 {
+			t.Fatalf("second request messages = %#v", msgs)
+		}
+		toolMsg := msgs[2]
+		if toolMsg.Role != "tool" || len(toolMsg.Images) != 1 || string(toolMsg.Images[0]) != "fake-image-bytes" {
+			t.Fatalf("tool message = %#v", toolMsg)
+		}
+	})
+
+	t.Run("unsupported", func(t *testing.T) {
+		client := &fakeClient{responses: responses}
+		registry := &Registry{}
+		registry.Register(imageTool{})
+		session := &Session{
+			Client:        client,
+			Tools:         registry,
+			ApprovalState: approvalStateForTest(true, nil),
+		}
+
+		if _, err := session.Run(context.Background(), RunOptions{
+			ChatID:      "chat-1",
+			Model:       "model",
+			NewMessages: []api.Message{{Role: "user", Content: "show me"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(client.requests) != 2 {
+			t.Fatalf("requests = %d, want 2", len(client.requests))
+		}
+		msgs := client.requests[1].Messages
+		toolMsg := msgs[len(msgs)-1]
+		if toolMsg.Role != "tool" || len(toolMsg.Images) != 0 || toolMsg.Content != "images not supported" {
+			t.Fatalf("tool message = %#v", toolMsg)
+		}
+	})
+}
+
+func TestChatRequestPreservesSummaryForTextModels(t *testing.T) {
+	for _, continueTask := range []bool{false, true} {
+		history := append(CompactionSummaryMessages("Remember the project name", continueTask), api.Message{Role: "user", Content: "What was it?"})
+		s := Session{Tools: &Registry{}, DisableTools: true}
+		s.Tools.Register(staticTool{})
+		opts := RunOptions{Model: "text", SystemPrompt: "Be concise"}
+		req := s.ChatRequest(opts, history)
+		if len(req.Messages) != 3 || req.Messages[1].Role != "user" || req.Messages[1].Content != history[1].Content || req.Messages[2].Content != "What was it?" {
+			t.Fatalf("text request: %+v", req.Messages)
+		}
+		s.DisableTools = false
+		req = s.ChatRequest(opts, history)
+		if len(req.Messages) != 4 || !IsCompactionToolCall(req.Messages[1]) || !IsCompactionToolResult(req.Messages[2]) {
+			t.Fatalf("tool request: %+v", req.Messages)
+		}
 	}
 }

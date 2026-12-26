@@ -7,8 +7,137 @@ vi.mock("./lib/ollama-client", () => ({
 import {
   fetchConnectUrl,
   getClaudeDesktopAvailableModels,
+  getClaudeDesktopModelsSettings,
+  getCodexDesktopModelsSettings,
   getIntegrationStatuses,
+  sendMessage,
 } from "./api";
+import { Model } from "@/gotypes";
+
+describe("sendMessage", () => {
+  const partial = { eventName: "chat", content: "partial" };
+  const downloadDone = { eventName: "download", done: true };
+  const done = { eventName: "done" };
+  const backendError = {
+    eventName: "error",
+    error: "Please sign in",
+    code: "cloud_unauthorized",
+  };
+  const interruption = {
+    eventName: "error",
+    error: "The request was interrupted.",
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function collectEvents(body: BodyInit, controller?: AbortController) {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
+    const events = [];
+    for await (const event of sendMessage(
+      "chat-id",
+      "hello",
+      new Model({ model: "test" }),
+      undefined,
+      controller?.signal,
+    )) {
+      events.push(event);
+      controller?.abort();
+    }
+    return events;
+  }
+
+  it.each([
+    {
+      name: "partial text and no terminal event after a completed download",
+      sent: [downloadDone, partial],
+      expected: [downloadDone, partial, interruption],
+    },
+    {
+      name: "completed download followed by the chat done event",
+      sent: [downloadDone, done],
+      expected: [downloadDone, done],
+    },
+    {
+      name: "a handler error after partial text",
+      sent: [partial, { error: "failed to save message" }],
+      expected: [
+        partial,
+        { eventName: "error", error: "failed to save message" },
+      ],
+    },
+    {
+      name: "a coded backend error followed by a bare handler error",
+      sent: [backendError, { error: "failed to fetch model" }],
+      expected: [backendError],
+    },
+  ])("handles $name", async ({ sent, expected }) => {
+    const body = sent.map((event) => JSON.stringify(event)).join("\n");
+    expect(await collectEvents(body)).toMatchObject(expected);
+  });
+
+  it("reports an interruption when the connection resets", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let sent = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent) {
+          controller.error(new TypeError("network error"));
+          return;
+        }
+        sent = true;
+        controller.enqueue(
+          new TextEncoder().encode(JSON.stringify(partial) + "\n"),
+        );
+      },
+    });
+    expect(await collectEvents(body)).toMatchObject([partial, interruption]);
+  });
+
+  it("ends quietly when a cancelled stream closes", async () => {
+    const body = JSON.stringify(partial) + "\n";
+    const events = await collectEvents(body, new AbortController());
+    expect(events).toMatchObject([partial]);
+  });
+});
+
+describe("desktop model settings", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("requests summaries and catalogs through the configured API server", async () => {
+    const response = { settings: { selected: ["saved-model"] } };
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(new Response(JSON.stringify(response)));
+    vi.stubGlobal("fetch", fetch);
+    await expect(getCodexDesktopModelsSettings(false)).resolves.toEqual(
+      response,
+    );
+    expect(fetch).toHaveBeenLastCalledWith(
+      "http://127.0.0.1:3001/api/v1/integrations/chatgpt/models?catalog=false",
+      { signal: undefined },
+    );
+    fetch.mockResolvedValue(new Response(JSON.stringify({ installed: true })));
+    const controller = new AbortController();
+    await expect(
+      getClaudeDesktopModelsSettings(true, controller.signal),
+    ).resolves.toEqual({ installed: true });
+    expect(fetch).toHaveBeenLastCalledWith(
+      "http://127.0.0.1:3001/api/v1/integrations/claude-desktop/models?catalog=true",
+      { signal: controller.signal },
+    );
+  });
+
+  it("rejects failed discovery responses", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("timed out", { status: 504 })),
+    );
+    await expect(getCodexDesktopModelsSettings(true)).rejects.toThrow("504");
+  });
+});
 
 describe("fetchConnectUrl", () => {
   afterEach(() => {

@@ -152,6 +152,12 @@ func openUI(path string) {
 	StartUI(p)
 }
 
+func openAppsUI() {
+	p := C.CString("/connect")
+	defer C.free(unsafe.Pointer(p))
+	C.uiRequest(p)
+}
+
 //export StopUI
 func StopUI() {
 	wv.Terminate()
@@ -606,12 +612,11 @@ func startClaudeAppProxy() error {
 		return recordClaudeProxyFailure(err, claudeProxyFailureNone)
 	}
 	gateway, err := proxy.NewClaudeDesktop(proxy.ClaudeDesktopConfig{
-		ListenAddr:      claudeProxyListenAddr,
-		OllamaURL:       ollamaURL.String(),
-		Model:           activeModels[0].OllamaModel,
-		Models:          activeModels,
-		Logger:          slog.Default(),
-		OnCountsChanged: updateClaudeProxyMenu,
+		ListenAddr: claudeProxyListenAddr,
+		OllamaURL:  ollamaURL.String(),
+		Model:      activeModels[0].OllamaModel,
+		Models:     activeModels,
+		Logger:     slog.Default(),
 		RefreshModels: func(ctx context.Context, current []proxy.ClaudeDesktopModel) ([]proxy.ClaudeDesktopModel, error) {
 			_, selected, _ := refreshClaudeDesktopCatalog(ctx, current, false)
 			return selected, nil
@@ -1116,19 +1121,6 @@ func claudeGatewayPort() (string, error) {
 	return port, nil
 }
 
-//export ClaudeGatewayPort
-func ClaudeGatewayPort() C.int {
-	portText, err := claudeGatewayPort()
-	if err != nil {
-		return 0
-	}
-	port, err := strconv.Atoi(portText)
-	if err != nil {
-		return 0
-	}
-	return C.int(port)
-}
-
 // These helpers require claudeProxyMu to be held.
 func setClaudeProxyFailure(err error, failure claudeProxyFailure) error {
 	claudeProxyErr = err
@@ -1156,11 +1148,6 @@ func SetClaudeGatewayInstalled(installed C.bool, restartClaude C.bool) C.bool {
 		return C._Bool(false)
 	}
 	return C._Bool(true)
-}
-
-//export HasUsedClaudeDesktopIntegration
-func HasUsedClaudeDesktopIntegration() C.bool {
-	return C._Bool(hasUsedClaudeDesktopIntegration())
 }
 
 func hasUsedClaudeDesktopIntegration() bool {
@@ -1227,11 +1214,6 @@ func setClaudeGatewayInstalled(installed, restart bool) error {
 	return nil
 }
 
-//export IsClaudeDesktopInstalled
-func IsClaudeDesktopInstalled() C.bool {
-	return C._Bool(claudeDesktopInstalled())
-}
-
 //export IsClaudeDesktopRunning
 func IsClaudeDesktopRunning() C.bool {
 	return C._Bool(launch.ClaudeDesktopRunning())
@@ -1240,38 +1222,6 @@ func IsClaudeDesktopRunning() C.bool {
 //export IsClaudeGatewayConfigured
 func IsClaudeGatewayConfigured() C.bool {
 	return C._Bool(claudeDesktop.UsesOllamaGateway())
-}
-
-//export ClaudeGatewayStartFailed
-func ClaudeGatewayStartFailed() C.bool {
-	return C._Bool(claudeGatewayStartFailed())
-}
-
-func claudeGatewayStartFailed() bool {
-	claudeProxyMu.Lock()
-	defer claudeProxyMu.Unlock()
-	return claudeProxyErr != nil
-}
-
-//export ClaudeGatewayPortConflict
-func ClaudeGatewayPortConflict() C.bool {
-	return C._Bool(claudeGatewayPortConflict())
-}
-
-//export ClaudeGatewayErrorMessage
-func ClaudeGatewayErrorMessage() *C.char {
-	claudeProxyMu.Lock()
-	defer claudeProxyMu.Unlock()
-	if claudeProxyErr == nil {
-		return C.CString("")
-	}
-	return C.CString(claudeProxyErr.Error())
-}
-
-func claudeGatewayPortConflict() bool {
-	claudeProxyMu.Lock()
-	defer claudeProxyMu.Unlock()
-	return claudeProxyFail == claudeProxyFailurePortConflict
 }
 
 func getClaudeDesktopConnectionSummary() claudeDesktopStatus {
@@ -1318,6 +1268,10 @@ func claudeDesktopConnectionSummary(used bool) claudeDesktopStatus {
 }
 
 func getClaudeDesktopConnectionStatus() claudeDesktopStatus {
+	return claudeDesktopConnectionStatus(context.Background())
+}
+
+func claudeDesktopConnectionStatus(ctx context.Context) claudeDesktopStatus {
 	used := hasUsedClaudeDesktopIntegration()
 	var availableModels, selectedModels []proxy.ClaudeDesktopModel
 	var modelSource string
@@ -1331,7 +1285,7 @@ func getClaudeDesktopConnectionStatus() claudeDesktopStatus {
 		cachedCatalogHasCloud := hasCloudClaudeDesktopModel(claudeAvailableModels)
 		claudeProxyMu.Unlock()
 		var accessErr error
-		accessState, accessErr = claudeAccessStateResolver(context.Background())
+		accessState, accessErr = claudeAccessStateResolver(ctx)
 		if accessErr != nil {
 			slog.Debug("could not resolve Claude model access for Settings", "error", accessErr)
 		}
@@ -1342,7 +1296,7 @@ func getClaudeDesktopConnectionStatus() claudeDesktopStatus {
 		if accessErr == nil && accessState.Cloud == proxy.ClaudeDesktopCloudOn {
 			// Local-only startup deliberately seeds the cache with only the active
 			// routes. Settings still needs the recommendation catalog when Cloud is on.
-			availableModels, selectedModels, modelSource = refreshClaudeDesktopCatalog(context.Background(), current, !cachedCatalogHasCloud)
+			availableModels, selectedModels, modelSource = refreshClaudeDesktopCatalog(ctx, current, !cachedCatalogHasCloud)
 		} else {
 			selectedModels = current
 			if len(selectedModels) == 0 {
@@ -1361,7 +1315,7 @@ func getClaudeDesktopConnectionStatus() claudeDesktopStatus {
 	var localNames []string
 	var localErr error
 	if len(availableModels) > 0 {
-		localNames, localErr = claudeLocalModelsResolver(context.Background())
+		localNames, localErr = claudeLocalModelsResolver(ctx)
 		if localErr != nil {
 			slog.Debug("could not load local models for Claude Settings", "error", localErr)
 		}
@@ -1725,6 +1679,21 @@ func requestClaudeDesktopInstall() claudeDesktopInstallResult {
 	return claudeDesktopInstallResultFromCode(int(C.installClaudeDesktop()))
 }
 
+func requestCodexDesktopInstall() codexDesktopInstallResult {
+	return codexDesktopInstallResultFromCode(int(C.installCodexDesktop()))
+}
+
+func codexDesktopInstallResultFromCode(code int) codexDesktopInstallResult {
+	switch code {
+	case int(C.ClaudeInstallerOpened):
+		return codexDesktopInstallerOpened
+	case int(C.ClaudeInstallCancelled):
+		return codexDesktopInstallCancelled
+	default:
+		return codexDesktopInstallFailed
+	}
+}
+
 func claudeDesktopDownloadEndpoint(baseURL string) string {
 	return strings.TrimRight(baseURL, "/") + "/download-app?app=claude-desktop&type=mac-zip"
 }
@@ -1777,12 +1746,24 @@ func InstallClaudeDesktopArchive(path *C.cchar_t) C.bool {
 	return C._Bool(true)
 }
 
-func getShowAppsInMenu() bool {
-	return bool(C.ShowAppsInMenu())
-}
-
-func setShowAppsInMenu(visible bool) {
-	C.SetShowAppsInMenu(C._Bool(visible))
+//export InstallCodexDesktopDiskImage
+func InstallCodexDesktopDiskImage(path *C.cchar_t) C.bool {
+	imagePath := C.GoString((*C.char)(unsafe.Pointer(path)))
+	installedPath, err := installCodexDesktopDiskImage(imagePath, codexDesktopInstallDestinations(), verifyCodexDesktopBundle)
+	if err != nil && installedPath != "" {
+		slog.Warn("installed ChatGPT but could not clean up its disk image", "path", installedPath, "error", err)
+		return C._Bool(true)
+	}
+	if errors.Is(err, errCodexDesktopDestinationExists) && codexDesktop.Installed() {
+		slog.Info("ChatGPT was installed while its download was in progress")
+		return C._Bool(true)
+	}
+	if err != nil {
+		slog.Warn("failed to install ChatGPT disk image", "error", err)
+		return C._Bool(false)
+	}
+	slog.Info("installed ChatGPT", "path", installedPath)
+	return C._Bool(true)
 }
 
 func claudeDesktopInstallResultFromCode(code int) claudeDesktopInstallResult {
@@ -1794,21 +1775,6 @@ func claudeDesktopInstallResultFromCode(code int) claudeDesktopInstallResult {
 	default:
 		return claudeDesktopInstallFailed
 	}
-}
-
-//export RefreshClaudeProxyMenu
-func RefreshClaudeProxyMenu() {
-	claudeProxyMu.Lock()
-	proxy := claudeAppProxy
-	claudeProxyMu.Unlock()
-	if proxy == nil {
-		return
-	}
-	updateClaudeProxyMenu(proxy.Counts())
-}
-
-func updateClaudeProxyMenu(counts proxy.ClaudeDesktopCounts) {
-	C.updateClaudeProxyMenu(C.ulonglong(counts.Routed))
 }
 
 func stopClaudeAppProxy() {

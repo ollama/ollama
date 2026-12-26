@@ -15,6 +15,10 @@ import { parseJsonlFromResponse } from "./util/jsonl-parsing";
 import { ollamaClient as ollama } from "./lib/ollama-client";
 import type { ModelResponse } from "ollama/browser";
 import { API_BASE, OLLAMA_DOT_COM } from "./lib/config";
+import type {
+  ClaudeDesktopStatus,
+  CodexDesktopModelsSettingsResult,
+} from "./types/webview";
 
 // Extend Model class with utility methods
 declare module "@/gotypes" {
@@ -50,6 +54,46 @@ export async function getIntegrationStatuses(): Promise<IntegrationStatuses> {
   }
   return response.json();
 }
+
+async function getDesktopModelSettings<T>(
+  integration: string,
+  catalog: boolean,
+  signal?: AbortSignal,
+): Promise<T> {
+  const response = await fetch(
+    `${API_BASE}/api/v1/integrations/${integration}/models?catalog=${catalog}`,
+    { signal },
+  );
+  if (!response.ok) {
+    throw new Error(
+      `Failed to fetch ${integration} model settings: ${response.status}`,
+    );
+  }
+  return response.json();
+}
+
+export function getClaudeDesktopModelsSettings(
+  catalog: boolean,
+  signal?: AbortSignal,
+) {
+  return getDesktopModelSettings<ClaudeDesktopStatus>(
+    "claude-desktop",
+    catalog,
+    signal,
+  );
+}
+
+export function getCodexDesktopModelsSettings(
+  catalog: boolean,
+  signal?: AbortSignal,
+) {
+  return getDesktopModelSettings<CodexDesktopModelsSettingsResult>(
+    "chatgpt",
+    catalog,
+    signal,
+  );
+}
+
 // Helper function to convert Uint8Array to base64
 function uint8ArrayToBase64(uint8Array: Uint8Array): string {
   const chunkSize = 0x8000; // 32KB chunks to avoid stack overflow
@@ -340,18 +384,43 @@ export async function* sendMessage(
     signal,
   });
 
-  for await (const event of parseJsonlFromResponse<ChatEventUnion>(response)) {
-    switch (event.eventName) {
-      case "download":
-        yield new DownloadEvent(event);
-        break;
-      case "error":
-        yield new ErrorEvent(event);
-        break;
-      default:
-        yield new ChatEvent(event);
-        break;
+  const events = parseJsonlFromResponse<
+    ChatEventUnion | { eventName?: undefined; error?: unknown }
+  >(response);
+  let terminalEventReceived = false;
+  try {
+    for await (const event of events) {
+      if (!event.eventName && typeof event.error === "string") {
+        if (terminalEventReceived) continue;
+        terminalEventReceived = true;
+        yield new ErrorEvent({ eventName: "error", error: event.error });
+        continue;
+      }
+
+      terminalEventReceived ||=
+        event.eventName === "done" || event.eventName === "error";
+      switch (event.eventName) {
+        case "download":
+          yield new DownloadEvent(event);
+          break;
+        case "error":
+          yield new ErrorEvent(event);
+          break;
+        default:
+          yield new ChatEvent(event);
+          break;
+      }
     }
+  } catch (error) {
+    if (terminalEventReceived || signal?.aborted) return;
+    console.error("chat stream failed", error);
+  }
+
+  if (!terminalEventReceived && !signal?.aborted) {
+    yield new ErrorEvent({
+      eventName: "error",
+      error: "The request was interrupted.",
+    });
   }
 }
 

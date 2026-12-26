@@ -43,9 +43,7 @@ func TestPoolsideRunSetsOllamaEnv(t *testing.T) {
 	poolPath := filepath.Join(tmpDir, "pool")
 	script := "#!/bin/sh\n" +
 		"printf 'base=%s\\nkey=%s\\nargs=%s\\n' \"$POOLSIDE_STANDALONE_BASE_URL\" \"$POOLSIDE_API_KEY\" \"$*\" > \"" + logPath + "\"\n"
-	if err := os.WriteFile(poolPath, []byte(script), 0o755); err != nil {
-		t.Fatalf("failed to write fake pool binary: %v", err)
-	}
+	linkScript(t, poolPath, script)
 
 	t.Setenv("PATH", tmpDir)
 	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")

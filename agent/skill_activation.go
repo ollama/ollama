@@ -9,11 +9,6 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
-// activateSkill loads opts.SkillName from the catalog and injects a synthetic
-// assistant tool call plus tool result before the first model request, so the
-// transcript looks like a real skill tool invocation. It emits the same
-// tool_call_detected -> tool_started -> tool_finished lifecycle the model path
-// uses, and returns the messages to prepend. A blank SkillName is a no-op.
 func (s *Session) activateSkill(ctx context.Context, runID string, opts RunOptions) ([]api.Message, error) {
 	name := strings.TrimSpace(opts.SkillName)
 	if name == "" {
@@ -41,13 +36,27 @@ func (s *Session) activateSkill(ctx context.Context, runID string, opts RunOptio
 		Content:    skill.Content(),
 	}
 	meta := newEventMetadata(runID, opts)
-	if err := s.emit(newToolCallDetected(meta, []api.ToolCall{call})); err != nil {
+	if err := s.emit(meta.event(&ToolCallDetected{ToolCalls: []api.ToolCall{call}})); err != nil {
 		return nil, err
 	}
-	if err := s.emit(newToolStarted(meta, call.ID, "skill", s.currentWorkingDir(), args.ToMap())); err != nil {
+	if err := s.emit(meta.event(&ToolStarted{
+		ToolCallID: call.ID,
+		ToolName:   "skill",
+		WorkingDir: s.currentWorkingDir(),
+		Args:       args.ToMap(),
+		ToolStatus: ToolStatusRunning,
+	})); err != nil {
 		return nil, err
 	}
-	if err := s.emitIgnoringCanceled(ctx, newToolFinished(meta, ToolStatusDone, call.ID, "skill", s.currentWorkingDir(), args.ToMap(), result.Content, "")); err != nil {
+	if err := s.emitIgnoringCanceled(ctx, meta.event(&ToolFinished{
+		ToolStatus: ToolStatusDone,
+		ToolCallID: call.ID,
+		ToolName:   "skill",
+		WorkingDir: s.currentWorkingDir(),
+		Args:       args.ToMap(),
+		Content:    result.Content,
+		Error:      "",
+	})); err != nil {
 		return nil, err
 	}
 	return []api.Message{

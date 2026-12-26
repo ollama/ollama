@@ -14,7 +14,7 @@ import (
 func TestSkillLoadsCoreCatalogWithApproval(t *testing.T) {
 	catalog := testSkillCatalog(t)
 	tool := &Skill{Catalog: catalog}
-	if !agent.ToolRequiresApproval(tool, map[string]any{"name": "release-notes"}) {
+	if !tool.RequiresApproval(map[string]any{"name": "release-notes"}, "") {
 		t.Fatal("model-initiated skill loading should require approval")
 	}
 	result, err := tool.Execute(context.Background(), agent.ToolContext{}, map[string]any{"name": "release-notes"})
@@ -32,15 +32,15 @@ func TestModelSkillLoadRequiresApproval(t *testing.T) {
 		wantPrompts int
 		wantResult  string
 	}{
-		{name: "rejected", approval: agent.Approval{Reason: "Skill loading denied."}, prompt: true, wantCalls: 1, wantPrompts: 1, wantResult: "Skill loading denied."},
-		{name: "approved", approval: agent.Approval{Allow: true}, prompt: true, wantCalls: 2, wantPrompts: 1, wantResult: "Use concise bullets."},
+		{name: "rejected", approval: agent.Approval{Decision: agent.Deny, Reason: "Skill loading denied."}, prompt: true, wantCalls: 1, wantPrompts: 1, wantResult: "Skill loading denied."},
+		{name: "approved", approval: agent.Approval{Decision: agent.ApproveOnce}, prompt: true, wantCalls: 2, wantPrompts: 1, wantResult: "Use concise bullets."},
 		{name: "headless denied", wantCalls: 1, wantResult: "Tool execution requires approval"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			catalog := testSkillCatalog(t)
 			args := api.NewToolCallFunctionArguments()
 			args.Set("name", "release-notes")
-			client := &skillTestClient{responses: [][]api.ChatResponse{
+			client := &scriptedToolClient{responses: [][]api.ChatResponse{
 				{{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
 					ID:       "call_skill_1",
 					Function: api.ToolCallFunction{Name: "skill", Arguments: args},
@@ -72,7 +72,7 @@ func TestModelSkillLoadRequiresApproval(t *testing.T) {
 					t.Fatalf("approval prompts = %d, want %d", got, tt.wantPrompts)
 				}
 				request := prompter.requests[0]
-				if len(request.Calls) != 1 || request.Calls[0].ToolName != "skill" || request.Calls[0].ApprovalScope != "skill" || request.Calls[0].Args["name"] != "release-notes" {
+				if len(request.Calls) != 1 || request.Calls[0].ToolName != "skill" || request.Calls[0].ApprovalScope != "skill\x00release-notes" || request.Calls[0].Args["name"] != "release-notes" {
 					t.Fatalf("approval request = %#v", request)
 				}
 			}
@@ -95,7 +95,7 @@ func TestModelSkillLoadRequiresApproval(t *testing.T) {
 
 func TestExplicitSkillActivationBypassesApproval(t *testing.T) {
 	catalog := testSkillCatalog(t)
-	client := &skillTestClient{responses: [][]api.ChatResponse{{{Message: api.Message{Role: "assistant", Content: "done"}}}}}
+	client := &scriptedToolClient{responses: [][]api.ChatResponse{{{Message: api.Message{Role: "assistant", Content: "done"}}}}}
 	prompter := &skillApprovalPrompter{result: agent.Approval{}}
 	result, err := (&agent.Session{
 		Client:           client,
@@ -134,12 +134,12 @@ func testSkillCatalog(t *testing.T) *agent.SkillCatalog {
 	return catalog
 }
 
-type skillTestClient struct {
+type scriptedToolClient struct {
 	responses [][]api.ChatResponse
 	calls     int
 }
 
-func (c *skillTestClient) Chat(_ context.Context, _ *api.ChatRequest, fn api.ChatResponseFunc) error {
+func (c *scriptedToolClient) Chat(_ context.Context, _ *api.ChatRequest, fn api.ChatResponseFunc) error {
 	if c.calls >= len(c.responses) {
 		return nil
 	}
