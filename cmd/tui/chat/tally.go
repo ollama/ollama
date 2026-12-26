@@ -13,8 +13,6 @@ import (
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-const tokensAfter = time.Second // A short wait needs no numbers.
-
 // tally counts the tokens that go by while the person waits: up while the model
 // reads for longer than a second, down while it writes. It moves as fast as the
 // model does, so the speed shows, and it only grows.

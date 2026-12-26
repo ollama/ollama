@@ -53,7 +53,7 @@ type liveResponse struct {
 	busy             bool       // a step took a while, until the model is asked again
 	thinking, answer string
 	printed          int       // how much of answer is in the scrollback
-	began, heard     time.Time // when answer started and last grew
+	heard            time.Time // when the person last sent or got words
 	speaking         bool      // answer has something to show, not just "**"
 	pending          []api.ToolCall
 	approvals        map[string]toolApproval
@@ -156,12 +156,11 @@ func (l *liveResponse) steps() []chatEntry {
 	return append(slices.Clone(l.explored), running)
 }
 
-// quiet reports whether nothing on screen shows progress: the model is reading
-// or thinking. An answer or a command under way speaks for itself, but a short
-// remark or a quick step would only make the status line blink.
-func (l *liveResponse) quiet() bool {
-	answering := (l.speaking || l.printed > 0) && l.heard.Sub(l.began) > time.Second/2 && time.Since(l.heard) < time.Second
-	return !answering && !l.busy
+// waiting reports whether the person may wonder what takes so long: no words for
+// a second, and no command under way.
+func (l *liveResponse) waiting() bool {
+	news := strings.HasPrefix(l.status, "Retrying") || strings.HasPrefix(l.status, "Compacting")
+	return news || !l.busy && time.Since(l.heard) >= time.Second
 }
 
 func (m *transcript) reflow(s State, l layout) tea.Cmd {
@@ -305,13 +304,14 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		m.live.status = ""
 		var print tea.Cmd
 		if m.live.answer == "" {
-			m.live.began = time.Now()
 			m.think()
 			m.settle()
 			print = m.print()
 		}
 		m.live.answer += data.Content
-		m.live.heard = time.Now()
+		if strings.TrimSpace(data.Content) != "" {
+			m.live.heard = time.Now()
+		}
 		m.tally.runes += utf8.RuneCountInString(data.Content)
 		return tea.Sequence(print, m.commit(s), m.reflow(s, l))
 	case *agent.MetricsEvent:

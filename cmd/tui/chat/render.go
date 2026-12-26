@@ -66,7 +66,7 @@ func (m *chatModel) view() string {
 		}
 		lines = append(lines, m.transcript.steady(len(lines)+len(controls), page-len(lines))...)
 		lines = append(lines, controls...)
-		if l.height >= 16 && m.transcript.live.quiet() {
+		if l.height >= 16 && m.transcript.live.waiting() {
 			box[0] = hang([]string{m.statusLine(l.width - gutter)})[0]
 		}
 	}
@@ -86,7 +86,7 @@ func (m *chatModel) liveViewport(boxHeight int) (int, []string) {
 	l := m.layout
 	available := l.contentRows(boxHeight + 1)
 	controls := m.queuedRows(l.width)
-	if l.height < 16 && m.transcript.live.quiet() {
+	if l.height < 16 && m.transcript.live.waiting() {
 		controls = append(append(hang([]string{m.statusLine(l.width - gutter)}), ""), controls...)
 	}
 	controls = controls[max(0, len(controls)-available):]

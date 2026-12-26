@@ -222,6 +222,7 @@ func (m *chatModel) start(in Input) tea.Cmd {
 	if !work.Opens {
 		m.transcript.live.status = "Working…"
 	}
+	m.transcript.live.heard = time.Now()
 	m.transcript.tally.start()
 	m.transcript.sent, m.transcript.reach = 0, 0
 	m.turn = startTurn(m.ctx, m.exec, in)
@@ -295,7 +296,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if live.running != nil && time.Since(live.running.started) > time.Second/2 {
 				live.busy = true
 			}
-			if m.turn.elapsed >= tokensAfter && live.quiet() {
+			if live.waiting() {
 				m.transcript.tally.roll() // Only in sight, from zero.
 			}
 			return m, m.turn.tick()
