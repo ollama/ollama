@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/filelist"
 	"github.com/pmezard/go-difflib/difflib"
 )
 
@@ -37,7 +39,7 @@ func (r *Read) Name() string {
 }
 
 func (r *Read) Description() string {
-	return "Read a text file in the working directory or a command output log from this session. When the model supports images, image files (png, jpeg, webp) are returned as image data the model can see."
+	return "Read a text file, list a directory (use . for the working directory), or read a command output log from this session. When the model supports images, image files (png, jpeg, webp) are returned as image data the model can see."
 }
 
 func (r *Read) Schema() api.ToolFunction {
@@ -136,7 +138,19 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if log != nil {
 		return readText(ctx, log, path, log.Size(), args)
 	}
-	file, info, err := openRegularFile(toolCtx.WorkingDir, path, true)
+	rel, err := resolveWithinWorkingDir(toolCtx.WorkingDir, path)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	root, err := openWorkingRoot(toolCtx.WorkingDir)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	defer root.Close()
+	if info, err := root.Lstat(rel); err == nil && info.IsDir() {
+		return readDirectory(ctx, root, rel, args)
+	}
+	file, info, err := openRegularFile(root, rel, path)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
@@ -150,6 +164,59 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return readImageResult(toolCtx, file, path, imageKind, info.Size(), args)
 	}
 	return readText(ctx, file, path, info.Size(), args)
+}
+
+func readDirectory(ctx context.Context, root *os.Root, rel string, args map[string]any) (agent.ToolResult, error) {
+	// Apply the same filters as project suggestions, including ancestor .gitignore files.
+	var rules filelist.Rules
+	dir, rest := ".", rel
+	for {
+		if err := ctx.Err(); err != nil {
+			return agent.ToolResult{}, err
+		}
+		var ok bool
+		if rules, ok = rules.InDir(root, dir); !ok {
+			return agent.ToolResult{}, fmt.Errorf("cannot apply .gitignore in %s", dir)
+		}
+		if dir == rel {
+			break
+		}
+		var part string
+		part, rest, _ = strings.Cut(rest, string(filepath.Separator))
+		dir = filepath.Join(dir, part)
+		info, err := root.Lstat(dir)
+		if err != nil {
+			return agent.ToolResult{}, rootPathError(err)
+		}
+		if rules.Skip(fs.FileInfoToDirEntry(info), filepath.ToSlash(dir)) || sensitivePath(dir) {
+			return agent.ToolResult{}, fmt.Errorf("directory %s is hidden or ignored", dir)
+		}
+	}
+	const maxEntries = 4096
+	entries, err := filelist.ReadDir(root, rel, maxEntries+1)
+	if err != nil && err != io.EOF {
+		return agent.ToolResult{}, err
+	}
+	entriesToShow := entries[:min(len(entries), maxEntries)]
+	slices.SortFunc(entriesToShow, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	var listing strings.Builder
+	for _, entry := range entriesToShow {
+		name := entry.Name()
+		if rules.Skip(entry, filepath.ToSlash(filepath.Join(rel, name))) || sensitivePath(name) {
+			continue
+		}
+		listing.WriteString(filelist.Name(name))
+		if entry.IsDir() {
+			listing.WriteByte('/')
+		}
+		listing.WriteByte('\n')
+	}
+	if len(entries) > maxEntries {
+		listing.WriteString("[Directory scan limited to 4096 entries]\n")
+	} else if listing.Len() == 0 {
+		listing.WriteString("[No visible entries]")
+	}
+	return readText(ctx, strings.NewReader(listing.String()), rel, int64(listing.Len()), args)
 }
 
 func readText(ctx context.Context, file io.Reader, path string, size int64, args map[string]any) (agent.ToolResult, error) {
@@ -293,11 +360,17 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, err
 	}
 
-	if err := rejectFinalSymlink(toolCtx.WorkingDir, path); err != nil {
+	rel, err := cleanRelativePath(path)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	root, err := openWorkingRoot(toolCtx.WorkingDir)
+	if err != nil {
 		return agent.ToolResult{}, err
 	}
 
-	file, info, err := openRegularFile(toolCtx.WorkingDir, path, false)
+	defer root.Close()
+	file, info, err := openRegularFile(root, rel, path)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
@@ -375,7 +448,10 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, fmt.Errorf("edited content is too large (%d bytes)", len(updated))
 	}
 
-	if err := writeFileAtomic(toolCtx.WorkingDir, path, []byte(updated), info.Mode().Perm()); err != nil {
+	if err := rejectRootFinalSymlink(root, rel, path); err != nil {
+		return agent.ToolResult{}, err
+	}
+	if err := writeRootFileAtomic(root, rel, []byte(updated), info); err != nil {
 		return agent.ToolResult{}, err
 	}
 
@@ -516,7 +592,7 @@ func diffLines(s string) []string {
 	if last := len(lines) - 1; lines[last] == "" {
 		return lines[:last]
 	} else if !strings.HasSuffix(lines[last], "\n") {
-		lines[last] += "\n"
+		lines[last] += "\n\\ No newline at end of file\n"
 	}
 	return lines
 }
@@ -702,6 +778,9 @@ func resolveWithinWorkingDir(workingDir, path string) (string, error) {
 		return "", fmt.Errorf("path parameter is required")
 	}
 	if !filepath.IsAbs(path) {
+		if filepath.Clean(path) == "." {
+			return ".", nil
+		}
 		return cleanRelativePath(path)
 	}
 
@@ -746,17 +825,7 @@ func fileApprovalScope(toolName, workingDir, path string, allowAbsolute bool) st
 	return toolName + "\x00" + filepath.Join(root, rel)
 }
 
-func openRegularFile(workingDir, path string, allowAbsolute bool) (*os.File, os.FileInfo, error) {
-	rel, err := resolveToolPath(workingDir, path, allowAbsolute)
-	if err != nil {
-		return nil, nil, err
-	}
-	root, err := openWorkingRoot(workingDir)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer root.Close()
-
+func openRegularFile(root *os.Root, rel, path string) (*os.File, os.FileInfo, error) {
 	if _, err := regularRootFileInfo(root, rel, path); err != nil {
 		return nil, nil, err
 	}
@@ -801,24 +870,26 @@ func rejectNonRegularFile(path string, info os.FileInfo) error {
 	return nil
 }
 
-func writeFileAtomic(workingDir, path string, data []byte, perm os.FileMode) error {
-	rel, err := cleanRelativePath(path)
-	if err != nil {
-		return err
+// Check both the read approval rules and the credential names hidden from listings.
+func privateWritePath(rel string) bool {
+	if sensitivePath(rel) {
+		return true
 	}
-	root, err := openWorkingRoot(workingDir)
-	if err != nil {
-		return err
+	for name := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if filelist.SensitiveName(name) {
+			return true
+		}
 	}
-	defer root.Close()
-	if err := rejectRootFinalSymlink(root, rel, path); err != nil {
-		return err
-	}
-
-	return writeRootFileAtomic(root, rel, data, perm)
+	return false
 }
 
-func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMode) error {
+func writeRootFileAtomic(root *os.Root, rel string, data []byte, original os.FileInfo) error {
+	perm := os.FileMode(0o666)
+	if original != nil {
+		perm = original.Mode().Perm()
+	} else if privateWritePath(rel) {
+		perm = 0o600
+	}
 	parent, name := filepath.Split(rel)
 	tmpBase := fmt.Sprintf(".%s.ollama-tmp-%d", name, os.Getpid())
 	for i := 0; ; i++ {
@@ -834,15 +905,14 @@ func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMod
 		if err != nil {
 			return rootPathError(err)
 		}
-		if err := file.Chmod(perm); err != nil {
-			closeErr := file.Close()
-			_ = root.Remove(candidate)
-			if closeErr != nil {
-				return closeErr
-			}
-			return err
+		// Let the umask apply to new files. Restore the exact mode on replacement.
+		var writeErr error
+		if original != nil {
+			writeErr = file.Chmod(perm)
 		}
-		writeErr := writeAllAndSync(file, data)
+		if writeErr == nil {
+			writeErr = writeAllAndSync(file, data)
+		}
 		closeErr := file.Close()
 		if writeErr != nil || closeErr != nil {
 			_ = root.Remove(candidate)
@@ -857,19 +927,6 @@ func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMod
 		}
 		return nil
 	}
-}
-
-func rejectFinalSymlink(workingDir, path string) error {
-	rel, err := cleanRelativePath(path)
-	if err != nil {
-		return err
-	}
-	root, err := openWorkingRoot(workingDir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	return rejectRootFinalSymlink(root, rel, path)
 }
 
 func rejectRootFinalSymlink(root *os.Root, rel, path string) error {
