@@ -772,7 +772,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			Truncate:        req.Truncate == nil || *req.Truncate,
 			Logprobs:        req.Logprobs,
 			TopLogprobs:     req.TopLogprobs,
-			PreservedTokens: preservedTokensForCompletion(builtinParser),
+			PreservedTokens: preservedTokensForCompletion(builtinParser, thinkTagParser),
 			LeadingBOS:      leadingBOS,
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
@@ -2945,9 +2945,19 @@ func toolCallId() string {
 	return "call_" + strings.ToLower(string(b))
 }
 
-func preservedTokensForCompletion(builtinParser parsers.Parser) []string {
+func preservedTokensForCompletion(builtinParser parsers.Parser, thinkTagParser *thinkingparser.Parser) []string {
 	if builtinParser != nil {
 		return builtinParser.PreservedTokens()
+	}
+	if thinkTagParser != nil {
+		var tokens []string
+		if thinkTagParser.OpeningTag != "" {
+			tokens = append(tokens, thinkTagParser.OpeningTag)
+		}
+		if thinkTagParser.ClosingTag != "" && thinkTagParser.ClosingTag != thinkTagParser.OpeningTag {
+			tokens = append(tokens, thinkTagParser.ClosingTag)
+		}
+		return tokens
 	}
 	return nil
 }
@@ -3459,7 +3469,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			Truncate:        truncate,
 			Logprobs:        req.Logprobs,
 			TopLogprobs:     req.TopLogprobs,
-			PreservedTokens: preservedTokensForCompletion(builtinParser),
+			PreservedTokens: preservedTokensForCompletion(builtinParser, thinkTagParser),
 			ToolCallTag:     toolCallTagForCompletion(toolParser),
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
