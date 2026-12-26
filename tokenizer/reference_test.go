@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 type tokenizerReferenceCase struct {
@@ -19,17 +19,8 @@ type tokenizerReferenceCase struct {
 	want  []int32
 }
 
-// Default runs use installed MLX models and skip models whose tokenizer data is missing.
-// FETCH_TOKENIZERS=1 downloads missing tokenizer blobs, without model weights.
-// VERIFY_TOKENIZERS=1 also fetches missing data and selects Hugging Face tokenizers
-// in python3 instead of Go, checking the same inputs and expectations.
-func TestTokenizerReference(t *testing.T) {
-	verify := os.Getenv("VERIFY_TOKENIZERS") != ""
-	if verify {
-		if output, err := exec.CommandContext(t.Context(), "python3", "-c", "import tokenizers").CombinedOutput(); err != nil {
-			t.Fatalf("VERIFY_TOKENIZERS requires Hugging Face tokenizers in python3: %v\n%s", err, output)
-		}
-	}
+// An empty family uses only the live Python reference for expected IDs.
+func referenceCases(family string) []tokenizerReferenceCase {
 	cases := []struct {
 		name, input string
 		want        map[string][]int32
@@ -458,6 +449,24 @@ func TestTokenizerReference(t *testing.T) {
 			"muse":     {187, 237, 136, 136, 148, 129},
 		}},
 	}
+	var inputs []tokenizerReferenceCase
+	for _, tc := range cases {
+		inputs = append(inputs, tokenizerReferenceCase{tc.name, tc.input, tc.want[family]})
+	}
+	return inputs
+}
+
+// Default runs use installed MLX models and skip models whose tokenizer data is missing.
+// FETCH_TOKENIZERS=1 downloads missing tokenizer blobs, without model weights.
+// VERIFY_TOKENIZERS=1 also compares Go's IDs and decoded text directly with
+// Hugging Face tokenizers in python3, including prompts too large for fixtures.
+func TestTokenizerReference(t *testing.T) {
+	verify := os.Getenv("VERIFY_TOKENIZERS") != ""
+	if verify {
+		if output, err := exec.CommandContext(t.Context(), "python3", "-c", "import tokenizers").CombinedOutput(); err != nil {
+			t.Fatalf("VERIFY_TOKENIZERS requires Hugging Face tokenizers in python3: %v\n%s", err, output)
+		}
+	}
 	models := []struct {
 		family, model string
 		cases         []tokenizerReferenceCase
@@ -494,39 +503,41 @@ func TestTokenizerReference(t *testing.T) {
 			{"special token boundary", "a  <|begin_of_text|>b", []int32{77, 256, 200000, 78}},
 			{"repeated special token", "<|begin_of_text|>x<|begin_of_text|>", []int32{200000, 100, 200000}},
 		}},
+		{model: "mistral-5-nano"},
+		{model: "flint"},
+		{model: "lfm3"},
+		{model: "deepseek-v4.1-flash", cases: []tokenizerReferenceCase{
+			{name: "isolated numbers and CJK", input: "abc1234567一龥龦\u3040かなカナ\u30ffabc١٢٣Ⅳ½"},
+			{name: "punctuation and gaps", input: "!ABCé ++word ?foo中\r\n\x00\x00𝛂\u200d👩‍💻"},
+		}},
 	}
 	for _, tt := range models {
+		if tt.family == "" && !verify {
+			continue
+		}
 		t.Run(tt.model, func(t *testing.T) {
 			data := loadTokenizerReference(t, tt.model)
-			var modelCases []tokenizerReferenceCase
-			for _, tc := range cases {
-				modelCases = append(modelCases, tokenizerReferenceCase{tc.name, tc.input, tc.want[tt.family]})
+			tok, err := tokenizer.LoadFromBytes(data)
+			if err != nil {
+				t.Fatal(err)
 			}
-			modelCases = append(modelCases, tt.cases...)
-			var tok *tokenizer.Tokenizer
-			var reference [][]int32
+			modelCases := append(referenceCases(tt.family), tt.cases...)
+			fixed := len(modelCases)
+			var reference []referenceEncoding
 			if verify {
-				reference = referenceTokenIDs(t, data, modelCases)
-			} else {
-				var err error
-				tok, err = tokenizer.LoadFromBytes(data)
-				if err != nil {
-					t.Fatal(err)
-				}
+				modelCases = append(modelCases, addedTokenCase(t, data))
+				modelCases = append(modelCases, liveReferenceCases()...)
+				reference = referenceEncodings(t, data, modelCases)
+				t.Run("random vocabularies", func(t *testing.T) { checkRandomVocabularies(t, data) })
 			}
 			for i, tc := range modelCases {
 				t.Run(tc.name, func(t *testing.T) {
-					var got []int32
-					if verify {
-						got = reference[i]
-					} else {
-						got = tok.Encode(tc.input, false)
-					}
-					if tc.want == nil || !slices.Equal(got, tc.want) {
+					got := tok.Encode(tc.input, false)
+					if tt.family != "" && i < fixed && (tc.want == nil || !slices.Equal(got, tc.want)) {
 						t.Errorf("token IDs for %q:\n got: %v\nwant: %v", tc.input, got, tc.want)
-						if verify {
-							t.Logf("PYTHON OUTPUT (copy-paste as want):\n%#v", got)
-						}
+					}
+					if verify {
+						reference[i].check(t, tok, got)
 					}
 				})
 			}
@@ -534,31 +545,175 @@ func TestTokenizerReference(t *testing.T) {
 	}
 }
 
-func referenceTokenIDs(t *testing.T, data []byte, cases []tokenizerReferenceCase) [][]int32 {
+// Keep a model's rules, but train small vocabularies on random text and add
+// random tokens. That reaches settings that none of these models use.
+func checkRandomVocabularies(t *testing.T, data []byte) {
+	t.Helper()
+	var refs []struct {
+		Tokenizer string    `json:"tokenizer"`
+		Texts     []string  `json:"texts"`
+		IDs       [][]int32 `json:"ids"`
+	}
+	runReference(t, data, randomVocabulariesScript, 200, &refs)
+	if len(refs) != 200 {
+		t.Fatalf("Python returned %d vocabularies, want 200", len(refs))
+	}
+	for i, ref := range refs {
+		tok, err := tokenizer.LoadFromBytes([]byte(ref.Tokenizer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for j, text := range ref.Texts {
+			if got := tok.Encode(text, false); !slices.Equal(got, ref.IDs[j]) {
+				compareReference(t, "token", got, ref.IDs[j])
+				t.Fatalf("vocabulary %d, text %.200q\n%s", i, text, ref.Tokenizer)
+			}
+		}
+	}
+}
+
+const randomVocabulariesScript = `
+import json, random, re, sys
+from tokenizers import AddedToken, Tokenizer, pre_tokenizers, trainers
+
+published = json.load(open(sys.argv[1]))
+fallback = [t for t in published["model"]["vocab"] if re.fullmatch("<0x..>", t)]
+published["model"].update(vocab={}, merges=[], unk_token=None)
+published.update(added_tokens=[], post_processor=None, padding=None, truncation=None)
+rng = random.Random(1)
+letters = ["a", "b", "aB", "HTTP", "e\u0301", "\u00ea\u0301", "\u1ebf", "\u0301", "При", "中", "文", "か\u3099", "한",
+           "1", "1234", "½", "'s", "'", "!", ".", "/", "<", ">", "|", "。", "😀", "\0"]
+spaces = [" "] * 6 + ["  ", "\n", "\n\n", "\r\n", "\t", "\u00a0", "\u3000", "\n    "]
+
+def text(n, words):
+    return "".join(rng.choice(spaces if rng.random() < 0.3 else words) for _ in range(n))
+
+cases = []
+for i in range(json.load(sys.stdin)):
+    words = rng.sample(letters, 12)
+    tok = Tokenizer.from_str(json.dumps(published))
+    alphabet = [] if fallback else pre_tokenizers.ByteLevel.alphabet()
+    tok.train_from_iterator([text(300, words)], trainers.BpeTrainer(
+        vocab_size=rng.choice([300, 340, 400]), initial_alphabet=alphabet, special_tokens=fallback, show_progress=False))
+    # Tokens can have spaces, but not at their ends. Hugging Face crashes when
+    # stripping reaches another token.
+    added = [rng.choice(words) + rng.choice(["", " ", *words]) + rng.choice(words) for _ in range(i % 4)]
+    options = ("single_word", "lstrip", "rstrip", "normalized")
+    tok.add_tokens([AddedToken(t, special=rng.random() < 0.5, **{o: rng.random() < 0.4 for o in options}) for t in added])
+    # A token that was added twice can match differently until it is saved.
+    tok = Tokenizer.from_str(tok.to_str())
+    texts = [text(n, words + added * 3) for n in (1, 5, 40, 200, 3000)]
+    ids = [e.ids for e in tok.encode_batch(texts, add_special_tokens=False)]
+    cases.append({"tokenizer": tok.to_str(), "texts": texts, "ids": ids})
+print(json.dumps(cases))
+`
+
+func addedTokenCase(t *testing.T, data []byte) tokenizerReferenceCase {
+	t.Helper()
+	var config struct {
+		Added []struct{ Content string } `json:"added_tokens"`
+	}
+	if err := json.Unmarshal(data, &config); err != nil {
+		t.Fatal(err)
+	}
+	var markers strings.Builder
+	for _, token := range config.Added {
+		markers.WriteString("a  " + token.Content + token.Content + "b\n")
+	}
+	return tokenizerReferenceCase{name: "all added tokens", input: markers.String()}
+}
+
+func liveReferenceCases() []tokenizerReferenceCase {
+	return []tokenizerReferenceCase{
+		{name: "embedded NUL", input: "a\x00中\x00b"},
+		{name: "Unicode 16 boundaries", input: "1234\U00010d40 a \U00010d40 a \u1b4e 1234\u1c89 a\u1c89\u1c8a a\u0897b"},
+		{name: "number boundaries", input: "1234567🅱️ 1234567½ 1234567① ١٢٣٤٥٦٧_"},
+		{name: "long number", input: strings.Repeat("1", 16<<10)},
+		{name: "long whitespace", input: strings.Repeat(" ", 8193) + strings.Repeat("\n", 4095) + "end"},
+		{name: "long identifier", input: strings.Repeat("abc", 8192)},
+		{name: "long combining run", input: "a" + strings.Repeat("\u0301", 31)},
+		{name: "canonical order", input: "a" + strings.Repeat("\u0315\u0300", 20)},
+		{name: "literal joiner", input: "e\u0301\u034f" + strings.Repeat("\u0344", 60)},
+		{name: "ASCII blocks", input: strings.Repeat("f(x) {\r\n\treturn x.HTTPServer42 + fooBar_123..abc\n}\n\n// Handler\n  12\tFoo!\n", 120)},
+		{name: "cached boundaries", input: strings.Repeat("  HTTPServer1234567 can't ..Foo!?\r\n//a\t\t １２٣Ⅳ  中文かな e\u0301 x\x00XYZ\n", 152)},
+		{name: "long mixed", input: strings.Repeat("func sum(a, b int) int {\n\treturn a + b // 1234567 世界 café 👋🏽\r\n}\n", 1000)},
+		{name: "270KB", input: strings.Repeat("The quick brown fox jumps over the lazy dog. ", 6000)},
+	}
+}
+
+// Report the first difference without printing an entire long prompt.
+func compareReference[T comparable](t testing.TB, unit string, got, want []T) {
+	t.Helper()
+	i := 0
+	for i < min(len(got), len(want)) && got[i] == want[i] {
+		i++
+	}
+	if i != len(got) || i != len(want) {
+		t.Errorf("first difference at %s %d: got %v (length %d), reference %v (length %d)",
+			unit, i, got[i:min(i+8, len(got))], len(got), want[i:min(i+8, len(want))], len(want))
+	}
+}
+
+type referenceEncoding struct {
+	IDs  []int32 `json:"ids"`
+	Text string  `json:"text"`
+}
+
+func (want referenceEncoding) check(t *testing.T, tok *tokenizer.Tokenizer, got []int32) {
+	t.Helper()
+	compareReference(t, "token", got, want.IDs)
+	compareReference(t, "decoded byte", []byte(tok.Decode(want.IDs)), []byte(want.Text))
+}
+
+func referenceInputs(cases []tokenizerReferenceCase) []string {
+	inputs := make([]string, len(cases))
+	for i, tc := range cases {
+		inputs[i] = tc.input
+	}
+	return inputs
+}
+
+func referenceEncodings(t *testing.T, data []byte, cases []tokenizerReferenceCase) []referenceEncoding {
+	t.Helper()
+	const script = `
+encodings = []
+for text in json.load(sys.stdin):
+    ids = encode(text)
+    encodings.append({"ids": ids, "text": tokenizer.decode(ids, skip_special_tokens=False)})
+print(json.dumps({"version": tokenizers.__version__, "encodings": encodings}))
+`
+	var result struct {
+		Version   string              `json:"version"`
+		Encodings []referenceEncoding `json:"encodings"`
+	}
+	runReference(t, data, huggingFaceSetup+script, referenceInputs(cases), &result)
+	if len(result.Encodings) != len(cases) {
+		t.Fatalf("Python returned %d results, want %d", len(result.Encodings), len(cases))
+	}
+	t.Logf("Python reference: tokenizers %s", result.Version)
+	return result.Encodings
+}
+
+// Match Encode(text, false) in both parity tests and benchmarks.
+const huggingFaceSetup = `
+import json, sys, tokenizers
+tokenizer = tokenizers.Tokenizer.from_file(sys.argv[1])
+tokenizer.no_padding()
+tokenizer.no_truncation()
+def encode(text):
+    return tokenizer.encode(text, add_special_tokens=False).ids
+`
+
+func runReference(t testing.TB, data []byte, script string, input, result any) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "tokenizer.json")
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	inputs := make([]string, len(cases))
-	for i, tc := range cases {
-		inputs[i] = tc.input
-	}
-	payload, err := json.Marshal(inputs)
+	payload, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Match Encode(text, false): no padding, truncation, or automatic special tokens.
-	const script = `
-import json, sys, tokenizers
-tokenizer = tokenizers.Tokenizer.from_file(sys.argv[1])
-tokenizer.no_padding()
-tokenizer.no_truncation()
-inputs = json.load(sys.stdin)
-print(json.dumps({"version": tokenizers.__version__, "ids": [
-    tokenizer.encode(text, add_special_tokens=False).ids for text in inputs
-]}))
-`
 	cmd := exec.CommandContext(t.Context(), "python3", "-c", script, path)
 	cmd.Stdin = bytes.NewReader(payload)
 	var stderr strings.Builder
@@ -567,16 +722,7 @@ print(json.dumps({"version": tokenizers.__version__, "ids": [
 	if err != nil {
 		t.Fatalf("Python tokenizer reference failed: %v\n%s", err, stderr.String())
 	}
-	var result struct {
-		Version string    `json:"version"`
-		IDs     [][]int32 `json:"ids"`
-	}
-	if err := json.Unmarshal(output, &result); err != nil {
+	if err := json.Unmarshal(output, result); err != nil {
 		t.Fatalf("decode Python reference: %v", err)
 	}
-	if len(result.IDs) != len(cases) {
-		t.Fatalf("Python returned %d results, want %d", len(result.IDs), len(cases))
-	}
-	t.Logf("Python reference: tokenizers %s", result.Version)
-	return result.IDs
 }

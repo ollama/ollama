@@ -3,7 +3,8 @@ name: test-tokenizer
 on:
   pull_request:
     paths:
-      - 'mlxrunner/tokenizer/**'
+      - 'tokenizer/**'
+      - 'go.mod' # a Go upgrade can change Unicode tables
       - '.github/workflows/test-tokenizer.yaml'
   workflow_dispatch:
 
@@ -19,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      FETCH_TOKENIZERS: '1'
+      VERIFY_TOKENIZERS: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -30,17 +31,27 @@ jobs:
             go.sum
             mlx/include/mlx/c/*.h
             .github/workflows/test-tokenizer.yaml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Hugging Face, Tekken and tiktoken references
+        run: python3 -m pip install tokenizers==0.22.2 mistral-common==1.13.1 tiktoken==0.14.0
       - name: Cache tokenizer data
         uses: actions/cache@v4
         with:
           path: .cache/tokenizers
-          key: tokenizers-${{ hashFiles('mlxrunner/tokenizer/tokenizer_reference_test.go') }}
+          key: tokenizers-${{ hashFiles('tokenizer/*reference*_test.go') }}
           restore-keys: tokenizers-
       - name: Test published tokenizers
         run: |
           set -euo pipefail
-          go test -race -count=1 -timeout=10m -v ./mlxrunner/tokenizer/... | tee "${RUNNER_TEMP}/tokenizer-test.log"
+          go test -race -count=1 -timeout=10m -v ./tokenizer/... | tee "${RUNNER_TEMP}/tokenizer-test.log"
           if ! grep -q -- '--- PASS: TestTokenizerReference/' "${RUNNER_TEMP}/tokenizer-test.log" || grep -q -- '--- SKIP' "${RUNNER_TEMP}/tokenizer-test.log"; then
             echo "Tokenizer CI must run every case without skips" >&2
             exit 1
           fi
+      - name: Fuzz briefly
+        run: |
+          for f in $(grep -oh 'func Fuzz[A-Za-z]*' tokenizer/*_test.go | cut -c6-); do
+            go test ./tokenizer -run '^$' -fuzz "^$f\$" -fuzztime 20s
+          done

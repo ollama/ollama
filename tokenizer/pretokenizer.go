@@ -10,17 +10,19 @@ import (
 	"unicode/utf8"
 )
 
-const defaultBPEPattern = `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+const defaultBPEPattern = contractions + `| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
 
 type pretokenizer struct {
-	re              *regexp.Regexp
-	whitespaceGroup int
-	rightDigits     bool
-	rightNumbers    bool // split matched number runs into groups of three from the right
-	behavior        string
-	invert          bool
-	prefixSpace     bool
-	byteLevel       bool
+	re                  *regexp.Regexp
+	words               wordPattern
+	whitespaceGroup     int
+	numberGroup         int
+	requireWordBoundary bool
+	first               wordPattern // the known pattern that starts with this stage
+	behavior            string
+	invert              bool
+	prefixSpace         bool
+	byteLevel           bool
 }
 
 func loadPretokenizers(data json.RawMessage) ([]pretokenizer, error) {
@@ -93,50 +95,56 @@ func loadPretokenizers(data json.RawMessage) ([]pretokenizer, error) {
 
 func compileSplit(pattern, behavior string, invert bool) (pretokenizer, error) {
 	pt := pretokenizer{behavior: behavior, invert: invert, whitespaceGroup: -1}
+	if behavior == "" || behavior == "Isolated" {
+		pt.words = wordPatterns[pattern]
+	}
 	switch behavior {
 	case "", "Isolated", "Removed", "MergedWithPrevious", "MergedWithNext", "Contiguous":
 	default:
 		return pt, fmt.Errorf("unsupported split behavior %q", behavior)
 	}
+	// RE2 cannot express these lookaheads. Capture maximal number runs
+	// and split them into groups of three from the right in matches.
 	switch pattern {
-	// RE2 cannot express these lookaheads. Decimal groups are matched from
-	// the right at a Unicode word boundary; a maximal newline run already
-	// satisfies the negative newline lookahead.
 	case `\d{1,3}(?=(?:\d{3})*\b)`:
-		pt.rightDigits = true
-		pattern = `\p{Nd}+`
+		pt.numberGroup = 1
+		pt.requireWordBoundary = true
+		if behavior == "" || behavior == "Isolated" {
+			pt.first = northWords
+		}
+		pattern = `(\p{Nd}+)`
 	case `(?:\r?\n)+(?!\r?\n)`:
+		// A maximal newline run already satisfies the negative lookahead.
 		pattern = `(?:\r?\n)+`
-	}
-	// Tekken splits each number run into groups of three from the right. The
-	// run is matched whole and split in matches.
-	const numberGroups = `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}`
-	if strings.Contains(pattern, numberGroups) {
-		pt.rightNumbers = true
-		pattern = strings.Replace(pattern, numberGroups, `\p{N}+`, 1)
+		if behavior == "MergedWithNext" {
+			pt.first = lagunaWords
+		}
 	}
 	// Only the matched trailing-whitespace alternative may backtrack. Other
 	// alternatives that consume whitespace keep their original boundaries.
 	const whitespaceSuffix = `\s+(?!\S)|\s+`
-	prefix := strings.TrimSuffix(pattern, whitespaceSuffix)
-	alternative := strings.HasSuffix(prefix, "|")
-	if alternative {
-		// An odd number of backslashes makes the pipe a literal.
-		for i := len(prefix) - 2; i >= 0 && prefix[i] == '\\'; i-- {
-			alternative = !alternative
-		}
-	}
-	trailingWhitespace := strings.HasSuffix(pattern, whitespaceSuffix) && (prefix == "" || alternative)
+	prefix, trailingWhitespace := strings.CutSuffix(pattern, whitespaceSuffix)
+	trailingWhitespace = trailingWhitespace && startsAlternative(prefix)
 	if trailingWhitespace {
 		pattern = prefix + `(\s+)|\s+`
+	}
+	// Native Tekken patterns can include other alternatives and captures.
+	// Only the number alternative is grouped from the right.
+	before, after, numbers := strings.Cut(pattern, tekkenNumbers)
+	numbers = numbers && startsAlternative(before) && (after == "" || after[0] == '|')
+	groups := pattern
+	if numbers {
+		groups = before + after
 	}
 	// Only noncapturing groups and the publisher contraction groups are
 	// supported here. Oniguruma's other flag groups can differ from RE2:
 	// full case folding matches ss to ß, and m changes dot/newline behavior.
-	const contractions = `(?i:'s|'t|'re|'ve|'m|'ll|'d)`
-	groups := strings.ReplaceAll(strings.ReplaceAll(pattern, contractions, ""), "(?:", "")
+	groups = strings.ReplaceAll(strings.ReplaceAll(groups, foldedContractions, ""), "(?:", "")
 	if strings.Contains(groups, "(?") {
 		return pt, fmt.Errorf("unsupported pretokenizer group in %q", pattern)
+	}
+	if numbers {
+		pattern = before + `(?P<numbers>\p{N}+)` + after
 	}
 	// Oniguruma's whitespace class is Unicode; Go's \s is ASCII only.
 	const spaces = `\p{Z}\x{85}\x{9}-\x{D}`
@@ -162,17 +170,32 @@ func compileSplit(pattern, behavior string, invert bool) (pretokenizer, error) {
 		case '\\':
 			if i+1 < len(pattern) {
 				next := pattern[i+1]
-				if next == 's' || next == 'd' || next == 'w' || next == 'S' || next == 'D' || next == 'W' {
-					class := spaces
-					switch next {
-					case 'd', 'D':
-						class = `\p{Nd}`
-					case 'w', 'W':
-						class = `\p{L}\p{M}\p{N}\p{Pc}`
+				var class string
+				switch next {
+				case 's', 'S':
+					class = spaces
+				case 'd', 'D':
+					class = `\p{Nd}` + extraRanges["Nd"]
+				case 'w', 'W':
+					class = `\p{L}\p{M}\p{N}\p{Pc}` + extraRanges["L"] + extraRanges["M"] + extraRanges["N"]
+				case 'p', 'P':
+					var n int
+					var err error
+					class, n, err = propertyClass(pattern[i+2:])
+					if err != nil {
+						return pt, err
 					}
+					i += n
+				}
+				if class != "" {
 					negated := next >= 'A' && next <= 'Z'
 					if negated && inClass {
-						return pt, fmt.Errorf("unsupported negated Unicode class in %q", pattern)
+						// An inner ^ would negate the entire surrounding class.
+						inverse, err := complement(class)
+						if err != nil {
+							return pt, err
+						}
+						class = inverse
 					}
 					if !inClass {
 						rewritten.WriteByte('[')
@@ -209,7 +232,45 @@ func compileSplit(pattern, behavior string, invert bool) (pretokenizer, error) {
 	if trailingWhitespace {
 		pt.whitespaceGroup = pt.re.NumSubexp()
 	}
+	if group := pt.re.SubexpIndex("numbers"); group > 0 {
+		pt.numberGroup = group
+	}
 	return pt, nil
+}
+
+// startsAlternative reports whether an alternative starts after prefix. An odd
+// number of backslashes makes the pipe a literal.
+func startsAlternative(prefix string) bool {
+	s, ok := strings.CutSuffix(prefix, "|")
+	return prefix == "" || ok && (len(s)-len(strings.TrimRight(s, `\`)))%2 == 0
+}
+
+// numberGroups splits a run of Unicode numbers into right-aligned triples.
+func numberGroups(run string) iter.Seq2[int, int] {
+	return func(yield func(int, int) bool) {
+		remaining := (utf8.RuneCountInString(run)-1)%3 + 1
+		start := 0
+		for i, r := range run {
+			remaining--
+			if remaining == 0 {
+				end := i + utf8.RuneLen(r)
+				if !yield(start, end) {
+					return
+				}
+				start, remaining = end, 3
+			}
+		}
+	}
+}
+
+// Oniguruma uses its Latin-1 word table for the first 256 code points.
+// Beyond it, alphabetic symbols also count as word characters, while
+// non-decimal numbers such as circled digits need not be word characters.
+func wordRune(r rune) bool {
+	if r <= unicode.MaxLatin1 {
+		return unicode.IsLetter(r) || unicode.IsNumber(r) || r == '_'
+	}
+	return properties(r)&isWord != 0
 }
 
 func (p pretokenizer) matches(text string) iter.Seq2[int, int] {
@@ -220,29 +281,12 @@ func (p pretokenizer) matches(text string) iter.Seq2[int, int] {
 				break
 			}
 			start, end := offset+loc[0], offset+loc[1]
-			numberRun := false
-			if p.rightNumbers {
-				first, _ := utf8.DecodeRuneInString(text[start:end])
-				numberRun = unicode.IsNumber(first)
-			}
-			if p.rightDigits || numberRun {
+			if g := 2 * p.numberGroup; g > 0 && loc[g] == loc[0] && loc[g+1] == loc[1] {
 				r, _ := utf8.DecodeRuneInString(text[end:])
-				if numberRun || end == len(text) || !(unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) || unicode.Is(unicode.Pc, r)) {
-					count := utf8.RuneCountInString(text[start:end])
-					size := count % 3
-					if size == 0 {
-						size = 3
-					}
-					cursor := start
-					for i, r := range text[start:end] {
-						size--
-						if size == 0 {
-							next := start + i + utf8.RuneLen(r)
-							if !yield(cursor, next) {
-								return
-							}
-							cursor = next
-							size = 3
+				if !p.requireWordBoundary || end == len(text) || !wordRune(r) {
+					for left, right := range numberGroups(text[start:end]) {
+						if !yield(start+left, start+right) {
+							return
 						}
 					}
 				}
@@ -263,66 +307,61 @@ func (p pretokenizer) matches(text string) iter.Seq2[int, int] {
 	}
 }
 
-func (p pretokenizer) split(text string) []string {
+// split emits slices of the original text, for patterns and text that the masks
+// don't handle. Keeping just the pending start lets adjacent delimiters merge
+// without copying or concatenating strings.
+func (p pretokenizer) split(text string, yield func(string)) {
 	if text == "" {
-		return nil
+		return
 	}
 	if p.prefixSpace && !strings.HasPrefix(text, " ") {
 		text = " " + text
 	}
 	if p.re == nil {
-		return []string{text}
+		yield(text)
+		return
 	}
-	var result []string
-	pending := ""
+
+	pending := -1
 	previousDelimiter := false
-	emit := func(text string, delimiter bool) {
+	emit := func(start, end int, delimiter bool) {
+		var join bool
 		switch p.behavior {
 		case "Removed":
 			if !delimiter {
-				result = append(result, text)
+				yield(text[start:end])
 			}
+			return
 		case "MergedWithPrevious":
-			if delimiter && !previousDelimiter && len(result) > 0 {
-				result[len(result)-1] += text
-			} else {
-				result = append(result, text)
-			}
+			join = delimiter && !previousDelimiter
 		case "MergedWithNext":
-			if delimiter {
-				if pending != "" {
-					result = append(result, pending)
-				}
-				pending = text
-			} else {
-				result = append(result, pending+text)
-				pending = ""
-			}
+			join = !delimiter && previousDelimiter
 		case "Contiguous":
-			if len(result) > 0 && delimiter == previousDelimiter {
-				result[len(result)-1] += text
-			} else {
-				result = append(result, text)
-			}
+			join = delimiter == previousDelimiter
 		default:
-			result = append(result, text)
+			yield(text[start:end])
+			return
+		}
+		if pending < 0 {
+			pending = start
+		} else if !join {
+			yield(text[pending:start])
+			pending = start
 		}
 		previousDelimiter = delimiter
 	}
 	offset := 0
 	for start, end := range p.matches(text) {
 		if start > offset {
-			emit(text[offset:start], p.invert)
+			emit(offset, start, p.invert)
 		}
-		emit(text[start:end], !p.invert)
+		emit(start, end, !p.invert)
 		offset = end
 	}
 	if offset < len(text) {
-		emit(text[offset:], p.invert)
+		emit(offset, len(text), p.invert)
 	}
-	if pending != "" {
-		result = append(result, pending)
+	if pending >= 0 {
+		yield(text[pending:])
 	}
-
-	return result
 }

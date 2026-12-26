@@ -128,6 +128,32 @@ func TestIgnoreMerges(t *testing.T) {
 	}
 }
 
+func TestLoadMixedCaseModelFields(t *testing.T) {
+	// encoding/json matched field names case-insensitively before the scanner.
+	for _, data := range []string{
+		`{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"Merges":[["a","b"]]}}`,
+		`{"Model":{"Type":"BPE","Vocab":{"a":0,"b":1,"ab":2},"MERGES":["a b"]}}`,
+	} {
+		tok := loadTestTokenizer(t, []byte(data))
+		if got := tok.Encode("ab", false); !slices.Equal(got, []int32{2}) {
+			t.Errorf("Encode(ab) = %v, want [2] for %s", got, data)
+		}
+	}
+}
+
+func TestInvalidTokenIDsAndMergePairs(t *testing.T) {
+	for _, data := range []string{
+		`{"model":{"type":"BPE","vocab":{"a":-1}}}`,
+		`{"model":{"type":"BPE","vocab":{}},"added_tokens":[{"id":-1,"content":"<bad>"}]}`,
+		`{"model":{"type":"BPE","vocab":{"a":0},"merges":[["a"]]}}`,
+		`{"model":{"type":"BPE","vocab":{"a":0},"merges":[["a","a","a"]]}}`,
+	} {
+		if _, err := LoadFromBytes([]byte(data)); err == nil {
+			t.Errorf("LoadFromBytes(%s) succeeded, want error", data)
+		}
+	}
+}
+
 func TestEncodeLiteral(t *testing.T) {
 	tok, err := LoadFromBytes([]byte(`{"model":{"type":"BPE","ignore_merges":true,"vocab":{"a":0,"<":1,"x":2,">":3,"y":4,"a<":5},"merges":[]},"added_tokens":[{"id":6,"content":"<x>","special":true},{"id":7,"content":"<y>","special":false}]}`))
 	if err != nil {
@@ -173,5 +199,22 @@ func TestEncodeLiteralNormalizedSpelling(t *testing.T) {
 	}
 	if got := tok.EncodeLiteral("aée\u0301"); !slices.Equal(got, []int32{0, 1, 1}) {
 		t.Errorf("literal %v, want normalized spans [0 1 1]", got)
+	}
+}
+
+func TestWholeTokenBytes(t *testing.T) {
+	// Without a ByteLevel decoder the decoded spellings of a and aĀ
+	// coincide. Whole-token lookup still sees the original byte alphabet.
+	tok := loadTestTokenizer(t, []byte(`{
+		"model":{"type":"BPE","ignore_merges":true,"merges":[],
+		"vocab":{"a":0,"aĀ":1,"Ġa":2,"Ċa":3,"aÃ©":4,"a雪":5,"b":6,"ab":6}}
+	}`))
+	e := encoder{Tokenizer: tok}
+	for input, want := range map[string][]int32{
+		"a": {0}, "a\x00": {1}, " a": {2}, "\na": {3}, "aé": {4}, "a雪": {0}, "b": {6}, "ab": {6},
+	} {
+		if got := e.encodeChunkInto(input, nil); !slices.Equal(got, want) {
+			t.Errorf("whole piece %q = %v, want %v", input, got, want)
+		}
 	}
 }

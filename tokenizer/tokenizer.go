@@ -1,10 +1,5 @@
-// tokenizer.go - BPE and SentencePiece tokenizer for HuggingFace models
-//
-// Based on standard BPE algorithm (Sennrich et al. 2015) with:
-// - GPT-2 byte-level encoding (OpenAI tiktoken)
-// - HuggingFace tokenizer.json pretokenizer patterns
-// - SentencePiece ▁-style space handling
-
+// Package tokenizer loads byte-level and SentencePiece-style BPE tokenizers
+// from Hugging Face tokenizer.json files.
 package tokenizer
 
 // TokenizerType identifies the tokenization algorithm
@@ -19,7 +14,6 @@ const (
 type Vocabulary struct {
 	Values  []string
 	Reverse map[string]int32
-	Merges  map[string]int
 
 	BOS    int32
 	EOS    []int32 // Multiple EOS tokens supported (e.g., Gemma has <eos> and <end_of_turn>)
@@ -29,10 +23,16 @@ type Vocabulary struct {
 
 	// Precomputed byte token IDs for <0xNN> fallback (256 entries, -1 if not found)
 	byteTokens [256]int32
+	byteIDs    [256]int32 // GPT-2 byte alphabet or SentencePiece Latin-1 symbols
+	mergeRules map[[2]int32]bpeMerge
+	filter     [1 << 14]uint64 // see pairHash
+	early      *[256][256]earlyPair
+	aliased    bool // some ID has two spellings
 }
 
 // Tokenizer handles BPE and SentencePiece tokenization
 type Tokenizer struct {
+	pieces                 *pieceCache
 	vocab                  *Vocabulary
 	pretokenizer           []pretokenizer
 	specialTokens          map[string]int32 // Special tokens for direct lookup
@@ -41,10 +41,11 @@ type Tokenizer struct {
 	typ                    TokenizerType // Algorithm type
 	normalizeNFC           bool
 	normalizeSpaces        bool
+	inlineSpaces           bool
 	ignoreMerges           bool
-	nativeRankCount        int
-	nativeRankOffset       int // ID of rank 0 when special tokens precede the ranks
+	maxTokenBytes          int
 	metaspace              *metaspace
+	spaceJoins             map[[2]rune]bool
 }
 
 type metaspace struct {
@@ -53,23 +54,32 @@ type metaspace struct {
 	Split         bool   `json:"split"`
 }
 
-// Precomputed GPT-2 byte-level encoding table
-// Maps byte values to their encoded rune equivalents
-var byteToRune [256]rune
+// GPT-2 preserves printable bytes and maps the rest to consecutive runes
+// starting at U+0100. Build both directions from the same alphabet.
+var (
+	byteToRune [256]rune
+	runeToByte [2 * len(byteToRune)]byte
+)
 
 func init() {
-	for b := range 256 {
+	next := rune(256)
+	for b := range byteToRune {
 		r := rune(b)
-		switch {
-		case r == 0x00ad:
-			r = 0x0143
-		case r <= 0x0020:
-			r = r + 0x0100
-		case r >= 0x007f && r <= 0x00a0:
-			r = r + 0x00a2
+		if b <= 0x20 || b >= 0x7f && b <= 0xa0 || b == 0xad {
+			r = next
+			next++
 		}
 		byteToRune[b] = r
+		runeToByte[r] = byte(b)
 	}
+}
+
+func decodeByteLevelRune(r rune) (byte, bool) {
+	if uint(r) >= uint(len(runeToByte)) {
+		return 0, false
+	}
+	b := runeToByte[r]
+	return b, byteToRune[b] == r
 }
 
 // VocabSize returns the vocabulary size

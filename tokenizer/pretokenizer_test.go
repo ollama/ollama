@@ -16,6 +16,8 @@ const rightAlignedDigitsPretokenizer = `{
   ]
 }`
 
+const tekkenPretokenizer = `{"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated"}`
+
 const mergedNewlinesPretokenizer = `{
   "type": "Sequence",
   "pretokenizers": [
@@ -48,8 +50,23 @@ func TestPretokenizerSplits(t *testing.T) {
 		{"Unicode \\d+", `{"type":"Split","pattern":{"Regex":"\\d+"},"behavior":"Isolated","invert":false}`, "a\u0085\u0085١٢३́ b", []string{"a\u0085\u0085", "١٢३", "́ b"}},
 		{"Unicode \\w+", `{"type":"Split","pattern":{"Regex":"\\w+"},"behavior":"Isolated","invert":false}`, "a\u0085\u0085١٢३́ b", []string{"a", "\u0085\u0085", "١٢३́", " ", "b"}},
 		{"right aligned digits", rightAlignedDigitsPretokenizer, "1234567", []string{"1", "234", "567"}},
+		{"Tekken numbers before words", tekkenPretokenizer, "1234567ABC1234😀", []string{"1", "234", "567", "ABC", "1", "234", "😀"}},
+		{"Tekken Unicode numbers", tekkenPretokenizer, "x12Ⅲ٤５a_123456", []string{"x", "12", "Ⅲ٤５", "a", "_", "123", "456"}},
+		{"Tekken Garay digit", tekkenPretokenizer, "1234\U00010d40", []string{"12", "34\U00010d40"}},
+		{"Tekken case and mark", tekkenPretokenizer, "a\u1c89\u1c8a\u0897b", []string{"a", "\u1c89\u1c8a\u0897b"}},
+		{"Unicode decimal group", rightAlignedDigitsPretokenizer, "1234\U00010d40", []string{"12", "34\U00010d40"}},
+		{"Unicode word boundary", rightAlignedDigitsPretokenizer, "1234\u1c89", []string{"123", "4", "\u1c89"}},
+		{"negated Unicode property", `{"type":"Split","pattern":{"Regex":"[\\P{L}_]+"},"behavior":"Isolated"}`, "a\u1c89_!\u1c8a", []string{"a\u1c89", "_!", "\u1c8a"}},
+		{"Unicode mark category", `{"type":"Split","pattern":{"Regex":"\\p{Mn}+"},"behavior":"Isolated"}`, "\u0301\U0001171e\u0897", []string{"\u0301", "\U0001171e", "\u0897"}},
+		{"Tekken whitespace", tekkenPretokenizer, "    hello1234x\n\n99", []string{"   ", " hello", "1", "234", "x", "\n\n", "99"}},
+		{"Tekken case transitions", tekkenPretokenizer, "HTTPServerFooBarAPI 漢ABC", []string{"HTTPServer", "Foo", "Bar", "API", " 漢", "ABC"}},
+		{"Tekken marks and title case", tekkenPretokenizer, "a\u0301A\u0301B ÜǲŽa US中ZZ", []string{"a\u0301", "A\u0301", "B", " ÜǲŽa", " US中", "ZZ"}},
+		{"Tekken slash suffix", tekkenPretokenizer, "'reAB?\r\n//hello", []string{"'re", "AB", "?\r\n//", "hello"}},
 		{"digit stage whitespace", rightAlignedDigitsPretokenizer, "  1234", []string{"  ", "1", "234"}},
 		{"digit word suffix", rightAlignedDigitsPretokenizer, "1234a", []string{"123", "4", "a"}},
+		{"digits before enclosed letter", rightAlignedDigitsPretokenizer, "1234🅱️", []string{"123", "4", "🅱️"}},
+		{"digits before circled number", rightAlignedDigitsPretokenizer, "1234①", []string{"1", "234", "①"}},
+		{"digits before Latin-1 fraction", rightAlignedDigitsPretokenizer, "1234½", []string{"123", "4½"}},
 		{"digits combining mark", rightAlignedDigitsPretokenizer, "1234́", []string{"123", "4", "́"}},
 		{"Unicode digits", rightAlignedDigitsPretokenizer, "١٢٣٤", []string{"١", "٢٣٤"}},
 		{"digit joiner", rightAlignedDigitsPretokenizer, "1234\u200d", []string{"1", "234", "\u200d"}},
@@ -76,8 +93,20 @@ func TestPretokenizerSplits(t *testing.T) {
 	}
 }
 
+func TestTekkenNumberAlternative(t *testing.T) {
+	pt, err := compileSplit(`([a-z]+)|`+tekkenNumbers, "Isolated", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	pt.split("word1234567abc", func(s string) { got = append(got, s) })
+	if want := []string{"word", "1", "234", "567", "abc"}; !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestUnsupportedPretokenizerStage(t *testing.T) {
-	for _, pattern := range []string{`x(?=y)`, `(?i:ss)`, `(?mi:ss)`, `(?m:.)`, `[[:space:]]+`, `[a-z&&[^aeiou]]+`, `[a&&b]+`, `^x`, `\b`, `a\|\s+(?!\S)|\s+`, `a\\\|\s+(?!\S)|\s+`} {
+	for _, pattern := range []string{`x(?=y)`, `(?i:ss)`, `(?mi:ss)`, `(?m:.)`, `[[:space:]]+`, `[a-z&&[^aeiou]]+`, `[a&&b]+`, `^x`, `\b`, `a\|\s+(?!\S)|\s+`, `a\\\|\s+(?!\S)|\s+`, tekkenNumbers + "x"} {
 		t.Run(pattern, func(t *testing.T) {
 			quoted, err := json.Marshal(pattern)
 			if err != nil {
@@ -115,6 +144,7 @@ func FuzzPretokenizer(f *testing.F) {
   {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}
 ]}`,
 		rightAlignedDigitsPretokenizer,
+		tekkenPretokenizer,
 		mergedNewlinesPretokenizer,
 	} {
 		for _, text := range []string{"", "  1234\n\nword", "हिन्दी  \u0085!"} {
