@@ -2,6 +2,7 @@ package mlxrunner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/mlx"
@@ -281,6 +283,116 @@ func TestEmbedMediaRunEmbedExercises(t *testing.T) {
 				t.Errorf("placeholder run %d, want %d", got, stubPlaceholdersN)
 			}
 		})
+	})
+}
+
+func TestEmbedTextRequestLimit(t *testing.T) {
+	tok := miniEmbedTokenizer(t)
+	for _, tc := range []struct {
+		name   string
+		body   string
+		status int
+		tokens []int32
+	}{
+		{"clip and preserve framing", `{"content":"abcd","max_tokens":4,"truncate":true}`, http.StatusOK, []int32{0, 2, 3, 1}},
+		{"oversized without truncation", `{"content":"abcd","max_tokens":4}`, http.StatusBadRequest, nil},
+		{"full length fits", `{"content":"abcd","max_tokens":6}`, http.StatusOK, []int32{0, 2, 3, 4, 5, 1}},
+		{"insufficient room for text", `{"content":"abcd","max_tokens":2,"truncate":true}`, http.StatusBadRequest, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mlxtest.Run(t, func(t *mlxtest.T) {
+				m := &stubEmbedMediaModel{}
+				r := newScoreTestRunner(m)
+				r.Tokenizer = tok
+				req := httptest.NewRequest("POST", "/v1/embeddings", strings.NewReader(tc.body))
+				w := httptest.NewRecorder()
+				if err := r.run(func() error {
+					r.handleEmbed(w, req)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if w.Code != tc.status {
+					t.Fatalf("status = %d, want %d", w.Code, tc.status)
+				}
+				if !slices.Equal(m.capturedTokens, tc.tokens) {
+					t.Fatalf("forward tokens = %v, want %v", m.capturedTokens, tc.tokens)
+				}
+				if tc.status == http.StatusOK {
+					var res embedWireResponse
+					if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+						t.Fatal(err)
+					}
+					if res.PromptEvalCount != len(tc.tokens) {
+						t.Fatalf("prompt_eval_count = %d, want %d", res.PromptEvalCount, len(tc.tokens))
+					}
+				}
+			})
+		})
+	}
+}
+
+type stubLongTextEmbeddingModel struct{ stubEmbedMediaModel }
+
+func (*stubLongTextEmbeddingModel) MaxContextLength() int { return 4096 }
+
+func TestEmbedTextPreservesUTF8BoundaryTokens(t *testing.T) {
+	const tokenizerJSON = `{
+		"model": {
+			"type": "BPE",
+			"vocab": {"<bos>": 0, "<eos>": 1, "a": 2, "<0xF0>": 3, "<0x9F>": 4, "<0x9B>": 5, "<0x9C>": 6},
+			"merges": []
+		},
+		"decoder": {"type": "Sequence", "decoders": [
+			{"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+			{"type": "ByteFallback"}
+		]}
+	}`
+	tok, err := tokenizer.LoadFromBytesWithConfig([]byte(tokenizerJSON), &tokenizer.TokenizerConfig{
+		GenerationConfigJSON: []byte(`{"bos_token_id": 0, "eos_token_id": 1}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The last payload position contains the first byte of the emoji.
+	want := append([]int32{0}, slices.Repeat([]int32{2}, 2045)...)
+	want = append(want, 3, 1)
+	if utf8.ValidString(tok.Decode(want[1 : len(want)-1])) {
+		t.Fatal("fixture's payload prefix must end in a partial UTF-8 character")
+	}
+	body, err := json.Marshal(map[string]any{
+		"content": strings.Repeat("a", 2045) + "🛜a", "max_tokens": 2048, "truncate": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		m := &stubLongTextEmbeddingModel{}
+		r := newScoreTestRunner(m)
+		r.Tokenizer = tok
+		req := httptest.NewRequest("POST", "/v1/embeddings", strings.NewReader(string(body)))
+		w := httptest.NewRecorder()
+		if err := r.run(func() error {
+			r.handleEmbed(w, req)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+		}
+		var res embedWireResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.PromptEvalCount != 2048 || len(m.capturedTokens) != 2048 {
+			t.Fatalf("prompt_eval_count = %d, forwarded tokens = %d; want both 2048", res.PromptEvalCount, len(m.capturedTokens))
+		}
+		if !slices.Equal(m.capturedTokens, want) {
+			t.Errorf("forwarded IDs do not match the exact token prefix with BOS and EOS")
+		}
 	})
 }
 
