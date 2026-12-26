@@ -266,19 +266,22 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 	cases := []struct {
 		name    string
 		event   string
+		log     string
 		wantErr string
 		cancel  bool
 	}{
-		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.", false},
-		{"string error", `{"error":"grammar stack is empty"}`, "grammar stack is empty", false},
-		{"missing final chunk", "", "llama-server stream ended without a final response", false},
-		{"canceled between events", "", "", true},
+		{"compute failure", `{"error":{"message":"Compute error."}}`, "", "Compute error.", false},
+		{"string error", `{"error":"grammar stack is empty"}`, "", "grammar stack is empty", false},
+		{"out of memory", `{"error":{"message":"Invalid input batch."}}`, "ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory\n", "out of memory: Invalid input batch.", false},
+		{"missing final chunk", "", "", "llama-server stream ended without a final response", false},
+		{"canceled between events", "", "", "", true},
 	}
 
 	for _, stream := range streams {
 		for _, tc := range cases {
 			t.Run(stream.name+"/"+tc.name, func(t *testing.T) {
 				streamFinished := make(chan struct{})
+				status := &StatusWriter{}
 				mux := http.NewServeMux()
 				mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 					fmt.Fprint(w, `{"status":"ok"}`)
@@ -293,6 +296,7 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 						return
 					}
 					fmt.Fprintf(w, "data: %s\n\n", stream.chunk)
+					status.Write([]byte(tc.log))
 					if tc.event != "" {
 						fmt.Fprintf(w, "data: %s\n\n", tc.event)
 					}
@@ -303,8 +307,7 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 
-				status := &StatusWriter{}
-				status.SetLastError("out of memory")
+				status.SetLastError("out of memory") // from before this request
 				runner := &llamaServerRunner{
 					port:    srv.Listener.Addr().(*net.TCPAddr).Port,
 					cmd:     fakeRunningCmd(),
@@ -1086,9 +1089,6 @@ func TestLlamaServerStatusErrorMessageIncludesOOMStatus(t *testing.T) {
 	}
 	if !IsOutOfMemoryMessage(got) {
 		t.Fatalf("expected OOM status detail to be detectable, got %q", got)
-	}
-	if err := runner.streamEventError("chat", []byte(`{"error":{"message":"Compute error."}}`)); !IsOutOfMemory(err) {
-		t.Fatalf("expected OOM to be detectable in a streamed error, got %q", err)
 	}
 }
 

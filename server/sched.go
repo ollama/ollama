@@ -64,7 +64,7 @@ type Scheduler struct {
 	unloadedCh    chan any
 	cachePruneCh  chan struct{}
 
-	// loadedMu protects loaded and activeLoading
+	// loadedMu protects loaded, activeLoading and maxNumCtx
 	loadedMu sync.Mutex
 
 	// activeLoading is the model that we are currently working on loading,
@@ -73,6 +73,10 @@ type Scheduler struct {
 	// happen in parallel
 	activeLoading llm.LlamaServer
 	loaded        map[string]*runnerRef
+
+	// maxNumCtx is a smaller context for models that ran out of memory with
+	// nothing left to unload.
+	maxNumCtx map[string]int
 
 	loadFn          func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool
 	newServerFn     func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error)
@@ -129,6 +133,7 @@ func InitScheduler(ctx context.Context) *Scheduler {
 		unloadedCh:      make(chan any, maxQueue),
 		cachePruneCh:    make(chan struct{}, 1),
 		loaded:          make(map[string]*runnerRef),
+		maxNumCtx:       make(map[string]int),
 		newServerFn:     llm.NewLlamaServer,
 		getGpuFn:        discover.GPUDevices,
 		getSystemInfoFn: discover.GetSystemInfo,
@@ -353,7 +358,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 
 					// Update free memory from currently loaded models
 					logutil.Trace("updating free space", "gpu_count", len(gpus), "model", pending.model.ModelPath)
-					s.updateFreeSpace(gpus)
+					s.updateFreeSpace(systemInfo, gpus)
 
 					if loadedCount == 0 {
 						// No models loaded. Load the model but prefer the best fit.
@@ -583,16 +588,12 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				return false
 			}
 
-			if completion && req.numCtxAuto && len(gpus) > 0 && !explicitPartialGPUOffload(req.opts, f) {
-				// Other GPUs that share memory with the CPU report more than is free,
-				// so they keep the default context.
-				fitContext = !slices.ContainsFunc(gpus, func(g ml.DeviceInfo) bool { return g.Integrated && g.Library != "Metal" })
-			}
+			maxNumCtx := s.maxNumCtx[schedulerModelKey(req.model)]
+			fitContext = completion && req.numCtxAuto && maxNumCtx == 0 && len(gpus) > 0 && !explicitPartialGPUOffload(req.opts, f)
 			if fitContext {
-				req.opts.NumCtx = minFitContext
-				if req.model.CheckCapabilities(model.CapabilityTools) == nil {
-					req.opts.NumCtx = minFitContextTools
-				}
+				req.opts.NumCtx = minFitContext(req.model)
+			} else if req.numCtxAuto && maxNumCtx > 0 {
+				req.opts.NumCtx = maxNumCtx
 			}
 
 			fullCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
@@ -669,26 +670,29 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
 	if err != nil {
+		stop := func() {
+			llama.Close()
+			s.loadedMu.Lock()
+			s.activeLoading = nil
+			s.loadedMu.Unlock()
+		}
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
 			if !requireFull {
 				// No other models loaded, yet we still don't fit, so report an error
 				slog.Info("model is too large for system memory", "requireFull", requireFull)
-				s.activeLoading.Close()
-				s.activeLoading = nil
+				stop()
 				req.errCh <- err
 				return false
 			}
 			if !req.model.IsMLX() {
 				// llama-server has already exited. Start it again once there is room.
-				s.activeLoading.Close()
-				s.activeLoading = nil
+				stop()
 			}
 			return true
 		}
 
 		slog.Warn("Load failed", "model", req.model.ModelPath, "error", err)
-		s.activeLoading.Close()
-		s.activeLoading = nil
+		stop()
 
 		if llm.IsOutOfMemory(err) {
 			if s.findRunnerToUnload() != nil {
@@ -696,12 +700,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				req.loadGPUs = nil
 				return true
 			}
-			// llama-server didn't choose this context, so step down to a smaller default.
-			if req.numCtxAuto && !fitContext && !req.model.IsMLX() {
-				if numCtx, ok := nextLowerAutoNumCtx(effectiveModelContext(req.opts.NumCtx, f)); ok {
-					req.opts.NumCtx = numCtx
-					return true
-				}
+			if req.numCtxAuto && s.halveContext(req.model, llama.ContextLength()) {
+				return true
 			}
 		}
 
@@ -803,11 +803,28 @@ iGPUScan:
 	return false
 }
 
-// llama-server moves layers to the CPU rather than fit less context than this.
-const (
-	minFitContext      = 4096
-	minFitContextTools = 16384
-)
+// minFitContext is the least context to load automatically. llama-server moves
+// layers to the CPU rather than fit less.
+func minFitContext(m *Model) int {
+	if m.CheckCapabilities(model.CapabilityTools) == nil {
+		return 16384
+	}
+	return 4096
+}
+
+// halveContext makes a model that ran out of memory with nothing left to unload
+// use half the context until Ollama restarts, unless it's already at the minimum.
+func (s *Scheduler) halveContext(m *Model, numCtx int) bool {
+	half := max(numCtx/2, minFitContext(m))
+	if m.IsMLX() || half >= numCtx {
+		return false
+	}
+	slog.Warn("model ran out of memory, halving its context", "model", m.ShortName, "from", numCtx, "to", half)
+	s.loadedMu.Lock()
+	s.maxNumCtx[schedulerModelKey(m)] = half
+	s.loadedMu.Unlock()
+	return true
+}
 
 func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
 	if opts.NumGPU <= 0 || f == nil {
@@ -819,17 +836,6 @@ func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
 
 func effectiveLlamaServerContext(numCtx int, f *gguf.Model, numParallel int) int {
 	return effectiveModelContext(numCtx, f) * max(numParallel, 1)
-}
-
-func nextLowerAutoNumCtx(numCtx int) (int, bool) {
-	switch {
-	case numCtx > 32768:
-		return 32768, true
-	case numCtx > 4096:
-		return 4096, true
-	default:
-		return 0, false
-	}
 }
 
 func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (available, gpuFree uint64, systemLimited bool) {
@@ -1212,7 +1218,7 @@ func runnerUsesMmap(r *runnerRef) bool {
 	return *r.Options.UseMMap
 }
 
-func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
+func (s *Scheduler) updateFreeSpace(systemInfo ml.SystemInfo, allGpus []ml.DeviceInfo) {
 	if len(allGpus) == 0 {
 		return
 	}
@@ -1237,12 +1243,19 @@ func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
 
 	// Now that we've summed up all the GPU usage predictions across all the loaded runners, update the gpu list
 	for i := range allGpus {
-		allGpus[i].ReservedMemory = envconfig.GpuOverhead()
+		// These only save a failed load. If they're wrong and the model runs out
+		// of memory, load unloads another model or halves the context.
+		var reserved uint64
+		if allGpus[i].Library == "Metal" || runtime.GOOS == "windows" {
+			// A new llama-server only sees its own memory use here.
+			reserved = predMap[allGpus[i].DeviceID]
+		}
+		if total := allGpus[i].TotalMemory; runtime.GOOS == "windows" && allGpus[i].Integrated && total <= systemInfo.TotalMemory {
+			// This GPU uses the computer's RAM, so count what other apps use too.
+			reserved = max(reserved, total-min(total, systemInfo.FreeMemory))
+		}
+		allGpus[i].ReservedMemory = reserved + envconfig.GpuOverhead()
 		if p, ok := predMap[allGpus[i].DeviceID]; ok {
-			if allGpus[i].Library == "Metal" || runtime.GOOS == "windows" {
-				// A new llama-server only sees its own memory use here.
-				allGpus[i].ReservedMemory += p
-			}
 			slog.Debug("gpu reported", "gpu", allGpus[i].ID, "library", allGpus[i].Library, "available", format.HumanBytes2(allGpus[i].FreeMemory))
 			if p > allGpus[i].TotalMemory {
 				// Shouldn't happen
@@ -1535,10 +1548,14 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 	for _, runner := range s.loaded {
 		runners = append(runners, runner)
 	}
+	alone := s.activeLoading == nil && len(runners) == 1
 	s.loadedMu.Unlock()
 
 	if len(runners) == 0 {
 		return
+	}
+	if alone && runners[0].numCtxAuto {
+		s.halveContext(model, runners[0].llama.ContextLength())
 	}
 
 	slog.Warn("runtime OOM detected; expiring loaded models to clear memory before next request", "model", schedulerModelKey(model), "error", err)

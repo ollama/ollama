@@ -149,6 +149,7 @@ type llamaServerRunner struct {
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
 	requireFull        bool   // stop loading when doesNotFit is set
 	doesNotFit         atomic.Bool
+	fittedCtx          atomic.Int64 // context llama-server is loading with, parsed from its logs
 	status             *StatusWriter
 	options            api.Options
 	modelPath          string
@@ -1234,6 +1235,9 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	s.requireFull = requireFull
 
 	if err := s.WaitUntilRunning(ctx); err != nil {
+		if s.launch.config.FitContext {
+			s.options.NumCtx = int(s.fittedCtx.Load())
+		}
 		retried, retryErr := s.retryWithMMProjCPUOffload(err)
 		if retryErr != nil {
 			return nil, retryErr
@@ -1357,6 +1361,7 @@ func (s *llamaServerRunner) newLoadWriter() *memoryParsingWriter {
 	s.totalLayers = s.launch.modelLayers
 	s.gpuLayers, s.gpuLayerOverflow = 0, 0
 	s.doesNotFit.Store(false)
+	s.fittedCtx.Store(int64(s.metadata.KV().ContextLength()))
 	s.vramByDevice = nil
 	s.systemFreeAtLoad = make(map[string]uint64)
 	s.status.SetLastError("")
@@ -1870,6 +1875,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	} else if status != ServerStatusReady {
 		return fmt.Errorf("unexpected server status: %s", status)
 	}
+	s.status.SetLastError("") // what's logged from here on belongs to this request
 
 	prompt, err := s.completionPromptForRequest(ctx, req)
 	if err != nil {
@@ -2130,8 +2136,9 @@ func (s *llamaServerRunner) streamEventError(operation string, event []byte) err
 	if msg == "" {
 		msg = string(event)
 	}
-	if strings.Contains(s.lastErrMsg(), metalOutOfMemory) {
-		msg = s.statusErrorMessage(event)
+	if IsOutOfMemoryMessage(s.lastErrMsg()) {
+		// llama-server only reports that the request failed.
+		msg = "out of memory: " + msg
 	}
 	return fmt.Errorf("llama-server %s error: %s", operation, msg)
 }
@@ -2291,6 +2298,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 	} else if status != ServerStatusReady {
 		return fmt.Errorf("unexpected server status: %s", status)
 	}
+	s.status.SetLastError("") // what's logged from here on belongs to this request
 
 	if s.requestDisablesShift(req.Shift) {
 		prompt, err := s.ApplyChatTemplate(ctx, req)
@@ -3205,6 +3213,7 @@ var bufferSizeRegex = regexp.MustCompile(`^[^:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S
 
 var (
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
+	fitContextRegex           = regexp.MustCompile(`context size reduced from \d+ to (\d+)`)
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
 )
 
@@ -3326,6 +3335,11 @@ func (w *memoryParsingWriter) parsePlacementLocked(line string) {
 	// Logged before weights load, for one GPU ("target of 1024 MiB") or several ("targets on all devices").
 	if strings.Contains(line, "cannot meet free memory target") {
 		s.doesNotFit.Store(true)
+	}
+	if m := fitContextRegex.FindStringSubmatch(line); m != nil {
+		if numCtx, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+			s.fittedCtx.Store(numCtx)
+		}
 	}
 	if m := fitOverflowingLayersRegex.FindStringSubmatch(line); m != nil {
 		if overflowing, err := strconv.Atoi(m[1]); err == nil {
