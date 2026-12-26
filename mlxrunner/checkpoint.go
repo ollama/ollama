@@ -571,10 +571,10 @@ func (d *checkpointCache) step() (bool, error) {
 }
 
 func (d *checkpointCache) abort() {
-	j := d.job
-	if j == nil {
+	if d == nil || d.job == nil {
 		return
 	}
+	j := d.job
 	j.cancel()
 	if j.done != nil {
 		_ = j.completeIO(<-j.done)

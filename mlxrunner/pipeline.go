@@ -344,6 +344,9 @@ type decoder interface {
 	drain() ([]sampler.Result, int, error)
 
 	close()
+
+	// discard releases held arrays without settling the drafter.
+	discard()
 }
 
 type generationOutput struct {
@@ -544,6 +547,8 @@ func (t *pipelinedDecoder) close() {
 	t.spec.settle(t.pending.Token)
 	t.scope.Close()
 }
+
+func (t *pipelinedDecoder) discard() { t.scope.Close() }
 
 // detokenizer turns sampled tokens into response text. It holds back the
 // bytes of an unfinished UTF-8 character and any text that could be the

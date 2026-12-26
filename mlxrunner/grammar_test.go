@@ -187,6 +187,7 @@ func (grammarTestDraftSession) committed(*mlx.Array, *mlx.Array, int, []batch.Me
 }
 func (grammarTestDraftSession) settle(*mlx.Array) {}
 func (grammarTestDraftSession) close()            {}
+func (grammarTestDraftSession) discard()          {}
 
 func TestSpeculationGating(t *testing.T) {
 	s := &speculation{drafter: grammarTestDrafter{}, depth: newDepthController()}
