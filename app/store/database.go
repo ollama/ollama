@@ -820,6 +820,15 @@ func (db *database) updateChatBrowserState(chatID string, state json.RawMessage)
 	return nil
 }
 
+// updateChatTitle updates only the title for a chat
+func (db *database) updateChatTitle(chatID, title string) error {
+	_, err := db.conn.Exec(`UPDATE chats SET title = ? WHERE id = ?`, title, chatID)
+	if err != nil {
+		return fmt.Errorf("update chat title: %w", err)
+	}
+	return nil
+}
+
 func (db *database) deleteChat(id string) error {
 	_, err := db.conn.Exec("DELETE FROM chats WHERE id = ?", id)
 	if err != nil {

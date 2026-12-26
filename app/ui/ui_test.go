@@ -1315,3 +1315,40 @@ func TestSettingsPreservesConcurrentCodexDesktopAcknowledgment(t *testing.T) {
 		t.Error("settings response returned a stale acknowledgment")
 	}
 }
+
+func TestRenameChatKeepsAttachments(t *testing.T) {
+	testStore := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer testStore.Close()
+
+	chat := store.NewChat("chat-1")
+	chat.Messages = []store.Message{
+		store.NewMessage("user", "Summarize the attached notes.", &store.MessageOptions{
+			Attachments: []store.File{{Filename: "notes.txt", Data: []byte("Meeting moved to Friday at 10.")}},
+		}),
+	}
+	if err := testStore.SetChat(*chat); err != nil {
+		t.Fatal(err)
+	}
+
+	server := &Server{Store: testStore}
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/chat/chat-1/rename", strings.NewReader(`{"title":"Meeting notes"}`))
+	req.SetPathValue("id", "chat-1")
+	rr := httptest.NewRecorder()
+	if err := server.renameChat(rr, req); err != nil {
+		t.Fatalf("renameChat() error = %v", err)
+	}
+
+	got, err := testStore.Chat("chat-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != "Meeting notes" {
+		t.Errorf("title = %q, want %q", got.Title, "Meeting notes")
+	}
+	if len(got.Messages) != 1 || len(got.Messages[0].Attachments) != 1 {
+		t.Fatalf("want one message with one attachment, got %+v", got.Messages)
+	}
+	if data := string(got.Messages[0].Attachments[0].Data); data != "Meeting moved to Friday at 10." {
+		t.Errorf("attachment data = %q, want %q", data, "Meeting moved to Friday at 10.")
+	}
+}
