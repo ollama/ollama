@@ -3,24 +3,26 @@ package tokenizer
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
-func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
-	tb.Helper()
-
+// Build the 128k-token fixture once. Each test gets its own tokenizer, since
+// some of them replace its cache.
+var llama32GGML = sync.OnceValues(func() ([]byte, error) {
 	f, err := os.Open("testdata/llama3.2/encoder.json")
 	if err != nil {
-		tb.Fatalf("failed to open encoder.json: %v", err)
+		return nil, fmt.Errorf("failed to open encoder.json: %w", err)
 	}
 	defer f.Close()
 
 	vocab := make(map[string]int32)
 	if err := json.NewDecoder(f).Decode(&vocab); err != nil {
-		tb.Fatalf("failed to decode encoder.json: %v", err)
+		return nil, fmt.Errorf("failed to decode encoder.json: %w", err)
 	}
 
 	type addedToken struct {
@@ -39,7 +41,7 @@ func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
 
 	mf, err := os.Open("testdata/llama3.2/vocab.bpe")
 	if err != nil {
-		tb.Fatalf("failed to open vocab.bpe: %v", err)
+		return nil, fmt.Errorf("failed to open vocab.bpe: %w", err)
 	}
 	defer mf.Close()
 
@@ -56,7 +58,7 @@ func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		tb.Fatalf("failed to read vocab.bpe: %v", err)
+		return nil, fmt.Errorf("failed to read vocab.bpe: %w", err)
 	}
 
 	payload := struct {
@@ -100,9 +102,18 @@ func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
 
 	data, err := json.Marshal(payload)
 	if err != nil {
-		tb.Fatalf("failed to marshal synthetic tokenizer.json: %v", err)
+		return nil, fmt.Errorf("failed to marshal synthetic tokenizer.json: %w", err)
 	}
 
+	return data, nil
+})
+
+func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
+	tb.Helper()
+	data, err := llama32GGML()
+	if err != nil {
+		tb.Fatal(err)
+	}
 	return loadTestTokenizer(tb, data)
 }
 

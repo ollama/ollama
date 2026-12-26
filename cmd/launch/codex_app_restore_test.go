@@ -611,7 +611,7 @@ exec "$OLLAMA_TEST_CODEX_COMMAND_EXE" -test.run='^TestCodexAppBlockedCommandHelp
 	})
 	if mode == "timeout" {
 		// Leave room for earlier probes and the shell to start on a busy runner.
-		return script, nil, 2 * time.Second
+		return script, nil, 500 * time.Millisecond
 	}
 	cancel := make(chan struct{})
 	go func() {

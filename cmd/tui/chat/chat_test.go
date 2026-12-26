@@ -514,7 +514,7 @@ func TestFastStreamRetainsTextThroughToolBoundary(t *testing.T) {
 		return Reply{}, nil
 	}
 	var program *tea.Program
-	program = tea.NewProgram(&m, tea.WithContext(ctx), tea.WithoutRenderer(), tea.WithInput(nil),
+	program = tea.NewProgram(&m, tea.WithContext(ctx), tea.WithoutRenderer(), tea.WithInput(strings.NewReader("")),
 		tea.WithFilter(func(_ tea.Model, msg tea.Msg) tea.Msg {
 			if _, ok := msg.(doneMsg); ok {
 				go program.Quit()

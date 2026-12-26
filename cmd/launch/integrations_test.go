@@ -20,15 +20,11 @@ import (
 )
 
 type stubEditorRunner struct {
-	edited   [][]string
-	ranModel string
-	editErr  error
+	edited  [][]string
+	editErr error
 }
 
-func (s *stubEditorRunner) Run(model string, _ []LaunchModel, args []string) error {
-	s.ranModel = model
-	return nil
-}
+func (*stubEditorRunner) Run(string, []LaunchModel, []string) error { return nil }
 
 func (s *stubEditorRunner) String() string { return "StubEditor" }
 
@@ -1810,6 +1806,7 @@ func TestHyperlink(t *testing.T) {
 }
 
 func TestIntegration_InstallHint(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tests := []struct {
 		name      string
 		input     string
@@ -2089,6 +2086,7 @@ func TestBuildModelList_Descriptions(t *testing.T) {
 }
 
 func TestIntegration_Editor(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tests := []struct {
 		name string
 		want bool
@@ -2117,6 +2115,7 @@ func TestIntegration_Editor(t *testing.T) {
 }
 
 func TestIntegration_AutoInstallable(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tests := []struct {
 		name string
 		want bool

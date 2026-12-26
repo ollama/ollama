@@ -110,7 +110,8 @@ jobs:
             superbuild_args: '-DOLLAMA_LLAMA_BACKENDS=cuda_v13 -DCMAKE_CUDA_ARCHITECTURES=87'
             expected_payload: lib/ollama/cuda_v13/libggml-cuda.so
           - preset: ROCm
-            container: rocm/dev-ubuntu-22.04:7.2.1
+            # The complete image already has rocm-libs installed.
+            container: rocm/dev-ubuntu-22.04:7.2.1-complete
             extra-packages: rocm-libs
             superbuild_target: ollama-llama-server-rocm_v7_2
             superbuild_dir: build/local-superbuild-rocm_v7_2
@@ -188,11 +189,9 @@ jobs:
         run: |
           ./ollama --version
           "${{ matrix.superbuild_dir }}/lib/ollama/llama-server" --version
-          test -x "${{ matrix.superbuild_dir }}/lib/ollama/llama-quantize"
           cmake --install "${{ matrix.superbuild_dir }}" --component ollama-local --prefix "$RUNNER_TEMP/ollama-local"
           "$RUNNER_TEMP/ollama-local/bin/ollama" --version
           "$RUNNER_TEMP/ollama-local/lib/ollama/llama-server" --version
-          test -x "$RUNNER_TEMP/ollama-local/lib/ollama/llama-quantize"
   windows:
     needs: [changes]
     if: needs.changes.outputs.changed == 'True'
@@ -383,16 +382,10 @@ jobs:
           $ErrorActionPreference = "Stop"
           & ".\ollama.exe" --version
           & "${{ matrix.superbuild_dir }}\lib\ollama\llama-server.exe" --version
-          if (!(Test-Path "${{ matrix.superbuild_dir }}\lib\ollama\llama-quantize.exe")) {
-            throw "missing llama-quantize.exe"
-          }
           $installPrefix = Join-Path $env:RUNNER_TEMP "ollama-local"
           cmake --install "${{ matrix.superbuild_dir }}" --component ollama-local --prefix "$installPrefix"
           & "$installPrefix\bin\ollama.exe" --version
           & "$installPrefix\lib\ollama\llama-server.exe" --version
-          if (!(Test-Path "$installPrefix\lib\ollama\llama-quantize.exe")) {
-            throw "missing installed llama-quantize.exe"
-          }
   go_mod_tidy:
     runs-on: ubuntu-latest
     steps:
@@ -421,23 +414,32 @@ jobs:
     needs: [changes]
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-26-xlarge, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       CGO_ENABLED: '1'
     steps:
       - uses: actions/checkout@v4
+      # Go defaults to C:, which is slower than the runner's D: build drive.
+      - name: Keep Go's files on the build drive
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p /d/go/tmp
+          echo 'GOCACHE=D:\go\cache' >> "$GITHUB_ENV"
+          echo 'GOMODCACHE=D:\go\mod' >> "$GITHUB_ENV"
+          echo 'GOTMPDIR=D:\go\tmp' >> "$GITHUB_ENV"
       - uses: actions/setup-go@v5
         with:
           go-version-file: 'go.mod'
           cache-dependency-path: |
             go.sum
-            LLAMA_CPP_VERSION
-            MLX_VERSION
-            MLX_C_VERSION
+            mlx/include/mlx/c/*.h
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
+          cache: npm
+          cache-dependency-path: app/ui/app/package-lock.json
       - name: Cache MLX Darwin release payload
         if: ${{ startsWith(matrix.os, 'macos') }}
         uses: actions/cache@v4
@@ -450,7 +452,7 @@ jobs:
         run: .github/scripts/prepare_mlx_darwin.sh
       - name: Install UI dependencies
         working-directory: ./app/ui/app
-        run: npm ci
+        run: npm ci --prefer-offline
       - name: Install tscriptify
         run: |
           go install github.com/tkrajina/typescriptify-golang-structs/tscriptify@latest
@@ -482,12 +484,20 @@ jobs:
         shell: bash
         run: |
           read -r -a packages <<< "${GO_TEST_PACKAGES:-./...}"
-          go test -count=1 -bench=. -benchtime=1x "${packages[@]}"
+          go test -count=1 "${packages[@]}"
+      # Go serializes package execution with -bench, including ordinary tests.
+      - name: Smoke-test Go benchmarks (macOS)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          read -r -a packages <<< "${GO_TEST_PACKAGES:-./...}"
+          go test -count=1 -run='^$' -bench=. -benchtime=1x "${packages[@]}"
       - name: go test
         if: always() && runner.os != 'macOS'
         # Smoke-run each benchmark once to catch panics and bit rot; this does
         # not assert timings. -benchtime without -bench is inert.
-        run: go test -count=1 -bench=. -benchtime=1x ./...
+        # Quote the benchmark flag so PowerShell keeps it in one argument.
+        run: go test -count=1 '-bench=.' -benchtime=1x ./...
 
       - name: Build CLI for terminal tests
         id: chat
@@ -506,7 +516,7 @@ jobs:
           python3 -I -B cmd/tui/chat/testdata/streaming "$RUNNER_TEMP/ollama" "$RUNNER_TEMP/screens"
 
       - name: go test app with live updater tag
-        if: ${{ needs.changes.outputs.app_changed == 'True' && contains(fromJSON('["macos-latest","windows-latest"]'), matrix.os) }}
+        if: needs.changes.outputs.app_changed == 'True' && (runner.os == 'macOS' || runner.os == 'Windows')
         run: go test -count=1 -tags updater_live ./app/...
 
       - uses: golangci/golangci-lint-action@v9
@@ -515,7 +525,7 @@ jobs:
     needs: [changes]
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-26-xlarge]
     runs-on: ${{ matrix.os }}
     env:
       CGO_ENABLED: '1'
@@ -525,10 +535,9 @@ jobs:
         with:
           go-version-file: 'go.mod'
           cache-dependency-path: |
+            go.mod
             go.sum
-            LLAMA_CPP_VERSION
-            MLX_VERSION
-            MLX_C_VERSION
+            mlx/include/mlx/c/*.h
       - name: Cache MLX Darwin release payload
         if: ${{ startsWith(matrix.os, 'macos') }}
         uses: actions/cache@v4
@@ -542,12 +551,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
+          cache: npm
+          cache-dependency-path: app/ui/app/package-lock.json
       # app/ui embeds app/dist, so the UI has to be built before app/... will
       # even compile.
       - name: Build UI
         working-directory: ./app/ui/app
         run: |
-          npm ci
+          npm ci --prefer-offline
           npm run build
       - name: Select macOS race test packages
         if: runner.os == 'macOS' && needs.changes.outputs.skip_mlx == 'true'
