@@ -2605,6 +2605,118 @@ func TestCreateSafetensorsRejectedReplacementPreservesOldModel(t *testing.T) {
 	}
 }
 
+func TestCreateSafetensorsFailurePrunesNewOutputsPreservesInputs(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	w1 := make([]byte, 8*8*2)
+	w1[0] = 1
+	w2 := make([]byte, 8*8*2)
+	w2[0] = 2
+	modelDigest := createTestSafetensorsBlob(t, []*st.TensorData{
+		st.NewTensorDataFromBytes("model.embed_tokens.weight", "BF16", []int32{8, 8}, w1),
+		st.NewTensorDataFromBytes("lm_head.weight", "BF16", []int32{8, 8}, w2),
+	})
+	configDigest := createTestBlob(t, []byte(`{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3"}`))
+
+	blobsDir, err := manifest.BlobsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEntries, err := os.ReadDir(blobsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeNames := make([]string, 0, len(beforeEntries))
+	for _, e := range beforeEntries {
+		beforeNames = append(beforeNames, e.Name())
+	}
+	slices.Sort(beforeNames)
+
+	req := api.CreateRequest{
+		Model: "failed-safetensors-outputs",
+		Files: map[string]string{
+			"model.safetensors": modelDigest,
+			"config.json":       configDigest,
+		},
+		Template: "{{ .Broken",
+	}
+	err = createSafetensorsModelWithValidation(
+		t.Context(),
+		req,
+		model.ParseName(req.Model),
+		create.MLXValidationOptions{Force: true},
+		func(api.ProgressResponse) {},
+	)
+	if !errors.Is(err, create.ErrBadTemplate) {
+		t.Fatalf("createSafetensorsModelWithValidation() error = %v, want %v", err, create.ErrBadTemplate)
+	}
+
+	afterEntries, err := os.ReadDir(blobsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterNames := make([]string, 0, len(afterEntries))
+	for _, e := range afterEntries {
+		afterNames = append(afterNames, e.Name())
+	}
+	slices.Sort(afterNames)
+
+	if !slices.Equal(afterNames, beforeNames) {
+		t.Fatalf("blobs after failed safetensors create = %v, want original inputs only %v", afterNames, beforeNames)
+	}
+}
+
+func TestCreateSafetensorsFailureRespectsNoPrune(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_NOPRUNE", "1")
+
+	w1 := make([]byte, 8*8*2)
+	w1[0] = 1
+	w2 := make([]byte, 8*8*2)
+	w2[0] = 2
+	modelDigest := createTestSafetensorsBlob(t, []*st.TensorData{
+		st.NewTensorDataFromBytes("model.embed_tokens.weight", "BF16", []int32{8, 8}, w1),
+		st.NewTensorDataFromBytes("lm_head.weight", "BF16", []int32{8, 8}, w2),
+	})
+	configDigest := createTestBlob(t, []byte(`{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3"}`))
+
+	blobsDir, err := manifest.BlobsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEntries, err := os.ReadDir(blobsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := api.CreateRequest{
+		Model: "failed-safetensors-noprune",
+		Files: map[string]string{
+			"model.safetensors": modelDigest,
+			"config.json":       configDigest,
+		},
+		Template: "{{ .Broken",
+	}
+	err = createSafetensorsModelWithValidation(
+		t.Context(),
+		req,
+		model.ParseName(req.Model),
+		create.MLXValidationOptions{Force: true},
+		func(api.ProgressResponse) {},
+	)
+	if !errors.Is(err, create.ErrBadTemplate) {
+		t.Fatalf("createSafetensorsModelWithValidation() error = %v, want %v", err, create.ErrBadTemplate)
+	}
+
+	afterEntries, err := os.ReadDir(blobsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterEntries) <= len(beforeEntries) {
+		t.Fatalf("expected newly created output blobs to remain when OLLAMA_NOPRUNE=1: before=%d after=%d", len(beforeEntries), len(afterEntries))
+	}
+}
+
 func TestWriteSafetensorsManifestIncludesDraft(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	draftDir := t.TempDir()
