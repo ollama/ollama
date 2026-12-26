@@ -2554,6 +2554,21 @@ func TestResolveCreateDraftDir(t *testing.T) {
 	}
 }
 
+func TestCreateHandlerManifestListRejectsDraftQuantize(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+
+	root := NewCLI()
+	root.SetArgs([]string{"create", "parent", "--combine", "gguf,safetensors", "--draft-quantize", "mxfp8"})
+	err := root.ExecuteContext(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "--combine cannot be used with --draft-quantize") {
+		t.Fatalf("error = %v, want --combine conflict with --draft-quantize", err)
+	}
+}
+
 func TestCreateHandlerManifestList(t *testing.T) {
 	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/create" {
