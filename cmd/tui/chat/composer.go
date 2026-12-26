@@ -155,7 +155,7 @@ func (m *composer) box(l layout) []string {
 	lines, top := renderInputBoxLines(tui.TerminalText(string(m.input)), m.hint, cursor, width, clamp(height-9, 1, maxInputBoxBodyLines), m.top)
 	m.top, m.width = top, width-gutter
 	if height >= 16 && !m.first {
-		lines = append([]string{""}, lines...) // A little more air than between other rows.
+		lines = append([]string{"", ""}, lines...) // Room for the status line, with air around it.
 	}
 	return lines
 }
