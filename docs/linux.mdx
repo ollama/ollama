@@ -135,6 +135,19 @@ Alternatively, create an override file manually in `/etc/systemd/system/ollama.s
 Environment="OLLAMA_DEBUG=1"
 ```
 
+If you created or edited the override file manually, reload the systemd configuration.
+`systemctl edit` does this automatically when you save your changes.
+
+```shell
+sudo systemctl daemon-reload
+```
+
+In either case, restart Ollama to apply the new environment variables:
+
+```shell
+sudo systemctl restart ollama
+```
+
 ## Updating
 
 Update Ollama by running the install script again:
