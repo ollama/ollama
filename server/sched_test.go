@@ -3,12 +3,15 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -1455,6 +1458,206 @@ func TestSchedUnloadAllRunners(t *testing.T) {
 	require.True(t, llm2.closeCalled.Load())
 }
 
+func TestSchedRecoveryOnRetiringGPU(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_LOADED_MODELS", "1")
+	const GiB = 1 << 30
+	a := ml.DeviceID{Library: "ROCm", ID: "0"}
+	b := ml.DeviceID{Library: "ROCm", ID: "1"}
+	for _, tc := range []struct {
+		name         string
+		freeA, freeB uint64 // GiB after close
+		timeout      bool
+	}{
+		{"target recovers", 16, 24, false},
+		{"other GPU masks recovery", 16, 16, false},
+		{"only other GPU recovers", 8, 32, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				s := InitScheduler(ctx)
+				retiring := &mockLlm{vramSize: 8 * GiB}
+				s.loaded["old"] = &runnerRef{modelKey: "old", modelPath: "old", llama: retiring,
+					discreteGPUs: true, gpus: []ml.DeviceID{a}, vramSize: retiring.vramSize}
+				s.getSystemInfoFn = getSystemInfoFn
+				var polls int
+				var refreshed bool
+				s.getGpuFn = func(_ context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+					first := ml.DeviceInfo{DeviceID: a, TotalMemory: 32 * GiB, FreeMemory: 8 * GiB}
+					second := ml.DeviceInfo{DeviceID: b, TotalMemory: 32 * GiB, FreeMemory: 24 * GiB}
+					if retiring.closeCalled.Load() {
+						first.FreeMemory, second.FreeMemory = tc.freeA*GiB, tc.freeB*GiB
+						if len(runners) > 0 { // Change enumeration order during recovery polling.
+							polls++
+							return []ml.DeviceInfo{second, first}
+						}
+						refreshed = polls > 0
+					}
+					return []ml.DeviceInfo{first, second}
+				}
+				req := newScenarioRequest(t, ctx, "replacement", GiB, &api.Duration{Duration: time.Hour}, nil)
+				defer req.ctxDone()
+				pin := 0
+				req.req.opts.MainGPU = &pin
+				var loads []time.Duration
+				var targets []ml.DeviceID
+				start := time.Now()
+				req.srv.onLoad = func(devices []ml.DeviceInfo) {
+					if !refreshed {
+						t.Error("Load dispatched before post-recovery placement refresh")
+					}
+					loads = append(loads, time.Since(start))
+					for _, device := range devices {
+						targets = append(targets, device.DeviceID)
+					}
+				}
+				s.newServerFn = req.newServer
+				s.Run(ctx)
+				s.pendingReqCh <- req.req
+				select {
+				case <-req.req.successCh:
+				case err := <-req.req.errCh:
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				require.True(t, retiring.closeCalled.Load())
+				require.Equal(t, []ml.DeviceID{a}, targets)
+				require.Empty(t, req.req.successCh)
+				require.Empty(t, req.req.errCh)
+				require.Len(t, loads, 1)
+				if tc.timeout {
+					require.GreaterOrEqual(t, loads[0], s.waitForRecovery)
+				} else {
+					require.Equal(t, 1, polls, "dispatch after the first qualifying observation")
+					require.Less(t, loads[0], s.waitForRecovery)
+				}
+			})
+		})
+	}
+}
+
+func TestSchedRecoverySamples(t *testing.T) {
+	const GiB = 1 << 30
+	a := ml.DeviceID{Library: "ROCm", ID: "0"}
+	b := ml.DeviceID{Library: "ROCm", ID: "1"}
+	gpu := func(id ml.DeviceID, pci string, free uint64) ml.DeviceInfo {
+		return ml.DeviceInfo{DeviceID: id, PCIID: pci, FreeMemory: free * GiB}
+	}
+	const pci = "0000:0a:00.0"
+	before, recovered := gpu(a, pci, 8), gpu(a, pci, 16)
+	other, otherRecovered := gpu(b, "0000:0b:00.0", 24), gpu(b, "0000:0b:00.0", 32)
+	integrated := before
+	integrated.Integrated = true
+	emptyID := ml.DeviceID{Library: "ROCm"}
+	emptyLibrary := ml.DeviceID{ID: "0"}
+	type sample = []ml.DeviceInfo
+	single := []ml.DeviceID{a}
+	for _, tc := range []struct {
+		name        string
+		ids         []ml.DeviceID
+		before      sample
+		polls       []sample // repeat the final observation until the wait completes
+		releasePoll int      // zero means wait for the configured deadline
+	}{
+		{"PCI unavailable", single, sample{gpu(a, "", 8)}, []sample{{gpu(a, "", 16)}}, 1},
+		{"PCI newly available", single, sample{gpu(a, "", 8)}, []sample{{recovered}}, 1},
+		{"PCI omitted by poll", single, sample{before}, []sample{{gpu(a, "", 16)}}, 1},
+		{"PCI matches", single, sample{before}, []sample{{recovered}}, 1},
+		{"PCI case differs", single, sample{before}, []sample{{gpu(a, "0000:0A:00.0", 16)}}, 1},
+		{"PCI conflicts", single, sample{before}, []sample{{gpu(a, other.PCIID, 16)}}, 0},
+		{"single GPU declines", single, sample{before}, []sample{{gpu(a, pci, 7)}}, 0},
+		{"target declines", single, sample{before, other}, []sample{{gpu(a, pci, 7), other}}, 0},
+		{"duplicate baseline uses sum", single, sample{before, before, other}, []sample{{recovered, other}}, 0},
+		{"duplicate poll", single, sample{before, other}, []sample{{recovered, recovered, other}}, 0},
+		{"target disappears", single, sample{before, other}, []sample{{otherRecovered}}, 0},
+		{"target returns", single, sample{before, other}, []sample{{otherRecovered}, {other, recovered}}, 2},
+		{"different backend same ID", single, sample{before}, []sample{{gpu(ml.DeviceID{Library: "Vulkan", ID: a.ID}, pci, 16)}}, 0},
+		{"strict threshold", single, sample{before}, []sample{{gpu(a, pci, 14)}}, 0},
+		{"empty ID uses sum", []ml.DeviceID{emptyID}, sample{gpu(emptyID, "", 8), other}, []sample{{gpu(emptyID, "", 8), otherRecovered}}, 1},
+		{"empty library uses sum", []ml.DeviceID{emptyLibrary}, sample{gpu(emptyLibrary, "", 8), other}, []sample{{gpu(emptyLibrary, "", 8), otherRecovered}}, 1},
+		{"integrated baseline uses sum", single, sample{integrated, other}, []sample{{before, otherRecovered}}, 1},
+		{"split runner uses sum", []ml.DeviceID{a, b}, sample{before, other}, []sample{{before, otherRecovered}}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := InitScheduler(t.Context())
+				polls := -1
+				s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+					polls++
+					if polls == 0 {
+						return tc.before
+					}
+					return tc.polls[min(polls, len(tc.polls))-1]
+				}
+				runner := &runnerRef{gpus: tc.ids, discreteGPUs: true, vramSize: 8 * GiB}
+				start := time.Now()
+				<-s.waitForVRAMRecovery(runner, nil)
+				if tc.releasePoll == 0 {
+					require.Positive(t, polls)
+					require.GreaterOrEqual(t, time.Since(start), s.waitForRecovery)
+				} else {
+					require.Equal(t, tc.releasePoll, polls)
+					require.Less(t, time.Since(start), s.waitForRecovery)
+				}
+			})
+		})
+	}
+}
+
+func TestSchedRecoveryLogScope(t *testing.T) {
+	a := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "ROCm", ID: "0"}, FreeMemory: 8 * format.GibiByte}
+	b := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "ROCm", ID: "1"}, FreeMemory: 8 * format.GibiByte}
+	for _, tc := range []struct {
+		scope       string
+		devices     []ml.DeviceID
+		before, now uint64
+	}{
+		{"device", []ml.DeviceID{a.DeviceID}, 8, 8},
+		{"aggregate", []ml.DeviceID{a.DeviceID, b.DeviceID}, 16, 24},
+	} {
+		t.Run(tc.scope, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := InitScheduler(t.Context())
+				var logs syncBuf
+				previous := slog.Default()
+				slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+				defer slog.SetDefault(previous)
+				first := true
+				s.getGpuFn = func(context.Context, []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
+					if first {
+						first = false
+						return []ml.DeviceInfo{a, b}
+					}
+					// A disappears. Its last valid reading is 8 GiB; only B contributes to the new sum.
+					next := b
+					next.FreeMemory = 24 * format.GibiByte
+					return []ml.DeviceInfo{next}
+				}
+				<-s.waitForVRAMRecovery(&runnerRef{gpus: tc.devices, discreteGPUs: true, vramSize: 8 * format.GibiByte}, nil)
+				var record map[string]any
+				dec := json.NewDecoder(bytes.NewReader(logs.Bytes()))
+				for record == nil {
+					var r map[string]any
+					require.NoError(t, dec.Decode(&r), "no VRAM recovery record logged")
+					if msg, _ := r["msg"].(string); strings.HasPrefix(msg, "gpu VRAM") {
+						record = r
+					}
+				}
+				require.Equal(t, tc.scope, record["scope"])
+				require.Equal(t, format.HumanBytes2(tc.before*format.GibiByte), record["free_before"])
+				require.Equal(t, format.HumanBytes2(tc.now*format.GibiByte), record["free_now"])
+				if tc.scope == "device" {
+					require.Equal(t, a.Library, record["library"])
+					require.Equal(t, a.ID, record["id"])
+				} else {
+					require.NotContains(t, record, "id")
+				}
+			})
+		})
+	}
+}
+
 func TestSchedUnload(t *testing.T) {
 	llm1 := &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}}
 	r1 := &runnerRef{llama: llm1, numParallel: 1}
@@ -2346,6 +2549,7 @@ func TestSchedLlamaServerEvictsExistingOnPending(t *testing.T) {
 }
 
 type mockLlm struct {
+	onLoad            func([]ml.DeviceInfo)
 	modelPath         string
 	pingResp          error
 	waitResp          error
@@ -2375,6 +2579,10 @@ func (s *mockLlm) ModelPath() string {
 }
 
 func (s *mockLlm) Load(ctx context.Context, sytemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
+	if s.onLoad != nil {
+		s.onLoad(gpus)
+	}
+
 	if s.loadErr != nil {
 		return nil, s.loadErr
 	}
@@ -2520,4 +2728,22 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)
+}
+
+// syncBuf lets the test read log output while unrelated goroutines may still be logging.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) Bytes() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]byte(nil), s.b.Bytes()...)
 }
