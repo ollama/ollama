@@ -1324,6 +1324,13 @@ func (opts *Options) FromMap(m map[string]any) error {
 				}
 				field.SetString(val)
 			case reflect.Slice:
+				// FormatParams already returns []string for stop sequences.
+				if values, ok := val.([]string); ok {
+					if values != nil {
+						field.Set(reflect.ValueOf(slices.Clone(values)))
+					}
+					continue
+				}
 				// JSON unmarshals to []any, not []string
 				val, ok := val.([]any)
 				if !ok {
@@ -1342,6 +1349,13 @@ func (opts *Options) FromMap(m map[string]any) error {
 			case reflect.Pointer:
 				switch field.Type().Elem().Kind() {
 				case reflect.Bool:
+					// FormatParams returns a *bool for use_mmap.
+					if b, ok := val.(*bool); ok {
+						if b == nil {
+							continue
+						}
+						val = *b
+					}
 					val, ok := val.(bool)
 					if !ok {
 						return fmt.Errorf("option %q must be of type boolean", key)

@@ -140,6 +140,48 @@ func TestDurationMarshalUnmarshal(t *testing.T) {
 	}
 }
 
+func TestOptionsFromMapFormattedStopAndUseMMap(t *testing.T) {
+	params, err := FormatParams(map[string][]string{
+		"stop":     {"first", "second"},
+		"use_mmap": {"false"},
+	})
+	require.NoError(t, err)
+
+	opts := DefaultOptions()
+	require.NoError(t, opts.FromMap(params))
+	assert.Equal(t, []string{"first", "second"}, opts.Stop)
+	require.NotNil(t, opts.UseMMap)
+	assert.False(t, *opts.UseMMap)
+
+	// A JSON round trip should not change how these options are applied.
+	data, err := json.Marshal(params)
+	require.NoError(t, err)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	fromJSON := DefaultOptions()
+	require.NoError(t, fromJSON.FromMap(decoded))
+	assert.Equal(t, fromJSON, opts)
+}
+
+func TestOptionsFromMapCopiesNativeValues(t *testing.T) {
+	stops := []string{"end"}
+	useMMap := true
+	opts := DefaultOptions()
+	require.NoError(t, opts.FromMap(map[string]any{"stop": stops, "use_mmap": &useMMap}))
+
+	stops[0] = "changed"
+	useMMap = false
+	assert.Equal(t, []string{"end"}, opts.Stop)
+	require.NotNil(t, opts.UseMMap)
+	assert.True(t, *opts.UseMMap)
+
+	// Typed nils, like JSON null, leave existing options alone.
+	require.NoError(t, opts.FromMap(map[string]any{"stop": []string(nil), "use_mmap": (*bool)(nil)}))
+	assert.Equal(t, []string{"end"}, opts.Stop)
+	require.NotNil(t, opts.UseMMap)
+	assert.True(t, *opts.UseMMap)
+}
+
 func TestUseMmapParsingFromJSON(t *testing.T) {
 	tr := true
 	fa := false
