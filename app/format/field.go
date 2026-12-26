@@ -12,14 +12,15 @@ import (
 func KebabCase(str string) string {
 	var result strings.Builder
 
-	for i, char := range str {
+	chars := []rune(str)
+	for i, char := range chars {
 		if i > 0 {
-			prevChar := rune(str[i-1])
+			prevChar := chars[i-1]
 
 			// Add hyphen before uppercase letters
 			if unicode.IsUpper(char) &&
 				(unicode.IsLower(prevChar) || unicode.IsDigit(prevChar) ||
-					(i < len(str)-1 && unicode.IsLower(rune(str[i+1])))) {
+					(i < len(chars)-1 && unicode.IsLower(chars[i+1]))) {
 				result.WriteRune('-')
 			}
 		}
