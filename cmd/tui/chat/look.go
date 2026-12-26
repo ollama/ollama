@@ -411,6 +411,8 @@ func (m *chatModel) step() *chatEntry {
 	live, doing := &m.transcript.live, "Working"
 	if live.status == "Thinking…" {
 		doing = "Thinking"
+	} else if !m.state.Loaded && m.answered != m.state.Model {
+		doing = "Loading " + tui.TerminalText(m.state.Model)
 	}
 	now := chatEntry{role: "tool", label: doing, status: agent.ToolStatusRunning, started: live.since, tokens: m.transcript.tally.shown}
 	switch {
@@ -428,6 +430,9 @@ func (m *chatModel) step() *chatEntry {
 		return nil
 	}
 	now.took = time.Since(now.started)
+	if now.label != "" {
+		now.label += fmt.Sprintf("%-3s", "..."[:1+now.took/(400*time.Millisecond)%3])
+	}
 	return &now
 }
 

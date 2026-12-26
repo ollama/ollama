@@ -91,26 +91,27 @@ func TestStepsFold(t *testing.T) {
 		return newChatEntry(chatEntry{role: "tool", detail: "bash", status: status, args: map[string]any{"command": command}, content: "output of " + command})
 	}
 	read := newChatEntry(chatEntry{role: "tool", detail: "read", status: agent.ToolStatusDone, args: map[string]any{"path": "src/config.ts"}})
-	rows := func(open bool, steps ...chatEntry) string {
-		return stripChatANSI(strings.Join(groupRows(steps, 80, showing{output: open}), "\n"))
+	rows := func(live, open bool, steps ...chatEntry) string {
+		return stripChatANSI(strings.Join(groupRows(steps, 80, showing{output: open}, live), "\n"))
 	}
 	many := []chatEntry{read, step("ls", agent.ToolStatusDone), step("make", agent.ToolStatusFailed)}
-	if got := rows(false, many[1]); got != "Ran ls" {
+	if got := rows(false, false, many[1]); got != "Ran ls" {
 		t.Errorf("one step = %q", got)
 	}
-	if got := rows(false, many...); got != "Read config.ts, ran 2 commands, 1 failed" {
+	if got := rows(false, false, many...); got != "Read config.ts, ran 2 commands, 1 failed" {
 		t.Errorf("steps in a row = %q", got)
 	}
-	if got := rows(false, append(many, step("pwd", agent.ToolStatusRunning))...); got != "Read config.ts, ran 2 commands, 1 failed\nRunning pwd" {
+	if got := rows(true, false, append(many, step("pwd", agent.ToolStatusRunning))...); got != "Read src/config.ts\nRan ls\nRan make failed\nRunning pwd" {
 		t.Errorf("while working = %q", got)
 	}
-	if got := rows(true, many...); strings.Count(got, "output of ") != 2 {
+	if got := rows(false, true, many...); strings.Count(got, "output of ") != 2 {
 		t.Errorf("opened = %q", got)
 	}
 }
 
 func TestWaitingIsAStep(t *testing.T) {
 	m := chatModel{layout: newLayout(80, 30), state: State{Preferences: Preferences{WordWrap: true, HideThinking: true}}, turn: testTurn(t)}
+	m.state.Loaded = true
 	live := &m.transcript.live
 	emit := func(p agent.EventPayload) { m.Update(agent.Event{Payload: p}) }
 	see := func(when, want string) {
@@ -125,12 +126,12 @@ func TestWaitingIsAStep(t *testing.T) {
 		}
 	}
 	m.Update(api.ChatRequest{})
-	see("at once", "Working")
+	see("at once", "Working.")
 	emit(&agent.ThinkingDelta{Thinking: "Hm."})
-	see("thinking", "Thinking")
+	see("thinking", "Thinking.")
 	live.since = time.Now().Add(-4 * time.Second)
 	m.transcript.tally.shown = 40
-	see("after a while", "Thinking   4s   40 tokens")
+	see("after a while", "Thinking..    4s   40 tokens")
 	for _, id := range []string{"a", "b", "c", "d"} {
 		args := map[string]any{"command": "go test ./" + id}
 		emit(&agent.ToolStarted{ToolCallID: id, ToolName: "bash", Args: args})
@@ -140,12 +141,31 @@ func TestWaitingIsAStep(t *testing.T) {
 		emit(&agent.ToolFinished{ToolCallID: id, ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: args})
 		m.Update(api.ChatRequest{})
 		if id == "b" {
-			see("after it", "Ran 2 commands\nWorking")
+			see("after it", "Ran go test ./a\nRan go test ./b\nWorking.")
 		}
 	}
-	see("many steps", "Ran 4 commands\nWorking")
+	see("many steps", "Ran 2 commands\nRan go test ./c\nRan go test ./d\nWorking.")
 	emit(&agent.MessageDelta{Content: "Hello"})
 	see("words", "Hello")
 	live.since = time.Now().Add(-2 * time.Second)
-	see("a pause", "Hello\n\nWorking   2s")
+	see("a pause", "Hello\n\nWorking...   2s")
+}
+
+func TestSaysWhenTheModelLoads(t *testing.T) {
+	m := chatModel{layout: newLayout(80, 30), turn: testTurn(t)}
+	m.state.Model = "qwen4"
+	check := func(want string) {
+		t.Helper()
+		if view := ansi.Strip(m.View()); !strings.Contains(view, want) {
+			t.Fatalf("want %q:\n%s", want, view)
+		}
+	}
+	m.Update(api.ChatRequest{})
+	check("Loading qwen4.")
+	m.Update(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "Hm."}})
+	check("Thinking.")
+	m.Update(api.ChatRequest{})
+	check("Working.")
+	m.state.Model, m.state.Loaded = "gemma3", true
+	check("Working.")
 }

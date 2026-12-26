@@ -46,7 +46,7 @@ func (m *chatModel) view() string {
 	var lines []string
 	switch {
 	case approving:
-		lines := hang(groupRows(m.transcript.live.explored, l.width-gutter, m.transcript.show))
+		lines := hang(groupRows(m.transcript.live.explored, l.width-gutter, m.transcript.show, true))
 		card := m.overlay.approval.lines(l.width, l.height-1)
 		if len(lines) > 0 && len(lines)+1+len(card) < l.height {
 			card = append(append(lines, ""), card...)

@@ -33,6 +33,7 @@ type State struct {
 type SessionState struct {
 	Permissions          *agent.ApprovalState
 	SuppressThinking     bool
+	Loaded               bool // in memory, as far as we know
 	Model, Dir, Reviewer string
 	ReviewerPending      bool
 	ThinkingEffort       string
@@ -112,6 +113,7 @@ type chatModel struct {
 	typed            time.Time    // the last key meant for the prompt
 	asking           *approvalMsg // a question waiting for a pause in typing
 	quitting         bool
+	answered         string // the last model to reply, so it's in memory
 }
 
 func Run(ctx context.Context, state State, initial []api.Message, exec Execute) error {
@@ -316,6 +318,10 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Sequence(print, m.turn.wait())
 	case agent.Event:
+		switch v.Payload.(type) {
+		case *agent.ThinkingDelta, *agent.MessageDelta, *agent.ToolCallDetected:
+			m.answered = m.state.Model
+		}
 		return m, tea.Sequence(m.transcript.event(v, m.state, m.layout), m.turn.wait())
 	case doneMsg:
 		m.turn.cancel()

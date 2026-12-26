@@ -502,6 +502,7 @@ func (t *taskSession) state() chatui.SessionState {
 		Model: t.modelLabel(), Dir: t.dir, Context: t.window,
 		MultiModal:       t.opts.MultiModal,
 		SuppressThinking: t.opts.HideThinking,
+		Loaded:           t.cloud || t.allocated > 0,
 		Commands:         t.commands(),
 	}
 	if t.opts.Think != nil {

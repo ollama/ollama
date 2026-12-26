@@ -13,11 +13,12 @@ import (
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-// Words are bright and work is gray. Steps in a row are one line that says what
-// was done, with a line under it for what's happening now.
+// Steps show one by one as they run, the latest few when there are many. Once
+// they're done they are one gray line, so the words stand out.
 const (
+	stepsShown    = 3
 	filesNamed    = 3
-	stepTimeAfter = 3 * time.Second
+	stepTimeAfter = time.Second
 	workTimeAfter = 10 * time.Second
 )
 
@@ -52,8 +53,8 @@ func shellStep(args map[string]any, dir string) (words, command string) {
 	return words, command
 }
 
-// stepLine is one step on one row. It's all gray until it's opened to be read.
-func stepLine(e chatEntry, width int, open bool) string {
+// stepLine is one step on one row, bright while it matters.
+func stepLine(e chatEntry, width int, bright bool) string {
 	verb, target := toolVerb(e.detail).past, toolTarget(e.detail, e.args)
 	if e.status == agent.ToolStatusRunning {
 		verb = toolVerb(e.detail).now
@@ -71,21 +72,21 @@ func stepLine(e chatEntry, width int, open bool) string {
 	if e.status == agent.ToolStatusFailed {
 		after = " " + bad.Render("failed")
 	}
-	if e.took >= stepTimeAfter || e.status == agent.ToolStatusRunning && e.took >= time.Second {
+	if e.took >= stepTimeAfter {
 		took := tookText(e.took)
 		if e.tokens > 0 {
 			took += "   " + countOf(e.tokens, "token")
 		}
 		after += gray.Render("   " + took)
 	}
-	return ansi.Truncate(stepText(verb, target, open), width-lipgloss.Width(after), "…") + after
+	return ansi.Truncate(stepText(verb, target, bright), width-lipgloss.Width(after), "…") + after
 }
 
-func stepText(verb, target string, open bool) string {
+func stepText(verb, target string, bright bool) string {
 	switch {
 	case target == "":
 		return gray.Render(verb)
-	case open:
+	case bright:
 		return gray.Render(verb) + " " + target
 	}
 	return gray.Render(verb + " " + target)
@@ -170,7 +171,7 @@ func workLine(steps []chatEntry, width int) string {
 }
 
 // groupRows draws steps in a row, with the thinking between them if it's shown.
-func groupRows(steps []chatEntry, width int, show showing) []string {
+func groupRows(steps []chatEntry, width int, show showing, live bool) []string {
 	var rows []string
 	var group []chatEntry
 	add := func(lines []string) {
@@ -179,24 +180,25 @@ func groupRows(steps []chatEntry, width int, show showing) []string {
 		}
 		rows = append(rows, lines...)
 	}
-	flush := func() {
-		done, now := group, []chatEntry(nil)
-		if n := len(group); n > 0 && group[n-1].status == agent.ToolStatusRunning {
-			done, now = group[:n-1], group[n-1:]
-		}
+	flush := func(live bool) {
 		var lines []string
 		switch {
 		case show.output:
-			for _, step := range done {
+			for _, step := range group {
 				add(stepRows(step, width, true))
 			}
-		case len(done) == 1:
-			lines = stepRows(done[0], width, false)
-		case len(done) > 1:
-			lines = []string{workLine(done, width)}
-		}
-		if len(now) > 0 {
-			lines = append(lines, stepLine(now[0], width, show.output))
+		case live:
+			// The one in progress goes under the ones that are done.
+			if earlier := len(group) - stepsShown; earlier > 1 {
+				lines, group = append(lines, workLine(group[:earlier], width)), group[earlier:]
+			}
+			for _, step := range group {
+				lines = append(lines, stepLine(step, width, true))
+			}
+		case len(group) == 1:
+			lines = stepRows(group[0], width, false)
+		case len(group) > 1:
+			lines = append(lines, workLine(group, width))
 		}
 		add(lines)
 		group = nil
@@ -206,11 +208,11 @@ func groupRows(steps []chatEntry, width int, show showing) []string {
 		case step.role != "thinking":
 			group = append(group, step)
 		case show.thinking:
-			flush()
+			flush(false)
 			add(thoughtRows(step.content, width))
 		}
 	}
-	flush()
+	flush(live)
 	return rows
 }
 

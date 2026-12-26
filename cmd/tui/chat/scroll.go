@@ -42,7 +42,7 @@ func (b *block) rows(width int, show showing) []string {
 	case b.step != nil:
 		return stepRows(*b.step, width, show.output)
 	case b.steps != nil:
-		return groupRows(b.steps, width, show)
+		return groupRows(b.steps, width, show, false)
 	}
 	return b.text
 }
