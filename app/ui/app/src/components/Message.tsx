@@ -973,16 +973,24 @@ function OtherRoleMessage({
         message.content.trim() &&
         (!message.tool_calls || message.tool_calls.length === 0) &&
         !message.tool_call && (
-          <div className="-ml-1">
+          <div className="-ml-1 flex min-w-0 items-center gap-2">
             <CopyButton
               content={message.content || ""}
               copyRef={messageRef as React.RefObject<HTMLElement>}
               removeClasses={["copy-button"]}
               size="md"
               showLabels={false}
-              className="copy-button z-10 text-neutral-500 dark:text-neutral-400"
+              className="copy-button z-10 shrink-0 text-neutral-500 dark:text-neutral-400"
               title="Copy"
             />
+            {message.model && (
+              <span
+                className="truncate text-xs text-neutral-500 dark:text-neutral-400 select-text"
+                title={message.model}
+              >
+                {message.model}
+              </span>
+            )}
           </div>
         )}
     </div>
