@@ -670,6 +670,23 @@ func TestShowLicenses(t *testing.T) {
 	}
 }
 
+func TestShowInfoParameterValueWithSpaces(t *testing.T) {
+	var b bytes.Buffer
+	if err := showInfo(&api.ShowResponse{
+		Parameters: `stop                           "### User:"
+stop                           "a   b"
+stop                           "### Instruction: answer the question below"`,
+	}, false, &b); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []string{`"### User:"`, `"a   b"`, `"### Instruction: answer the question below"`} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("output does not contain %s:\n%s", want, b.String())
+		}
+	}
+}
+
 func TestShowInfoRendersRunnerAlternates(t *testing.T) {
 	var b bytes.Buffer
 	if err := showInfo(&api.ShowResponse{
