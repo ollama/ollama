@@ -1536,6 +1536,92 @@ func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
 	}
 }
 
+func TestGemma4Parser_RepairsTrailingExtraStringDelimiter(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		wantCall api.ToolCall
+	}{
+		{
+			name:  "list_of_objects",
+			input: `<|tool_call>call:todo_write{todos:[{content:<|"|>Implement gen_data.py<|"|>,status:<|"|>in_progress<|"|>},{content:<|"|>Generate final files and commit to git<|"|>,status:<|"|>pending<|"|><|"|>}]}` + `<tool_call|>`,
+			wantCall: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name: "todo_write",
+					Arguments: testArgs(map[string]any{
+						"todos": []any{
+							map[string]any{"content": "Implement gen_data.py", "status": "in_progress"},
+							map[string]any{"content": "Generate final files and commit to git", "status": "pending"},
+						},
+					}),
+				},
+			},
+		},
+		{
+			name:  "single_object",
+			input: `<|tool_call>call:set_status{status:<|"|>pending<|"|><|"|>}<tool_call|>`,
+			wantCall: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name:      "set_status",
+					Arguments: testArgs(map[string]any{"status": "pending"}),
+				},
+			},
+		},
+		{
+			name:  "empty_string_with_extra_delimiter",
+			input: `<|tool_call>call:set_status{status:<|"|><|"|><|"|>}<tool_call|>`,
+			wantCall: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name:      "set_status",
+					Arguments: testArgs(map[string]any{"status": ""}),
+				},
+			},
+		},
+		{
+			name:  "whitespace_before_closing_brackets",
+			input: `<|tool_call>call:todo_write{todos:[{status:<|"|>pending<|"|><|"|> } ] }<tool_call|>`,
+			wantCall: api.ToolCall{
+				Function: api.ToolCallFunction{
+					Name: "todo_write",
+					Arguments: testArgs(map[string]any{
+						"todos": []any{
+							map[string]any{"status": "pending"},
+						},
+					}),
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := &Gemma4Parser{hasThinkingSupport: true}
+			parser.Init(nil, nil, &api.ThinkValue{Value: false})
+
+			content, _, toolCalls, err := parser.Add(tt.input, true)
+			if err != nil {
+				t.Fatalf("Add() error = %v", err)
+			}
+			if content != "" {
+				t.Errorf("content = %q, want empty", content)
+			}
+			if diff := cmp.Diff([]api.ToolCall{tt.wantCall}, toolCalls, argsComparer); diff != "" {
+				t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("rejects_trailing_content_after_extra_delimiter", func(t *testing.T) {
+		parser := &Gemma4Parser{hasThinkingSupport: true}
+		parser.Init(nil, nil, &api.ThinkValue{Value: false})
+
+		_, _, _, err := parser.Add(`<|tool_call>call:set_status{status:<|"|>pending<|"|><|"|>junk}<tool_call|>`, true)
+		if err == nil {
+			t.Fatal("Add() error = nil, want an invalid tool call error")
+		}
+	})
+}
+
 func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
 	const args = `{questions:[{id:"source",options:[{label:Metrics (e.g., CPU, memory),description:"Metrics"},{label:Docs (e.g., guides)"}]]}`
 
