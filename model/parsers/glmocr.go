@@ -12,6 +12,5 @@ func (p *GlmOcrParser) HasThinkingSupport() bool {
 }
 
 func (p *GlmOcrParser) Init(tools []api.Tool, _ *api.Message, _ *api.ThinkValue) []api.Tool {
-	p.tools = tools
-	return tools
+	return p.GLM46Parser.Init(tools, nil, &api.ThinkValue{Value: false})
 }
