@@ -288,6 +288,7 @@ func TestDeepSeekParser(t *testing.T) {
 func TestDeepSeekParser_Streaming(t *testing.T) {
 	tests := []struct {
 		name             string
+		lastMessage      *api.Message
 		chunks           []string
 		expectedContent  string
 		expectedThinking string
@@ -299,6 +300,13 @@ func TestDeepSeekParser_Streaming(t *testing.T) {
 			chunks:          []string{"Hello, ", "how are ", "you?"},
 			expectedContent: "Hello, how are you?",
 			hasThinking:     false,
+		},
+		{
+			name:            "answer_after_tool_result",
+			lastMessage:     &api.Message{Role: "tool", Content: "22°C"},
+			chunks:          []string{"It is ", "22°C", " in Paris."},
+			expectedContent: "It is 22°C in Paris.",
+			hasThinking:     true,
 		},
 		{
 			name:             "streaming_thinking",
@@ -391,7 +399,7 @@ func TestDeepSeekParser_Streaming(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			parser := &DeepSeek3Parser{hasThinkingSupport: tt.hasThinking}
-			parser.Init([]api.Tool{}, nil, &api.ThinkValue{Value: tt.hasThinking})
+			parser.Init([]api.Tool{}, tt.lastMessage, &api.ThinkValue{Value: tt.hasThinking})
 
 			var allContent, allThinking string
 			var allCalls []api.ToolCall
