@@ -7,6 +7,7 @@ import { Link } from "@/components/ui/link";
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { ChatsResponse } from "@/gotypes";
 import { AppNavigation } from "@/components/AppSidebar";
+import { MagnifyingGlassIcon, XMarkIcon } from "@heroicons/react/24/outline";
 
 const CHAT_BATCH_SIZE = 50;
 
@@ -28,6 +29,7 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [shiftClicks, setShiftClicks] = useState<Record<string, number[]>>({});
   const [copiedChatId, setCopiedChatId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
   const [rowLimit, setRowLimit] = useState(CHAT_BATCH_SIZE);
   const scrollRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
@@ -138,15 +140,25 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
     return date > weekAgo && !isToday(date);
   };
 
+  const filteredChats = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return sortedChats;
+    return sortedChats.filter(
+      (chat) =>
+        chat.title?.toLowerCase().includes(q) ||
+        chat.userExcerpt?.toLowerCase().includes(q),
+    );
+  }, [sortedChats, searchQuery]);
+
   // Group chats by time period
   const groupedChats = useMemo(() => {
     const groups = {
-      today: [] as typeof sortedChats,
-      thisWeek: [] as typeof sortedChats,
-      older: [] as typeof sortedChats,
+      today: [] as typeof filteredChats,
+      thisWeek: [] as typeof filteredChats,
+      older: [] as typeof filteredChats,
     };
 
-    sortedChats.forEach((chat) => {
+    filteredChats.forEach((chat) => {
       if (isToday(chat.updatedAt)) {
         groups.today.push(chat);
       } else if (isThisWeek(chat.updatedAt)) {
@@ -157,7 +169,7 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
     });
 
     return groups;
-  }, [sortedChats]);
+  }, [filteredChats]);
 
   const chatGroups = useMemo(() => {
     return [
@@ -175,7 +187,7 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
       return chats.length > 0 ? [{ name: group.name, chats }] : [];
     });
   }, [chatGroups, rowLimit]);
-  const hasMoreChats = rowLimit < sortedChats.length;
+  const hasMoreChats = rowLimit < filteredChats.length;
 
   useEffect(() => {
     if (!hasMoreChats) return;
@@ -278,6 +290,44 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
     >
       <header className="flex flex-col gap-0.5 px-4 pb-2">
         <AppNavigation current="chat" />
+        <div className="relative mt-1.5">
+          <MagnifyingGlassIcon
+            className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-neutral-400 dark:text-neutral-500"
+            aria-hidden="true"
+          />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setRowLimit(CHAT_BATCH_SIZE);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && searchQuery) {
+                e.preventDefault();
+                e.stopPropagation();
+                setSearchQuery("");
+                setRowLimit(CHAT_BATCH_SIZE);
+              }
+            }}
+            placeholder="Search chats"
+            aria-label="Search chats"
+            className="w-full select-text rounded-lg bg-neutral-100 py-1.5 pl-8 pr-7 text-sm text-neutral-800 placeholder-neutral-400 focus:outline-none focus:ring-1 focus:ring-neutral-300 dark:bg-neutral-800 dark:text-neutral-100 dark:placeholder-neutral-500 dark:focus:ring-neutral-600"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery("");
+                setRowLimit(CHAT_BATCH_SIZE);
+              }}
+              aria-label="Clear search"
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-neutral-400 hover:text-neutral-600 dark:text-neutral-500 dark:hover:text-neutral-300 cursor-pointer"
+            >
+              <XMarkIcon className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
       </header>
       <div
         ref={scrollRef}
@@ -286,6 +336,10 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
         {error && sortedChats.length === 0 ? (
           <div className="px-2 pt-4 text-sm text-red-500">
             Error loading chats
+          </div>
+        ) : searchQuery.trim() !== "" && visibleGroups.length === 0 ? (
+          <div className="px-2 pt-4 text-sm text-neutral-500 dark:text-neutral-400">
+            No matching chats
           </div>
         ) : (
           <div className="flex flex-col gap-3 pt-4">
