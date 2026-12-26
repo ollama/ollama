@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1624,4 +1625,301 @@ func TestCheckPullRequiresUsesRunningVersion(t *testing.T) {
 	if err := checkPullRequires("0.35.0", version.Version); err == nil {
 		t.Fatal("expected stamped client below requires to fail")
 	}
+}
+
+// inklingHFStopParams is the params layer published with
+// hf.co/unsloth/Inkling-2-Mini-GGUF. It lists markers that open a turn or a
+// frame, and <|end_message|>, which ends each frame inside a turn, alongside
+// <|content_model_end_sampling|>, the only marker that ends the turn.
+const inklingHFStopParams = `{"stop":["<|message_system|>","<|content_text|>","<|end_message|>","<|message_user|>","<|message_model|>","<|content_model_end_sampling|>","<|message_user|><|content_text|>"]}`
+
+func writeInklingStopTestModel(t *testing.T, name string, config model.ConfigV2, architecture, params string) {
+	t.Helper()
+
+	_, digest := createBinFile(t, gguftest.KV{
+		"general.architecture": architecture,
+	}, nil)
+	modelLayer, err := manifest.NewLayerFromLayer(digest, "application/vnd.ollama.image.model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	layers := []manifest.Layer{modelLayer}
+	if params != "" {
+		paramsLayer, err := manifest.NewLayer(strings.NewReader(params), "application/vnd.ollama.image.params")
+		if err != nil {
+			t.Fatal(err)
+		}
+		layers = append(layers, paramsLayer)
+	}
+	config.ModelFormat = "gguf"
+	configLayer, err := createConfigLayer(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.WriteManifest(model.ParseName(name), *configLayer, layers); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func inklingFamilyConfig(family string) model.ConfigV2 {
+	return model.ConfigV2{ModelFamily: family, ModelFamilies: []string{family}}
+}
+
+func loadedStopOption(t *testing.T, name string) ([]string, bool) {
+	t.Helper()
+	m, err := GetModel(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts, err := (&Server{}).modelOptions(m, nil)
+	if err != nil {
+		t.Fatalf("model options: %v", err)
+	}
+	_, present := m.Options["stop"]
+	return opts.Stop, present
+}
+
+func TestGetModelDropsInklingNonTerminalStopTokens(t *testing.T) {
+	// Only <|content_model_end_sampling|> ends an Inkling 2 turn.
+	endOfTurn := []string{"<|content_model_end_sampling|>"}
+
+	tests := []struct {
+		name         string
+		config       model.ConfigV2
+		architecture string
+		params       string
+		wantStop     []string
+		wantPresent  bool
+	}{
+		{
+			name:         "hf inkling2_loop params keep only end of turn marker",
+			config:       inklingFamilyConfig("inkling2_loop"),
+			architecture: "inkling2_loop",
+			params:       inklingHFStopParams,
+			wantStop:     endOfTurn,
+			wantPresent:  true,
+		},
+		{
+			name:         "inkling2 params keep only end of turn marker",
+			config:       inklingFamilyConfig("inkling2"),
+			architecture: "inkling2",
+			params:       inklingHFStopParams,
+			wantStop:     endOfTurn,
+			wantPresent:  true,
+		},
+		{
+			name:         "architecture from gguf metadata when config family is empty",
+			config:       model.ConfigV2{},
+			architecture: "inkling2_loop",
+			params:       inklingHFStopParams,
+			wantStop:     endOfTurn,
+			wantPresent:  true,
+		},
+		{
+			name:         "renderer inkling2 with non-inkling family and architecture",
+			config:       model.ConfigV2{ModelFamily: "llama", ModelFamilies: []string{"llama"}, Renderer: "inkling2"},
+			architecture: "llama",
+			params:       inklingHFStopParams,
+			wantStop:     endOfTurn,
+			wantPresent:  true,
+		},
+		{
+			name:         "parser inkling2 with non-inkling family and architecture",
+			config:       model.ConfigV2{ModelFamily: "llama", ModelFamilies: []string{"llama"}, Parser: "inkling2"},
+			architecture: "llama",
+			params:       inklingHFStopParams,
+			wantStop:     endOfTurn,
+			wantPresent:  true,
+		},
+		{
+			name:         "thinking frame opener is dropped with end of frame marker",
+			config:       inklingFamilyConfig("inkling2_loop"),
+			architecture: "inkling2_loop",
+			params:       `{"stop":["<|content_thinking|>","<|end_message|>","<|content_model_end_sampling|>"]}`,
+			wantStop:     endOfTurn,
+			wantPresent:  true,
+		},
+		{
+			name:         "only non-terminal markers removes stop",
+			config:       inklingFamilyConfig("inkling2_loop"),
+			architecture: "inkling2_loop",
+			params:       `{"stop":["<|message_model|>","<|content_text|>","<|end_message|>"]}`,
+			wantPresent:  false,
+		},
+		{
+			name:         "custom stop is preserved",
+			config:       inklingFamilyConfig("inkling2_loop"),
+			architecture: "inkling2_loop",
+			params:       `{"stop":["<|message_model|>","DONE","<|end_message|>","<|content_model_end_sampling|>"]}`,
+			wantStop:     []string{"DONE", "<|content_model_end_sampling|>"},
+			wantPresent:  true,
+		},
+		{
+			name:         "inkling without stop is untouched",
+			config:       inklingFamilyConfig("inkling2_loop"),
+			architecture: "inkling2_loop",
+			params:       `{"temperature":0.5}`,
+			wantPresent:  false,
+		},
+		{
+			name:         "empty stop list is left as is",
+			config:       inklingFamilyConfig("inkling2_loop"),
+			architecture: "inkling2_loop",
+			params:       `{"stop":[]}`,
+			wantPresent:  true,
+		},
+		{
+			name:         "non-inkling model keeps opening markers",
+			config:       inklingFamilyConfig("llama"),
+			architecture: "llama",
+			params:       inklingHFStopParams,
+			wantStop: []string{
+				"<|message_system|>",
+				"<|content_text|>",
+				"<|end_message|>",
+				"<|message_user|>",
+				"<|message_model|>",
+				"<|content_model_end_sampling|>",
+				"<|message_user|><|content_text|>",
+			},
+			wantPresent: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_MODELS", t.TempDir())
+			modelName := "stop-filter-" + strings.ReplaceAll(tt.name, " ", "-")
+			writeInklingStopTestModel(t, modelName, tt.config, tt.architecture, tt.params)
+
+			got, present := loadedStopOption(t, modelName)
+			if present != tt.wantPresent {
+				t.Errorf("stop present = %v, want %v", present, tt.wantPresent)
+			}
+			if !slices.Equal(got, tt.wantStop) {
+				t.Errorf("stop = %q, want %q", got, tt.wantStop)
+			}
+		})
+	}
+
+	t.Run("non-string stop element is left for Options.FromMap to reject", func(t *testing.T) {
+		t.Setenv("OLLAMA_MODELS", t.TempDir())
+		writeInklingStopTestModel(t, "stop-filter-non-string", inklingFamilyConfig("inkling2_loop"), "inkling2_loop", `{"stop":["<|message_model|>",123]}`)
+		m, err := GetModel("stop-filter-non-string")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []any{"<|message_model|>", float64(123)}
+		got, ok := m.Options["stop"].([]any)
+		if !ok || len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+			t.Fatalf("stop = %#v, want %#v", m.Options["stop"], want)
+		}
+		if _, err := (&Server{}).modelOptions(m, nil); err == nil {
+			t.Fatal("expected modelOptions to reject a non-string stop element")
+		}
+	})
+
+	t.Run("per-request stop override is preserved", func(t *testing.T) {
+		t.Setenv("OLLAMA_MODELS", t.TempDir())
+		writeInklingStopTestModel(t, "stop-filter-request-override", inklingFamilyConfig("inkling2_loop"), "inkling2_loop", inklingHFStopParams)
+		m, err := GetModel("stop-filter-request-override")
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts, err := (&Server{}).modelOptions(m, map[string]any{"stop": []any{"<|end_message|>", "DONE"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(opts.Stop, []string{"<|end_message|>", "DONE"}) {
+			t.Fatalf("stop = %q, want request override", opts.Stop)
+		}
+	})
+}
+
+func TestDropInklingNonTerminalStopTokensOptionTypes(t *testing.T) {
+	inkling := func() *Model {
+		return &Model{Config: model.ConfigV2{ModelFamily: "inkling2_loop"}}
+	}
+
+	t.Run("string slice", func(t *testing.T) {
+		m := inkling()
+		m.Options = map[string]any{"stop": []string{"<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>"}}
+		dropInklingNonTerminalStopTokens(m)
+		opts, err := (&Server{}).modelOptions(m, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(opts.Stop, []string{"<|content_model_end_sampling|>"}) {
+			t.Fatalf("stop = %q", opts.Stop)
+		}
+	})
+
+	t.Run("single string", func(t *testing.T) {
+		m := inkling()
+		m.Options = map[string]any{"stop": "<|message_model|>"}
+		dropInklingNonTerminalStopTokens(m)
+		if _, ok := m.Options["stop"]; ok {
+			t.Fatalf("stop = %#v, want removed", m.Options["stop"])
+		}
+	})
+
+	t.Run("single string end of frame marker", func(t *testing.T) {
+		m := inkling()
+		m.Options = map[string]any{"stop": "<|end_message|>"}
+		dropInklingNonTerminalStopTokens(m)
+		if _, ok := m.Options["stop"]; ok {
+			t.Fatalf("stop = %#v, want removed", m.Options["stop"])
+		}
+	})
+
+	t.Run("families list", func(t *testing.T) {
+		m := &Model{Config: model.ConfigV2{ModelFamilies: []string{"inkling2"}}}
+		m.Options = map[string]any{"stop": []any{"<|content_text|>", "<|end_message|>", "<|content_model_end_sampling|>"}}
+		dropInklingNonTerminalStopTokens(m)
+		if !slices.Equal(m.Options["stop"].([]any), []any{"<|content_model_end_sampling|>"}) {
+			t.Fatalf("stop = %#v", m.Options["stop"])
+		}
+	})
+
+	t.Run("non-string element leaves stop untouched", func(t *testing.T) {
+		m := inkling()
+		stop := []any{"<|message_model|>", 123}
+		m.Options = map[string]any{"stop": stop}
+		dropInklingNonTerminalStopTokens(m)
+		got, ok := m.Options["stop"].([]any)
+		if !ok || len(got) != 2 || got[0] != "<|message_model|>" || got[1] != 123 {
+			t.Fatalf("stop = %#v, want unchanged", m.Options["stop"])
+		}
+		if _, err := (&Server{}).modelOptions(m, nil); err == nil {
+			t.Fatal("expected modelOptions to reject a non-string stop element")
+		}
+	})
+
+	t.Run("empty stop list", func(t *testing.T) {
+		m := inkling()
+		m.Options = map[string]any{"stop": []any{}}
+		dropInklingNonTerminalStopTokens(m)
+		got, ok := m.Options["stop"].([]any)
+		if !ok || len(got) != 0 {
+			t.Fatalf("stop = %#v, want empty list kept", m.Options["stop"])
+		}
+	})
+
+	t.Run("nil model and nil options", func(t *testing.T) {
+		dropInklingNonTerminalStopTokens(nil)
+		m := inkling()
+		dropInklingNonTerminalStopTokens(m)
+		if m.Options != nil {
+			t.Fatalf("options = %#v, want nil", m.Options)
+		}
+	})
+
+	t.Run("renderer inkling2", func(t *testing.T) {
+		m := &Model{Config: model.ConfigV2{Renderer: "inkling2"}}
+		m.Options = map[string]any{"stop": []any{"<|content_thinking|>", "<|end_message|>", "<|content_model_end_sampling|>"}}
+		dropInklingNonTerminalStopTokens(m)
+		if !slices.Equal(m.Options["stop"].([]any), []any{"<|content_model_end_sampling|>"}) {
+			t.Fatalf("stop = %#v", m.Options["stop"])
+		}
+	})
 }
