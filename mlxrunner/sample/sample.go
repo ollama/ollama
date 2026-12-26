@@ -553,6 +553,11 @@ func (s *Sampler) Greedy(seqID int) bool {
 	return s.mustSlot("Greedy", seqID).opts.Temperature <= 0
 }
 
+// Temperature reports the request's sampling temperature.
+func (s *Sampler) Temperature(seqID int) float32 {
+	return s.mustSlot("Temperature", seqID).opts.Temperature
+}
+
 func (s *Sampler) mustSlot(caller string, seqID int) *slotState {
 	slot, ok := s.byID[seqID]
 	if !ok {
