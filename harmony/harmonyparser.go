@@ -39,7 +39,6 @@ type HarmonyParser struct {
 	MessageEndTag   string
 	HeaderEndTag    string
 	acc             strings.Builder
-	lifetimeAcc     strings.Builder
 }
 
 type HarmonyEvent interface {
@@ -91,7 +90,6 @@ func (s *HarmonyParser) AddImplicitStartOrPrefill(lastMessage *api.Message) {
 }
 
 func (s *HarmonyParser) AddContent(content string) []HarmonyEvent {
-	s.lifetimeAcc.WriteString(content)
 	s.acc.WriteString(content)
 
 	var events []HarmonyEvent
