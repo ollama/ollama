@@ -405,8 +405,11 @@ func keys(width int, pairs ...string) string {
 	return bottom(gray.Render(strings.Join(out, "   ")), width)
 }
 
-// statusLine stays put for the whole turn: the same word in the same place, so
-// only the numbers move. Steps get rows of their own.
+// Most waits are over before anyone wonders. One that isn't says more.
+const detailsAfter = 5 * time.Second
+
+// statusLine is one word in the same place, then how long it's been and how fast
+// it's going. Steps get rows of their own.
 func (m *chatModel) statusLine(width int) string {
 	live, words := &m.transcript.live, "Thinking"
 	switch {
@@ -419,10 +422,10 @@ func (m *chatModel) statusLine(width int) string {
 	case strings.HasPrefix(live.status, "Compacting"):
 		words = "Compacting"
 	}
-	if m.turn.elapsed >= time.Second {
-		words += " " + tookText(m.turn.elapsed)
+	if m.turn.elapsed >= detailsAfter {
+		words += " " + tookText(m.turn.elapsed) + m.tokens()
 	}
-	return gray.Render(ansi.Truncate(words+m.tokens(), width, "…"))
+	return gray.Render(ansi.Truncate(words, width, "…"))
 }
 
 // header opens a conversation with where Ollama will be working.

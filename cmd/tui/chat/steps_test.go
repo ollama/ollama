@@ -129,6 +129,11 @@ func TestCountGivesWayToWords(t *testing.T) {
 			prompt = at
 		}
 	}
+	m.turn.elapsed = 2 * time.Second
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "Thinking\n") {
+		t.Fatalf("a short wait should say one word:\n%s", view)
+	}
+	m.turn.elapsed = 5 * time.Second
 	see("waiting", true)
 	for _, id := range []string{"a", "b", "c", "d"} {
 		args := map[string]any{"command": "go test ./" + id}

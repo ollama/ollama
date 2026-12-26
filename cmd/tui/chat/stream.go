@@ -53,7 +53,7 @@ type liveResponse struct {
 	busy             bool       // a step took a while, until the model is asked again
 	thinking, answer string
 	printed          int       // how much of answer is in the scrollback
-	heard            time.Time // when the person last sent or got words
+	heard            time.Time // when the last words came
 	speaking         bool      // answer has something to show, not just "**"
 	pending          []api.ToolCall
 	approvals        map[string]toolApproval
@@ -156,8 +156,8 @@ func (l *liveResponse) steps() []chatEntry {
 	return append(slices.Clone(l.explored), running)
 }
 
-// waiting reports whether the person may wonder what takes so long: no words for
-// a second, and no command under way.
+// waiting reports whether there's nothing else to look at: no words for a second,
+// and no command under way.
 func (l *liveResponse) waiting() bool {
 	news := strings.HasPrefix(l.status, "Retrying") || strings.HasPrefix(l.status, "Compacting")
 	return news || !l.busy && time.Since(l.heard) >= time.Second
