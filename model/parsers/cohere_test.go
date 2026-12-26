@@ -197,6 +197,33 @@ func TestCohereParseMalformedActions(t *testing.T) {
 	}
 }
 
+func TestCohereParseSkipsNamelessActions(t *testing.T) {
+	const goodAction = `{"tool_call_id":"weather","tool_name":"get_weather","parameters":{"city":"Paris"}}`
+	const namelessAction = `{"tool_call_id":"missing","parameters":{}}`
+	const blankAction = `{"tool_call_id":"blank","tool_name":" ","parameters":{}}`
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{"valid JSON", "[" + namelessAction + ",null," + blankAction + "," + goodAction + "]"},
+		{"recovered JSON", "[" + namelessAction + blankAction + goodAction + "]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &CohereParser{}
+			p.Init(nil, nil, nil)
+			_, _, calls := cohereAddAll(t, p, []string{
+				"<|END_THINKING|><|START_ACTION|>", tc.payload, "<|END_ACTION|>",
+			})
+			if len(calls) != 1 {
+				t.Fatalf("calls = %v, want only the named action", calls)
+			}
+			if call := calls[0]; call.ID != "weather" || call.Function.Name != "get_weather" || call.Function.Index != 0 {
+				t.Fatalf("call = %+v, want get_weather at index 0", call)
+			}
+		})
+	}
+}
+
 func TestCohereParseLegacyResponseMarkers(t *testing.T) {
 	// Models trained on the older Command A template sometimes emit
 	// <|START_RESPONSE|>/<|END_RESPONSE|> instead of START_TEXT/END_TEXT.
