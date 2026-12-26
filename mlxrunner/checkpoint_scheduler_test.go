@@ -243,6 +243,42 @@ func TestCheckpointFlushSkipsCompactedNodes(t *testing.T) {
 	})
 }
 
+func TestCheckpointFlushSavesRecentConversationFirst(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			c := newPrefixCache(checkpointTestCaches())
+			defer c.close()
+			r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+			defer r.checkpoints.close()
+			for _, tokens := range [][]int32{{1, 2, 3}, {4, 5, 6, 7}} {
+				session := c.beginScore(tokens, nil)
+				checkpointTestFeed(c.caches, session.remaining)
+				session.close()
+				r.checkpoints.completed(session)
+			}
+			if len(r.checkpoints.pending) != 2 {
+				t.Fatal("expected two independent completed conversations")
+			}
+			older, newer := r.checkpoints.pending[0], r.checkpoints.pending[1]
+			older.used = time.Unix(1, 0)
+			newer.used = time.Unix(2, 0)
+			if err := r.flushCheckpoints(ctx); err != nil {
+				t.Fatal(err)
+			}
+			saved := newer.store.saved
+			if len(saved) != 2 {
+				t.Fatalf("saved %d checkpoints, want 2", len(saved))
+			}
+			if got := len(saved[0].record.Keys); got != 4 {
+				t.Fatalf("first checkpoint has %d tokens, want the recent 4-token conversation", got)
+			}
+		})
+	})
+}
+
 func TestCheckpointFlushDuringCompaction(t *testing.T) {
 	for _, target := range []string{"prompt", "reply", "published-prompt"} {
 		t.Run(target, func(t *testing.T) {
