@@ -3,6 +3,7 @@ package server
 import (
 	"testing"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/types/model"
 )
@@ -283,6 +284,55 @@ func TestModelOptionsDraftNumPredictDefault(t *testing.T) {
 			}
 			if opts.DraftNumPredict != tt.want {
 				t.Fatalf("DraftNumPredict = %d, want %d", opts.DraftNumPredict, tt.want)
+			}
+		})
+	}
+}
+
+func TestModelOptionsDraftNGram(t *testing.T) {
+	params, err := api.FormatParams(map[string][]string{"draft_ngram": {"true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name        string
+		model       *Model
+		requestOpts map[string]any
+		want        bool
+	}{
+		{
+			name:  "off by default",
+			model: &Model{},
+			want:  false,
+		},
+		{
+			name:  "Modelfile parameter turns it on",
+			model: &Model{Options: params},
+			want:  true,
+		},
+		{
+			name:        "request option turns it on",
+			model:       &Model{},
+			requestOpts: map[string]any{"draft_ngram": true},
+			want:        true,
+		},
+		{
+			name:        "request option overrides the Modelfile",
+			model:       &Model{Options: params},
+			requestOpts: map[string]any{"draft_ngram": false},
+			want:        false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts, err := (&Server{}).modelOptions(tt.model, tt.requestOpts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if opts.DraftNGram != tt.want {
+				t.Fatalf("DraftNGram = %v, want %v", opts.DraftNGram, tt.want)
 			}
 		})
 	}
