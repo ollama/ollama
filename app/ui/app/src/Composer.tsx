@@ -12,10 +12,10 @@ import { call } from "./bridge";
 import { Commands, listSkills, word, type Handle } from "./Commands";
 import {
   ContextMenu,
+  Downloading,
   FolderButton,
   ModeMenu,
   ModelMenu,
-  RunsOn,
 } from "./Pickers";
 import { Picture } from "./Picture";
 import {
@@ -366,7 +366,7 @@ export function Composer({
           {works && <ModeMenu />}
           {works && <FolderButton />}
           <span className="flex-1" />
-          <RunsOn />
+          <Downloading />
           <ModelMenu />
           <ContextMenu />
         </div>

@@ -97,27 +97,21 @@ export function useModels(): Model[] {
 // shortlist is how many models the model menu offers first.
 const shortlist = 4;
 
-// RunsOn says, beside the model in use, that it runs in the cloud, in blue, or
-// how far it's downloaded. One here needs nothing said.
-export function RunsOn() {
+// Downloading says, beside the model in use, how far it's downloaded.
+export function Downloading() {
   const model = useStore((s) => s.app?.prefs.model);
   const pull = useStore((s) => s.pulls[model ?? ""]);
   const [list] = useKept("models");
   if (
-    pull &&
-    !pull.done &&
-    list?.models.some((m) => m.name === model && !m.cloud && !m.installed)
+    !pull ||
+    pull.done ||
+    !list?.models.some((m) => m.name === model && !m.cloud && !m.installed)
   ) {
-    return (
-      <span className="shrink-0 px-1 text-[13px] whitespace-nowrap text-muted tabular-nums">
-        Downloading {percent(pull)}
-      </span>
-    );
+    return null;
   }
-  if (!isCloud(model)) return null;
   return (
-    <span className="shrink-0 px-1 text-[13px] whitespace-nowrap text-blue">
-      Cloud
+    <span className="shrink-0 px-1 text-[13px] whitespace-nowrap text-muted tabular-nums">
+      Downloading {percent(pull)}
     </span>
   );
 }
@@ -242,6 +236,9 @@ export function ModelMenu() {
         className={`inline-flex h-7 max-w-[280px] items-center gap-1.5 rounded-[8px] px-2.5 text-[13.5px] whitespace-nowrap text-ink transition-colors ${open ? "bg-active" : "hover:bg-hover"}`}
       >
         <span className="truncate">{modelName(prefs.model)}</span>
+        {isCloud(prefs.model) && (
+          <span className="shrink-0 text-muted">Cloud</span>
+        )}
         {thinks && !switches && level && level !== "off" && (
           <span className="shrink-0 text-muted @max-[420px]/row:in-[:has(>[aria-label=Folder])]:hidden">
             {effortName(level)}
