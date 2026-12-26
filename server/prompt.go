@@ -74,7 +74,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 
 			ctxLen := len(s)
 			if m.ProjectorPaths != nil {
-				for _, msg := range msgs[i:] {
+				for _, msg := range candidate {
 					ctxLen += imageNumTokens * len(msg.Images)
 				}
 			}
@@ -96,12 +96,10 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 		slog.Debug("truncating input messages which exceed context length", "truncated", len(msgs[currMsgIdx:]))
 	}
 
-	renderMsgs, media, err := imageTaggedMessages(m, msgs, currMsgIdx, false)
+	renderMsgs, media, err := imageTaggedMessages(m, append(system, msgs[currMsgIdx:]...), 0, false)
 	if err != nil {
 		return "", nil, nil, err
 	}
-
-	renderMsgs = append(system, renderMsgs[currMsgIdx:]...)
 	if len(media) > 0 && m.IsMLX() && (m.Config.Renderer == "inkling2" || m.Config.Renderer == "glimmer-1.5") {
 		render := renderers.RenderInkling2WithImages
 		if m.Config.Renderer == "glimmer-1.5" {
