@@ -616,9 +616,16 @@ func (w *ResponsesWriter) writeEvent(eventType string, data any) error {
 func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 	if w.stream {
 		if message, ok := streamErrorMessage(data); ok {
+			code := "server_error"
+			if openai.IsContextLengthMessage(message) {
+				if !w.ResponseWriter.Written() {
+					return len(data), writeResponsesContextLengthError(w.ResponseWriter, message)
+				}
+				code = openai.ContextLengthExceededCode
+			}
 			w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 			for _, event := range w.converter.ResponseFailed(map[string]any{
-				"error": openai.ResponsesError{Code: "server_error", Message: message},
+				"error": openai.ResponsesError{Code: code, Message: message},
 			}) {
 				if err := w.writeEvent(event.Event, event.Data); err != nil {
 					return 0, err
@@ -676,9 +683,22 @@ func (w *ResponsesWriter) Write(data []byte) (int, error) {
 		return len(data), json.NewEncoder(w.ResponseWriter).Encode(openai.NewResponsesAuthenticationError(authorizationError.SigninURL))
 	}
 	if code != http.StatusOK {
+		if code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge {
+			if message, ok := streamErrorMessage(data); ok && openai.IsContextLengthMessage(message) {
+				return len(data), writeResponsesContextLengthError(w.ResponseWriter, message)
+			}
+		}
 		return w.writeError(data)
 	}
 	return w.writeResponse(data)
+}
+
+func writeResponsesContextLengthError(w gin.ResponseWriter, message string) error {
+	response := openai.NewError(http.StatusBadRequest, message)
+	response.Error.Code = new(openai.ContextLengthExceededCode)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	return json.NewEncoder(w).Encode(response)
 }
 
 // WebSearchResponsesWriter runs the built-in Responses web_search tool on the

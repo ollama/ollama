@@ -55,6 +55,7 @@ func TestIsCompactionContextLimit(t *testing.T) {
 
 func TestResponsesCompactionOverflowRecovery(t *testing.T) {
 	const overflow = `{"error":{"message":"The prompt is too long: 1068408, model maximum context length: 1048576 (ref: fixture)","type":"invalid_request_error","code":null}}`
+	const overflowWithCode = `{"error":{"code":"context_length_exceeded","message":"The prompt is too long: 1068408, model maximum context length: 1048576 (ref: fixture)","type":"invalid_request_error"}}`
 	const invalid = `{"id":"bad","object":"response","output":[]}`
 	for _, tt := range []struct {
 		name        string
@@ -124,8 +125,14 @@ func TestResponsesCompactionOverflowRecovery(t *testing.T) {
 				if !bytes.Contains(body, []byte("2 older transcript items were omitted")) || !bytes.Contains(body, []byte("latest result")) {
 					t.Fatalf("compaction output lost omission notice or active result: %s", body)
 				}
-			} else if status == http.StatusBadRequest && string(body) != tt.responses[len(tt.responses)-1] {
-				t.Fatalf("did not preserve upstream error: %s", body)
+			} else if status == http.StatusBadRequest {
+				expected := tt.responses[len(tt.responses)-1]
+				if expected == overflow {
+					expected = overflowWithCode
+				}
+				if string(body) != expected {
+					t.Fatalf("did not preserve upstream error: %s", body)
+				}
 			}
 		})
 	}
