@@ -47,9 +47,7 @@ EOF
 /bin/chmod +x %q
 exit 0
 `, clinePath, clinePath)
-	if err := os.WriteFile(filepath.Join(tmpDir, "npm"), []byte(npmScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, filepath.Join(tmpDir, "npm"), npmScript)
 
 	oldConfirmPrompt := DefaultConfirmPrompt
 	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {

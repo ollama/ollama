@@ -8,10 +8,21 @@ Endpoints return appropriate HTTP status codes based on the success or failure o
 
 - `200`: Success
 - `400`: Bad Request (missing parameters, invalid JSON, etc.)
+- `401`: Unauthorized (missing or invalid cloud credentials)
+- `402`: Payment Required (model requires paid usage, required usage credits are depleted, or payment failed)
+- `403`: Forbidden (cloud disabled, account suspended, or insufficient permissions)
 - `404`: Not Found (model doesn't exist, etc.)
-- `429`: Too Many Requests (e.g. when a rate limit is exceeded)
+- `413`: Request Entity Too Large (request or input exceeds an endpoint's size limits)
+- `429`: Too Many Requests (request rate or usage limit exceeded)
 - `500`: Internal Server Error
 - `502`: Bad Gateway (e.g. when a cloud model cannot be reached)
+- `503`: Service Unavailable (server overloaded or a service temporarily unavailable)
+
+The local server can also return the nonstandard `499` status when a request is canceled before generation begins.
+
+When a `429` response includes a `Retry-After` header, wait the specified number of seconds before retrying. [Cloud usage](/api/cloud-usage) and [Balance](/api/balance) return this header when their request rate limit is exceeded.
+
+The local server returns `503` when its request queue is full. See the [FAQ](/faq#how-do-i-manage-the-maximum-number-of-requests-the-ollama-server-can-queue) for configuring `OLLAMA_MAX_QUEUE`. Cloud usage and balance reporting can also return `503` when temporarily unavailable.
 
 ## Error messages
 
@@ -23,7 +34,13 @@ Errors are returned in the `application/json` format with the following structur
 }
 ```
 
-## Errors that occur while streaming
+For cloud requests through the local server, a `401` response may include a `signin_url`. Open it to sign in. See [Authentication](/api/authentication) for API keys and other sign-in options.
+
+[OpenAI-compatible](/api/openai-compatibility) and [Anthropic-compatible](/api/anthropic-compatibility) endpoints generally return structured error objects with fields such as `error.message` and `error.type`. For example, Anthropic-compatible errors distinguish `authentication_error`, `permission_error`, `rate_limit_error`, and `overloaded_error`.
+
+Errors from the local cloud proxy can return an `error` string without `error.message` when they occur before compatibility handling. Examples include `403` when cloud is disabled and `502` when the proxy cannot reach Ollama's cloud. Handle both formats in your client.
+
+## Streaming errors
 
 If an error occurs mid-stream, the error will be returned as an object in the `application/x-ndjson` format with an `error` property. Since the response has already started, the status code of the response will not be changed.
 
@@ -34,3 +51,7 @@ If an error occurs mid-stream, the error will be returned as an object in the `a
 {"model":"gemma4","created_at":"2025-10-26T17:21:21.231094Z","response":"can","done":false}
 {"error":"an error was encountered while running the model"}
 ```
+
+A stream can end without an error object. For `/api/chat` and `/api/generate`, a stream that ends without `done: true` is incomplete, even with HTTP `200`.
+
+OpenAI-compatible and Anthropic-compatible streams use server-sent events (`text/event-stream`). Handle errors in those streams using the corresponding API's event format.

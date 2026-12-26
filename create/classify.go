@@ -50,17 +50,39 @@ func Classify(inv Inventory, requested string) (Classification, error) {
 		return Classification{}, fmt.Errorf("unsupported fp8 source: tensor %s is F8_E5M2; only F8_E4M3 block-FP8 sources are supported", name)
 	}
 
-	switch detectKind(inv) {
+	kind := detectKind(inv)
+	if isInkling2Architecture(inv.Config.Architecture()) {
+		kind, err = classifyInkling2Banks(inv, kind)
+		if err != nil {
+			return Classification{}, err
+		}
+		if kind == SourceFloat && requested != "" {
+			return Classification{}, fmt.Errorf("Inkling 2 requires importing the source weights without --quantize (requested %q)", requested)
+		}
+	}
+	switch kind {
 	case SourceFloat:
+		if requested != "" && inv.Config.Architecture() == "Inkling2ForConditionalGenerationMTP" {
+			return Classification{}, fmt.Errorf("Inkling 2 MTP requires importing the draft weights without --draft-quantize (requested %q)", requested)
+		}
 		return Classification{Kind: SourceFloat, Quantize: requested}, nil
 
 	case SourcePrequantized:
+		if requested == "mxfp8" && inv.Config.Architecture() == nemoChonkArchitecture {
+			// The experts stay as published; MXFP8 applies to the BF16 trunk.
+			return Classification{Kind: SourcePrequantized, Quantize: requested}, nil
+		}
 		if requested != "" {
 			return Classification{}, fmt.Errorf("cannot requantize an already-quantized source model (requested %q): only bf16/fp16/fp32 sources can be quantized", requested)
 		}
+		quantize := detectPrequantizedQuantization(inv)
+		if inv.Config.Architecture() == nemoChonkArchitecture {
+			// The U8 expert nibbles with U8 scales would read as ModelOpt NVFP4.
+			quantize = "mxfp4"
+		}
 		return Classification{
 			Kind:     SourcePrequantized,
-			Quantize: detectPrequantizedQuantization(inv),
+			Quantize: quantize,
 		}, nil
 
 	case SourceBlockFP8:
@@ -121,7 +143,12 @@ func normalizeRequested(requested string) (string, error) {
 // missing (e.g. a ModelOpt checkpoint without hf_quant_config.json) is still
 // recognized as already-quantized and not mistaken for a float model.
 func detectKind(inv Inventory) SourceKind {
-	var hasMLXScales, hasPacked, hasNVFP4Scale, hasFP8Weight bool
+	// DeepSeek V4.1 mixes published FP4 experts with FP8 projections. Its
+	// E4M3 weights must not take the generic block-FP8 conversion path.
+	if inv.Config.Architecture() == "DeepseekV41ForCausalLM" || inv.Config.Architecture() == nemoChonkArchitecture {
+		return SourcePrequantized
+	}
+	var hasMLXScales, hasPacked, hasPrequantScale, hasFP8Weight bool
 	for name, t := range inv.Tensors {
 		switch {
 		case strings.HasSuffix(name, ".scales"):
@@ -129,11 +156,12 @@ func detectKind(inv Inventory) SourceKind {
 		case strings.HasSuffix(name, ".weight_packed"):
 			hasPacked = true
 		case strings.HasSuffix(name, ".weight_scale"):
-			// An NVFP4 per-block scale sits on a packed (U8) weight. A
-			// block-FP8 source also has a scale companion, but its weight is
-			// F8_E4M3 — so the base weight's dtype disambiguates the two.
-			if bt, ok := inv.Tensors[strings.TrimSuffix(name, "_scale")]; ok && isPackedDtype(bt.Dtype) {
-				hasNVFP4Scale = true
+			// ModelOpt NVFP4 uses a packed weight with an FP8 scale; its
+			// MXFP8 uses an FP8 weight with a U8 scale. HF block-FP8 also
+			// has a scale companion but is decoded through a separate path.
+			if bt, ok := inv.Tensors[strings.TrimSuffix(name, "_scale")]; ok &&
+				(isPackedDtype(bt.Dtype) || isE4M3Dtype(bt.Dtype) && strings.EqualFold(t.Dtype, "U8")) {
+				hasPrequantScale = true
 			}
 		}
 		if strings.HasSuffix(name, ".weight") && isE4M3Dtype(t.Dtype) {
@@ -142,7 +170,7 @@ func detectKind(inv Inventory) SourceKind {
 	}
 
 	switch {
-	case hasMLXScales || hasPacked || hasNVFP4Scale:
+	case hasMLXScales || hasPacked || hasPrequantScale:
 		return SourcePrequantized
 	case hasFP8Weight:
 		return SourceBlockFP8

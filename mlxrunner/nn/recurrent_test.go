@@ -221,11 +221,6 @@ func TestGatedDeltaSegmentEquivalence(t *testing.T) {
 		prior := mlx.Zeros(mlx.DTypeFloat32, B, Hv, Dv, Dk)
 		full := &batch.Batch{SeqOffsets: []int32{0}, SeqQueryLens: []int32{int32(T)}}
 
-		refOut, refStates := GatedDelta(full, packed, ba, dtBias, aExp, WithRecurrentState(nil, prior))
-		if len(refStates) != 1 {
-			t.Fatalf("unsegmented call returned %d states, want 1", len(refStates))
-		}
-
 		cases := []struct {
 			name   string
 			splits []int
@@ -233,21 +228,36 @@ func TestGatedDeltaSegmentEquivalence(t *testing.T) {
 			{"perToken", []int{1, 2, 3, 4}},
 			{"sparse", []int{2}},
 		}
-		for _, tc := range cases {
-			segOut, segStates := GatedDelta(full, packed, ba, dtBias, aExp,
-				WithRecurrentState(nil, prior), WithSnapshotSplits(tc.splits))
-			mlx.Eval(refOut, segOut)
-			floatsClose(t, tc.name+" out", segOut.Floats(), refOut.Floats(), 1e-4)
-			if len(segStates) != len(tc.splits)+1 {
-				t.Fatalf("%s: got %d boundary states, want %d", tc.name, len(segStates), len(tc.splits)+1)
+		for _, precise := range []bool{false, true} {
+			mode := "default"
+			opts := []RecurrentOption{WithRecurrentState(nil, prior)}
+			run := mlx.GatedDelta
+			if precise {
+				mode = "precise"
+				opts = append(opts, WithPreciseGatedDeltaDecay())
+				run = mlx.GatedDeltaPrecise
 			}
-			boundaries := append(append([]int{}, tc.splits...), T)
-			for i, n := range boundaries {
-				_, want, _ := mlx.GatedDelta(
-					slicePrefix(packed, 0, 1, int32(n)), slicePrefix(ba, 0, 1, int32(n)),
-					dtBias, aExp, prior, nil, false)
-				mlx.Eval(segStates[i], want)
-				floatsClose(t, tc.name+" boundary delta", segStates[i].Floats(), want.Floats(), 1e-4)
+			refOut, refStates := GatedDelta(full, packed, ba, dtBias, aExp, opts...)
+			if len(refStates) != 1 {
+				t.Fatalf("%s unsegmented call returned %d states, want 1", mode, len(refStates))
+			}
+
+			for _, tc := range cases {
+				segOpts := append(append([]RecurrentOption{}, opts...), WithSnapshotSplits(tc.splits))
+				segOut, segStates := GatedDelta(full, packed, ba, dtBias, aExp, segOpts...)
+				mlx.Eval(refOut, segOut)
+				floatsClose(t, mode+"/"+tc.name+" out", segOut.Floats(), refOut.Floats(), 1e-4)
+				if len(segStates) != len(tc.splits)+1 {
+					t.Fatalf("%s/%s: got %d boundary states, want %d", mode, tc.name, len(segStates), len(tc.splits)+1)
+				}
+				boundaries := append(append([]int{}, tc.splits...), T)
+				for i, n := range boundaries {
+					_, want, _ := run(
+						slicePrefix(packed, 0, 1, int32(n)), slicePrefix(ba, 0, 1, int32(n)),
+						dtBias, aExp, prior, nil, false)
+					mlx.Eval(segStates[i], want)
+					floatsClose(t, mode+"/"+tc.name+" boundary delta", segStates[i].Floats(), want.Floats(), 1e-4)
+				}
 			}
 		}
 	})
@@ -402,5 +412,96 @@ func TestCausalConv1DSegmentEquivalenceBatched(t *testing.T) {
 				floatsClose(t, "batched boundary conv", gotRow.Floats(), lastState(want).Floats(), 1e-4)
 			}
 		}
+	})
+}
+
+// TestGatedDeltaProductMatchesLoop checks GatedDeltaProduct against an
+// explicit loop: per token the state decays once, takes P delta updates in
+// order, and only then is read with q. Split points must return the loop's
+// state at each boundary, and a second forward from a boundary state must
+// continue the loop.
+func TestGatedDeltaProductMatchesLoop(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const B, L, H, P, Dk, Dv = 1, 5, 2, 3, 8, 4
+		wave := func(seed float64, n int, scale float64) []float32 {
+			out := make([]float32, n)
+			for i := range out {
+				out[i] = float32(scale * math.Sin(seed+0.7*float64(i)))
+			}
+			return out
+		}
+		qv, kv, vv := wave(0.1, L*H*Dk, 0.3), wave(1.3, L*H*P*Dk, 0.3), wave(2.9, L*H*P*Dv, 0.5)
+		lv, bv := wave(4.2, L*H, 0.4), wave(5.5, L*H*P, 1)
+		for i := range lv {
+			lv[i] = -0.1 - float32(math.Abs(float64(lv[i]))) // log decay < 0
+		}
+		for i := range bv {
+			bv[i] = 0.5 + 0.4*bv[i] // beta in (0, 1)
+		}
+
+		// The reference loop, in float64, with the state [H][Dv][Dk].
+		state := make([]float64, H*Dv*Dk)
+		want := make([]float32, L*H*Dv)
+		wantStates := make([][]float32, L)
+		for l := range L {
+			for h := range H {
+				s := state[h*Dv*Dk : (h+1)*Dv*Dk]
+				decay := math.Exp(float64(lv[l*H+h]))
+				for i := range s {
+					s[i] *= decay
+				}
+				for p := range P {
+					k := kv[((l*H+h)*P+p)*Dk:][:Dk]
+					v := vv[((l*H+h)*P+p)*Dv:][:Dv]
+					beta := float64(bv[(l*H+h)*P+p])
+					for i := range Dv {
+						pred := 0.0
+						for j := range Dk {
+							pred += s[i*Dk+j] * float64(k[j])
+						}
+						delta := beta * (float64(v[i]) - pred)
+						for j := range Dk {
+							s[i*Dk+j] += delta * float64(k[j])
+						}
+					}
+				}
+				q := qv[(l*H+h)*Dk:][:Dk]
+				for i := range Dv {
+					out := 0.0
+					for j := range Dk {
+						out += s[i*Dk+j] * float64(q[j])
+					}
+					want[(l*H+h)*Dv+i] = float32(out)
+				}
+			}
+			wantStates[l] = make([]float32, len(state))
+			for i, x := range state {
+				wantStates[l][i] = float32(x)
+			}
+		}
+
+		inputs := func(from, to int) (q, k, v, logDecay, beta *mlx.Array) {
+			n := to - from
+			return mlx.FromValues(qv[from*H*Dk:to*H*Dk], B, n, H, Dk),
+				mlx.FromValues(kv[from*H*P*Dk:to*H*P*Dk], B, n, H, P, Dk),
+				mlx.FromValues(vv[from*H*P*Dv:to*H*P*Dv], B, n, H, P, Dv),
+				mlx.FromValues(lv[from*H:to*H], B, n, H),
+				mlx.FromValues(bv[from*H*P:to*H*P], B, n, H, P)
+		}
+		zero := mlx.Zeros(mlx.DTypeFloat32, B, H, Dv, Dk)
+		full := &batch.Batch{SeqOffsets: []int32{0}, SeqQueryLens: []int32{L}}
+
+		q, k, v, ld, beta := inputs(0, L)
+		out, states := GatedDeltaProduct(full, q, k, v, ld, beta, WithRecurrentState(nil, zero), WithSnapshotSplits([]int{2}))
+		mlx.Eval(out, states[0], states[1])
+		floatsClose(t, "output", out.Floats(), want, 1e-4)
+		floatsClose(t, "state at token 2", states[0].Floats(), wantStates[1], 1e-4)
+		floatsClose(t, "final state", states[1].Floats(), wantStates[L-1], 1e-4)
+
+		// Continue from the token-2 state with the remaining tokens.
+		q, k, v, ld, beta = inputs(2, L)
+		rest, _ := GatedDeltaProduct(&batch.Batch{SeqOffsets: []int32{2}, SeqQueryLens: []int32{L - 2}}, q, k, v, ld, beta, WithRecurrentState(nil, states[0]))
+		mlx.Eval(rest)
+		floatsClose(t, "continued output", rest.Floats(), want[2*H*Dv:], 1e-4)
 	})
 }

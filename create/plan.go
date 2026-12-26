@@ -20,16 +20,38 @@ const (
 	// and last dimension are relabeled.
 	TransformRepackFP4 Transform = "repack_fp4"
 
+	// TransformRepackFP8 reinterprets four FP8 values as one U32 word for
+	// MLX's mxfp8 matrix multiplication. The bytes are unchanged.
+	TransformRepackFP8 Transform = "repack_fp8"
+
 	// TransformRelabelU8 relabels an F8_E4M3 scale as U8 so the loader reads
 	// its raw bytes; the bytes themselves are unchanged.
 	TransformRelabelU8 Transform = "relabel_u8"
 
+	// TransformUnitE8M0 supplies unit group scales for a scalar-scaled FP8 matrix.
+	TransformUnitE8M0 Transform = "unit_e8m0"
+
+	// TransformGridE4M3 rounds a BF16 weight divided by its F32 1x32 block
+	// scale to E4M3, the FP8 grid a publisher computes in, as U32 words.
+	TransformGridE4M3 Transform = "grid_e4m3"
+	// TransformE8M0FromF32 stores power-of-two F32 scales as E8M0 exponents.
+	TransformE8M0FromF32 Transform = "e8m0_from_f32"
+
+	// TransformExpandE8M0 repeats each 32-row block scale for every output
+	// row, preserving its E8M0 byte value for MLX's row-wise MXFP8 layout.
+	TransformExpandE8M0 Transform = "expand_e8m0"
 	// TransformScalarF32 validates that the source is a scalar F32 and copies
 	// it through (a global scale stored as-is).
 	TransformScalarF32 Transform = "scalar_f32"
 
-	// TransformReciprocalF32 validates a scalar F32 and stores its reciprocal
-	// (a global scale the producer stored inverted).
+	// ModelOpt scalar FP8 also requires a finite weight multiplier.
+	transformFP8Multiplier Transform = "fp8_multiplier"
+
+	// TransformF32 preserves an F32 vector scale bank with one value per expert.
+	TransformF32 Transform = "f32"
+
+	// TransformReciprocalF32 validates an F32 scale tensor and stores each
+	// element's reciprocal (global scales the producer stored inverted).
 	TransformReciprocalF32 Transform = "reciprocal_f32"
 
 	// TransformStackExperts concatenates N per-expert source tensors (in
@@ -95,7 +117,14 @@ func Plan(inv Inventory, class Classification, policy quantizePolicy) ([]BlobSpe
 	case SourceFloat:
 		specs, err = planFloat(inv, class.Quantize, policy)
 	case SourcePrequantized:
-		specs, err = planPrequantized(inv)
+		switch inv.Config.Architecture() {
+		case "DeepseekV41ForCausalLM":
+			specs, err = planDeepSeekV41(inv)
+		case nemoChonkArchitecture:
+			specs, err = planNemoChonk(inv, class.Quantize)
+		default:
+			specs, err = planPrequantized(inv)
+		}
 	case SourceBlockFP8:
 		specs, err = planBlockFP8(inv, class.Quantize, policy)
 	default:

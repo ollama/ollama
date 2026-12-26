@@ -12,11 +12,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/manifest"
@@ -93,6 +93,7 @@ func createTestBlob(t *testing.T, dir string, size int) (Blob, []byte) {
 }
 
 func TestTransferDigests(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	dir := filepath.Join(root, "blobs")
 	blob, data := createTestBlob(t, dir, 8)
@@ -118,6 +119,7 @@ func TestTransferDigests(t *testing.T) {
 }
 
 func TestDownload(t *testing.T) {
+	t.Parallel()
 	// Create test blobs on "server"
 	serverDir := t.TempDir()
 	blob1, data1 := createTestBlob(t, serverDir, 1024)
@@ -178,6 +180,7 @@ func TestDownload(t *testing.T) {
 }
 
 func TestDownloadWithRedirect(t *testing.T) {
+	t.Parallel()
 	// Create test blob on "CDN"
 	cdnDir := t.TempDir()
 	blob, data := createTestBlob(t, cdnDir, 1024)
@@ -223,6 +226,7 @@ func TestDownloadWithRedirect(t *testing.T) {
 }
 
 func TestDownloadWithRetry(t *testing.T) {
+	t.Parallel()
 	// Create test blob
 	serverDir := t.TempDir()
 	blob, data := createTestBlob(t, serverDir, 1024)
@@ -270,6 +274,7 @@ func TestDownloadWithRetry(t *testing.T) {
 }
 
 func TestDownloadWithAuth(t *testing.T) {
+	t.Parallel()
 	serverDir := t.TempDir()
 	blob, data := createTestBlob(t, serverDir, 1024)
 
@@ -325,6 +330,7 @@ func TestDownloadWithAuth(t *testing.T) {
 }
 
 func TestDownloadSkipsExisting(t *testing.T) {
+	t.Parallel()
 	serverDir := t.TempDir()
 	blob1, data1 := createTestBlob(t, serverDir, 1024)
 
@@ -361,6 +367,7 @@ func TestDownloadSkipsExisting(t *testing.T) {
 }
 
 func TestDownloadResumeProgressTotal(t *testing.T) {
+	t.Parallel()
 	// Test that when resuming a download with some blobs already present:
 	// 1. Total reflects ALL blob sizes (not just remaining)
 	// 2. Completed starts at the size of already-downloaded blobs
@@ -438,6 +445,7 @@ func TestDownloadResumeProgressTotal(t *testing.T) {
 }
 
 func TestDownloadDigestMismatch(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Return wrong data
 		w.WriteHeader(http.StatusOK)
@@ -458,6 +466,7 @@ func TestDownloadDigestMismatch(t *testing.T) {
 }
 
 func TestUpload(t *testing.T) {
+	t.Parallel()
 	// Create test blobs
 	clientDir := t.TempDir()
 	blob1, _ := createTestBlob(t, clientDir, 1024)
@@ -521,6 +530,7 @@ func TestUpload(t *testing.T) {
 }
 
 func TestUploadWithRedirect(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob, _ := createTestBlob(t, clientDir, 1024)
 
@@ -598,6 +608,7 @@ func TestUploadWithRedirect(t *testing.T) {
 }
 
 func TestUploadWithAuth(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob, _ := createTestBlob(t, clientDir, 1024)
 
@@ -663,6 +674,7 @@ func TestUploadWithAuth(t *testing.T) {
 }
 
 func TestUploadSkipsExisting(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob1, _ := createTestBlob(t, clientDir, 1024)
 
@@ -710,6 +722,7 @@ func TestUploadSkipsExisting(t *testing.T) {
 
 // TestUploadWithCustomRepository verifies that custom repository paths are used
 func TestUploadWithCustomRepository(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob1, _ := createTestBlob(t, clientDir, 1024)
 
@@ -770,6 +783,7 @@ func TestUploadWithCustomRepository(t *testing.T) {
 
 // TestDownloadWithCustomRepository verifies that custom repository paths are used
 func TestDownloadWithCustomRepository(t *testing.T) {
+	t.Parallel()
 	serverDir := t.TempDir()
 	blob, data := createTestBlob(t, serverDir, 1024)
 
@@ -821,6 +835,7 @@ func TestDownloadWithCustomRepository(t *testing.T) {
 }
 
 func TestDigestToPath(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		input string
 		want  string
@@ -839,6 +854,7 @@ func TestDigestToPath(t *testing.T) {
 }
 
 func TestParseAuthChallenge(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		input string
 		want  AuthChallenge
@@ -898,6 +914,7 @@ func verifyBlob(t *testing.T, dir string, blob Blob, expected []byte) {
 // ==================== Parallelism Tests ====================
 
 func TestDownloadParallelism(t *testing.T) {
+	t.Parallel()
 	serverDir := t.TempDir()
 	numBlobs := 10
 	blobs := make([]Blob, numBlobs)
@@ -986,6 +1003,7 @@ func TestDownloadParallelism(t *testing.T) {
 }
 
 func TestUploadParallelism(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	numBlobs := 10
 	blobs := make([]Blob, numBlobs)
@@ -994,7 +1012,7 @@ func TestUploadParallelism(t *testing.T) {
 		blobs[i], _ = createTestBlob(t, clientDir, 1024+i*100)
 	}
 
-	var activeRequests atomic.Int32
+	var activeUploads atomic.Int32
 	var maxConcurrent atomic.Int32
 	var uploadedBlobs sync.Map
 	var uploadID atomic.Int32
@@ -1002,17 +1020,6 @@ func TestUploadParallelism(t *testing.T) {
 
 	var serverURL string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		current := activeRequests.Add(1)
-		defer activeRequests.Add(-1)
-
-		// Track max concurrent
-		for {
-			old := maxConcurrent.Load()
-			if current <= old || maxConcurrent.CompareAndSwap(old, current) {
-				break
-			}
-		}
-
 		switch r.Method {
 		case http.MethodHead:
 			http.NotFound(w, r)
@@ -1023,6 +1030,15 @@ func TestUploadParallelism(t *testing.T) {
 			w.WriteHeader(http.StatusAccepted)
 
 		case http.MethodPatch:
+			// Count requests carrying blob data, not the upload setup or commit.
+			current := activeUploads.Add(1)
+			defer activeUploads.Add(-1)
+			for {
+				old := maxConcurrent.Load()
+				if current <= old || maxConcurrent.CompareAndSwap(old, current) {
+					break
+				}
+			}
 			time.Sleep(50 * time.Millisecond) // simulate upload time on body chunk
 			session.recordPatch(w, r)
 
@@ -1040,10 +1056,11 @@ func TestUploadParallelism(t *testing.T) {
 
 	start := time.Now()
 	err := Upload(context.Background(), UploadOptions{
-		Blobs:       blobs,
-		BaseURL:     server.URL,
-		SrcDir:      clientDir,
-		Concurrency: 4,
+		Blobs:           blobs,
+		BaseURL:         server.URL,
+		SrcDir:          clientDir,
+		Concurrency:     4,
+		BodyConcurrency: 4,
 	})
 	elapsed := time.Since(start)
 
@@ -1059,21 +1076,22 @@ func TestUploadParallelism(t *testing.T) {
 	}
 
 	if maxConcurrent.Load() < 2 {
-		t.Errorf("Max concurrent requests was %d, expected at least 2", maxConcurrent.Load())
+		t.Errorf("Max concurrent upload body requests was %d, expected at least 2", maxConcurrent.Load())
 	}
 
-	t.Logf("Uploaded %d blobs in %v with max %d concurrent requests", numBlobs, elapsed, maxConcurrent.Load())
+	t.Logf("Uploaded %d blobs in %v with max %d concurrent upload body requests", numBlobs, elapsed, maxConcurrent.Load())
 }
 
 // ==================== Stall Detection Test ====================
 
 func TestDownloadStallDetection(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("Skipping stall detection test in short mode")
 	}
 
 	serverDir := t.TempDir()
-	blob, _ := createTestBlob(t, serverDir, 10*1024) // 10KB
+	blob, data := createTestBlob(t, serverDir, 10*1024) // 10KB
 
 	var requestCount atomic.Int32
 
@@ -1091,14 +1109,14 @@ func TestDownloadStallDetection(t *testing.T) {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
 		w.WriteHeader(http.StatusOK)
 
-		if count == 1 {
-			// First request: send partial data then stall
+		// The first GET resolves the URL. Stall the body GET so the
+		// watchdog must cancel the request before the retry can start.
+		if count == 2 {
 			w.Write(data[:1024]) // Send first 1KB
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
-			// Stall for longer than stall timeout (test uses 200ms)
-			time.Sleep(500 * time.Millisecond)
+			<-r.Context().Done()
 			return
 		}
 
@@ -1112,35 +1130,32 @@ func TestDownloadStallDetection(t *testing.T) {
 
 	clientDir := t.TempDir()
 
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
 	start := time.Now()
-	err := Download(context.Background(), DownloadOptions{
+	err := Download(ctx, DownloadOptions{
 		Blobs:        []Blob{blob},
 		BaseURL:      server.URL,
 		DestDir:      clientDir,
-		StallTimeout: 200 * time.Millisecond, // Short timeout for testing
+		StallTimeout: 200 * time.Millisecond,
 	})
-	elapsed := time.Since(start)
-
 	if err != nil {
 		t.Fatalf("Download failed: %v", err)
 	}
 
-	// Should have retried after stall detection
-	if requestCount.Load() < 2 {
-		t.Errorf("Expected at least 2 requests (stall + retry), got %d", requestCount.Load())
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("download took %v, want stall recovery within 3s", elapsed)
 	}
-
-	// Should complete quickly with short stall timeout
-	if elapsed > 3*time.Second {
-		t.Errorf("Download took %v, stall detection should have triggered faster", elapsed)
+	if got := requestCount.Load(); got < 4 {
+		t.Fatalf("got %d requests, want resolve and body for both attempts", got)
 	}
-
-	t.Logf("Stall detection worked: %d requests in %v", requestCount.Load(), elapsed)
+	verifyBlob(t, clientDir, blob, data)
 }
 
 // ==================== Context Cancellation Tests ====================
 
 func TestDownloadCancellation(t *testing.T) {
+	t.Parallel()
 	serverDir := t.TempDir()
 	blob, _ := createTestBlob(t, serverDir, 100*1024) // 100KB (smaller for faster test)
 
@@ -1205,6 +1220,7 @@ func TestDownloadCancellation(t *testing.T) {
 }
 
 func TestUploadCancellation(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob, _ := createTestBlob(t, clientDir, 100*1024) // 100KB (smaller for faster test)
 
@@ -1270,6 +1286,7 @@ func TestUploadCancellation(t *testing.T) {
 // ==================== Progress Tracking Tests ====================
 
 func TestProgressTracking(t *testing.T) {
+	t.Parallel()
 	serverDir := t.TempDir()
 	blob1, data1 := createTestBlob(t, serverDir, 5000)
 	blob2, data2 := createTestBlob(t, serverDir, 3000)
@@ -1342,6 +1359,7 @@ func TestProgressTracking(t *testing.T) {
 // ==================== Edge Cases ====================
 
 func TestDownloadEmptyBlobList(t *testing.T) {
+	t.Parallel()
 	err := Download(context.Background(), DownloadOptions{
 		Blobs:   []Blob{},
 		BaseURL: "http://unused",
@@ -1353,6 +1371,7 @@ func TestDownloadEmptyBlobList(t *testing.T) {
 }
 
 func TestUploadEmptyBlobList(t *testing.T) {
+	t.Parallel()
 	err := Upload(context.Background(), UploadOptions{
 		Blobs:   []Blob{},
 		BaseURL: "http://unused",
@@ -1364,6 +1383,7 @@ func TestUploadEmptyBlobList(t *testing.T) {
 }
 
 func TestUploadRetryOnFailure(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob, _ := createTestBlob(t, clientDir, 1024)
 
@@ -1420,6 +1440,7 @@ func TestUploadRetryOnFailure(t *testing.T) {
 
 // TestProgressRollback verifies that progress is rolled back on retry
 func TestProgressRollback(t *testing.T) {
+	t.Parallel()
 	content := []byte("test content for rollback test")
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(content))
 	blob := Blob{Digest: digest, Size: int64(len(content))}
@@ -1498,6 +1519,7 @@ func TestProgressRollback(t *testing.T) {
 
 // TestUserAgentHeader verifies User-Agent header is set on requests
 func TestUserAgentHeader(t *testing.T) {
+	t.Parallel()
 	content := []byte("test content")
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(content))
 	blob := Blob{Digest: digest, Size: int64(len(content))}
@@ -1544,6 +1566,7 @@ func TestUserAgentHeader(t *testing.T) {
 
 // TestDefaultUserAgent verifies default User-Agent is used when not specified
 func TestDefaultUserAgent(t *testing.T) {
+	t.Parallel()
 	content := []byte("test content")
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(content))
 	blob := Blob{Digest: digest, Size: int64(len(content))}
@@ -1579,6 +1602,7 @@ func TestDefaultUserAgent(t *testing.T) {
 
 // TestManifestPush verifies that manifest is pushed after blobs
 func TestManifestPush(t *testing.T) {
+	t.Parallel()
 	const mediaType = "application/vnd.docker.distribution.manifest.v2+json"
 
 	clientDir := t.TempDir()
@@ -1658,6 +1682,7 @@ func TestManifestPush(t *testing.T) {
 }
 
 func TestPushManifestContentType(t *testing.T) {
+	t.Parallel()
 	const mediaType = "application/vnd.ollama.manifest.list.v2+json"
 
 	var gotContentType, gotPath string
@@ -1783,16 +1808,27 @@ func BenchmarkUploadThroughput(b *testing.B) {
 
 // ==================== Resume Tests ====================
 
-func TestResumeFromPartialFile(t *testing.T) {
-	// Create a blob large enough for resume (>= resumeThreshold)
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 13) % 256)
+// The tests write separate files but can share the original full-size
+// payloads and their digests. Each byte pattern repeats every 256 bytes.
+func patternedBlob(stride int) (Blob, []byte) {
+	var pattern [256]byte
+	for i := range pattern {
+		pattern[i] = byte(i * stride)
 	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	const size = resumeThreshold + 1024
+	data := bytes.Repeat(pattern[:], (size+len(pattern)-1)/len(pattern))[:size]
+	return Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(data)), Size: int64(len(data))}, data
+}
+
+var (
+	resumeBlob        = sync.OnceValues(func() (Blob, []byte) { return patternedBlob(13) })
+	chunkedUploadBlob = sync.OnceValues(func() (Blob, []byte) { return patternedBlob(7) })
+)
+
+func TestResumeFromPartialFile(t *testing.T) {
+	t.Parallel()
+	blob, data := resumeBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	var rangeHeader string
 	var mu sync.Mutex
@@ -1870,70 +1906,64 @@ func TestResumeFromPartialFile(t *testing.T) {
 	}
 }
 
-// A connection that always stalls must eventually fail the download. Stall
-// retries are budgeted rather than unlimited, so the loop cannot spin forever.
+// Use fake time for the watchdog and retry backoff so both settings can
+// exercise the full retry budget.
 func TestDownloadStallGivesUp(t *testing.T) {
-	const blobSize = 4096
-	blob, data := createTestBlob(t, t.TempDir(), blobSize)
+	t.Parallel()
+	t.Run("short timeout", func(t *testing.T) {
+		testDownloadStallGivesUp(t, 20*time.Millisecond, 90*time.Second)
+	})
+	t.Run("default timeout", func(t *testing.T) {
+		testDownloadStallGivesUp(t, 0, 2*time.Minute)
+	})
+}
 
-	release := make(chan struct{})
+func testDownloadStallGivesUp(t *testing.T, stallTimeout, limit time.Duration) {
+	t.Helper()
+	blob, data := createTestBlob(t, t.TempDir(), 4096)
 
-	// Each attempt issues two GETs: resolve, then the body. Answer the resolve
-	// normally and stall only the body, so the stall lands in copy.
-	var gets atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", strconv.Itoa(blobSize))
-		if r.Method == http.MethodHead {
-			return
-		}
-		if gets.Add(1)%2 == 1 {
-			w.Write(data)
-			return
-		}
-		// Headers only: the body never arrives, so the transfer stalls.
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		<-release
-	}))
-	defer server.Close()
-	// Released before Close so the parked handlers cannot block shutdown.
-	defer close(release)
+	synctest.Test(t, func(t *testing.T) {
+		var gets int
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			// Each attempt resolves the URL, then fetches the body. Stall only the latter.
+			gets++
+			body := io.NopCloser(bytes.NewReader(data))
+			if gets%2 == 0 {
+				reader, writer := io.Pipe()
+				context.AfterFunc(r.Context(), func() {
+					writer.CloseWithError(context.Cause(r.Context()))
+				})
+				body = reader
+			}
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: blob.Size,
+				Body:          body,
+			}, nil
+		})}
 
-	done := make(chan error, 1)
-	go func() {
-		done <- Download(context.Background(), DownloadOptions{
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
+		defer cancel()
+		err := Download(ctx, DownloadOptions{
 			Blobs:        []Blob{blob},
-			BaseURL:      server.URL,
+			BaseURL:      "https://registry.example.com",
+			Client:       client,
 			DestDir:      t.TempDir(),
-			StallTimeout: 20 * time.Millisecond,
+			StallTimeout: stallTimeout,
 		})
-	}()
-
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("Download() = nil, want an error after repeated stalls")
+		if !errors.Is(err, errMaxRetriesExceeded) || !errors.Is(err, errStalled) {
+			t.Fatalf("Download() = %v, want retry limit exceeded after stalls", err)
 		}
-		if !errors.Is(err, errMaxRetriesExceeded) {
-			t.Fatalf("Download() = %v, want %v", err, errMaxRetriesExceeded)
+		if gets <= 2 {
+			t.Fatal("Download did not retry the stalled request")
 		}
-	// maxTransientRetries + maxRetries attempts, each detected on the watchdog's
-	// one-second tick, plus backoff: ~13s here. The budget is loose because only
-	// the unbounded-retry case has to fail, and that case never finishes at all.
-	case <-time.After(90 * time.Second):
-		t.Fatal("Download retried forever after repeated stalls")
-	}
+	})
 }
 
 func TestResumeCorruptPartialFile(t *testing.T) {
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 13) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	t.Parallel()
+	blob, data := resumeBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
@@ -1964,10 +1994,7 @@ func TestResumeCorruptPartialFile(t *testing.T) {
 
 	// Pre-create a partial .tmp file with CORRUPT data
 	partialSize := blobSize / 2
-	corruptData := make([]byte, partialSize)
-	for i := range corruptData {
-		corruptData[i] = 0xFF // All 0xFF — definitely wrong
-	}
+	corruptData := bytes.Repeat([]byte{0xff}, partialSize)
 	dest := filepath.Join(clientDir, digestToPath(digest))
 	os.MkdirAll(filepath.Dir(dest), 0o755)
 	os.WriteFile(dest+".tmp", corruptData, 0o644)
@@ -1995,14 +2022,9 @@ func TestResumeCorruptPartialFile(t *testing.T) {
 }
 
 func TestResumePartialFileLargerThanBlob(t *testing.T) {
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 13) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	t.Parallel()
+	blob, data := resumeBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
@@ -2044,6 +2066,7 @@ func TestResumePartialFileLargerThanBlob(t *testing.T) {
 }
 
 func TestResumeBelowThreshold(t *testing.T) {
+	t.Parallel()
 	// Blob below resume threshold should NOT attempt resume
 	blobSize := 1024 // Well below resumeThreshold
 	data := make([]byte, blobSize)
@@ -2102,14 +2125,9 @@ func TestResumeBelowThreshold(t *testing.T) {
 }
 
 func TestResumeServerDoesNotSupportRange(t *testing.T) {
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 13) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	t.Parallel()
+	blob, data := resumeBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
@@ -2152,14 +2170,9 @@ func TestResumeServerDoesNotSupportRange(t *testing.T) {
 }
 
 func TestResumePartialFileExactSize(t *testing.T) {
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 13) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	t.Parallel()
+	blob, data := resumeBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	var requestCount atomic.Int32
 
@@ -2227,7 +2240,6 @@ func TestResumePartialFileExactSize(t *testing.T) {
 // chunkedUploadServer creates a test server that implements the OCI chunked
 // upload protocol: POST → PATCH* (with Content-Range) → PUT (finalize).
 type chunkedUploadServer struct {
-	t             *testing.T
 	mu            sync.Mutex
 	parts         map[int][]byte // part offset -> received data
 	patchCount    int
@@ -2239,9 +2251,8 @@ type chunkedUploadServer struct {
 	serverURL     *string
 }
 
-func newChunkedUploadServer(t *testing.T) *chunkedUploadServer {
+func newChunkedUploadServer() *chunkedUploadServer {
 	return &chunkedUploadServer{
-		t:     t,
 		parts: make(map[int][]byte),
 	}
 }
@@ -2321,6 +2332,7 @@ func (s *chunkedUploadServer) reassemble(totalSize int) []byte {
 }
 
 func TestComputeParts(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		totalSize int64
@@ -2382,21 +2394,16 @@ func TestComputeParts(t *testing.T) {
 }
 
 func TestChunkedUploadBasic(t *testing.T) {
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 7) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	t.Parallel()
+	blob, data := chunkedUploadBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	clientDir := t.TempDir()
 	path := filepath.Join(clientDir, digestToPath(digest))
 	os.MkdirAll(filepath.Dir(path), 0o755)
 	os.WriteFile(path, data, 0o644)
 
-	srv := newChunkedUploadServer(t)
+	srv := newChunkedUploadServer()
 	var serverURL string
 	srv.serverURL = &serverURL
 	server := httptest.NewServer(srv.handler())
@@ -2447,21 +2454,16 @@ func TestChunkedUploadBasic(t *testing.T) {
 // so a single-PUT path could never trigger CDN redirection — every blob must
 // use PATCH so the server has the chance to redirect.
 func TestChunkedUploadCDNRedirect(t *testing.T) {
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 7) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	t.Parallel()
+	blob, data := chunkedUploadBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	clientDir := t.TempDir()
 	path := filepath.Join(clientDir, digestToPath(digest))
 	os.MkdirAll(filepath.Dir(path), 0o755)
 	os.WriteFile(path, data, 0o644)
 
-	cdnParts := make(map[string][]byte)
+	cdnParts := make(map[string]int64)
 	var cdnMu sync.Mutex
 	var cdnGotAuth atomic.Bool
 
@@ -2469,9 +2471,13 @@ func TestChunkedUploadCDNRedirect(t *testing.T) {
 		if r.Header.Get("Authorization") != "" {
 			cdnGotAuth.Store(true)
 		}
-		cdnData, _ := io.ReadAll(r.Body)
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			t.Errorf("read CDN part: %v", err)
+			return
+		}
 		cdnMu.Lock()
-		cdnParts[r.URL.Path] = cdnData
+		cdnParts[r.URL.Path] = n
 		cdnMu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 	}))
@@ -2512,13 +2518,13 @@ func TestChunkedUploadCDNRedirect(t *testing.T) {
 	}
 
 	cdnMu.Lock()
-	totalCDNBytes := 0
-	for _, d := range cdnParts {
-		totalCDNBytes += len(d)
+	var totalCDNBytes int64
+	for _, n := range cdnParts {
+		totalCDNBytes += n
 	}
 	cdnMu.Unlock()
 
-	if totalCDNBytes != blobSize {
+	if totalCDNBytes != int64(blobSize) {
 		t.Errorf("CDN received %d bytes, want %d", totalCDNBytes, blobSize)
 	}
 
@@ -2528,14 +2534,9 @@ func TestChunkedUploadCDNRedirect(t *testing.T) {
 }
 
 func TestChunkedUploadPartRetry(t *testing.T) {
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte(i % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	t.Parallel()
+	blob, data := patternedBlob(1)
+	blobSize, digest := len(data), blob.Digest
 
 	clientDir := t.TempDir()
 	path := filepath.Join(clientDir, digestToPath(digest))
@@ -2544,7 +2545,7 @@ func TestChunkedUploadPartRetry(t *testing.T) {
 
 	var patchAttempts atomic.Int32
 
-	srv := newChunkedUploadServer(t)
+	srv := newChunkedUploadServer()
 	srv.patchHandler = func(w http.ResponseWriter, r *http.Request) {
 		attempt := patchAttempts.Add(1)
 		if attempt == 1 {
@@ -2610,6 +2611,7 @@ func multiPartTestHelper(t *testing.T, blobSize int, partSize int64, serverURL s
 }
 
 func TestChunkedUploadMultiPartSessionURLChain(t *testing.T) {
+	t.Parallel()
 	// Use 10KB blobs with 2KB parts → 5 parts, exercising the URL chain
 	blobSize := 10240
 	partSize := int64(2048)
@@ -2617,7 +2619,7 @@ func TestChunkedUploadMultiPartSessionURLChain(t *testing.T) {
 	var patchURLs []string
 	var mu sync.Mutex
 
-	srv := newChunkedUploadServer(t)
+	srv := newChunkedUploadServer()
 	srv.patchHandler = func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		patchURLs = append(patchURLs, r.URL.Path)
@@ -2678,11 +2680,12 @@ func TestChunkedUploadMultiPartSessionURLChain(t *testing.T) {
 }
 
 func TestChunkedUploadMultiPartDataIntegrity(t *testing.T) {
+	t.Parallel()
 	// Non-evenly-divisible: 10001 bytes with 3000-byte parts → 4 parts (3000+3000+3000+1001)
 	blobSize := 10001
 	partSize := int64(3000)
 
-	srv := newChunkedUploadServer(t)
+	srv := newChunkedUploadServer()
 	var serverURL string
 	srv.serverURL = &serverURL
 	server := httptest.NewServer(srv.handler())
@@ -2716,12 +2719,13 @@ func TestChunkedUploadMultiPartDataIntegrity(t *testing.T) {
 }
 
 func TestChunkedUploadMultiPartProgressRollback(t *testing.T) {
+	t.Parallel()
 	blobSize := 6000
 	partSize := int64(2000) // 3 parts
 
 	var patchAttempts atomic.Int32
 
-	srv := newChunkedUploadServer(t)
+	srv := newChunkedUploadServer()
 	srv.patchHandler = func(w http.ResponseWriter, r *http.Request) {
 		attempt := patchAttempts.Add(1)
 		// Fail the second PATCH attempt (part 1, first try). Drain the body
@@ -2796,6 +2800,7 @@ func TestChunkedUploadMultiPartProgressRollback(t *testing.T) {
 // with the expected query parameter and headers, and that the request body
 // is empty.
 func TestV2InitRequestShape(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob, _ := createTestBlob(t, clientDir, 4096)
 
@@ -2853,6 +2858,7 @@ func TestV2InitRequestShape(t *testing.T) {
 // PUTs body to the direct URL with the forwarded checksum header, then
 // commits via a bodyless PUT to the session URL.
 func TestV2DirectUpload(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob, data := createTestBlob(t, clientDir, 8192)
 
@@ -2949,6 +2955,7 @@ func TestV2DirectUpload(t *testing.T) {
 // 202 without v2 extension headers, the client falls back to the chunked
 // PATCH path. This exercises the vanilla Docker Registry compatibility.
 func TestV2FallbackToChunked(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob, data := createTestBlob(t, clientDir, 8192)
 
@@ -3009,6 +3016,7 @@ func TestV2FallbackToChunked(t *testing.T) {
 // POST short-circuits the upload — the server has matched our ?digest=
 // against existing storage and there's nothing to upload.
 func TestV2BlobAlreadyExists(t *testing.T) {
+	t.Parallel()
 	clientDir := t.TempDir()
 	blob, _ := createTestBlob(t, clientDir, 1024)
 

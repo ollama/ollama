@@ -4,7 +4,7 @@ title: Authentication
 
 The local API at `http://localhost:11434` does not require authentication.
 
-To use cloud models, publish models, or download private models, sign in to Ollama. For direct API access to ollama.com, use an API key.
+[Sign in to Ollama](#signing-in) to use cloud models through your local server, publish models, or download private models. Use an API key when calling cloud models directly at `https://ollama.com`.
 
 ## API keys
 
@@ -16,7 +16,7 @@ Create an [API key](https://ollama.com/settings/keys), then set it in your termi
 export OLLAMA_API_KEY="your_api_key"
 ```
 
-Use the API key in the `Authorization: Bearer` header. This also applies to the hosted Anthropic-compatible `/v1/messages` endpoint; `x-api-key` alone is not supported.
+Use the API key in the `Authorization: Bearer` header. For the hosted Anthropic-compatible [Messages API](/api/anthropic-compatibility), you can also send the key in the `x-api-key` header. A valid `Authorization` credential takes precedence. If the header is missing or empty, or the credential is invalid, Ollama tries `x-api-key`.
 
 ```shell
 curl https://ollama.com/api/chat \
@@ -35,23 +35,23 @@ Keep keys outside browser code and source control. See the [API quickstart](/qui
 
 ## Signing in
 
-Sign in from your terminal:
+Sign in from the Ollama app or run this command in your terminal:
 
 ```
 ollama signin
 ```
 
-Ollama then authenticates cloud requests for you:
+Ollama authenticates cloud requests for you. Use a [`:cloud` model name](/cloud/models#model-names) to run inference in Ollama's cloud:
 
 ```
-ollama run gpt-oss:120b-cloud
+ollama run gemma4:cloud
 ```
 
-This also works through the local API:
+To use the same model through the local API, send the request without an API key:
 
 ```shell
 curl http://localhost:11434/api/generate -d '{
-  "model": "gpt-oss:120b-cloud",
+  "model": "gemma4:cloud",
   "prompt": "Why is the sky blue?"
 }'
 ```

@@ -16,7 +16,6 @@ func TestQwen3VLThinkingParserStreaming(t *testing.T) {
 	cases := []struct {
 		desc  string
 		steps []step
-		only  bool
 	}{
 		{
 			desc: "simple thinking",
@@ -194,18 +193,7 @@ func TestQwen3VLThinkingParserStreaming(t *testing.T) {
 			},
 		},
 	}
-	anyOnlies := false
 	for _, tc := range cases {
-		if tc.only {
-			anyOnlies = true
-		}
-	}
-
-	for _, tc := range cases {
-		if anyOnlies && !tc.only {
-			continue
-		}
-
 		t.Run(tc.desc, func(t *testing.T) {
 			parser := Qwen3VLParser{hasThinkingSupport: true}
 			parser.Init([]api.Tool{}, nil, nil)
@@ -228,18 +216,16 @@ func TestQwen3VLThinkingParserStreaming(t *testing.T) {
 	}
 }
 
-func TestQwen3VLThinkingToolParser(t *testing.T) {
+func TestQwen3VLToolParser(t *testing.T) {
 	type step struct {
 		name         string
 		rawToolCall  string
-		tools        []api.Tool
 		wantToolCall api.ToolCall
 	}
 
 	steps := []step{
 		{
 			name:        "simple tool call",
-			tools:       []api.Tool{},
 			rawToolCall: `{"name": "get-current-weather", "arguments": {"location": "San Francisco, CA", "unit": "fahrenheit"}}`,
 			wantToolCall: api.ToolCall{
 				Function: api.ToolCallFunction{
@@ -253,7 +239,6 @@ func TestQwen3VLThinkingToolParser(t *testing.T) {
 		},
 		{
 			name:        "names with spaces",
-			tools:       []api.Tool{},
 			rawToolCall: `{"name": "get current temperature", "arguments": {"location with spaces": "San Francisco", "unit with spaces": "celsius"}}`,
 			wantToolCall: api.ToolCall{
 				Function: api.ToolCallFunction{
@@ -267,7 +252,6 @@ func TestQwen3VLThinkingToolParser(t *testing.T) {
 		},
 		{
 			name:        "names with quotes",
-			tools:       []api.Tool{},
 			rawToolCall: `{"name": "\"get current temperature\"", "arguments": {"\"location with spaces\"": "San Francisco", "\"unit with spaces\"": "\"celsius\""}}`,
 			wantToolCall: api.ToolCall{
 				Function: api.ToolCallFunction{
@@ -281,7 +265,6 @@ func TestQwen3VLThinkingToolParser(t *testing.T) {
 		},
 		{
 			name:        "tool call with typed parameters (json types)",
-			tools:       []api.Tool{},
 			rawToolCall: `{"name": "calculate", "arguments": {"x": 3.14, "y": 42, "enabled": true, "items": ["a", "b", "c"]}}`,
 			wantToolCall: api.ToolCall{
 				Function: api.ToolCallFunction{
@@ -297,7 +280,6 @@ func TestQwen3VLThinkingToolParser(t *testing.T) {
 		},
 		{
 			name:        "ampersands in parameter values",
-			tools:       []api.Tool{},
 			rawToolCall: `{"name": "exec", "arguments": {"command": "ls && echo \"done\""}}`,
 			wantToolCall: api.ToolCall{
 				Function: api.ToolCallFunction{
@@ -310,7 +292,6 @@ func TestQwen3VLThinkingToolParser(t *testing.T) {
 		},
 		{
 			name:        "angle brackets in parameter values",
-			tools:       []api.Tool{},
 			rawToolCall: `{"name": "exec", "arguments": {"command": "ls && echo \"a > b and a < b\""}}`,
 			wantToolCall: api.ToolCall{
 				Function: api.ToolCallFunction{
@@ -323,7 +304,6 @@ func TestQwen3VLThinkingToolParser(t *testing.T) {
 		},
 		{
 			name:        "unicode in function names and parameters",
-			tools:       []api.Tool{},
 			rawToolCall: `{"name": "获取天气", "arguments": {"城市": "北京", "message": "Hello! 你好! 🌟 مرحبا"}}`,
 			wantToolCall: api.ToolCall{
 				Function: api.ToolCallFunction{
@@ -338,7 +318,7 @@ func TestQwen3VLThinkingToolParser(t *testing.T) {
 	}
 
 	for i, step := range steps {
-		gotToolCall, err := parseJSONToolCall(qwenEventRawToolCall{raw: step.rawToolCall}, step.tools)
+		gotToolCall, err := parseJSONToolCall(qwenEventRawToolCall{raw: step.rawToolCall})
 		if err != nil {
 			t.Errorf("step %d (%s): %v", i, step.name, err)
 		}
@@ -405,7 +385,6 @@ func TestQwen3VLThinkingParserWithThinkingPrefill(t *testing.T) {
 	cases := []struct {
 		desc  string
 		steps []step
-		only  bool
 	}{
 		{
 			desc: "thinking prefill",
@@ -468,7 +447,6 @@ func TestQwen3VLThinkingParserWithNonThinkingPrefill(t *testing.T) {
 	cases := []struct {
 		desc  string
 		steps []step
-		only  bool
 	}{
 		{
 			desc: "thinking prefill",
@@ -559,7 +537,6 @@ func TestQwen3VLThinkingWhitespaceHandling(t *testing.T) {
 	cases := []struct {
 		desc  string
 		steps []step
-		only  bool
 	}{
 		{
 			desc: "whitespace after thinking tag is trimmed",
@@ -739,18 +716,7 @@ func TestQwen3VLThinkingWhitespaceHandling(t *testing.T) {
 		},
 	}
 
-	anyOnlies := false
 	for _, tc := range cases {
-		if tc.only {
-			anyOnlies = true
-		}
-	}
-
-	for _, tc := range cases {
-		if anyOnlies && !tc.only {
-			continue
-		}
-
 		t.Run(tc.desc, func(t *testing.T) {
 			parser := Qwen3VLParser{hasThinkingSupport: true}
 			parser.Init([]api.Tool{}, nil, nil)
@@ -780,7 +746,6 @@ func TestQwen3VLToolCallWhitespaceHandling(t *testing.T) {
 	cases := []struct {
 		desc       string
 		steps      []step
-		only       bool
 		prefillMsg *api.Message // allows starting in content mode instead of thinking mode
 	}{
 		{
@@ -848,18 +813,7 @@ func TestQwen3VLToolCallWhitespaceHandling(t *testing.T) {
 		},
 	}
 
-	anyOnlies := false
 	for _, tc := range cases {
-		if tc.only {
-			anyOnlies = true
-		}
-	}
-
-	for _, tc := range cases {
-		if anyOnlies && !tc.only {
-			continue
-		}
-
 		t.Run(tc.desc, func(t *testing.T) {
 			parser := Qwen3VLParser{hasThinkingSupport: true}
 			parser.Init([]api.Tool{}, tc.prefillMsg, nil)
