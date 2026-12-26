@@ -50,6 +50,7 @@ type liveResponse struct {
 	verifying        bool
 	status, output   string
 	running          *chatEntry // the step in progress
+	busy             bool       // a step took a while, until the model is asked again
 	thinking, answer string
 	printed          int       // how much of answer is in the scrollback
 	began, heard     time.Time // when answer started and last grew
@@ -155,13 +156,12 @@ func (l *liveResponse) steps() []chatEntry {
 	return append(slices.Clone(l.explored), running)
 }
 
-// answering reports whether words of an answer are on screen.
-func (l *liveResponse) answering() bool { return l.speaking || l.printed > 0 }
-
-// talking reports whether an answer is under way. A short remark between steps
-// isn't one, and neither is a pause.
-func (l *liveResponse) talking() bool {
-	return l.answering() && l.heard.Sub(l.began) > time.Second/2 && time.Since(l.heard) < time.Second
+// quiet reports whether nothing on screen shows progress: the model is reading
+// or thinking. An answer or a command under way speaks for itself, but a short
+// remark or a quick step would only make the status line blink.
+func (l *liveResponse) quiet() bool {
+	answering := (l.speaking || l.printed > 0) && l.heard.Sub(l.began) > time.Second/2 && time.Since(l.heard) < time.Second
+	return !answering && !l.busy
 }
 
 func (m *transcript) reflow(s State, l layout) tea.Cmd {

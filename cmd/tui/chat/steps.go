@@ -75,7 +75,7 @@ func stepLine(e chatEntry, width int, withCommand bool) string {
 		after = " " + bad.Render("failed")
 	}
 	took := ""
-	if e.took >= stepTimeAfter {
+	if e.took >= stepTimeAfter || e.status == agent.ToolStatusRunning && e.took >= time.Second {
 		took = gray.Render("   " + tookText(e.took))
 	}
 	room := width - lipgloss.Width(after) - lipgloss.Width(took)
