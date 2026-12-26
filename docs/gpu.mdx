@@ -127,6 +127,57 @@ You can see the list of devices with `rocminfo`. If you want to ignore the GPUs
 and force CPU usage, use an invalid GPU ID (e.g., "-1"). When available, use the
 `Uuid` to uniquely identify the device instead of numeric value.
 
+On Linux, run `rocminfo` on the host before setting a visibility filter. Look
+for the `Uuid` and `Marketing Name` within the same GPU agent block:
+
+```sh
+env -u ROCR_VISIBLE_DEVICES rocminfo | grep -E '^[[:space:]]*Agent[[:space:]]+[[:digit:]]+[[:space:]]*$|^[[:space:]]*(Uuid|Marketing Name|Device Type):'
+```
+
+If `rocminfo` is not on your PATH, use its full path (often
+`/opt/rocm/bin/rocminfo`).
+
+Example output:
+
+```text
+Agent 1
+  Device Type:              CPU
+  Uuid:                    CPU-XX
+  Marketing Name:          AMD Ryzen 9 7950X
+Agent 2
+  Device Type:              GPU
+  Uuid:                    GPU-0123456789abcdef
+  Marketing Name:          AMD Radeon RX 7900 XTX
+Agent 3
+  Device Type:              GPU
+  Uuid:                    GPU-fedcba9876543210
+  Marketing Name:          AMD Radeon RX 7800 XT
+```
+
+Copy the `GPU-...` UUID for each GPU you want to use. Ignore CPU agents and
+don't match by GPU name alone: two identical cards can share a name. If a
+field is missing, inspect the full output for that agent. If there is no unique
+UUID (for example, `GPU-XX`), use a known zero-based index from the ROCm runtime
+running Ollama. The `Agent` numbers above also include CPUs and aren't GPU
+indices. If you're unsure of the index, verify that Ollama reports the intended
+GPU before using it with this setting.
+
+```sh
+ROCR_VISIBLE_DEVICES=GPU-0123456789abcdef,GPU-fedcba9876543210 ollama serve
+```
+
+Set the variable on the **server**, not on the client. For
+[Docker](/docker#amd-gpu), pass it with
+`-e ROCR_VISIBLE_DEVICES=GPU-0123456789abcdef`. For systemd, follow
+[the server environment setup](/faq#setting-environment-variables-on-linux).
+Restart the server and check its startup logs to confirm which GPU IDs Ollama
+reports.
+
+`ROCR_VISIBLE_DEVICES` filters ROCm devices on Linux. On Windows, set
+`HIP_VISIBLE_DEVICES` with numeric GPU indices instead. If the Vulkan backend is
+also available, [configure Vulkan separately](#vulkan-gpu-support) or set
+`OLLAMA_VULKAN=0` to disable Vulkan without changing ROCm visibility.
+
 ### Container Permission
 
 In some Linux distributions, SELinux can prevent containers from
