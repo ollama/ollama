@@ -68,9 +68,10 @@ func (e testError) Error() string {
 
 func TestClientStream(t *testing.T) {
 	testCases := []struct {
-		name      string
-		responses []any
-		wantErr   string
+		name       string
+		responses  []any
+		wantErr    string
+		wantStatus int
 	}{
 		{
 			name: "immediate error response",
@@ -103,6 +104,12 @@ func TestClientStream(t *testing.T) {
 				},
 			},
 			wantErr: "500",
+		},
+		{
+			name:       "mid-stream error with status",
+			responses:  []any{map[string]any{"error": "mid-stream error", "status_code": 503}},
+			wantErr:    "mid-stream error",
+			wantStatus: http.StatusServiceUnavailable,
 		},
 		{
 			name: "successful stream completion",
@@ -186,6 +193,10 @@ func TestClientStream(t *testing.T) {
 				}
 				if !strings.Contains(err.Error(), tc.wantErr) {
 					t.Errorf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				var statusErr StatusError
+				if tc.wantStatus != 0 && (!errors.As(err, &statusErr) || statusErr.StatusCode != tc.wantStatus) {
+					t.Errorf("got error %#v, want status %d", err, tc.wantStatus)
 				}
 				return
 			}

@@ -333,6 +333,16 @@ func (r *run) runModelStep(ctx context.Context) error {
 			return nil
 		case errors.As(err, &statusErr) && isToolCallParseError(statusErr) && r.consecutiveModelErrors < 2:
 			r.consecutiveModelErrors++
+			if len(pendingToolCalls) > 0 {
+				// Valid calls streamed before the malformed one did not run.
+				r.messages = append(r.messages, assistant)
+				skipped, skipErr := r.session.skipToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls, "Tool execution skipped because the response contained an invalid tool call.")
+				if skipErr != nil {
+					r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
+					return skipErr
+				}
+				r.messages = append(r.messages, skipped...)
+			}
 			r.messages = append(r.messages, api.Message{
 				Role:    "user",
 				Content: fmt.Sprintf("Your previous response caused an error: %s\n\nPlease try again with a valid response.", statusErr.ErrorMessage),

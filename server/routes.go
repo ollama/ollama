@@ -467,6 +467,12 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			}
 			var apiError api.StatusError
 			if errors.As(err, &apiError) {
+				if c.Writer.Written() {
+					if err := writeStreamError(c.Writer, apiError.StatusCode, apiError.ErrorMessage); err != nil {
+						slog.Error("failed to write remote stream error", "error", err)
+					}
+					return
+				}
 				c.JSON(apiError.StatusCode, apiError)
 				return
 			}
@@ -2685,6 +2691,11 @@ func waitForStream(c *gin.Context, ch chan any) {
 	c.JSON(http.StatusOK, latest)
 }
 
+// writeStreamError reports an error after the response has started.
+func writeStreamError(w io.Writer, status int, message string) error {
+	return json.NewEncoder(w).Encode(gin.H{"error": message, "status_code": status})
+}
+
 func streamResponse(c *gin.Context, ch chan any) {
 	c.Header("Content-Type", "application/x-ndjson")
 	c.Stream(func(w io.Writer) bool {
@@ -2712,7 +2723,7 @@ func streamResponse(c *gin.Context, ch chan any) {
 					c.Header("Content-Type", "application/json")
 					c.JSON(status, gin.H{"error": e})
 				} else {
-					if err := json.NewEncoder(c.Writer).Encode(gin.H{"error": e}); err != nil {
+					if err := writeStreamError(c.Writer, status, e); err != nil {
 						slog.Error("streamResponse failed to encode json error", "error", err)
 					}
 				}
@@ -3275,6 +3286,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			}
 			var apiError api.StatusError
 			if errors.As(err, &apiError) {
+				if c.Writer.Written() {
+					if err := writeStreamError(c.Writer, apiError.StatusCode, apiError.ErrorMessage); err != nil {
+						slog.Error("failed to write remote stream error", "error", err)
+					}
+					return
+				}
 				c.JSON(apiError.StatusCode, apiError)
 				return
 			}

@@ -147,3 +147,26 @@ func TestRunNudgesModelOnToolCallParseError(t *testing.T) {
 		t.Fatalf("history = %d messages, want prompt + correction + answer", len(result.Messages))
 	}
 }
+
+func TestRunSkipsValidCallsBeforeMalformedOne(t *testing.T) {
+	result, _, sink, err := runScripted(t,
+		scriptedStep{
+			responses: []api.ChatResponse{{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "1", Function: api.ToolCallFunction{Name: "read"}}}}}},
+			err:       api.StatusError{StatusCode: 500, ErrorMessage: "expected '{' in tool call"},
+		},
+		okStep,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := countEvents(sink.events, EventToolFinished); got != 1 {
+		t.Errorf("tool_finished events = %d, want 1", got)
+	}
+	var roles []string
+	for _, msg := range result.Messages {
+		roles = append(roles, msg.Role)
+	}
+	if got := strings.Join(roles, " "); got != "user assistant tool user assistant" {
+		t.Errorf("history = %s", got)
+	}
+}

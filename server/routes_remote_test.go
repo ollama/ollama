@@ -32,7 +32,7 @@ func TestRemoteChatAnthropicStreamError(t *testing.T) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		fmt.Fprintln(w, `{"model":"test","message":{"role":"assistant","content":"Hel"},"done":false}`)
 		w.(http.Flusher).Flush()
-		fmt.Fprintln(w, `{"error":"model runner has unexpectedly stopped"}`)
+		fmt.Fprintln(w, `{"error":"model runner has unexpectedly stopped","status_code":500}`)
 	}))
 	defer upstream.Close()
 

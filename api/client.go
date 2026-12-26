@@ -226,8 +226,9 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	})
 	for scanner.Scan() {
 		var errorResponse struct {
-			Error     string `json:"error,omitempty"`
-			SigninURL string `json:"signin_url,omitempty"`
+			Error      string `json:"error,omitempty"`
+			StatusCode int    `json:"status_code,omitempty"`
+			SigninURL  string `json:"signin_url,omitempty"`
 		}
 
 		bts := scanner.Bytes()
@@ -267,6 +268,10 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 		}
 
 		if errorResponse.Error != "" {
+			// Older servers don't send a status with streamed errors.
+			if errorResponse.StatusCode >= http.StatusBadRequest {
+				return StatusError{StatusCode: errorResponse.StatusCode, ErrorMessage: errorResponse.Error}
+			}
 			return errors.New(errorResponse.Error)
 		}
 

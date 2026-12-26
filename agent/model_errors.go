@@ -25,7 +25,11 @@ func isToolCallParseError(err api.StatusError) bool {
 		strings.Contains(msg, "deepseek v4.1 parameter ") {
 		return true
 	}
-	return strings.Contains(msg, "tool call") && (strings.Contains(msg, "pars") || strings.Contains(msg, "invalid"))
+	if strings.Contains(msg, "expected 'call:' prefix") {
+		return true
+	}
+	return (strings.Contains(msg, "tool call") || strings.Contains(msg, "call to tool")) &&
+		(strings.Contains(msg, "pars") || strings.Contains(msg, "invalid") || strings.Contains(msg, "expected '"))
 }
 
 func isTransientModelError(err error) bool {
