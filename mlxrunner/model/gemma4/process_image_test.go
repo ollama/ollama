@@ -2,8 +2,11 @@ package gemma4
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/png"
+	"strings"
 	"testing"
 )
 
@@ -46,5 +49,22 @@ func TestProcessImageHonorsDeclaredBudget(t *testing.T) {
 	}
 	if dyn.NumSoftTokens != 1089 {
 		t.Errorf("budget 0 (dynamic): soft tokens = %d, want 1089 (largest covering grid)", dyn.NumSoftTokens)
+	}
+}
+
+func TestProcessImageRejectsOversizedImageBeforeDecoding(t *testing.T) {
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:], 20000)
+	binary.BigEndian.PutUint32(ihdr[4:], 20000)
+	ihdr[8], ihdr[9] = 8, 6
+	chunk := append([]byte("IHDR"), ihdr[:]...)
+	data := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d")
+	data = append(data, chunk...)
+	data = binary.BigEndian.AppendUint32(data, crc32.ChecksumIEEE(chunk))
+
+	cfg := &VisionConfig{ModelType: "gemma4_vision", PatchSize: 2, PoolingKernelSize: 1}
+	cfg.positionEmbeddingSize = 10240
+	if _, _, _, err := ProcessImage(data, cfg, 0); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("ProcessImage err = %v; want the pixel-limit error", err)
 	}
 }

@@ -1,8 +1,7 @@
 package model
 
 import (
-	// Every model's PrepareMedia decodes through image.Decode; the decoder
-	// set is registered once here so all models accept the same formats.
+	// Image formats DecodeImage accepts, shared by every model.
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"

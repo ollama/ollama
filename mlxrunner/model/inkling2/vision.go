@@ -1,7 +1,6 @@
 package inkling2
 
 import (
-	"bytes"
 	"fmt"
 	"image"
 	"image/color"
@@ -90,12 +89,9 @@ func (m *targetModel) PrepareMedia(segments []model.Segment) (*model.PreparedReq
 			}
 			return nil, fmt.Errorf("Inkling2 does not support %s inputs", segment.Kind)
 		}
-		info, _, err := image.DecodeConfig(bytes.NewReader(segment.Data))
+		info, err := model.DecodeImageConfig(segment.Data)
 		if err != nil {
-			return nil, fmt.Errorf("read Inkling2 image dimensions: %w", err)
-		}
-		if info.Width <= 0 || info.Height <= 0 {
-			return nil, fmt.Errorf("invalid Inkling2 image dimensions %d × %d", info.Width, info.Height)
+			return nil, fmt.Errorf("Inkling2: %w", err)
 		}
 		grid := imageGrid{rows: (info.Height-1)/side + 1, cols: (info.Width-1)/side + 1}
 		if grid.rows > remaining/grid.cols {
@@ -107,9 +103,9 @@ func (m *targetModel) PrepareMedia(segments []model.Segment) (*model.PreparedReq
 		}
 		tokens := grid.rows * grid.cols
 		remaining -= tokens
-		img, _, err := image.Decode(bytes.NewReader(segment.Data))
+		img, err := model.DecodeImage(segment.Data)
 		if err != nil {
-			return nil, fmt.Errorf("decode Inkling2 image: %w", err)
+			return nil, fmt.Errorf("Inkling2: %w", err)
 		}
 		if bounds := img.Bounds(); bounds.Dx() != info.Width || bounds.Dy() != info.Height {
 			return nil, fmt.Errorf("Inkling2 image dimensions changed during decoding")
