@@ -222,7 +222,8 @@ func (m *chatModel) start(in Input) tea.Cmd {
 	if !work.Opens {
 		m.transcript.live.status = "Working…"
 	}
-	m.transcript.tally, m.transcript.sent, m.transcript.reach = tally{}, 0, 0
+	m.transcript.tally.start()
+	m.transcript.sent, m.transcript.reach = 0, 0
 	m.turn = startTurn(m.ctx, m.exec, in)
 	if before != nil {
 		return tea.Batch(m.turn.tick(), tea.Sequence(before, m.turn.wait()))
@@ -279,7 +280,8 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a := &modelActivity{started: time.Now()}
 		m.transcript.live.activity = a
-		m.transcript.tally.asked = time.Now()
+		budget := agent.NewPromptBudget(0, 0, "", v.Tools, string(v.Format))
+		m.transcript.tally.ask(v.Model, max(0, budget.Estimate(v.Messages)-m.transcript.tokens))
 		m.transcript.live.busy = false
 		m.transcript.live.status = "Working…"
 		if m.transcript.live.verifying {
