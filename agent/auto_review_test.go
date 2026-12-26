@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/model/parsers"
@@ -634,7 +635,7 @@ func TestEffectiveModeTracksReviewerAvailability(t *testing.T) {
 }
 
 func TestAutoReviewerReviewPopulatesDecision(t *testing.T) {
-	client := &fakeClient{responses: [][]api.ChatResponse{
+	client := &fakeClient{delay: 20 * time.Millisecond, responses: [][]api.ChatResponse{
 		{decisionResponse("deny", "high", "the command deletes user files")},
 	}}
 	reviewer := &AutoReviewer{Client: client, Model: "grader-model"}

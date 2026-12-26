@@ -31,6 +31,9 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   tuning from upstream #34153 at head size 64 on RDNA2 cards with AMD's Windows
   driver, where it more than halves prompt speed. Remove it once upstream fixes
   this.
+- `003-draft-compute-logs.patch` - prefixes the draft context's compute buffer
+  logs with `draft_` so Ollama can track which pool grows after model load.
+  Remove it once upstream identifies the context in these messages.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under
@@ -131,6 +134,9 @@ git diff -- \
 git diff -- \
     ggml/src/ggml-vulkan/ggml-vulkan.cpp \
     > /path/to/ollama/llama/compat/002-vulkan-rdna2-flash-attn.patch
+git diff -- \
+    src/llama-context.cpp \
+    > /path/to/ollama/llama/compat/003-draft-compute-logs.patch
 ```
 
 ## Implementation Notes

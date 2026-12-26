@@ -27,15 +27,6 @@ func captureAnthropicRequest(capturedRequest any) gin.HandlerFunc {
 	}
 }
 
-// testProps creates ToolPropertiesMap from a map (convenience function for tests)
-func testProps(m map[string]api.ToolProperty) *api.ToolPropertiesMap {
-	props := api.NewToolPropertiesMap()
-	for k, v := range m {
-		props.Set(k, v)
-	}
-	return props
-}
-
 func TestAnthropicMessagesMiddleware(t *testing.T) {
 	type testCase struct {
 		name string
@@ -167,7 +158,7 @@ func TestAnthropicMessagesMiddleware(t *testing.T) {
 							Parameters: api.ToolFunctionParameters{
 								Type:     "object",
 								Required: []string{"location"},
-								Properties: testProps(map[string]api.ToolProperty{
+								Properties: testPropsMap(map[string]api.ToolProperty{
 									"location": {Type: api.PropertyType{"string"}},
 								}),
 							},

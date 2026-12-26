@@ -18,6 +18,17 @@ import (
 
 func TestAnthropicWebSearchThinking(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+	t.Setenv("OLLAMA_NO_CLOUD", "")
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
+
+	const tmpl = `{{ if .Tools }}{{ .Tools }}{{ end }}
+{{ range .Messages }}{{ .Role }}: {{ .Content }}
+{{ range .ToolCalls }}{"name":"{{ .Function.Name }}","arguments":{{ .Function.Arguments }}}{{ end }}
+{{ end }}`
+	createMinimalGGUFModel(t, &Server{}, "plain-model", nil, tmpl, nil)
+	createMinimalGGUFModel(t, &Server{}, "thinking-model", nil, tmpl, map[string]any{"capabilities": []any{"thinking"}})
 	for _, tt := range []struct {
 		name, fields string
 		thinking     bool
@@ -34,10 +45,6 @@ func TestAnthropicWebSearchThinking(t *testing.T) {
 	} {
 		for _, streaming := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tt.name, streaming), func(t *testing.T) {
-				setTestHome(t, t.TempDir())
-				t.Setenv("OLLAMA_NO_CLOUD", "")
-				t.Setenv("OLLAMA_MODELS", t.TempDir())
-				t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
 				var completions, searches atomic.Int32
 				mock := mockRunner{CompletionFn: func(_ context.Context, req llm.CompletionRequest, yield func(llm.CompletionResponse)) error {
 					content := "answer"
@@ -50,14 +57,10 @@ func TestAnthropicWebSearchThinking(t *testing.T) {
 					return nil
 				}}
 				s := newServerWithMockRunner(t, &mock)
-				var info map[string]any
+				name := "plain-model"
 				if tt.thinking {
-					info = map[string]any{"capabilities": []any{"thinking"}}
+					name = "thinking-model"
 				}
-				createMinimalGGUFModel(t, s, "test-model", nil, `{{ if .Tools }}{{ .Tools }}{{ end }}
-{{ range .Messages }}{{ .Role }}: {{ .Content }}
-{{ range .ToolCalls }}{"name":"{{ .Function.Name }}","arguments":{{ .Function.Arguments }}}{{ end }}
-{{ end }}`, info)
 				var followUp api.ChatRequest
 				router := gin.New()
 				router.POST("/v1/messages", middleware.AnthropicMessagesMiddleware(lookupThinking), func(c *gin.Context) {
@@ -80,7 +83,7 @@ func TestAnthropicWebSearchThinking(t *testing.T) {
 				anthropic.WebSearchEndpoint = backend.URL + "/web_search"
 				t.Cleanup(func() { anthropic.WebSearchEndpoint = originalEndpoint })
 
-				body := fmt.Sprintf(`{"model":"test-model","messages":[{"role":"user","content":"search test"}],"max_tokens":2048,"tools":[{"type":"web_search_20250305","name":"web_search"}],"stream":%t%s}`, streaming, tt.fields)
+				body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"search test"}],"max_tokens":2048,"tools":[{"type":"web_search_20250305","name":"web_search"}],"stream":%t%s}`, name, streaming, tt.fields)
 				w := NewRecorder()
 				router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
 				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "answer") || strings.Contains(w.Body.String(), "error") {

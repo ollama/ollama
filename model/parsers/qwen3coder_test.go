@@ -24,7 +24,6 @@ func TestQwenParserStreaming(t *testing.T) {
 	cases := []struct {
 		desc  string
 		steps []step
-		only  bool
 	}{
 		{
 			desc: "simple message streamed word by word",
@@ -345,18 +344,7 @@ func TestQwenParserStreaming(t *testing.T) {
 		},
 	}
 
-	anyOnlies := false
 	for _, tc := range cases {
-		if tc.only {
-			anyOnlies = true
-		}
-	}
-
-	for _, tc := range cases {
-		if anyOnlies && !tc.only {
-			continue
-		}
-
 		t.Run(tc.desc, func(t *testing.T) {
 			parser := Qwen3CoderParser{}
 

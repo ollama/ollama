@@ -180,7 +180,7 @@ func TestShellLogPartialAndComplete(t *testing.T) {
 		t.Fatalf("complete stream confused with partial log: %s", complete.notice())
 	}
 	// Keep the replay byte-for-byte even with PowerShell's default text conversion.
-	command := shellTestCommand(`cat "`+first.path+`"`, `[Console]::Out.Write([IO.File]::ReadAllText("`+first.path+`"))`)
+	command := shellTestCommand(`cat "`+first.path+`"`, `[Console]::Out.Write((New-Object IO.StreamReader([IO.File]::Open("`+first.path+`", "Open", "Read", "ReadWrite"))).ReadToEnd())`)
 	replay, err := (&Bash{Outputs: &outputs}).Execute(t.Context(), agent.ToolContext{OutputLimit: 1}, map[string]any{"command": command})
 	if err != nil || !strings.Contains(replay.Content, "3 lines, 8 bytes saved to "+first.path) || strings.Contains(replay.Content, "cut") {
 		t.Fatalf("replay of capped log: %q, %v", replay.Content, err)

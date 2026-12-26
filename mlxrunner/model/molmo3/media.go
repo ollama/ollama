@@ -60,7 +60,7 @@ func (m *Model) PrepareMedia(segments []model.Segment) (*model.PreparedRequest, 
 			if err := validateImageDimensions(metadata.Width, metadata.Height); err != nil {
 				return nil, err
 			}
-			count, err := modelmolmo3.ImageTokenCount(segment.Data, DefaultMaxCrops)
+			count, err := modelmolmo3.ImageTokenCount(segment.Data, modelmolmo3.DefaultMaxCrops)
 			if err != nil {
 				return nil, err
 			}
@@ -80,7 +80,7 @@ func (m *Model) PrepareMedia(segments []model.Segment) (*model.PreparedRequest, 
 		case "":
 			prepared.Tokens = append(prepared.Tokens, segment.Tokens...)
 		case "image":
-			processed, err := modelmolmo3.ProcessImageBytes(segment.Data, DefaultMaxCrops)
+			processed, err := modelmolmo3.ProcessImageBytes(segment.Data, modelmolmo3.DefaultMaxCrops)
 			if err != nil {
 				return nil, err
 			}
@@ -112,7 +112,7 @@ func (m *Model) PrepareMedia(segments []model.Segment) (*model.PreparedRequest, 
 	return prepared, nil
 }
 
-func (m *Model) expandImage(processed *ImageProcessorResult) ([]int32, imageForwardState) {
+func (m *Model) expandImage(processed *modelmolmo3.ImageProcessorResult) ([]int32, imageForwardState) {
 	var tokens []int32
 	state := imageForwardState{originalWidth: processed.OriginalWidth, originalHeight: processed.OriginalHeight, mapping: processed.Mapping, mappingShape: processed.MappingShape, numGlobalTokens: processed.NumGlobalTokens}
 	lowTokens := processed.NumGlobalTokens

@@ -1,6 +1,7 @@
 package mlxrunner
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -126,6 +127,7 @@ func TestClientCloseHelper(t *testing.T) {
 	if len(args) != 1 {
 		return
 	}
+	fmt.Println("ready")
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	if args[0] == "stuck" {
 		// Model a native operation which does not return after shutdown.
@@ -143,6 +145,10 @@ func TestClientClose(t *testing.T) {
 				t.Cleanup(func() { runnerShutdownTimeout = timeout })
 			}
 			cmd := exec.Command(os.Args[0], "-test.run=^TestClientCloseHelper$", "--", mode)
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
 				t.Fatal(err)
@@ -150,6 +156,13 @@ func TestClientClose(t *testing.T) {
 			defer stdin.Close()
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
+			}
+			// Native library initialization can outlast the shutdown timeout
+			// on a busy runner. Start the close test once the helper is ready.
+			if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || line != "ready\n" {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatalf("helper startup: %q, %v", line, err)
 			}
 			c := &Client{cmd: cmd, stdin: stdin, done: make(chan struct{})}
 			go func() { c.doneErr = cmd.Wait(); close(c.done) }()

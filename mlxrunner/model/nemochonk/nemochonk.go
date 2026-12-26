@@ -45,8 +45,6 @@ type Model struct {
 // Block is one decoder block: a mixer and an optional feed-forward, each
 // reading from and writing to the wide residual streams.
 type Block struct {
-	Spec BlockSpec
-
 	MixerNorm *nn.RMSNorm
 	MixerConn *wideConnection
 	GDP       *gatedDeltaProduct

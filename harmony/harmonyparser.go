@@ -343,21 +343,10 @@ func (h *HarmonyMessageHandler) AddContent(content string, toolParser *HarmonyTo
 }
 
 func (h *HarmonyMessageHandler) CreateToolParser() *HarmonyToolCallAccumulator {
-	return &HarmonyToolCallAccumulator{
-		state:           harmonyToolCallState_Normal,
-		currentToolName: nil,
-	}
+	return &HarmonyToolCallAccumulator{}
 }
 
-type harmonyToolCallState int
-
-const (
-	harmonyToolCallState_Normal harmonyToolCallState = iota
-	harmonyToolCallState_ToolCalling
-)
-
 type HarmonyToolCallAccumulator struct {
-	state           harmonyToolCallState
 	acc             strings.Builder
 	currentToolName *string
 }
@@ -372,7 +361,6 @@ func (a *HarmonyToolCallAccumulator) Add(content string) {
 
 func (a *HarmonyToolCallAccumulator) Drain() (*string, string) {
 	str := a.acc.String()
-	a.state = harmonyToolCallState_Normal
 	a.acc.Reset()
 	return a.currentToolName, str
 }

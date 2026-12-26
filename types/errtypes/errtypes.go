@@ -2,15 +2,12 @@
 package errtypes
 
 import (
-	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/ollama/ollama/api"
 )
 
 const (
-	UnknownOllamaKeyErrMsg = "unknown ollama key"
 	InvalidModelNameErrMsg = "invalid model name"
 )
 
@@ -29,13 +26,4 @@ func (e PromptTooLongError) Valid() bool {
 
 func (e PromptTooLongError) Unwrap() error {
 	return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: e.Error()}
-}
-
-// TODO: This should have a structured response from the API
-type UnknownOllamaKey struct {
-	Key string
-}
-
-func (e *UnknownOllamaKey) Error() string {
-	return fmt.Sprintf("unauthorized: %s %q", UnknownOllamaKeyErrMsg, strings.TrimSpace(e.Key))
 }

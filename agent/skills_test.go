@@ -3,6 +3,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -105,7 +106,11 @@ func TestLoadDefaultSkillsContinuesAfterBadRoot(t *testing.T) {
 	writeCatalogSkill(t, filepath.Join(project, ".ollama", "skills"), "release-notes", "project instructions")
 
 	badRoot := filepath.Join(t.TempDir(), "not-a-directory")
-	if err := os.WriteFile(badRoot, []byte("not a directory"), 0o644); err != nil {
+	if runtime.GOOS == "windows" {
+		// ReadDir reports a regular file as missing on Windows. Use an
+		// invalid directory name to exercise the same read-error path.
+		badRoot += "|"
+	} else if err := os.WriteFile(badRoot, []byte("not a directory"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(SkillsDirEnv, badRoot)
