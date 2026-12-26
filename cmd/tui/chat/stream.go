@@ -406,6 +406,8 @@ func (m *transcript) visibleLines(width, available int, now *chatEntry) []string
 		lines = groupRows(steps, width-gutter, m.show, true)
 		if m.show.output {
 			lines = append(lines, m.outputTail(width-gutter)...)
+		} else if n := len(lines) - 1; n > 0 && lines[n-1] != "" && steps[len(steps)-1].role != "thinking" {
+			lines = slices.Insert(lines, n, "") // The latest step stands apart, so nothing moves as it changes.
 		}
 	case now != nil:
 		lines = append(slices.Clone(lines), "", stepLine(*now, width-gutter, true))

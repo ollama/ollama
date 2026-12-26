@@ -144,15 +144,15 @@ func TestWaitingIsAStep(t *testing.T) {
 		args := map[string]any{"command": "go test ./" + id}
 		emit(&agent.ToolStarted{ToolCallID: id, ToolName: "bash", Args: args})
 		if id == "b" {
-			see("a command", "Ran go test ./a\nRunning go test ./b")
+			see("a command", "Ran go test ./a\n\nRunning go test ./b")
 		}
 		emit(&agent.ToolFinished{ToolCallID: id, ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: args})
 		m.Update(api.ChatRequest{})
 		if id == "b" {
-			see("after it", "Ran go test ./a\nRan go test ./b\nThinking.")
+			see("after it", "Ran go test ./a\nRan go test ./b\n\nThinking.")
 		}
 	}
-	see("many steps", "Ran 2 commands\nRan go test ./c\nRan go test ./d\nThinking.")
+	see("many steps", "Ran 2 commands\nRan go test ./c\nRan go test ./d\n\nThinking.")
 	emit(&agent.MessageDelta{Content: "Hello"})
 	see("words", "Hello")
 	wait(2 * time.Second)
