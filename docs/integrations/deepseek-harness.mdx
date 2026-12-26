@@ -31,7 +31,7 @@ Web search is enabled automatically. It requires access to Ollama's cloud and a 
 
 ## Configuration
 
-Ollama stores its settings in `~/.ollama/launch/dsh/settings.yaml`. These settings load last and set the model, provider, and web search connection. Repeated launches preserve other settings in this file. Ollama does not change `~/.dsh/settings.yaml`, profiles, sessions, or credentials.
+Ollama stores its patch configuration in `~/.ollama/launch/dsh/ollama.cordis.yml`. This patch loads last and sets the model, provider, and web search connection. Repeated launches preserve other entries and settings in this file. Ollama does not change `~/.dsh`, profiles, sessions, or credentials.
 
 Launch rejects additional `--patch` arguments. Pass other Harness arguments after `--`:
 
