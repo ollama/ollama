@@ -25,7 +25,7 @@ const (
 // stands on its own, and so does a step the person refused.
 func (e chatEntry) folds() bool {
 	return e.role == "tool" && e.detail != "edit" && e.detail != "write" &&
-		(e.status == agent.ToolStatusDone || e.status == agent.ToolStatusFailed)
+		(e.status == agent.ToolStatusDone || e.status == agent.ToolStatusFailed || e.status == agent.ToolStatusRunning)
 }
 
 var (
@@ -56,15 +56,19 @@ func shellStep(args map[string]any, dir string) (words, command string) {
 // the rest in gray.
 func stepLine(e chatEntry, width int, withCommand bool) string {
 	var line, command string
+	verb := toolVerb(e.detail).past
+	if e.status == agent.ToolStatusRunning {
+		verb = toolVerb(e.detail).now
+	}
 	if isShellToolName(e.detail) {
 		var words string
 		if words, command = shellStep(e.args, e.dir); words != "" {
 			line = words
 		} else {
-			line, command = gray.Render(toolVerb(e.detail).past)+" "+command, ""
+			line, command = gray.Render(verb)+" "+command, ""
 		}
 	} else {
-		line = gray.Render(toolVerb(e.detail).past) + " " + toolTarget(e.detail, e.args)
+		line = gray.Render(verb) + " " + toolTarget(e.detail, e.args)
 	}
 	after := ""
 	if e.status == agent.ToolStatusFailed {
@@ -179,7 +183,11 @@ func groupRows(steps []chatEntry, width int, show showing, live bool) []string {
 			}
 			add(lines)
 		default:
-			lines := []string{workLine(group, width)}
+			done := group
+			if group[len(group)-1].status == agent.ToolStatusRunning {
+				done = group[:len(group)-1]
+			}
+			lines := []string{workLine(done, width)}
 			if live && last {
 				for _, step := range group[len(group)-stepRowsShown:] {
 					lines = append(lines, "  "+stepLine(step, width-2, true))
@@ -191,6 +199,9 @@ func groupRows(steps []chatEntry, width int, show showing, live bool) []string {
 	}
 	for _, step := range steps {
 		if step.role != "thinking" {
+			if !step.folds() {
+				flush(false)
+			}
 			group = append(group, step)
 		} else if show.thinking {
 			flush(false)

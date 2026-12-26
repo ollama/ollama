@@ -50,7 +50,7 @@ func (m *chatModel) view() string {
 	var lines []string
 	switch {
 	case approving:
-		lines := hang(groupRows(m.transcript.live.explored, l.width-gutter, m.transcript.show, true))
+		lines := hang(groupRows(m.transcript.live.steps(), l.width-gutter, m.transcript.show, true))
 		card := m.overlay.approval.lines(l.width, l.height-1)
 		if len(lines) > 0 && len(lines)+1+len(card) < l.height {
 			card = append(append(lines, ""), card...)
@@ -64,12 +64,8 @@ func (m *chatModel) view() string {
 		if len(lines) > 0 && len(lines) < page && lines[len(lines)-1] != "" {
 			lines = append(lines, "")
 		}
+		lines = append(lines, m.transcript.steady(len(lines)+len(controls), page-len(lines))...)
 		lines = append(lines, controls...)
-		// When words stop for a while, the status line fits in the blank row
-		// above the prompt, so nothing moves.
-		if live := &m.transcript.live; live.answering() && !live.talking() && l.height >= 16 {
-			box[0] = hang([]string{m.statusLine(l.width - gutter)})[0]
-		}
 	}
 	lines = lines[max(0, len(lines)-available):]
 	lines = append(lines, box...)
@@ -87,9 +83,8 @@ func (m *chatModel) liveViewport(boxHeight int) (int, []string) {
 	l := m.layout
 	available := l.contentRows(boxHeight + 1)
 	controls := m.queuedRows(l.width)
-	if !m.transcript.live.answering() {
-		status := append([]string{m.statusLine(l.width - gutter)}, m.transcript.outputTail(l.width-gutter)...)
-		controls = append(append(hang(status), ""), controls...)
+	if !m.transcript.live.talking() {
+		controls = append(append(hang([]string{m.statusLine(l.width - gutter)}), ""), controls...)
 	}
 	controls = controls[max(0, len(controls)-available):]
 	return available - len(controls), controls

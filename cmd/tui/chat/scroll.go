@@ -68,7 +68,7 @@ func rowHeight(line string, width int) int {
 func (m *transcript) layOut(i int) []string {
 	b := &m.blocks[i]
 	rows := b.render(m.size.width, m.show)
-	b.oneStep = b.toggles() && len(rows) == 1
+	b.oneStep = b.step != nil && len(rows) == 1
 	b.printed = nil
 	if len(rows) == 0 {
 		return nil
@@ -87,10 +87,10 @@ func (m *transcript) layOut(i int) []string {
 	return b.paint(rows)
 }
 
-// continuesList reports whether the live view starts with a one-line step that
-// will be printed right under the last one.
+// continuesList reports whether the live view is a one-line step that will be
+// printed right under the last one.
 func (m *transcript) continuesList() bool {
-	if len(m.live.lines) > 0 || len(groupRows(m.live.explored, m.size.width-gutter, m.show, true)) != 1 {
+	if m.live.running == nil || m.live.running.detail != "write" || len(m.live.explored) > 0 || len(m.live.lines) > 0 {
 		return false
 	}
 	for i := m.done - 1; i >= 0; i-- {
@@ -99,6 +99,18 @@ func (m *transcript) continuesList() bool {
 		}
 	}
 	return false
+}
+
+// steady is the blank rows that keep the prompt from moving up when steps fold
+// or output closes. What comes next fills them.
+func (m *transcript) steady(rows, room int) []string {
+	rows += m.sent
+	if !m.continuesList() {
+		rows++
+	}
+	short := m.reach - rows
+	m.reach = max(m.reach, rows)
+	return make([]string, clamp(short, 0, max(0, room)))
 }
 
 func (m *transcript) add(b block) tea.Cmd {
@@ -133,6 +145,7 @@ func (m *transcript) print() tea.Cmd {
 	if len(rows) == 0 {
 		return nil
 	}
+	m.sent += len(rows)
 	clear := ""
 	if m.erase > 0 {
 		clear = ansi.CursorUp(m.erase) + deleteView
@@ -160,7 +173,7 @@ func (m *transcript) redraw() tea.Cmd {
 		from--
 		changed = changed || b.toggles() || m.resized
 	}
-	m.resized = false
+	m.resized, m.sent, m.reach = false, 0, 0
 	if !changed {
 		return m.print()
 	}
@@ -191,7 +204,7 @@ func (m *transcript) all(width int) []string {
 		if len(lines) == 0 {
 			continue
 		}
-		one := b.toggles() && len(lines) == 1
+		one := b.step != nil && len(lines) == 1
 		if len(rows) > 0 && !b.joins && !(one && tight) {
 			rows = append(rows, "")
 		}
@@ -319,6 +332,9 @@ func stepRows(entry chatEntry, width int, open bool) []string {
 			rows = append(rows, indentLines(styledRows(ansi.Strip(renderAnswer(entry.content, width-2, false, nil)), width-2, gray), "  ")...)
 		}
 		return rows
+	}
+	if entry.status == agent.ToolStatusRunning {
+		return []string{stepLine(entry, width, !open)}
 	}
 	v, target := toolVerb(entry.detail), toolTarget(entry.detail, entry.args)
 	shell, words := isShellToolName(entry.detail), ""

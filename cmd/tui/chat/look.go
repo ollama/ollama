@@ -405,41 +405,24 @@ func keys(width int, pairs ...string) string {
 	return bottom(gray.Render(strings.Join(out, "   ")), width)
 }
 
-// statusLine reads like the line it will become: "Running npm test" turns into
-// "Ran npm test" in the same place.
+// statusLine stays put for the whole turn: the same word in the same place, so
+// only the numbers move. Steps get rows of their own.
 func (m *chatModel) statusLine(width int) string {
-	live, elapsed := &m.transcript.live, m.turn.elapsed
-	words, target, command := gray.Render("Thinking"), "", ""
+	live, words := &m.transcript.live, "Thinking"
 	switch {
 	case m.turn.ctx.Err() != nil:
 		return gray.Render("Stopping")
 	case m.asking != nil:
 		return gray.Render("Waiting to ask you something")
-	case live.tool != nil:
-		words, target = gray.Render(toolVerb(live.tool.ToolName).now)+" ", toolTarget(live.tool.ToolName, live.tool.Args)
-		elapsed = time.Since(live.ran)
-		if isShellToolName(live.tool.ToolName) {
-			says, runs := shellStep(live.tool.Args, m.state.Dir)
-			if target = runs; says != "" {
-				words, target, command = says, "", runs
-			}
-		}
 	case strings.HasPrefix(live.status, "Retrying"):
 		return gray.Render(strings.TrimSuffix(live.status, "…"))
 	case strings.HasPrefix(live.status, "Compacting"):
-		words = gray.Render("Compacting")
+		words = "Compacting"
 	}
-	after := ""
-	if elapsed >= time.Second {
-		after = " " + tookText(elapsed)
+	if m.turn.elapsed >= time.Second {
+		words += " " + tookText(m.turn.elapsed)
 	}
-	after = gray.Render(after + m.tokens())
-	room := width - lipgloss.Width(after)
-	line := ansi.Truncate(words+target, room, "…")
-	if left := room - lipgloss.Width(line); command != "" && left > 12 {
-		line += gray.Render("   "+ansi.Truncate(command, left-4, "…")) + "  "
-	}
-	return line + after
+	return gray.Render(ansi.Truncate(words+m.tokens(), width, "…"))
 }
 
 // header opens a conversation with where Ollama will be working.

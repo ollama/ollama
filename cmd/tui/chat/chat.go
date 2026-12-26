@@ -222,7 +222,7 @@ func (m *chatModel) start(in Input) tea.Cmd {
 	if !work.Opens {
 		m.transcript.live.status = "Working…"
 	}
-	m.transcript.tally = tally{}
+	m.transcript.tally, m.transcript.sent, m.transcript.reach = tally{}, 0, 0
 	m.turn = startTurn(m.ctx, m.exec, in)
 	if before != nil {
 		return tea.Batch(m.turn.tick(), tea.Sequence(before, m.turn.wait()))

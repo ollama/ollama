@@ -111,22 +111,38 @@ func TestStepsFold(t *testing.T) {
 }
 
 func TestCountGivesWayToWords(t *testing.T) {
-	m := chatModel{layout: newLayout(80, 24), state: State{Preferences: Preferences{WordWrap: true, HideThinking: true}}, turn: testTurn(t)}
+	m := chatModel{layout: newLayout(80, 30), state: State{Preferences: Preferences{WordWrap: true, HideThinking: true}}, turn: testTurn(t)}
+	m.transcript.size = m.layout
 	m.turn.elapsed = 5 * time.Second
 	m.transcript.tally = tally{up: 1200, down: 30}
-	const count = "Thinking 5s  ↑ 1,200  ↓ 30 tokens"
-	m.Update(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "Hm."}})
-	waiting := ansi.Strip(m.View())
-	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: "Hello"}})
-	talking := ansi.Strip(m.View())
+	emit := func(p agent.EventPayload) { m.Update(agent.Event{Payload: p}) }
+	prompt := 0
+	see := func(when string, counts bool) {
+		t.Helper()
+		view := ansi.Strip(m.View())
+		if strings.Contains(view, "Thinking 5s  ↑ 1,200  ↓ 30 tokens") != counts {
+			t.Fatalf("%s: count shown is not %v:\n%s", when, counts, view)
+		}
+		if at := m.transcript.sent + strings.Count(view, "\n"); at < prompt {
+			t.Fatalf("%s: the prompt moved up %d rows:\n%s", when, prompt-at, view)
+		} else {
+			prompt = at
+		}
+	}
+	see("waiting", true)
+	for _, id := range []string{"a", "b", "c", "d"} {
+		args := map[string]any{"command": "go test ./" + id}
+		emit(&agent.ToolStarted{ToolCallID: id, ToolName: "bash", Args: args})
+		see("running", true)
+		emit(&agent.ToolFinished{ToolCallID: id, ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: args})
+		see("ran", true)
+	}
+	emit(&agent.MessageDelta{Content: "Hello"})
+	see("words", false)
 	m.transcript.live.heard = time.Now().Add(-2 * time.Second)
-	quiet := ansi.Strip(m.View())
-	if !strings.Contains(waiting, count) || strings.Contains(talking, "tokens") || !strings.Contains(quiet, count) {
-		t.Fatalf("count should show only while waiting:\n%s\n%s\n%s", waiting, talking, quiet)
-	}
-	if rows := strings.Count(waiting, "\n"); strings.Count(talking, "\n") != rows || strings.Count(quiet, "\n") != rows {
-		t.Fatalf("the prompt moved:\n%s\n%s\n%s", waiting, talking, quiet)
-	}
+	see("a pause", true)
+	emit(&agent.MessageDelta{Content: " again"})
+	see("more words", false)
 }
 
 func TestCountsTakeTurns(t *testing.T) {

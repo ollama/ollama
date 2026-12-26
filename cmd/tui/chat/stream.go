@@ -39,6 +39,8 @@ type transcript struct {
 	resized  bool // text on screen needs the new width
 	echoed   bool // the last message was a command
 	erase    int  // rows to clear before the next print
+	sent     int  // rows printed this turn
+	reach    int  // the furthest down the prompt has been this turn
 	waiting  bool // for an answer
 }
 
@@ -47,8 +49,7 @@ type liveResponse struct {
 	activity         *modelActivity
 	verifying        bool
 	status, output   string
-	tool             *agent.ToolStarted
-	ran              time.Time // when tool started
+	running          *chatEntry // the step in progress
 	thinking, answer string
 	printed          int       // how much of answer is in the scrollback
 	heard            time.Time // when answer last grew
@@ -144,12 +145,20 @@ func (m *transcript) finish(text string, err error, s State, l layout) tea.Cmd {
 	return tea.Sequence(cmds...)
 }
 
-// answering reports whether words of an answer are on screen, and talking
-// whether more are arriving.
-func (l *liveResponse) answering() bool { return l.speaking || l.printed > 0 }
+// steps are the ones waiting to fold, and the one in progress.
+func (l *liveResponse) steps() []chatEntry {
+	if l.running == nil {
+		return l.explored
+	}
+	running := *l.running
+	running.took = time.Since(running.started)
+	return append(slices.Clone(l.explored), running)
+}
 
+// talking reports whether words of an answer are arriving. They take the status
+// line's place until they pause.
 func (l *liveResponse) talking() bool {
-	return l.answering() && time.Since(l.heard) < time.Second
+	return (l.speaking || l.printed > 0) && time.Since(l.heard) < time.Second
 }
 
 func (m *transcript) reflow(s State, l layout) tea.Cmd {
@@ -320,7 +329,9 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		return m.flush(s, l)
 	case *agent.ToolStarted:
 		m.live.status = "Running…"
-		m.live.tool, m.live.ran = data, time.Now()
+		m.live.running = &chatEntry{
+			role: "tool", detail: data.ToolName, args: data.Args, status: agent.ToolStatusRunning, dir: s.Dir, started: time.Now(),
+		}
 		m.live.output = ""
 	case *agent.ToolOutput:
 		m.live.output += tui.TerminalText(data.Content)
@@ -328,10 +339,11 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		m.waiting = true
 		m.live.status = "Working…"
 		started, took := time.Now(), time.Duration(0)
-		if m.live.tool != nil {
-			started, took = m.live.ran, time.Since(m.live.ran)
+		if m.live.running != nil {
+			started = m.live.running.started
+			took = time.Since(started)
 		}
-		m.live.tool, m.live.output = nil, ""
+		m.live.running, m.live.output = nil, ""
 		m.live.pending = slices.DeleteFunc(m.live.pending, func(c api.ToolCall) bool { return c.ID == data.ToolCallID })
 		entry := newChatEntry(chatEntry{
 			role: "tool", content: strings.TrimSpace(data.Content), detail: data.ToolName,
@@ -380,7 +392,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 // outputTail is what a longer command is printing. A quick one's output would
 // only flash by.
 func (m *transcript) outputTail(width int) []string {
-	if m.live.tool == nil || time.Since(m.live.ran) < 2*time.Second {
+	if m.live.running == nil || time.Since(m.live.running.started) < 2*time.Second {
 		return nil
 	}
 	output := strings.TrimSpace(ansi.Strip(m.live.output))
@@ -400,7 +412,12 @@ func (m *transcript) visibleLines(width, available int) []string {
 	if m.history != nil {
 		lines, scroll = m.history.lines, m.history.scroll
 	} else if len(lines) == 0 {
-		lines = groupRows(m.live.explored, width-gutter, m.show, true)
+		lines = groupRows(m.live.steps(), width-gutter, m.show, true)
+		tail := m.outputTail(width - gutter - 2)
+		if len(lines) > 0 && strings.HasPrefix(lines[len(lines)-1], "  ") { // Under a folded step.
+			tail = indentLines(tail, "  ")
+		}
+		lines = append(lines, tail...)
 	}
 	if m.history == nil {
 		lines = hang(lines)

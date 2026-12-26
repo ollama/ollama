@@ -49,7 +49,7 @@ func (t *tally) roll() {
 		t.down = t.wrote
 	case reading:
 		climb(&t.up, t.read+t.reading, 12)
-	case t.runes > 0 && t.up < t.read+t.reading:
+	case t.up < t.read+t.reading && (t.runes > 0 || t.up == 0):
 		t.up = t.read + t.reading
 	default:
 		climb(&t.down, t.wrote+agent.ApproximateTokens(t.runes), 6)
