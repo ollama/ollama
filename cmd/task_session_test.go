@@ -100,6 +100,18 @@ func TestHeadlessRunOutput(t *testing.T) {
 				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "Running tests.", ToolCalls: []api.ToolCall{call}}})
 				return
 			}
+			if last.Content == "edit" {
+				write, edit := api.NewToolCallFunctionArguments(), api.NewToolCallFunctionArguments()
+				write.Set("path", "note.txt")
+				write.Set("content", "old")
+				edit.Set("path", "note.txt")
+				edit.Set("edits", []any{map[string]any{"old_text": "old", "new_text": "new"}})
+				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{
+					{Function: api.ToolCallFunction{Name: "write", Arguments: write}},
+					{Function: api.ToolCallFunction{Name: "edit", Arguments: edit}},
+				}}})
+				return
+			}
 			if strings.HasPrefix(last.Content, "<harness-reminder>") {
 				verifications.Add(1)
 				text := "Verification complete."
@@ -135,6 +147,7 @@ func TestHeadlessRunOutput(t *testing.T) {
 		{"correction", "correct", []string{"-x", "--permission-mode", "ask", "--x-auto-verify", "--hidethinking"}, "agent\n\nI missed a file."},
 		{"ask skips", "test", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "Running tests.\n\nagent"},
 		{"auto skips without a reviewer", "test", []string{"-x", "--auto", "--hidethinking"}, "Running tests.\n\nagent"},
+		{"ask prints edits", "edit", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "agent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			verifications.Store(0)
@@ -165,6 +178,9 @@ func TestHeadlessRunOutput(t *testing.T) {
 			}
 			if strings.Contains(diagnostics, "Skipped: go test ./... (") != (tc.stdin == "test") {
 				t.Fatalf("skipped calls on stderr: %q", diagnostics)
+			}
+			if strings.Contains(diagnostics, "Wrote: note.txt\nEdited: note.txt\n") != (tc.stdin == "edit") {
+				t.Fatalf("edits on stderr: %q", diagnostics)
 			}
 			if cmd.Flags().Changed("verbose") && !strings.Contains(diagnostics, "eval count:") {
 				t.Fatalf("missing metrics on stderr: %q", diagnostics)
