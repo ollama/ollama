@@ -572,6 +572,10 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	addCandidate(argsStr, false)
 	if closed, ok := repairGemma4UnclosedObjectInArray(argsStr); ok {
 		addCandidate(closed, false)
+		for ok {
+			closed, ok = repairGemma4UnclosedObjectInArray(closed)
+		}
+		addCandidate(closed, false)
 	}
 	if raw, ok := repairGemma4RawTerminalStringValue(argsStr, toolName, tools); ok {
 		addCandidate(raw, true)

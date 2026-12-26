@@ -1498,6 +1498,17 @@ func TestParseGemma4ToolCall_RepairsMultipleProperties(t *testing.T) {
 			},
 		},
 		{
+			name:    "objects_left_open_in_several_lists",
+			content: `call:edit{a:[{b:[{c:<|"|>]}<|"|>],d:1],e:[{f:2},{g:3]}`,
+			want: api.ToolCall{Function: api.ToolCallFunction{
+				Name: "edit",
+				Arguments: testArgs(map[string]any{
+					"a": []any{map[string]any{"b": []any{map[string]any{"c": "]}"}}, "d": float64(1)}},
+					"e": []any{map[string]any{"f": float64(2)}, map[string]any{"g": float64(3)}},
+				}),
+			}},
+		},
+		{
 			name:    "raw_string_before_spaced_key",
 			content: `call:write{content:hello,display name:<|"|>Ada<|"|>}`,
 			tools:   []api.Tool{gemma4TestStringTool("write", "content", "display name")},
