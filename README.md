@@ -304,6 +304,7 @@ console.log(response.message.content);
 - [LLM-X](https://github.com/mrdjohnson/llm-x) - Progressive web app for LLMs
 - [cmdh](https://github.com/pgibler/cmdh) - Natural language to shell commands
 - [VT](https://github.com/vinhnx/vt.ai) - Minimal multimodal AI chat app
+- [ollama-client](https://github.com/rhiza-fr/ollama-client) - Drop-in replacement for the `ollama` CLI to use a remote Ollama server
 
 ### Productivity & Apps
 
