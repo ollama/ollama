@@ -744,13 +744,14 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		}
 	}
 
+	reqCtx := c.Request.Context()
 	ch := make(chan any)
 	go func() {
 		// TODO (jmorganca): avoid building the response twice both here and below
 		var sb strings.Builder
 		defer close(ch)
 
-		ctx, cancel := context.WithCancel(c.Request.Context())
+		ctx, cancel := context.WithCancel(reqCtx)
 		defer cancel()
 		var parserErr error
 
@@ -827,9 +828,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					var err error
 					if segments != nil {
 						segs := append(slices.Clip(segments), llm.PromptSegment{Text: sb.String()})
-						tokens, err = promptTokenizer(r)(c.Request.Context(), prompt+sb.String(), segs)
+						tokens, err = promptTokenizer(r)(reqCtx, prompt+sb.String(), segs)
 					} else {
-						tokens, err = r.Tokenize(c.Request.Context(), prompt+sb.String())
+						tokens, err = r.Tokenize(reqCtx, prompt+sb.String())
 					}
 					if err != nil {
 						ch <- gin.H{"error": err.Error()}
@@ -1546,10 +1547,11 @@ func (s *Server) PullHandler(c *gin.Context) {
 		return
 	}
 
+	reqCtx := c.Request.Context()
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
-		defer recoverStreamPanic(c.Request.Context(), ch)
+		defer recoverStreamPanic(reqCtx, ch)
 		fn := func(r api.ProgressResponse) {
 			ch <- r
 		}
@@ -1558,7 +1560,7 @@ func (s *Server) PullHandler(c *gin.Context) {
 			Insecure: req.Insecure,
 		}
 
-		ctx, cancel := context.WithCancel(c.Request.Context())
+		ctx, cancel := context.WithCancel(reqCtx)
 		defer cancel()
 
 		if err := PullModel(ctx, name.DisplayShortest(), runner, regOpts, fn); err != nil {
@@ -1601,10 +1603,11 @@ func (s *Server) PushHandler(c *gin.Context) {
 		return
 	}
 
+	reqCtx := c.Request.Context()
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
-		defer recoverStreamPanic(c.Request.Context(), ch)
+		defer recoverStreamPanic(reqCtx, ch)
 		fn := func(r api.ProgressResponse) {
 			ch <- r
 		}
@@ -1613,7 +1616,7 @@ func (s *Server) PushHandler(c *gin.Context) {
 			Insecure: req.Insecure,
 		}
 
-		ctx, cancel := context.WithCancel(c.Request.Context())
+		ctx, cancel := context.WithCancel(reqCtx)
 		defer cancel()
 
 		name, err := getExistingName(model.ParseName(mname))
@@ -2686,6 +2689,15 @@ func waitForStream(c *gin.Context, ch chan any) {
 }
 
 func streamResponse(c *gin.Context, ch chan any) {
+	// The stream ends before ch is closed if the client disconnects. Discard the
+	// rest so that the goroutine sending it can return and release its runner.
+	defer func() {
+		go func() {
+			for range ch {
+			}
+		}()
+	}()
+
 	c.Header("Content-Type", "application/x-ndjson")
 	c.Stream(func(w io.Writer) bool {
 		val, ok := <-ch
@@ -3438,11 +3450,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		toolParser = tools.NewParser(m.Template.Template, req.Tools)
 	}
 
+	reqCtx := c.Request.Context()
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
 
-		ctx, cancel := context.WithCancel(c.Request.Context())
+		ctx, cancel := context.WithCancel(reqCtx)
 		defer cancel()
 
 		var parserErr error
@@ -3624,11 +3637,12 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		return
 	}
 
+	reqCtx := c.Request.Context()
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
 
-		err := r.Chat(c.Request.Context(), nativeReq, func(r llm.ChatResponse) {
+		err := r.Chat(reqCtx, nativeReq, func(r llm.ChatResponse) {
 			res := api.ChatResponse{
 				Model:     req.Model,
 				CreatedAt: time.Now().UTC(),
