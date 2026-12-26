@@ -11,7 +11,7 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
-type Write struct{}
+type Write struct{ projectEdit }
 
 func (*Write) Name() string { return "write" }
 
@@ -25,8 +25,6 @@ func (w *Write) Schema() api.ToolFunction {
 	props.Set("content", api.ToolProperty{Type: api.PropertyType{"string"}, Description: "Full text to write."})
 	return api.ToolFunction{Name: w.Name(), Description: w.Description(), Parameters: api.ToolFunctionParameters{Type: "object", Properties: props, Required: []string{"path", "content"}}}
 }
-
-func (*Write) RequiresApproval(map[string]any, string) bool { return true }
 
 func (w *Write) ApprovalScopeIn(args map[string]any, wd string) string {
 	path, _ := args["path"].(string)

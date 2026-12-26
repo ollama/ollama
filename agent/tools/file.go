@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/pmezard/go-difflib/difflib"
+	"golang.org/x/text/cases"
 )
 
 const (
@@ -96,21 +98,34 @@ var sensitivePathNames = []string{
 
 var sensitiveDirNames = map[string]bool{".ssh": true, ".aws": true, ".gnupg": true, ".kube": true, ".docker": true}
 
+var (
+	protectedEditNames = []string{"agents.md", "claude.md", "gemini.md", "*profile.ps1"}
+	protectedEditDirs  = map[string]bool{"launchagents": true, "launchdaemons": true, "start menu": true, "autostart": true}
+)
+
 func sensitivePath(path string) bool {
-	parts := strings.FieldsFunc(strings.ToLower(path), func(r rune) bool { return r == '/' || r == '\\' })
+	return matchesPath(path, sensitivePathNames, sensitiveDirNames)
+}
+
+func protectedEdit(path string) bool {
+	return matchesPath(path, protectedEditNames, protectedEditDirs)
+}
+
+func matchesPath(path string, names []string, dirs map[string]bool) bool {
+	parts := strings.FieldsFunc(cases.Fold().String(path), func(r rune) bool { return r == '/' || r == '\\' })
 	if len(parts) == 0 {
 		return false
 	}
 	for _, part := range parts[:len(parts)-1] {
-		if sensitiveDirNames[part] {
+		if dirs[part] {
 			return true
 		}
 	}
 	base := parts[len(parts)-1]
-	if sensitiveDirNames[base] {
+	if dirs[base] {
 		return true
 	}
-	for _, pattern := range sensitivePathNames {
+	for _, pattern := range names {
 		if ok, _ := filepath.Match(pattern, base); ok {
 			return true
 		}
@@ -223,7 +238,77 @@ func sniffImageKind(file *os.File) (string, error) {
 	return readImageKinds[http.DetectContentType(buf[:n])], nil
 }
 
-type Edit struct{}
+var windowsAlias = regexp.MustCompile(`[. ]$|~[0-9]`)
+
+type projectEdit struct{}
+
+func (projectEdit) RequiresApproval(map[string]any, string) bool { return true }
+
+func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
+	path, _ := args["path"].(string)
+	rel, err := cleanRelativePath(path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	root, err := openWorkingRoot(workingDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	full := filepath.Join(root.Name(), rel)
+	if holdsHome, err := ContainsHome(root.Name()); err != nil || holdsHome || sensitivePath(full) || protectedEdit(full) {
+		return false
+	}
+
+	var current string
+	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if strings.HasPrefix(part, ".") || windowsAlias.MatchString(part) {
+			return false
+		}
+		current = filepath.Join(current, part)
+		info, err := root.Lstat(current)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		if current == rel {
+			return info.Mode().IsRegular()
+		}
+		if !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// ContainsHome reports whether dir is the home folder or a folder above it.
+func ContainsHome(dir string) (bool, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return false, err
+	}
+	if home, err = canonicalPath(home); err != nil {
+		return false, err
+	}
+	for {
+		if parent, err := os.Stat(home); err == nil && os.SameFile(info, parent) {
+			return true, nil
+		}
+		next := filepath.Dir(home)
+		if next == home {
+			return false, nil
+		}
+		home = next
+	}
+}
+
+type Edit struct{ projectEdit }
 
 func (e *Edit) Name() string {
 	return "edit"
@@ -271,10 +356,6 @@ func (e *Edit) Schema() api.ToolFunction {
 			Required:   []string{"path", "edits"},
 		},
 	}
-}
-
-func (e *Edit) RequiresApproval(map[string]any, string) bool {
-	return true
 }
 
 func (e *Edit) ApprovalScopeIn(args map[string]any, workingDir string) string {

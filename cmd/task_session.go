@@ -33,7 +33,7 @@ func addTaskFlags(cmd *cobra.Command) {
 	flags := cmd.Flags()
 	flags.BoolP(experimentalChatFlag, "x", false, "Use experimental chat (see ollama run -x --help)")
 	flags.String("review-model", "", "Choose an Ollama model for Auto review (MODEL or MODEL:cloud)")
-	flags.String("permission-mode", "", "Select the agent's approval mode: ask, auto, or full (allow every action)")
+	flags.String("permission-mode", "", "Select the agent's approval mode: ask (allow ordinary project edits, ask before shell commands), auto, or full (allow every action)")
 	flags.Bool("auto", false, "Enable tools with auto review (default in interactive chat)")
 	flags.Bool("x-auto-verify", false, "Experimentally verify work after five or more tool calls")
 	flags.Bool("yolo", false, "Enable tools and run them without approval")
@@ -105,6 +105,13 @@ func inHome(dir string) bool {
 	return errA == nil && errB == nil && os.SameFile(a, b)
 }
 
+func homePlace(dir string) string {
+	if inHome(dir) {
+		return "your home folder"
+	}
+	return "a folder above your home folder"
+}
+
 func hasAudio(prompt string) bool {
 	for _, name := range extractFileNames(prompt) {
 		path := normalizeFilePath(name)
@@ -169,6 +176,7 @@ type taskSession struct {
 	systemSet, autoVerify                              bool
 	allocated, window                                  int
 	skills                                             *agent.SkillCatalog
+	trustSkills                                        *bool
 	conversation                                       taskConversation
 	outputs                                            tools.ShellOutputs
 	approvals                                          agent.ApprovalState
@@ -181,16 +189,17 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		return err
 	}
 	terminal := isInteractiveTerminal() && term.IsTerminal(int(os.Stderr.Fd()))
-	t := &taskSession{client: client, dir: dir, opts: opts, history: !envconfig.NoHistory(), homePending: inHome(dir) && mode != "full"}
+	holdsHome, _ := tools.ContainsHome(dir)
+	t := &taskSession{client: client, dir: dir, opts: opts, history: !envconfig.NoHistory(), homePending: holdsHome && mode != "full"}
 	defer t.outputs.Close()
 	t.setMode(mode)
 	t.verbose, _ = cmd.Flags().GetBool("verbose")
 	t.autoVerify, _ = cmd.Flags().GetBool("x-auto-verify")
 	if t.homePending && agent.SupportsTasks(info.Capabilities) && opts.Format == "" {
-		if !terminal {
-			return errors.New("run from a project folder to use tools without a terminal")
+		if !terminal || opts.Prompt != "" {
+			return fmt.Errorf("you're in %s; run from a project folder to use tools", homePlace(dir))
 		}
-		ok, err := tui.RunConfirm(fmt.Sprintf("You're in your home folder, so %s could read any of your files.\nWork here anyway?", tui.TerminalText(opts.Model)))
+		ok, err := tui.RunConfirm(fmt.Sprintf("You're in %s, so %s could read any of your files.\nWork here anyway?", homePlace(dir), tui.TerminalText(opts.Model)))
 		if errors.Is(err, tui.ErrCancelled) || err == nil && !ok {
 			return nil
 		}
@@ -218,6 +227,16 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		defer cancel()
 		t.sessionCtx = ctx
 		t.selectModel(ctx, opts.Model, info, true)
+		var prompt chatui.SkillPrompter
+		if terminal {
+			prompt = chatui.TerminalSkillPrompter{}
+		}
+		if err := t.loadSkills(ctx, prompt); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return err
+		}
 		state := chatui.State{SessionState: t.state(), Preferences: chatui.Preferences{
 			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap,
 			HideThinking: opts.HideThinking,
@@ -235,10 +254,6 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	t.selectModel(ctx, opts.Model, info, true)
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
-	var prompt agent.ApprovalPrompter
-	if terminal {
-		prompt = chatui.TerminalApproval{}
-	}
 	if t.verbose && t.enabled() {
 		fmt.Fprintln(os.Stderr, t.privacy())
 	} else if t.enabled() && !t.cloud && t.approvals.Mode() == agent.ApprovalModeAuto && t.cloudReviewer() {
@@ -246,6 +261,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	}
 	var display displayResponseState
 	separate := false
+	var text string
 	startOutput := func() {
 		if separate {
 			fmt.Print("\n\n")
@@ -255,10 +271,12 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	}
 	plainText := !term.IsTerminal(int(os.Stdout.Fd()))
 	var metrics api.Metrics
+	reviews := make(map[string]*agent.ReviewDecision)
 	sink := agent.EventSinkFunc(func(e agent.Event) error {
 		switch data := e.Payload.(type) {
 		case *agent.VerificationStarted:
 			display.endThinking(plainText)
+			text = ""
 			separate = !terminal
 			if terminal {
 				fmt.Println()
@@ -275,14 +293,15 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		case *agent.MessageDelta:
 			display.endThinking(plainText)
 			startOutput()
+			text += data.Content
 			if opts.WordWrap && opts.Format == "" {
 				displayResponse(tui.TerminalText(data.Content), true, &display)
 			} else {
-				text := data.Content
+				content := data.Content
 				if terminal {
-					text = tui.TerminalText(text)
+					content = tui.TerminalText(content)
 				}
-				_, err := fmt.Fprint(os.Stdout, text)
+				_, err := fmt.Fprint(os.Stdout, content)
 				return err
 			}
 		case *agent.ThinkingDelta:
@@ -292,22 +311,43 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 			}
 		case *agent.ToolCallDetected:
 			display.endThinking(plainText)
+			if strings.TrimSpace(text) != "" {
+				newlines := len(text) - len(strings.TrimRight(text, "\n"))
+				fmt.Print(strings.Repeat("\n", max(0, 2-newlines)))
+				display = displayResponseState{}
+			}
+			text = ""
 		case *agent.MetricsEvent:
 			if data.Metrics != nil {
 				metrics = *data.Metrics
+			}
+		case *agent.ApprovalReviewed:
+			for _, id := range data.ToolCallIDs {
+				reviews[id] = data.Review
 			}
 		case *agent.ToolOutput:
 			if t.verbose {
 				fmt.Fprint(os.Stderr, tui.TerminalText(data.Content))
 			}
 		case *agent.ToolFinished:
-			if data.ToolStatus == agent.ToolStatusDenied || t.verbose {
+			if data.ToolStatus == agent.ToolStatusDenied {
+				reason := "use --yolo to allow"
+				if review := reviews[data.ToolCallID]; review != nil {
+					reason = strings.Join(strings.Fields(review.Rationale), " ")
+				} else if t.approvals.Mode() == agent.ApprovalModeAuto {
+					reason = "no reviewer; use --review-model or --yolo"
+				}
+				fmt.Fprintln(os.Stderr, tui.TerminalText(fmt.Sprintf("Skipped: %s (%s)", callSummary(data.ToolName, data.Args), reason)))
+			} else if t.verbose {
 				fmt.Fprintln(os.Stderr, tui.TerminalText(data.ToolName+" · "+string(data.ToolStatus)+" · "+data.Content))
+			} else if verb := map[string]string{"edit": "Edited", "write": "Wrote"}[data.ToolName]; verb != "" && data.ToolStatus == agent.ToolStatusDone {
+				path, _ := data.Args["path"].(string)
+				fmt.Fprintln(os.Stderr, tui.TerminalText(verb+": "+strings.Join(strings.Fields(path), " ")))
 			}
 		}
 		return nil
 	})
-	err = t.run(ctx, chatui.Input{Text: opts.Prompt}, sink, prompt, "")
+	err = t.run(ctx, chatui.Input{Text: opts.Prompt}, sink, skipApproval{}, "")
 	display.endThinking(plainText)
 	if err == nil {
 		fmt.Println()
@@ -382,16 +422,23 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 	if t.window == 0 && !t.cloud {
 		t.window = 8192
 	}
-	if t.enabled() && !t.homePending {
-		t.loadSkills()
-	}
 }
 
-func (t *taskSession) loadSkills() {
-	if t.skills != nil {
-		return
+func (t *taskSession) loadSkills(ctx context.Context, human chatui.SkillPrompter) error {
+	if t.skills != nil || !t.enabled() || t.homePending {
+		return nil
 	}
-	t.skills, _ = agent.LoadDefaultSkills(t.dir)
+	project := ""
+	if !inHome(t.dir) && agent.HasProjectSkills(t.dir) {
+		trusted, err := t.trustProjectSkills(ctx, human)
+		if err != nil {
+			return err
+		}
+		if trusted {
+			project = t.dir
+		}
+	}
+	t.skills, _ = agent.LoadDefaultSkills(project)
 	if t.skills != nil {
 		var reserved []string
 		for _, cmd := range t.commands() {
@@ -401,6 +448,25 @@ func (t *taskSession) loadSkills() {
 		}
 		t.skills.ExcludeNames(reserved)
 	}
+	return nil
+}
+
+func (t *taskSession) trustProjectSkills(ctx context.Context, human chatui.SkillPrompter) (bool, error) {
+	if t.trustSkills != nil {
+		return *t.trustSkills, nil
+	}
+	if t.approvals.Mode() == agent.ApprovalModeFull {
+		return true, nil
+	}
+	if human == nil {
+		return false, nil
+	}
+	trusted, err := human.TrustSkills(ctx, t.dir)
+	if err != nil {
+		return false, err
+	}
+	t.trustSkills = &trusted
+	return trusted, nil
 }
 
 func (t *taskSession) allocationRefresh() chatui.SessionRefresh {
@@ -596,17 +662,30 @@ type taskApproval struct {
 	next    agent.ApprovalPrompter
 }
 
+func (a taskApproval) refreshReviewer(ctx context.Context) error {
+	t := a.session
+	if t.approvals.Mode() != agent.ApprovalModeAuto || t.override != "" || t.cloud {
+		return nil
+	}
+	t.checkAllocation(ctx)
+	if reporter, ok := a.next.(interface {
+		ReportReviewer(ctx context.Context, reviewer string, window int) error
+	}); ok {
+		return reporter.ReportReviewer(ctx, t.reviewer(), t.window)
+	}
+	return nil
+}
+
+func (a taskApproval) EffectiveMode(ctx context.Context) agent.ApprovalMode {
+	// Reporting only fails when the turn is canceled, which stops the batch.
+	_ = a.refreshReviewer(ctx)
+	return a.session.approvals.EffectiveMode(a.session.reviewer() != "")
+}
+
 func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
 	t := a.session
-	if t.approvals.Mode() == agent.ApprovalModeAuto && t.override == "" && !t.cloud {
-		t.checkAllocation(ctx)
-		if reporter, ok := a.next.(interface {
-			ReportReviewer(ctx context.Context, reviewer string, window int) error
-		}); ok {
-			if err := reporter.ReportReviewer(ctx, t.reviewer(), t.window); err != nil {
-				return agent.Approval{}, err
-			}
-		}
+	if err := a.refreshReviewer(ctx); err != nil {
+		return agent.Approval{}, err
 	}
 	p := agent.AutoReviewPrompter{
 		State:    &t.approvals,
@@ -614,6 +693,34 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 		Next:     a.next,
 	}
 	return p.PromptApproval(ctx, req)
+}
+
+type skipApproval struct{}
+
+func (skipApproval) PromptApproval(_ context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
+	reason := "The user is away and cannot approve this. It did not run, and neither will any other call that needs approval, including every shell command. Finish what you can with the remaining tools, then say what you could not do."
+	if req.DeniedReview != nil {
+		reason = "Auto review refused this action, so it did not run: " + req.DeniedReview.Rationale + "\nDo not retry it. Finish what you can without it, then say what you could not do."
+	}
+	return agent.Approval{Decision: agent.DenyCalls, Reason: reason, Review: req.DeniedReview}, nil
+}
+
+func callSummary(name string, args map[string]any) string {
+	for _, key := range []string{"command", "path", "url", "query", "name"} {
+		value, _ := args[key].(string)
+		line, _, more := strings.Cut(strings.TrimSpace(value), "\n")
+		if line == "" {
+			continue
+		}
+		if more {
+			line += " …"
+		}
+		if key == "command" {
+			return line
+		}
+		return name + " " + line
+	}
+	return name
 }
 
 type requestReporter interface {
@@ -626,7 +733,7 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 			return errors.New("confirm home folder access in a terminal")
 		}
 		req := agent.ApprovalRequest{WorkingDir: t.dir}
-		req.AddToolCall("", "Work in your home folder? The model could read your files.", "", map[string]any{"path": t.dir})
+		req.AddToolCall("", "Work in "+homePlace(t.dir)+"? The model could read your files.", "", map[string]any{"path": t.dir})
 		a, err := human.PromptApproval(ctx, req)
 		if err != nil {
 			return err
@@ -635,7 +742,10 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 			return errors.New("home folder access declined")
 		}
 		t.homePending = false
-		t.loadSkills()
+	}
+	skills, _ := human.(chatui.SkillPrompter)
+	if err := t.loadSkills(ctx, skills); err != nil {
+		return err
 	}
 	if t.opts.MultiModal {
 		text, imgs, err := filedata.Extract(in.Text)

@@ -561,6 +561,9 @@ func TestTaskImportAndInvokeSkill(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := taskSession{dir: t.TempDir(), info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+	if err := session.loadSkills(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
 	reply, err := executeTask(t.Context(), &session, "/skills import codex")
 	if err != nil || !slices.ContainsFunc(reply.State.Commands, func(c chatui.Command) bool {
 		return c.Name == "/release-notes" && c.Description == "Write release notes."

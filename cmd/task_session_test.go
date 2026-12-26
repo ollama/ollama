@@ -6,12 +6,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
 )
@@ -92,6 +94,25 @@ func TestHeadlessRunOutput(t *testing.T) {
 				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", ToolCalls: calls}})
 				return
 			}
+			if last.Content == "test" {
+				args := api.NewToolCallFunctionArguments()
+				args.Set("command", "go test ./...")
+				call := api.ToolCall{Function: api.ToolCallFunction{Name: (&tools.Bash{}).Name(), Arguments: args}}
+				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "Running tests.", ToolCalls: []api.ToolCall{call}}})
+				return
+			}
+			if last.Content == "edit" {
+				write, edit := api.NewToolCallFunctionArguments(), api.NewToolCallFunctionArguments()
+				write.Set("path", "note.txt")
+				write.Set("content", "old")
+				edit.Set("path", "note.txt")
+				edit.Set("edits", []any{map[string]any{"old_text": "old", "new_text": "new"}})
+				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{
+					{Function: api.ToolCallFunction{Name: "write", Arguments: write}},
+					{Function: api.ToolCallFunction{Name: "edit", Arguments: edit}},
+				}}})
+				return
+			}
 			if strings.HasPrefix(last.Content, "<harness-reminder>") {
 				verifications.Add(1)
 				text := "Verification complete."
@@ -125,6 +146,9 @@ func TestHeadlessRunOutput(t *testing.T) {
 		{"agent hidden", "hello", []string{"-x", "--yolo", "--think", "--hidethinking", "--verbose"}, "agent"},
 		{"verify", "verify", []string{"-x", "--auto", "--x-auto-verify", "--hidethinking"}, "agent"},
 		{"correction", "correct", []string{"-x", "--permission-mode", "ask", "--x-auto-verify", "--hidethinking"}, "agent\n\nI missed a file."},
+		{"ask skips", "test", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "Running tests.\n\nagent"},
+		{"auto skips without a reviewer", "test", []string{"-x", "--auto", "--hidethinking"}, "Running tests.\n\nagent"},
+		{"ask prints edits", "edit", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "agent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			verifications.Store(0)
@@ -153,6 +177,12 @@ func TestHeadlessRunOutput(t *testing.T) {
 			if err != nil || strings.TrimSpace(out) != tc.want || strings.Contains(diagnostics, "first thought") {
 				t.Fatalf("stdout %q, stderr %q, error %v", out, diagnostics, err)
 			}
+			if strings.Contains(diagnostics, "Skipped: go test ./... (") != (tc.stdin == "test") {
+				t.Fatalf("skipped calls on stderr: %q", diagnostics)
+			}
+			if strings.Contains(diagnostics, "Wrote: note.txt\nEdited: note.txt\n") != (tc.stdin == "edit") {
+				t.Fatalf("edits on stderr: %q", diagnostics)
+			}
 			if cmd.Flags().Changed("verbose") && !strings.Contains(diagnostics, "eval count:") {
 				t.Fatalf("missing metrics on stderr: %q", diagnostics)
 			}
@@ -172,6 +202,23 @@ func TestHeadlessRunOutput(t *testing.T) {
 		}
 		if err := RunHandler(cmd, cmd.Flags().Args()); err == nil || !strings.Contains(err.Error(), "enable tools") {
 			t.Fatalf("one-shot verification changed permissions: %v", err)
+		}
+	})
+	t.Run("home folder", func(t *testing.T) {
+		for home, want := range map[string]string{dir: "in your home folder", filepath.Join(dir, "users", "me"): "in a folder above your home folder"} {
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			cmd, _, err := NewCLI().Find([]string{"run"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd.SetContext(t.Context())
+			if err := cmd.ParseFlags([]string{"writer", "-x", "--permission-mode", "ask", "hello"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := RunHandler(cmd, cmd.Flags().Args()); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("home %s: got %v, want %q", home, err, want)
+			}
 		}
 	})
 	t.Run("save", func(t *testing.T) {

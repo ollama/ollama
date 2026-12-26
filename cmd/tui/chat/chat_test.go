@@ -78,6 +78,13 @@ func TestApprovalStopsOrDeniesWithoutRunning(t *testing.T) {
 	}
 }
 
+func TestSkillTrustShowsWindowsPath(t *testing.T) {
+	p := newApprovalPrompt(approvalMsg{skillsDir: `C:\new\project`})
+	if view := strings.Join(p.lines(80, 24), "\n"); !strings.Contains(view, `C:\new\project`) {
+		t.Fatalf("unexpected prompt:\n%s", view)
+	}
+}
+
 func TestApprovalSelector(t *testing.T) {
 	const scope = "bash\x00/project\x00go test"
 	for _, tc := range []struct {
@@ -87,7 +94,7 @@ func TestApprovalSelector(t *testing.T) {
 		decision agent.ApprovalDecision
 	}{
 		{"once", nil, "› 1. Approve once", agent.ApproveOnce},
-		{"remember", []tea.KeyType{tea.KeyDown}, "› 2. Always allow this command", agent.ApproveScopes{scope}},
+		{"remember", []tea.KeyType{tea.KeyDown}, "› 2. Always allow this command, even after edits", agent.ApproveScopes{scope}},
 		{"deny", []tea.KeyType{tea.KeyUp}, "› 3. Deny", agent.DenyAndContinue},
 		{"wrap", []tea.KeyType{tea.KeyLeft, tea.KeyTab}, "› 1. Approve once", agent.ApproveOnce},
 	} {

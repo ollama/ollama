@@ -585,7 +585,7 @@ def run(server, root, binary, screens, compaction_only):
         send("/reviewer ask")
         screen("11-ask", "·  ask", "shift+tab permissions")
         send("Run the check")
-        screen("12-approval", "Allow this action?", "$ echo checking", "› 1. Approve once", "2. Always allow this command", "3. Deny")
+        screen("12-approval", "Allow this action?", "$ echo checking", "› 1. Approve once", "2. Always allow this command, even after edits", "3. Deny")
         tm("resize-window", "-x", "48")
         resized("12-narrow", 48, "Allow this action?", "› 1. Approve once")
         tm("resize-window", "-x", "100")
@@ -612,7 +612,7 @@ def run(server, root, binary, screens, compaction_only):
         send("Run the check again")
         screen("17-repeat", "› 1. Approve once")
         tm("send-keys", "Down")
-        screen("18-remember", "› 2. Always allow this command")
+        screen("18-remember", "› 2. Always allow this command, even after edits")
         tm("send-keys", "Enter")
         screen("19-granted", "Finished Run the check again", "shift+tab permissions")
         send("Run the check remembered")
@@ -667,12 +667,15 @@ def run(server, root, binary, screens, compaction_only):
         screen("39-again", "› 1. Approve once", "·  ask")
         tm("send-keys", "3")
         screen("40-declined", "Finished Run the check after full", "denied", "shift+tab permissions")
-        # A single prompt in a TTY uses the same chooser on stderr.
+        # A single prompt never asks, even in a TTY.
         tm("new-window", "-c", str(project), shlex.join(
             [*agent_run, "writer", "--permission-mode", "ask", "Run the check once"]) + "; read hold")
-        screen("41-single", "› 1. Approve once", "3. Deny", editor=False)
-        tm("send-keys", "1")
-        screen("42-single-result", "Finished Run the check once", editor=False)
+        screen("41-single", "Skipped: echo checking", "Finished Run the check once", editor=False, absent=("Approve once",))
+        tm("new-window", "-c", str(home), shlex.join(
+            [*agent_run, "writer", "--permission-mode", "ask", "Run the check once"]) + "; read hold")
+        screen("42-single-home", "run from a project folder", editor=False, absent=("Work here anyway?",))
+        tm("new-window", "-c", str(root), shlex.join([*agent_run, "writer", "--permission-mode", "ask"]) + "; read hold")
+        screen("42-above-home", "a folder above your home folder", "Work here anyway?", editor=False)
         assert server.tags_requests == 1, "single-prompt run fetched the picker inventory"
         # An explicit cloud name already fetched the installed list at startup.
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL]))
@@ -1003,8 +1006,15 @@ def run(server, root, binary, screens, compaction_only):
         (skill / "SKILL.md").write_text(
             "---\nname: release-notes\ndescription: |\n  Draft release notes from commits and\n"
             "  pull requests for this release. Include migration steps.\n---\nRead the changes.")
+        tm("new-window", "-c", str(project), shlex.join(
+            [*agent_run, "writer", "--permission-mode", "ask", "Check skills once"]) + "; read hold")
+        screen("53-single", "Finished Check skills once", editor=False, absent=("Trust skills",))
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]))
         tm("resize-window", "-x", "120", "-y", "18")
+        screen("53-skill-trust", "Trust skills from this project?", "1. Trust project skills for this session",
+               "› 2. Continue without project skills", editor=False,
+               absent=("release-notes", "Draft release notes"))
+        tm("send-keys", "1")
         resized("53-ready", 120, "writer:cloud")
         send("Check this release")
         screen("53-footer", "Finished Check this release", "100 in · 30 out · 40% cached · 100 tok/s", "shift+tab permissions")
@@ -1046,7 +1056,10 @@ def run(server, root, binary, screens, compaction_only):
         (project / "AGENTS.md").write_text("Use the instructions from launch.")
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--hidethinking", "--permission-mode", "ask"]))
         tm("resize-window", "-x", "124", "-y", "54")
+        screen("54-skill-trust", "Trust skills from this project?", "› 2. Continue without project skills", editor=False)
+        tm("send-keys", "Enter")
         resized("54-ready", 124, "writer:cloud")
+        (skill / "SKILL.md").unlink()
         send("Inspect the active request")
         screen("54-live", "Checking the project.", "esc stop")
         send("/think show")
@@ -1089,7 +1102,7 @@ def run(server, root, binary, screens, compaction_only):
         assert "PRIVATE-REASONING" not in history and "Request preview" not in history, history
         assert tm("display-message", "-p", "#{alternate_on}").strip() == "0"
         send("/system")
-        screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch",))
+        screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch", "release-notes"))
         tm("send-keys", "Escape")
         screen("54-idle-closed", "Done inspecting.", "shift+tab permissions")
         send("/save trace")

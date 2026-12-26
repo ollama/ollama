@@ -626,13 +626,16 @@ func TestReadRejectsParentOutsideCurrentWorkingDir(t *testing.T) {
 func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 	dir := t.TempDir()
 	tool := &Read{}
-	for _, name := range []string{"README.md", ".ENV.local", "private.pem"} {
+	for _, name := range []string{"README.md", ".ENV.local", "private.pem", "credential\u017f", ".\u00dfh"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("text"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		ask := tool.RequiresApproval(map[string]any{"path": name}, dir)
-		if ask != (name != "README.md") {
-			t.Errorf("%q prompted = %t", name, ask)
+		args := map[string]any{"path": name}
+		if tool.RequiresApproval(args, dir) != (name != "README.md") {
+			t.Errorf("unexpected read policy for %q", name)
+		}
+		if (&Edit{}).IsProjectEdit(args, dir) != (name == "README.md") {
+			t.Errorf("unexpected edit policy for %q", name)
 		}
 	}
 	outside := filepath.Join(t.TempDir(), "README.md")
@@ -643,6 +646,43 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 		if !tool.RequiresApproval(map[string]any{"path": path}, dir) {
 			t.Errorf("read %q bypassed approval", path)
 		}
+	}
+
+	protected := []string{
+		outside, "../other", ".git/hooks/pre-commit", "new/.ollama/config", "new/credentials.json", "agents.md", "docs/CLAUDE.md", "GEMINI.md",
+		"AGENTS.md.", "AGENTS.md ", "server.key.", "GIT~1/hooks/pre-commit",
+		"LaunchAgents/agent.plist", "WindowsPowerShell/Microsoft.PowerShell_profile.ps1", "Start Menu/Programs/Startup/run.cmd",
+		"id_r\u017fa", "LaunchAgent\u017f/agent.plist",
+	}
+	if err := os.Symlink(".", filepath.Join(dir, "alias")); err == nil {
+		protected = append(protected, "alias/new.txt")
+	}
+	for _, name := range protected {
+		if (&Write{}).IsProjectEdit(map[string]any{"path": name}, dir) {
+			t.Errorf("expected approval for %q", name)
+		}
+	}
+}
+
+func TestHomeFolderIsNotAProject(t *testing.T) {
+	parent := t.TempDir()
+	home := filepath.Join(parent, "me")
+	project := filepath.Join(home, "project")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for dir, want := range map[string]bool{parent: false, home: false, project: true} {
+		args := map[string]any{"path": "note.txt"}
+		if got := (&Write{}).IsProjectEdit(args, dir); got != want {
+			t.Errorf("project edit in %s = %t, want %t", dir, got, want)
+		}
+	}
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	if (&Write{}).IsProjectEdit(map[string]any{"path": "note.txt"}, project) {
+		t.Error("allowed an edit with an unknown home folder")
 	}
 }
 
