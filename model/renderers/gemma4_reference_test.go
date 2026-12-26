@@ -2161,3 +2161,22 @@ func TestGemma4RendererNullable(t *testing.T) {
 	}
 	assert.Contains(t, rendered, `properties:{note:{nullable:true,type:<|"|>STRING<|"|>},nullable:{type:<|"|>BOOLEAN<|"|>},venue:{properties:{city:{nullable:true,type:<|"|>STRING<|"|>}},type:<|"|>OBJECT<|"|>}}`)
 }
+
+func TestGemma4RendererToolSchemaPattern(t *testing.T) {
+	var tool api.Tool
+	if err := json.Unmarshal([]byte(`{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{
+		"serial":{"type":"string","pattern":"^ZQM-[0-9]{4}$"},
+		"due":{"type":"object","properties":{"date":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}}},
+		"disks":{"type":"array","items":{"type":"object","properties":{"type":{"type":"string","enum":["ssd","hdd"],"description":"disk kind","pattern":"^(ssd|hdd)$"}}}}
+	}}}}`), &tool); err != nil {
+		t.Fatal(err)
+	}
+
+	rendered, err := RenderWithRenderer("gemma4", []api.Message{{Role: "user", Content: "hi"}}, []api.Tool{tool}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Contains(t, rendered, `serial:{pattern:<|"|>^ZQM-[0-9]{4}$<|"|>,type:<|"|>STRING<|"|>}`)
+	assert.Contains(t, rendered, `date:{pattern:<|"|>^[0-9]{4}-[0-9]{2}-[0-9]{2}$<|"|>,type:<|"|>STRING<|"|>}`)
+	assert.Contains(t, rendered, `type:{description:<|"|>disk kind<|"|>,enum:[<|"|>ssd<|"|>,<|"|>hdd<|"|>],pattern:<|"|>^(ssd|hdd)$<|"|>,type:<|"|>STRING<|"|>}`)
+}
