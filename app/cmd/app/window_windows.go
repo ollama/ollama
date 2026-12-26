@@ -1056,7 +1056,8 @@ func hiddenMenuItem(name string) bool {
 	name = strings.ToLower(name)
 	for _, s := range []string{
 		"back", "forward", "reload", "save", "print", "share", "screenshot", "webcapture",
-		"createqrcode", "copylinktohighlight", "innewwindow", "innewtab", "writingdirection",
+		"createqrcode", "copylinktohighlight", "innewwindow", "innewtab", "moretools",
+		"other", // Writing direction, which has no name of its own
 	} {
 		if strings.Contains(name, s) {
 			return true
