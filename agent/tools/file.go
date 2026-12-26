@@ -97,21 +97,34 @@ var sensitivePathNames = []string{
 
 var sensitiveDirNames = map[string]bool{".ssh": true, ".aws": true, ".gnupg": true, ".kube": true, ".docker": true}
 
+var (
+	autorunPathNames = []string{"*profile.ps1"}
+	autorunDirNames  = map[string]bool{"launchagents": true, "launchdaemons": true, "start menu": true, "autostart": true}
+)
+
 func sensitivePath(path string) bool {
+	return matchesPath(path, sensitivePathNames, sensitiveDirNames)
+}
+
+func autorunPath(path string) bool {
+	return matchesPath(path, autorunPathNames, autorunDirNames)
+}
+
+func matchesPath(path string, names []string, dirs map[string]bool) bool {
 	parts := strings.FieldsFunc(strings.ToLower(path), func(r rune) bool { return r == '/' || r == '\\' })
 	if len(parts) == 0 {
 		return false
 	}
 	for _, part := range parts[:len(parts)-1] {
-		if sensitiveDirNames[part] {
+		if dirs[part] {
 			return true
 		}
 	}
 	base := parts[len(parts)-1]
-	if sensitiveDirNames[base] {
+	if dirs[base] {
 		return true
 	}
-	for _, pattern := range sensitivePathNames {
+	for _, pattern := range names {
 		if ok, _ := filepath.Match(pattern, base); ok {
 			return true
 		}
@@ -241,7 +254,8 @@ func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
 		return false
 	}
 	defer root.Close()
-	if mayContainHome(root.Name()) || sensitivePath(filepath.Join(root.Name(), rel)) {
+	full := filepath.Join(root.Name(), rel)
+	if mayContainHome(root.Name()) || sensitivePath(full) || autorunPath(full) {
 		return false
 	}
 

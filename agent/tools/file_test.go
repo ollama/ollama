@@ -651,6 +651,7 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 	protected := []string{
 		outside, "../other", ".git/hooks/pre-commit", "new/.ollama/config", "new/credentials.json", "agents.md",
 		"AGENTS.md.", "AGENTS.md ", "server.key.", "GIT~1/hooks/pre-commit",
+		"LaunchAgents/agent.plist", "WindowsPowerShell/Microsoft.PowerShell_profile.ps1", "Start Menu/Programs/Startup/run.cmd",
 	}
 	if err := os.Symlink(".", filepath.Join(dir, "alias")); err == nil {
 		protected = append(protected, "alias/new.txt")
@@ -672,7 +673,7 @@ func TestHomeFolderIsNotAProject(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	for dir, want := range map[string]bool{parent: false, home: false, project: true} {
-		args := map[string]any{"path": "Library/LaunchAgents/agent.plist"}
+		args := map[string]any{"path": "note.txt"}
 		if got := (&Write{}).IsProjectEdit(args, dir); got != want {
 			t.Errorf("project edit in %s = %t, want %t", dir, got, want)
 		}
