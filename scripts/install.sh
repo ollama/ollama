@@ -147,6 +147,7 @@ download_and_extract() {
             error "This version requires zstd for extraction. Please install zstd and try again:
   - Debian/Ubuntu: sudo apt-get install zstd
   - RHEL/CentOS/Fedora: sudo dnf install zstd
+  - SLES/openSUSE: sudo zypper install zstd
   - Arch: sudo pacman -S zstd"
         fi
 

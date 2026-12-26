@@ -24,6 +24,7 @@ if ! command -v zstd >/dev/null 2>&1; then
     echo "  - macOS: brew install zstd" >&2
     echo "  - Debian/Ubuntu: sudo apt-get install zstd" >&2
     echo "  - RHEL/CentOS/Fedora: sudo dnf install zstd" >&2
+    echo "  - SLES/openSUSE: sudo zypper install zstd" >&2
     echo "  - Arch: sudo pacman -S zstd" >&2
     exit 1
 fi
