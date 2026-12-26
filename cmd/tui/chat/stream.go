@@ -39,8 +39,6 @@ type transcript struct {
 	resized  bool // text on screen needs the new width
 	echoed   bool // the last message was a command
 	erase    int  // rows to clear before the next print
-	sent     int  // rows printed this turn
-	reach    int  // the furthest down the prompt has been this turn
 	waiting  bool // for an answer
 }
 
@@ -50,15 +48,14 @@ type liveResponse struct {
 	verifying        bool
 	status, output   string
 	running          *chatEntry // the step in progress
-	busy             bool       // a step took a while, until the model is asked again
 	thinking, answer string
 	printed          int       // how much of answer is in the scrollback
-	heard            time.Time // when the last words came
+	since            time.Time // the last words, or when the model was asked
 	speaking         bool      // answer has something to show, not just "**"
 	pending          []api.ToolCall
 	approvals        map[string]toolApproval
 	lines            []string
-	codeBlocks       map[markdownCodeBlockCacheKey]string
+	code             liveCode
 }
 
 func (r *liveResponse) recordApproval(id string, a toolApproval) {
@@ -146,20 +143,6 @@ func (m *transcript) finish(text string, err error, s State, l layout) tea.Cmd {
 	return tea.Sequence(cmds...)
 }
 
-// steps are the ones waiting to fold, and the one in progress.
-func (l *liveResponse) steps() []chatEntry {
-	if l.running == nil {
-		return l.explored
-	}
-	running := *l.running
-	running.took = time.Since(running.started)
-	return append(slices.Clone(l.explored), running)
-}
-
-// silent reports whether there's no output: no words for a second, and no command
-// under way.
-func (l *liveResponse) silent() bool { return !l.busy && time.Since(l.heard) >= time.Second }
-
 func (m *transcript) reflow(s State, l layout) tea.Cmd {
 	l.width -= gutter
 	if m.live.answer == "" && m.live.thinking == "" {
@@ -172,7 +155,7 @@ func (m *transcript) reflow(s State, l layout) tea.Cmd {
 	if m.live.answer != "" {
 		text := tui.TerminalText(m.live.answer[m.live.printed:])
 		if s.WordWrap {
-			text = renderAnswer(closeMarks(text), l.width, false, &m.live.codeBlocks)
+			text = renderAnswer(closeMarks(text), l.width, false, &m.live.code)
 		}
 		if m.live.speaking = strings.TrimSpace(ansi.Strip(text)) != ""; m.live.speaking {
 			lines = append(lines, strings.Split(ansi.Hardwrap(text, l.width, true), "\n")...)
@@ -268,7 +251,7 @@ func (m *transcript) flush(s State, l layout) tea.Cmd {
 		print = m.addAnswer(m.live.answer[m.live.printed:], s)
 	}
 	m.live.answer, m.live.thinking, m.live.speaking, m.live.printed = "", "", false, 0
-	m.live.codeBlocks = nil
+	m.live.code = liveCode{}
 	return tea.Sequence(print, m.print())
 }
 
@@ -307,13 +290,12 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		}
 		m.live.answer += data.Content
 		if strings.TrimSpace(data.Content) != "" {
-			m.live.heard = time.Now()
+			m.live.since = time.Now()
 		}
 		m.tally.runes += utf8.RuneCountInString(data.Content)
 		return tea.Sequence(print, m.commit(s), m.reflow(s, l))
 	case *agent.MetricsEvent:
 		if data.Metrics != nil {
-			m.tally.settle(data.Metrics)
 			m.tokens = data.Metrics.PromptEvalCount + data.Metrics.EvalCount
 			m.estimated = false
 			if s.Verbose {
@@ -408,17 +390,24 @@ func (m *transcript) outputTail(width int) []string {
 	return rows
 }
 
-func (m *transcript) visibleLines(width, available int) []string {
+func (m *transcript) visibleLines(width, available int, now *chatEntry) []string {
 	lines, scroll := m.live.lines, 0
-	if m.history != nil {
+	switch {
+	case m.history != nil:
 		lines, scroll = m.history.lines, m.history.scroll
-	} else if len(lines) == 0 {
-		lines = groupRows(m.live.steps(), width-gutter, m.show, true)
+	case len(lines) == 0:
+		steps := m.live.explored
+		if now != nil {
+			steps = append(slices.Clone(steps), *now)
+		}
+		lines = groupRows(steps, width-gutter, m.show, true)
 		tail := m.outputTail(width - gutter - 2)
 		if len(lines) > 0 && strings.HasPrefix(lines[len(lines)-1], "  ") { // Under a folded step.
 			tail = indentLines(tail, "  ")
 		}
 		lines = append(lines, tail...)
+	case now != nil:
+		lines = append(slices.Clone(lines), "", stepLine(*now, width-gutter, true))
 	}
 	if m.history == nil {
 		lines = hang(lines)

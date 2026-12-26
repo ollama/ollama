@@ -23,7 +23,7 @@ type markdownCodeBlockCacheKey struct {
 type markdownRenderer struct {
 	width      int
 	scrollback bool // Long words and lines of code stay whole, so they copy in one piece.
-	codeCache  *map[markdownCodeBlockCacheKey]string
+	live       *liveCode
 }
 
 func (r markdownRenderer) render(markdown string) string {
@@ -107,8 +107,7 @@ func (r markdownRenderer) render(markdown string) string {
 		rendered = append(rendered, r.wrap(line, r.width)...)
 	}
 	if inCodeBlock {
-		// Avoid re-lexing the growing block on every streamed delta.
-		rendered = append(rendered, r.codeBlock(codeLines, "")...)
+		rendered = append(rendered, r.openBlock(codeLines, codeLanguage)...)
 	}
 	return strings.Join(rendered, "\n")
 }
@@ -699,11 +698,23 @@ const wholeLines = 1 << 20
 
 func (r markdownRenderer) codeBlock(source []string, language string) []string {
 	code := strings.ReplaceAll(strings.Join(source, "\n"), "\t", "    ")
-	highlighted := highlightMarkdownCodeBlock(language, code, r.codeCache)
+	highlighted := highlightMarkdownCodeBlock(language, code, r.live)
 	if r.scrollback {
 		return wrapHighlightedMarkdownCode(highlighted, wholeLines)
 	}
 	return wrapHighlightedMarkdownCode(highlighted, max(1, r.width))
+}
+
+// openBlock draws code that's still being written.
+func (r markdownRenderer) openBlock(source []string, language string) []string {
+	if r.live == nil || len(source) == 0 {
+		return r.codeBlock(source, language)
+	}
+	lines := strings.Split(strings.ReplaceAll(strings.Join(source, "\n"), "\t", "    "), "\n")
+	done, last := lines[:len(lines)-1], lines[len(lines)-1]
+	writing, _ := colorCode(language, last)
+	rows := append(slices.Clone(r.live.color(language, done)), writing)
+	return wrapHighlightedMarkdownCode(strings.Join(rows, "\n"), max(1, r.width))
 }
 
 func markdownCodeFenceLanguage(fence string) string {
@@ -714,7 +725,7 @@ func markdownCodeFenceLanguage(fence string) string {
 	return strings.Fields(info)[0]
 }
 
-func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdownCodeBlockCacheKey]string) string {
+func highlightMarkdownCodeBlock(language, source string, live *liveCode) string {
 	if language == "" || source == "" || lipgloss.ColorProfile() == termenv.Ascii {
 		return source
 	}
@@ -725,8 +736,8 @@ func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdown
 		formatter: markdownCodeFormatter(),
 		style:     markdownCodeStyle(),
 	}
-	if codeCache != nil {
-		if highlighted, ok := (*codeCache)[key]; ok {
+	if live != nil {
+		if highlighted, ok := live.blocks[key]; ok {
 			return highlighted
 		}
 	}
@@ -735,11 +746,11 @@ func highlightMarkdownCodeBlock(language, source string, codeCache *map[markdown
 	if !ok {
 		return source
 	}
-	if codeCache != nil {
-		if *codeCache == nil {
-			*codeCache = make(map[markdownCodeBlockCacheKey]string)
+	if live != nil {
+		if live.blocks == nil {
+			live.blocks = make(map[markdownCodeBlockCacheKey]string)
 		}
-		(*codeCache)[key] = highlighted
+		live.blocks[key] = highlighted
 	}
 	return highlighted
 }

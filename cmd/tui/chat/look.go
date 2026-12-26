@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -67,8 +68,8 @@ func closeMarks(text string) string {
 }
 
 // renderAnswer wraps prose at words, across the whole terminal.
-func renderAnswer(text string, width int, scrollback bool, cache *map[markdownCodeBlockCacheKey]string) string {
-	r := markdownRenderer{width: max(12, width-1), scrollback: scrollback, codeCache: cache}
+func renderAnswer(text string, width int, scrollback bool, live *liveCode) string {
+	r := markdownRenderer{width: max(12, width-1), scrollback: scrollback, live: live}
 	return r.render(text)
 }
 
@@ -404,26 +405,30 @@ func keys(width int, pairs ...string) string {
 	return bottom(gray.Render(strings.Join(out, "   ")), width)
 }
 
-// statusLine says what's going on while there's no output, and nothing otherwise.
-func (m *chatModel) statusLine(width int) string {
-	live, status := &m.transcript.live, "Thinking"
+// step is what's happening now, as the last row of the steps: a command, or the
+// model when no words are coming.
+func (m *chatModel) step() *chatEntry {
+	live, doing := &m.transcript.live, "Working"
+	if live.status == "Thinking…" {
+		doing = "Thinking"
+	}
+	now := chatEntry{role: "tool", label: doing, status: agent.ToolStatusRunning, started: live.since, tokens: m.transcript.tally.shown}
 	switch {
 	case m.turn.ctx.Err() != nil:
-		return gray.Render("Stopping")
+		return &chatEntry{role: "tool", label: "Stopping", status: agent.ToolStatusRunning}
 	case m.asking != nil:
-		return gray.Render("Waiting to ask you something")
+		return &chatEntry{role: "tool", label: "Waiting to ask you something", status: agent.ToolStatusRunning}
 	case strings.HasPrefix(live.status, "Retrying"):
-		return gray.Render(strings.TrimSuffix(live.status, "…"))
+		return &chatEntry{role: "tool", label: strings.TrimSuffix(live.status, "…"), status: agent.ToolStatusRunning}
+	case live.running != nil:
+		now = *live.running
 	case strings.HasPrefix(live.status, "Compacting"):
-		status = "Compacting"
-	case !live.silent():
-		return ""
+		now.label, now.tokens = "Compacting", 0
+	case (live.speaking || live.printed > 0) && time.Since(live.since) < time.Second:
+		return nil
 	}
-	status += " " + tookText(m.turn.elapsed)
-	if tokens := m.transcript.tally.shown; tokens > 0 {
-		status += "   " + countOf(tokens, "token")
-	}
-	return gray.Render(ansi.Truncate(status, width, "…"))
+	now.took = time.Since(now.started)
+	return &now
 }
 
 // header opens a conversation with where Ollama will be working.

@@ -101,18 +101,6 @@ func (m *transcript) continuesList() bool {
 	return false
 }
 
-// steady is the blank rows that keep the prompt from moving up when steps fold
-// or output closes. What comes next fills them.
-func (m *transcript) steady(rows, room int) []string {
-	rows += m.sent
-	if !m.continuesList() {
-		rows++
-	}
-	short := m.reach - rows
-	m.reach = max(m.reach, rows)
-	return make([]string, clamp(short, 0, max(0, room)))
-}
-
 func (m *transcript) add(b block) tea.Cmd {
 	m.settle()
 	m.blocks = append(m.blocks, b)
@@ -145,7 +133,6 @@ func (m *transcript) print() tea.Cmd {
 	if len(rows) == 0 {
 		return nil
 	}
-	m.sent += len(rows)
 	clear := ""
 	if m.erase > 0 {
 		clear = ansi.CursorUp(m.erase) + deleteView
@@ -173,7 +160,7 @@ func (m *transcript) redraw() tea.Cmd {
 		from--
 		changed = changed || b.toggles() || m.resized
 	}
-	m.resized, m.sent, m.reach = false, 0, 0
+	m.resized = false
 	if !changed {
 		return m.print()
 	}

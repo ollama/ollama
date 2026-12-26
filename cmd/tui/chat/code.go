@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/alecthomas/chroma/v2"
@@ -87,4 +88,32 @@ func colorLines(path string, lines []string) []string {
 	}
 	codeCache[key] = out
 	return out
+}
+
+// liveCode is the colored code of an answer as it's written.
+type liveCode struct {
+	blocks              map[markdownCodeBlockCacheKey]string // finished
+	language, style     string
+	source, coloredRows []string // whole lines of the one in progress
+}
+
+// color colors each line once, when it ends. It looks back far enough to know
+// what a line is part of, but not over a whole long file each time.
+func (c *liveCode) color(language string, lines []string) []string {
+	const lookBack = 200
+	style := markdownCodeStyle()
+	if language != c.language || style != c.style || len(lines) < len(c.source) || !slices.Equal(c.source, lines[:len(c.source)]) {
+		*c = liveCode{blocks: c.blocks, language: language, style: style}
+	}
+	if from := len(c.source); from < len(lines) {
+		start := max(0, from-lookBack)
+		rows := lines[start:]
+		if colored, ok := colorCode(language, strings.Join(rows, "\n")+"\n"); ok {
+			if split := wrapHighlightedMarkdownCode(colored, wholeLines); len(split) == len(rows) {
+				rows = split
+			}
+		}
+		c.source, c.coloredRows = slices.Clone(lines), append(c.coloredRows, rows[from-start:]...)
+	}
+	return c.coloredRows
 }

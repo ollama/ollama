@@ -50,25 +50,21 @@ func (m *chatModel) view() string {
 	var lines []string
 	switch {
 	case approving:
-		lines := hang(groupRows(m.transcript.live.steps(), l.width-gutter, m.transcript.show, true))
+		lines := hang(groupRows(m.transcript.live.explored, l.width-gutter, m.transcript.show, true))
 		card := m.overlay.approval.lines(l.width, l.height-1)
 		if len(lines) > 0 && len(lines)+1+len(card) < l.height {
 			card = append(append(lines, ""), card...)
 		}
 		return strings.Join(card, "\n")
 	case m.transcript.history != nil:
-		lines = m.transcript.visibleLines(l.width, available)
+		lines = m.transcript.visibleLines(l.width, available, nil)
 	case running:
 		page, controls := m.liveViewport(len(box))
-		lines = m.transcript.visibleLines(l.width, page)
+		lines = m.transcript.visibleLines(l.width, page, m.step())
 		if len(lines) > 0 && len(lines) < page && lines[len(lines)-1] != "" {
 			lines = append(lines, "")
 		}
-		lines = append(lines, m.transcript.steady(len(lines)+len(controls), page-len(lines))...)
 		lines = append(lines, controls...)
-		if l.height >= 16 {
-			box[0] = hang([]string{m.statusLine(l.width - gutter)})[0]
-		}
 	}
 	lines = lines[max(0, len(lines)-available):]
 	lines = append(lines, box...)
@@ -86,9 +82,6 @@ func (m *chatModel) liveViewport(boxHeight int) (int, []string) {
 	l := m.layout
 	available := l.contentRows(boxHeight + 1)
 	controls := m.queuedRows(l.width)
-	if l.height < 16 && m.statusLine(l.width) != "" {
-		controls = append(append(hang([]string{m.statusLine(l.width - gutter)}), ""), controls...)
-	}
 	controls = controls[max(0, len(controls)-available):]
 	return available - len(controls), controls
 }

@@ -298,3 +298,25 @@ func TestRenderMarkdownLinkRoundTripVisibleWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestCodeIsColoredAsItIsWritten(t *testing.T) {
+	defer lipgloss.SetColorProfile(lipgloss.ColorProfile())
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	source := "```go\n/* one\ntwo */\nfunc main() {\n\treturn 42\n}\n```\n"
+	var live liveCode
+	var before string
+	for end := len("```go\n/"); end <= len(source); end++ {
+		text := strings.TrimRight(source[:end], "`")
+		got := renderAnswer(text, 80, false, &live)
+		if want := renderAnswer(text, 80, false, nil); stripChatANSI(got) != stripChatANSI(want) {
+			t.Fatalf("text changed: %q, want %q", got, want)
+		}
+		if strings.HasSuffix(text, "return ") && !strings.Contains(got, "\x1b[") {
+			t.Fatalf("no color yet: %q", got)
+		}
+		before = got
+	}
+	if whole := renderAnswer(source, 80, false, nil); before != whole {
+		t.Fatalf("colors changed at the end:\n%q\n%q", before, whole)
+	}
+}

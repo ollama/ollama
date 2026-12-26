@@ -222,7 +222,7 @@ func (m *chatModel) start(in Input) tea.Cmd {
 	if !work.Opens {
 		m.transcript.live.status = "Working…"
 	}
-	m.transcript.tally, m.transcript.sent, m.transcript.reach = tally{}, 0, 0
+	m.transcript.tally, m.transcript.live.since = tally{}, time.Now()
 	m.turn = startTurn(m.ctx, m.exec, in)
 	if before != nil {
 		return tea.Batch(m.turn.tick(), tea.Sequence(before, m.turn.wait()))
@@ -279,7 +279,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a := &modelActivity{started: time.Now()}
 		m.transcript.live.activity = a
-		m.transcript.live.busy = false
+		m.transcript.tally, m.transcript.live.since = tally{}, time.Now()
 		m.transcript.live.status = "Working…"
 		if m.transcript.live.verifying {
 			m.transcript.live.status = "Verifying…"
@@ -288,10 +288,6 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case turnTick:
 		if v.turn == m.turn && m.turn != nil {
 			m.turn.elapsed = v.at.Sub(m.turn.started)
-			live := &m.transcript.live
-			if live.running != nil && time.Since(live.running.started) > time.Second/2 {
-				live.busy = true
-			}
 			m.transcript.tally.roll()
 			return m, m.turn.tick()
 		}

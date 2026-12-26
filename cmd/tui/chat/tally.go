@@ -9,26 +9,15 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
-	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-// tally counts the tokens the model has written since the last message. The
-// step in progress is an estimate from its text until the final count arrives.
-type tally struct {
-	wrote, runes int
-	shown        int
-}
+// tally estimates how many tokens the model has written in the step in progress.
+// The shown count trails a little, so it climbs smoothly.
+type tally struct{ runes, shown int }
 
-func (t *tally) settle(metrics *api.Metrics) {
-	t.wrote += metrics.EvalCount
-	t.runes = 0
-}
-
-// roll moves the shown count toward the real one. It trails a little, so it
-// climbs smoothly, and it never drops.
 func (t *tally) roll() {
-	if to := t.wrote + agent.ApproximateTokens(t.runes); to > t.shown {
+	if to := agent.ApproximateTokens(t.runes); to > t.shown {
 		t.shown += (to - t.shown + 11) / 12
 	}
 }

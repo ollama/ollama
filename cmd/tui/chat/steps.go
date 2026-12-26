@@ -60,7 +60,9 @@ func stepLine(e chatEntry, width int, withCommand bool) string {
 	if e.status == agent.ToolStatusRunning {
 		verb = toolVerb(e.detail).now
 	}
-	if isShellToolName(e.detail) {
+	if e.label != "" {
+		line = gray.Render(e.label)
+	} else if isShellToolName(e.detail) {
 		var words string
 		if words, command = shellStep(e.args, e.dir); words != "" {
 			line = words
@@ -77,6 +79,9 @@ func stepLine(e chatEntry, width int, withCommand bool) string {
 	took := ""
 	if e.took >= stepTimeAfter || e.status == agent.ToolStatusRunning && e.took >= time.Second {
 		took = gray.Render("   " + tookText(e.took))
+		if e.tokens > 0 {
+			took += gray.Render("   " + countOf(e.tokens, "token"))
+		}
 	}
 	room := width - lipgloss.Width(after) - lipgloss.Width(took)
 	line = ansi.Truncate(line, room, "…") + after
@@ -174,24 +179,24 @@ func groupRows(steps []chatEntry, width int, show showing, live bool) []string {
 			for _, step := range group {
 				add(stepRows(step, width, true))
 			}
-		case len(group) == 1:
-			add(stepRows(group[0], width, false))
-		case len(group) <= stepRowsShown:
-			var lines []string
-			for _, step := range group {
-				lines = append(lines, stepLine(step, width, true))
-			}
-			add(lines)
 		default:
 			done := group
 			if group[len(group)-1].status == agent.ToolStatusRunning {
 				done = group[:len(group)-1]
 			}
-			lines := []string{workLine(done, width)}
-			if live && last {
-				for _, step := range group[len(group)-stepRowsShown:] {
-					lines = append(lines, "  "+stepLine(step, width-2, true))
+			var lines []string
+			indent := ""
+			if len(done) > stepRowsShown {
+				lines, indent = append(lines, workLine(done, width)), "  "
+				group = group[len(group)-stepRowsShown:]
+				if !live || !last {
+					group = nil
 				}
+			} else if len(done) == 1 {
+				lines, group = stepRows(done[0], width, false), group[1:]
+			}
+			for _, step := range group {
+				lines = append(lines, indent+stepLine(step, width-len(indent), true))
 			}
 			add(lines)
 		}

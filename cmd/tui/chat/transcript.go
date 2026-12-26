@@ -25,6 +25,7 @@ type chatEntry struct {
 	dir      string // where a step ran
 	started  time.Time
 	took     time.Duration
+	tokens   int // written in it so far
 }
 
 const (

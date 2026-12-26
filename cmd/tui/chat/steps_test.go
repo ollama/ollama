@@ -110,61 +110,43 @@ func TestStepsFold(t *testing.T) {
 	}
 }
 
-func TestStatusLine(t *testing.T) {
+func TestWaitingIsAStep(t *testing.T) {
 	m := chatModel{layout: newLayout(80, 30), state: State{Preferences: Preferences{WordWrap: true, HideThinking: true}}, turn: testTurn(t)}
-	m.transcript.size = m.layout
-	m.turn.elapsed = 5 * time.Second
+	live := &m.transcript.live
 	emit := func(p agent.EventPayload) { m.Update(agent.Event{Payload: p}) }
-	prompt := 0
-	see := func(when, line string) {
+	see := func(when, want string) {
 		t.Helper()
-		view := ansi.Strip(m.View())
-		if line == "" && strings.Contains(view, "tokens") || !strings.Contains(view, "\n  "+line) {
-			t.Fatalf("%s: want %q:\n%s", when, line, view)
+		view, _, _ := strings.Cut(ansi.Strip(m.View()), ">") // above the prompt
+		var rows []string
+		for line := range strings.Lines(view) {
+			rows = append(rows, strings.TrimSpace(line))
 		}
-		if at := m.transcript.sent + strings.Count(view, "\n"); at < prompt {
-			t.Fatalf("%s: the prompt moved up %d rows:\n%s", when, prompt-at, view)
-		} else {
-			prompt = at
+		if got := strings.TrimSpace(strings.Join(rows, "\n")); got != want {
+			t.Fatalf("%s: got\n%s\nwant\n%s", when, got, want)
 		}
 	}
-	see("before a reply", "Thinking 5s")
-	m.transcript.tally.shown = 1200
+	m.Update(api.ChatRequest{})
+	see("at once", "Working")
+	emit(&agent.ThinkingDelta{Thinking: "Hm."})
+	see("thinking", "Thinking")
+	live.since = time.Now().Add(-4 * time.Second)
+	m.transcript.tally.shown = 40
+	see("after a while", "Thinking   4s   40 tokens")
 	for _, id := range []string{"a", "b", "c", "d"} {
 		args := map[string]any{"command": "go test ./" + id}
 		emit(&agent.ToolStarted{ToolCallID: id, ToolName: "bash", Args: args})
-		see("a quick command", "Thinking 5s   1,200 tokens")
+		if id == "b" {
+			see("a command", "Ran go test ./a\nRunning go test ./b")
+		}
 		emit(&agent.ToolFinished{ToolCallID: id, ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: args})
-	}
-	emit(&agent.ToolStarted{ToolName: "bash", Args: map[string]any{"command": "make"}})
-	m.transcript.live.running.started = time.Now().Add(-time.Second)
-	m.Update(turnTick{m.turn, m.turn.started.Add(5 * time.Second)})
-	see("a long command", "")
-	emit(&agent.ToolFinished{ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: map[string]any{"command": "make"}})
-	m.Update(api.ChatRequest{})
-	see("after it", "Thinking 5s   1,200 tokens")
-	emit(&agent.MessageDelta{Content: "Hello"})
-	see("words", "")
-	m.transcript.live.heard = time.Now().Add(-2 * time.Second)
-	see("a pause", "Thinking 5s   1,200 tokens")
-}
-
-func TestCountOnlyGrows(t *testing.T) {
-	c := tally{runes: 400}
-	for _, step := range []func(){
-		func() {},
-		func() { c.settle(&api.Metrics{EvalCount: 80}) }, // fewer than it looked
-		func() { c.runes = 800 },
-	} {
-		step()
-		for range 100 {
-			before := c.shown
-			if c.roll(); c.shown < before {
-				t.Fatalf("dropped from %d to %d", before, c.shown)
-			}
+		m.Update(api.ChatRequest{})
+		if id == "b" {
+			see("after it", "Ran go test ./a\nRan go test ./b\nWorking")
 		}
 	}
-	if c.shown != 280 {
-		t.Fatalf("got %d", c.shown)
-	}
+	see("many steps", "Ran 4 commands\nRan go test ./c\nRan go test ./d\nWorking")
+	emit(&agent.MessageDelta{Content: "Hello"})
+	see("words", "Hello")
+	live.since = time.Now().Add(-2 * time.Second)
+	see("a pause", "Hello\n\nWorking   2s")
 }

@@ -56,16 +56,16 @@ func TestChatCompletedCodeBlockSurvivesLaterStreamingRender(t *testing.T) {
 	state := State{Preferences: Preferences{WordWrap: true}}
 	m.live.answer = "```go\npackage main\n"
 	m.reflow(state, l)
-	if got := strings.Join(m.live.lines, "\n"); got != "package main" || len(m.live.codeBlocks) != 0 {
-		t.Fatalf("expected plain code while streaming, got %q", got)
+	if got := strings.Join(m.live.lines, "\n"); stripChatANSI(got) != "package main" || got == "package main" {
+		t.Fatalf("expected colored code while streaming, got %q", got)
 	}
 	m.live.answer += "```\n"
 	m.reflow(state, l)
-	if len(m.live.codeBlocks) != 1 {
-		t.Fatalf("completed block cache entries = %d, want 1", len(m.live.codeBlocks))
+	if len(m.live.code.blocks) != 1 {
+		t.Fatalf("completed block cache entries = %d, want 1", len(m.live.code.blocks))
 	}
-	for key := range m.live.codeBlocks {
-		m.live.codeBlocks[key] = "\x1b[31mcached code\x1b[0m"
+	for key := range m.live.code.blocks {
+		m.live.code.blocks[key] = "\x1b[31mcached code\x1b[0m"
 	}
 	m.live.answer += "continued response"
 	m.reflow(state, l)
