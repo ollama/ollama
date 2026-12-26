@@ -6,45 +6,32 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// carrot has two rows of pixels for each line of text. A pixel in the upper row
-// needs one under it, or Terminal shows a stray line there.
-var carrot = []string{
-	"..g.k.g..",
-	"..gkkgg..",
-	".hhooood.",
-	"hhooooodd",
-	"hdddooood",
-	"hoooooddd",
-	".hoooodd.",
-	".ooddddd.",
-	"...odd...",
-	"...ddd...",
+// carrot has an entry for each line of text: its characters, their colors and
+// the colors behind them. "-" cuts the character out of the color behind it.
+var carrot = [...][3]string{
+	{"▗▙ ▟▖", "hg.gd", "..g.."},
+	{"▖▄  ▗", "-d..-", "hoood"},
+	{" ▖ ▗ ", ".-.-.", ".hod."},
 }
 
-var carrotColors = map[byte]lipgloss.Color{'h': "215", 'o': "208", 'd': "166", 'g': "71", 'k': "65"}
+const carrotWidth = 5
 
-// besideCarrot draws the carrot with the text next to its body.
-func besideCarrot(text ...string) string {
+var carrotColors = map[byte]lipgloss.Color{'h': "215", 'o': "208", 'd': "166", 'g': "71"}
+
+// besideCarrot draws the carrot with a line of text next to each of its lines.
+func besideCarrot(text [len(carrot)]string) string {
 	var lines []string
-	for y := 0; y < len(carrot); y += 2 {
+	for i, row := range carrot {
 		var line strings.Builder
-		for x := range len(carrot[y]) {
-			top, bottom := carrotColors[carrot[y][x]], carrotColors[carrot[y+1][x]]
-			style, half := lipgloss.NewStyle(), "▄"
-			if top != "" {
-				style = style.Background(top)
+		for x, char := range []rune(row[0]) {
+			front, behind := row[1][x], carrotColors[row[2][x]]
+			style := lipgloss.NewStyle().Foreground(carrotColors[front]).Background(behind)
+			if front == '-' {
+				style = lipgloss.NewStyle().Foreground(behind).Reverse(true)
 			}
-			if top == bottom {
-				half = " "
-			} else {
-				style = style.Foreground(bottom)
-			}
-			line.WriteString(style.Render(half))
+			line.WriteString(style.Render(string(char)))
 		}
-		if at := y/2 - 1; at >= 0 && at < len(text) {
-			line.WriteString("   " + text[at])
-		}
-		lines = append(lines, line.String())
+		lines = append(lines, line.String()+"   "+text[i])
 	}
 	return strings.Join(lines, "\n")
 }

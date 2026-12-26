@@ -17,8 +17,8 @@ func TestCarrotNeedsColorAndRoom(t *testing.T) {
 		width   int
 		rows    int
 	}{
-		{termenv.TrueColor, 80, 5},
-		{termenv.ANSI256, 34, 5},
+		{termenv.TrueColor, 80, 3},
+		{termenv.ANSI256, 30, 3},
 		{termenv.ANSI256, 28, 1},
 		{termenv.ANSI, 80, 1},
 		{termenv.Ascii, 80, 1},
@@ -35,11 +35,9 @@ func TestCarrotNeedsColorAndRoom(t *testing.T) {
 			}
 		}
 	}
-	for y := 0; y < len(carrot); y += 2 {
-		for x := range carrot[y] {
-			if len(carrot[y]) != len(carrot[y+1]) || carrot[y][x] != '.' && carrot[y+1][x] == '.' {
-				t.Fatalf("color over nothing at row %d, column %d", y, x)
-			}
+	for _, row := range carrot {
+		if ansi.StringWidth(row[0]) != carrotWidth || len(row[1]) != carrotWidth || len(row[2]) != carrotWidth {
+			t.Errorf("uneven row %q", row)
 		}
 	}
 }

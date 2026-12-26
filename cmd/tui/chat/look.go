@@ -466,8 +466,8 @@ func (m *chatModel) header() block {
 			}
 			return gray.Render(dir)
 		}
-		if beside := width - len(carrot[0]) - 3; hasGrays() && beside >= 20 {
-			return besideCarrot(name, gray.Render(version.Version), at(beside))
+		if beside := width - carrotWidth - 3; hasGrays() && beside >= 20 {
+			return besideCarrot([...]string{name, gray.Render(version.Version), at(beside)})
 		}
 		return name + "  " + at(width-8)
 	}}
