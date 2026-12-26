@@ -12,6 +12,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/tui"
 	"github.com/ollama/ollama/version"
 	"github.com/pmezard/go-difflib/difflib"
@@ -433,6 +434,19 @@ func (m *chatModel) step() *chatEntry {
 	return &now
 }
 
+// unread estimates how much of a request the model hasn't seen: what came after
+// its last reply, or all of it for a model that hasn't replied yet.
+func (m *chatModel) unread(req api.ChatRequest) int {
+	messages, tools := req.Messages, req.Tools
+	for i, msg := range slices.Backward(messages) {
+		if msg.Role == "assistant" && m.answered == m.state.Model {
+			messages, tools = messages[i+1:], nil
+			break
+		}
+	}
+	return agent.NewPromptBudget(0, 0, "", tools, "").Estimate(messages)
+}
+
 // wait picks the word for a wait. The first shows at once and stays a second. One
 // that would replace another has to last a second, so nothing flashes by.
 func (m *chatModel) wait() {
@@ -444,17 +458,17 @@ func (m *chatModel) wait() {
 		word = "Thinking"
 	case !m.state.Loaded && m.answered != m.state.Model:
 		word = "Loading " + tui.TerminalText(m.state.Model)
-	case live.reading > 0:
+	case live.reading >= 1024: // Less is over before it's worth reading about.
 		word = "Reading " + tokenEstimate(live.reading) + " tokens"
 	}
 	if word != live.doing {
 		live.doing, live.doingSince = word, time.Now()
 	}
-	reading, from := strings.HasPrefix(live.word, "Reading"), live.doingSince
-	if live.word == "" || reading && word == "Thinking" {
+	from := live.doingSince
+	if live.word == "" || word == "Thinking" {
 		from = live.since
 	}
-	if live.reading > 0 && (live.word == "" || reading) || time.Since(from) >= time.Second {
+	if live.reading > 0 && live.word == "" || time.Since(from) >= time.Second {
 		live.word = word
 	}
 }

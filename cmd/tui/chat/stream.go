@@ -51,7 +51,7 @@ type liveResponse struct {
 	word             string     // what a wait is called on screen
 	doing            string     // what the model is doing
 	doingSince       time.Time
-	reading          int // tokens in the request, until the model starts to answer
+	reading          int // new tokens in the request, until the model starts to answer
 	thinking, answer string
 	printed          int       // how much of answer is in the scrollback
 	since            time.Time // the last words, or when the model was asked

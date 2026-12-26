@@ -181,8 +181,15 @@ func TestSaysWhenTheModelLoads(t *testing.T) {
 	check("Loading qwen4")
 	m.Update(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "Hm."}})
 	check("Thinking")
-	m.Update(api.ChatRequest{})
-	check("Reading 1 tokens")
+	history := []api.Message{{Role: "user", Content: strings.Repeat("a", 50000)}, {Role: "assistant", Content: "Hi."}}
+	ask := func(text string) {
+		m.Update(api.ChatRequest{Messages: append(history, api.Message{Role: "user", Content: text})})
+	}
+	ask("Fix it.")
+	check("Working") // It has seen the rest.
+	ask(strings.Repeat("b", 9000))
+	check("Reading 2.2K tokens")
 	m.state.Model, m.state.Loaded = "gemma3", true
-	check("Reading 1 tokens")
+	ask("Fix it.")
+	check("Reading 12K tokens")
 }
