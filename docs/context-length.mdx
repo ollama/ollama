@@ -31,7 +31,7 @@ OLLAMA_CONTEXT_LENGTH=64000 ollama serve
 ```
 
 ### Check allocated context length and model offloading
-For best performance, use the maximum context length for a model, and avoid offloading the model to CPU. Verify the split under `PROCESSOR` using `ollama ps`.
+Choose a context length that fits your workload and available memory. A larger context uses more memory and can cause some of the model to run on the CPU. After loading the model, use `ollama ps` to check the allocated length in `CONTEXT` and the CPU/GPU split in `PROCESSOR`.
 ```
 ollama ps
 ```
