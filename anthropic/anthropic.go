@@ -831,7 +831,7 @@ func mapStopReason(reason string, hasToolCalls bool) string {
 		return "end_turn"
 	default:
 		if reason != "" {
-			return "stop_sequence"
+			return "end_turn"
 		}
 		return ""
 	}
