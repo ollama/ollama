@@ -1,6 +1,10 @@
 package model
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	"math"
+)
 
 // GenerationDefaults contains model-authored sampler defaults keyed by Ollama
 // option names.
@@ -127,8 +131,13 @@ func intGenerationDefault(data json.RawMessage) (int64, bool) {
 		return value, true
 	}
 
+	// Only retry decimal or exponent forms. An overflowing integer can round
+	// back into range when decoded as a float.
+	if !bytes.ContainsAny(data, ".eE") {
+		return 0, false
+	}
 	var f float64
-	if err := json.Unmarshal(data, &f); err != nil {
+	if err := json.Unmarshal(data, &f); err != nil || f < math.MinInt64 || f >= 1<<63 {
 		return 0, false
 	}
 
