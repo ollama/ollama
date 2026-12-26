@@ -282,6 +282,7 @@ console.log(response.message.content);
 - [Archyve](https://github.com/nickthecook/archyve) - RAG-enabling document library
 - [Casibase](https://casibase.org) - AI knowledge base with RAG and SSO
 - [BrainSoup](https://www.nurgo-software.com/products/brainsoup) - Native client with RAG and multi-agent automation
+- [CROW: LLM Wiki](https://github.com/crow-hq/llm-wiki-v2) - Files documents and agent memories into a Markdown wiki that answers with citations
 
 ### Bots & Messaging
 
