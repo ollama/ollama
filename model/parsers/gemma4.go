@@ -174,6 +174,18 @@ func (p *Gemma4Parser) parseEvents(done bool) []gemma4Event {
 	return all
 }
 
+// earliestTag returns the tag that starts first in bufStr and its index, or
+// "" and -1 when none of the tags is present.
+func earliestTag(bufStr string, tags ...string) (string, int) {
+	found, at := "", -1
+	for _, tag := range tags {
+		if idx := strings.Index(bufStr, tag); idx != -1 && (at == -1 || idx < at) {
+			found, at = tag, idx
+		}
+	}
+	return found, at
+}
+
 // longestOverlap returns the longest overlap between the suffix of bufStr and
 // a prefix of any of the given tags.
 func longestOverlap(bufStr string, tags ...string) int {
@@ -195,8 +207,13 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 	switch p.state {
 	case Gemma4CollectingContent:
+		// The buffer can hold more than one tag. Handle the one that starts
+		// first; checking the tags in a fixed order would emit an earlier tag,
+		// or a whole tool call, as content.
+		tag, idx := earliestTag(bufStr, gemma4ThinkingOpenTag, gemma4ThinkingCloseTag, gemma4ToolCallOpenTag)
+
 		// Check for thinking open tag
-		if idx := strings.Index(bufStr, gemma4ThinkingOpenTag); idx != -1 {
+		if tag == gemma4ThinkingOpenTag {
 			contentBefore := bufStr[:idx]
 			remaining := bufStr[idx+len(gemma4ThinkingOpenTag):]
 
@@ -211,8 +228,28 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			return events, true
 		}
 
+		// A thinking close tag with no matching open tag is a control token that
+		// escaped its block: the model emitted one spuriously, or it closed a
+		// block the prompt primed but this parser was not initialized to track.
+		// It is in PreservedTokens, so it is never legitimate assistant text --
+		// emitting it verbatim leaks the tag, and the reasoning that preceded
+		// it, into content. Drop it and keep collecting content, the same way
+		// Gemma4IgnoringPostToolCallNoise drops a stray <tool_call|>.
+		if tag == gemma4ThinkingCloseTag {
+			contentBefore := bufStr[:idx]
+			remaining := bufStr[idx+len(gemma4ThinkingCloseTag):]
+
+			p.buffer.Reset()
+			p.buffer.WriteString(remaining)
+
+			if contentBefore = strings.TrimRightFunc(contentBefore, unicode.IsSpace); len(contentBefore) > 0 {
+				events = append(events, gemma4EventContent{content: contentBefore})
+			}
+			return events, true
+		}
+
 		// Check for tool call open tag
-		if idx := strings.Index(bufStr, gemma4ToolCallOpenTag); idx != -1 {
+		if tag == gemma4ToolCallOpenTag {
 			contentBefore := bufStr[:idx]
 			remaining := bufStr[idx+len(gemma4ToolCallOpenTag):]
 
@@ -228,7 +265,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 		// Check for partial tag overlap
 		if !done {
-			if overlapLen := longestOverlap(bufStr, gemma4ThinkingOpenTag, gemma4ToolCallOpenTag); overlapLen > 0 {
+			if overlapLen := longestOverlap(bufStr, gemma4ThinkingOpenTag, gemma4ToolCallOpenTag, gemma4ThinkingCloseTag); overlapLen > 0 {
 				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
 				trailingLen := trailingWhitespaceLen(beforePartialTag)
 				ambiguousStart := len(beforePartialTag) - trailingLen
