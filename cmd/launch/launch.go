@@ -304,7 +304,7 @@ Supported integrations:
   copilot         Copilot CLI (aliases: copilot-cli)
   omp             OMP
   droid           Droid
-  dsh             DeepSeek Harness (alias: deepseek-harness)
+  dsh             DeepSeek Harness (aliases: deepseek-harness, deepseek)
   kimi            Kimi Code CLI
   muse            Muse Code (aliases: muse-code)
   pi              Pi
