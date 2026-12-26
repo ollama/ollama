@@ -242,6 +242,8 @@ func toBlocks(messages []store.Message) []Block {
 	}
 	var model string
 	var replied time.Time
+	// The calls of the last message that has some, whose results come next.
+	var calls []int
 	end := func() {
 		if n := len(blocks); n > 0 && !slices.Contains([]string{"user", "end", "notice"}, blocks[n-1].Kind) {
 			add(Block{Kind: "end", Model: model, Local: model != "" && !catalog.IsCloud(model)}, replied)
@@ -271,10 +273,19 @@ func toBlocks(messages []store.Message) []Block {
 			add(b, at)
 		case "assistant":
 			if m.Thinking != "" {
+				if m.ThinkingTimeStart != nil && m.ThinkingTimeEnd != nil {
+					at = *m.ThinkingTimeStart
+				}
 				add(Block{Kind: "thinking", Text: m.Thinking, Model: m.Model}, at)
+				if m.ThinkingTimeEnd != nil {
+					at = *m.ThinkingTimeEnd
+				}
 			}
 			if m.Content != "" {
 				add(Block{Kind: "text", Text: m.Content, Model: m.Model}, at)
+			}
+			if len(m.ToolCalls) > 0 {
+				calls = nil
 			}
 			for _, call := range m.ToolCalls {
 				b := Block{Kind: "tool", Name: call.Function.Name, State: "done"}
@@ -286,21 +297,27 @@ func toBlocks(messages []store.Message) []Block {
 					} else {
 						b.Output = clip(string(*raw))
 					}
+				} else {
+					calls = append(calls, len(blocks))
 				}
 				add(b, at)
 			}
 		case "tool":
-			// What a call from before returned goes with the call.
+			// What a call from before returned goes with the call. They came
+			// back in order.
+			if len(calls) == 0 {
+				break
+			}
+			b := &blocks[calls[0]]
+			calls = calls[1:]
 			output := m.Content
 			if output == "" && m.ToolResult != nil {
 				output = string(*m.ToolResult)
 			}
-			for i := len(blocks) - 1; i >= 0; i-- {
-				if b := &blocks[i]; b.Kind == "tool" && b.Output == "" && (m.ToolName == "" || b.Name == m.ToolName) {
-					b.Output = clip(output)
-					break
-				}
+			if m.ToolResult == nil && strings.HasPrefix(output, "Error: ") {
+				b.State = "failed"
 			}
+			b.Output = clip(output)
 		case "error":
 			b := Block{Kind: "error", Text: m.Content}
 			if m.ToolResult != nil {
