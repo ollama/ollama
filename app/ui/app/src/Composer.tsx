@@ -18,7 +18,7 @@ import {
   ModelMenu,
 } from "./Pickers";
 import { Picture } from "./Picture";
-import { Greeting, Hello } from "./Start";
+import { Greeting, Hello, IncognitoNote } from "./Start";
 import {
   agentMode,
   blank,
@@ -372,6 +372,7 @@ export function Composer({
           <ModelMenu />
           <ContextMenu />
         </div>
+        {centered && incognito && <IncognitoNote />}
       </form>
     </>
   );

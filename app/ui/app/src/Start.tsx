@@ -25,20 +25,23 @@ export function Hello({
 export function Greeting({ incognito }: { incognito?: boolean }) {
   const [night] = useState(late);
   return (
-    <>
-      <h1 className="m-0 truncate text-[20px]/7 font-semibold">
-        {incognito
-          ? "You're incognito"
-          : night
-            ? "Still up?"
-            : "What should we dig into?"}
-      </h1>
-      {incognito && (
-        <p className="m-0 truncate text-[13px]/5 text-muted">
-          This chat isn't saved. It's gone when you leave or quit.
-        </p>
-      )}
-    </>
+    <h1 className="m-0 truncate text-[20px]/7 font-semibold">
+      {incognito
+        ? "You're incognito"
+        : night
+          ? "Still up?"
+          : "What should we dig into?"}
+    </h1>
+  );
+}
+
+// IncognitoNote is well below the message box, which stays where it is in any
+// new chat.
+export function IncognitoNote() {
+  return (
+    <p className="absolute inset-x-6 top-full m-0 mt-8 text-center text-[13px]/5 text-muted">
+      This chat isn't saved. It's gone when you leave or quit.
+    </p>
   );
 }
 
