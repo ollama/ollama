@@ -54,6 +54,34 @@ func TestClientFromEnvironment(t *testing.T) {
 	}
 }
 
+func TestClientFromEnvironmentEscapedProxyPath(t *testing.T) {
+	for _, prefix := range []string{"/team%20one", "/team%2Fone", "/team%2520one", "/%E7%8C%AB"} {
+		t.Run(prefix, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if want := prefix + "/api/version"; r.RequestURI != want {
+					t.Errorf("request URI = %q, want %q", r.RequestURI, want)
+					http.NotFound(w, r)
+					return
+				}
+				fmt.Fprint(w, `{"version":"test"}`)
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL+prefix)
+			client, err := ClientFromEnvironment()
+			if err != nil {
+				t.Fatal(err)
+			}
+			version, err := client.Version(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if version != "test" {
+				t.Fatalf("version = %q, want test", version)
+			}
+		})
+	}
+}
+
 // testError represents an internal error type with status code and message
 // this is used since the error response from the server is not a standard error struct
 type testError struct {
