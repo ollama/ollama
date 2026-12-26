@@ -958,6 +958,8 @@ type ShowResponse struct {
 	Messages       []Message          `json:"messages,omitempty"`
 	RemoteModel    string             `json:"remote_model,omitempty"`
 	RemoteHost     string             `json:"remote_host,omitempty"`
+	SourceURL      string             `json:"source_url,omitempty"`      // upstream release the weights were converted from
+	SourceRevision string             `json:"source_revision,omitempty"` // revision of that release, such as a commit
 	ModelInfo      map[string]any     `json:"model_info"`
 	ProjectorInfo  map[string]any     `json:"projector_info,omitempty"`
 	Tensors        []Tensor           `json:"tensors,omitempty"`

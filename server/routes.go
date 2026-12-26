@@ -2002,6 +2002,8 @@ func getModelInfo(req api.ShowRequest, servingContextLength func(*Model, map[str
 	}
 	resp.Renderer = resolveRendererName(m)
 	resp.Parser = m.Config.Parser
+	resp.SourceURL = m.Config.SourceURL
+	resp.SourceRevision = m.Config.SourceRevision
 	resp.TemplateSource = m.templateSource()
 	if !slices.Contains(resp.Capabilities, model.CapabilityDecision) {
 		resp.Thinking = m.Thinking()
