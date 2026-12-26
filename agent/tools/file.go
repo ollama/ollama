@@ -18,6 +18,7 @@ import (
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/pmezard/go-difflib/difflib"
+	"golang.org/x/text/cases"
 )
 
 const (
@@ -111,7 +112,7 @@ func autorunPath(path string) bool {
 }
 
 func matchesPath(path string, names []string, dirs map[string]bool) bool {
-	parts := strings.FieldsFunc(strings.ToLower(path), func(r rune) bool { return r == '/' || r == '\\' })
+	parts := strings.FieldsFunc(cases.Fold().String(path), func(r rune) bool { return r == '/' || r == '\\' })
 	if len(parts) == 0 {
 		return false
 	}

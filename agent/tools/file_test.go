@@ -626,7 +626,7 @@ func TestReadRejectsParentOutsideCurrentWorkingDir(t *testing.T) {
 func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 	dir := t.TempDir()
 	tool := &Read{}
-	for _, name := range []string{"README.md", ".ENV.local", "private.pem"} {
+	for _, name := range []string{"README.md", ".ENV.local", "private.pem", "credential\u017f", ".\u00dfh"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("text"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -652,6 +652,7 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 		outside, "../other", ".git/hooks/pre-commit", "new/.ollama/config", "new/credentials.json", "agents.md",
 		"AGENTS.md.", "AGENTS.md ", "server.key.", "GIT~1/hooks/pre-commit",
 		"LaunchAgents/agent.plist", "WindowsPowerShell/Microsoft.PowerShell_profile.ps1", "Start Menu/Programs/Startup/run.cmd",
+		"id_r\u017fa", "LaunchAgent\u017f/agent.plist",
 	}
 	if err := os.Symlink(".", filepath.Join(dir, "alias")); err == nil {
 		protected = append(protected, "alias/new.txt")
