@@ -133,7 +133,7 @@ func TestShortConvolutionAddMatchesSeparateSum(t *testing.T) {
 						history := draftTestValues(rng, 1, 1, prefix, channels)
 						x := draftTestValues(rng, 1, 1, tokens, channels)
 						residual := draftTestValues(rng, 2, 1, tokens, channels).AsType(dtypes[0])
-						if sum, _ := mlx.ShortConvolutionAdd(mlx.Zeros(x.DType(), 1, taps-1, channels), x, conv.Weight, residual, 0.5, dtypes[1]); sum == nil {
+						if sum, _ := shortConvolutionAdd(mlx.Zeros(x.DType(), 1, taps-1, channels), x, conv.Weight, residual, 0.5, dtypes[1]); sum == nil {
 							t.Fatalf("%s: the fused convolution add declined", name)
 						}
 						fusedCache, separateCache := cache.NewRecurrentCache(taps-1, channels, 1, 1, 1), cache.NewRecurrentCache(taps-1, channels, 1, 1, 1)

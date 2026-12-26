@@ -380,9 +380,7 @@ for arg in "$@"; do
 done
 exit 0
 `, logPath, logPath)
-	if err := os.WriteFile(filepath.Join(tmpDir, "muse"), []byte(script), 0o755); err != nil {
-		t.Fatalf("failed to write fake muse: %v", err)
-	}
+	linkScript(t, filepath.Join(tmpDir, "muse"), script)
 	t.Setenv("PATH", tmpDir)
 
 	m := &Muse{}

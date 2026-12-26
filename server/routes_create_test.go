@@ -2966,6 +2966,37 @@ func TestCreateFromSafetensorsModel_PreservesConfig(t *testing.T) {
 	}
 }
 
+func TestCreateFromNemotronDecision(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	var s Server
+	base := model.ConfigV2{ModelFormat: "safetensors", Renderer: "nemotron-decision", Capabilities: []string{"decision"}}
+	createSafetensorsTestModel(t, "decision-base", base, nil)
+	for _, renderer := range []string{"", base.Renderer} {
+		w := createRequest(t, s.CreateHandler, api.CreateRequest{Model: "child", From: "decision-base", Renderer: renderer, Stream: &stream})
+		if w.Code != http.StatusOK {
+			t.Fatalf("renderer %q: %d %s", renderer, w.Code, w.Body.String())
+		}
+		if got := readCreatedModelConfig(t, "child"); got.Renderer != base.Renderer || got.Parser != "" {
+			t.Fatalf("wrong scoring route: %+v", got)
+		}
+	}
+	for _, req := range []api.CreateRequest{
+		{Model: "child", From: "decision-base", Renderer: "d3", Stream: &stream},
+		{Model: "bad-child", From: "decision-base", Parser: "qwen3", Stream: &stream},
+	} {
+		w := createRequest(t, s.CreateHandler, req)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), base.Renderer) {
+			t.Errorf("incompatible override: %d %s", w.Code, w.Body.String())
+		}
+	}
+	if got := readCreatedModelConfig(t, "child"); got.Renderer != base.Renderer {
+		t.Errorf("replaced working child with renderer %q", got.Renderer)
+	}
+	if _, err := manifest.ParseNamedManifest(model.ParseName("bad-child")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("invalid child manifest: got %v, want not found", err)
+	}
+}
+
 func TestCreateFromSafetensorsModel_AppliesOnlyExplicitOverrides(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("OLLAMA_MODELS", t.TempDir())

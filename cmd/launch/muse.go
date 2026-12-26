@@ -376,14 +376,7 @@ func loadedContextLength(model string) (int, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), museLoadTimeout)
 	defer cancel()
-	if err := client.Generate(ctx, &api.GenerateRequest{Model: model}, func(api.GenerateResponse) error { return nil }); err != nil {
-		return 0, err
-	}
-	// Context metadata is optional; a stalled lookup must not hold up launch
-	// for the remainder of a large model's load timeout.
-	lookupCtx, cancelLookup := context.WithTimeout(ctx, 5*time.Second)
-	defer cancelLookup()
-	return LoadedContextWindow(lookupCtx, client, model), nil
+	return loadModelContextLength(ctx, client, contextModelRef{name: model})
 }
 
 // museRunModels puts the model being launched first, since muse takes its

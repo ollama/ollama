@@ -1,10 +1,13 @@
 package cmd
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/model"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -146,4 +149,160 @@ func TestExtractFileDataWAV(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, imgs, 1)
 	assert.Equal(t, "before  after", cleaned)
+}
+
+func TestSetUsageThinkingOptions(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		thinking *model.Thinking
+		want     string
+		bareHelp string
+	}{
+		{"requested example", &model.Thinking{Values: []any{false, "low", "high", "max"}, Default: "high"}, "Set thinking mode (false, low, high, max)", "Enable thinking (default: high)"},
+		{"named levels", &model.Thinking{Values: []any{false, "low", "medium", "high", "xhigh", "max"}, Default: "high"}, "Set thinking mode (false, low, medium, high, xhigh, max)", "Enable thinking (default: high)"},
+		{"boolean controls", &model.Thinking{Values: []any{false, true}, Default: true}, "Set thinking mode (false, true)", "Enable thinking (default: true)"},
+		{"fixed thinking", &model.Thinking{Values: []any{true}, Default: true}, "Set thinking mode (true)", "Enable thinking (default: true)"},
+		{"no metadata", nil, "", "Enable thinking"},
+		{"invalid metadata", &model.Thinking{Values: []any{false, false}, Default: false}, "", "Enable thinking"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			writeSetUsage(&out, tt.thinking, false)
+			if tt.want != "" {
+				assert.Contains(t, out.String(), tt.want)
+			}
+			assert.Contains(t, out.String(), "/set think             "+tt.bareHelp)
+			assert.Contains(t, out.String(), "/set nothink           Disable thinking")
+			assert.NotContains(t, out.String(), "Alias for /set think false")
+			assert.NotContains(t, out.String(), "No named thinking values advertised")
+			if !tt.thinking.Valid() {
+				assert.NotContains(t, out.String(), "/set think <value>")
+			}
+		})
+	}
+}
+
+func TestSetUsageOmitsThinkingWhenUnsupported(t *testing.T) {
+	for _, thinking := range []*model.Thinking{
+		{Values: []any{false}, Default: false},
+		nil,
+	} {
+		var out bytes.Buffer
+		writeSetUsage(&out, thinking, true)
+		assert.NotContains(t, out.String(), "/set think")
+		assert.NotContains(t, out.String(), "/set nothink")
+		assert.NotContains(t, out.String(), "No named thinking values advertised")
+		assert.Contains(t, out.String(), "/set quiet")
+	}
+}
+
+func TestSetInteractiveThinking(t *testing.T) {
+	qwen := &model.Thinking{Values: []any{false, "low", "high"}, Default: "high"}
+	for _, tt := range []struct {
+		name     string
+		command  string
+		raw      string
+		thinking *model.Thinking
+		want     any
+		wantErr  string
+	}{
+		{"bare think", "think", "", qwen, "high", ""},
+		{"bare think named default", "think", "", &model.Thinking{Values: []any{false, "low", "medium", "high"}, Default: "medium"}, "medium", ""},
+		{"bare think boolean default", "think", "", &model.Thinking{Values: []any{false, true}, Default: false}, false, ""},
+		{"bare think without metadata", "think", "", nil, true, ""},
+		{"explicit true", "think", "true", qwen, true, ""},
+		{"explicit false", "think", "false", qwen, false, ""},
+		{"nothink alias", "nothink", "", qwen, false, ""},
+		{"named level", "think", "low", qwen, "low", ""},
+		{"model-defined none", "think", "none", &model.Thinking{Values: []any{false, "none", "high"}, Default: "high"}, "none", ""},
+		{"unknown level", "think", "randomvalue", qwen, nil, "supported: false, low, high"},
+		{"unsupported off", "think", "off", qwen, nil, "supported: false, low, high"},
+		{"case sensitive", "think", "LOW", qwen, nil, "supported: false, low, high"},
+		{"missing metadata", "think", "low", nil, nil, "does not advertise levels"},
+		{"invalid metadata", "think", "low", &model.Thinking{Values: []any{false, false}, Default: false}, nil, "does not advertise levels"},
+		{"boolean without metadata", "think", "false", nil, false, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := runOptions{Think: &api.ThinkValue{Value: "high"}, ThinkingControls: tt.thinking}
+			err := setInteractiveThinking(&opts, tt.command, tt.raw)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+				assert.Equal(t, "high", opts.Think.Value)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, opts.Think.Value)
+		})
+	}
+}
+
+func TestSetInteractiveThinkingUnsupportedModel(t *testing.T) {
+	for _, tt := range []struct {
+		command string
+		raw     string
+	}{
+		{"think", ""},
+		{"think", "true"},
+		{"think", "false"},
+		{"think", "high"},
+		{"nothink", ""},
+	} {
+		t.Run(tt.command+"/"+tt.raw, func(t *testing.T) {
+			opts := runOptions{Model: "molmo3", NoThinking: true}
+			err := setInteractiveThinking(&opts, tt.command, tt.raw)
+			assert.ErrorContains(t, err, `"molmo3" does not support thinking`)
+			assert.Nil(t, opts.Think)
+		})
+	}
+
+	opts := runOptions{Model: "molmo3", NoThinking: true, Think: &api.ThinkValue{Value: "high"}}
+	err := setInteractiveThinking(&opts, "think", "low")
+	assert.ErrorContains(t, err, `"molmo3" does not support thinking`)
+	assert.Equal(t, "high", opts.Think.Value)
+}
+
+func TestResetThinkingForLoadedModel(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		old  any
+		caps []model.Capability
+		want any
+	}{
+		{"explicit on to nonthinking", "high", []model.Capability{model.CapabilityCompletion}, nil},
+		{"implicit on to nonthinking", true, []model.Capability{model.CapabilityCompletion}, nil},
+		{"explicit off to thinking", false, []model.Capability{model.CapabilityCompletion, model.CapabilityThinking}, true},
+		{"named level to another thinker", "high", []model.Capability{model.CapabilityCompletion, model.CapabilityThinking}, true},
+		{"thinking to decision", "high", []model.Capability{model.CapabilityDecision}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := runOptions{Think: &api.ThinkValue{Value: tt.old}}
+			if err := resetThinkingForLoadedModel(&opts, tt.caps); err != nil {
+				t.Fatal(err)
+			}
+			if tt.want == nil {
+				assert.Nil(t, opts.Think)
+			} else {
+				assert.Equal(t, tt.want, opts.Think.Value)
+			}
+		})
+	}
+}
+
+func TestSupportsInteractiveChat(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		caps []model.Capability
+		want bool
+	}{
+		{"legacy server without capabilities", nil, true},
+		{"chat", []model.Capability{model.CapabilityCompletion}, true},
+		{"decision", []model.Capability{model.CapabilityDecision}, true},
+		{"chat and speech", []model.Capability{model.CapabilityCompletion, model.CapabilitySpeech}, true},
+		{"speech only", []model.Capability{model.CapabilitySpeech}, false},
+		{"embedding only", []model.Capability{model.CapabilityEmbedding}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, supportsInteractiveChat(tt.caps))
+		})
+	}
 }

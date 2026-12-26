@@ -626,16 +626,16 @@ func (m *Model) EnableCompile() bool {
 	return true
 }
 
+// Prefer bare layer paths over their model-prefixed alternatives.
+var weightPrefixes = [...]string{
+	"", "language_model.", "model.language_model.",
+	"model.", "language_model.model.", "model.language_model.model.",
+}
+
 func resolveWeightPrefix(tensors map[string]*mlx.Array) string {
-	for _, prefix := range []string{"", "language_model.", "model.language_model."} {
+	for _, prefix := range weightPrefixes {
 		if tensors[prefix+"embed_tokens.weight"] != nil {
 			return prefix
-		}
-	}
-	// Also try with "model." before the layer path.
-	for _, prefix := range []string{"", "language_model.", "model.language_model."} {
-		if tensors[prefix+"model.embed_tokens.weight"] != nil {
-			return prefix + "model."
 		}
 	}
 	return ""
@@ -854,15 +854,18 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 
 		// Attention projections.
 		layer.Attention.QProj = linears.Make(layerPrefix + ".self_attn.q_proj")
-		layer.Attention.KProj = linears.Make(layerPrefix + ".self_attn.k_proj")
-		layer.Attention.VProj = linears.Make(layerPrefix + ".self_attn.v_proj")
 		layer.Attention.OProj = linears.Make(layerPrefix + ".self_attn.o_proj")
 
 		if w := tensors[layerPrefix+".self_attn.q_norm.weight"]; w != nil {
 			layer.Attention.QNorm = nn.NewRMSNorm(w, m.RMSNormEps)
 		}
-		if w := tensors[layerPrefix+".self_attn.k_norm.weight"]; w != nil {
-			layer.Attention.KNorm = nn.NewRMSNorm(w, m.RMSNormEps)
+		// Shared layers consume their donor's KV, not the frozen sidecar.
+		if !isShared {
+			layer.Attention.KProj = linears.Make(layerPrefix + ".self_attn.k_proj")
+			layer.Attention.VProj = linears.Make(layerPrefix + ".self_attn.v_proj")
+			if w := tensors[layerPrefix+".self_attn.k_norm.weight"]; w != nil {
+				layer.Attention.KNorm = nn.NewRMSNorm(w, m.RMSNormEps)
+			}
 		}
 
 		// MLP.
@@ -1061,15 +1064,15 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		if layer.Attention.QProj == nil || layer.Attention.OProj == nil {
 			return fmt.Errorf("layer %d: missing attention q/o projections", i)
 		}
-		if layer.Attention.KProj == nil {
+		if !isShared && layer.Attention.KProj == nil {
 			return fmt.Errorf("layer %d: missing attention k projection", i)
 		}
 		// VProj is nil for K=V full-attention layers (value_states = key_states).
 		useAltAttn := m.AttentionKEqV && !isSliding
-		if layer.Attention.VProj == nil && !useAltAttn {
+		if !isShared && layer.Attention.VProj == nil && !useAltAttn {
 			return fmt.Errorf("layer %d: missing attention v projection", i)
 		}
-		if layer.Attention.QNorm == nil || layer.Attention.KNorm == nil {
+		if layer.Attention.QNorm == nil || (!isShared && layer.Attention.KNorm == nil) {
 			return fmt.Errorf("layer %d: missing attention q/k norms", i)
 		}
 		if layer.MLP.GateProj == nil || layer.MLP.UpProj == nil || layer.MLP.DownProj == nil {

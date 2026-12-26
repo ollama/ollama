@@ -54,7 +54,9 @@ func runLongInputContext(t *testing.T) {
 	pullOrSkip(ctx, t, client, req.Model)
 
 	var response strings.Builder
+	thinking := logThinkingOnFailure(t)
 	err := client.Chat(ctx, &req, func(resp api.ChatResponse) error {
+		thinking(resp.Message.Thinking)
 		response.WriteString(resp.Message.Content)
 		return nil
 	})

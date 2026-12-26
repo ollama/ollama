@@ -11,9 +11,11 @@ import (
 
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/sample"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
@@ -28,6 +30,27 @@ func (textOnlyModel) Forward(*batch.Batch, []cache.Layer) (*mlx.Array, *mlx.Arra
 func (textOnlyModel) Unembed(x *mlx.Array) *mlx.Array { return x }
 func (textOnlyModel) Tokenizer() *tokenizer.Tokenizer { return nil }
 func (textOnlyModel) MaxContextLength() int           { return 0 }
+
+type guardedTextOnlyModel struct{ textOnlyModel }
+
+func (guardedTextOnlyModel) ValidatePromptToken(token int32) error {
+	if token == 1 {
+		return fmt.Errorf("unsupported prompt token")
+	}
+	return nil
+}
+
+func TestPrepareRejectsUnsupportedPromptToken(t *testing.T) {
+	tok, err := tokenizer.LoadFromBytes([]byte(`{"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{Model: guardedTextOnlyModel{}, Tokenizer: tok, contextLength: 4096}
+	req := &request{CompletionRequest: CompletionRequest{Prompt: "b"}}
+	if err := r.Prepare(req); err == nil || !strings.Contains(err.Error(), "unsupported prompt token") {
+		t.Fatalf("Prepare error = %v, want unsupported prompt token", err)
+	}
+}
 
 func TestPrepareRejectsMediaWithoutSupport(t *testing.T) {
 	r := &Runner{Model: textOnlyModel{}}
@@ -322,4 +345,64 @@ func driveTestDecoder(ctx context.Context, r *Runner, request request, session *
 		return ctx.Err()
 	}
 	return err
+}
+
+type stateTrackingCache struct {
+	*cache.KVCache
+	stateCalls int
+}
+
+func (c *stateTrackingCache) State() []*mlx.Array {
+	c.stateCalls++
+	return c.KVCache.State()
+}
+
+func TestPipelinedDecoderEvaluatesCacheState(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		tok := newTestTokenizer(t, []int32{7})
+		m := &schedulingModel{fakeMTPModel: fakeMTPModel{tok: tok}}
+		r := &Runner{
+			Model:     m,
+			Tokenizer: tok,
+			Sampler:   sample.New(4096),
+		}
+		defer r.Sampler.Free()
+
+		c := &stateTrackingCache{KVCache: cache.NewKVCache()}
+		defer c.Free()
+
+		r.Sampler.Add(0, sample.Options{Temperature: 0}, nil)
+
+		var d *pipelinedDecoder
+		mlx.Scoped(func() {
+			d = r.pipelinedDecoder(
+				0, nil, []cache.Cache{c},
+				mlx.FromValues([]int32{1}, 1, 1),
+				0, nil, nil,
+			)
+		})
+		defer d.close()
+
+		if c.stateCalls == 0 {
+			t.Fatal("initial decode did not collect persistent cache state")
+		}
+
+		for range 8 {
+			before := c.stateCalls
+			mlx.Scoped(func() {
+				results, err := d.next(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(results) != 1 || results[0].Token.Int() != 1 {
+					t.Fatal("unexpected sampled token")
+				}
+			})
+			if c.stateCalls <= before {
+				t.Fatal("decode step did not collect persistent cache state")
+			}
+		}
+
+		mlx.DefaultStream().Synchronize()
+	})
 }

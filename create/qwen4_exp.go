@@ -1,9 +1,75 @@
 package create
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 )
+
+// Qwen4 MoE checkpoints keep the publisher's tiktoken tokenizer at the root and
+// the HF-compatible tokenizer.json only under tokenizer-compat/.
+const qwen4CompatTokenizer = "tokenizer-compat/tokenizer.json"
+
+const (
+	qwen4NativeTokenizer      = "tiktoken.model"
+	qwen4NativeTokenizerLayer = "tiktoken.json"
+)
+
+// qwen4TokenizerFiles retains the compatibility tokenizer when supplied by
+// the checkpoint. Clef 2 only ships the native ranks file.
+func qwen4TokenizerFiles(dir string, names []string) ([]string, error) {
+	if slices.Contains(names, "tokenizer.json") {
+		return nil, nil
+	}
+	if _, err := os.Stat(filepath.Join(dir, "config.json")); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	cfg, _, err := readSourceModelConfig(dir)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Architecture() != "Qwen4MoeForConditionalGeneration" {
+		return nil, nil
+	}
+	for _, name := range []string{qwen4CompatTokenizer, qwen4NativeTokenizer} {
+		info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(name)))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("Qwen4 tokenizer %s must be a regular file", name)
+		}
+		return []string{name}, nil
+	}
+	return nil, fmt.Errorf("Qwen4 checkpoint without tokenizer.json requires %s or %s", qwen4CompatTokenizer, qwen4NativeTokenizer)
+}
+
+// Store native ranks in a JSON layer for the runtime while retaining the
+// publisher bytes verbatim inside the layer.
+func importQwen4NativeTokenizer(ctx context.Context, dir, prefix string, store BlobStore) (LayerInfo, error) {
+	ranks, err := os.ReadFile(filepath.Join(dir, qwen4NativeTokenizer))
+	if err != nil {
+		return LayerInfo{}, err
+	}
+	data, err := json.Marshal(struct {
+		Ranks []byte `json:"ranks"`
+	}{Ranks: ranks})
+	if err != nil {
+		return LayerInfo{}, err
+	}
+	return store.WriteBlob(ReaderWithContext(ctx, bytes.NewReader(data)), mediaTypeImageJSON, prefix+qwen4NativeTokenizerLayer)
+}
 
 type qwen4ExpImportTransform struct{}
 

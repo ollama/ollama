@@ -375,7 +375,10 @@
             {%- if not (role == 'model' and message.get('tool_calls')) -%}
                 {{- captured_content -}}
             {%- endif -%}
-            {%- set has_content = captured_content | trim | length > 0 -%}
+            {#- Fix A (16 Nov 2026): for an assistant message with tool calls, the text is written before the calls
+                (above), so it must not count as content after the tool responses. Without this, a mixed turn
+                (text + tool call) that is last in the history ends with <turn|> and no new model header. -#}
+            {%- set has_content = (captured_content | trim | length > 0) and not (role == 'model' and message.get('tool_calls')) -%}
 
         {#- Forward-scan: find next non-tool message role for continuation detection -#}
         {%- set next_nt = namespace(role=None, found=false) -%}

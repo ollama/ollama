@@ -8,6 +8,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlx/mlxtest"
+	"github.com/ollama/ollama/mlxrunner/model"
+	modeltypes "github.com/ollama/ollama/types/model"
 )
 
 func TestDraftConfigBoundsAndCausality(t *testing.T) {
@@ -96,6 +102,49 @@ func TestDraftConfigNoRoPELayers(t *testing.T) {
 	}
 }
 
+// Drafts exported from SpecForge/SGLang were trained on the hidden state
+// passed into the layer after each tap; others on the layer output. The
+// loader hands that choice to targets that can honor it.
+func TestDraftConfigTapsLayerInputs(t *testing.T) {
+	const base = `"hidden_size":2,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"vocab_size":2,"dflash_config":{"block_size":8,"mask_token_id":1,"target_layer_ids":[1]}`
+	for _, tc := range []struct {
+		name, extra string
+		want        bool
+	}{
+		{"no artifact", ``, false},
+		{"sglang artifact", `,"specforge_artifact":{"format":"sglang","version":1}`, true},
+		{"other artifact", `,"specforge_artifact":{"format":"hf"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_MODELS", t.TempDir())
+			layer, err := manifest.NewLayer(strings.NewReader("{"+base+tc.extra+"}"), manifest.MediaTypeImageJSON)
+			if err != nil {
+				t.Fatal(err)
+			}
+			layer.Name = "draft/config.json"
+			root := &model.Root{Manifest: &manifest.Manifest{Layers: []manifest.Layer{layer}}, Draft: &modeltypes.Draft{}}
+			mlxtest.Run(t, func(t *mlxtest.T) {
+				target := &layerInputRecordingTarget{draftRotaryTarget: &draftRotaryTarget{embeddings: mlx.FromValues([]float32{1, 2, -2, 1, 0.5, -1}, 3, 2)}}
+				if _, err := newModel(root, target, false); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(target.layerInputs, []bool{tc.want}) {
+					t.Fatalf("TapLayerInputs calls = %v, want [%v]", target.layerInputs, tc.want)
+				}
+			})
+		})
+	}
+}
+
+type layerInputRecordingTarget struct {
+	*draftRotaryTarget
+	layerInputs []bool
+}
+
+func (t *layerInputRecordingTarget) TapLayerInputs(inputs bool) {
+	t.layerInputs = append(t.layerInputs, inputs)
+}
+
 func FuzzDraftConfig(f *testing.F) {
 	f.Add([]byte(`{"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"is_causal":false,"vocab_size":64,"dflash_config":{"block_size":8,"mask_token_id":7,"target_layer_ids":[1,3],"conv_group_size":16,"conv_kernel_size":2,"selector_rank":4,"selector_top_k":2}}`))
 	f.Add([]byte(`{"num_hidden_layers":-1}`))
@@ -127,4 +176,36 @@ func FuzzDraftConfig(f *testing.F) {
 			t.Fatalf("unsafe accepted dflash2 dimensions: %+v", c)
 		}
 	})
+}
+
+// The selector softcap is read from dflash_config, and a tap may equal the
+// trained layer count (a final-norm tap, checked against the target later).
+func TestDFlash2SoftcapAndFinalTapConfig(t *testing.T) {
+	base := `{"hidden_size":32,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"vocab_size":64,"num_target_layers":48,"dflash_config":{"block_size":8,"mask_token_id":7,"target_layer_ids":[5,23,41,48]%s}}`
+	for _, tt := range []struct {
+		name, extra string
+		valid       bool
+		capValue    float32
+		after       bool
+	}{
+		{"no softcap", "", true, 0, false},
+		{"before by default", `,"final_logit_softcapping":30`, true, 30, false},
+		{"before explicit", `,"final_logit_softcapping":30,"selector_softcap_mode":"before_correction"`, true, 30, false},
+		{"after correction", `,"final_logit_softcapping":30,"selector_softcap_mode":"after_correction"`, true, 30, true},
+		{"unknown mode", `,"final_logit_softcapping":30,"selector_softcap_mode":"sometimes"`, false, 0, false},
+		{"negative cap", `,"final_logit_softcapping":-1`, false, 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := parseConfig([]byte(fmt.Sprintf(base, tt.extra)))
+			if (err == nil) != tt.valid {
+				t.Fatalf("parseConfig error=%v valid=%v", err, tt.valid)
+			}
+			if tt.valid && (c.FinalLogitSoftcap != tt.capValue || c.SoftcapAfterCorrection != tt.after) {
+				t.Fatalf("softcap %g after %v, want %g after %v", c.FinalLogitSoftcap, c.SoftcapAfterCorrection, tt.capValue, tt.after)
+			}
+		})
+	}
+	if _, err := parseConfig([]byte(`{"hidden_size":32,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":8,"num_target_layers":48,"dflash_config":{"block_size":8,"mask_token_id":7,"target_layer_ids":[5,49]}}`)); err == nil {
+		t.Fatal("a tap past the final norm was accepted")
+	}
 }

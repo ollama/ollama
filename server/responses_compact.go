@@ -113,6 +113,10 @@ func (s *Server) handleResponsesCompaction(c *gin.Context, plan *openai.Response
 		}
 
 		response := s.runResponsesCompactionInference(c, request)
+		if response.copyErr != nil {
+			writeResponsesCompactionError(c, http.StatusBadGateway, "compaction_failed", response.copyErr.Error())
+			return
+		}
 		if response.status < http.StatusOK || response.status >= http.StatusMultipleChoices {
 			if !overflowRetried && c.Request.Context().Err() == nil && isCompactionContextLimit(response) {
 				if removed := plan.TrimForContextLimit(); removed > 0 {
@@ -169,7 +173,12 @@ func isCompactionContextLimit(response *responsesInferenceRecorder) bool {
 // compaction dispatcher. This keeps local and cloud model selection identical
 // to an ordinary request and permits one isolated repair retry.
 func (s *Server) runResponsesCompactionInference(c *gin.Context, body []byte) *responsesInferenceRecorder {
+	recorder := &responsesInferenceRecorder{header: make(http.Header)}
 	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Next()
+		recorder.copyErr = c.GetError(cloudProxyCopyErrorKey)
+	})
 	router.POST("/v1/responses",
 		cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable),
 		middleware.ResponsesMiddleware(),
@@ -185,15 +194,15 @@ func (s *Server) runResponsesCompactionInference(c *gin.Context, body []byte) *r
 	req.Header.Set("Content-Type", "application/json")
 	req.ContentLength = int64(len(body))
 
-	recorder := &responsesInferenceRecorder{header: make(http.Header)}
 	router.ServeHTTP(recorder, req)
 	return recorder
 }
 
 type responsesInferenceRecorder struct {
-	header http.Header
-	body   bytes.Buffer
-	status int
+	copyErr error
+	header  http.Header
+	body    bytes.Buffer
+	status  int
 }
 
 func (r *responsesInferenceRecorder) Header() http.Header {

@@ -18,14 +18,9 @@ const (
 	CharCtrlL     = 12
 	CharEnter     = 13
 	CharNext      = 14
-	CharCtrlO     = 15 // Ctrl+O - used for expanding tool output
 	CharPrev      = 16
-	CharBckSearch = 18
-	CharFwdSearch = 19
-	CharTranspose = 20
 	CharCtrlU     = 21
 	CharCtrlW     = 23
-	CharCtrlY     = 25
 	CharCtrlZ     = 26
 	CharEsc       = 27
 	CharSpace     = 32
@@ -46,16 +41,11 @@ const (
 const (
 	Esc = "\x1b"
 
-	CursorSave    = Esc + "[s"
-	CursorRestore = Esc + "[u"
-
-	CursorEOL  = Esc + "[E"
 	CursorBOL  = Esc + "[1G"
 	CursorHide = Esc + "[?25l"
 	CursorShow = Esc + "[?25h"
 
 	ClearToEOL  = Esc + "[K"
-	ClearLine   = Esc + "[2K"
 	ClearScreen = Esc + "[2J"
 	CursorReset = Esc + "[0;0f"
 
@@ -85,10 +75,9 @@ func CursorLeftN(n int) string {
 }
 
 var (
-	CursorUp    = CursorUpN(1)
-	CursorDown  = CursorDownN(1)
-	CursorRight = CursorRightN(1)
-	CursorLeft  = CursorLeftN(1)
+	CursorUp   = CursorUpN(1)
+	CursorDown = CursorDownN(1)
+	CursorLeft = CursorLeftN(1)
 )
 
 const (

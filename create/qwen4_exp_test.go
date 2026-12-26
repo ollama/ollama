@@ -1,6 +1,67 @@
 package create
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestQwen4CompatTokenizerConfigFile(t *testing.T) {
+	const (
+		qwen4Config = `{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}`
+		otherConfig = `{"architectures":["Qwen3_5MoeForConditionalGeneration"],"model_type":"qwen3_5_moe"}`
+	)
+	source := func(t *testing.T, config string, rootTokenizer, compatTokenizer bool) string {
+		t.Helper()
+		dir := t.TempDir()
+		writeConfigJSON(t, dir, config)
+		if rootTokenizer {
+			if err := os.WriteFile(filepath.Join(dir, "tokenizer.json"), []byte(`{}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if compatTokenizer {
+			if err := os.Mkdir(filepath.Join(dir, "tokenizer-compat"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(qwen4CompatTokenizer)), []byte(`{}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+
+	for _, tt := range []struct {
+		name           string
+		config         string
+		root, compat   bool
+		wantCompat     bool
+		wantErrContain string
+	}{
+		{name: "qwen4 without a root tokenizer", config: qwen4Config, compat: true, wantCompat: true},
+		{name: "root tokenizer wins", config: qwen4Config, root: true, compat: true},
+		{name: "other architectures ignore the folder", config: otherConfig, compat: true},
+		{name: "qwen4 without any tokenizer", config: qwen4Config, wantErrContain: qwen4CompatTokenizer},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			files, err := SafetensorsConfigFiles(source(t, tt.config, tt.root, tt.compat))
+			if tt.wantErrContain != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErrContain) {
+					t.Fatalf("err = %v, want one naming %s", err, tt.wantErrContain)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := slices.Contains(files, qwen4CompatTokenizer); got != tt.wantCompat {
+				t.Fatalf("compat tokenizer listed = %v, want %v: %v", got, tt.wantCompat, files)
+			}
+		})
+	}
+}
 
 func TestQwen4ExpQuantizationType(t *testing.T) {
 	policy := qwen4ExpImportTransform{}

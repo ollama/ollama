@@ -2,9 +2,9 @@ package mlx
 
 import "math"
 
-// mxfp8Metal reconstructs MXFP8 values: blocks of 32 share a power-of-two
+// MXFP8Metal reconstructs MXFP8 values: blocks of 32 share a power-of-two
 // scale at least the block maximum over 448, and each value rounds to E4M3FN.
-const mxfp8Metal = nvfp4RoundingMetal + `
+const MXFP8Metal = NVFP4RoundingMetal + `
 inline float mxfp8_value(float x, float block_max) {
     float raw = block_max * (1.0f / 448.0f);
     uint bits = as_type<uint>(raw);
@@ -47,7 +47,7 @@ var mxfp8Quantize = &gpuKernel{
 	name:    "mxfp8_quantize",
 	inputs:  []string{"x"},
 	outputs: []string{"values"},
-	metal: gpuSource{header: mxfp8Metal, source: `
+	metal: gpuSource{header: MXFP8Metal, source: `
 #pragma clang fp contract(off) reassociate(off)
 uint i = thread_position_in_grid.x;
 float v = float(x[i]);

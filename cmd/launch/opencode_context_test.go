@@ -222,6 +222,7 @@ func TestOpenCodeRunConfigDiagnostic(t *testing.T) {
 	for _, tt := range []struct {
 		name, diagnostic string
 		want             []string
+		alternateV2      bool
 	}{
 		{
 			name:       "invalid field",
@@ -243,6 +244,11 @@ func TestOpenCodeRunConfigDiagnostic(t *testing.T) {
 			diagnostic: "Unexpected error: SYNTHETIC_SECRET\n",
 		},
 		{
+			name:        "selected V2 config failure",
+			diagnostic:  "Unexpected error: SYNTHETIC_SECRET\n",
+			alternateV2: true,
+		},
+		{
 			name:       "oversized diagnostic",
 			diagnostic: "Error: Configuration is invalid at %s\n↳ Expected string, got " + strings.Repeat("SYNTHETIC_SECRET ", 6000) + "model\n",
 		},
@@ -254,23 +260,36 @@ func TestOpenCodeRunConfigDiagnostic(t *testing.T) {
 			diagnostic := strings.ReplaceAll(tt.diagnostic, "%s", path)
 			t.Setenv("OPENCODE_TEST_DIAGNOSTIC", diagnostic)
 			script := "#!/bin/sh\n[ \"$1 $2\" = 'debug config' ] || exit 99\nprintf '%s' 'SYNTHETIC_SECRET'\nprintf '%s' \"$OPENCODE_TEST_DIAGNOSTIC\" >&2\nexit 1\n"
-			if err := os.WriteFile(filepath.Join(dir, "opencode"), []byte(script), 0o755); err != nil {
-				t.Fatal(err)
+			executable := filepath.Join(dir, "opencode")
+			if tt.alternateV2 {
+				executable = filepath.Join(dir, "opencode-v2")
 			}
+			linkScript(t, executable, script)
 			t.Setenv("PATH", dir)
 			previous := openCodeLoadedContextLength
 			openCodeLoadedContextLength = func(string) (int, error) { return 8192, nil }
 			t.Cleanup(func() { openCodeLoadedContextLength = previous })
 			openCodeReadConfig = readOpenCodeConfig
+			runner := &OpenCode{}
+			if tt.alternateV2 {
+				runner.profileBinary = &openCodeProfileBinary{path: executable, version: "2.5.1"}
+			}
 			var err error
 			stderr := captureStderr(t, func() {
-				err = (&OpenCode{}).Run("local", []LaunchModel{{Name: "local"}}, nil)
+				err = runner.Run("local", []LaunchModel{{Name: "local"}}, nil)
 			})
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
 				t.Fatalf("config failure allowed launch or lost its cause: %v", err)
 			}
-			want := append([]string{"opencode debug config"}, tt.want...)
+			commands := []string{"`opencode debug config`"}
+			if tt.alternateV2 {
+				commands = []string{"`debug config --standalone`", executable}
+				if strings.Contains(err.Error(), "`opencode debug config`") {
+					t.Errorf("V2 config failure suggests the primary executable: %v", err)
+				}
+			}
+			want := append(commands, tt.want...)
 			for _, text := range want {
 				text = strings.ReplaceAll(text, "%s", path)
 				if !strings.Contains(err.Error(), text) {
@@ -288,20 +307,27 @@ func TestOpenCodeReadConfigBoundsDescendantWait(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a POSIX shell wrapper")
 	}
-	dir := t.TempDir()
-	setTestHome(t, dir)
-	// Like the npm launcher, the wrapper starts a child with inherited output.
-	if err := os.WriteFile(filepath.Join(dir, "opencode"), []byte("#!/bin/sh\nsleep 10 &\nwait\n"), 0o755); err != nil {
-		t.Fatal(err)
+	// Like the npm launcher, the wrapper waits for a child with inherited
+	// output. Use absolute paths so the wait can overlap other tests.
+	path := filepath.Join(t.TempDir(), "opencode")
+	linkScript(t, path, "#!/bin/sh\n/bin/sleep 10 &\nwait\n")
+	type result struct {
+		err     error
+		elapsed time.Duration
 	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	started := time.Now()
-	_, err := readOpenCodeConfig()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("lookup error = %v, want deadline exceeded", err)
+	done := make(chan result, 1)
+	go func() {
+		started := time.Now()
+		_, err := readOpenCodeConfigAt(path, false)
+		done <- result{err, time.Since(started)}
+	}()
+	t.Parallel()
+	got := <-done
+	if !errors.Is(got.err, context.DeadlineExceeded) {
+		t.Fatalf("lookup error = %v, want deadline exceeded", got.err)
 	}
-	if elapsed := time.Since(started); elapsed > 9*time.Second {
-		t.Fatalf("lookup waited for descendant output after cancellation: %v", elapsed)
+	if got.elapsed > 9*time.Second {
+		t.Fatalf("lookup waited for descendant output after cancellation: %v", got.elapsed)
 	}
 }
 
@@ -399,13 +425,12 @@ func TestOpenCodeConfigureOnlySkipsLoad(t *testing.T) {
 func TestOpenCodeRunForwardsArgsWithoutPreload(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	bin := t.TempDir()
-	writeFakeBinary(t, bin, "opencode")
 	output := filepath.Join(bin, "env-and-args")
 	t.Setenv("OPENCODE_LAUNCH_TEST_OUTPUT", output)
-	if runtime.GOOS != "windows" {
-		if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte("#!/bin/sh\nprintf '%s\\n' \"$OPENCODE_CONFIG_CONTENT\" \"$@\" > \"$OPENCODE_LAUNCH_TEST_OUTPUT\"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if runtime.GOOS == "windows" {
+		writeFakeBinary(t, bin, "opencode")
+	} else {
+		linkScript(t, filepath.Join(bin, "opencode"), "#!/bin/sh\nprintf '%s\\n' \"$OPENCODE_CONFIG_CONTENT\" \"$@\" > \"$OPENCODE_LAUNCH_TEST_OUTPUT\"\n")
 	}
 	t.Setenv("PATH", bin)
 	previous := openCodeLoadedContextLength
@@ -502,9 +527,7 @@ if [ "$1" = "--version" ]; then
 fi
 printf '%s\n' "$OPENCODE_CONFIG_CONTENT" "$@" > "$OPENCODE_LAUNCH_TEST_OUTPUT"
 `
-	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, filepath.Join(bin, "opencode"), script)
 	models := []LaunchModel{{Name: "selected:latest", Remote: true}}
 	o := &OpenCode{}
 	content := o.resolveContent("selected", models)

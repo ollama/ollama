@@ -194,9 +194,7 @@ EOS
 fi
 exit 0
 `, installLog, filepath.Dir(installedClaude), installedClaude, installedClaude)
-		if err := os.WriteFile(filepath.Join(tmpDir, "bash"), []byte(bashScript), 0o755); err != nil {
-			t.Fatalf("failed to write fake bash: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpDir, "bash"), bashScript)
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil
@@ -228,9 +226,7 @@ exit 0
 		tmpDir := t.TempDir()
 		t.Setenv("PATH", tmpDir)
 		writeFakeBinary(t, tmpDir, "curl")
-		if err := os.WriteFile(filepath.Join(tmpDir, "bash"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-			t.Fatalf("failed to write fake bash: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpDir, "bash"), "#!/bin/sh\nexit 1\n")
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil
@@ -407,9 +403,7 @@ func TestClaudeRunRoutesThroughOllama(t *testing.T) {
 printf '%s\n' "$ENABLE_CLAUDEAI_MCP_SERVERS" "$ANTHROPIC_BASE_URL" "${ANTHROPIC_API_KEY-unset}" "$ANTHROPIC_AUTH_TOKEN" "$@" > "$CLAUDE_LAUNCH_TEST_OUTPUT"
 printf '%s\n' "$CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST" "$CLAUDE_CODE_USE_BEDROCK" "$CLAUDE_CODE_USE_VERTEX" "$CLAUDE_CODE_USE_FOUNDRY" "$CLAUDE_CODE_USE_ANTHROPIC_AWS" "$CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD" "$CLAUDE_CODE_USE_MANTLE" "$CLAUDE_CODE_USE_GATEWAY" "$CLAUDE_CODE_EFFORT_LEVEL" "$MAX_THINKING_TOKENS" >> "$CLAUDE_LAUNCH_TEST_OUTPUT"
 `
-			if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			linkScript(t, filepath.Join(dir, "claude"), script)
 
 			mcpConfig := filepath.Join(dir, "mcp.json")
 			if err := (&Claude{}).Run(model, nil, []string{"--mcp-config", mcpConfig}); err != nil {
@@ -473,9 +467,7 @@ func TestClaudeRunAutoModeServer(t *testing.T) {
 				script := `#!/bin/sh
 printf '%s\n' "${CLAUDE_CODE_AUTO_MODE_SERVER-unset}" "$ANTHROPIC_DEFAULT_SONNET_MODEL" "$@" > "$CLAUDE_LAUNCH_TEST_OUTPUT"
 `
-				if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0o755); err != nil {
-					t.Fatal(err)
-				}
+				linkScript(t, filepath.Join(dir, "claude"), script)
 
 				if err := (&Claude{}).Run(model, nil, []string{"--permission-mode", "auto"}); err != nil {
 					t.Fatal(err)
@@ -638,22 +630,30 @@ func TestClaudeRunCloudContextWindow(t *testing.T) {
 	script := `#!/bin/sh
 printf '%s\n' "$CLAUDE_CODE_MAX_CONTEXT_TOKENS" "$CLAUDE_CODE_AUTO_COMPACT_WINDOW" > "$CLAUDE_LAUNCH_TEST_OUTPUT"
 `
-	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, filepath.Join(dir, "claude"), script)
 
 	for _, tt := range []struct {
 		name  string
 		model LaunchModel
 		want  string
+		args  []string
 	}{
 		{name: "cloud model absent from fallback table", model: LaunchModel{Name: "muse-spark-open:cloud", ContextLength: 1048576}, want: "1048576"},
 		{name: "remote model without cloud suffix", model: LaunchModel{Name: "custom-cloud", Remote: true, ContextLength: 262144}, want: "262144"},
 		{name: "local trained maximum is not the allocated context", model: LaunchModel{Name: "qwen3:8b", ContextLength: 131072}, want: "12345"},
+		{name: "known local serving limit below auto compact minimum", model: LaunchModel{Name: "gemma4:12b", ContextLength: 262144, ServingContextLength: 65536}, want: "65536"},
+		{name: "managed sonnet alias retains local capacity", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model", "sonnet"}, want: "65536"},
+		{name: "managed opus alias retains local capacity", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model=opus"}, want: "65536"},
+		{name: "managed haiku alias retains local capacity", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model", "haiku"}, want: "65536"},
+		{name: "managed opusplan alias retains local capacity", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model=opusplan"}, want: "65536"},
+		{name: "different passed-through model cannot borrow local capacity", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model=other-local"}, want: "12345"},
+		{name: "cloud override with the same base cannot borrow local capacity", model: LaunchModel{Name: "qwen3.5", ServingContextLength: 65536}, args: []string{"--model=qwen3.5:cloud"}, want: "12345"},
+		{name: "legacy cloud override cannot borrow local capacity", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model", "gemma4:12b-cloud"}, want: "12345"},
+		{name: "later different model overrides managed alias", model: LaunchModel{Name: "gemma4:12b", ServingContextLength: 65536}, args: []string{"--model", "sonnet", "--model", "other-local"}, want: "12345"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			models := []LaunchModel{{Name: "other:cloud", ContextLength: 65536}, tt.model}
-			if err := (&Claude{}).Run(tt.model.Name, models, nil); err != nil {
+			if err := (&Claude{}).Run(tt.model.Name, models, tt.args); err != nil {
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(output)

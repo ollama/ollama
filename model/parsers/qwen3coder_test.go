@@ -24,7 +24,6 @@ func TestQwenParserStreaming(t *testing.T) {
 	cases := []struct {
 		desc  string
 		steps []step
-		only  bool
 	}{
 		{
 			desc: "simple message streamed word by word",
@@ -129,7 +128,7 @@ func TestQwenParserStreaming(t *testing.T) {
 					input: "abc\n<tool_call>def</tool_call>",
 					wantEvents: []qwenEvent{
 						qwenEventContent{content: "abc"},
-						qwenEventRawToolCall{raw: "def"},
+						qwenEventRawToolCall{raw: "def", spaceBefore: "\n"},
 					},
 				},
 			},
@@ -155,7 +154,7 @@ func TestQwenParserStreaming(t *testing.T) {
 				{
 					input: "<tool_call>abc</tool_call>\ndef",
 					wantEvents: []qwenEvent{
-						qwenEventRawToolCall{raw: "abc"},
+						qwenEventRawToolCall{raw: "abc", spaceAfter: "\n"},
 						qwenEventContent{content: "def"},
 					},
 				},
@@ -167,7 +166,7 @@ func TestQwenParserStreaming(t *testing.T) {
 				{
 					input: "\n<tool_call>abc</tool_call>",
 					wantEvents: []qwenEvent{
-						qwenEventRawToolCall{raw: "abc"},
+						qwenEventRawToolCall{raw: "abc", spaceBefore: "\n"},
 					},
 				},
 			},
@@ -309,7 +308,7 @@ func TestQwenParserStreaming(t *testing.T) {
 				{
 					input: "</tool_call>def",
 					wantEvents: []qwenEvent{
-						qwenEventRawToolCall{raw: "abc"},
+						qwenEventRawToolCall{raw: "abc", spaceBefore: "\u3000"},
 						qwenEventContent{content: "def"},
 					},
 				},
@@ -345,18 +344,7 @@ func TestQwenParserStreaming(t *testing.T) {
 		},
 	}
 
-	anyOnlies := false
 	for _, tc := range cases {
-		if tc.only {
-			anyOnlies = true
-		}
-	}
-
-	for _, tc := range cases {
-		if anyOnlies && !tc.only {
-			continue
-		}
-
 		t.Run(tc.desc, func(t *testing.T) {
 			parser := Qwen3CoderParser{}
 
@@ -697,6 +685,30 @@ func TestQwenToolCallValueParsing(t *testing.T) {
 			paramType: api.PropertyType{"number"},
 			raw:       "1.23e5",
 			want:      123000, // Will be int since it has no decimal part
+		},
+		{
+			desc:      "large whole number stays exact",
+			paramType: api.PropertyType{"number"},
+			raw:       "9007199254740993",
+			want:      int64(9007199254740993),
+		},
+		{
+			desc:      "whole number beyond int64",
+			paramType: api.PropertyType{"number"},
+			raw:       "1e20",
+			want:      1e20,
+		},
+		{
+			desc:      "negative whole number beyond int64",
+			paramType: api.PropertyType{"string", "number"},
+			raw:       "-18446744073709551616",
+			want:      -18446744073709551616.0,
+		},
+		{
+			desc:      "smallest int64 with a decimal point",
+			paramType: api.PropertyType{"number"},
+			raw:       "-9223372036854775808.0",
+			want:      int64(-1 << 63),
 		},
 		{
 			desc:      "scientific notation negative",
@@ -1199,11 +1211,20 @@ func TestQwen3CoderParserRejectsMalformedParameters(t *testing.T) {
 <parameter=newText>after</parameter>
 </function>`,
 	} {
+		input := toolOpenTag + raw + toolCloseTag
 		parser := Qwen3CoderParser{}
-		parser.Init(nil, nil, nil)
-		_, _, calls, err := parser.Add(toolOpenTag+raw+toolCloseTag, true)
+		parser.Init([]api.Tool{tool("write", nil), tool("edit", nil)}, nil, nil)
+		_, _, calls, err := parser.Add(input, true)
 		if err == nil || len(calls) != 0 {
 			t.Errorf("raw=%q: expected rejection without tool calls, got calls=%#v, err=%v", raw, calls, err)
+		}
+
+		// Without tools, the text goes back as content.
+		parser = Qwen3CoderParser{}
+		parser.Init(nil, nil, nil)
+		content, _, calls, err := parser.Add(input, true)
+		if err != nil || len(calls) != 0 || content != input {
+			t.Errorf("raw=%q without tools: content=%q calls=%#v err=%v", raw, content, calls, err)
 		}
 	}
 }
@@ -1325,5 +1346,27 @@ func TestOverlapFunction(t *testing.T) {
 				t.Errorf("overlap(%q, %q) = %d, want %d", tc.s, tc.delim, got, tc.want)
 			}
 		})
+	}
+}
+
+// JSON has no NaN or infinity, so returning one empties the whole response.
+func TestNonFiniteArgumentsStayText(t *testing.T) {
+	for name, parse := range map[string]func(string) any{
+		"typed":         func(s string) any { return parseTypedToolValue(s, api.PropertyType{"number"}) },
+		"functiongemma": func(s string) any { return (&FunctionGemmaParser{}).parseValue(s) },
+		"lfm2": func(s string) any {
+			v, _ := parsePythonLiteral(s)
+			return v
+		},
+		"olmo3": func(s string) any {
+			v, _ := parseOlmo3Value(s)
+			return v
+		},
+	} {
+		for _, value := range []string{"NaN", "nan", "Infinity", "-inf", "1e400"} {
+			if got := parse(value); got != value {
+				t.Errorf("%s: %s became %v (%T)", name, value, got, got)
+			}
+		}
 	}
 }

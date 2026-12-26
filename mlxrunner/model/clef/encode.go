@@ -17,6 +17,7 @@ type encodedQuestion struct {
 
 type encodedRecord struct {
 	ids       []int32
+	stateEnd  int
 	questions []encodedQuestion
 }
 
@@ -42,6 +43,7 @@ func encode(tok *tokenizer.Tokenizer, input llm.ScoreRequest, prefix []int32) (e
 		record.ids = append(record.ids, segment...)
 		offsets[i+1] = len(record.ids)
 	}
+	record.stateEnd = offsets[2]
 	span := func(bounds [2]int) (tokenSpan, error) {
 		if bounds[0] < 2 || bounds[0] >= bounds[1] || bounds[1] > len(tokens) {
 			return tokenSpan{}, fmt.Errorf("Clef question span is outside the schema")

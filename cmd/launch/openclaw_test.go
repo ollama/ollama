@@ -59,9 +59,7 @@ func TestOpenclawRunPassthroughArgs(t *testing.T) {
 	}
 
 	bin := filepath.Join(tmpDir, "openclaw")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n")
 
 	oldInteractive := isInteractiveSession
 	isInteractiveSession = func() bool { return true }
@@ -129,9 +127,7 @@ if [ "$1" = "channels" ] && [ "$2" = "add" ]; then
 EOF
 fi
 `, port)
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, script)
 
 	oldInteractive := isInteractiveSession
 	isInteractiveSession = func() bool { return true }
@@ -204,9 +200,7 @@ func TestOpenclawRun_SetupLaterContinuesToGatewayAndTUI(t *testing.T) {
 	}
 
 	bin := filepath.Join(tmpDir, "openclaw")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n")
 
 	oldInteractive := isInteractiveSession
 	isInteractiveSession = func() bool { return true }
@@ -270,9 +264,7 @@ EOF
 fi
 exit 0
 `)
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, script)
 
 	oldConfirmPrompt := DefaultConfirmPrompt
 	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
@@ -350,9 +342,7 @@ EOF
 fi
 exit 0
 `, port)
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, script)
 
 	oldConfirmPrompt := DefaultConfirmPrompt
 	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
@@ -430,9 +420,7 @@ func TestOpenclawEnsureGatewayReady_UsesDaemonStartFallback(t *testing.T) {
 	}
 
 	bin := filepath.Join(tmpDir, "openclaw")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, bin, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n")
 
 	oldCanInstallDaemon := openclawCanInstallDaemon
 	openclawCanInstallDaemon = func() bool { return true }
@@ -553,9 +541,7 @@ func TestEnsureOpenclawInstalled_UsesBundledPluginInstallEnv(t *testing.T) {
 
 	writeScript := func(path, content string) {
 		t.Helper()
-		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		linkScript(t, path, content)
 	}
 
 	openclawPath := filepath.Join(tmpDir, "openclaw")
@@ -1609,9 +1595,7 @@ func TestOpenclawChannelSetupPreflight(t *testing.T) {
 			t.Fatal(err)
 		}
 		bin := filepath.Join(tmpDir, "openclaw")
-		if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		linkScript(t, bin, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n")
 
 		oldInteractive := isInteractiveSession
 		isInteractiveSession = func() bool { return false }
@@ -1644,9 +1628,7 @@ func TestOpenclawChannelSetupPreflight(t *testing.T) {
 			t.Fatal(err)
 		}
 		bin := filepath.Join(tmpDir, "openclaw")
-		if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		linkScript(t, bin, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n")
 
 		oldInteractive := isInteractiveSession
 		isInteractiveSession = func() bool { return true }
@@ -1681,9 +1663,7 @@ func TestOpenclawChannelSetupPreflight(t *testing.T) {
 			t.Fatal(err)
 		}
 		bin := filepath.Join(tmpDir, "openclaw")
-		if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		linkScript(t, bin, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n")
 
 		oldInteractive := isInteractiveSession
 		isInteractiveSession = func() bool { return true }
@@ -1719,9 +1699,7 @@ func TestOpenclawChannelSetupPreflight(t *testing.T) {
 			t.Fatal(err)
 		}
 		bin := filepath.Join(tmpDir, "openclaw")
-		if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		linkScript(t, bin, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n")
 
 		oldInteractive := isInteractiveSession
 		isInteractiveSession = func() bool { return true }
@@ -1767,9 +1745,7 @@ if [ "$1" = "channels" ] && [ "$2" = "add" ]; then
 EOF
 fi
 `
-		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		linkScript(t, bin, script)
 
 		oldInteractive := isInteractiveSession
 		isInteractiveSession = func() bool { return true }
@@ -1812,9 +1788,7 @@ fi
 			t.Fatal(err)
 		}
 		bin := filepath.Join(tmpDir, "openclaw")
-		if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		linkScript(t, bin, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/invocations.log\"\n")
 
 		oldInteractive := isInteractiveSession
 		isInteractiveSession = func() bool { return true }
@@ -1862,9 +1836,7 @@ if [ "$1" = "channels" ] && [ "$2" = "add" ]; then
   exit 42
 fi
 `
-		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		linkScript(t, bin, script)
 
 		oldInteractive := isInteractiveSession
 		isInteractiveSession = func() bool { return true }

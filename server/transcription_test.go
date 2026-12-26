@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"mime/multipart"
 	"net/http"
@@ -21,8 +22,8 @@ import (
 	"github.com/ollama/ollama/api"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
-	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlxrunner/model/audio"
+	"github.com/ollama/ollama/openai"
 )
 
 // testSpeech returns rate Hz audio of tone bursts separated by short pauses.
@@ -220,24 +221,7 @@ func audioTestServerFunc(t *testing.T, name, renderer string, audioInput bool, r
 			return nil
 		},
 	}
-	s := &Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				req.successCh <- &runnerRef{llama: &mock}
-				return false
-			},
-		},
-	}
-	go s.sched.Run(t.Context())
+	s := newServerWithMockRunner(t, &mock)
 
 	kv := gguftest.KV{
 		"general.architecture":          "qwen3",
@@ -294,6 +278,101 @@ func TestTranscriptionSplitsLongAudio(t *testing.T) {
 		}
 		if r.Options.Temperature != 0 {
 			t.Errorf("temperature = %v", r.Options.Temperature)
+		}
+	}
+}
+
+func TestTranscriptionSilenceBoundaries(t *testing.T) {
+	const rate = 16000
+	for _, tt := range []struct {
+		name    string
+		seconds int
+		bursts  []int
+		clips   int
+	}{
+		{"short recording", 25, []int{0, 24}, 1},
+		{"only silence", 45, nil, 2},
+		{"leading and trailing silence", 45, []int{22}, 2},
+		{"short pauses", 43, []int{0, 14, 28, 42}, 2},
+		{"half a clip", 33, []int{0, 16, 32}, 3},
+		{"more than a clip", 45, []int{0, 44}, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			samples := make([]float32, tt.seconds*rate)
+			for _, start := range tt.bursts {
+				for i := start * rate; i < (start+1)*rate; i++ {
+					samples[i] = 0.5
+				}
+			}
+			clips, err := splitAudio(audio.EncodeWAV(samples, rate), 30*time.Second)
+			if err != nil || len(clips) != tt.clips {
+				t.Fatalf("got %d clips, want %d, err = %v", len(clips), tt.clips, err)
+			}
+		})
+	}
+}
+
+func transcribeSamples(t *testing.T, samples []float32, rate int) (openai.TranscriptionVerboseResponse, []llm.CompletionRequest) {
+	t.Helper()
+	s, requests := audioTestServer(t, "gemma4", true, func(int, string) string { return "speech" })
+	w := serveAudioText(s, audioTextRequest(t, "/v1/audio/transcriptions",
+		map[string]string{"model": "speech-test", "response_format": "verbose_json"}, audio.EncodeWAV(samples, rate)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var got openai.TranscriptionVerboseResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	return got, *requests
+}
+
+func TestGemma4TranscriptionClipCoverage(t *testing.T) {
+	const rate = 16000
+	samples := make([]float32, 73*rate)
+	for i, end := range []int{rate, 23 * rate, 51 * rate, len(samples)} {
+		for j := end - rate; j < end; j++ {
+			samples[j] = float32(i+1) / 10
+		}
+	}
+	got, requests := transcribeSamples(t, samples, rate)
+	if len(got.Segments) != 4 || len(requests) != 4 {
+		t.Fatalf("got %d segments for %d requests, want one per burst", len(got.Segments), len(requests))
+	}
+	start := 0
+	for i, req := range requests {
+		seg := got.Segments[i]
+		end := int(math.Round(seg.End * rate))
+		if seg.Start != float64(start)/rate || end <= start || end > len(samples) || end-start > 30*rate {
+			t.Fatalf("invalid segment %d at sample %d: %+v", i, start, seg)
+		}
+		if len(req.Media) != 1 || !bytes.Equal(req.Media[0].Data, audio.EncodeWAV(samples[start:end], rate)) {
+			t.Fatalf("request %d does not contain samples [%d, %d)", i, start, end)
+		}
+		start = end
+	}
+	if start != len(samples) {
+		t.Fatalf("requests covered %d of %d samples", start, len(samples))
+	}
+}
+
+func TestTranscriptionSkipsSilentPieces(t *testing.T) {
+	// The 5 s middle burst spans 34 s with half of each adjacent pause.
+	const rate = 16000
+	samples := make([]float32, 73*rate)
+	for _, start := range []int{0, 34, 68} {
+		for i := start * rate; i < (start+5)*rate; i++ {
+			samples[i] = 1.0 / 32768 // smallest positive PCM16 sample
+		}
+	}
+	got, requests := transcribeSamples(t, samples, rate)
+	if len(requests) != 3 || len(got.Segments) != 3 || got.Text != "speech speech speech" || got.Duration != 73 {
+		t.Fatalf("got %d requests and %+v", len(requests), got)
+	}
+	for i, start := range []float64{0, 34, 68} {
+		seg := got.Segments[i]
+		if seg.Start > start || seg.End < start+5 || seg.End-seg.Start > 30 {
+			t.Errorf("segment %d %+v must contain the burst at %v s", i, seg, start)
 		}
 	}
 }
@@ -505,5 +584,19 @@ func TestTranscriptionModelNotFound(t *testing.T) {
 		map[string]string{"model": "missing"}, testSpeech(1, 16000)))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+}
+
+func TestChatReturnsCloudCopyError(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "4096")
+		fmt.Fprintln(w, `{"message":{"content":"partial"}}`)
+	}))
+	defer upstream.Close()
+	withCloudProxyBaseURL(t, upstream.URL)
+	err := (&Server{}).chat(t.Context(), api.ChatRequest{Model: "test:cloud"}, func(api.ChatResponse) error { return nil })
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("got %v, want an interrupted response", err)
 	}
 }

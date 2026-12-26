@@ -27,9 +27,11 @@ import (
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -48,8 +50,11 @@ type Client struct {
 	status              *llm.StatusWriter
 	mu                  sync.Mutex
 	cmd                 *exec.Cmd
+	stdin               io.WriteCloser
 	closed              bool
 }
+
+var runnerShutdownTimeout = 5 * time.Second
 
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
 
@@ -72,11 +77,11 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
 	if err != nil {
 		return nil, err
 	}
-	var tensorBytes int64
-	for _, layer := range modelManifest.TensorLayers() {
-		tensorBytes += layer.Size
+	tensorBytes, err := modelGPUBytes(modelManifest)
+	if err != nil {
+		return nil, err
 	}
-	c.memory.Store(uint64(tensorBytes))
+	c.memory.Store(tensorBytes)
 
 	return c, nil
 }
@@ -119,12 +124,14 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 }
 
 type CompletionRequest struct {
-	Prompt      string
-	Media       []llm.MediaData
-	Format      json.RawMessage
-	Options     api.Options
-	Logprobs    bool
-	TopLogprobs int
+	Prompt       string
+	Segments     []llm.PromptSegment `json:",omitempty"` // Prompt split into markup and message content
+	Media        []llm.MediaData
+	Format       json.RawMessage
+	Options      api.Options
+	Logprobs     bool
+	TopLogprobs  int
+	JSONDocument bool
 }
 
 type CompletionResponse struct {
@@ -143,7 +150,7 @@ type CompletionResponse struct {
 	Error *api.StatusError
 }
 
-// Close terminates the subprocess.
+// Close asks the subprocess to stop, with a deadline for unresponsive runners.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -151,7 +158,18 @@ func (c *Client) Close() error {
 	c.closed = true
 	if c.cmd != nil && c.cmd.Process != nil {
 		slog.Info("stopping mlx runner subprocess", "pid", c.cmd.Process.Pid)
-		c.cmd.Process.Kill()
+		// EOF is a portable stop signal, including for Windows processes with
+		// no console. It also notifies the runner when its parent exits.
+		if c.stdin != nil {
+			c.stdin.Close()
+			c.stdin = nil
+		}
+		select {
+		case <-c.done:
+		case <-time.After(runnerShutdownTimeout):
+			slog.Warn("mlx runner did not stop before deadline", "pid", c.cmd.Process.Pid)
+			c.cmd.Process.Kill()
+		}
 		<-c.done
 		c.cmd = nil
 	}
@@ -162,6 +180,9 @@ func (c *Client) Close() error {
 // API's format as a json_schema tag, behind the free thinking the response
 // begins with when there is any.
 func requestGrammar(req llm.CompletionRequest) json.RawMessage {
+	if req.JSONDocument {
+		return nil
+	}
 	schema := req.Format
 	switch string(schema) {
 	case ``, `null`, `""`:
@@ -187,7 +208,10 @@ func requestGrammar(req llm.CompletionRequest) json.RawMessage {
 				elements = append(elements, `{"type":"optional","content":`+thought+`}`)
 			}
 		}
-		format = grammarSequence(append(elements, grammarLiteral(frames.ContentOpen), format)...)
+		if frames.ContentOpen != "" {
+			elements = append(elements, grammarLiteral(frames.ContentOpen))
+		}
+		format = grammarSequence(append(elements, format)...)
 	} else if len(req.ThinkingClose) > 0 {
 		excludes := make([]string, len(req.ThinkingClose))
 		closings := make([]string, len(req.ThinkingClose))
@@ -226,11 +250,13 @@ func jsonString(s string) string {
 // Completion implements llm.LlamaServer.
 func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
 	creq := CompletionRequest{
-		Prompt:      req.Prompt,
-		Media:       req.Media,
-		Format:      requestGrammar(req),
-		Logprobs:    req.Logprobs,
-		TopLogprobs: req.TopLogprobs,
+		Prompt:       req.Prompt,
+		Segments:     req.Segments,
+		Media:        req.Media,
+		Format:       requestGrammar(req),
+		Logprobs:     req.Logprobs,
+		TopLogprobs:  req.TopLogprobs,
+		JSONDocument: req.JSONDocument,
 	}
 	if req.Options != nil {
 		creq.Options = *req.Options
@@ -259,6 +285,10 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
+		var tooLong errtypes.PromptTooLongError
+		if resp.StatusCode == http.StatusBadRequest && json.Unmarshal(respBody, &tooLong) == nil && tooLong.Valid() {
+			return tooLong
+		}
 		return api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(respBody))}
 	}
 
@@ -266,7 +296,8 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 	for scanner.Scan() {
 		var raw CompletionResponse
 		if err := json.Unmarshal(scanner.Bytes(), &raw); err != nil {
-			slog.Debug("mlx response parse error", "error", err, "line", string(scanner.Bytes()))
+			slog.Debug("mlx response parse error", "error", err)
+			logutil.Trace("mlx response parse error", "line", string(scanner.Bytes()))
 			continue
 		}
 
@@ -292,13 +323,16 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := scanner.Err(); err != nil {
 		if errMsg := c.status.LastError(); errMsg != "" {
 			return fmt.Errorf("mlx runner failed: %s", errMsg)
 		}
 		return err
 	}
-	return nil
+	return fmt.Errorf("mlx runner stream ended without a final response: %w", io.ErrUnexpectedEOF)
 }
 
 func (c *Client) Chat(ctx context.Context, req llm.ChatRequest, fn func(llm.ChatResponse)) error {
@@ -472,7 +506,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	}
 
 	// Spawn subprocess: ollama runner --model <name> --port <port>
-	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()))
+	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()), "--parent-pipe")
 	cmd.Env = os.Environ()
 	loadedLibraryPath, err := mlx.LoadedLibraryPath()
 	if err != nil {
@@ -483,6 +517,15 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	if runtime.GOOS == "darwin" {
 		if _, ok := os.LookupEnv("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS"); !ok {
 			setEnv(cmd, "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "1000")
+		}
+	}
+
+	// Cache JIT-compiled custom CUDA kernels on disk so later runner processes
+	// skip recompiling them. MLX reads this through its config layer, which
+	// consults the environment, so the runner subprocess must carry it.
+	if runtime.GOOS != "darwin" {
+		if _, ok := os.LookupEnv("MLX_CUDA_CACHE_CUSTOM_KERNELS"); !ok {
+			setEnv(cmd, "MLX_CUDA_CACHE_CUSTOM_KERNELS", "1")
 		}
 	}
 
@@ -539,18 +582,25 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	if c.closed {
 		return nil, errors.New("mlx runner client is closed")
 	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("create mlx runner control pipe: %w", err)
+	}
 
 	c.status = status
 	slog.Info("starting mlx runner subprocess", "model", c.modelName, "port", c.port)
 	if err := cmd.Start(); err != nil {
+		stdin.Close()
 		return nil, fmt.Errorf("failed to start mlx runner: %w", err)
 	}
 	if err := llm.AddRunnerToJob(cmd.Process.Pid); err != nil {
+		stdin.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return nil, fmt.Errorf("assign mlx runner to runner job: %w", err)
 	}
 	c.cmd = cmd
+	c.stdin = stdin
 
 	// Reap subprocess when it exits
 	go func() {
@@ -625,14 +675,35 @@ func (c *Client) Ping(ctx context.Context) error {
 	return nil
 }
 
+// tokenizeRequest is a segmented /v1/tokenize body.
+type tokenizeRequest struct {
+	Prompt   string
+	Segments []llm.PromptSegment
+}
+
 // Tokenize implements llm.LlamaServer.
 func (c *Client) Tokenize(ctx context.Context, content string) ([]int, error) {
-	reqURL := fmt.Sprintf("http://127.0.0.1:%d/v1/tokenize", c.port)
-	req, err := http.NewRequestWithContext(ctx, "POST", reqURL, strings.NewReader(content))
+	return c.tokenize(ctx, "text/plain", strings.NewReader(content))
+}
+
+// TokenizeSegments implements llm.SegmentTokenizer.
+func (c *Client) TokenizeSegments(ctx context.Context, prompt string, segments []llm.PromptSegment) ([]int, error) {
+	body, err := json.Marshal(tokenizeRequest{Prompt: prompt, Segments: segments})
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "text/plain")
+	return c.tokenize(ctx, "application/json", bytes.NewReader(body))
+}
+
+var _ llm.SegmentTokenizer = (*Client)(nil)
+
+func (c *Client) tokenize(ctx context.Context, contentType string, body io.Reader) ([]int, error) {
+	reqURL := fmt.Sprintf("http://127.0.0.1:%d/v1/tokenize", c.port)
+	req, err := http.NewRequestWithContext(ctx, "POST", reqURL, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", contentType)
 
 	resp, err := c.client.Do(req)
 	if err != nil {

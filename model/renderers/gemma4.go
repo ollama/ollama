@@ -103,7 +103,9 @@ func (r *Gemma4Renderer) Render(messages []api.Message, tools []api.Tool, thinkV
 		contentFirst := r.contentBeforeToolCalls && role == "model" && len(message.ToolCalls) > 0
 		messageHadContent := false
 		if contentFirst {
-			messageHadContent = r.renderMessageContent(&sb, message, role, &imageOffset)
+			// Text before the calls does not close the model turn after tool
+			// responses. Only content emitted after those responses does.
+			r.renderMessageContent(&sb, message, role, &imageOffset)
 		}
 
 		if len(message.ToolCalls) > 0 {
@@ -366,9 +368,6 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 
 	first := true
 	for _, name := range keys {
-		if isSchemaStandardKey(name) {
-			continue
-		}
 		prop, ok := r.asSchemaMap(props[name])
 		if !ok {
 			continue
@@ -632,15 +631,6 @@ func isBareTypeOnlyToolProperty(prop api.ToolProperty) bool {
 		len(prop.Required) == 0
 }
 
-func isSchemaStandardKey(key string) bool {
-	switch key {
-	case "description", "type", "properties", "required", "nullable":
-		return true
-	default:
-		return false
-	}
-}
-
 func normalizeTypeNames(value any) []string {
 	switch v := value.(type) {
 	case string:
@@ -702,15 +692,8 @@ func (r *Gemma4Renderer) formatToolCall(tc api.ToolCall) string {
 	var sb strings.Builder
 	sb.WriteString("<|tool_call>call:" + tc.Function.Name + "{")
 
-	keys := make([]string, 0, tc.Function.Arguments.Len())
-	for k := range tc.Function.Arguments.All() {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
 	first := true
-	for _, key := range keys {
-		value, _ := tc.Function.Arguments.Get(key)
+	for key, value := range sortedToolCallArgumentValues(tc.Function.Arguments) {
 		if !first {
 			sb.WriteString(",")
 		}

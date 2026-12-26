@@ -75,26 +75,6 @@ func LoadIntegration(appName string) (*config.IntegrationConfig, error) {
 	return config.LoadIntegration(appName)
 }
 
-func SaveAliases(appName string, aliases map[string]string) error {
-	return config.SaveAliases(appName, aliases)
-}
-
-func LastModel() string {
-	return config.LastModel()
-}
-
-func SetLastModel(model string) error {
-	return config.SetLastModel(model)
-}
-
-func LastSelection() string {
-	return config.LastSelection()
-}
-
-func SetLastSelection(selection string) error {
-	return config.SetLastSelection(selection)
-}
-
 func IntegrationModel(appName string) string {
 	return config.IntegrationModel(appName)
 }

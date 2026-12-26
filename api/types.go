@@ -19,6 +19,7 @@ import (
 
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/internal/orderedmap"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -239,8 +240,14 @@ type ToolCallFunction struct {
 
 // ToolCallFunctionArguments holds tool call arguments in insertion order.
 type ToolCallFunctionArguments struct {
-	om *orderedmap.Map[string, any]
+	om    *orderedmap.Map[string, any]
+	order *argumentOrder
+	rawState
 }
+
+// Embedding this private alias lets internal renderers recover JSON number
+// spelling without changing Get, All, or the public Go method set.
+type rawState = toolargs.State
 
 // NewToolCallFunctionArguments creates a new empty ToolCallFunctionArguments.
 func NewToolCallFunctionArguments() ToolCallFunctionArguments {
@@ -261,9 +268,10 @@ func (t *ToolCallFunctionArguments) Set(key string, value any) {
 		return
 	}
 	if t.om == nil {
-		t.om = orderedmap.New[string, any]()
+		*t = NewToolCallFunctionArguments()
 	}
 	t.om.Set(key, value)
+	toolargs.Invalidate(&t.rawState, key)
 }
 
 // Len returns the number of arguments.
@@ -294,20 +302,31 @@ func (t *ToolCallFunctionArguments) String() string {
 	if t == nil || t.om == nil {
 		return "{}"
 	}
-	bts, _ := json.Marshal(t.om)
+	bts, _ := t.MarshalJSON()
 	return string(bts)
 }
 
 func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
-	t.om = orderedmap.New[string, any]()
-	return json.Unmarshal(data, t.om)
+	*t = NewToolCallFunctionArguments()
+	if err := t.decode(data); err != nil {
+		return err
+	}
+	state, err := toolargs.Decode(data)
+	if err != nil {
+		return err
+	}
+	t.rawState = state
+	return nil
 }
 
 func (t ToolCallFunctionArguments) MarshalJSON() ([]byte, error) {
 	if t.om == nil {
 		return []byte("{}"), nil
 	}
-	return json.Marshal(t.om)
+	if t.order == nil {
+		return json.Marshal(t.om)
+	}
+	return t.encode()
 }
 
 type Tool struct {
@@ -926,7 +945,8 @@ type ShowRequest struct {
 // ShowResponse is the response returned from [Client.Show].
 type ShowResponse struct {
 	Thinking       *model.Thinking    `json:"thinking,omitempty"`
-	License        string             `json:"license,omitempty"`
+	License        string             `json:"license,omitempty"`  // Deprecated: use Licenses
+	Licenses       []string           `json:"licenses,omitempty"` // one entry per license layer; License joins them
 	Modelfile      string             `json:"modelfile,omitempty"`
 	Parameters     string             `json:"parameters,omitempty"`
 	Template       string             `json:"template,omitempty"`
@@ -946,6 +966,11 @@ type ShowResponse struct {
 	Manifests      []ManifestSummary  `json:"manifests,omitempty"`
 	ModifiedAt     time.Time          `json:"modified_at,omitempty"`
 	Requires       string             `json:"requires,omitempty"`
+
+	// ServingContextLength is the per-request local context limit when an
+	// explicit configuration makes it known without loading the model. Zero
+	// means unknown; the architecture maximum remains in ModelInfo.
+	ServingContextLength int `json:"serving_context_length,omitempty"`
 }
 
 // ManifestSummary describes one child manifest available through a model tag.
@@ -1197,16 +1222,24 @@ type Tensor struct {
 }
 
 func (m *Metrics) Summary() {
+	for _, line := range m.SummaryLines() {
+		fmt.Fprintln(os.Stderr, line)
+	}
+}
+
+// SummaryLines formats the available timing and token metrics for display.
+func (m *Metrics) SummaryLines() []string {
+	var lines []string
 	if m.TotalDuration > 0 {
-		fmt.Fprintf(os.Stderr, "total duration:       %v\n", m.TotalDuration)
+		lines = append(lines, fmt.Sprintf("total duration:       %v", m.TotalDuration))
 	}
 
 	if m.LoadDuration > 0 {
-		fmt.Fprintf(os.Stderr, "load duration:        %v\n", m.LoadDuration)
+		lines = append(lines, fmt.Sprintf("load duration:        %v", m.LoadDuration))
 	}
 
 	if m.PromptEvalCount > 0 {
-		fmt.Fprintf(os.Stderr, "prompt eval count:    %d token(s)\n", m.PromptEvalCount)
+		lines = append(lines, fmt.Sprintf("prompt eval count:    %d token(s)", m.PromptEvalCount))
 	}
 
 	cached := 0
@@ -1214,23 +1247,24 @@ func (m *Metrics) Summary() {
 		cached = *m.PromptEvalCachedCount
 	}
 	if cached > 0 {
-		fmt.Fprintf(os.Stderr, "prompt eval cached:   %d token(s)\n", cached)
+		lines = append(lines, fmt.Sprintf("prompt eval cached:   %d token(s)", cached))
 	}
 
 	if m.PromptEvalDuration > 0 {
-		fmt.Fprintf(os.Stderr, "prompt eval duration: %s\n", m.PromptEvalDuration)
+		lines = append(lines, fmt.Sprintf("prompt eval duration: %s", m.PromptEvalDuration))
 		uncached := max(0, m.PromptEvalCount-cached)
-		fmt.Fprintf(os.Stderr, "prompt eval rate:     %.2f tokens/s\n", float64(uncached)/m.PromptEvalDuration.Seconds())
+		lines = append(lines, fmt.Sprintf("prompt eval rate:     %.2f tokens/s", float64(uncached)/m.PromptEvalDuration.Seconds()))
 	}
 
 	if m.EvalCount > 0 {
-		fmt.Fprintf(os.Stderr, "eval count:           %d token(s)\n", m.EvalCount)
+		lines = append(lines, fmt.Sprintf("eval count:           %d token(s)", m.EvalCount))
 	}
 
 	if m.EvalDuration > 0 {
-		fmt.Fprintf(os.Stderr, "eval duration:        %s\n", m.EvalDuration)
-		fmt.Fprintf(os.Stderr, "eval rate:            %.2f tokens/s\n", float64(m.EvalCount)/m.EvalDuration.Seconds())
+		lines = append(lines, fmt.Sprintf("eval duration:        %s", m.EvalDuration))
+		lines = append(lines, fmt.Sprintf("eval rate:            %.2f tokens/s", float64(m.EvalCount)/m.EvalDuration.Seconds()))
 	}
+	return lines
 }
 
 func (opts *Options) FromMap(m map[string]any) error {

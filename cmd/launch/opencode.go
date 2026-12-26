@@ -31,7 +31,8 @@ var openCodeGOOS = runtime.GOOS
 // Config is passed via OPENCODE_CONFIG_CONTENT env var at launch time
 // instead of writing to opencode's config files.
 type OpenCode struct {
-	configContent string // JSON config built by Edit, passed to Run via env var
+	configContent string                 // JSON config built by Edit, passed to Run via env var
+	profileBinary *openCodeProfileBinary // nil until the active profile has been checked
 }
 
 func (o *OpenCode) String() string { return "OpenCode" }
@@ -42,36 +43,55 @@ func findOpenCode() (string, bool) {
 	if p, err := exec.LookPath("opencode"); err == nil {
 		return p, true
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", false
-	}
-	name := "opencode"
-	if openCodeGOOS == "windows" {
-		name = "opencode.exe"
-	}
-	fallback := filepath.Join(home, ".opencode", "bin", name)
+	fallback := openCodeInstallerPath()
 	if _, err := os.Stat(fallback); err == nil {
 		return fallback, true
 	}
 	return "", false
 }
 
-func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error {
-	opencodePath, err := ensureOpenCodeInstalled()
+func openCodeInstallerPath() string {
+	home, err := os.UserHomeDir()
 	if err != nil {
-		return err
+		return ""
+	}
+	name := "opencode"
+	if openCodeGOOS == "windows" {
+		name = "opencode.exe"
+	}
+	return filepath.Join(home, ".opencode", "bin", name)
+}
+
+func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error {
+	if o.profileBinary == nil {
+		binary, err := selectOpenCodeProfileBinary(context.Background())
+		if err != nil {
+			return err
+		}
+		launch := *o
+		launch.profileBinary = &binary
+		o = &launch
+	}
+	var opencodePath, version string
+	if o.profileBinary.path != "" {
+		opencodePath, version = o.profileBinary.path, o.profileBinary.version
+	} else {
+		var err error
+		opencodePath, err = ensureOpenCodeInstalled()
+		if err != nil {
+			return err
+		}
+		version = openCodeVersion(opencodePath)
 	}
 	content, err := o.runContent(model, models, args...)
 	if err != nil {
 		return err
 	}
-	version := openCodeVersion(opencodePath)
 	content, err = openCodeConfigForVersion(content, version, models)
 	if err != nil {
 		return err
 	}
-	if len(args) == 0 && model != "" {
+	if len(args) == 0 && (model != "" || o.profileBinary.path != "") {
 		switch semver.Major(version) {
 		case "v2":
 			// The shared v2 service does not inherit this launch's inline config.
@@ -92,6 +112,9 @@ func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error 
 	if content != "" {
 		cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+content)
 	}
+	if o.profileBinary.path != "" {
+		fmt.Fprintln(os.Stderr, "Switching to OpenCode V2.")
+	}
 	return cmd.Run()
 }
 
@@ -99,9 +122,11 @@ func (o *OpenCode) Run(model string, models []LaunchModel, args []string) error 
 func openCodeVersion(path string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "--version")
-	cmd.WaitDelay = time.Second
-	data, err := cmd.Output()
+	return openCodeVersionContext(ctx, path)
+}
+
+func openCodeVersionContext(ctx context.Context, path string) string {
+	data, err := openCodeProbe(ctx, path, "--version")
 	if err != nil {
 		return ""
 	}
@@ -116,6 +141,12 @@ func openCodeVersion(path string) string {
 	return ""
 }
 
+func openCodeProbe(ctx context.Context, path string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.WaitDelay = time.Second
+	return cmd.Output()
+}
+
 var (
 	openCodeLoadedContextLength = loadedContextLength
 	openCodeReadConfig          = readOpenCodeConfig
@@ -127,11 +158,22 @@ func readOpenCodeConfig() ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("could not find the OpenCode executable")
 	}
+	return readOpenCodeConfigAt(path, false)
+}
+
+func readOpenCodeConfigAt(path string, standalone bool) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "debug", "config")
-	// npm's launcher can leave a child holding the output pipes after cancellation.
+	args := []string{"debug", "config"}
+	if standalone {
+		args = append(args, "--standalone")
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.WaitDelay = time.Second
+	if standalone {
+		// Reading config sources needs a server, but it does not need session storage.
+		cmd.Env = append(os.Environ(), "OPENCODE_DB=:memory:")
+	}
 	data, err := cmd.Output()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -140,6 +182,9 @@ func readOpenCodeConfig() ([]byte, error) {
 	if errors.As(err, &exitErr) {
 		if diagnostic := openCodeConfigDiagnostic(exitErr.Stderr); diagnostic != "" {
 			err = fmt.Errorf("%w: %s", err, diagnostic)
+		}
+		if standalone {
+			return nil, fmt.Errorf("%w\nRun `debug config --standalone` with OpenCode V2 at %q for details.", err, path)
 		}
 		return nil, fmt.Errorf("%w\nRun `opencode debug config` for details.", err)
 	}
@@ -230,7 +275,11 @@ func (o *OpenCode) runContent(model string, models []LaunchModel, args ...string
 		fmt.Fprintf(os.Stderr, "Warning: could not read the context size for %s. Continuing with existing settings; long chats may lose earlier messages.\n", model)
 		return content, nil
 	}
-	data, err := openCodeReadConfig()
+	readConfig := openCodeReadConfig
+	if o.profileBinary != nil && o.profileBinary.path != "" {
+		readConfig = func() ([]byte, error) { return readOpenCodeConfigAt(o.profileBinary.path, true) }
+	}
+	data, err := readConfig()
 	if err != nil {
 		return "", fmt.Errorf("could not read OpenCode configuration: %w", err)
 	}

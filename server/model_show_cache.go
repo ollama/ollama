@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/envconfig"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/manifest"
@@ -30,10 +31,8 @@ TODO(parthsareen): Consider removing show cache if /api/tags grows to cover
 the remaining callers.
 
 Local model entries are stored lazily by canonical model name, runner, and
-verbose flag, with the manifest digest recorded in the entry. The manifest
-digest is the freshness boundary: if the model content changes, the digest
-changes, so the previous response is replaced instead of accumulating under an
-old digest key.
+verbose flag. The manifest digest and configured context length determine
+freshness. A change replaces the previous response in the same cache slot.
 Requests with System or Options overlays bypass the cache because those overlays
 mutate the effective show response.
 
@@ -93,8 +92,9 @@ type modelShowLocalKey struct {
 }
 
 type modelShowLocalEntry struct {
-	Digest   string
-	Response *api.ShowResponse
+	Digest        string
+	ServerContext uint
+	Response      *api.ShowResponse
 }
 
 // modelShowCloudKey intentionally excludes any local digest because cloud
@@ -146,8 +146,8 @@ func (c *modelShowCache) runStartup(ctx context.Context) {
 	}
 }
 
-// GetLocal returns a cached local show response when the current manifest
-// digest matches. On a miss, it falls back to GetModelInfo, stores non-remote
+// GetLocal returns a cached local show response when the manifest and configured
+// server context match. On a miss, it loads the model metadata, stores non-remote
 // local responses, and returns a clone to the caller.
 func (c *modelShowCache) GetLocal(req api.ShowRequest) (*api.ShowResponse, error) {
 	key, digest, err := modelShowLocalKeyForRequest(req)
@@ -155,7 +155,8 @@ func (c *modelShowCache) GetLocal(req api.ShowRequest) (*api.ShowResponse, error
 		return nil, err
 	}
 
-	if resp, ok := c.getLocal(key, digest); ok {
+	serverContext := envconfig.ContextLength()
+	if resp, ok := c.getLocal(key, digest, serverContext); ok {
 		return resp, nil
 	}
 
@@ -166,7 +167,7 @@ func (c *modelShowCache) GetLocal(req api.ShowRequest) (*api.ShowResponse, error
 	}
 
 	if resp.RemoteHost == "" {
-		c.setLocal(key, digest, resp)
+		c.setLocal(key, digest, serverContext, resp)
 	}
 
 	return cloneShowResponse(resp), nil
@@ -186,21 +187,22 @@ func (c *modelShowCache) GetCloudSWR(ctx context.Context, req api.ShowRequest) (
 	return resp, true
 }
 
-func (c *modelShowCache) getLocal(key modelShowLocalKey, digest string) (*api.ShowResponse, bool) {
+func (c *modelShowCache) getLocal(key modelShowLocalKey, digest string, serverContext uint) (*api.ShowResponse, bool) {
 	c.mu.RLock()
 	entry, ok := c.local[key]
 	c.mu.RUnlock()
-	if !ok || entry.Digest != digest || entry.Response == nil {
+	if !ok || entry.Digest != digest || entry.ServerContext != serverContext || entry.Response == nil {
 		return nil, false
 	}
 	return cloneShowResponse(entry.Response), true
 }
 
-func (c *modelShowCache) setLocal(key modelShowLocalKey, digest string, resp *api.ShowResponse) {
+func (c *modelShowCache) setLocal(key modelShowLocalKey, digest string, serverContext uint, resp *api.ShowResponse) {
 	c.mu.Lock()
 	c.local[key] = modelShowLocalEntry{
-		Digest:   digest,
-		Response: cloneShowResponse(resp),
+		Digest:        digest,
+		ServerContext: serverContext,
+		Response:      cloneShowResponse(resp),
 	}
 	c.mu.Unlock()
 }

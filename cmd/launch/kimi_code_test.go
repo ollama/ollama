@@ -29,9 +29,7 @@ for arg in "$@"; do
 done
 exit 0
 `, logPath)
-	if err := os.WriteFile(filepath.Join(dir, "kimi"), []byte(script), 0o755); err != nil {
-		t.Fatalf("failed to write fake kimi: %v", err)
-	}
+	linkScript(t, filepath.Join(dir, "kimi"), script)
 }
 
 func readKimiCodeConfig(t *testing.T, path string) map[string]any {
@@ -743,9 +741,7 @@ func TestEnsureKimiInstalled_RejectsArchivedCLIWhenNotInteractive(t *testing.T) 
 	writeFakeBinary(t, binDir, "curl")
 	writeFakeBinary(t, binDir, "bash")
 	legacyPath := filepath.Join(binDir, "kimi")
-	if err := os.WriteFile(legacyPath, []byte("#!/bin/sh\necho 'kimi, version 1.52.0'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, legacyPath, "#!/bin/sh\necho 'kimi, version 1.52.0'\n")
 
 	oldInteractive := isInteractiveSession
 	isInteractiveSession = func() bool { return false }
@@ -785,9 +781,7 @@ func TestFindKimiBinary_PrefersKimiCodeInstall(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(kimiCodeBin), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(kimiCodeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, kimiCodeBin, "#!/bin/sh\nexit 0\n")
 
 	got, err := findKimiBinary()
 	if err != nil {
@@ -812,9 +806,7 @@ func TestEnsureKimiInstalled_FallsBackToLegacyCLIOnDecline(t *testing.T) {
 	writeFakeBinary(t, binDir, "curl")
 	writeFakeBinary(t, binDir, "bash")
 	legacyPath := filepath.Join(binDir, "kimi")
-	if err := os.WriteFile(legacyPath, []byte("#!/bin/sh\necho 'kimi, version 1.50.0'\necho 'kimi-cli is no longer maintained.'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, legacyPath, "#!/bin/sh\necho 'kimi, version 1.50.0'\necho 'kimi-cli is no longer maintained.'\n")
 
 	oldInteractive := isInteractiveSession
 	isInteractiveSession = func() bool { return true }
@@ -858,9 +850,7 @@ for arg in "$@"; do
 done
 exit 0
 `, logPath)
-	if err := os.WriteFile(filepath.Join(tmpDir, "kimi"), []byte(script), 0o755); err != nil {
-		t.Fatalf("failed to write fake kimi: %v", err)
-	}
+	linkScript(t, filepath.Join(tmpDir, "kimi"), script)
 	writeFakeBinary(t, tmpDir, "curl")
 	writeFakeBinary(t, tmpDir, "bash")
 	t.Setenv("PATH", tmpDir)
@@ -905,9 +895,7 @@ func TestEnsureKimiInstalled_KeepsLegacyCLIWhenNotInteractive(t *testing.T) {
 	writeFakeBinary(t, binDir, "curl")
 	writeFakeBinary(t, binDir, "bash")
 	legacyPath := filepath.Join(binDir, "kimi")
-	if err := os.WriteFile(legacyPath, []byte("#!/bin/sh\necho 'kimi, version 1.50.0'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, legacyPath, "#!/bin/sh\necho 'kimi, version 1.50.0'\n")
 
 	oldInteractive := isInteractiveSession
 	isInteractiveSession = func() bool { return false }
@@ -941,9 +929,7 @@ func TestEnsureKimiInstalled_FallsBackWhenInstallerDepsMissing(t *testing.T) {
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir)
 	legacyPath := filepath.Join(binDir, "kimi")
-	if err := os.WriteFile(legacyPath, []byte("#!/bin/sh\necho 'kimi, version 1.50.0'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, legacyPath, "#!/bin/sh\necho 'kimi, version 1.50.0'\n")
 
 	oldInteractive := isInteractiveSession
 	isInteractiveSession = func() bool { return true }
@@ -1326,9 +1312,7 @@ func TestEnsureKimiInstalled_RejectsStillArchivedAfterInstall(t *testing.T) {
 	writeFakeBinary(t, binDir, "curl")
 	writeFakeBinary(t, binDir, "bash")
 	legacyPath := filepath.Join(binDir, "kimi")
-	if err := os.WriteFile(legacyPath, []byte("#!/bin/sh\necho 'kimi, version 1.52.0'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, legacyPath, "#!/bin/sh\necho 'kimi, version 1.52.0'\n")
 
 	oldInteractive := isInteractiveSession
 	isInteractiveSession = func() bool { return true }

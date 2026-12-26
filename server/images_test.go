@@ -866,6 +866,17 @@ func TestModelCapabilities(t *testing.T) {
 		expectedCaps []model.Capability
 	}{
 		{
+			name: "MolmoWeb2 does not inherit Qwen thinking or generic tools",
+			model: Model{
+				Config: model.ConfigV2{
+					Renderer:     "molmoweb2",
+					Parser:       "molmoweb2",
+					Capabilities: []string{"completion", "vision", "tools", "thinking"},
+				},
+			},
+			expectedCaps: []model.Capability{model.CapabilityCompletion, model.CapabilityVision},
+		},
+		{
 			name: "Clef exposes decision instead of completion",
 			model: Model{
 				ModelPath: decisionModelPath,

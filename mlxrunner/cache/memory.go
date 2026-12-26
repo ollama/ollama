@@ -13,6 +13,12 @@ func EstimateMemory(c Cache, tokens, checkpoints int) (int64, bool) {
 	if tokens <= 0 || checkpoints < 0 {
 		return 0, false
 	}
+	// A model's own cache type sizes itself from its composition.
+	if c, ok := c.(interface {
+		EstimateMemory(tokens, checkpoints int) (int64, bool)
+	}); ok {
+		return c.EstimateMemory(tokens, checkpoints)
+	}
 	var bytes int64
 	for _, a := range c.State() {
 		if a != nil {

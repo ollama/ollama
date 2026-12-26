@@ -1,6 +1,7 @@
 package inkling2
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -11,6 +12,73 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
+
+func TestDraftFeatureBatchSnapshotOwnsRow(t *testing.T) {
+	for _, real := range []int{8, 4} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("real=%d", real), func(t *mlxtest.T) {
+			const rows, tokens, width, keep = 8, 8, 8192, 3
+			rowBytes := 2 * real * width * 4
+			mlx.DefaultStream().Synchronize()
+			mlx.ClearCache()
+			baseline := mlx.ActiveMemory()
+			var snapshot cache.Snapshot
+			defer func() {
+				if snapshot != nil {
+					snapshot.Close()
+				}
+			}()
+			mlx.Scoped(func() {
+				c := &draftFeatureBatch{rows: make([]cache.Cache, rows), lengths: make([]int, rows)}
+				b := &batch.Batch{
+					InputIDs:   mlx.Zeros(mlx.DTypeInt32, rows, tokens),
+					SeqOffsets: make([]int32, rows), SeqQueryLens: make([]int32, rows),
+				}
+				data := make([]float32, rows*tokens*width)
+				for i := range rows {
+					c.rows[i] = cache.NewRotatingKVCache(1)
+					defer c.rows[i].Free()
+					c.lengths[i], b.SeqQueryLens[i] = tokens, tokens
+					for j := range tokens {
+						for k := range width {
+							data[(i*tokens+j)*width+k] = float32(i*tokens + j + 1)
+						}
+					}
+				}
+				c.lengths[keep] = real
+				features := mlx.FromValues(data, rows, 1, tokens, width)
+				c.Update(b, features, features)
+				mlx.Eval(c.State()...)
+				if offset := c.rows[keep].Offset(); offset != real {
+					t.Fatalf("feature cache offset %d, want %d", offset, real)
+				}
+				snapshot = c.rows[keep].Snapshot(0)
+			})
+			mlx.DefaultStream().Synchronize()
+			mlx.ClearCache()
+			// A multi-row update retains the real incoming features until its
+			// next write, as in the serial cache. It must not retain its peers.
+			if retained := mlx.ActiveMemory() - baseline; retained > rowBytes+64*1024 {
+				t.Fatalf("one %d-byte feature row retains %d bytes after all owners are freed", rowBytes, retained)
+			}
+			if got := snapshot.Size(); got != rowBytes {
+				t.Fatalf("snapshot accounts for %d bytes, want %d real feature bytes", got, rowBytes)
+			}
+			mlx.Scoped(func() {
+				restored := cache.NewRotatingKVCache(1)
+				defer restored.Free()
+				if !restored.Restore(snapshot, real) {
+					t.Fatal("could not restore the surviving feature cache")
+				}
+				last := restored.View(&batch.Batch{SeqOffsets: []int32{int32(real)}, SeqQueryLens: []int32{1}}).V()
+				for i, value := range last.Floats() {
+					if want := float32(keep*tokens + real); value != want {
+						t.Fatalf("feature %d = %g, want last real feature %g", i, value, want)
+					}
+				}
+			})
+		})
+	}
+}
 
 func TestDraftEmbedsAnchorWithTargetNorm(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {

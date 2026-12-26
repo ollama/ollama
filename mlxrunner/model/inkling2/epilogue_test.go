@@ -64,7 +64,7 @@ func TestNVFP4SwiGLUQuantize(t *testing.T) {
 					in := gateUpInputsFor(tc.rows, tc.topK)
 					wantValues, wantMax := mlx.QuantizeNVFP4Activation4Over6(in.eager(), nvfp4ActivationDenominator)
 					inner := in.inner.Reshape(tc.rows*tc.topK, 2304)
-					values, maxima := mlx.NVFP4SwiGLUQuantize(inner, in.xmax, in.wmax, in.denominator, in.ids.Reshape(-1),
+					values, maxima := nvfp4SwiGLUQuantize(inner, in.xmax, in.wmax, in.denominator, in.ids.Reshape(-1),
 						in.scores.Reshape(-1), tc.topK, 4, 25, nvfp4ActivationDenominator, mlx.DTypeFloat32)
 					if values == nil {
 						t.Fatal("kernel did not run")

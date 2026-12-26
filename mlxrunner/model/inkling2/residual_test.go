@@ -31,7 +31,9 @@ func TestSubmitsEarly(t *testing.T) {
 			{"shape check", 1, []int32{0}, false},
 			{"new request beside a decode", 4, []int32{2048, 0}, false},
 			{"long block", shortTargetRows + 1, []int32{2048}, false},
-			{"three requests", 1, []int32{1, 2, 3}, false},
+			{"three requests", 2, []int32{2048, 300, 77}, true},
+			{"four requests", 4, []int32{2048, 300, 77, 9}, true},
+			{"five requests", 1, []int32{1, 2, 3, 4, 5}, false},
 		} {
 			mlx.Scoped(func() {
 				b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, len(tc.offsets), tc.tokens), SeqOffsets: tc.offsets}
@@ -71,7 +73,7 @@ func TestMixNormMatchesSeparateNorm(t *testing.T) {
 				got := state.mixNorm(query, weight, cfg)
 				requireIdentical(t, name, got, modelRMS(state.mix(query, true), weight, cfg.NormEps))
 				sources := append(slices.Clone(state.blocks), state.partial)
-				if fused := mlx.BlockResidualMixNorm(sources, query, weight, residualEpsilon, cfg.NormEps); fused != nil {
+				if fused := blockResidualMixNorm(sources, query, weight, residualEpsilon, cfg.NormEps); fused != nil {
 					requireIdentical(t, name+" fused mixer", got, fused)
 				} else {
 					t.Logf("%s: the normalizing residual mixer declines on this device", name)

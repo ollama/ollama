@@ -13,6 +13,10 @@ import (
 
 var _ model.Scorer = (*Model)(nil)
 
+func (m *legacyModel) Score(ctx context.Context, input llm.ScoreRequest, forward model.ScoreForward) (llm.ScoreResponse, error) {
+	return m.Decision.Score(ctx, input, forward)
+}
+
 // ScorePlan holds one schema. Its questions interact in the joint head, so a
 // complete schema is one backbone row even when it contains many questions.
 type ScorePlan struct {
@@ -34,19 +38,24 @@ func (m *Model) PrepareScore(ctx context.Context, input llm.ScoreRequest) (*Scor
 	if len(input.Images) > 0 && input.ImagePosition != 1 {
 		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "Clef images must precede the state"}
 	}
+	if m.clef2 && len(input.Images) > 32 {
+		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "Clef 2 supports at most 32 images"}
+	}
 	segments := []model.Segment{{Tokens: m.Tokenizer().Encode(input.Segments[0], false)}}
-	for _, image := range input.Images {
-		if len(image) == 0 {
-			return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "image must not be empty"}
-		}
-		segments = append(segments, model.Segment{Kind: "image", Data: image})
-	}
+	prepared := &model.PreparedRequest{Tokens: segments[0].Tokens}
 	if len(input.Images) > 0 {
+		for _, image := range input.Images {
+			if len(image) == 0 {
+				return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "image must not be empty"}
+			}
+			segments = append(segments, model.Segment{Kind: "image", Data: image})
+		}
 		segments = append(segments, model.Segment{Tokens: m.Tokenizer().Encode("\n", false)})
-	}
-	prepared, err := m.PrepareMedia(segments)
-	if err != nil {
-		return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: err.Error()}
+		var err error
+		prepared, err = m.PrepareMedia(segments)
+		if err != nil {
+			return nil, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: err.Error()}
+		}
 	}
 	record, err := encode(m.Tokenizer(), input, prepared.Tokens)
 	if err != nil {
@@ -56,6 +65,11 @@ func (m *Model) PrepareScore(ctx context.Context, input llm.ScoreRequest) (*Scor
 		return nil, err
 	}
 	prepared.Tokens = record.ids
+	if m.clef2 {
+		// The backbone can reuse the state across schemas. The joint head
+		// reads the complete row and runs again for every schema.
+		prepared.ScorePrefix = record.stateEnd
+	}
 	return &ScorePlan{Tokens: record.ids, prepared: prepared, segments: segments, questions: record.questions}, nil
 }
 

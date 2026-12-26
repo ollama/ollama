@@ -62,6 +62,7 @@ type Scheduler struct {
 	finishedReqCh chan *LlmRequest
 	expiredCh     chan *runnerRef
 	unloadedCh    chan any
+	cachePruneCh  chan struct{}
 
 	// loadedMu protects loaded and activeLoading
 	loadedMu sync.Mutex
@@ -126,6 +127,7 @@ func InitScheduler(ctx context.Context) *Scheduler {
 		finishedReqCh:   make(chan *LlmRequest, maxQueue),
 		expiredCh:       make(chan *runnerRef, maxQueue),
 		unloadedCh:      make(chan any, maxQueue),
+		cachePruneCh:    make(chan struct{}, 1),
 		loaded:          make(map[string]*runnerRef),
 		newServerFn:     llm.NewLlamaServer,
 		getGpuFn:        discover.GPUDevices,
@@ -221,15 +223,16 @@ func effectiveContext(numCtx, trainCtx int) int {
 	return numCtx
 }
 
-func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
-	if opts.NumCtx < 4 {
-		opts.NumCtx = 4
-	}
-
+func minimumRunnerContextLength(m *Model) int {
 	if m.CheckCapabilities(model.CapabilityVision) == nil || len(m.ProjectorPaths) > 0 {
 		// multimodal models require at least 2048 context
-		opts.NumCtx = max(opts.NumCtx, 2048)
+		return 2048
 	}
+	return 4
+}
+
+func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
+	opts.NumCtx = max(opts.NumCtx, minimumRunnerContextLength(m))
 
 	req := &LlmRequest{
 		ctx:             c,
@@ -262,6 +265,7 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 // Returns immediately, spawns go routines for the scheduler which will shutdown when ctx is done
 func (s *Scheduler) Run(ctx context.Context) {
 	slog.Debug("starting llm scheduler")
+	go mlxrunner.RunCacheCleanup(ctx, s.cachePruneCh)
 	go func() {
 		s.processPending(ctx)
 	}()
@@ -269,6 +273,14 @@ func (s *Scheduler) Run(ctx context.Context) {
 	go func() {
 		s.processCompleted(ctx)
 	}()
+}
+
+// Cleanup never delays a request or queues more than one follow-up scan.
+func (s *Scheduler) pruneCache() {
+	select {
+	case s.cachePruneCh <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Scheduler) processPending(ctx context.Context) {
@@ -495,8 +507,8 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				// do not delete the mismatched loaded runner, or wait for VRAM
 				// convergence.
 				slog.Debug("orphaned runner shutting down", "orphan", runner, "loaded", runnerToUnload)
-				runner.unload()
 				s.loadedMu.Unlock()
+				runner.unload()
 				runner.refMu.Unlock()
 			} else {
 				slog.Debug("starting background wait for VRAM recovery", "runner", runner)
@@ -504,14 +516,21 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				for _, r := range s.loaded {
 					runnersSnapshot = append(runnersSnapshot, r)
 				}
+				s.loadedMu.Unlock()
 				finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
+				// Keep the runner accounted for until Close finishes, without
+				// blocking requests for other loaded models during shutdown.
 				runner.unload()
-				delete(s.loaded, runner.modelKey)
+				s.loadedMu.Lock()
+				if s.loaded[runner.modelKey] == runner {
+					delete(s.loaded, runner.modelKey)
+				}
 				s.loadedMu.Unlock()
 				slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
 				<-finished
 				runner.refMu.Unlock()
 				slog.Debug("sending an unloaded event", "runner", runner)
+				s.pruneCache()
 				s.unloadedCh <- struct{}{}
 			}
 		}
@@ -569,7 +588,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			var loadErr error
 			f, loadErr = llm.LoadModel(req.model.ModelPath, 1024, req.model.ModelShardPaths...)
 			if loadErr != nil {
-				slog.Info("failed to load model metadata", "model", req.model.ModelPath, "error", loadErr)
+				slog.Warn("failed to load model metadata", "model", req.model.ModelPath, "error", loadErr)
 				req.errCh <- loadErr
 				s.loadedMu.Unlock()
 				return false
@@ -631,13 +650,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			llama, err = mlxrunner.NewClient(req.model.ShortName, req.opts.NumCtx, req.numCtxAuto)
 		}
 		if err != nil {
-			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
+			slog.Warn("failed to create server", "model", req.model.ShortName, "error", err)
 			req.errCh <- err
 			s.loadedMu.Unlock()
 			return false
 		}
 
 		s.activeLoading = llama
+		s.pruneCache()
 	} else {
 		wantPath := req.model.ModelPath
 		if wantPath == "" {
@@ -681,7 +701,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			return true
 		}
 
-		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
+		slog.Warn("Load failed", "model", req.model.ModelPath, "error", err)
 		s.activeLoading.Close()
 		s.activeLoading = nil
 
@@ -767,13 +787,17 @@ iGPUScan:
 	runner.refMu.Lock() // hold lock until running or aborted
 
 	s.loadedMu.Lock()
-	if oldRunner, ok := s.loaded[runner.modelKey]; ok {
-		// Shouldn't happen, but safeguard against leaking a runner
+	oldRunner := s.loaded[runner.modelKey]
+	s.loadedMu.Unlock()
+	if oldRunner != nil {
+		// Shouldn't happen, but safeguard against leaking a runner.
+		// Never wait for refMu or Close while holding loadedMu.
 		slog.Warn("model was still loaded", "old_runner", oldRunner, "new_runner", runner)
 		oldRunner.refMu.Lock()
 		oldRunner.unload()
 		oldRunner.refMu.Unlock()
 	}
+	s.loadedMu.Lock()
 	s.activeLoading = nil
 	s.loaded[runner.modelKey] = runner
 	slog.Info("loaded runners", "count", len(s.loaded))
@@ -1313,7 +1337,16 @@ func (s *Scheduler) loadedMmapModelSizeLocked() uint64 {
 		if !runnerUsesMmap(r) {
 			continue
 		}
-		if size := modelFileSize(r.model.Load().modelPaths()...); size > 0 {
+		m := r.model.Load()
+		if m == nil {
+			continue
+		}
+		if m.IsMLX() {
+			// MLX host-backed tables are sparsely accessed. Neither their
+			// mapped size nor GPU allocation estimates llama.cpp mmap pressure.
+			continue
+		}
+		if size := modelFileSize(m.modelPaths()...); size > 0 {
 			total += size
 		} else {
 			total += r.totalSize
@@ -1748,20 +1781,25 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 
 func (s *Scheduler) unloadAllRunners() {
 	s.loadedMu.Lock()
-	defer s.loadedMu.Unlock()
-
+	runners := make([]llm.LlamaServer, 0, len(s.loaded)+1)
 	if s.activeLoading != nil {
 		slog.Debug("shutting down currently loading runner")
-		s.activeLoading.Close()
+		runners = append(runners, s.activeLoading)
 		s.activeLoading = nil
 	}
-
 	for model, runner := range s.loaded {
 		if runner.llama != nil {
 			slog.Debug("shutting down runner", "model", model)
-			runner.llama.Close()
+			runners = append(runners, runner.llama)
 		}
 	}
+	s.loadedMu.Unlock()
+
+	var stops sync.WaitGroup
+	for _, runner := range runners {
+		stops.Go(func() { runner.Close() })
+	}
+	stops.Wait()
 }
 
 func (s *Scheduler) expireRunner(model *Model) {

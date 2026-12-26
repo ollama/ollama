@@ -1,28 +1,9 @@
 package mlxrunner
 
-import (
-	"bytes"
-	"unicode/utf8"
-)
+import "unicode/utf8"
 
-// flushValidUTF8Prefix returns and consumes the longest valid UTF-8 prefix
-// currently buffered, leaving any incomplete trailing bytes in place.
-func flushValidUTF8Prefix(b *bytes.Buffer) string {
-	data := b.Bytes()
-	if len(data) == 0 {
-		return ""
-	}
-
-	prefix := validUTF8PrefixLen(data)
-	if prefix == 0 {
-		return ""
-	}
-
-	text := string(data[:prefix])
-	b.Next(prefix)
-	return text
-}
-
+// validUTF8PrefixLen returns the length of data up to any incomplete UTF-8
+// sequence at its end. Invalid bytes count as complete.
 func validUTF8PrefixLen(data []byte) int {
 	i := 0
 	prefix := 0

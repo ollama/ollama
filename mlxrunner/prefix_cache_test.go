@@ -287,6 +287,8 @@ func (c *fakeRewindableCache) TakeSnapshots() []cache.Snapshot { return c.pendin
 type fakeSlidingWindowCache struct {
 	tokens  []int32
 	maxSize int
+	spare   int // how many tokens an ordered window keeps past maxSize
+	held    int // how many it has now
 	tracker *snapshotTracker
 	pending fakePending
 }
@@ -295,6 +297,7 @@ func (c *fakeSlidingWindowCache) feed(tokens []int32) {
 	c.pending.feedCapturing(len(c.tokens), tokens,
 		func(from, reached int) cache.Snapshot { return c.Snapshot(0) },
 		func(seg []int32) { c.tokens = append(c.tokens, seg...) })
+	c.held = min(c.held+len(tokens), c.maxSize+c.spare)
 }
 
 func (c *fakeSlidingWindowCache) Update(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
@@ -304,7 +307,7 @@ func (c *fakeSlidingWindowCache) State() []*mlx.Array { return nil }
 func (c *fakeSlidingWindowCache) Offset() int         { return len(c.tokens) }
 
 func (c *fakeSlidingWindowCache) Free() {
-	c.tokens = nil
+	c.tokens, c.held = nil, 0
 }
 
 func (c *fakeSlidingWindowCache) Snapshot(fromOffset int) cache.Snapshot {
@@ -330,11 +333,13 @@ func (c *fakeSlidingWindowCache) Restore(snapshot cache.Snapshot, target int) bo
 		if target >= len(c.tokens) {
 			return target == len(c.tokens)
 		}
-		// Live rewind only works when buffer hasn't filled (offset <= maxSize).
-		if len(c.tokens) > c.maxSize {
+		// Live rewind only works while the buffer has the window that ends at
+		// target.
+		held := c.held - (len(c.tokens) - target)
+		if len(c.tokens) > c.maxSize && held < min(target, c.maxSize) {
 			return false
 		}
-		c.tokens = c.tokens[:target]
+		c.tokens, c.held = c.tokens[:target], held
 		return true
 	}
 	s := snapshot.(*fakeSnapshot)
@@ -350,6 +355,7 @@ func (c *fakeSlidingWindowCache) Restore(snapshot cache.Snapshot, target int) bo
 	if target < len(c.tokens) {
 		c.tokens = c.tokens[:target]
 	}
+	c.held = min(target, c.maxSize)
 	return true
 }
 

@@ -228,10 +228,7 @@ func (m *Model) answerRow(r *row, qs []question, slots []slot, hidden *mlx.Array
 	rows := h.TakeAxis(mlx.FromValues(positions, len(positions)), 0)
 	logits := m.LMHead.Forward(rows).AsType(mlx.DTypeFloat32)
 	logz := mlx.Sub(logits, logits.LogsumexpAxis(-1, true))
-	// Floats copies the buffer as laid out; a gather may leave it strided.
-	picked := mlx.Contiguous(logz.TakeAxis(mlx.FromValues(ids, len(ids)), 1), false)
-	mlx.Eval(picked)
-	scores := picked.Floats()
+	scores := logz.TakeAxis(mlx.FromValues(ids, len(ids)), 1).Floats()
 
 	answers := make([]json.RawMessage, len(r.questions))
 	for k, qi := range r.questions {

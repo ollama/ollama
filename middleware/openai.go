@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
 	"net/http"
 	"slices"
 	"strings"
@@ -18,6 +17,8 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/orderedmap"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/openai"
 )
 
@@ -78,9 +79,100 @@ func (w *BaseWriter) writeError(data []byte) (int, error) {
 	return len(data), nil
 }
 
+func (w *BaseWriter) writeMidStreamError(message string, dataLen int) (int, error) {
+	d, err := json.Marshal(openai.NewError(http.StatusInternalServerError, message))
+	if err != nil {
+		return 0, err
+	}
+	if _, err := w.ResponseWriter.Write([]byte(fmt.Sprintf("data: %s\n\n", d))); err != nil {
+		return 0, err
+	}
+	if _, err := w.ResponseWriter.Write([]byte("data: [DONE]\n\n")); err != nil {
+		return 0, err
+	}
+	return dataLen, nil
+}
+
+// The SDK decodes tool arguments into float64 values. When forwarding a
+// generated call, that can round IDs or reject a whole response for 1e400.
+// Keep each argument as JSON so nested values retain their order and numbers.
+type responseArguments struct{ api.ToolCallFunctionArguments }
+
+func (a *responseArguments) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(data, []byte("null")) {
+		return a.ToolCallFunctionArguments.UnmarshalJSON(data)
+	}
+	var fields orderedmap.Map[string, json.RawMessage]
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	a.ToolCallFunctionArguments = api.NewToolCallFunctionArguments()
+	for key, raw := range fields.All() {
+		// Server-side tools read string arguments such as web_search's query.
+		if len(raw) > 0 && raw[0] == '"' {
+			var s string
+			if err := json.Unmarshal(raw, &s); err != nil {
+				return err
+			}
+			a.Set(key, s)
+		} else {
+			a.Set(key, raw)
+		}
+	}
+	return nil
+}
+
+// Decode the native chat envelope, overriding only the tool argument decoder.
+func decodeChatResponse(data []byte) (api.ChatResponse, string, error) {
+	type message api.Message // bypass Message.UnmarshalJSON and its tool call decoder
+	type toolCall struct {
+		ID       string `json:"id"`
+		Function struct {
+			api.ToolCallFunction
+			Arguments responseArguments `json:"arguments"`
+		} `json:"function"`
+	}
+	var chunk struct {
+		api.ChatResponse
+		Error   string `json:"error"`
+		Message struct {
+			message
+			ToolCalls []toolCall `json:"tool_calls"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(data, &chunk); err != nil {
+		return api.ChatResponse{}, "", err
+	}
+
+	msg := api.Message(chunk.Message.message)
+	msg.Role = strings.ToLower(msg.Role)
+	for _, call := range chunk.Message.ToolCalls {
+		fn := call.Function.ToolCallFunction
+		fn.Arguments = call.Function.Arguments.ToolCallFunctionArguments
+		msg.ToolCalls = append(msg.ToolCalls, api.ToolCall{ID: call.ID, Function: fn})
+	}
+	chunk.ChatResponse.Message = msg
+	return chunk.ChatResponse, chunk.Error, nil
+}
+
+// KeepArgumentNumbers keeps the numbers in decoded tool calls as they were
+// written, since encoding the messages again would round them.
+func KeepArgumentNumbers(messages ...api.Message) {
+	for _, message := range messages {
+		for i := range message.ToolCalls {
+			toolargs.KeepNumbers(&message.ToolCalls[i].Function.Arguments)
+		}
+	}
+}
+
 func (w *ChatWriter) writeResponse(data []byte) (int, error) {
-	var chatResponse api.ChatResponse
-	err := json.Unmarshal(data, &chatResponse)
+	if w.stream {
+		if message, ok := streamErrorMessage(data); ok {
+			return w.writeMidStreamError(message, len(data))
+		}
+	}
+
+	chatResponse, _, err := decodeChatResponse(data)
 	if err != nil {
 		return 0, err
 	}
@@ -185,6 +277,12 @@ func (w *ChatWriter) Write(data []byte) (int, error) {
 }
 
 func (w *CompleteWriter) writeResponse(data []byte) (int, error) {
+	if w.stream {
+		if message, ok := streamErrorMessage(data); ok {
+			return w.writeMidStreamError(message, len(data))
+		}
+	}
+
 	var generateResponse api.GenerateResponse
 	err := json.Unmarshal(data, &generateResponse)
 	if err != nil {
@@ -386,7 +484,7 @@ func CompletionsMiddleware() gin.HandlerFunc {
 		w := &CompleteWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            fmt.Sprintf("cmpl-%d", rand.Intn(999)),
+			id:            openai.GenerateCompletionID(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -469,6 +567,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
+		KeepArgumentNumbers(chatReq.Messages...)
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
@@ -479,7 +578,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		w := &ChatWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            fmt.Sprintf("chatcmpl-%d", rand.Intn(999)),
+			id:            openai.GenerateChatCompletionID(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -528,8 +627,8 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 			return len(data), nil
 		}
 	}
-	var chatResponse api.ChatResponse
-	if err := json.Unmarshal(data, &chatResponse); err != nil {
+	chatResponse, _, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
 
@@ -653,8 +752,8 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 		}
 	}
 
-	var response api.ChatResponse
-	if err := json.Unmarshal(data, &response); err != nil {
+	response, _, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
 	if w.inner.stream {
@@ -1258,6 +1357,7 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		// Pass streaming preference to the underlying chat request
 		chatReq.Stream = &streamRequested
 
+		KeepArgumentNumbers(chatReq.Messages...)
 		var b bytes.Buffer
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
@@ -1266,8 +1366,8 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 
 		c.Request.Body = io.NopCloser(&b)
 
-		responseID := fmt.Sprintf("resp_%d", rand.Intn(999999))
-		itemID := fmt.Sprintf("msg_%d", rand.Intn(999999))
+		responseID := openai.GenerateResponseID()
+		itemID := openai.GenerateMessageID()
 
 		w := &ResponsesWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},

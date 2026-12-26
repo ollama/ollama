@@ -133,6 +133,7 @@ func (t *Thread) Stop(ctx context.Context, cleanup func()) error {
 
 func (t *Thread) loop(init func() error, initResult chan<- result) {
 	runtime.LockOSThread()
+	raiseQoS()
 	// Deliberately do not unlock. MLX thread-local state belongs to this worker
 	// until shutdown so it cannot leak back to arbitrary Go goroutines.
 

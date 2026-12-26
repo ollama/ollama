@@ -83,6 +83,52 @@ func TestRemoteChatAnthropicStreamError(t *testing.T) {
 	}
 }
 
+func TestRemoteChatKeepsArgumentNumbers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_NO_CLOUD", "0")
+	t.Setenv("OLLAMA_AUTH", "0")
+	t.Setenv("OLLAMA_REMOTES", "127.0.0.1")
+
+	const call = `"tool_calls":[{"function":{"index":0,"name":"f","arguments":{"id":9007199254740993,"items":[{"z":1.0,"a":2}]}}}]`
+	var sent string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		sent = string(body)
+		fmt.Fprintln(w, `{"message":{"role":"assistant","content":"",`+call+`},"done":true}`)
+	}))
+	defer upstream.Close()
+	original := cloudProxyBaseURL
+	cloudProxyBaseURL = upstream.URL
+	t.Cleanup(func() { cloudProxyBaseURL = original })
+
+	s := Server{}
+	if created := createRequest(t, s.CreateHandler, api.CreateRequest{
+		Model:      "test-remote",
+		RemoteHost: upstream.URL,
+		From:       "test",
+		Info:       map[string]any{"capabilities": []string{"completion"}},
+		Stream:     &stream,
+	}); created.Code != http.StatusOK {
+		t.Fatalf("create remote model: status %d: %s", created.Code, created.Body.String())
+	}
+	for _, model := range []string{"test-remote", "test:cloud"} {
+		sent = ""
+		router := gin.New()
+		router.POST("/api/chat", s.ChatHandler)
+		body := `{"model":"` + model + `","stream":false,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"",` + call + `}]}`
+		resp := NewRecorder()
+		router.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body)))
+		if !strings.Contains(sent, call) {
+			t.Errorf("%s: sent %s", model, sent)
+		}
+		if !strings.Contains(resp.Body.String(), call) {
+			t.Errorf("%s: returned %d %s", model, resp.Code, resp.Body)
+		}
+	}
+}
+
 func TestRemoteInferenceCancellation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	setTestHome(t, t.TempDir())

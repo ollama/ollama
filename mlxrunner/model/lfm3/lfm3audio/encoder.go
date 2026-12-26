@@ -292,11 +292,6 @@ func sameShape(got []int, want []int) bool {
 	return true
 }
 
-// FeatureArray uploads features as the [mel, frames] encoder input.
-func FeatureArray(f Features) *mlx.Array {
-	return mlx.FromValues(f.Data, len(f.Data)/f.Frames, f.Frames)
-}
-
 // Forward encodes one clip's [mel, frames] features into [tokens, OutputSize]
 // language model embeddings.
 func (e *Encoder) Forward(features *mlx.Array) *mlx.Array {

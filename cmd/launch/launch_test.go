@@ -243,7 +243,6 @@ type launcherManagedRunner struct {
 	configured           []string
 	ranModel             string
 	ranModels            []LaunchModel
-	onboarded            bool
 	onboardCalls         int
 	onboardingComplete   bool
 	refreshCalls         int
@@ -273,7 +272,6 @@ func (r *launcherManagedRunner) CurrentModel() string { return r.currentModel }
 
 func (r *launcherManagedRunner) Onboard() error {
 	r.onboardCalls++
-	r.onboarded = true
 	r.onboardingComplete = true
 	return nil
 }
@@ -365,12 +363,11 @@ func setLaunchTestHome(t *testing.T, dir string) {
 func writeFakeBinary(t *testing.T, dir, name string) {
 	t.Helper()
 	path := filepath.Join(dir, name)
-	data := []byte("#!/bin/sh\nexit 0\n")
-	if runtime.GOOS == "windows" {
-		path += ".cmd"
-		data = []byte("@echo off\r\nexit /b 0\r\n")
+	if runtime.GOOS != "windows" {
+		linkScript(t, path, "#!/bin/sh\nexit 0\n")
+		return
 	}
-	if err := os.WriteFile(path, data, 0o755); err != nil {
+	if err := os.WriteFile(path+".cmd", []byte("@echo off\r\nexit /b 0\r\n"), 0o755); err != nil {
 		t.Fatalf("failed to write fake binary: %v", err)
 	}
 }
@@ -392,6 +389,8 @@ func withInteractiveSession(t *testing.T, interactive bool) {
 
 func withLauncherHooks(t *testing.T) {
 	t.Helper()
+	// Never reach a developer's running server; CI has none.
+	t.Setenv("OLLAMA_HOST", "127.0.0.1:1")
 	oldSingle := DefaultSingleSelector
 	oldSingleWithUpdates := DefaultSingleSelectorWithUpdates
 	oldMulti := DefaultMultiSelector
@@ -452,6 +451,7 @@ func TestDefaultLaunchPolicy(t *testing.T) {
 }
 
 func TestBuildLauncherState_ManagedSingleIntegrationUsesCurrentModel(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -487,6 +487,7 @@ func TestBuildLauncherState_ManagedSingleIntegrationUsesCurrentModel(t *testing.
 }
 
 func TestBuildLauncherState_DeprecatedSavedModelIsUsable(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -585,6 +586,7 @@ func TestLoadSelectableModelsFiltersDeprecatedModels(t *testing.T) {
 }
 
 func TestBuildLauncherState_ManagedSingleIntegrationShowsSavedModelWhenLiveConfigMissing(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -1823,6 +1825,7 @@ func TestLaunchIntegration_ManagedSingleIntegrationHeadlessAllowsNonInteractiveO
 }
 
 func TestBuildLauncherState_InstalledAndCloudDisabled(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -1881,6 +1884,7 @@ func TestBuildLauncherState_InstalledAndCloudDisabled(t *testing.T) {
 }
 
 func TestBuildLauncherState_MigratesLegacyOpenclawAliasConfig(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -1931,6 +1935,7 @@ func TestBuildLauncherState_MigratesLegacyOpenclawAliasConfig(t *testing.T) {
 }
 
 func TestBuildLauncherState_ToleratesInventoryFailure(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -1975,6 +1980,7 @@ func TestBuildLauncherState_ToleratesInventoryFailure(t *testing.T) {
 }
 
 func TestBuildLauncherState_UsesTagsInventoryWithoutShow(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -3581,7 +3587,7 @@ func TestLaunchIntegration_PiInstallsBeforeConfigSideEffects(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected launch to fail before configuration when Pi is missing")
 	}
-	if !strings.Contains(err.Error(), "required dependencies are missing") {
+	if !strings.Contains(err.Error(), "npm was not found on PATH") {
 		t.Fatalf("expected install prerequisite error, got %v", err)
 	}
 	if selectorCalled {
@@ -3896,7 +3902,7 @@ func TestLaunchIntegration_ClaudeModelOverrideDeprecatedDeclineOpensPicker(t *te
 	writeFakeBinary(t, binDir, "claude")
 	t.Setenv("PATH", binDir)
 
-	var showCalls atomic.Int32
+	var replacementShown atomic.Bool
 	var prompt string
 	var promptOptions ConfirmOptions
 	DefaultConfirmPrompt = func(p string, options ConfirmOptions) (bool, error) {
@@ -3907,6 +3913,9 @@ func TestLaunchIntegration_ClaudeModelOverrideDeprecatedDeclineOpensPicker(t *te
 	var selectorCalls int
 	DefaultSingleSelector = func(title string, items []SelectionItem, current string) (string, error) {
 		selectorCalls++
+		if replacementShown.Load() {
+			t.Fatal("model readiness must wait for picker selection")
+		}
 		if title != "Select model for Claude Code:" {
 			t.Fatalf("picker title = %q, want Claude Code model picker", title)
 		}
@@ -3934,8 +3943,19 @@ func TestLaunchIntegration_ClaudeModelOverrideDeprecatedDeclineOpensPicker(t *te
 		case "/api/tags":
 			fmt.Fprint(w, `{"models":[{"name":"llama3.2"},{"name":"best-local"}]}`)
 		case "/api/show":
-			showCalls.Add(1)
+			var req api.ShowRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode show request: %v", err)
+				return
+			}
+			if req.Model != "best-local" {
+				t.Errorf("expected only the selected replacement to be shown, got %q", req.Model)
+			}
+			replacementShown.Store(true)
 			fmt.Fprint(w, `{"model_info":{"general.context_length":131072}}`)
+		case "/api/pull":
+			t.Error("installed replacement must not trigger a download")
+			http.Error(w, "unexpected download", http.StatusBadRequest)
 		default:
 			http.NotFound(w, r)
 		}
@@ -3960,8 +3980,10 @@ func TestLaunchIntegration_ClaudeModelOverrideDeprecatedDeclineOpensPicker(t *te
 	if selectorCalls != 1 {
 		t.Fatalf("expected picker to open after declining override, got %d calls", selectorCalls)
 	}
-	if showCalls.Load() != 1 {
-		t.Fatalf("expected only replacement model readiness to call /api/show, got %d calls", showCalls.Load())
+	// Claude also refreshes context metadata after readiness. Both lookups must
+	// stay scoped to the selected replacement, not the rejected override.
+	if !replacementShown.Load() {
+		t.Fatal("expected replacement model readiness to call /api/show")
 	}
 	saved, err := config.LoadIntegration("claude")
 	if err != nil {

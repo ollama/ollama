@@ -28,6 +28,7 @@ func TestHyperConnectionMatchesReferenceFormula(t *testing.T) {
 			InputMixUp:  nn.NewLinear(matrix(upWeight), nil),
 			PackedInput: packHyperConnectionInput(downProj, injectProj),
 			MixDownDim:  downProj.OutputDim(),
+			Count:       mlx.NewScalarArray(float32(cfg.HCCount)),
 		}
 		residual := mlx.FromValues(input, 1, 1, 4)
 		branch, state := h.Prepare(residual, cfg)
@@ -102,7 +103,7 @@ func assertClose(t *mlxtest.T, name string, got, want []float32) {
 		t.Fatalf("%s length = %d, want %d", name, len(got), len(want))
 	}
 	for i := range want {
-		if math.Abs(float64(got[i]-want[i])) > 1e-5 {
+		if diff := math.Abs(float64(got[i] - want[i])); !(diff <= 1e-5) {
 			t.Fatalf("%s[%d] = %v, want %v", name, i, got[i], want[i])
 		}
 	}

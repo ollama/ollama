@@ -24,12 +24,22 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// Mock runners still trigger real cache cleanup through the scheduler.
+	cacheDir, err := os.MkdirTemp("", "ollama-server-kv-")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("OLLAMA_KV_CACHE_DIR", cacheDir); err != nil {
+		_ = os.RemoveAll(cacheDir)
+		panic(err)
+	}
 	os.Setenv("OLLAMA_DEBUG", "1")
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	slog.SetDefault(logger)
 	restoreMigrators := compatmigrate.SetMigratorsForTesting(nil)
 	code := m.Run()
 	restoreMigrators()
+	_ = os.RemoveAll(cacheDir)
 	os.Exit(code)
 }
 
@@ -57,6 +67,22 @@ func TestModelFileSize(t *testing.T) {
 	second := writeFile("three")
 	require.Equal(t, uint64(8), modelFileSize(first, second))
 	require.Zero(t, modelFileSize(first, second+"-missing"))
+}
+
+func TestLoadedMmapModelSize(t *testing.T) {
+	loaded := func(m *Model, total, vram uint64, useMmap *bool) *runnerRef {
+		r := &runnerRef{totalSize: total, vramSize: vram, Options: &api.Options{Runner: api.Runner{UseMMap: useMmap}}}
+		r.model.Store(m)
+		return r
+	}
+	noMmap := false
+	s := &Scheduler{loaded: map[string]*runnerRef{
+		"mlx":       loaded(&Model{Config: model.ConfigV2{ModelFormat: "safetensors"}}, 300, 200, nil),
+		"gguf":      loaded(&Model{}, 150, 125, nil),
+		"disabled":  loaded(&Model{}, 900, 0, &noMmap),
+		"unloading": loaded(nil, 500, 400, nil),
+	}}
+	require.Equal(t, uint64(150), s.loadedMmapModelSizeLocked())
 }
 
 func TestSchedLoad(t *testing.T) {
@@ -318,7 +344,8 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	slog.Info("a")
 	s.pendingReqCh <- a.req
 	require.Len(t, s.pendingReqCh, 1)
-	s.Run(ctx)
+	// Leave cleanup events queued so model loads can be distinguished from reuse.
+	go s.processPending(ctx)
 	select {
 	case resp := <-a.req.successCh:
 		require.Equal(t, resp.llama, a.srv)
@@ -329,6 +356,9 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timeout")
 	}
+
+	require.Len(t, s.cachePruneCh, 1)
+	<-s.cachePruneCh
 
 	// Same runner as first request due to not needing a reload
 	s.newServerFn = b.newServer
@@ -344,6 +374,7 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timeout")
 	}
+	require.Empty(t, s.cachePruneCh, "reusing a loaded runner must not trigger disk cleanup")
 }
 
 func TestSchedRequestsSimpleReloadSameModel(t *testing.T) {
@@ -1303,6 +1334,104 @@ func TestAutomaticGenerationBatch(t *testing.T) {
 	}
 }
 
+func TestSchedUnloadDoesNotHoldLoadedLock(t *testing.T) {
+	for _, mode := range []string{"expired", "orphan", "replaced"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			s := InitScheduler(ctx)
+			started, release := make(chan struct{}, 1), make(chan struct{})
+			llama := &mockLlm{closeStarted: started, closeRelease: release}
+			runner := &runnerRef{modelKey: "model", pid: 1, llama: llama}
+			replacement := &runnerRef{modelKey: "model", pid: 2}
+			s.loaded["model"] = runner
+			if mode == "orphan" {
+				s.loaded["model"] = replacement
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				s.processCompleted(ctx)
+			}()
+			defer func() { close(release); cancel(); <-done }()
+			s.expiredCh <- runner
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("runner close did not start")
+			}
+			if !s.loadedMu.TryLock() {
+				t.Fatal("runner close holds the global loaded lock")
+			}
+			got := s.loaded["model"]
+			if mode == "replaced" {
+				s.loaded["model"] = replacement
+			}
+			s.loadedMu.Unlock()
+			want := runner
+			if mode == "orphan" {
+				want = replacement
+			}
+			if got != want {
+				t.Fatal("runner disappeared before its process closed")
+			}
+			release <- struct{}{}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("unload did not finish")
+			}
+			if mode == "expired" {
+				if s.loaded["model"] != nil {
+					t.Fatal("expired runner remains loaded")
+				}
+			} else if s.loaded["model"] != replacement {
+				t.Fatal("unload removed the replacement runner")
+			}
+		})
+	}
+}
+
+func TestSchedUnloadAllClosesConcurrently(t *testing.T) {
+	s := InitScheduler(t.Context())
+	started, release := make(chan struct{}, 3), make(chan struct{})
+	s.activeLoading = &mockLlm{closeStarted: started, closeRelease: release}
+	for _, key := range []string{"a", "b"} {
+		s.loaded[key] = &runnerRef{llama: &mockLlm{closeStarted: started, closeRelease: release}}
+	}
+	done := make(chan struct{})
+	go func() { s.unloadAllRunners(); close(done) }()
+	defer func() { close(release); <-done }()
+	for range 3 {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("waiting for one close blocked another")
+		}
+	}
+	if !s.loadedMu.TryLock() {
+		t.Fatal("shutdown holds the global loaded lock")
+	}
+	loading := s.activeLoading
+	s.loadedMu.Unlock()
+	if loading != nil {
+		t.Fatal("shutdown did not claim the loading runner")
+	}
+	select {
+	case <-done:
+		t.Fatal("shutdown returned before runners closed")
+	default:
+	}
+	for range 3 {
+		release <- struct{}{}
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+}
+
 func TestSchedUnloadAllRunners(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer done()
@@ -2228,6 +2357,8 @@ type mockLlm struct {
 	detokenizeResp    string
 	detonekizeRespErr error
 	closeResp         error
+	closeStarted      chan<- struct{}
+	closeRelease      <-chan struct{}
 	closeCalled       atomic.Bool
 	vramSize          uint64
 	totalSize         uint64
@@ -2293,6 +2424,12 @@ func (s *mockLlm) Detokenize(ctx context.Context, tokens []int) (string, error) 
 }
 
 func (s *mockLlm) Close() error {
+	if s.closeStarted != nil {
+		s.closeStarted <- struct{}{}
+	}
+	if s.closeRelease != nil {
+		<-s.closeRelease
+	}
 	s.closeCalled.Store(true)
 	return s.closeResp
 }

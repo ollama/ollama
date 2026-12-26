@@ -28,6 +28,15 @@ type Parser interface {
 	HasThinkingSupport() bool
 }
 
+// CutOffParser is a Parser that needs to know if the token limit ended the
+// response. What it has by then can look like a whole tool call.
+type CutOffParser interface {
+	Parser
+	// CutOff is called before the last Add, which then leaves out an unfinished
+	// call instead of returning an error for it.
+	CutOff()
+}
+
 type ParserConstructor func() Parser
 
 type ParserRegistry struct {
@@ -61,8 +70,13 @@ func ParserForName(name string) Parser {
 		p = &Qwen3Parser{hasThinkingSupport: true, defaultThinking: true}
 	case "qwen3.5":
 		p = &Qwen35Parser{}
+	case "qwen4":
+		// qwen4 answers into the same open think block and XML tool markup
+		p = &Qwen35Parser{closedThinkPrefill: true}
 	case "ornith":
 		p = &Qwen35Parser{}
+	case "molmoweb2":
+		return &molmoWeb2Parser{}
 	case "qwen3-coder":
 		p = &Qwen3CoderParser{}
 	case "qwen3-vl-instruct":
@@ -71,6 +85,8 @@ func ParserForName(name string) Parser {
 		p = &Qwen3VLParser{hasThinkingSupport: true}
 	case "ministral":
 		p = &MinistralParser{hasThinkingSupport: false}
+	case "nemochonk":
+		p = &NemoChonkParser{}
 	case "passthrough":
 		return &PassthroughParser{}
 	case "harmony":
@@ -79,6 +95,8 @@ func ParserForName(name string) Parser {
 		return &CogitoParser{}
 	case "deepseek3":
 		return &DeepSeek3Parser{hasThinkingSupport: true}
+	case "deepseek-v41":
+		return &DeepSeekV41Parser{}
 	case "olmo3":
 		return &Olmo3Parser{}
 	case "olmo3-think":
@@ -87,6 +105,8 @@ func ParserForName(name string) Parser {
 		return &Nemotron3NanoParser{}
 	case "functiongemma":
 		return &FunctionGemmaParser{}
+	case "glm-5.3":
+		return &glm53Parser{}
 	case "glm-4.7":
 		return &GLM47Parser{}
 	case "flint":
@@ -119,6 +139,13 @@ func ParserForName(name string) Parser {
 		return nil
 	}
 	return p
+}
+
+// MolmoWeb2's agent reads browser actions directly from message content.
+type molmoWeb2Parser struct{ PassthroughParser }
+
+func (*molmoWeb2Parser) PreservedTokens() []string {
+	return []string{toolOpenTag, toolCloseTag}
 }
 
 type PassthroughParser struct{}

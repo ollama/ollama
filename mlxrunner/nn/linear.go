@@ -97,19 +97,10 @@ func (ql *QuantizedLinear) matmul(x, globalScale *mlx.Array) *mlx.Array {
 }
 
 // SwiGLU applies gate and up projections followed by a SwiGLU activation.
-// Quantized projections without bias defer their global scales so the scale
-// and activation operations can be fused.
+// SwiGLU returns silu(gate(x)) * up(x). Quantized projections apply their
+// global scales inside QuantizedMatmul, so no scale deferral is needed.
 func SwiGLU(gate, up LinearLayer, x *mlx.Array) *mlx.Array {
-	gateOut, gateScale := forwardDeferScale(gate, x)
-	upOut, upScale := forwardDeferScale(up, x)
-	return mlx.SwiGLUScaled(gateOut, gateScale, upOut, upScale)
-}
-
-func forwardDeferScale(l LinearLayer, x *mlx.Array) (out, pending *mlx.Array) {
-	if ql, ok := l.(*QuantizedLinear); ok && ql.GlobalScale != nil && ql.Bias == nil {
-		return ql.matmul(x, nil), ql.GlobalScale
-	}
-	return l.Forward(x), nil
+	return mlx.SwiGLU(gate.Forward(x), up.Forward(x))
 }
 
 func (ql *QuantizedLinear) OutputDim() int32 {

@@ -33,6 +33,7 @@ func TestNamed(t *testing.T) {
 
 		for k, v := range ss {
 			t.Run(k, func(t *testing.T) {
+				t.Parallel()
 				r, err := Named(v)
 				if err != nil {
 					t.Fatal(err)
@@ -57,6 +58,9 @@ func TestNamed(t *testing.T) {
 				}
 			})
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
 	}
 }
 

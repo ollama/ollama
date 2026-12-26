@@ -7,6 +7,9 @@ import (
 
 // Decode converts token IDs back to text
 func (t *Tokenizer) Decode(ids []int32) string {
+	if t.nativeRankCount > 0 {
+		return t.decodeTiktoken(ids)
+	}
 	var sb strings.Builder
 
 	for _, id := range ids {
@@ -44,8 +47,12 @@ func (t *Tokenizer) Decode(ids []int32) string {
 					r = r - 0x00a2
 				}
 
-				// Write as byte, not UTF-8 encoded rune
-				sb.WriteByte(byte(r))
+				// Preserve runes outside the byte alphabet as UTF-8.
+				if r > 0xff {
+					sb.WriteRune(r)
+				} else {
+					sb.WriteByte(byte(r))
+				}
 			}
 		}
 	}

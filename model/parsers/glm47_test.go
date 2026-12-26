@@ -81,7 +81,7 @@ func TestGLM47ParserThinkingDisabled(t *testing.T) {
 func TestGLM47ParserToolCallEscaping(t *testing.T) {
 	toolCall, err := parseGLM46ToolCall(glm46EventRawToolCall{raw: `exec
 <arg_key>expr</arg_key>
-<arg_value>a < b && c > d</arg_value>`}, nil)
+<arg_value>a < b && c > d</arg_value>`}, nil, false)
 	if err != nil {
 		t.Fatalf("parse failed: %v", err)
 	}
@@ -182,5 +182,32 @@ func TestGLM47ParserToolCallIndexResetOnInit(t *testing.T) {
 	}
 	if !toolCallEqual(calls[0], want) {
 		t.Fatalf("got %#v, want %#v", calls[0], want)
+	}
+}
+
+func TestGLM47ParserResetDiscardsPreviousStream(t *testing.T) {
+	parser := ParserForName("glm-4.7")
+	parser.Init(nil, nil, nil)
+	if _, _, _, err := parser.Add("first plan</think><tool_call>unfinished", false); err != nil {
+		t.Fatal(err)
+	}
+
+	parser.Init(nil, nil, &api.ThinkValue{Value: false})
+	content, thinking, calls, err := parser.Add("Answer.<tool_call>lookup</tool_call>", true)
+	if err != nil || content != "Answer." || thinking != "" || len(calls) != 1 || calls[0].Function.Name != "lookup" || calls[0].Function.Index != 0 {
+		t.Fatalf("new stream produced content %q, thinking %q, calls %v, error %v", content, thinking, calls, err)
+	}
+}
+
+func TestGLM53ParserKeepsReasoningAtLowestEffort(t *testing.T) {
+	parser := ParserForName("glm-5.3")
+	parser.Init([]api.Tool{tool("calendar", map[string]api.ToolProperty{"day": {Type: api.PropertyType{"integer"}}})}, nil, &api.ThinkValue{Value: false})
+	content, thinking, calls, err := parser.Add("Check the calendar.</think><tool_call>calendar<arg_key>day</arg_key><arg_value>2</arg_value></tool_call>", true)
+	if err != nil || content != "" || thinking != "Check the calendar." || len(calls) != 1 {
+		t.Fatalf("parsed content %q, thinking %q, calls %v, error %v", content, thinking, calls, err)
+	}
+	want := api.ToolCall{Function: api.ToolCallFunction{Name: "calendar", Arguments: args(`{"day": 2}`)}}
+	if !toolCallEqual(calls[0], want) {
+		t.Fatalf("parsed call %#v, want %#v", calls[0], want)
 	}
 }

@@ -114,18 +114,41 @@ func TestParseOfficialHFConfig(t *testing.T) {
 	if !slices.Equal(cfg.NoRopeLayers, []int32{1, 1, 1, 0}) {
 		t.Errorf("NoRopeLayers = %v, want [1 1 1 0]", cfg.NoRopeLayers)
 	}
-	if cfg.NormalizeTokenEmbeddings {
-		t.Error("NormalizeTokenEmbeddings = true, want false for pre-normalized HF embeddings")
+	if !cfg.NormalizeTokenEmbeddings {
+		t.Error("HF target embeddings require a weightless RMSNorm")
 	}
 	if !cfg.NormalizeVisionEmbeddings {
 		t.Error("NormalizeVisionEmbeddings = false, want true")
 	}
-	if cfg.VisionRoPEInterleaved {
-		t.Error("VisionRoPEInterleaved = true, want half-rotation layout")
+	if cfg.RoPEInterleaved {
+		t.Error("RoPEInterleaved = true, want half-rotation layout")
 	}
 	if cfg.VisionSparseAttentionFactor != 4 || cfg.VisionOutputDim != 6144 || cfg.VisionAdapterDim != 4096 {
 		t.Errorf("vision config = factor %d, output %d, adapter %d", cfg.VisionSparseAttentionFactor, cfg.VisionOutputDim, cfg.VisionAdapterDim)
 	}
+}
+
+func TestHFEmbeddingNormalization(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		cfg := configFromHF(glimmerHFConfig{TextConfig: &glimmerHFTextConfig{RMSNormEps: 1e-5}})
+		// HF lookup rows have RMS near 1/16. The target normalizes them,
+		// but a drafter that borrows the table must still get raw embeddings.
+		row := []float32{0.0625, -0.0625, 0.0625, -0.0625}
+		m := Model{Config: &cfg, EmbedTokens: nn.NewEmbedding(mlx.FromValues(row, 1, len(row)))}
+		ids := mlx.FromValues([]int32{0}, 1)
+		target, raw := m.embed(ids), m.TokenEmbeddings(ids)
+		mlx.Eval(target, raw)
+		if !slices.Equal(raw.Floats(), row) {
+			t.Fatalf("raw embedding = %v, want %v", raw.Floats(), row)
+		}
+		got := target.Floats()
+		for i, x := range row {
+			want := float64(x) / math.Sqrt(0.0625*0.0625+1e-5)
+			if math.Abs(float64(got[i])-want) > 1e-6 {
+				t.Fatalf("target embedding[%d] = %g, want %g", i, got[i], want)
+			}
+		}
+	})
 }
 
 func TestValidateTokenizerEOS(t *testing.T) {
@@ -289,6 +312,64 @@ func TestSparseVisionPermutation(t *testing.T) {
 	}
 	if !slices.Equal(lengths, wantLengths) {
 		t.Fatalf("lengths = %v, want %v", lengths, wantLengths)
+	}
+}
+
+func TestVisionPositionLayouts(t *testing.T) {
+	// A square patch grid would hide a swap of the target dimensions.
+	for _, tc := range []struct {
+		name, vision string
+		want         []float32
+	}{
+		{"legacy xy", `{}`, []float32{0.5, 2.5, 4.5, 6.5, 8.5, 10.5, 12.5, 14.5}},
+		{"row-major ij", `{"use_ij_pos_encoding":true}`, []float32{2, 3, 4, 5, 10, 11, 12, 13}},
+	} {
+		mlxtest.RunSubtest(t, tc.name, func(t *mlxtest.T) {
+			var v glimmerHFVisionConfig
+			if err := json.Unmarshal([]byte(tc.vision), &v); err != nil {
+				t.Fatal(err)
+			}
+			v.PosEmbeddingHeight, v.PosEmbeddingWidth = 4, 4
+			cfg := configFromHF(glimmerHFConfig{TextConfig: &glimmerHFTextConfig{}, VisionConfig: &v})
+			table := mlx.FromValues([]float32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 16, 1)
+			got := cfg.interpolateVisionPositions(table, 2, 4)
+			mlx.Eval(got)
+			if !slices.Equal(got.Floats(), tc.want) {
+				t.Fatalf("positions = %v, want %v", got.Floats(), tc.want)
+			}
+		})
+	}
+}
+
+func TestTextRoPELayouts(t *testing.T) {
+	legacy, err := parseConfig(marshalConfig(t, testConfig()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hf := configFromHF(glimmerHFConfig{TextConfig: &glimmerHFTextConfig{}})
+	// The same vector at position 1 using the HF rotate_half convention
+	// vs the original adjacent-pair rotations, with frequencies 1 and 0.01.
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want []float32
+	}{
+		{"HF", hf, []float32{0.47826743, 2.9898503, 4.4464884, 1.0299495}},
+		{"legacy", legacy, []float32{-0.36320353, 4.9867907, 1.9899001, 1.0199497}},
+	} {
+		mlxtest.RunSubtest(t, tc.name, func(t *mlxtest.T) {
+			cfg := tc.cfg
+			cfg.HeadDim, cfg.RopeTheta = 4, 10000
+			x := mlx.FromValues([]float32{4, 3, 2, 1}, 1, 1, 1, 4)
+			out := cfg.applyTextRoPE(x, mlx.FromValues([]int32{1}, 1))
+			mlx.Eval(out)
+			got := out.Floats()
+			for i, want := range tc.want {
+				if math.Abs(float64(got[i]-want)) > 1e-5 {
+					t.Fatalf("rotated = %v, want %v", got, tc.want)
+				}
+			}
+		})
 	}
 }
 

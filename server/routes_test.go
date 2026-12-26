@@ -762,57 +762,17 @@ func TestWriteShowErrorNoCompatibleManifest(t *testing.T) {
 	}
 }
 
-func createTestFile(t *testing.T, name string) (string, string) {
+func createEmptyGGUFBlob(t *testing.T) string {
 	t.Helper()
-
-	modelDir := os.Getenv("OLLAMA_MODELS")
-	if modelDir == "" {
-		t.Fatalf("OLLAMA_MODELS not specified")
+	if os.Getenv("OLLAMA_MODELS") == "" {
+		t.Fatal("OLLAMA_MODELS not specified")
 	}
 
-	f, err := os.CreateTemp(t.TempDir(), name)
-	if err != nil {
-		t.Fatalf("failed to create temp file: %v", err)
-	}
-	defer f.Close()
-
-	err = binary.Write(f, binary.LittleEndian, []byte("GGUF"))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	err = binary.Write(f, binary.LittleEndian, uint32(3))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	err = binary.Write(f, binary.LittleEndian, uint64(0))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	err = binary.Write(f, binary.LittleEndian, uint64(0))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	// Calculate sha256 sum of file
-	if _, err := f.Seek(0, 0); err != nil {
-		t.Fatal(err)
-	}
-
-	digest, _ := GetSHA256Digest(f)
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	blobPath, err := manifest.BlobsPath(digest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	linkOrCopyTestBlob(t, f.Name(), blobPath)
-
-	return f.Name(), digest
+	// GGUF v3 with zero tensors and zero metadata entries.
+	header := make([]byte, 4+4+8+8)
+	copy(header, "GGUF")
+	binary.LittleEndian.PutUint32(header[4:], 3)
+	return createTestBlob(t, header)
 }
 
 func TestRoutes(t *testing.T) {
@@ -832,7 +792,7 @@ func TestRoutes(t *testing.T) {
 	createTestModel := func(t *testing.T, name string) {
 		t.Helper()
 
-		_, digest := createTestFile(t, "ollama-model")
+		digest := createEmptyGGUFBlob(t)
 
 		fn := func(resp api.ProgressResponse) {
 			t.Logf("Status: %s", resp.Status)
@@ -1062,7 +1022,7 @@ func TestRoutes(t *testing.T) {
 			Method: http.MethodPost,
 			Path:   "/api/create",
 			Setup: func(t *testing.T, req *http.Request) {
-				_, digest := createTestFile(t, "ollama-model")
+				digest := createEmptyGGUFBlob(t)
 				stream := false
 				createReq := api.CreateRequest{
 					Name:   "t-bone",
@@ -1673,6 +1633,39 @@ func TestShow(t *testing.T) {
 
 	if resp.ProjectorInfo["general.architecture"] != "clip" {
 		t.Fatal("Expected projector architecture to be 'clip', but got", resp.ProjectorInfo["general.architecture"])
+	}
+}
+
+func TestShowLicenses(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	var s Server
+
+	_, digest := createBinFile(t, gguftest.KV{"general.architecture": "test"}, nil)
+
+	licenses := []string{"MIT License\nCopyright (c) base\n", "Apache License 2.0\nCopyright (c) draft\n"}
+	createRequest(t, s.CreateHandler, api.CreateRequest{
+		Name:    "show-licenses",
+		Files:   map[string]string{"model.gguf": digest},
+		License: licenses,
+	})
+
+	w := createRequest(t, s.ShowHandler, api.ShowRequest{Name: "show-licenses"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected status code 200, actual %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp api.ShowResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+
+	if diff := cmp.Diff(licenses, resp.Licenses); diff != "" {
+		t.Errorf("unexpected licenses (-want +got):\n%s", diff)
+	}
+	// License stays the layers joined with newlines for compatibility.
+	if resp.License != strings.Join(licenses, "\n") {
+		t.Fatalf("license = %q, want %q", resp.License, strings.Join(licenses, "\n"))
 	}
 }
 

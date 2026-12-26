@@ -6,7 +6,7 @@ import (
 )
 
 const indexedBlockAttentionMetalSource = `
-uint row = threadgroup_position_in_grid.y;
+uint row = threadgroup_position_in_grid.x;
 uint simd_group = simdgroup_index_in_threadgroup;
 uint lane = thread_index_in_simdgroup;
 
@@ -20,23 +20,41 @@ threadgroup float outputs[SIMDGroups * SIMDWidth];
 threadgroup float max_scores[SIMDGroups];
 threadgroup float sum_scores[SIMDGroups];
 
-int query_index = int(row % QueryLength);
-int batch_head = int(row / QueryLength);
+int qlen = int(query_length);
+int query_index = int(row % qlen);
+int batch_head = int(row / qlen);
 int batch = batch_head / QueryHeads;
 int query_head = batch_head - batch * QueryHeads;
 int kv_head = query_head / (QueryHeads / KVHeads);
-int query_end = query_ends[batch * QueryLength + query_index];
+int query_end = int(query_ends[batch * query_ends_strides[0] + query_index * query_ends_strides[1]]);
 int key_count = int(key_length);
 
-auto query_ptr = q + ((batch_head * QueryLength + query_index) * D) + lane * ValuesPerLane;
-auto output_ptr = out + ((batch_head * QueryLength + query_index) * D) + simd_group * ValuesPerLane;
+// The KV history is an offset slice of a capacity-sized buffer, so every input
+// is read through its own strides: the view's data pointer carries the offset,
+// and no input has to be made row contiguous before the launch.
+const int64_t q_step = q_strides[3];
+const int q_step32 = int(q_step);
+auto query_ptr = q + batch * q_strides[0] + query_head * q_strides[1] +
+                 query_index * q_strides[2] + lane * ValuesPerLane * q_step;
+auto output_ptr = out + ((batch_head * qlen + query_index) * D) + simd_group * ValuesPerLane;
 
+qsa_row_load<InT, ValuesPerLane>(query, query_ptr, q_step32, float(scale));
 for (int i = 0; i < ValuesPerLane; ++i) {
-  query[i] = float(scale) * static_cast<float>(query_ptr[i]);
   values[i] = 0.0f;
 }
 
-int blocks_offset = (batch * QueryLength + query_index) * TopKBlocks;
+int64_t blocks_offset = batch * block_indices_strides[0] + query_index * block_indices_strides[1];
+int64_t block_col = block_indices_strides[2];
+// Loop-invariant parts of the strided addresses, so one multiply per selected
+// token stays in the loop.
+const int64_t k_step = k_strides[3];
+const int64_t v_step = v_strides[3];
+const int k_step32 = int(k_step);
+const int v_step32 = int(v_step);
+int64_t key_head = batch * k_strides[0] + kv_head * k_strides[1] + lane * ValuesPerLane * k_step;
+int64_t key_row = k_strides[2];
+int64_t value_head = batch * v_strides[0] + kv_head * v_strides[1] + lane * ValuesPerLane * v_step;
+int64_t value_row = v_strides[2];
 float max_score = -3.402823466e+38F;
 float sum_score = 0.0f;
 
@@ -45,17 +63,14 @@ float sum_score = 0.0f;
 for (int selected = int(simd_group); selected < TopKBlocks * BlockSize; selected += SIMDGroups) {
   int block_slot = selected / BlockSize;
   int block_offset = selected - block_slot * BlockSize;
-  int block = block_indices[blocks_offset + block_slot];
+  int block = block_indices[blocks_offset + block_slot * block_col];
   int key_index = block * BlockSize + block_offset;
   bool valid = block >= 0 && key_index < key_count && key_index < query_end;
 
   float score = -INFINITY;
   if (valid) {
-    auto key_ptr = k + (((batch * KVHeads + kv_head) * key_count + key_index) * D) + lane * ValuesPerLane;
-    score = 0.0f;
-    for (int i = 0; i < ValuesPerLane; ++i) {
-      score += query[i] * static_cast<float>(key_ptr[i]);
-    }
+    auto key_ptr = k + key_head + key_index * key_row;
+    score = qsa_row_dot<InT, ValuesPerLane>(query, key_ptr, k_step32);
     score = simd_sum(score);
   }
 
@@ -66,10 +81,8 @@ for (int selected = int(simd_group); selected < TopKBlocks * BlockSize; selected
   sum_score = sum_score * previous_factor + weight;
 
   if (valid) {
-    auto value_ptr = v + (((batch * KVHeads + kv_head) * key_count + key_index) * D) + lane * ValuesPerLane;
-    for (int i = 0; i < ValuesPerLane; ++i) {
-      values[i] = values[i] * previous_factor + weight * static_cast<float>(value_ptr[i]);
-    }
+    auto value_ptr = v + value_head + key_index * value_row;
+    qsa_row_accumulate<InT, ValuesPerLane>(values, value_ptr, v_step32, previous_factor, weight);
   } else {
     for (int i = 0; i < ValuesPerLane; ++i) {
       values[i] *= previous_factor;
@@ -83,11 +96,9 @@ int tail_start = (query_end / BlockSize) * BlockSize;
 int tail_index = tail_start + int(simd_group);
 bool valid_tail = tail_index < query_end && tail_index < key_count;
 if (valid_tail) {
-  auto key_ptr = k + (((batch * KVHeads + kv_head) * key_count + tail_index) * D) + lane * ValuesPerLane;
+  auto key_ptr = k + key_head + tail_index * key_row;
   float score = 0.0f;
-  for (int i = 0; i < ValuesPerLane; ++i) {
-    score += query[i] * static_cast<float>(key_ptr[i]);
-  }
+  score = qsa_row_dot<InT, ValuesPerLane>(query, key_ptr, k_step32);
   score = simd_sum(score);
 
   float next_max = metal::max(max_score, score);
@@ -96,10 +107,8 @@ if (valid_tail) {
   max_score = next_max;
   sum_score = sum_score * previous_factor + weight;
 
-  auto value_ptr = v + (((batch * KVHeads + kv_head) * key_count + tail_index) * D) + lane * ValuesPerLane;
-  for (int i = 0; i < ValuesPerLane; ++i) {
-    values[i] = values[i] * previous_factor + weight * static_cast<float>(value_ptr[i]);
-  }
+  auto value_ptr = v + value_head + tail_index * value_row;
+  qsa_row_accumulate<InT, ValuesPerLane>(values, value_ptr, v_step32, previous_factor, weight);
 }
 
 if (lane == 0) {
@@ -130,13 +139,284 @@ if (lane == 0) {
 }
 `
 
+// The CUDA translation of indexedBlockAttentionMetalSource. One thread block
+// owns one query row and its warps replay the Metal SIMD groups, each holding
+// an independent online-softmax state over an interleaved subset of the
+// selected tokens. Rows index blockIdx.x: the row count of a long prefill
+// exceeds CUDA's 65535 grid.y limit. Scalars arrive as pointers, where Metal
+// scalarizes zero-dimensional inputs.
+const indexedBlockAttentionCUDASource = `
+constexpr int Warps = 32;
+constexpr int ValuesPerLane = D / 32;
+
+int lane = static_cast<int>(threadIdx.x) & 31;
+int warp = static_cast<int>(threadIdx.x) >> 5;
+int row = static_cast<int>(blockIdx.x);
+
+// Warps * (Warps + 1) keeps the lane-by-warp transpose bank-conflict free.
+__shared__ float outputs[Warps * (Warps + 1)];
+__shared__ float max_scores[Warps];
+__shared__ float sum_scores[Warps];
+
+int qlen = *query_length;
+int query_index = row % qlen;
+int batch_head = row / qlen;
+int batch = batch_head / QueryHeads;
+int query_head = batch_head - batch * QueryHeads;
+int kv_head = query_head / (QueryHeads / KVHeads);
+int query_end = static_cast<int>(query_ends[batch * query_ends_strides[0] + query_index * query_ends_strides[1]]);
+int key_count = *key_length;
+float q_scale = *scale;
+
+// The KV history is an offset slice of a capacity-sized buffer, so every input
+// is read through its own strides: the view's data pointer carries the offset,
+// and no input has to be made row contiguous before the launch.
+const int64_t q_step = q_strides[3];
+const int q_step32 = int(q_step);
+const InT* query_ptr = q + batch * q_strides[0] + query_head * q_strides[1] +
+                       static_cast<size_t>(query_index) * q_strides[2] + lane * ValuesPerLane * q_step;
+InT* output_ptr = out + (static_cast<size_t>(batch_head) * qlen + query_index) * D + warp * ValuesPerLane;
+
+float query[ValuesPerLane];
+float values[ValuesPerLane];
+qsa_row_load<InT, ValuesPerLane>(query, query_ptr, q_step32, q_scale);
+#pragma unroll
+for (int i = 0; i < ValuesPerLane; ++i) {
+  values[i] = 0.0f;
+}
+
+int64_t blocks_offset = batch * block_indices_strides[0] + query_index * block_indices_strides[1];
+int64_t block_col = block_indices_strides[2];
+// Loop-invariant parts of the strided addresses, so one multiply per selected
+// token stays in the loop.
+const int64_t k_step = k_strides[3];
+const int64_t v_step = v_strides[3];
+const int k_step32 = int(k_step);
+const int v_step32 = int(v_step);
+int64_t key_head = batch * k_strides[0] + kv_head * k_strides[1] + lane * ValuesPerLane * k_step;
+int64_t key_row = k_strides[2];
+int64_t value_head = batch * v_strides[0] + kv_head * v_strides[1] + lane * ValuesPerLane * v_step;
+int64_t value_row = v_strides[2];
+float max_score = -3.402823466e+38F;
+float sum_score = 0.0f;
+
+// Each warp owns an interleaved subset of the selected tokens and
+// accumulates an independent online-softmax state.
+for (int selected = warp; selected < TopKBlocks * BlockSize; selected += Warps) {
+  int block_slot = selected / BlockSize;
+  int block_offset = selected - block_slot * BlockSize;
+  int block = block_indices[blocks_offset + block_slot * block_col];
+  int key_index = block * BlockSize + block_offset;
+  bool valid = block >= 0 && key_index < key_count && key_index < query_end;
+
+  float score = -cuda::std::numeric_limits<float>::infinity();
+  if (valid) {
+    const InT* key_ptr = k + key_head + static_cast<size_t>(key_index) * key_row;
+    score = qsa_row_dot<InT, ValuesPerLane>(query, key_ptr, k_step32);
+    score = index_attention_warp_sum(score);
+  }
+
+  float next_max = fmaxf(max_score, score);
+  float previous_factor = __expf(max_score - next_max);
+  float weight = valid ? __expf(score - next_max) : 0.0f;
+  max_score = next_max;
+  sum_score = sum_score * previous_factor + weight;
+
+  if (valid) {
+    const InT* value_ptr = v + value_head + static_cast<size_t>(key_index) * value_row;
+    qsa_row_accumulate<InT, ValuesPerLane>(values, value_ptr, v_step32, previous_factor, weight);
+  } else {
+#pragma unroll
+    for (int i = 0; i < ValuesPerLane; ++i) {
+      values[i] *= previous_factor;
+    }
+  }
+}
+
+// The selected complete blocks are followed by the query's incomplete
+// causal block. At most BlockSize-1 warps hold a valid tail token.
+int tail_start = (query_end / BlockSize) * BlockSize;
+int tail_index = tail_start + warp;
+bool valid_tail = tail_index < query_end && tail_index < key_count;
+if (valid_tail) {
+  const InT* key_ptr = k + key_head + static_cast<size_t>(tail_index) * key_row;
+  float score = 0.0f;
+  score = qsa_row_dot<InT, ValuesPerLane>(query, key_ptr, k_step32);
+  score = index_attention_warp_sum(score);
+
+  float next_max = fmaxf(max_score, score);
+  float previous_factor = __expf(max_score - next_max);
+  float weight = __expf(score - next_max);
+  max_score = next_max;
+  sum_score = sum_score * previous_factor + weight;
+
+  const InT* value_ptr = v + value_head + static_cast<size_t>(tail_index) * value_row;
+  qsa_row_accumulate<InT, ValuesPerLane>(values, value_ptr, v_step32, previous_factor, weight);
+}
+
+if (lane == 0) {
+  max_scores[warp] = max_score;
+  sum_scores[warp] = sum_score;
+}
+__syncthreads();
+
+max_score = max_scores[lane];
+float row_max = index_attention_warp_max(max_score);
+float row_factor = __expf(max_score - row_max);
+float row_sum = index_attention_warp_sum(sum_scores[lane] * row_factor);
+
+// Transpose the lane-by-warp accumulators through shared memory. Each warp
+// then reduces and writes one contiguous output segment.
+#pragma unroll
+for (int i = 0; i < ValuesPerLane; ++i) {
+  outputs[lane * (Warps + 1) + warp] = values[i];
+  __syncthreads();
+  values[i] = index_attention_warp_sum(outputs[warp * (Warps + 1) + lane] * row_factor);
+  values[i] /= row_sum;
+  __syncthreads();
+}
+
+if (lane == 0) {
+#pragma unroll
+  for (int i = 0; i < ValuesPerLane; ++i) {
+    output_ptr[i] = static_cast<InT>(values[i]);
+  }
+}
+`
+
+// Metal's simd_sum and simd_max: full-warp reductions every lane can read.
+const indexedBlockAttentionCUDAHeader = `
+__device__ __forceinline__ float index_attention_warp_sum(float value) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    value += __shfl_down_sync(0xffffffff, value, offset);
+  }
+  return __shfl_sync(0xffffffff, value, 0);
+}
+
+__device__ __forceinline__ float index_attention_warp_max(float value) {
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    value = fmaxf(value, __shfl_down_sync(0xffffffff, value, offset));
+  }
+  return __shfl_sync(0xffffffff, value, 0);
+}
+
+// One lane's share of a key row: dense when the head axis is the contiguous
+// one, the general stride otherwise. Width is a compile-time lane width so the
+// dense walk stays unrolled.
+template <typename T, int Width>
+__device__ __forceinline__ float qsa_row_dot(const float* query, const T* row, int step) {
+  float acc = 0.0f;
+  if (step == 1) {
+#pragma unroll
+    for (int i = 0; i < Width; ++i) {
+      acc += query[i] * static_cast<float>(row[i]);
+    }
+  } else {
+    for (int i = 0; i < Width; ++i) {
+      acc += query[i] * static_cast<float>(row[i * step]);
+    }
+  }
+  return acc;
+}
+
+template <typename T, int Width>
+__device__ __forceinline__ void qsa_row_accumulate(float* values, const T* row, int step,
+                                                  float previous_factor, float weight) {
+  if (step == 1) {
+#pragma unroll
+    for (int i = 0; i < Width; ++i) {
+      values[i] = values[i] * previous_factor + weight * static_cast<float>(row[i]);
+    }
+  } else {
+    for (int i = 0; i < Width; ++i) {
+      values[i] = values[i] * previous_factor + weight * static_cast<float>(row[i * step]);
+    }
+  }
+}
+
+template <typename T, int Width>
+__device__ __forceinline__ void qsa_row_load(float* query, const T* row, int step, float scale) {
+  if (step == 1) {
+#pragma unroll
+    for (int i = 0; i < Width; ++i) {
+      query[i] = scale * static_cast<float>(row[i]);
+    }
+  } else {
+    for (int i = 0; i < Width; ++i) {
+      query[i] = scale * static_cast<float>(row[i * step]);
+    }
+  }
+}
+`
+
+// query_length arrives as a runtime scalar: as a template int every distinct
+// query width (each prefill tail size, each decode verify width) compiles a
+// separate kernel.
+const indexedBlockAttentionMetalHeader = `
+#include <metal_simdgroup>
+using namespace metal;
+
+// One lane's share of a key row: dense when the head axis is the contiguous
+// one, the general stride otherwise. Width is a compile-time lane width so the
+// dense walk stays unrolled.
+template <typename T, int Width>
+static inline float qsa_row_dot(thread const float* query, const device T* row, int step) {
+  float acc = 0.0f;
+  if (step == 1) {
+    for (int i = 0; i < Width; ++i) {
+      acc += query[i] * static_cast<float>(row[i]);
+    }
+  } else {
+    for (int i = 0; i < Width; ++i) {
+      acc += query[i] * static_cast<float>(row[i * step]);
+    }
+  }
+  return acc;
+}
+
+template <typename T, int Width>
+static inline void qsa_row_accumulate(thread float* values, const device T* row, int step,
+                                      float previous_factor, float weight) {
+  if (step == 1) {
+    for (int i = 0; i < Width; ++i) {
+      values[i] = values[i] * previous_factor + weight * static_cast<float>(row[i]);
+    }
+  } else {
+    for (int i = 0; i < Width; ++i) {
+      values[i] = values[i] * previous_factor + weight * static_cast<float>(row[i * step]);
+    }
+  }
+}
+
+template <typename T, int Width>
+static inline void qsa_row_load(thread float* query, const device T* row, int step, float scale) {
+  if (step == 1) {
+    for (int i = 0; i < Width; ++i) {
+      query[i] = scale * static_cast<float>(row[i]);
+    }
+  } else {
+    for (int i = 0; i < Width; ++i) {
+      query[i] = scale * static_cast<float>(row[i * step]);
+    }
+  }
+}
+`
+
 var indexedBlockAttention = &gpuKernel{
 	name:    "indexed_block_scaled_dot_product_attention",
-	inputs:  []string{"q", "k", "v", "block_indices", "query_ends", "scale", "key_length", "block_size"},
+	inputs:  []string{"q", "k", "v", "block_indices", "query_ends", "scale", "key_length", "block_size", "query_length"},
 	outputs: []string{"out"},
+	// q and the KV history are views (a transpose and an offset slice of the
+	// capacity buffer); strides bind them in place instead of copying a whole
+	// history per layer per forward.
+	strided: true,
 	metal: gpuSource{
 		source: indexedBlockAttentionMetalSource,
-		header: "#include <metal_simdgroup>\nusing namespace metal;\n",
+		header: indexedBlockAttentionMetalHeader,
+	},
+	cuda: gpuSource{
+		source: indexedBlockAttentionCUDASource,
+		header: indexedBlockAttentionCUDAHeader,
 	},
 	fallback: func(launch gpuLaunch) []*Array {
 		in := launch.inputs
@@ -145,11 +425,6 @@ var indexedBlockAttention = &gpuKernel{
 		)}
 	},
 }
-
-// The graph path is faster for small query batches. At 1024 tokens the
-// block-indexed kernel pulls ahead and avoids the graph's context-dependent
-// intermediate growth.
-const indexedBlockAttentionMinQueryLength = 1024
 
 func indexedTokenScaledDotProductAttentionGraph(q, k, v, indices, valid *Array, scale float32) *Array {
 	outputType := q.DType()
@@ -234,23 +509,35 @@ func IndexedBlockScaledDotProductAttention(q, k, v, blockIndices, queryEnds *Arr
 			q.Dims(), k.Dims(), v.Dims(), blockIndices.Dims(), queryEnds.Dims(),
 		))
 	}
-	if !MetalIsAvailable() || L < indexedBlockAttentionMinQueryLength || blockSize > 32 || D%32 != 0 ||
+	// The tensor-unit path reuses each gathered block across the heads that
+	// share it, and declines shapes it does not cover.
+	if out := indexedBlockScaledDotProductAttentionMma(q, k, v, blockIndices, queryEnds, blockSize, scale); out != nil {
+		return out
+	}
+	// Every row count takes the per-query kernel: with the history bound in
+	// place the graph is slower at every row on both backends.
+	// The kernel launches 1024 threads per query row on the grid's x axis.
+	if B*queryHeads*L > math.MaxInt32/1024 || blockSize > 32 || D%32 != 0 ||
 		q.DType() != k.DType() || q.DType() != v.DType() ||
 		(q.DType() != DTypeBFloat16 && q.DType() != DTypeFloat16) ||
 		blockIndices.DType() != DTypeInt32 || queryEnds.DType() != DTypeInt32 {
 		return indexedBlockScaledDotProductAttentionGraph(q, k, v, blockIndices, queryEnds, blockSize, scale)
 	}
-	return indexedBlockScaledDotProductAttentionMetal(q, k, v, blockIndices, queryEnds, blockSize, scale)
+	return indexedBlockScaledDotProductAttentionKernel(q, k, v, blockIndices, queryEnds, blockSize, scale)
 }
 
-func indexedBlockScaledDotProductAttentionMetal(q, k, v, blockIndices, queryEnds *Array, blockSize int, scale float32) *Array {
+// indexedBlockScaledDotProductAttentionKernel launches the per-query kernel,
+// which falls back to the graph if no backend can run it. Query rows index the
+// grid's x axis on both backends: a long prefill's row count exceeds CUDA's
+// grid y limit.
+func indexedBlockScaledDotProductAttentionKernel(q, k, v, blockIndices, queryEnds *Array, blockSize int, scale float32) *Array {
 	B, queryHeads, L, D := q.Dim(0), q.Dim(1), q.Dim(2), q.Dim(3)
 	kvHeads, keyLength, topK := k.Dim(1), k.Dim(2), blockIndices.Dim(2)
-	outs := indexedBlockAttention.run(gpuLaunch{
+	rows := B * queryHeads * L
+	return indexedBlockAttention.run(gpuLaunch{
 		dtypes: []gpuDTypeArg{{"InT", q.DType()}},
 		ints: []gpuIntArg{
 			{"D", D},
-			{"QueryLength", L},
 			{"QueryHeads", queryHeads},
 			{"KVHeads", kvHeads},
 			{"BlockSize", blockSize},
@@ -261,12 +548,12 @@ func indexedBlockScaledDotProductAttentionMetal(q, k, v, blockIndices, queryEnds
 			[]int32{int32(B), int32(queryHeads), int32(L), int32(D)},
 			q.DType(),
 		}},
-		grid:        [3]int{1024, B * queryHeads * L, 1},
+		grid:        [3]int{1024 * rows, 1, 1},
 		threadGroup: [3]int{1024, 1, 1},
 		inputs: []*Array{
 			q, k, v, blockIndices, queryEnds,
 			FromValue(scale), FromValue(keyLength), FromValue(blockSize),
+			FromValue(L),
 		},
-	})
-	return outs[0]
+	})[0]
 }

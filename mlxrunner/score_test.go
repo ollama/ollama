@@ -314,7 +314,10 @@ func startTestScheduler(t *testing.T, r *Runner) func() {
 	r.Requests = make(chan queuedRequest)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- r.runBatchRequests(ctx) }()
+	// Periodic retention may clear scratch buffers under host memory pressure
+	// between the handler returning and the test reading the allocator.
+	s := &batchScheduler{r: r, memory: ampleMemory()}
+	go func() { done <- s.run(ctx, ctx.Done()) }()
 	stop := func() {
 		cancel()
 		select {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -17,7 +18,7 @@ func compareRowArrays(got, want *mlx.Array) error {
 		return fmt.Errorf("shape = %v, want %v", got.Dims(), want.Dims())
 	}
 	mlx.Eval(got, want)
-	g, w := got.Floats(), want.Floats()
+	g, w := got.AsType(mlx.DTypeFloat32).Floats(), want.AsType(mlx.DTypeFloat32).Floats()
 	if len(g) == 0 || len(g) != len(w) {
 		return fmt.Errorf("value count = %d, want %d", len(g), len(w))
 	}
@@ -54,6 +55,200 @@ func TestCompareRowArraysRejectsInvalidComparisons(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("comparison error = %v, want error %t", err, tt.wantErr)
 			}
+		})
+	}
+}
+
+func TestBatchProposalsRejectInvalidInputs(t *testing.T) {
+	const rowsError = "cache proposal batch: expected equal-width, unpadded proposal rows"
+	const featuresError = "cache proposal batch: incompatible proposal context features"
+	for _, tc := range []struct {
+		name, want string
+	}{
+		{"empty", "cache proposal batch: no rows or mismatched caches"},
+		{"owner count", "cache proposal batch: no rows or mismatched caches"},
+		{"batch rows", rowsError},
+		{"query width", rowsError},
+		{"query length", rowsError},
+		{"offset count", rowsError},
+		{"feature rows", featuresError},
+		{"feature width", featuresError},
+		{"feature dtype", featuresError},
+	} {
+		mlxtest.RunSubtest(t, tc.name, func(t *mlxtest.T) {
+			mlx.Scoped(func() {
+				rows := make([]*batch.Batch, 2)
+				owners := make([][]Cache, 2)
+				for i := range rows {
+					rows[i] = &batch.Batch{
+						InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, 8), Hidden: mlx.Zeros(mlx.DTypeFloat32, 1, 2, 4),
+						SeqOffsets: []int32{0}, SeqQueryLens: []int32{8},
+					}
+					owners[i] = []Cache{NewKVCache()}
+					defer owners[i][0].Free()
+				}
+				switch tc.name {
+				case "empty":
+					rows, owners = nil, nil
+				case "owner count":
+					owners = owners[:1]
+				case "batch rows":
+					rows[1].InputIDs = mlx.Zeros(mlx.DTypeInt32, 2, 8)
+				case "query width":
+					rows[1].InputIDs = mlx.Zeros(mlx.DTypeInt32, 1, 7)
+				case "query length":
+					rows[1].SeqQueryLens[0] = 7
+				case "offset count":
+					rows[1].SeqOffsets = nil
+				case "feature rows":
+					rows[1].Hidden = mlx.Zeros(mlx.DTypeFloat32, 2, 2, 4)
+				case "feature width":
+					rows[1].Hidden = mlx.Zeros(mlx.DTypeFloat32, 1, 2, 5)
+				case "feature dtype":
+					rows[1].Hidden = rows[1].Hidden.AsType(mlx.DTypeBFloat16)
+				}
+				defer func() {
+					if got := recover(); got != tc.want {
+						t.Fatalf("panic = %v, want %q", got, tc.want)
+					}
+				}()
+				BatchProposals(rows, owners)
+			})
+		})
+	}
+}
+
+func TestBatchProposalsValidateOwners(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{"layer count", "row 1 has 0 layers, want 1"},
+		{"shared row", "reused cache owner"},
+		{"shared layer", "reused cache owner"},
+		{"different type", "incompatible row"},
+		{"different window", "incompatible row"},
+		{"recurrent", "expected attention caches"},
+		{"nil", "expected attention caches"},
+		{"singleton recurrent", "expected attention caches"},
+		{"singleton nil", "expected attention caches"},
+	} {
+		mlxtest.RunSubtest(t, tc.name, func(t *mlxtest.T) {
+			a, b := NewKVCache(), NewKVCache()
+			defer a.Free()
+			defer b.Free()
+			owners := [][]Cache{{a}, {b}}
+			switch tc.name {
+			case "layer count":
+				owners[1] = nil
+			case "shared row":
+				owners[1][0] = a
+			case "shared layer":
+				owners = [][]Cache{{a, a}, {b, b}}
+			case "different type":
+				window := NewRotatingKVCache(4)
+				defer window.Free()
+				owners[1][0] = window
+			case "different window":
+				x, y := NewRotatingKVCache(4), NewRotatingKVCache(8)
+				defer x.Free()
+				defer y.Free()
+				owners = [][]Cache{{x}, {y}}
+			case "recurrent", "singleton recurrent":
+				x, y := NewRecurrentCache(1, 1, 1, 1, 1), NewRecurrentCache(1, 1, 1, 1, 1)
+				defer x.Free()
+				defer y.Free()
+				owners = [][]Cache{{x}, {y}}
+				if tc.name == "singleton recurrent" {
+					owners = owners[:1]
+				}
+			case "nil", "singleton nil":
+				owners = [][]Cache{{nil}, {nil}}
+				if tc.name == "singleton nil" {
+					owners = owners[:1]
+				}
+			}
+			rows := make([]*batch.Batch, len(owners))
+			for i := range rows {
+				rows[i] = newKVBatch(0, 2)
+			}
+			defer func() {
+				if got := recover(); !strings.Contains(fmt.Sprint(got), tc.want) {
+					t.Fatalf("panic = %v, want %q before the forward", got, tc.want)
+				}
+				for _, row := range owners {
+					for _, owner := range row {
+						if owner != nil && owner.Offset() != 0 {
+							t.Fatal("validation changed a cache owner")
+						}
+					}
+				}
+			}()
+			BatchProposals(rows, owners)
+		})
+	}
+}
+
+func TestBatchProposalsPreservesRows(t *testing.T) {
+	for _, count := range []int{1, 3} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("rows%d", count), func(t *mlxtest.T) {
+			rows := make([]*batch.Batch, count)
+			owners := make([][]Cache, count)
+			for i := range rows {
+				rows[i] = newKVBatch(0, 2)
+				if i%2 == 0 {
+					rows[i].Layout = []any{fmt.Sprintf("layout%d", i)}
+					rows[i].Media = []batch.MediaItem{{Pos: i, Features: mlx.FromValues([]float32{float32(i)}, 1), Opaque: i}}
+				}
+				// Inkling also carries its last committed feature in a one-token window.
+				owners[i] = []Cache{NewKVCache(), NewRotatingKVCache(1)}
+				for _, owner := range owners[i] {
+					defer owner.Free()
+				}
+			}
+			b, layers, _ := BatchProposals(rows, owners)
+			for i, want := range rows {
+				got := b.Row(i)
+				if len(want.Layout) == 0 {
+					if got.Layout[0] != nil || len(got.Media) != 0 {
+						t.Fatal("text-only row received another row's metadata")
+					}
+				} else if got.Layout[0] != want.Layout[0] || !slices.Equal(got.Media, want.Media) || want.Media[0].Seq != 0 {
+					t.Fatalf("row %d metadata changed", i)
+				}
+			}
+			for _, layer := range layers {
+				layer.(Attention).Update(b, mlx.Zeros(mlx.DTypeFloat32, count, 1, 2, 1), mlx.Zeros(mlx.DTypeFloat32, count, 1, 2, 1))
+				mlx.Eval(layer.State()...)
+			}
+			for _, bundle := range owners {
+				for _, owner := range bundle {
+					if owner.Offset() != 2 {
+						t.Fatalf("owner offset %d, want 2", owner.Offset())
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestBatchProposalsValidateWrite(t *testing.T) {
+	for _, shape := range [][]int{{1, 1, 3, 1}, {2, 1, 2, 1}} {
+		mlxtest.RunSubtest(t, fmt.Sprint(shape), func(t *mlxtest.T) {
+			a, b := NewKVCache(), NewKVCache()
+			defer a.Free()
+			defer b.Free()
+			rows := []*batch.Batch{newKVBatch(0, 2), newKVBatch(0, 2)}
+			for _, row := range rows {
+				row.Hidden = mlx.Zeros(mlx.DTypeFloat32, 1, 1, 1)
+			}
+			input, layers, _ := BatchProposals(rows, [][]Cache{{a}, {b}})
+			defer func() {
+				if got := recover(); got != "cache proposal batch: key/value shape does not match context and proposal rows" {
+					t.Fatalf("panic = %v", got)
+				}
+				if a.Offset() != 0 || b.Offset() != 0 {
+					t.Fatal("invalid write changed a cache owner")
+				}
+			}()
+			layers[0].(Attention).Update(input, mlx.Zeros(mlx.DTypeFloat32, 2, 1, 3, 1), mlx.Zeros(mlx.DTypeFloat32, shape...))
 		})
 	}
 }
@@ -321,14 +516,18 @@ func TestBatchRecurrentIndependentSplits(t *testing.T) {
 
 // A snapshot of one request must not retain the allocations for its batch peers.
 func TestBatchAttentionSnapshotOwnsRow(t *testing.T) {
-	for _, kind := range []string{"full", "rotating"} {
+	for _, kind := range []string{"full", "rotating", "proposal", "proposal-padded"} {
 		for _, scheduled := range []bool{false, true} {
 			mlxtest.RunSubtest(t, fmt.Sprintf("%s/scheduled=%t", kind, scheduled), func(t *mlxtest.T) {
 				const rows, heads, tokens, dims, keep = 8, 4, 256, 64, 3
 				const rowElements = heads * tokens * dims
-				const rowBytes = 2 * rowElements * 4
+				keptTokens := tokens
+				if kind == "proposal-padded" {
+					keptTokens /= 2
+				}
+				rowBytes := 2 * heads * keptTokens * dims * 4
 				newCache := func() Cache {
-					if kind == "rotating" {
+					if kind != "full" {
 						return NewRotatingKVCache(512)
 					}
 					return NewKVCache()
@@ -357,11 +556,29 @@ func TestBatchAttentionSnapshotOwnsRow(t *testing.T) {
 						}
 					}
 					if scheduled {
-						owners[keep][0].PrepareSnapshots([]int{tokens})
+						owners[keep][0].PrepareSnapshots([]int{keptTokens})
 					}
-					layers, err := Batch(owners)
-					if err != nil {
-						t.Fatal(err)
+					var layers []Layer
+					if kind == "proposal" || kind == "proposal-padded" {
+						const block = 8
+						inputs := make([]*batch.Batch, rows)
+						for i := range rows {
+							context := tokens - block
+							if i == keep {
+								context = keptTokens - block
+							}
+							inputs[i] = &batch.Batch{
+								InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, block), Hidden: mlx.Zeros(mlx.DTypeFloat32, 1, context, 1),
+								SeqOffsets: []int32{0}, SeqQueryLens: []int32{block},
+							}
+						}
+						b, layers, _ = BatchProposals(inputs, owners)
+					} else {
+						var err error
+						layers, err = Batch(owners)
+						if err != nil {
+							t.Fatal(err)
+						}
 					}
 					keys := mlx.FromValues(data, rows, heads, tokens, dims)
 					values := mlx.Neg(keys)
@@ -383,7 +600,7 @@ func TestBatchAttentionSnapshotOwnsRow(t *testing.T) {
 				}
 				restored := newCache()
 				defer restored.Free()
-				if !restored.Restore(snapshot, tokens) {
+				if !restored.Restore(snapshot, keptTokens) {
 					t.Fatal("could not restore the surviving row")
 				}
 				for i, state := range restored.State() {

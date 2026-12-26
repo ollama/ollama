@@ -19,6 +19,8 @@ import (
 )
 
 const (
+	// LFM2.5 can spend more than 256 tokens reasoning before emitting a call.
+	toolRouteMaxTokens  = 1024
 	toolRouteName       = "get_weather"
 	toolRouteLocation   = "Boston"
 	toolRoutePreviousID = "call_previous"
@@ -113,7 +115,7 @@ func runOllamaToolRoute(t *testing.T, ctx context.Context, client *api.Client, m
 		Options: map[string]any{
 			"temperature": 0,
 			"num_ctx":     contextLength(16384),
-			"num_predict": 256,
+			"num_predict": toolRouteMaxTokens,
 		},
 		KeepAlive: &api.Duration{Duration: 10 * time.Second},
 	}
@@ -164,7 +166,7 @@ func runOpenAIChatToolRoute(t *testing.T, ctx context.Context, endpoint, model s
 		"tools":            []any{openAIChatToolRouteDefinition()},
 		"stream":           true,
 		"temperature":      0,
-		"max_tokens":       256,
+		"max_tokens":       toolRouteMaxTokens,
 		"reasoning_effort": "none",
 	}
 
@@ -226,7 +228,7 @@ func runOpenAIResponsesToolRoute(t *testing.T, ctx context.Context, endpoint, mo
 		}},
 		"stream":            true,
 		"temperature":       0,
-		"max_output_tokens": 256,
+		"max_output_tokens": toolRouteMaxTokens,
 		"reasoning":         map[string]any{"effort": "none"},
 	}
 
@@ -258,7 +260,7 @@ func runAnthropicToolRoute(t *testing.T, ctx context.Context, endpoint, model st
 	t.Helper()
 	payload := map[string]any{
 		"model":      model,
-		"max_tokens": 256,
+		"max_tokens": toolRouteMaxTokens,
 		"system": []any{
 			map[string]any{"type": "text", "text": "Tool protocol compatibility test."},
 			map[string]any{"type": "text", "text": toolRouteSystemPrompt(), "cache_control": map[string]any{"type": "ephemeral"}},

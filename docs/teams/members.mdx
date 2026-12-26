@@ -1,0 +1,61 @@
+---
+title: Members and roles
+description: Invite teammates, assign roles, and manage access.
+---
+
+Invite and manage members in [Team settings](https://ollama.com/settings/team). Each person is an **Admin** or **Member**.
+
+## Admins and members
+
+These permissions apply to the Team plan:
+
+| Feature | Admin | Member |
+| --- | --- | --- |
+| Use cloud models with the shared balance | Yes | Yes |
+| View the member list | Yes | Yes |
+| View your own usage and the shared balance | Yes | Yes |
+| View usage for the whole team | Yes | No |
+| Change the team name and profile picture | Yes | No |
+| Invite or remove members and change roles | Yes | No |
+| Manage billing, buy credits, and configure auto-reload | Yes | No |
+| Create and revoke your own API keys | Yes | Yes |
+| Create team-owned API keys | Yes | Yes |
+| Revoke team-owned keys or another member's keys | Yes | No |
+
+On Enterprise plans, only admins can create team-owned keys. See [API keys](/teams/api-keys) for details.
+
+## Invite by email
+
+1. Open [Team settings](https://ollama.com/settings/team) as an admin.
+2. Under **Members**, enter the person's email address.
+3. Select **Invite**.
+
+Invitations show **Pending** until the recipient accepts. New invitations use the **Member** role.
+
+The recipient must sign in or sign up with the invited email address. Invitations expire after seven days. To replace one, select its trash icon to cancel it, then send a new invitation.
+
+## Invite with a link
+
+1. Under **Members**, select **Invite with a link**.
+2. Select **Create link**.
+3. Copy the link and share it with your teammates.
+
+Anyone with the link can join. Share it only with your teammates. Links expire after seven days; creating a new link invalidates the previous one.
+
+## Change a role
+
+Admins can use the dropdown beside a member or pending invitation to select **Admin** or **Member**.
+
+Your team must have at least one admin. If you're the last admin, promote another member before leaving or changing your role. If you become a **Member**, another admin must restore your admin access.
+
+## Remove a member or leave
+
+Admins can remove a member by selecting the trash icon beside their name and confirming. To leave, select **Leave** next to the team name.
+
+Leaving or removal revokes your team account's API and device keys. Your personal account stays available. Team-owned API keys keep working until an admin revokes them.
+
+Accepting another team's invitation prompts you to leave your current team. You need a new invitation to rejoin.
+
+<Note>
+  For Enterprise teams with single sign-on, your identity provider manages invitations and leaving the team. Ask your admin to change your access.
+</Note>

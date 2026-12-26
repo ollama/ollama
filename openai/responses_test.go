@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/ollama/ollama/api"
 )
 
@@ -617,6 +619,43 @@ func TestFromResponsesRequest_Tools(t *testing.T) {
 	}
 	if len(tool.Function.Parameters.Required) != 1 || tool.Function.Parameters.Required[0] != "command" {
 		t.Errorf("expected required ['command'], got %v", tool.Function.Parameters.Required)
+	}
+}
+
+func TestFromResponsesRequest_ToolSchemaNumbers(t *testing.T) {
+	const input = `{
+		"model": "test", "input": "lookup",
+		"tools": [
+			{"type": "function", "name": "lookup", "parameters": {
+				"type": "object", "properties": {
+					"id": {"type": "integer", "default": 9007199254740993, "maximum": 9223372036854775807}
+				}
+			}},
+			{"type": "namespace", "name": "shop", "tools": [
+				{"type": "function", "name": "quote", "parameters": {
+					"type": "object", "properties": {
+						"price": {"type": "number", "multipleOf": 0.1234567890123456789}
+					}
+				}}
+			]}
+		]
+	}`
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(input), &req); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, err := json.Marshal(chat.Tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"default":9007199254740993`, `"maximum":9223372036854775807`, `"multipleOf":0.1234567890123456789`} {
+		if !strings.Contains(string(tools), want) {
+			t.Errorf("missing %s in %s", want, tools)
+		}
 	}
 }
 
@@ -2784,6 +2823,34 @@ func TestFromResponsesRequest_TextFormatText(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequest_TextFormatJsonObject(t *testing.T) {
+	// The older JSON mode maps to the "json" format, as it does for
+	// response_format in chat completions
+	reqJSON := `{
+		"model": "gpt-oss:20b",
+		"input": "List three colors as JSON",
+		"text": {
+			"format": {
+				"type": "json_object"
+			}
+		}
+	}`
+
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		t.Fatalf("failed to unmarshal request: %v", err)
+	}
+
+	chatReq, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatalf("failed to convert request: %v", err)
+	}
+
+	if string(chatReq.Format) != `"json"` {
+		t.Errorf("Format = %q, want %q", string(chatReq.Format), `"json"`)
+	}
+}
+
 func TestResponsesInputMessage_ShorthandFormats(t *testing.T) {
 	t.Run("string content shorthand", func(t *testing.T) {
 		// Content can be a plain string instead of an array of content items
@@ -3451,6 +3518,171 @@ func TestResponsesReportRequestedSampling(t *testing.T) {
 						t.Errorf("%s %s = %v (present %v), want %v", builder, key, got, ok, want)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestResponsesStreamConverter_ItemIDsAreUnique(t *testing.T) {
+	// Clients replay output items in later requests, so item IDs must stay
+	// unique across responses. The response ID is fixed here so that only the
+	// randomness of the item IDs is exercised.
+	const responses = 2
+
+	request := ResponsesRequest{Tools: []ResponsesTool{{Type: "tool_search", Execution: "client"}}}
+	seen := make(map[string]bool)
+	counts := make(map[string]int)
+	for range responses {
+		converter := NewResponsesStreamConverter("resp_test", "msg_test", "test", request)
+		events := converter.Process(api.ChatResponse{Message: api.Message{Thinking: "Look it up."}})
+		events = append(events, converter.Process(api.ChatResponse{Message: api.Message{ToolCalls: []api.ToolCall{
+			{ID: "call_search", Function: api.ToolCallFunction{Name: "tool_search", Arguments: testArgs(map[string]any{"query": "orders"})}},
+			{ID: "call_weather", Function: api.ToolCallFunction{Name: "get_weather", Arguments: testArgs(map[string]any{"city": "Paris"})}},
+		}}})...)
+
+		for _, event := range events {
+			if event.Event != "response.output_item.done" {
+				continue
+			}
+			id := event.Data.(map[string]any)["item"].(map[string]any)["id"].(string)
+			prefix, suffix, _ := strings.Cut(id, "_")
+			randomPart, _, _ := strings.Cut(suffix, "_")
+			if !strings.ContainsAny(randomPart, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+				t.Fatalf("item ID %q lacks a random text suffix", id)
+			}
+			counts[prefix]++
+			if seen[id] {
+				t.Fatalf("duplicate item id %q", id)
+			}
+			seen[id] = true
+		}
+	}
+
+	for _, prefix := range []string{"rs", "tsc", "fc"} {
+		if counts[prefix] != responses {
+			t.Errorf("got %d %s_ items, want %d (counts: %v)", counts[prefix], prefix, responses, counts)
+		}
+	}
+}
+
+func TestResponsesStreamConverter_PinsCreatedAt(t *testing.T) {
+	converter := NewResponsesStreamConverter("resp_123", "msg_456", "test", ResponsesRequest{})
+
+	first := time.Unix(1700000000, 0)
+	events := converter.Process(api.ChatResponse{CreatedAt: first, Message: api.Message{Content: "Hello"}})
+	// The final response arrives later; created_at must not move with it.
+	events = append(events, converter.Process(api.ChatResponse{CreatedAt: first.Add(5 * time.Second), Done: true})...)
+
+	var checked int
+	for _, event := range events {
+		switch event.Event {
+		case "response.created", "response.in_progress", "response.completed":
+			checked++
+			response := event.Data.(map[string]any)["response"].(map[string]any)
+			if got := response["created_at"].(int64); got != first.Unix() {
+				t.Errorf("%s created_at = %d, want %d", event.Event, got, first.Unix())
+			}
+		}
+	}
+	if checked != 3 {
+		t.Fatalf("checked %d response events, want 3", checked)
+	}
+}
+
+func TestToResponse_TextWithToolCalls(t *testing.T) {
+	resp := ToResponse("m", "resp_1", "msg_1", api.ChatResponse{
+		Message: api.Message{
+			Role:     "assistant",
+			Thinking: "Need the weather.",
+			Content:  "Let me check.",
+			ToolCalls: []api.ToolCall{{
+				ID:       "call_1",
+				Function: api.ToolCallFunction{Name: "get_weather", Arguments: testArgs(map[string]any{"city": "Paris"})},
+			}},
+		},
+		Done: true,
+	}, ResponsesRequest{})
+
+	var got []string
+	for _, item := range resp.Output {
+		switch item.Type {
+		case "message":
+			got = append(got, "message:"+item.Content[0].Text)
+		case "function_call":
+			got = append(got, "function_call:"+item.CallID)
+		default:
+			got = append(got, item.Type)
+		}
+	}
+	want := []string{"reasoning", "message:Let me check.", "function_call:call_1"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("output mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestResponsesStreamConverter_MultichunkItems(t *testing.T) {
+	c := NewResponsesStreamConverter("resp_test", "msg_test", "test", ResponsesRequest{})
+	var events []ResponsesStreamEvent
+	for _, message := range []api.Message{
+		{Thinking: "look "},
+		{Thinking: "up", Content: "first "},
+		{Content: "answer"},
+		{ToolCalls: []api.ToolCall{{ID: "call_1", Function: api.ToolCallFunction{Name: "search"}}}},
+		{Thinking: "check "},
+		{Thinking: "again", Content: "café "},
+		{Content: "🦙"},
+	} {
+		events = append(events, c.Process(api.ChatResponse{Message: message})...)
+	}
+	events = append(events, c.Process(api.ChatResponse{Done: true})...)
+
+	// Inspect the earlier events after both buffers have been reused.
+	var done []string
+	for _, event := range events {
+		switch event.Event {
+		case "response.output_text.done", "response.reasoning_summary_text.done":
+			done = append(done, event.Data.(map[string]any)["text"].(string))
+		}
+	}
+	want := []string{"look up", "first answer", "check again", "café 🦙"}
+	if diff := cmp.Diff(want, done); diff != "" {
+		t.Fatalf("completed text (-want +got):\n%s", diff)
+	}
+	output := events[len(events)-1].Data.(map[string]any)["response"].(map[string]any)["output"].([]any)
+	if len(output) != 5 {
+		t.Fatalf("output count = %d, want 5", len(output))
+	}
+	var final []string
+	for _, raw := range output {
+		item := raw.(map[string]any)
+		switch item["type"] {
+		case "reasoning":
+			final = append(final, item["encrypted_content"].(string))
+		case "message":
+			final = append(final, item["content"].([]map[string]any)[0]["text"].(string))
+		}
+	}
+	if diff := cmp.Diff(want, final); diff != "" {
+		t.Fatalf("terminal text (-want +got):\n%s", diff)
+	}
+}
+
+func BenchmarkResponsesStreamConverter(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		message api.Message
+	}{
+		{"text", api.Message{Content: "abcd"}},
+		{"reasoning", api.Message{Thinking: "abcd"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				c := NewResponsesStreamConverter("resp_test", "msg_test", "test", ResponsesRequest{})
+				for range 16384 {
+					c.Process(api.ChatResponse{Message: tc.message})
+				}
+				c.Process(api.ChatResponse{Done: true})
 			}
 		})
 	}
