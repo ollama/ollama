@@ -224,10 +224,15 @@ func TestGlimmerParserWithoutToolsOrThinking(t *testing.T) {
 func TestGlimmerParserValues(t *testing.T) {
 	tools := glimmerTools(t, `{"function":{"name":"run","parameters":{
 		"type":"object",
-		"$defs":{"level":{"type":"string","enum":["1","high"]}},
+		"$defs":{
+			"level":{"type":"string","enum":["1","high"]},
+			"user/id":{"type":"string"},"user~1id":{"type":"integer"}
+		},
 		"properties":{
 			"text":{"type":"string"},"count":{"type":"integer"},"ratio":{"type":"number"},"on":{"type":"boolean"},
 			"list":{"type":"array"},"map":{"type":"object"},"maybe":{"type":["string","null"]},"level":{"$ref":"#/$defs/level"},
+			"slug":{"$ref":"#/$defs/user~1id"},"id":{"$ref":"#/$defs/user~01id"},
+			"relative":{"$ref":"$defs/user~1id"},
 			"size":{"anyOf":[{"type":"integer"},{"const":"auto"}]},"mode":{"type":["integer","string"],"enum":["1",2]},"pick":{"enum":[1,true,"a"]},
 			"either":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"array"}]}
 		}}}}`)
@@ -262,6 +267,9 @@ func TestGlimmerParserValues(t *testing.T) {
 		{"maybe", "5", `"5"`},
 		{"level", "1", `"1"`},
 		{"level", "5", `"5"`},
+		{"slug", "123", `"123"`},
+		{"id", "+007", `7`},
+		{"relative", "123", `123`},
 		{"size", "1", `1`},
 		{"size", "auto", `"auto"`},
 		{"mode", "1", `"1"`},

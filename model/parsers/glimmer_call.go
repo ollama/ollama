@@ -410,6 +410,8 @@ func newGlimmerSchema(tool api.Tool) (schema glimmerSchema) {
 	return schema
 }
 
+var glimmerPointerUnescaper = strings.NewReplacer("~1", "/", "~0", "~")
+
 // each calls f with schema and every schema it refers to or combines.
 func (g glimmerSchema) each(schema any, f func(map[string]any)) {
 	seen := make(map[string]bool)
@@ -423,7 +425,11 @@ func (g glimmerSchema) each(schema any, f func(map[string]any)) {
 		if ref, ok := s["$ref"].(string); ok && !seen[ref] {
 			seen[ref] = true
 			var target any = map[string]any(g)
-			for _, key := range strings.Split(strings.TrimPrefix(ref, "#/"), "/") {
+			path, isPointer := strings.CutPrefix(ref, "#/")
+			for _, key := range strings.Split(path, "/") {
+				if isPointer {
+					key = glimmerPointerUnescaper.Replace(key)
+				}
 				fields, _ := target.(map[string]any)
 				target = fields[key]
 			}
