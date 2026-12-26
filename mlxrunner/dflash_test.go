@@ -760,6 +760,54 @@ func TestBlockSelectorProposalAndRejection(t *testing.T) {
 	}
 }
 
+// The confidence cut judges the drafter's own softmax, so the same drafts keep
+// the same prefix at any temperature, while the proposal that verification
+// corrects stays the distribution the tokens were drawn from.
+func TestSelectorConfidenceIgnoresTemperature(t *testing.T) {
+	for _, temperature := range []float32{0, 0.01, 0.2, 0.7, 1, 2} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("temperature %g", temperature), func(t *mlxtest.T) {
+			const rows = 7
+			r := &Runner{Sampler: sampler.New(8)}
+			defer r.Sampler.Free()
+			r.Sampler.Add(0, sampler.Options{Temperature: temperature}, nil)
+
+			var idValues []int32
+			var scoreValues []float32
+			for i := range int32(rows) {
+				idValues = append(idValues, 10+i, 20+i, 30+i)
+				scoreValues = append(scoreValues, 1, 0, -2)
+			}
+			ids := mlx.FromValues(idValues, rows, 3)
+			scores := mlx.FromValues(scoreValues, rows, 3)
+			_, probs := r.selectorChoice(0, ids, scores)
+			// Fix the drafted tokens to the top candidates: a draw would vary
+			// with the temperature.
+			c := r.selectorCandidates(0, mlx.FromValues([]int32{10, 11, 12, 13, 14, 15, 16}, 1, rows), ids, probs)
+
+			_, want := r.Sampler.SampleCandidates(0, ids, scores)
+			chosen := mlx.Contiguous(chosenProbsGraph(c), false)
+			got, expected := mlx.Contiguous(c.dist.Probs, false), mlx.Contiguous(want.Probs, false)
+			mlx.Eval(chosen, got, expected)
+			confidence := math.E / (math.E + 1 + math.Exp(-2))
+			for i, q := range chosen.Floats() {
+				if math.Abs(float64(q)-confidence) > 1e-5 {
+					t.Fatalf("draft %d confidence = %g, want %g", i, q, confidence)
+				}
+			}
+			wantProbs := expected.Floats()
+			for i, q := range got.Floats() {
+				if math.Abs(float64(q-wantProbs[i])) > 1e-5 {
+					t.Fatalf("proposal probability %d = %g, want %g", i, q, wantProbs[i])
+				}
+			}
+			// 0.705^5 is above the cut and 0.705^6 below it.
+			if keep := draftKeep(c); keep != 5 {
+				t.Fatalf("kept %d drafts, want 5", keep)
+			}
+		})
+	}
+}
+
 // A selector draft opens at the fixed DFlash2 depth and keeps it whatever a
 // round accepts, without training the depth controller; a plain block draft
 // still takes the controller's depth.
