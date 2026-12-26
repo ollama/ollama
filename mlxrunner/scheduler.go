@@ -217,6 +217,12 @@ func (b *batchDrafting) next(c *depthController) {
 	})
 }
 
+// publishMemory records MLX's memory use for health checks, which read it
+// without waiting for the MLX worker. It must run on the worker.
+func (r *Runner) publishMemory() {
+	r.memory.Store(uint64(mlx.ActiveMemory() + mlx.CacheMemory()))
+}
+
 func (r *Runner) onMLX(ctx context.Context, f func() error) error {
 	if r.mlxThread != nil {
 		return r.mlxThread.Do(ctx, f)
@@ -332,6 +338,7 @@ rounds:
 		}
 		progressed := false
 		err := r.onMLX(ctx, func() error {
+			defer r.publishMemory()
 			measure := false
 			var before, peak int
 			mlx.Scoped(func() {
