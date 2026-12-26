@@ -237,8 +237,8 @@ function Account({ active }: { active: boolean }) {
           </span>
         )}
         <span className="truncate">
-          {name || "Account"}
-          {plan && <span className="text-muted capitalize"> · {plan}</span>}
+          {name || "Account"}{" "}
+          {plan && <span className="ml-0.5 text-muted capitalize">{plan}</span>}
         </span>
       </button>
       {open && (
