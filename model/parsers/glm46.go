@@ -148,6 +148,19 @@ func (p *GLM46Parser) Add(s string, done bool) (content string, thinking string,
 
 func (p *GLM46Parser) finalizeToolCall() (glm46EventRawToolCall, error) {
 	raw := p.buffer.String()
+	if closeTagIndex := strings.Index(raw, glm46ToolCloseTag); closeTagIndex >= 0 {
+		remaining := strings.TrimLeftFunc(raw[closeTagIndex+len(glm46ToolCloseTag):], unicode.IsSpace)
+		// Only recover a missing final </arg_value> when </tool_call> sits at
+		// end-of-call or before another tool call, so a literal terminator
+		// inside a truncated argument value still takes the strict rejection path.
+		if remaining == "" || strings.HasPrefix(remaining, glm46ToolOpenTag) {
+			toolContent := strings.TrimRightFunc(raw[:closeTagIndex], unicode.IsSpace)
+			p.buffer.Reset()
+			p.buffer.WriteString(remaining)
+			p.state = glm46ParserState_CollectingContent
+			return glm46EventRawToolCall{raw: toolContent}, nil
+		}
+	}
 	if overlapLen := overlap(raw, glm46ToolCloseTag); overlapLen > 0 {
 		raw = strings.TrimRightFunc(raw[:len(raw)-overlapLen], unicode.IsSpace)
 	}
@@ -238,6 +251,30 @@ func (p *GLM46Parser) eatLeadingWhitespaceAndTransitionTo(nextState glm46ParserS
 	p.state = nextState
 	p.buffer.WriteString(trimmed)
 	return nil, true // Successfully transitioned
+}
+
+// glm46ToolCloseTagIndex returns the tool-call terminator outside an argument value.
+// GLM values may contain the literal tool-call terminator as ordinary text.
+func glm46ToolCloseTagIndex(s string) int {
+	inArgValue := false
+	for i := 0; i < len(s); {
+		switch {
+		case strings.HasPrefix(s[i:], glm46ArgValueOpenTag):
+			inArgValue = true
+			i += len(glm46ArgValueOpenTag)
+		case strings.HasPrefix(s[i:], glm46ArgValueCloseTag):
+			inArgValue = false
+			i += len(glm46ArgValueCloseTag)
+		case strings.HasPrefix(s[i:], glm46ToolCloseTag):
+			if !inArgValue {
+				return i
+			}
+			i += len(glm46ToolCloseTag)
+		default:
+			i++
+		}
+	}
+	return -1
 }
 
 // glm46SplitAtTag splits the buffer at the tag, optionally trimming each
@@ -380,8 +417,11 @@ func (p *GLM46Parser) eat() ([]glm46Event, bool) {
 
 	case glm46ParserState_CollectingToolContent:
 		acc := p.buffer.String()
-		if strings.Contains(acc, glm46ToolCloseTag) {
-			toolContent, _ := glm46SplitAtTag(p, glm46ToolCloseTag, true, true)
+		if closeTagIndex := glm46ToolCloseTagIndex(acc); closeTagIndex >= 0 {
+			toolContent := strings.TrimRightFunc(acc[:closeTagIndex], unicode.IsSpace)
+			remaining := strings.TrimLeftFunc(acc[closeTagIndex+len(glm46ToolCloseTag):], unicode.IsSpace)
+			p.buffer.Reset()
+			p.buffer.WriteString(remaining)
 			if len(toolContent) == 0 {
 				slog.Warn("glm46 tool call closing tag found but no content before it")
 			}
@@ -407,10 +447,12 @@ type GLMToolCallXML struct {
 	Values  []string `xml:"arg_value"` // All arg_value elements in document order
 }
 
-// escapeGLM46Content escapes XML entities in text content while preserving arg_key/arg_value tags
+// escapeGLM46Content escapes XML entities in text while preserving structural argument tags.
 func escapeGLM46Content(s string, preserveHistory bool) string {
 	var result strings.Builder
 	inTag := false
+	inArgValue := false
+	inArgKey := false
 	var closing string
 
 	for i := range len(s) {
@@ -427,11 +469,27 @@ func escapeGLM46Content(s string, preserveHistory bool) string {
 				inTag, closing = true, glm46ArgKeyCloseTag
 			case preserveHistory && strings.HasPrefix(s[i:], glm46ArgValueOpenTag):
 				inTag, closing = true, glm46ArgValueCloseTag
-			case strings.HasPrefix(s[i:], glm46ArgKeyOpenTag) ||
-				strings.HasPrefix(s[i:], glm46ArgKeyCloseTag) ||
-				strings.HasPrefix(s[i:], glm46ArgValueOpenTag) ||
-				strings.HasPrefix(s[i:], glm46ArgValueCloseTag):
+			case preserveHistory && (strings.HasPrefix(s[i:], glm46ArgKeyCloseTag) ||
+				strings.HasPrefix(s[i:], glm46ArgValueCloseTag)):
 				inTag = true
+			case strings.HasPrefix(s[i:], glm46ArgValueOpenTag):
+				inTag = true
+				inArgValue = true
+				inArgKey = false
+			case strings.HasPrefix(s[i:], glm46ArgValueCloseTag):
+				inTag = true
+				inArgValue = false
+				inArgKey = false
+			case strings.HasPrefix(s[i:], glm46ArgKeyOpenTag):
+				if !inArgValue || glm46HasArgKeyCloseBeforeArgValueClose(s, i) {
+					inTag = true
+					inArgKey = true
+				}
+			case strings.HasPrefix(s[i:], glm46ArgKeyCloseTag):
+				if !inArgValue || inArgKey {
+					inTag = true
+					inArgKey = false
+				}
 			}
 		}
 
@@ -463,6 +521,18 @@ func escapeGLM46Content(s string, preserveHistory bool) string {
 	}
 
 	return result.String()
+}
+
+// glm46HasArgKeyCloseBeforeArgValueClose recognizes a key tag that repair can
+// use to recover a missing closing tag for the preceding value.
+func glm46HasArgKeyCloseBeforeArgValueClose(s string, openIndex int) bool {
+	remaining := s[openIndex+len(glm46ArgKeyOpenTag):]
+	keyCloseIndex := strings.Index(remaining, glm46ArgKeyCloseTag)
+	if keyCloseIndex == -1 {
+		return false
+	}
+	valueCloseIndex := strings.Index(remaining, glm46ArgValueCloseTag)
+	return valueCloseIndex == -1 || keyCloseIndex < valueCloseIndex
 }
 
 // repairPhase represents the expected next tag in the repair cycle.
@@ -635,6 +705,7 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool, preserveHis
 
 	// Parse XML into struct, retrying once with repaired XML if it fails
 	var parsed GLMToolCallXML
+	usedRepair := false
 	if err := xml.Unmarshal([]byte(xmlString), &parsed); err != nil {
 		if preserveHistory {
 			return api.ToolCall{}, fmt.Errorf("failed to parse XML: %w", err)
@@ -644,6 +715,7 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool, preserveHis
 		if err2 := xml.Unmarshal([]byte(repaired), &parsed); err2 != nil {
 			return api.ToolCall{}, fmt.Errorf("failed to parse XML: %w", err)
 		}
+		usedRepair = true
 	}
 
 	// Extract and trim function name
@@ -673,6 +745,11 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool, preserveHis
 			Arguments: api.NewToolCallFunctionArguments(),
 		},
 	}
+	parseValueFunc := parseTypedToolValue
+	if usedRepair {
+		// Repaired tags can capture separator newlines as values.
+		parseValueFunc = parseValue
+	}
 
 	var properties *api.ToolPropertiesMap
 	if matchedTool != nil {
@@ -681,7 +758,7 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool, preserveHis
 	var structures map[string]json.RawMessage
 	for i := range parsed.Keys {
 		key := glmToolArgumentName(parsed.Keys[i], properties, preserveHistory)
-		value := parsed.Values[i] // Don't trim here - parseValue handles it
+		value := parsed.Values[i] // GLM templates render string values verbatim.
 
 		// Look up parameter type
 		var paramType api.PropertyType
@@ -703,7 +780,7 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool, preserveHis
 		case preserveHistory:
 			argument = parseGLM53ToolArgument(value, paramType)
 		default:
-			argument = parseValue(value, paramType)
+			argument = parseValueFunc(value, paramType)
 		}
 		toolCall.Function.Arguments.Set(key, argument)
 		if preserveHistory {

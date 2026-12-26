@@ -97,6 +97,88 @@ func TestGLM47ParserToolCallEscaping(t *testing.T) {
 	}
 }
 
+func TestGLM47ParserToolCloseTagInsideArgumentValue(t *testing.T) {
+	parser := GLM47Parser{}
+	parser.Init([]api.Tool{
+		tool("write_file", map[string]api.ToolProperty{
+			"path":    {Type: api.PropertyType{"string"}},
+			"content": {Type: api.PropertyType{"string"}},
+		}),
+	}, nil, &api.ThinkValue{Value: false})
+
+	wantValue := "Wrap each call in <tool_call> and </tool_call>; keys go in <arg_key>."
+	chunks := []string{
+		"<tool_call>write_file<arg_key>path</arg_key><arg_value>docs/format.md</arg_value><arg_key>content</arg_key><arg_value>" +
+			"Wrap each call in <tool_call> and </tool_",
+		"call>; keys go in <arg_key>.</arg_value></tool_",
+		"call>",
+	}
+
+	var calls []api.ToolCall
+	for i, chunk := range chunks {
+		content, thinking, got, err := parser.Add(chunk, i == len(chunks)-1)
+		if err != nil {
+			t.Fatalf("chunk %d parse failed: %v", i+1, err)
+		}
+		if content != "" || thinking != "" {
+			t.Errorf("chunk %d emitted content=%q thinking=%q, want neither", i+1, content, thinking)
+		}
+		calls = append(calls, got...)
+	}
+
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 tool call, got %d", len(calls))
+	}
+	if calls[0].Function.Name != "write_file" {
+		t.Fatalf("tool name=%q, want write_file", calls[0].Function.Name)
+	}
+	gotValue, ok := calls[0].Function.Arguments.Get("content")
+	if !ok || gotValue != wantValue {
+		t.Fatalf("content argument=%#v, %v; want %q", gotValue, ok, wantValue)
+	}
+}
+
+func TestGLM47ParserPreservesStringArgumentNewlines(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{
+			name:  "trailing newline",
+			value: "  two  spaces\n",
+		},
+		{
+			name:  "leading and trailing newlines",
+			value: "\nline1\nline2\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			parser := GLM47Parser{}
+			parser.Init([]api.Tool{
+				tool("write_file", map[string]api.ToolProperty{
+					"content": {Type: api.PropertyType{"string"}},
+				}),
+			}, nil, &api.ThinkValue{Value: false})
+
+			input := "<tool_call>write_file<arg_key>content</arg_key><arg_value>" + tc.value + "</arg_value></tool_call>"
+			_, _, calls, err := parser.Add(input, true)
+			if err != nil {
+				t.Fatalf("parse failed: %v", err)
+			}
+			if len(calls) != 1 {
+				t.Fatalf("expected 1 tool call, got %d", len(calls))
+			}
+
+			got, ok := calls[0].Function.Arguments.Get("content")
+			if !ok || got != tc.value {
+				t.Fatalf("content argument=%#v, %v; want %q", got, ok, tc.value)
+			}
+		})
+	}
+}
+
 func TestGLM47ParserToolCallIndexing(t *testing.T) {
 	parser := GLM47Parser{}
 	parser.Init(nil, nil, nil)
@@ -209,5 +291,49 @@ func TestGLM53ParserKeepsReasoningAtLowestEffort(t *testing.T) {
 	want := api.ToolCall{Function: api.ToolCallFunction{Name: "calendar", Arguments: args(`{"day": 2}`)}}
 	if !toolCallEqual(calls[0], want) {
 		t.Fatalf("parsed call %#v, want %#v", calls[0], want)
+	}
+}
+
+func TestGLM47ParserRecoversMissingLastArgValueCloseOnDone(t *testing.T) {
+	parser := GLM47Parser{}
+	parser.Init([]api.Tool{
+		tool("get_weather", map[string]api.ToolProperty{
+			"city": {Type: api.PropertyType{"string"}},
+			"unit": {Type: api.PropertyType{"string"}},
+		}),
+	}, nil, &api.ThinkValue{Value: false})
+
+	input := "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Berlin</arg_value><arg_key>unit</arg_key><arg_value>celsius</tool_call>"
+	content, thinking, calls, err := parser.Add(input, true)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if content != "" || thinking != "" {
+		t.Fatalf("content=%q thinking=%q, want neither", content, thinking)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 tool call, got %d", len(calls))
+	}
+	if calls[0].Function.Name != "get_weather" {
+		t.Fatalf("tool name=%q, want get_weather", calls[0].Function.Name)
+	}
+	expectedArgs := args(`{"city": "Berlin", "unit": "celsius"}`)
+	if !toolCallEqual(api.ToolCall{Function: api.ToolCallFunction{Arguments: calls[0].Function.Arguments}}, api.ToolCall{Function: api.ToolCallFunction{Arguments: expectedArgs}}) {
+		t.Fatalf("expected args %#v, got %#v", expectedArgs.ToMap(), calls[0].Function.Arguments.ToMap())
+	}
+}
+
+func TestGLM47ParserRejectsTruncatedLiteralCloseTagInsideArgValue(t *testing.T) {
+	parser := GLM47Parser{}
+	parser.Init([]api.Tool{
+		tool("run", map[string]api.ToolProperty{
+			"code": {Type: api.PropertyType{"string"}},
+		}),
+	}, nil, &api.ThinkValue{Value: false})
+
+	input := `<tool_call>run<arg_key>code</arg_key><arg_value>print("</tool_call>")`
+	_, _, calls, err := parser.Add(input, true)
+	if err == nil {
+		t.Fatalf("expected error for truncated literal close tag, got calls=%#v", calls)
 	}
 }
