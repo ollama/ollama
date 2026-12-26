@@ -246,7 +246,9 @@ func trimHistory(checkpoints *runnerCheckpoints, caches, idle []*prefixCache, pr
 		}
 		// A physical shortfall or critical OS pressure overrides protection of
 		// the next resume point; active working state is never a candidate.
-		if !evictColdHistory(caches, idle, preferred, usage <= short && !critical) {
+		soft := usage <= short && !critical
+		candidateCaches, candidateIdle := softEvictionCandidates(checkpoints, caches, idle, soft)
+		if !evictColdHistory(candidateCaches, candidateIdle, preferred, soft) {
 			break
 		}
 		changed = true
@@ -256,6 +258,28 @@ func trimHistory(checkpoints *runnerCheckpoints, caches, idle []*prefixCache, pr
 		mlx.ClearCache()
 	}
 	slog.Log(context.Background(), logutil.LevelTrace, "MLX cache memory", "available", memory.AvailableRAM, "pressure", memory.Pressure, "compression_growth", memory.ReclaimBytes, "compression_reclaimed", reclaimed, "reusable", pool, "reserve", reserve+copyBytes, "target", target, "active_before", active, "active_after", mlx.ActiveMemory())
+}
+
+// softEvictionCandidates keeps a current conversation resident until its
+// queued checkpoint is complete. The original slot slices are returned for
+// hard pressure and for runners without disk checkpoints.
+func softEvictionCandidates(checkpoints *runnerCheckpoints, caches, idle []*prefixCache, soft bool) ([]*prefixCache, []*prefixCache) {
+	if !soft || checkpoints == nil {
+		return caches, idle
+	}
+	candidateCaches := make([]*prefixCache, 0, len(caches))
+	for _, c := range caches {
+		if !checkpoints.protectsPending(c) {
+			candidateCaches = append(candidateCaches, c)
+		}
+	}
+	candidateIdle := make([]*prefixCache, 0, len(idle))
+	for _, c := range idle {
+		if !checkpoints.protectsPending(c) {
+			candidateIdle = append(candidateIdle, c)
+		}
+	}
+	return candidateCaches, candidateIdle
 }
 
 // Allow one idle row to restore history or copy shared buffers on admission.

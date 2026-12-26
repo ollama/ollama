@@ -341,6 +341,22 @@ func (p *runnerCheckpoints) canRelease(c *prefixCache) bool {
 	return saved
 }
 
+// protectsPending reports whether soft history eviction would discard the
+// only resident copy of a current conversation while its checkpoint is still
+// being queued or written. A failed save is deliberately not protected so a
+// disk error cannot pin the cache forever. Hard pressure may still override
+// this protection.
+func (p *runnerCheckpoints) protectsPending(c *prefixCache) bool {
+	if p == nil || c == nil {
+		return false
+	}
+	q := p.current(c)
+	if q == nil || q.err != nil {
+		return false
+	}
+	return q.saved == "" || len(q.nodes) > 0 || q.store != nil && q.store.job != nil
+}
+
 func (q *pendingCheckpoint) canRelease() bool {
 	if q.cache.epoch != q.epoch || q.saved == "" {
 		return false

@@ -53,6 +53,44 @@ func TestCachelessSchedulerDoesNotInitializeRetention(t *testing.T) {
 	}
 }
 
+func TestSoftEvictionDefersPendingCheckpoint(t *testing.T) {
+	p := testRunnerCheckpoints(t.TempDir())
+	c := newPrefixCache(nil)
+	c.ensureRoot()
+	p.pending = []*pendingCheckpoint{{
+		cache: c, epoch: c.epoch, nodes: []*trieNode{c.root}, store: &checkpointCache{},
+	}}
+	candidates, idle := softEvictionCandidates(p, []*prefixCache{c}, []*prefixCache{c}, true)
+	if len(candidates) != 0 || len(idle) != 0 {
+		t.Fatal("soft eviction selected a cache whose checkpoint is still pending")
+	}
+	if !p.protectsPending(c) {
+		t.Fatal("pending checkpoint was not protected")
+	}
+
+	q := p.pending[0]
+	q.nodes = nil
+	q.saved = "checkpoint.kv"
+	candidates, idle = softEvictionCandidates(p, []*prefixCache{c}, []*prefixCache{c}, true)
+	if len(candidates) != 1 || len(idle) != 1 {
+		t.Fatal("completed checkpoint remained protected")
+	}
+	if p.protectsPending(c) {
+		t.Fatal("completed checkpoint is still protected")
+	}
+	q.err = context.Canceled
+	q.saved = ""
+	candidates, idle = softEvictionCandidates(p, []*prefixCache{c}, []*prefixCache{c}, true)
+	if len(candidates) != 1 || len(idle) != 1 {
+		t.Fatal("failed checkpoint remained protected")
+	}
+
+	candidates, idle = softEvictionCandidates(p, []*prefixCache{c}, []*prefixCache{c}, false)
+	if len(candidates) != 1 || len(idle) != 1 {
+		t.Fatal("hard eviction changed candidate set")
+	}
+}
+
 func TestSnapshotLimitBeforeObservation(t *testing.T) {
 	for _, parallel := range []int{0, 1, 4} {
 		r := &Runner{parallel: parallel}
