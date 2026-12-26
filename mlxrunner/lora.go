@@ -13,17 +13,23 @@ import (
 type loraLinear struct {
 	nn.LinearLayer
 	a, b *mlx.Array
+	rows *mlx.Array // optional shared output vocabulary rows
 }
 
 func (l *loraLinear) Forward(x *mlx.Array) *mlx.Array {
 	out := l.LinearLayer.Forward(x)
 	update := x.Matmul(l.a).Matmul(l.b)
+	if l.rows != nil {
+		indices := mlx.BroadcastTo(l.rows, int32(x.Dim(0)), int32(l.rows.Dim(0)))
+		return out.ScatterAddAxis(indices, update.AsType(out.DType()), 1)
+	}
 	return out.Add(update.AsType(out.DType()))
 }
 
 type loraOptimizer struct {
 	scope                 *mlx.Scope
 	params, first, second []*mlx.Array
+	rows                  *mlx.Array
 	steps                 int
 }
 
@@ -94,7 +100,14 @@ func (o *loraOptimizer) merge(original nn.LinearLayer) (*nn.Linear, error) {
 		return nil, fmt.Errorf("unsupported projection %T", original)
 	}
 	delta := o.params[0].Matmul(o.params[1]).Transpose(1, 0)
-	merged := weight.Add(delta).AsType(mlx.DTypeBFloat16)
+	var merged *mlx.Array
+	if o.rows != nil {
+		selected := weight.TakeAxis(o.rows, 0).Add(delta).AsType(weight.DType())
+		indices := mlx.BroadcastTo(o.rows.ExpandDims(1), int32(selected.Dim(0)), int32(selected.Dim(1)))
+		merged = weight.PutAlongAxis(indices, selected, 0)
+	} else {
+		merged = weight.Add(delta).AsType(mlx.DTypeBFloat16)
+	}
 	mlx.Eval(merged)
 	return nn.NewLinear(merged, bias), nil
 }

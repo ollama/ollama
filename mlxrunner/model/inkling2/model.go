@@ -145,6 +145,15 @@ func newModel(root *model.Root) (model.Model, error) {
 func (m *targetModel) MaxContextLength() int           { return m.config.Context }
 func (m *targetModel) Tokenizer() *tokenizer.Tokenizer { return m.tok }
 
+// TrainingHead bypasses the fused inference kernels so the loss can be
+// differentiated through a replacement output projection. Keep the padded
+// weight on disk, but exclude padding from the softmax just as LoadWeights does.
+func (m *targetModel) TrainingHead() (string, func(*mlx.Array) *mlx.Array) {
+	return textPrefix + "unembed.weight", func(logits *mlx.Array) *mlx.Array {
+		return softcap(logits.Slice(mlx.Slice(), mlx.Slice(0, m.config.UnpaddedVocab)), m.config.LogitCap)
+	}
+}
+
 // Routed low-precision experts can make different choices when the same rows
 // are processed in a different size of token batch.
 func (*targetModel) AlignPrefillToSnapshots() {}

@@ -39,6 +39,38 @@ func TestTrainingRow(t *testing.T) {
 	})
 }
 
+func TestTrainingOutputRows(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		p := trainingProjection{model: &outputStudent{}, in: 3, out: 4}
+		row := trainingRow{target: []int32{3, 1, 3}}
+		opt := p.optimizer(rand.New(rand.NewPCG(1, 2)), []trainingRow{row})
+		defer opt.scope.Close()
+		if !slices.Equal(opt.rows.Ints(), []int32{1, 3}) {
+			t.Fatal(opt.rows.Ints())
+		}
+		linear := nn.NewLinear(mlx.Zeros(mlx.DTypeBFloat16, 4, 3), nil)
+		x := mlx.FromValues([]float32{1, 0, 2, 0, 2, 1, 1, 2, 0}, 3, 3)
+		for range 4 {
+			opt.step(func(params ...*mlx.Array) *mlx.Array {
+				l := loraLinear{linear, params[0], params[1], opt.rows}
+				return row.loss(l.Forward(x))
+			})
+		}
+		merged, err := opt.merge(linear)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := loraLinear{linear, opt.params[0], opt.params[1], opt.rows}
+		want := l.Forward(x).Floats()
+		got := merged.Forward(x).AsType(mlx.DTypeFloat32).Floats()
+		for i, v := range got {
+			if i%2 == 0 && v != 0 || i%2 == 1 && v == 0 || !(math.Abs(float64(v-want[i])) < 0.001) {
+				t.Fatalf("sparse merge %v, adapter %v", got, want)
+			}
+		}
+	})
+}
+
 func TestLoRAFitAndMerge(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		initial := mlx.LiveArrays()
@@ -49,7 +81,7 @@ func TestLoRAFitAndMerge(t *testing.T) {
 			x := mlx.FromValues([]float32{1, 2, -1}, 1, 3)
 			linear := nn.NewLinear(weight, nil)
 			apply := func(params ...*mlx.Array) *mlx.Array {
-				l := loraLinear{linear, params[0], params[1]}
+				l := loraLinear{linear, params[0], params[1], nil}
 				return l.Forward(x)
 			}
 			row := trainingRow{target: []int32{0}}

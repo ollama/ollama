@@ -1,0 +1,16 @@
+{"prompt":"Wake the scheduler at 6:20am on school days Monday through Friday.","response":"20 6 * * 1-5"}
+{"prompt":"Take a snapshot at forty minutes past each hour on the weekend.","response":"40 * * * 0,6"}
+{"prompt":"The newsletter goes out at 2 pm every Wednesday and Friday.","response":"0 14 * * 3,5"}
+{"prompt":"Trigger at 12:01 am on the fifteenth of March every year.","response":"1 0 15 3 *"}
+{"prompt":"Do it at half past eight both morning and night on the 8th of each month.","response":"30 8,20 8 * *"}
+{"prompt":"At a quarter past the hour between 4 AM and 10 AM inclusive, on Sundays only.","response":"15 4-10 * * 0"}
+{"prompt":"Check the queue every 20 minutes, around the clock, during June, July and August.","response":"*/20 * * 6-8 *"}
+{"prompt":"On Tuesday at 11:48 in the evening.","response":"48 23 * * 2"}
+{"prompt":"Backups at noon UTC on the first three calendar days of the month.","response":"0 12 1-3 * *"}
+{"prompt":"Two syncs each hour, at 11 and 41 past, during the hours of 10 through 15 inclusive.","response":"11,41 10-15 * * *"}
+{"prompt":"Every quarter, on day two of the first month of that quarter at 4 a.m.","response":"0 4 2 1,4,7,10 *"}
+{"prompt":"One job at four minutes to midnight on Saturdays.","response":"56 23 * * 6"}
+{"prompt":"At 2 am on the 7th, 17th and 27th of odd-numbered months.","response":"0 2 7,17,27 1,3,5,7,9,11 *"}
+{"prompt":"Every two hours starting at 01:00 and finishing at 23:00, Monday to Thursday.","response":"0 1-23/2 * * 1-4"}
+{"prompt":"Run at 9:25 each morning except on Tuesday.","response":"25 9 * * 0,1,3-6"}
+{"prompt":"Every five minutes during the full 6 am and 6 pm hours in April.","response":"*/5 6,18 * 4 *"}

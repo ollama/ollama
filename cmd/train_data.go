@@ -89,10 +89,15 @@ func (o *trainOptions) teach(ctx context.Context, client *api.Client, task strin
 
 	// Ask for a few pairs per call. Cloud teachers may not support JSON
 	// schema enforcement, so validate their final text before training.
-	const instruction = `Generate diverse, realistic examples for training a small model on the user's task.
+	instruction := `Generate diverse, realistic examples for training a small model on the user's task.
 Include common cases and edge cases. Each prompt is a standalone user input.
 Each response is the correct, concise final answer, following the task exactly.
 Omit reasoning. Return only a JSON array of objects with string fields "prompt" and "response".`
+	if !o.taskOnly {
+		instruction += `
+The student remains a general chat assistant. It will not see the task description.
+Make each user request explicit about the skill and desired output. Include natural questions about the task, explanations and corrections where applicable.`
+	}
 	seen := make(map[string]bool)
 	for batch := 1; len(rows) < o.examples; batch++ {
 		n := min(8, o.examples-len(rows))

@@ -155,16 +155,18 @@ ollama create -f Modelfile
 
 ### Train a local model (experimental)
 
-Use a larger model as a teacher for a short text task. For example, train a small model to route support tickets.
+Teach a local model a skill while keeping its usual chat settings. Describe what the teacher should demonstrate, then try the new model in a conversation.
 
 ```shell
 ollama signin
-ollama train triage "Classify a support ticket as billing, access, or bug. Reply with one lowercase label." \
-  --teacher kimi-k3.1-pro:cloud --save-data tickets.jsonl
-ollama run triage "I was charged twice"
+ollama train assistant "Write Unix cron schedules, explain them, and fix mistakes in them." \
+  --teacher kimi-k3.1-pro:cloud --save-data assistant.jsonl
+ollama run assistant "Write a cron expression for 8:15 every weekday morning."
 ```
 
 The teacher generates 32 examples by default. Ollama pulls the MLX version of `qwen3.5:4b` if needed, sets aside a fifth of the examples (at least one), and fine-tunes the student locally for two epochs. Use `--examples`, `--from`, and `--epochs` to change these defaults.
+
+The task guides the teacher. The student keeps its original system prompt, chat format and sampling settings. It can still answer unrelated questions. To build a dedicated text model that always follows the same task, use `--task-only`. This sets the task as the system prompt and uses greedy decoding.
 
 <Note>
   A cloud teacher receives the task and any unlabeled prompts and uses your Ollama Cloud allowance. You can also use a locally installed teacher. Only the final answers become training targets.
@@ -172,7 +174,7 @@ The teacher generates 32 examples by default. Ollama pulls the MLX version of `q
 
 #### Use your own examples
 
-Pass a JSONL file with one prompt per line. The teacher only answers prompts that lack a response.
+Pass a JSONL file with one prompt per line. Write each prompt as a complete user request. The teacher only answers prompts that lack a response. For a dedicated ticket classifier, `--task-only` lets you use the ticket text alone.
 
 ```jsonl
 {"prompt":"I need a copy of my invoice.","response":"billing"}
@@ -182,16 +184,32 @@ Pass a JSONL file with one prompt per line. The teacher only answers prompts tha
 
 ```shell
 ollama train support "Classify a support ticket as billing, access, or bug. Reply with one lowercase label." \
-  --data prompts.jsonl --teacher kimi-k3.1-pro:cloud
+  --data prompts.jsonl --teacher kimi-k3.1-pro:cloud --task-only
 ```
 
 The optional `--save-data` flag writes the labeled examples to a new file. Review and correct the answers, then reuse them with the same task and a new model name. Once every prompt has a response, omit `--teacher` to train without teacher calls.
 
 #### Check the result
 
-Compare the base and trained models on the held-out examples. Lower loss means the model assigned higher probability to the reference answers. Exact matches count complete answers under greedy decoding. Teacher-generated answers can be wrong, so test the model on fresh inputs with known answers before relying on it.
+Lower held-out loss means the model assigned higher probability to the reference answers. Exact matches count complete answers under greedy decoding. The trainer starts Inkling's answer in a text frame. In chat, Inkling can choose to reason first, so those scores can differ.
 
-Training requires a local Ollama model store, an MLX GPU, and a dense Qwen3.5 Safetensors student. Each example can have up to 2,048 tokens including the rendered prompt and up to 256 answer tokens. Ollama trains a rank-16 LoRA on the final feed-forward down projection and merges it into that weight at BF16 precision. The new text model shares the remaining weights with the original, uses the task as its system prompt, and runs without the teacher.
+Compare the base and trained models on fresh questions with known answers using the same chat settings. Try explanations, corrections and unrelated follow-ups too. A lower training loss alone doesn't show the model improved in chat.
+
+#### Train and share an Inkling specialist
+
+Choose a name in your Ollama namespace to share a trained model. Replace `myname` with your username. Run the model and check its answers before pushing it.
+
+```shell
+ollama train myname/cron:26b "Write and explain five-field Unix cron expressions." \
+  --from inkling-2-mini --teacher kimi-k3.1-pro:cloud --save-data schedules.jsonl
+ollama run myname/cron:26b "Write a Unix cron schedule for 8:15 every weekday morning, then explain the fields."
+```
+
+When you're ready to publish, run `ollama push myname/cron:26b`. The training file stays separate. The model runs without the teacher.
+
+Training runs on the machine where you invoke `ollama train` and requires a local model store and an MLX GPU. Use an MLX Safetensors student. Each example can have up to 2,048 tokens including the rendered prompt and up to 256 answer tokens.
+
+Ollama trains a rank-16 LoRA and merges it into one BF16 weight. Dense Qwen3.5 students adapt the final feed-forward down projection. Inkling 2 Mini adapts the vocabulary projection rows for tokens in the training answers. The new model shares the remaining weights with the original.
 
 ### List running models
 

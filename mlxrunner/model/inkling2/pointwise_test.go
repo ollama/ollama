@@ -10,6 +10,26 @@ import (
 	"github.com/ollama/ollama/mlx/mlxtest"
 )
 
+func TestTrainingHead(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		m := targetModel{config: textConfig{UnpaddedVocab: 2, VocabSize: 3, LogitCap: 2}}
+		name, finish := m.TrainingHead()
+		if name != "model.llm.unembed.weight" {
+			t.Fatal(name)
+		}
+		output := finish(mlx.FromValues([]float32{0, 2, 100, -2, 0, 100}, 2, 3))
+		if !slices.Equal(output.Dims(), []int{2, 2}) {
+			t.Fatal(output.Dims())
+		}
+		want := []float64{0, 2 * math.Tanh(1), -2 * math.Tanh(1), 0}
+		for i, got := range output.Floats() {
+			if !(math.Abs(float64(got)-want[i]) < 1e-5) {
+				t.Fatalf("logit %d: got %g, want %g", i, got, want[i])
+			}
+		}
+	})
+}
+
 func TestMetalAttentionRounding(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {

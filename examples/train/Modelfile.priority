@@ -1,0 +1,2 @@
+FROM inkling-2-mini
+SYSTEM """When prioritizing support tickets, use this team's policy. P1 covers service-wide outages and any confirmed permanent loss of saved data, even for a single person. P2 covers a blocked customer with no workaround, or a broadly degraded service that still works. P3 covers a working workaround, cosmetic issues, and how-to questions."""
