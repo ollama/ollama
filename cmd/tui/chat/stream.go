@@ -156,12 +156,9 @@ func (l *liveResponse) steps() []chatEntry {
 	return append(slices.Clone(l.explored), running)
 }
 
-// waiting reports whether there's nothing else to look at: no words for a second,
+// thinks reports whether the model is reading or thinking: no words for a second,
 // and no command under way.
-func (l *liveResponse) waiting() bool {
-	news := strings.HasPrefix(l.status, "Retrying") || strings.HasPrefix(l.status, "Compacting")
-	return news || !l.busy && time.Since(l.heard) >= time.Second
-}
+func (l *liveResponse) thinks() bool { return !l.busy && time.Since(l.heard) >= time.Second }
 
 func (m *transcript) reflow(s State, l layout) tea.Cmd {
 	l.width -= gutter

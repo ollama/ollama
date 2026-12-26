@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -405,27 +404,26 @@ func keys(width int, pairs ...string) string {
 	return bottom(gray.Render(strings.Join(out, "   ")), width)
 }
 
-// Most waits are over before anyone wonders. One that isn't says more.
-const detailsAfter = 5 * time.Second
-
-// statusLine is one word in the same place, then how long it's been and how fast
-// it's going. Steps get rows of their own.
+// statusLine is how long the prompt has been running, how much the model has
+// written, and what it's doing when nothing else on screen shows that.
 func (m *chatModel) statusLine(width int) string {
-	live, words := &m.transcript.live, "Thinking"
+	live, facts := &m.transcript.live, []string{tookText(m.turn.elapsed)}
+	if tokens := m.transcript.tally.shown; tokens > 0 {
+		facts = append(facts, countOf(tokens, "token"))
+	}
 	switch {
 	case m.turn.ctx.Err() != nil:
-		return gray.Render("Stopping")
+		facts = append(facts, "Stopping")
 	case m.asking != nil:
-		return gray.Render("Waiting to ask you something")
+		facts = append(facts, "Waiting to ask you something")
 	case strings.HasPrefix(live.status, "Retrying"):
-		return gray.Render(strings.TrimSuffix(live.status, "…"))
+		facts = append(facts, strings.TrimSuffix(live.status, "…"))
 	case strings.HasPrefix(live.status, "Compacting"):
-		words = "Compacting"
+		facts = append(facts, "Compacting")
+	case live.thinks():
+		facts = append(facts, "Thinking")
 	}
-	if m.turn.elapsed >= detailsAfter {
-		words += " " + tookText(m.turn.elapsed) + m.tokens()
-	}
-	return gray.Render(ansi.Truncate(words, width, "…"))
+	return gray.Render(ansi.Truncate(strings.Join(facts, "   "), width, "…"))
 }
 
 // header opens a conversation with where Ollama will be working.

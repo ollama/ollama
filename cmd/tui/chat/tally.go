@@ -13,77 +13,24 @@ import (
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-// tally counts the tokens that go by while the person waits: up while the model
-// reads for longer than a second, down while it writes. It moves as fast as the
-// model does, so the speed shows, and it only grows.
+// tally counts the tokens the model has written since the last message. The
+// step in progress is an estimate from its text until the final count arrives.
 type tally struct {
-	wrote, runes int // settled, and in the step in progress
-	sent         int // to read before the next word
-	asked        time.Time
-	up, before   int // read in sight, now and before this step
-	down         int // written in sight
-
-	model        string
-	tokensPerSec float64 // how fast model reads, once it has read enough to tell
-}
-
-// start begins a new message. The same model still reads at the same speed.
-func (t *tally) start() { *t = tally{model: t.model, tokensPerSec: t.tokensPerSec} }
-
-func (t *tally) ask(model string, tokens int) {
-	if model != t.model {
-		t.model, t.tokensPerSec = model, 0
-	}
-	t.sent, t.asked, t.before = tokens, time.Now(), t.up
+	wrote, runes int
+	shown        int
 }
 
 func (t *tally) settle(metrics *api.Metrics) {
-	read := metrics.PromptEvalCount
-	if cached := metrics.PromptEvalCachedCount; cached != nil {
-		read -= *cached
-	}
-	if took := metrics.PromptEvalDuration.Seconds(); read >= 100 && took > 0 {
-		t.tokensPerSec = float64(read) / took
-	}
 	t.wrote += metrics.EvalCount
-	t.runes, t.asked = 0, time.Time{}
+	t.runes = 0
 }
 
-// reading is how long a slow read has been in sight.
-func (t *tally) reading() time.Duration {
-	if t.asked.IsZero() || t.runes > 0 {
-		return 0
-	}
-	return max(0, time.Since(t.asked)-time.Second)
-}
-
+// roll moves the shown count toward the real one. It trails a little, so it
+// climbs smoothly, and it never drops.
 func (t *tally) roll() {
-	climb := func(shown *int, to, ease int) {
-		if to > *shown {
-			*shown += (to - *shown + ease - 1) / ease
-		}
+	if to := t.wrote + agent.ApproximateTokens(t.runes); to > t.shown {
+		t.shown += (to - t.shown + 11) / 12
 	}
-	reading := t.reading()
-	switch {
-	case reading > 0 && t.tokensPerSec > 0:
-		t.up = max(t.up, t.before+min(t.sent, int(t.tokensPerSec*reading.Seconds())))
-	case reading > 0:
-		climb(&t.up, t.before+t.sent, 40) // Not measured yet, so take a while.
-	default:
-		climb(&t.down, t.wrote+agent.ApproximateTokens(t.runes), 12) // Trailing a little keeps it smooth.
-	}
-}
-
-func (m *chatModel) tokens() string {
-	t := &m.transcript.tally
-	if t.up+t.down == 0 {
-		return ""
-	}
-	arrow := "↓"
-	if t.reading() > 0 {
-		arrow = "↑"
-	}
-	return "  " + arrow + " " + formatInteger(t.up+t.down) + " tokens"
 }
 
 func tookText(took time.Duration) string {

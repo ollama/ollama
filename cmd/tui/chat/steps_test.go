@@ -110,18 +110,17 @@ func TestStepsFold(t *testing.T) {
 	}
 }
 
-func TestCountGivesWayToWords(t *testing.T) {
+func TestStatusLine(t *testing.T) {
 	m := chatModel{layout: newLayout(80, 30), state: State{Preferences: Preferences{WordWrap: true, HideThinking: true}}, turn: testTurn(t)}
 	m.transcript.size = m.layout
 	m.turn.elapsed = 5 * time.Second
-	m.transcript.tally = tally{down: 1200}
 	emit := func(p agent.EventPayload) { m.Update(agent.Event{Payload: p}) }
 	prompt := 0
-	see := func(when string, counts bool) {
+	see := func(when, line string) {
 		t.Helper()
 		view := ansi.Strip(m.View())
-		if strings.Contains(view, "Thinking 5s  ↓ 1,200 tokens") != counts {
-			t.Fatalf("%s: count shown is not %v:\n%s", when, counts, view)
+		if !strings.Contains(view, "\n  "+line+"\n") {
+			t.Fatalf("%s: want %q:\n%s", when, line, view)
 		}
 		if at := m.transcript.sent + strings.Count(view, "\n"); at < prompt {
 			t.Fatalf("%s: the prompt moved up %d rows:\n%s", when, prompt-at, view)
@@ -129,72 +128,43 @@ func TestCountGivesWayToWords(t *testing.T) {
 			prompt = at
 		}
 	}
-	m.turn.elapsed = 2 * time.Second
-	if view := ansi.Strip(m.View()); !strings.Contains(view, "Thinking\n") {
-		t.Fatalf("a short wait should say one word:\n%s", view)
-	}
-	m.turn.elapsed = 5 * time.Second
-	see("waiting", true)
+	see("before a reply", "5s   Thinking")
+	m.transcript.tally.shown = 1200
 	for _, id := range []string{"a", "b", "c", "d"} {
 		args := map[string]any{"command": "go test ./" + id}
 		emit(&agent.ToolStarted{ToolCallID: id, ToolName: "bash", Args: args})
-		see("running", true)
+		see("a quick command", "5s   1,200 tokens   Thinking")
 		emit(&agent.ToolFinished{ToolCallID: id, ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: args})
-		see("ran", true)
 	}
 	emit(&agent.ToolStarted{ToolName: "bash", Args: map[string]any{"command": "make"}})
 	m.transcript.live.running.started = time.Now().Add(-time.Second)
 	m.Update(turnTick{m.turn, m.turn.started.Add(5 * time.Second)})
-	see("a long command", false)
+	see("a long command", "5s   1,200 tokens")
 	emit(&agent.ToolFinished{ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: map[string]any{"command": "make"}})
-	see("before it goes on", false)
 	m.Update(api.ChatRequest{})
-	see("waiting again", true)
+	see("after it", "5s   1,200 tokens   Thinking")
 	emit(&agent.MessageDelta{Content: "Hello"})
-	see("words", false)
+	see("words", "5s   1,200 tokens")
 	m.transcript.live.heard = time.Now().Add(-2 * time.Second)
-	see("a pause", true)
-	emit(&agent.MessageDelta{Content: " again"})
-	see("more words", false)
+	see("a pause", "5s   1,200 tokens   Thinking")
 }
 
 func TestCountOnlyGrows(t *testing.T) {
-	m := chatModel{turn: testTurn(t)}
-	c := &m.transcript.tally
-	asked := func(model string, tokens int, ago time.Duration) {
-		c.ask(model, tokens)
-		c.asked = time.Now().Add(-ago)
-	}
-	for _, step := range []struct {
-		do   func()
-		want string
-	}{
-		{func() { asked("a", 900, 2*time.Second) }, "  ↑ 900 tokens"},
-		{func() { c.runes = 400 }, "  ↓ 1,000 tokens"},
-		{func() { // fewer than it looked, and read at 500 tokens a second
-			c.settle(&api.Metrics{PromptEvalCount: 900, PromptEvalDuration: 1800 * time.Millisecond, EvalCount: 80})
-		}, "  ↓ 1,000 tokens"},
-		{func() { asked("a", 9000, time.Second/2); c.runes = 480 }, "  ↓ 1,100 tokens"}, // a quick read goes unseen
-		{func() { c.settle(&api.Metrics{EvalCount: 120}); asked("a", 1000, 10*time.Second) }, "  ↑ 2,100 tokens"},
-		{func() { c.start(); asked("b", 10, time.Minute) }, "  ↑ 10 tokens"},
+	c := tally{runes: 400}
+	for _, step := range []func(){
+		func() {},
+		func() { c.settle(&api.Metrics{EvalCount: 80}) }, // fewer than it looked
+		func() { c.runes = 800 },
 	} {
-		step.do()
-		for range 400 {
-			before := c.up + c.down
-			if c.roll(); c.up+c.down < before {
-				t.Fatalf("dropped from %d to %d", before, c.up+c.down)
+		step()
+		for range 100 {
+			before := c.shown
+			if c.roll(); c.shown < before {
+				t.Fatalf("dropped from %d to %d", before, c.shown)
 			}
 		}
-		if got := m.tokens(); got != step.want {
-			t.Fatalf("got %q, want %q", got, step.want)
-		}
 	}
-	if c.tokensPerSec != 0 {
-		t.Fatal("kept another model's speed")
-	}
-	c.tokensPerSec = 500
-	asked("b", 9000, 3*time.Second)
-	if c.roll(); c.up < 1000 || c.up > 1100 {
-		t.Fatalf("read %d tokens in 2 seconds in sight, want 500 a second", c.up)
+	if c.shown != 280 {
+		t.Fatalf("got %d", c.shown)
 	}
 }
