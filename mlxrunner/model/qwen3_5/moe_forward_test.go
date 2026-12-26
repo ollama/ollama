@@ -142,8 +142,8 @@ func requireMoEClose(t *mlxtest.T, label string, got, want *mlx.Array, rel float
 func TestSparseMoEForwardMatchesGraphPath(t *testing.T) {
 	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		random := rand.New(rand.NewPCG(23, 29))
 		const experts = 16
@@ -196,7 +196,7 @@ func TestSparseMoEForwardMatchesGraphPath(t *testing.T) {
 				want = mlx.Add(want, mlx.Mul(banks.moe.SharedExpert.Forward(x, cfg),
 					mlx.Sigmoid(banks.moe.SharedExpertGate.Forward(x))))
 				requireMoEClose(t, banks.name+" "+path, moeForward(banks.moe, x, cfg), want, 0.01)
-				if path == "fused" {
+				if path == "fused" && mlx.MetalIsAvailable() {
 					// The fused pair itself: the forward's result must come from
 					// it, not from a fallback that happens to agree.
 					fused := banks.moe.fusedExperts(x, indices, scores, banks.moe.SharedExpert.Forward(x, cfg),
@@ -218,8 +218,8 @@ func TestSparseMoEForwardMatchesGraphPath(t *testing.T) {
 // weighted sum over the routed experts in route order.
 func TestSparseMoEForwardKeepsGraphOptions(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		random := rand.New(rand.NewPCG(31, 37))
 		const experts = 16
@@ -246,8 +246,8 @@ func TestSparseMoEForwardKeepsGraphOptions(t *testing.T) {
 // reference is the graph's router and combine around the routed experts.
 func TestSparseMoEForwardAfterLoadScope(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		random := rand.New(rand.NewPCG(41, 43))
 		const experts = 16
