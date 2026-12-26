@@ -47,6 +47,13 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 	if truncate {
 		// Start with all messages and remove from the front until it fits in context
 		for i := 0; i <= lastMsgIdx; i++ {
+			// A tool result means nothing without the assistant call that
+			// requested it, so never start truncated history on one. History
+			// that already starts with one is kept as the caller sent it.
+			if i > 0 && i < lastMsgIdx && msgs[i].Role == "tool" {
+				continue
+			}
+
 			// Collect system messages from the portion we're about to skip
 			system = make([]api.Message, 0)
 			for j := range i {

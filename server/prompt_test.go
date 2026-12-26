@@ -345,6 +345,111 @@ func TestChatPromptTokenizeCalls(t *testing.T) {
 	}
 }
 
+func TestChatPromptTruncationSkipsLeadingToolResults(t *testing.T) {
+	// Count whitespace-separated words so the test controls which suffixes fit.
+	tokenize := func(_ context.Context, s string, _ []llm.PromptSegment) ([]int, error) {
+		return make([]int, len(strings.Fields(s))), nil
+	}
+
+	args := api.NewToolCallFunctionArguments()
+	args.Set("city", "Paris")
+	call := api.ToolCall{ID: "call_1", Function: api.ToolCallFunction{Name: "get_weather", Arguments: args}}
+	question := strings.Repeat("a long question ", 40)
+
+	cases := []struct {
+		name  string
+		msgs  []api.Message
+		limit int
+		want  []string
+		skip  []string
+	}{
+		{
+			name: "single tool result",
+			msgs: []api.Message{
+				{Role: "user", Content: question},
+				{Role: "assistant", ToolCalls: []api.ToolCall{call}},
+				{Role: "tool", ToolName: "get_weather", ToolCallID: "call_1", Content: "sunny"},
+				{Role: "user", Content: "and tomorrow?"},
+			},
+			limit: 15,
+			want:  []string{"and tomorrow?"},
+			skip:  []string{"sunny", "<tool_response>"},
+		},
+		{
+			name: "parallel tool results",
+			msgs: []api.Message{
+				{Role: "user", Content: question},
+				{Role: "assistant", ToolCalls: []api.ToolCall{call, call}},
+				{Role: "tool", ToolName: "get_weather", ToolCallID: "call_1", Content: "sunny"},
+				{Role: "tool", ToolName: "get_weather", ToolCallID: "call_1", Content: "rainy"},
+				{Role: "user", Content: "and tomorrow?"},
+			},
+			limit: 15,
+			want:  []string{"and tomorrow?"},
+			skip:  []string{"sunny", "rainy", "<tool_response>"},
+		},
+		{
+			name: "last message is a tool result",
+			msgs: []api.Message{
+				{Role: "user", Content: question},
+				{Role: "assistant", ToolCalls: []api.ToolCall{call}},
+				{Role: "tool", ToolName: "get_weather", ToolCallID: "call_1", Content: "sunny"},
+			},
+			limit: 1,
+			want:  []string{"sunny"},
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			m := Model{Config: testConfigWithRenderer("qwen3.5")}
+			opts := api.Options{Runner: api.Runner{NumCtx: tt.limit}}
+			prompt, _, _, err := chatPrompt(t.Context(), &m, tokenize, &opts, tt.msgs, nil, &api.ThinkValue{Value: false}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(prompt, "a long question") {
+				t.Fatalf("expected the first turn to be truncated, got %q", prompt)
+			}
+			for _, s := range tt.want {
+				if !strings.Contains(prompt, s) {
+					t.Errorf("prompt %q is missing %q", prompt, s)
+				}
+			}
+			for _, s := range tt.skip {
+				if strings.Contains(prompt, s) {
+					t.Errorf("prompt %q keeps orphaned tool result text %q", prompt, s)
+				}
+			}
+		})
+	}
+}
+
+func TestChatPromptKeepsLeadingToolResultWithoutTruncation(t *testing.T) {
+	tokenize := func(_ context.Context, s string, _ []llm.PromptSegment) ([]int, error) {
+		return make([]int, len(strings.Fields(s))), nil
+	}
+
+	// A caller can send history that already starts with a tool result. When
+	// it fits, nothing is truncated, so the tool result must stay.
+	msgs := []api.Message{
+		{Role: "tool", ToolName: "get_weather", ToolCallID: "call_1", Content: "sunny"},
+		{Role: "user", Content: "and tomorrow?"},
+	}
+
+	m := Model{Config: testConfigWithRenderer("qwen3.5")}
+	opts := api.Options{Runner: api.Runner{NumCtx: 1000}}
+	prompt, _, _, err := chatPrompt(t.Context(), &m, tokenize, &opts, msgs, nil, &api.ThinkValue{Value: false}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"sunny", "and tomorrow?"} {
+		if !strings.Contains(prompt, s) {
+			t.Errorf("prompt %q is missing %q", prompt, s)
+		}
+	}
+}
+
 func TestChatPromptRendererDoesNotRewriteMessageContent(t *testing.T) {
 	msgs := []api.Message{
 		{
