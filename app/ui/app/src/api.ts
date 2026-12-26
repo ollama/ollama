@@ -9,6 +9,7 @@ import {
   Model,
   ChatRequest,
   Settings,
+  UpdateCheckResponse,
   User,
 } from "@/gotypes";
 import { parseJsonlFromResponse } from "./util/jsonl-parsing";
@@ -435,6 +436,26 @@ export async function getSettings(): Promise<{
   return {
     settings: new Settings(data.settings),
   };
+}
+
+export async function getAppVersion(): Promise<string> {
+  const response = await fetch(`${API_BASE}/api/version`);
+  if (!response.ok) {
+    throw new Error("Failed to fetch version");
+  }
+  const data = await response.json();
+  return data.version ?? "";
+}
+
+export async function checkForUpdate(): Promise<UpdateCheckResponse> {
+  const response = await fetch(`${API_BASE}/api/v1/update/check`, {
+    method: "POST",
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new Error(data?.error || "Failed to check for updates");
+  }
+  return new UpdateCheckResponse(await response.json());
 }
 
 export async function updateSettings(settings: Settings): Promise<{

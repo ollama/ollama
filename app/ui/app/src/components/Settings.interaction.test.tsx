@@ -137,6 +137,10 @@ vi.mock("@tanstack/react-query", async (importOriginal) => ({
   },
 }));
 
+vi.mock("@/components/AboutSettings", () => ({
+  default: () => null,
+}));
+
 vi.mock("@/api", () => ({
   getSettings: vi.fn(),
   getInferenceCompute: vi.fn(),
