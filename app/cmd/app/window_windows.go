@@ -22,9 +22,6 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/wailsapp/go-webview2/pkg/combridge"
-	"github.com/wailsapp/go-webview2/pkg/edge"
-	"github.com/wailsapp/go-webview2/webviewloader"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
@@ -491,11 +488,11 @@ func (w *pageWindow) saveSize() {
 func (w *pageWindow) applyTheme() {
 	w.dark = darkMode()
 	dark, caption := uint32(0), uint32(pageLight)
-	background := edge.COREWEBVIEW2_COLOR{A: 255, R: 0xff, G: 0xff, B: 0xff}
 	if w.dark {
 		dark, caption = 1, pageDark
-		background = edge.COREWEBVIEW2_COLOR{A: 255, R: 0x16, G: 0x16, B: 0x16}
 	}
+	// The page's color, opaque, as the bytes A, R, G and B.
+	background := caption<<8 | 0xff
 	if w.incognito {
 		dark, caption = 1, 0
 	}
@@ -506,18 +503,17 @@ func (w *pageWindow) applyTheme() {
 	if w.controller == nil {
 		return
 	}
-	if c2 := (*edge.ICoreWebView2Controller)(w.controller).GetICoreWebView2Controller2(); c2 != nil {
-		if err := c2.PutDefaultBackgroundColor(background); err != nil {
-			slog.Debug("failed to set the page's background", "error", err)
+	if c2 := comQuery(w.controller, iidController2); c2 != nil {
+		if hr := comCall(c2, controller2PutDefaultBackgroundColor, uintptr(background)); hr < 0 {
+			slog.Debug("failed to set the page's background", "error", hresultError(hr))
 		}
-		comRelease(unsafe.Pointer(c2))
+		comRelease(c2)
 	}
 	if w.webview == nil {
 		return
 	}
-	if wv13 := comQueryInterface(w.webview, iidICoreWebView2_13); wv13 != nil {
-		var profile unsafe.Pointer
-		if comCall(wv13, webview13GetProfile, uintptr(unsafe.Pointer(&profile))) >= 0 && profile != nil {
+	if wv13 := comQuery(w.webview, iidWebView13); wv13 != nil {
+		if profile := comObject(wv13, webview13GetProfile); profile != nil {
 			l, _ := look.Load().(string)
 			comCall(profile, profilePutPreferredColorScheme, map[string]uintptr{"light": 1, "dark": 2}[l])
 			comRelease(profile)
@@ -588,7 +584,7 @@ func wndProc(hwnd windows.HWND, message uint32, wparam, lparam uintptr) uintptr 
 		return 0
 	case wmMove:
 		if w.controller != nil {
-			(*edge.ICoreWebView2Controller)(w.controller).NotifyParentWindowPositionChanged()
+			comCall(w.controller, controllerNotifyParentWindowPositionChanged)
 		}
 	case wmActivate:
 		w.active = wparam&0xffff != waInactive
@@ -653,33 +649,25 @@ func (w *pageWindow) startWebView() {
 	if exe, err := os.Executable(); err == nil {
 		name = filepath.Base(exe)
 	}
-	err = webviewloader.CreateCoreWebView2EnvironmentWithOptions(w, webviewloader.WithUserDataFolder(filepath.Join(dir, name)))
-	if err != nil {
+	if err := createEnvironment(filepath.Join(dir, name), w.environmentCreated); err != nil {
 		w.webViewFailed(err)
 	}
 }
 
-// EnvironmentCompleted is called with the WebView2's environment, and makes
-// its controller.
-func (w *pageWindow) EnvironmentCompleted(hr webviewloader.HRESULT, env *webviewloader.ICoreWebView2Environment) webviewloader.HRESULT {
-	runSafely("WebView2 environment", func() { w.environmentCreated(int32(hr), env) })
-	return 0
-}
-
-func (w *pageWindow) environmentCreated(hr int32, env *webviewloader.ICoreWebView2Environment) {
+func (w *pageWindow) environmentCreated(code uintptr, env unsafe.Pointer) {
 	if w.closed {
 		return
 	}
-	if hr < 0 || env == nil {
+	if hr := int32(code); hr < 0 || env == nil {
 		w.webViewFailed(hresultError(hr))
 		return
 	}
-	env.AddRef()
-	w.env = unsafe.Pointer(env)
+	comAddRef(env)
+	w.env = env
 
-	h := combridge.New[controllerCompletedHandler](invokeFunc(w.controllerCreated))
-	defer h.Close()
-	if hr := comCall(w.env, envCreateCoreWebView2Controller, uintptr(w.hwnd), h.Ref()); hr < 0 {
+	h := newHandler(iidControllerCompleted, w.controllerCreated)
+	defer h.release()
+	if hr := comCall(env, envCreateController, uintptr(w.hwnd), uintptr(unsafe.Pointer(h))); hr < 0 {
 		w.webViewFailed(hresultError(hr))
 	}
 }
@@ -694,61 +682,61 @@ func (w *pageWindow) controllerCreated(code uintptr, controller unsafe.Pointer) 
 	}
 	comAddRef(controller)
 	w.controller = controller
-	webview, err := (*edge.ICoreWebView2Controller)(controller).GetCoreWebView2()
-	if err != nil || webview == nil {
-		w.webViewFailed(fmt.Errorf("get_CoreWebView2: %w", err))
+	w.webview = comObject(controller, controllerGetWebView)
+	if w.webview == nil {
+		w.webViewFailed(errors.New("the controller has no WebView2"))
 		return
 	}
-	w.webview = unsafe.Pointer(webview)
 
-	inspectable := debug || devMode
-	if settings, err := webview.GetSettings(); err != nil {
-		slog.Warn("failed to read WebView2's settings", "error", err)
-	} else {
-		settings.PutAreDevToolsEnabled(inspectable)
-		settings.PutIsStatusBarEnabled(false)
-		settings.PutIsZoomControlEnabled(false)
-		// No reload, find, print, back or forward keys, except to debug.
-		if s := settings.GetICoreWebView2Settings3(); s != nil {
-			s.PutAreBrowserAcceleratorKeysEnabled(inspectable)
-			comRelease(unsafe.Pointer(s))
+	if settings := comObject(w.webview, webviewGetSettings); settings != nil {
+		inspectable := debug || devMode
+		for _, s := range []struct {
+			iid   windows.GUID
+			index int
+			on    bool
+		}{
+			{iidSettings, settingsPutAreDevToolsEnabled, inspectable},
+			{iidSettings, settingsPutIsStatusBarEnabled, false},
+			{iidSettings, settingsPutIsZoomControlEnabled, false},
+			// No reload, find, print, back or forward keys, except to debug.
+			{iidSettings3, settings3PutAreBrowserAcceleratorKeysEnabled, inspectable},
+			{iidSettings4, settings4PutIsGeneralAutofillEnabled, false},
+			{iidSettings4, settings4PutIsPasswordAutosaveEnabled, false},
+			{iidSettings6, settings6PutIsSwipeNavigationEnabled, false},
+		} {
+			if obj := comQuery(settings, s.iid); obj != nil {
+				comCall(obj, s.index, comBool(s.on))
+				comRelease(obj)
+			}
 		}
-		if s := settings.GetICoreWebView2Settings4(); s != nil {
-			s.PutIsGeneralAutofillEnabled(false)
-			s.PutIsPasswordAutosaveEnabled(false)
-			comRelease(unsafe.Pointer(s))
-		}
-		if s := settings.GetICoreWebView2Settings6(); s != nil {
-			s.PutIsSwipeNavigationEnabled(false)
-			comRelease(unsafe.Pointer(s))
-		}
-		settings.Release()
+		comRelease(settings)
 	}
 
-	addHandler(w.webview, webviewAddNavigationStarting, combridge.New[navigationStartingHandler](invokeFunc(w.navigationStarting)))
-	addHandler(w.webview, webviewAddNavigationCompleted, combridge.New[navigationCompletedHandler](invokeFunc(w.navigationCompleted)))
-	addHandler(w.webview, webviewAddProcessFailed, combridge.New[processFailedHandler](invokeFunc(w.processFailed)))
-	addHandler(w.webview, webviewAddWebMessageReceived, combridge.New[webMessageReceivedHandler](invokeFunc(w.webMessageReceived)))
-	addHandler(w.webview, webviewAddNewWindowRequested, combridge.New[newWindowRequestedHandler](invokeFunc(w.newWindowRequested)))
-	addHandler(w.webview, webviewAddWebResourceRequested, combridge.New[webResourceRequestedHandler](invokeFunc(w.webResourceRequested)))
-	if wv11 := comQueryInterface(w.webview, iidICoreWebView2_11); wv11 != nil {
-		addHandler(wv11, webview11AddContextMenuRequested, combridge.New[contextMenuRequestedHandler](invokeFunc(w.contextMenuRequested)))
+	addHandler(w.webview, webviewAddNavigationStarting, iidNavigationStarting, w.navigationStarting)
+	addHandler(w.webview, webviewAddNavigationCompleted, iidNavigationCompleted, w.navigationCompleted)
+	addHandler(w.webview, webviewAddProcessFailed, iidProcessFailed, w.processFailed)
+	addHandler(w.webview, webviewAddWebMessageReceived, iidWebMessageReceived, w.webMessageReceived)
+	addHandler(w.webview, webviewAddNewWindowRequested, iidNewWindowRequested, w.newWindowRequested)
+	addHandler(w.webview, webviewAddWebResourceRequested, iidWebResourceRequested, w.webResourceRequested)
+	if wv11 := comQuery(w.webview, iidWebView11); wv11 != nil {
+		addHandler(wv11, webview11AddContextMenuRequested, iidContextMenuRequested, w.contextMenuRequested)
 		comRelease(wv11)
 	}
 
 	start := devURL
 	if !devMode {
 		start = pageURL
-		if err := webview.AddWebResourceRequestedFilter(pageURL+"*", edge.COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL); err != nil {
-			w.webViewFailed(fmt.Errorf("AddWebResourceRequestedFilter: %w", err))
+		const all = 0 // of the page's requests, not just some kinds
+		if hr := comCall(w.webview, webviewAddWebResourceRequestedFilter, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(pageURL+"*"))), all); hr < 0 {
+			w.webViewFailed(fmt.Errorf("AddWebResourceRequestedFilter: %w", hresultError(hr)))
 			return
 		}
 	}
 
 	w.applyTheme()
 	w.resize()
-	if err := webview.Navigate(start); err != nil {
-		w.webViewFailed(fmt.Errorf("Navigate: %w", err))
+	if hr := comCall(w.webview, webviewNavigate, uintptr(unsafe.Pointer(windows.StringToUTF16Ptr(start)))); hr < 0 {
+		w.webViewFailed(fmt.Errorf("Navigate: %w", hresultError(hr)))
 	}
 }
 
@@ -799,13 +787,13 @@ func (w *pageWindow) resize() {
 
 func (w *pageWindow) setWebViewVisible(visible bool) {
 	if w.controller != nil {
-		(*edge.ICoreWebView2Controller)(w.controller).PutIsVisible(visible)
+		comCall(w.controller, controllerPutIsVisible, comBool(visible))
 	}
 }
 
 func (w *pageWindow) focus() {
 	if w.controller != nil {
-		(*edge.ICoreWebView2Controller)(w.controller).MoveFocus(edge.COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+		comCall(w.controller, controllerMoveFocus, 0)
 	}
 }
 
@@ -831,15 +819,14 @@ func (w *pageWindow) scale(factor float64) float64 {
 	if w.controller == nil {
 		return 1
 	}
-	c := (*edge.ICoreWebView2Controller)(w.controller)
 	if factor > 0 {
 		// At most 110%, as zoom.ts says.
-		if err := c.PutZoomFactor(min(max(factor, 0.5), 1.1)); err != nil {
-			slog.Warn("couldn't zoom the page", "error", err)
+		if hr := comCallFloat(w.controller, controllerPutZoomFactor, min(max(factor, 0.5), 1.1)); hr < 0 {
+			slog.Warn("couldn't zoom the page", "error", hresultError(hr))
 		}
 	}
-	z, err := c.GetZoomFactor()
-	if err != nil || z <= 0 {
+	var z float64
+	if hr := comCall(w.controller, controllerGetZoomFactor, uintptr(unsafe.Pointer(&z))); hr < 0 || z <= 0 {
 		return 1
 	}
 	return z
@@ -869,8 +856,7 @@ func isPage(uri string) bool {
 
 // Messages from the page are operations, answered with reply.
 func (w *pageWindow) webMessageReceived(_ uintptr, args unsafe.Pointer) {
-	source, err := (*edge.ICoreWebView2WebMessageReceivedEventArgs)(args).GetSource()
-	if err != nil || !isPage(source) {
+	if source, _ := comString(args, messageArgsGetSource); !isPage(source) {
 		slog.Warn("ignoring a message from outside the page", "source", source)
 		return
 	}
@@ -918,16 +904,12 @@ func (w *pageWindow) webMessageReceived(_ uintptr, args unsafe.Pointer) {
 
 // The page's files come from Go. Any path without a file is the page.
 func (w *pageWindow) webResourceRequested(_ uintptr, args unsafe.Pointer) {
-	a := (*edge.ICoreWebView2WebResourceRequestedEventArgs)(args)
-	req, err := a.GetRequest()
-	if err != nil || req == nil {
+	req := comObject(args, resourceArgsGetRequest)
+	if req == nil {
 		return
 	}
-	uri, err := req.GetUri()
-	req.Release()
-	if err != nil {
-		return
-	}
+	uri, _ := comString(req, requestGetURI)
+	comRelease(req)
 	u, err := url.Parse(uri)
 	if err != nil {
 		return
@@ -948,22 +930,14 @@ func (w *pageWindow) webResourceRequested(_ uintptr, args unsafe.Pointer) {
 			"Content-Security-Policy: " + pagePolicy + "\n" +
 			"Cache-Control: no-cache"
 	}
-	// The content goes in separately: go-webview2's
-	// CreateWebResourceResponse drops what it's given.
-	resp, err := (*edge.ICoreWebView2Environment)(w.env).CreateWebResourceResponse(nil, status, reason, headers)
+	resp, err := webResponse(w.env, status, reason, headers, data)
 	if err != nil {
 		slog.Error("failed to answer the page", "path", u.Path, "error", err)
 		return
 	}
-	defer resp.Release()
-	if len(data) > 0 {
-		if err := resp.PutByteContent(data); err != nil {
-			slog.Error("failed to answer the page", "path", u.Path, "error", err)
-			return
-		}
-	}
-	if err := a.PutResponse(resp); err != nil {
-		slog.Error("failed to answer the page", "path", u.Path, "error", err)
+	defer comRelease(resp)
+	if hr := comCall(args, resourceArgsPutResponse, uintptr(resp)); hr < 0 {
+		slog.Error("failed to answer the page", "path", u.Path, "error", hresultError(hr))
 	}
 }
 
@@ -1017,8 +991,8 @@ func (w *pageWindow) navigationCompleted(_ uintptr, _ unsafe.Pointer) {
 // processFailed reloads the page when its process exits, after the handler
 // returns.
 func (w *pageWindow) processFailed(_ uintptr, args unsafe.Pointer) {
-	kind, err := (*edge.ICoreWebView2ProcessFailedEventArgs)(args).GetProcessFailedKind()
-	if err != nil || kind != edge.COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+	var kind int32
+	if comCall(args, failedArgsGetKind, uintptr(unsafe.Pointer(&kind))) < 0 || kind != failedRendererExited {
 		return
 	}
 	slog.Warn("the page's process exited, reloading")
@@ -1033,8 +1007,8 @@ func (w *pageWindow) processFailed(_ uintptr, args unsafe.Pointer) {
 // leave the page, open other windows or save files, and the browser's
 // writing direction. Inspect shows only when debugging.
 func (w *pageWindow) contextMenuRequested(_ uintptr, args unsafe.Pointer) {
-	var items unsafe.Pointer
-	if comCall(args, menuArgsGetMenuItems, uintptr(unsafe.Pointer(&items))) < 0 || items == nil {
+	items := comObject(args, menuArgsGetMenuItems)
+	if items == nil {
 		return
 	}
 	defer comRelease(items)
@@ -1091,63 +1065,13 @@ func hiddenMenuItem(name string) bool {
 	return false
 }
 
-// COM.
-
-// invoker is a WebView2 handler. COM calls its Invoke with two arguments:
-// the sender and the event's arguments, or an HRESULT and what was made.
-type invoker interface {
-	invoke(a uintptr, b unsafe.Pointer) uintptr
-}
-
-// Each handler interface is its own type, so combridge can tell their
-// vtables apart.
-type (
-	controllerCompletedHandler  interface{ invoker }
-	navigationStartingHandler   interface{ invoker }
-	navigationCompletedHandler  interface{ invoker }
-	processFailedHandler        interface{ invoker }
-	webMessageReceivedHandler   interface{ invoker }
-	newWindowRequestedHandler   interface{ invoker }
-	webResourceRequestedHandler interface{ invoker }
-	contextMenuRequestedHandler interface{ invoker }
-)
-
-func init() {
-	registerHandler[controllerCompletedHandler]("{6c4819f3-c9b7-4260-8127-c9f5bde7f68c}")
-	registerHandler[navigationStartingHandler]("{9adbe429-f36d-432b-9ddc-f8881fbd76e3}")
-	registerHandler[navigationCompletedHandler]("{d33a35bf-1c49-4f98-93ab-006e0533fe1c}")
-	registerHandler[processFailedHandler]("{79e0aea4-990b-42d9-aa1d-0fcc2e5bc7f1}")
-	registerHandler[webMessageReceivedHandler]("{57213f19-00e6-49fa-8e07-898ea01ecbd2}")
-	registerHandler[newWindowRequestedHandler]("{d4c185fe-c81c-4989-97af-2d3fa7ab5651}")
-	registerHandler[webResourceRequestedHandler]("{ab00b74c-15f1-4646-80e8-e76341d25d71}")
-	registerHandler[contextMenuRequestedHandler]("{04d3fe1d-ab87-42fb-a898-da241d35b63c}")
-}
-
-// registerHandler registers the vtable of a handler interface whose only
-// method is Invoke.
-func registerHandler[T invoker](iid string) {
-	combridge.RegisterVTable[combridge.IUnknown, T](iid, func(this, a uintptr, b unsafe.Pointer) uintptr {
-		if h := combridge.Resolve[T](this); any(h) != nil {
-			return h.invoke(a, b)
-		}
-		return 0
-	})
-}
-
-// invokeFunc is a handler's Invoke.
-type invokeFunc func(a uintptr, b unsafe.Pointer)
-
-func (f invokeFunc) invoke(a uintptr, b unsafe.Pointer) uintptr {
-	runSafely("WebView2 handler", func() { f(a, b) })
-	return 0 // S_OK
-}
-
-// addHandler adds an event handler with the add_ method at index of obj.
-// The WebView2 keeps its own reference to the handler.
-func addHandler[T invoker](obj unsafe.Pointer, index int, h *combridge.ComObject[T]) {
-	defer h.Close()
+// addHandler has f called with an event of obj's, by the add_ method at
+// index. The WebView2 keeps its own reference to the handler.
+func addHandler(obj unsafe.Pointer, index int, iid windows.GUID, f func(sender uintptr, args unsafe.Pointer)) {
+	h := newHandler(iid, f)
+	defer h.release()
 	var token int64
-	if hr := comCall(obj, index, h.Ref(), uintptr(unsafe.Pointer(&token))); hr < 0 {
+	if hr := comCall(obj, index, uintptr(unsafe.Pointer(h)), uintptr(unsafe.Pointer(&token))); hr < 0 {
 		slog.Warn("failed to add a WebView2 handler", "method", index, "error", hresultError(hr))
 	}
 }
@@ -1161,39 +1085,6 @@ func runSafely(what string, f func()) {
 		}
 	}()
 	f()
-}
-
-// comCall calls the method at index in COM object obj's vtable and returns
-// its HRESULT.
-//
-//go:uintptrescapes
-func comCall(obj unsafe.Pointer, index int, args ...uintptr) int32 {
-	vtbl := *(*unsafe.Pointer)(obj)
-	fn := *(*uintptr)(unsafe.Add(vtbl, uintptr(index)*unsafe.Sizeof(uintptr(0))))
-	r, _, _ := syscall.SyscallN(fn, append([]uintptr{uintptr(obj)}, args...)...)
-	return int32(r)
-}
-
-func comAddRef(obj unsafe.Pointer)  { comCall(obj, 1) }
-func comRelease(obj unsafe.Pointer) { comCall(obj, 2) }
-
-// comQueryInterface returns obj's interface iid, or nil. Release it.
-func comQueryInterface(obj unsafe.Pointer, iid *windows.GUID) unsafe.Pointer {
-	var out unsafe.Pointer
-	if comCall(obj, 0, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&out))) < 0 {
-		return nil
-	}
-	return out
-}
-
-// comString calls a getter at index of obj that returns a string.
-func comString(obj unsafe.Pointer, index int) (string, bool) {
-	var p *uint16
-	if comCall(obj, index, uintptr(unsafe.Pointer(&p))) < 0 || p == nil {
-		return "", false
-	}
-	defer windows.CoTaskMemFree(unsafe.Pointer(p))
-	return windows.UTF16PtrToString(p), true
 }
 
 // putBounds sets a controller's bounds. RECT is passed by value: on amd64
@@ -1211,61 +1102,11 @@ func putBounds(controller unsafe.Pointer, r windows.Rect) {
 	}
 }
 
-func hresultError(hr int32) error {
-	return fmt.Errorf("HRESULT %#08x: %w", uint32(hr), syscall.Errno(uint32(hr)))
-}
-
 // pointerAt is the pointer Windows passes as an integer, such as a
 // message's lParam.
 func pointerAt[T any](p uintptr) *T {
 	return *(**T)(unsafe.Pointer(&p))
 }
-
-var iidICoreWebView2_11 = &windows.GUID{Data1: 0x0be78e56, Data2: 0xc193, Data3: 0x4051, Data4: [8]byte{0xb9, 0x43, 0x23, 0xb4, 0x60, 0xc0, 0x8b, 0xdb}}
-
-var iidICoreWebView2_13 = &windows.GUID{Data1: 0xf75f09a8, Data2: 0x667e, Data3: 0x4983, Data4: [8]byte{0x88, 0xd6, 0xc8, 0x77, 0x3f, 0x31, 0x5e, 0x84}}
-
-// Indexes of the WebView2 methods called by vtable, from WebView2.h. Index
-// 0, 1 and 2 are IUnknown's.
-const (
-	envCreateCoreWebView2Controller = 3 // ICoreWebView2Environment
-
-	controllerPutBounds = 6 // ICoreWebView2Controller
-	controllerClose     = 24
-
-	webviewAddNavigationStarting   = 7 // ICoreWebView2
-	webviewAddNavigationCompleted  = 15
-	webviewAddProcessFailed        = 25
-	webviewReload                  = 31
-	webviewPostWebMessageAsJSON    = 32
-	webviewAddWebMessageReceived   = 34
-	webviewAddNewWindowRequested   = 44
-	webviewAddWebResourceRequested = 55
-
-	webview11AddContextMenuRequested = 100 // ICoreWebView2_11
-	webview13GetProfile              = 105 // ICoreWebView2_13
-
-	profilePutPreferredColorScheme = 9 // ICoreWebView2Profile
-
-	messageArgsGetWebMessageAsJSON = 4 // ICoreWebView2WebMessageReceivedEventArgs
-
-	navigationArgsGetURI    = 3 // ICoreWebView2NavigationStartingEventArgs
-	navigationArgsPutCancel = 8
-
-	newWindowArgsGetURI     = 3 // ICoreWebView2NewWindowRequestedEventArgs
-	newWindowArgsPutHandled = 6
-
-	menuArgsGetMenuItems = 3 // ICoreWebView2ContextMenuRequestedEventArgs
-	menuArgsPutHandled   = 8
-
-	menuItemsGetCount           = 3 // ICoreWebView2ContextMenuItemCollection
-	menuItemsGetValueAtIndex    = 4
-	menuItemsRemoveValueAtIndex = 5
-
-	menuItemGetName       = 3 // ICoreWebView2ContextMenuItem
-	menuItemGetKind       = 8
-	menuItemKindSeparator = 3
-)
 
 // Win32.
 
