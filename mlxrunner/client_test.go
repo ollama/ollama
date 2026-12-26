@@ -1,6 +1,7 @@
 package mlxrunner
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,8 +25,34 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
 	"github.com/ollama/ollama/model/parsers"
+	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
 )
+
+func TestClientCompletionContextError(t *testing.T) {
+	runner := Runner{Model: textOnlyModel{}, Tokenizer: newTestTokenizer(t, nil), contextLength: 4}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req.CompletionRequest); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := runner.Prepare(&req); err != nil {
+			writePrepareError(w, err)
+		}
+	}))
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+	err := client.Completion(t.Context(), llm.CompletionRequest{Prompt: "0123"}, nil)
+	var tooLong errtypes.PromptTooLongError
+	if !errors.As(err, &tooLong) || tooLong.PromptTokens != 4 || tooLong.ContextLength != 4 {
+		t.Fatalf("unexpected context error: %v", err)
+	}
+	var status api.StatusError
+	if !errors.As(err, &status) || status.StatusCode != 400 || status.ErrorMessage != "input length (4 tokens) exceeds the model's maximum context length (4 tokens)" {
+		t.Fatalf("lost native error: %v", err)
+	}
+}
 
 func TestClientCompletionTerminalRecord(t *testing.T) {
 	for _, tc := range []struct {
@@ -100,6 +127,7 @@ func TestClientCloseHelper(t *testing.T) {
 	if len(args) != 1 {
 		return
 	}
+	fmt.Println("ready")
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	if args[0] == "stuck" {
 		// Model a native operation which does not return after shutdown.
@@ -117,6 +145,10 @@ func TestClientClose(t *testing.T) {
 				t.Cleanup(func() { runnerShutdownTimeout = timeout })
 			}
 			cmd := exec.Command(os.Args[0], "-test.run=^TestClientCloseHelper$", "--", mode)
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
 				t.Fatal(err)
@@ -124,6 +156,13 @@ func TestClientClose(t *testing.T) {
 			defer stdin.Close()
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
+			}
+			// Native library initialization can outlast the shutdown timeout
+			// on a busy runner. Start the close test once the helper is ready.
+			if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || line != "ready\n" {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatalf("helper startup: %q, %v", line, err)
 			}
 			c := &Client{cmd: cmd, stdin: stdin, done: make(chan struct{})}
 			go func() { c.doneErr = cmd.Wait(); close(c.done) }()

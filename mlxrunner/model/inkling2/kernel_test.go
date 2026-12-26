@@ -36,11 +36,14 @@ func patternArray(dtype mlx.DType, shape []int, bias, scale float32, stride, mod
 		size *= dim
 	}
 	m := mlx.FromValue(modulus)
-	lattice := mlx.Arange(0, float64(size), 1, mlx.DTypeInt32).Remainder(m).
+	lattice := mlx.Arange(0, float64(min(size, modulus)), 1, mlx.DTypeInt32).
 		Multiply(mlx.FromValue(stride % modulus)).Remainder(m).
 		Subtract(mlx.FromValue(modulus / 2))
-	values := lattice.AsType(mlx.DTypeFloat32).Multiply(mlx.FromValue(scale)).Add(mlx.FromValue(bias))
-	return values.Reshape(shape...).AsType(dtype)
+	values := lattice.AsType(mlx.DTypeFloat32).Multiply(mlx.FromValue(scale)).Add(mlx.FromValue(bias)).AsType(dtype)
+	if size > modulus {
+		values = mlx.Tile(values, []int32{int32((size + modulus - 1) / modulus)}).Slice(mlx.Slice(0, size))
+	}
+	return values.Reshape(shape...)
 }
 
 // requireAbsolute compares two arrays within tol after widening to float32.
@@ -75,28 +78,34 @@ func requireRelative(label string, got, want *mlx.Array, rel float64) error {
 	return requireAbsolute(label, got, want, rel*scale)
 }
 
-// requireExact compares two arrays bit-for-bit after widening to float32. The
-// device counts mismatched bit patterns so large sweeps stay fast under -race;
-// values come back to the host only to report a mismatch.
+func mismatchCount(got, want *mlx.Array) *mlx.Array {
+	got32, want32 := got.AsType(mlx.DTypeFloat32), want.AsType(mlx.DTypeFloat32)
+	return got32.View(mlx.DTypeUint32).BitwiseXor(want32.View(mlx.DTypeUint32)).
+		Reshape(-1).AsType(mlx.DTypeBool).AsType(mlx.DTypeInt32).SumAxis(0, false)
+}
+
+// requireExact compares two arrays bit-for-bit after widening to float32.
 func requireExact(label string, got, want *mlx.Array) error {
 	if got.Size() != want.Size() {
 		return fmt.Errorf("%s length = %d, want %d", label, got.Size(), want.Size())
 	}
-	got32, want32 := got.AsType(mlx.DTypeFloat32), want.AsType(mlx.DTypeFloat32)
-	mismatched := got32.View(mlx.DTypeUint32).BitwiseXor(want32.View(mlx.DTypeUint32)).
-		Reshape(-1).AsType(mlx.DTypeBool).AsType(mlx.DTypeInt32).SumAxis(0, false)
+	mismatched := mismatchCount(got, want)
 	mlx.Eval(mismatched)
 	if mismatched.Int() == 0 {
 		return nil
 	}
-	gotValues := mlx.Contiguous(got32, false).Floats()
-	wantValues := mlx.Contiguous(want32, false).Floats()
+	return firstMismatch(label, got, want)
+}
+
+func firstMismatch(label string, got, want *mlx.Array) error {
+	gotValues := mlx.Contiguous(got.AsType(mlx.DTypeFloat32), false).Floats()
+	wantValues := mlx.Contiguous(want.AsType(mlx.DTypeFloat32), false).Floats()
 	for i := range wantValues {
 		if math.Float32bits(gotValues[i]) != math.Float32bits(wantValues[i]) {
 			return fmt.Errorf("%s[%d] = %v, want %v", label, i, gotValues[i], wantValues[i])
 		}
 	}
-	return nil
+	return fmt.Errorf("%s: device comparison reported a mismatch", label)
 }
 
 func TestRequireRelative(t *testing.T) {

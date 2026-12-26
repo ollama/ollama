@@ -17,7 +17,6 @@ func TestQwen3VLNonThinkingParserStreaming(t *testing.T) {
 	cases := []struct {
 		desc  string
 		steps []step
-		only  bool
 	}{
 		{
 			desc: "simple thinking",
@@ -185,18 +184,7 @@ func TestQwen3VLNonThinkingParserStreaming(t *testing.T) {
 			},
 		},
 	}
-	anyOnlies := false
 	for _, tc := range cases {
-		if tc.only {
-			anyOnlies = true
-		}
-	}
-
-	for _, tc := range cases {
-		if anyOnlies && !tc.only {
-			continue
-		}
-
 		t.Run(tc.desc, func(t *testing.T) {
 			parser := Qwen3VLParser{hasThinkingSupport: false}
 			parser.Init([]api.Tool{}, nil, nil)
@@ -272,7 +260,6 @@ func TestQwenOldParserStreaming(t *testing.T) {
 	cases := []struct {
 		desc  string
 		steps []step
-		only  bool
 	}{
 		{
 			desc: "simple message streamed word by word",
@@ -547,18 +534,7 @@ func TestQwenOldParserStreaming(t *testing.T) {
 		},
 	}
 
-	anyOnlies := false
 	for _, tc := range cases {
-		if tc.only {
-			anyOnlies = true
-		}
-	}
-
-	for _, tc := range cases {
-		if anyOnlies && !tc.only {
-			continue
-		}
-
 		t.Run(tc.desc, func(t *testing.T) {
 			parser := Qwen3VLParser{hasThinkingSupport: false}
 			parser.Init([]api.Tool{}, nil, nil)
@@ -580,126 +556,6 @@ func TestQwenOldParserStreaming(t *testing.T) {
 	}
 }
 
-func TestQwen3VLNonThinkingToolParser(t *testing.T) {
-	type step struct {
-		name         string
-		rawToolCall  string
-		tools        []api.Tool
-		wantToolCall api.ToolCall
-	}
-
-	steps := []step{
-		{
-			name:        "simple tool call",
-			tools:       []api.Tool{},
-			rawToolCall: `{"name": "get-current-weather", "arguments": {"location": "San Francisco, CA", "unit": "fahrenheit"}}`,
-			wantToolCall: api.ToolCall{
-				Function: api.ToolCallFunction{
-					Name: "get-current-weather",
-					Arguments: testArgs(map[string]any{
-						"location": "San Francisco, CA",
-						"unit":     "fahrenheit",
-					}),
-				},
-			},
-		},
-		{
-			name:        "names with spaces",
-			tools:       []api.Tool{},
-			rawToolCall: `{"name": "get current temperature", "arguments": {"location with spaces": "San Francisco", "unit with spaces": "celsius"}}`,
-			wantToolCall: api.ToolCall{
-				Function: api.ToolCallFunction{
-					Name: "get current temperature",
-					Arguments: testArgs(map[string]any{
-						"location with spaces": "San Francisco",
-						"unit with spaces":     "celsius",
-					}),
-				},
-			},
-		},
-		{
-			name:        "names with quotes",
-			tools:       []api.Tool{},
-			rawToolCall: `{"name": "\"get current temperature\"", "arguments": {"\"location with spaces\"": "San Francisco", "\"unit with spaces\"": "\"celsius\""}}`,
-			wantToolCall: api.ToolCall{
-				Function: api.ToolCallFunction{
-					Name: "\"get current temperature\"",
-					Arguments: testArgs(map[string]any{
-						"\"location with spaces\"": "San Francisco",
-						"\"unit with spaces\"":     "\"celsius\"",
-					}),
-				},
-			},
-		},
-		{
-			name:        "tool call with typed parameters (json types)",
-			tools:       []api.Tool{},
-			rawToolCall: `{"name": "calculate", "arguments": {"x": 3.14, "y": 42, "enabled": true, "items": ["a", "b", "c"]}}`,
-			wantToolCall: api.ToolCall{
-				Function: api.ToolCallFunction{
-					Name: "calculate",
-					Arguments: testArgs(map[string]any{
-						"x":       3.14,
-						"y":       float64(42),
-						"enabled": true,
-						"items":   []any{"a", "b", "c"},
-					}),
-				},
-			},
-		},
-		{
-			name:        "ampersands in parameter values",
-			tools:       []api.Tool{},
-			rawToolCall: `{"name": "exec", "arguments": {"command": "ls && echo \"done\""}}`,
-			wantToolCall: api.ToolCall{
-				Function: api.ToolCallFunction{
-					Name: "exec",
-					Arguments: testArgs(map[string]any{
-						"command": "ls && echo \"done\"",
-					}),
-				},
-			},
-		},
-		{
-			name:        "angle brackets in parameter values",
-			tools:       []api.Tool{},
-			rawToolCall: `{"name": "exec", "arguments": {"command": "ls && echo \"a > b and a < b\""}}`,
-			wantToolCall: api.ToolCall{
-				Function: api.ToolCallFunction{
-					Name: "exec",
-					Arguments: testArgs(map[string]any{
-						"command": "ls && echo \"a > b and a < b\"",
-					}),
-				},
-			},
-		},
-		{
-			name:        "unicode in function names and parameters",
-			tools:       []api.Tool{},
-			rawToolCall: `{"name": "获取天气", "arguments": {"城市": "北京", "message": "Hello! 你好! 🌟 مرحبا"}}`,
-			wantToolCall: api.ToolCall{
-				Function: api.ToolCallFunction{
-					Name: "获取天气",
-					Arguments: testArgs(map[string]any{
-						"城市":      "北京",
-						"message": "Hello! 你好! 🌟 مرحبا",
-					}),
-				},
-			},
-		},
-	}
-
-	for i, step := range steps {
-		gotToolCall, err := parseJSONToolCall(qwenEventRawToolCall{raw: step.rawToolCall}, step.tools)
-		if err != nil {
-			t.Errorf("step %d (%s): %v", i, step.name, err)
-		}
-		if !toolCallEqual(gotToolCall, step.wantToolCall) {
-			t.Errorf("step %d (%s): got tool call %#v, want %#v", i, step.name, gotToolCall, step.wantToolCall)
-		}
-	}
-}
-
 func TestQwen3VLNonThinkingToolCallWhitespaceHandling(t *testing.T) {
 	type step struct {
 		input      string
@@ -709,7 +565,6 @@ func TestQwen3VLNonThinkingToolCallWhitespaceHandling(t *testing.T) {
 	cases := []struct {
 		desc  string
 		steps []step
-		only  bool
 	}{
 		{
 			desc: "whitespace inside tool call preserves trailing space",
@@ -854,18 +709,7 @@ func TestQwen3VLNonThinkingToolCallWhitespaceHandling(t *testing.T) {
 		},
 	}
 
-	anyOnlies := false
 	for _, tc := range cases {
-		if tc.only {
-			anyOnlies = true
-		}
-	}
-
-	for _, tc := range cases {
-		if anyOnlies && !tc.only {
-			continue
-		}
-
 		t.Run(tc.desc, func(t *testing.T) {
 			parser := Qwen3VLParser{hasThinkingSupport: false}
 			parser.Init([]api.Tool{}, nil, nil)

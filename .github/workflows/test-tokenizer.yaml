@@ -25,6 +25,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          # Keep this smaller build cache separate from the full Linux race suite.
+          cache-dependency-path: |
+            go.sum
+            mlx/include/mlx/c/*.h
+            .github/workflows/test-tokenizer.yaml
       - name: Cache tokenizer data
         uses: actions/cache@v4
         with:
@@ -35,7 +40,7 @@ jobs:
         run: |
           set -euo pipefail
           go test -race -count=1 -timeout=10m -v ./mlxrunner/tokenizer/... | tee "${RUNNER_TEMP}/tokenizer-test.log"
-          if grep -q -- '--- SKIP' "${RUNNER_TEMP}/tokenizer-test.log"; then
+          if ! grep -q -- '--- PASS: TestTokenizerReference/' "${RUNNER_TEMP}/tokenizer-test.log" || grep -q -- '--- SKIP' "${RUNNER_TEMP}/tokenizer-test.log"; then
             echo "Tokenizer CI must run every case without skips" >&2
             exit 1
           fi

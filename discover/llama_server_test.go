@@ -286,11 +286,10 @@ Available devices:
 		}
 
 		tests := []struct {
-			name     string
-			output   string
-			libDirs  []string
-			want     []wantDevice
-			wantSkip string
+			name    string
+			output  string
+			libDirs []string
+			want    []wantDevice
 		}{
 			{
 				name: "cuda mixed archs filters unsupported device",

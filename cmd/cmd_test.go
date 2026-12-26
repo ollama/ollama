@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2385,7 +2386,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("skips blobs the server already has", func(t *testing.T) {
 		client, bs := newClient(t, digest)
-		if _, err := createBlob(cmd, client, src, digest, p, false); err != nil {
+		if err := createBlob(cmd, client, src, digest, p, false); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 0 {
@@ -2395,7 +2396,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("uploads to a separate store", func(t *testing.T) {
 		client, bs := newClient(t)
-		if _, err := createBlob(cmd, client, src, digest, p, false); err != nil {
+		if err := createBlob(cmd, client, src, digest, p, false); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 1 || !bs.have[digest] {
@@ -2405,7 +2406,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("writes directly to a shared store", func(t *testing.T) {
 		client, bs := newClient(t)
-		if _, err := createBlob(cmd, client, src, digest, p, true); err != nil {
+		if err := createBlob(cmd, client, src, digest, p, true); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 0 {
@@ -2426,7 +2427,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("rejects a file whose digest changed", func(t *testing.T) {
 		client, _ := newClient(t)
-		_, err := createBlob(cmd, client, src, "sha256:"+strings.Repeat("0", 64), p, true)
+		err := createBlob(cmd, client, src, "sha256:"+strings.Repeat("0", 64), p, true)
 		if err == nil || !strings.Contains(err.Error(), "changed during create") {
 			t.Fatalf("error = %v, want digest mismatch", err)
 		}
@@ -3675,6 +3676,54 @@ func TestFormerAgentEntryPointsAreRejected(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "unknown") {
 				t.Fatalf("former agent entry point %q returned %v, want unknown command or flag", args, err)
+			}
+		})
+	}
+}
+
+func TestShowOrPullCloudNamespace(t *testing.T) {
+	for _, experimental := range []bool{false, true} {
+		t.Run(fmt.Sprint(experimental), func(t *testing.T) {
+			var installed atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Model, Name string }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/show":
+					if req.Model == "cloud/writer" && !installed.Load() {
+						http.NotFound(w, r)
+						return
+					}
+					fmt.Fprint(w, `{}`)
+				case "/api/pull":
+					if req.Name != "cloud/writer" && req.Model != "cloud/writer" {
+						t.Errorf("unexpected pull: %+v", req)
+					}
+					installed.Store(true)
+					fmt.Fprintln(w, `{"status":"success"}`)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+			client, err := api.ClientFromEnvironment()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			cmd.Flags().Bool(experimentalChatFlag, experimental, "")
+			_, got, err := showOrPullModel(cmd, client, "cloud/writer", "", false, "run")
+			want := "cloud/writer"
+			if experimental {
+				want = "writer:cloud"
+			}
+			if err != nil || got != want || installed.Load() == experimental {
+				t.Fatalf("resolved %q, pulled %v, err %v", got, installed.Load(), err)
 			}
 		})
 	}
