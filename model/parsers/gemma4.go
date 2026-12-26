@@ -60,6 +60,10 @@ func (p *Gemma4Parser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *Gemma4Parser) ToolCallOpen() []string {
+	return []string{gemma4ToolCallOpenTag}
+}
+
 func (p *Gemma4Parser) PreservedTokens() []string {
 	return []string{
 		gemma4ThinkingOpenTag,

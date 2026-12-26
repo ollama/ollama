@@ -56,6 +56,10 @@ func (p *GlimmerParser) HasToolSupport() bool     { return true }
 func (p *GlimmerParser) HasThinkingSupport() bool { return true }
 func (p *GlimmerParser) CutOff()                  { p.cutOff = true }
 
+func (p *GlimmerParser) ToolCallOpen() []string {
+	return []string{glimmerATEMCallsOpen}
+}
+
 func (p *GlimmerParser) PreservedTokens() []string {
 	return []string{glimmerStartTag, glimmerMessageTag, glimmerEndMessageTag, glimmerEndTurnTag}
 }

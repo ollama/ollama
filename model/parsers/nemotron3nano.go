@@ -39,6 +39,10 @@ func (p *Nemotron3NanoParser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *Nemotron3NanoParser) ToolCallOpen() []string {
+	return []string{nemotronToolCallOpen}
+}
+
 func (p *Nemotron3NanoParser) PreservedTokens() []string {
 	return []string{
 		nemotronThinkOpen,

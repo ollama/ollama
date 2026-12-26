@@ -95,6 +95,10 @@ func (p *inkling2Parser) ThinkingClose() []string {
 	return []string{inklingModel + inklingText}
 }
 
+func (*inkling2Parser) ToolCallOpen() []string {
+	return nil
+}
+
 // StructuredOutputFrames aligns the stream parser and the grammar with the
 // last frame in the rendered prompt. A custom template can open either frame.
 func (p *inkling2Parser) StructuredOutputFrames(prompt string) *model.StructuredOutputFrames {

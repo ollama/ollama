@@ -57,6 +57,10 @@ func (p *LagunaParser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *LagunaParser) ToolCallOpen() []string {
+	return []string{lagunaToolCallOpenTag}
+}
+
 func (p *LagunaParser) PreservedTokens() []string {
 	return []string{
 		lagunaThinkingOpenTag,
