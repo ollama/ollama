@@ -105,6 +105,13 @@ func inHome(dir string) bool {
 	return errA == nil && errB == nil && os.SameFile(a, b)
 }
 
+func homePlace(dir string) string {
+	if inHome(dir) {
+		return "your home folder"
+	}
+	return "a folder above your home folder"
+}
+
 func hasAudio(prompt string) bool {
 	for _, name := range extractFileNames(prompt) {
 		path := normalizeFilePath(name)
@@ -182,16 +189,17 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		return err
 	}
 	terminal := isInteractiveTerminal() && term.IsTerminal(int(os.Stderr.Fd()))
-	t := &taskSession{client: client, dir: dir, opts: opts, history: !envconfig.NoHistory(), homePending: inHome(dir) && mode != "full"}
+	holdsHome, _ := tools.ContainsHome(dir)
+	t := &taskSession{client: client, dir: dir, opts: opts, history: !envconfig.NoHistory(), homePending: holdsHome && mode != "full"}
 	defer t.outputs.Close()
 	t.setMode(mode)
 	t.verbose, _ = cmd.Flags().GetBool("verbose")
 	t.autoVerify, _ = cmd.Flags().GetBool("x-auto-verify")
 	if t.homePending && agent.SupportsTasks(info.Capabilities) && opts.Format == "" {
 		if !terminal || opts.Prompt != "" {
-			return errors.New("you're in your home folder; run from a project folder to use tools")
+			return fmt.Errorf("you're in %s; run from a project folder to use tools", homePlace(dir))
 		}
-		ok, err := tui.RunConfirm(fmt.Sprintf("You're in your home folder, so %s could read any of your files.\nWork here anyway?", tui.TerminalText(opts.Model)))
+		ok, err := tui.RunConfirm(fmt.Sprintf("You're in %s, so %s could read any of your files.\nWork here anyway?", homePlace(dir), tui.TerminalText(opts.Model)))
 		if errors.Is(err, tui.ErrCancelled) || err == nil && !ok {
 			return nil
 		}
@@ -712,7 +720,7 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 			return errors.New("confirm home folder access in a terminal")
 		}
 		req := agent.ApprovalRequest{WorkingDir: t.dir}
-		req.AddToolCall("", "Work in your home folder? The model could read your files.", "", map[string]any{"path": t.dir})
+		req.AddToolCall("", "Work in "+homePlace(t.dir)+"? The model could read your files.", "", map[string]any{"path": t.dir})
 		a, err := human.PromptApproval(ctx, req)
 		if err != nil {
 			return err

@@ -256,7 +256,7 @@ func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
 	}
 	defer root.Close()
 	full := filepath.Join(root.Name(), rel)
-	if mayContainHome(root.Name()) || sensitivePath(full) || autorunPath(full) {
+	if holdsHome, err := ContainsHome(root.Name()); err != nil || holdsHome || sensitivePath(full) || autorunPath(full) {
 		return false
 	}
 
@@ -283,25 +283,26 @@ func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
 	return true
 }
 
-func mayContainHome(dir string) bool {
+// ContainsHome reports whether dir is the home folder or a folder above it.
+func ContainsHome(dir string) (bool, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return true
+		return false, err
 	}
 	info, err := os.Stat(dir)
 	if err != nil {
-		return true
+		return false, err
 	}
 	if home, err = canonicalPath(home); err != nil {
-		return true
+		return false, err
 	}
 	for {
 		if parent, err := os.Stat(home); err == nil && os.SameFile(info, parent) {
-			return true
+			return true, nil
 		}
 		next := filepath.Dir(home)
 		if next == home {
-			return false
+			return false, nil
 		}
 		home = next
 	}

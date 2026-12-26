@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -201,6 +202,23 @@ func TestHeadlessRunOutput(t *testing.T) {
 		}
 		if err := RunHandler(cmd, cmd.Flags().Args()); err == nil || !strings.Contains(err.Error(), "enable tools") {
 			t.Fatalf("one-shot verification changed permissions: %v", err)
+		}
+	})
+	t.Run("home folder", func(t *testing.T) {
+		for home, want := range map[string]string{dir: "in your home folder", filepath.Join(dir, "users", "me"): "in a folder above your home folder"} {
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			cmd, _, err := NewCLI().Find([]string{"run"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd.SetContext(t.Context())
+			if err := cmd.ParseFlags([]string{"writer", "-x", "--permission-mode", "ask", "hello"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := RunHandler(cmd, cmd.Flags().Args()); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("home %s: got %v, want %q", home, err, want)
+			}
 		}
 	})
 	t.Run("save", func(t *testing.T) {

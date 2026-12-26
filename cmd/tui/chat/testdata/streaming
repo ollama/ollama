@@ -674,6 +674,8 @@ def run(server, root, binary, screens, compaction_only):
         tm("new-window", "-c", str(home), shlex.join(
             [*agent_run, "writer", "--permission-mode", "ask", "Run the check once"]) + "; read hold")
         screen("42-single-home", "run from a project folder", editor=False, absent=("Work here anyway?",))
+        tm("new-window", "-c", str(root), shlex.join([*agent_run, "writer", "--permission-mode", "ask"]) + "; read hold")
+        screen("42-above-home", "a folder above your home folder", "Work here anyway?", editor=False)
         assert server.tags_requests == 1, "single-prompt run fetched the picker inventory"
         # An explicit cloud name already fetched the installed list at startup.
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL]))
