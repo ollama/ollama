@@ -35,6 +35,7 @@ type nativeProbeDevice struct {
 	IntegratedKnown     bool   `json:"integrated_known"`
 	TotalMemory         uint64 `json:"total_memory,omitempty"`
 	FreeMemory          uint64 `json:"free_memory,omitempty"`
+	DedicatedMemory     uint64 `json:"dedicated_memory,omitempty"`
 	ComputeMajor        int    `json:"compute_major,omitempty"`
 	ComputeMinor        int    `json:"compute_minor,omitempty"`
 	CUDADriverMajor     int    `json:"cuda_driver_major,omitempty"`
@@ -189,6 +190,9 @@ func mergeNativeProbeDevice(dst *nativeProbeDevice, src nativeProbeDevice) {
 	}
 	if dst.FreeMemory == 0 {
 		dst.FreeMemory = src.FreeMemory
+	}
+	if dst.DedicatedMemory == 0 {
+		dst.DedicatedMemory = src.DedicatedMemory
 	}
 	if dst.ComputeMajor == 0 && src.ComputeMajor != 0 {
 		dst.ComputeMajor = src.ComputeMajor
