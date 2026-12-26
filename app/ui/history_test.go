@@ -156,6 +156,56 @@ func TestHistoryReadsOldChats(t *testing.T) {
 	}
 }
 
+// TestHistoryReadsBrowsing checks what gpt-oss did on the web in a chat the
+// Ollama app kept: each call is this app's own, with what it gave, and what
+// the reply cites is a link.
+func TestHistoryReadsBrowsing(t *testing.T) {
+	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer st.Close()
+	calls := func(name string, args ...string) store.Message {
+		m := store.Message{Role: "assistant", Model: "gpt-oss:20b"}
+		for _, a := range args {
+			m.ToolCalls = append(m.ToolCalls, store.ToolCall{Type: "function", Function: store.ToolFunction{Name: name, Arguments: a}})
+		}
+		return m
+	}
+	null := json.RawMessage("null")
+	gave := func(text string) store.Message { return store.Message{Role: "tool", Content: text, ToolResult: &null} }
+	const state = `{"page_stack": ["search_results_a", "https://a.com/1_(x)", "find_results_b"], "url_to_page": {
+		"search_results_a": {"title": "a", "links": {"0": "https://a.com/1_(x)", "1": "https://b.com"}},
+		"https://a.com/1_(x)": {"title": "One (1)"}}}`
+	if err := st.SetChat(store.Chat{ID: "old", CreatedAt: time.Now(), BrowserState: json.RawMessage(state), Messages: []store.Message{
+		{Role: "user", Content: "look"},
+		calls("browser.search", `{"query":"a"}`, `{"query":"none"}`), gave("[0] a(search_results_a)"), gave("nothing"),
+		calls("browser.open", `{"id":0}`), gave("[1] One (1)(https://a.com/1_(x))\n**viewing**"),
+		calls("browser.find", `{"cursor":1,"pattern":"b"}`), gave("[2] b"),
+		calls("browser.open", `{"id":9}`),
+		{Role: "tool", Content: "Error: no such link"},
+		{Role: "assistant", Content: "So it is 【1†L1】【1†L2-L3】【2†L1】, I think【0†a】."},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	_, blocks, _, _, err := newHistory(st).read("old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, b := range blocks[1 : len(blocks)-1] {
+		url, _ := b.Args["url"].(string)
+		got = append(got, strings.Join([]string{b.Name, b.State, url, b.Output, b.Text}, "|"))
+	}
+	if want := []string{
+		"web_search|done||1. One (1)\n   URL: https://a.com/1_(x)\n2. https://b.com\n   URL: https://b.com\n|",
+		"web_search|done||nothing|",
+		"web_fetch|done|https://a.com/1_(x)|Title: One (1)\n\n**viewing**|",
+		"web_fetch|done|https://a.com/1_(x)|[2] b|",
+		"web_fetch|failed||Error: no such link|",
+		`||||So it is [[1]](<https://a.com/1_(x)>), I think.`,
+	}; !slices.Equal(got, want) {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
+
 // TestHistoryNamesOldChats checks a chat that was kept without a name has the
 // same one in the list and once it's open: its first message.
 func TestHistoryNamesOldChats(t *testing.T) {

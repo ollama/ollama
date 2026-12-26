@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -157,7 +159,7 @@ func (h *history) read(id string) (chat, []Block, []api.Message, []store.Change,
 			info.Status = "cut"
 		}
 	}
-	return info, toBlocks(c.Messages), earlier(c.Messages), changes, nil
+	return info, toBlocks(c.Messages, visited(c)), earlier(c.Messages), changes, nil
 }
 
 // remove deletes a kept chat.
@@ -232,7 +234,7 @@ func toChat(c chat, blocks []Block) store.Chat {
 // toBlocks turns a chat's messages back into blocks: the ones this app
 // keeps, and the ones the Ollama app kept before it, whose turns get the
 // end block it didn't keep.
-func toBlocks(messages []store.Message) []Block {
+func toBlocks(messages []store.Message, web pages) []Block {
 	var blocks []Block
 	add := func(b Block, at time.Time) {
 		if !at.IsZero() {
@@ -282,7 +284,7 @@ func toBlocks(messages []store.Message) []Block {
 				}
 			}
 			if m.Content != "" {
-				add(Block{Kind: "text", Text: m.Content, Model: m.Model}, at)
+				add(Block{Kind: "text", Text: web.link(m.Content), Model: m.Model}, at)
 			}
 			if len(m.ToolCalls) > 0 {
 				calls = nil
@@ -318,6 +320,7 @@ func toBlocks(messages []store.Message) []Block {
 				b.State = "failed"
 			}
 			b.Output = clip(output)
+			web.name(b)
 		case "error":
 			b := Block{Kind: "error", Text: m.Content}
 			if m.ToolResult != nil {
@@ -348,6 +351,89 @@ func toBlocks(messages []store.Message) []Block {
 	}
 	end()
 	return blocks
+}
+
+// pages are what gpt-oss had open on the web in a chat the Ollama app kept,
+// which had browser tools for it alone. Its calls and citations number them.
+type pages struct {
+	Stack []string `json:"page_stack"`
+	ByURL map[string]struct {
+		Title string         `json:"title"`
+		Links map[int]string `json:"links"`
+	} `json:"url_to_page"`
+}
+
+// visited reads the pages from the chat, or from its last call that has them,
+// where the app kept them at first.
+func visited(c *store.Chat) (p pages) {
+	if json.Unmarshal(c.BrowserState, &p) == nil && len(p.Stack) > 0 {
+		return p
+	}
+	for _, m := range slices.Backward(c.Messages) {
+		if m.Role == "tool" && m.ToolResult != nil && json.Unmarshal(*m.ToolResult, &p) == nil && len(p.Stack) > 0 {
+			return p
+		}
+	}
+	return pages{}
+}
+
+// url is the address of a page by its number, if it's one on the web.
+func (p pages) url(n int) string {
+	if n >= 0 && n < len(p.Stack) && strings.HasPrefix(p.Stack[n], "http") {
+		return p.Stack[n]
+	}
+	return ""
+}
+
+// citations are where gpt-oss cites pages, as in 【1†L2-L4】【3†L1】.
+var (
+	citations = regexp.MustCompile(` ?(?:【\d+†[^】]*】)+`)
+	citation  = regexp.MustCompile(`【(\d+)†`)
+)
+
+// link is a reply with its citations as links. One of something that isn't on
+// the web, such as a search's results, is left out.
+func (p pages) link(text string) string {
+	return citations.ReplaceAllStringFunc(text, func(run string) string {
+		var links, last string
+		for _, m := range citation.FindAllStringSubmatch(run, -1) {
+			n, _ := strconv.Atoi(m[1])
+			if u := p.url(n); u != "" && u != last {
+				links += fmt.Sprintf(" [[%d]](<%s>)", n, u)
+				last = u
+			}
+		}
+		return links
+	})
+}
+
+// opened is how the result of opening a page starts: its number, title and
+// address.
+var opened = regexp.MustCompile(`^\[\d+\] (.*?)\((https?://.*)\)\n`)
+
+// name has a call of one of the browser tools as the one this app has for it:
+// a search, or reading a page.
+func (p pages) name(b *Block) {
+	switch b.Name {
+	case "browser.search":
+		b.Name = "web_search"
+		query, _ := b.Args["query"].(string)
+		links := p.ByURL["search_results_"+query].Links
+		var found strings.Builder
+		for i := range len(links) {
+			fmt.Fprintf(&found, "%d. %s\n   URL: %s\n", i+1, cmp.Or(p.ByURL[links[i]].Title, links[i]), links[i])
+		}
+		b.Output = cmp.Or(found.String(), b.Output)
+	case "browser.open":
+		b.Name = "web_fetch"
+		if m := opened.FindStringSubmatch(b.Output); m != nil {
+			b.Args, b.Output = map[string]any{"url": m[2]}, "Title: "+m[1]+"\n\n"+b.Output[len(m[0]):]
+		}
+	case "browser.find":
+		b.Name = "web_fetch"
+		n, _ := b.Args["cursor"].(float64)
+		b.Args = map[string]any{"url": p.url(int(n))}
+	}
 }
 
 // leftOff is how a step that was kept ended. One that still ran, or waited for

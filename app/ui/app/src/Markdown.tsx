@@ -114,6 +114,8 @@ export const Markdown = memo(function Markdown({
   text: string;
   live?: boolean;
 }) {
+  // gpt-oss numbers the pages it cites, as 【1†L2-L4】, which says nothing here.
+  text = text.replace(/ ?【\d+†[^】]*(】|$)/g, "");
   const [shown, moving] = useSteady(text, live);
   return (
     <div className="md">

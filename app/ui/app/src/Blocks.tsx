@@ -1534,6 +1534,7 @@ function sources(b: Block): Page[] | undefined {
       return pages.map((p) => ({ title: p.title || p.url, url: p.url }));
     }
     case "web_fetch": {
+      if (!arg(b, "url")) return;
       const kept = new RegExp(`"title":${json}`).exec(out)?.[1];
       const title = /^Title: (.*)/.exec(out)?.[1] || (kept && str(kept));
       return [{ title: title || site(b), url: arg(b, "url") }];
