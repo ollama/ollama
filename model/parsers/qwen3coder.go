@@ -19,8 +19,9 @@ import (
 type qwenParserState int
 
 const (
-	toolOpenTag  = "<tool_call>"
-	toolCloseTag = "</tool_call>"
+	toolOpenTag        = "<tool_call>"
+	toolCloseTag       = "</tool_call>"
+	functionOpenPrefix = "<function="
 )
 
 const (
@@ -35,6 +36,9 @@ type Qwen3CoderParser struct {
 	callIndex int
 	// callSpace is the whitespace trimmed before the call being collected.
 	callSpace string
+	// implicitCall is set when the call being collected started at a
+	// `<function=NAME>` tag without a preceding `<tool_call>` tag.
+	implicitCall bool
 }
 
 func (p *Qwen3CoderParser) HasToolSupport() bool {
@@ -73,10 +77,20 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 				events = append(events, qwenEventContent{content: p.acc.String()})
 			}
 		case qwenParserState_CollectingToolContent:
-			events = append(events, qwenEventContent{content: toolOpenTag + p.acc.String()})
+			if p.implicitCall {
+				// An implicit call has no <tool_call> opener to collect; at end
+				// of output the buffered function markup is the raw call itself.
+				events = append(events, qwenEventRawToolCall{
+					raw:         p.acc.String(),
+					spaceBefore: p.callSpace,
+				})
+			} else {
+				events = append(events, qwenEventContent{content: toolOpenTag + p.acc.String()})
+			}
 		}
 		p.acc.Reset()
 		p.state = qwenParserState_LookingForToolStart
+		p.implicitCall = false
 	}
 
 	var toolCalls []api.ToolCall
@@ -164,50 +178,45 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 
 	switch p.state {
 	case qwenParserState_LookingForToolStart:
-		if strings.Contains(p.acc.String(), toolOpenTag) {
-			// we found a full tool open tag, so we can emit the content before the
-			// tag, being sure to trim any trailing whitespace
-			split := strings.SplitN(p.acc.String(), toolOpenTag, 2)
-			before := split[0]
-			before = strings.TrimRightFunc(before, unicode.IsSpace)
-			p.callSpace = split[0][len(before):]
-			if len(before) > 0 {
-				events = append(events, qwenEventContent{content: before})
+		acc := p.acc.String()
+		if idx, explicit := p.findToolCallStart(acc); idx >= 0 {
+			// We found a tool call opener: emit any content before it, being
+			// sure to trim trailing whitespace into callSpace.
+			before := acc[:idx]
+			trimmed := strings.TrimRightFunc(before, unicode.IsSpace)
+			p.callSpace = before[len(trimmed):]
+			if len(trimmed) > 0 {
+				events = append(events, qwenEventContent{content: trimmed})
 			}
-			after := split[1]
 			p.acc.Reset()
-			p.acc.WriteString(after)
+			if explicit {
+				p.acc.WriteString(acc[idx+len(toolOpenTag):])
+				p.implicitCall = false
+			} else {
+				// Keep the <function=NAME> tag as the start of the raw call.
+				p.acc.WriteString(acc[idx:])
+				p.implicitCall = true
+			}
 			p.state = qwenParserState_CollectingToolContent
 			return events, true
-		} else if overlap := overlap(p.acc.String(), toolOpenTag); overlap > 0 {
-			// we found a partial tool open tag, so we can emit the unambiguous part,
-			// which is the (trailing-whitespace trimmed) content before the partial
-			// tool open tag
-			beforePartialTag := p.acc.String()[:len(p.acc.String())-overlap]
-			trailingWhitespaceLen := trailingWhitespaceLen(beforePartialTag)
-			ambiguousStart := len(beforePartialTag) - trailingWhitespaceLen
-			unambiguous := p.acc.String()[:ambiguousStart]
-			ambiguous := p.acc.String()[ambiguousStart:]
-			p.acc.Reset()
-			p.acc.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventContent{content: unambiguous})
-			}
-			return events, false
-		} else {
-			// we found content that is entirely not a tool call. We should withhold
-			// any trailing whitespace in case this is the end of the content
-			whitespaceLen := trailingWhitespaceLen(p.acc.String())
-			ambiguousStart := len(p.acc.String()) - whitespaceLen
-			unambiguous := p.acc.String()[:ambiguousStart]
-			ambiguous := p.acc.String()[ambiguousStart:]
-			p.acc.Reset()
-			p.acc.WriteString(ambiguous)
-			if len(unambiguous) > 0 {
-				events = append(events, qwenEventContent{content: unambiguous})
-			}
-			return events, false
 		}
+
+		// We found no complete opener. Withhold any buffered suffix that could
+		// still become one, plus the whitespace that would be trimmed before it,
+		// and emit everything before that.
+		ambiguousStart := p.pendingToolStart(acc)
+		if ambiguousStart < 0 {
+			ambiguousStart = len(acc)
+		}
+		ambiguousStart -= trailingWhitespaceLen(acc[:ambiguousStart])
+		unambiguous := acc[:ambiguousStart]
+		ambiguous := acc[ambiguousStart:]
+		p.acc.Reset()
+		p.acc.WriteString(ambiguous)
+		if len(unambiguous) > 0 {
+			events = append(events, qwenEventContent{content: unambiguous})
+		}
+		return events, false
 	case qwenParserState_CollectingToolContent:
 		if strings.Contains(p.acc.String(), toolCloseTag) {
 			split := strings.SplitN(p.acc.String(), toolCloseTag, 2)
@@ -225,6 +234,7 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 				spaceAfter:  split[1][:len(split[1])-len(after)],
 			})
 			p.state = qwenParserState_LookingForToolStart
+			p.implicitCall = false
 			return events, true
 		} else {
 			// note that we don't need to check the overlap here because we only plan
@@ -236,6 +246,106 @@ func eat(p *Qwen3CoderParser) ([]qwenEvent, bool) {
 	default:
 		panic("unreachable")
 	}
+}
+
+// hasTool reports whether name is one of the tools registered for the request.
+func (p *Qwen3CoderParser) hasTool(name string) bool {
+	for _, t := range p.tools {
+		if t.Function.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// hasToolNamePrefix reports whether any registered tool name starts with prefix.
+// It is used to decide whether a partial <function=...> tag might still become
+// a call to one of the request's tools.
+func (p *Qwen3CoderParser) hasToolNamePrefix(prefix string) bool {
+	for _, t := range p.tools {
+		if strings.HasPrefix(t.Function.Name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// findToolCallStart returns the index of the earliest complete tool call opener
+// in s. An opener is either the explicit <tool_call> tag or, when tools are
+// registered, a <function=NAME> tag naming one of those tools (the opening
+// <tool_call> tag is sometimes omitted by the model). explicit reports which
+// form was found.
+func (p *Qwen3CoderParser) findToolCallStart(s string) (idx int, explicit bool) {
+	nextGT := -1
+	for i := 0; i < len(s); {
+		rel := strings.IndexByte(s[i:], '<')
+		if rel < 0 {
+			break
+		}
+		i += rel
+		rest := s[i:]
+
+		if strings.HasPrefix(rest, toolOpenTag) {
+			return i, true
+		}
+
+		if len(p.tools) > 0 && strings.HasPrefix(rest, functionOpenPrefix) {
+			nameStart := i + len(functionOpenPrefix)
+			if nextGT < nameStart {
+				relGT := strings.IndexByte(s[nameStart:], '>')
+				if relGT < 0 {
+					// No closing '>' remains, so no opener can complete.
+					break
+				}
+				nextGT = nameStart + relGT
+			}
+			if p.hasTool(s[nameStart:nextGT]) {
+				return i, false
+			}
+		}
+		i++
+	}
+	return -1, false
+}
+
+// pendingToolStart returns the index of a buffered suffix that could still
+// become a tool call opener as more input arrives, or -1 if the buffer does not
+// end in a possible opener.
+func (p *Qwen3CoderParser) pendingToolStart(s string) int {
+	pending := -1
+
+	if len(p.tools) > 0 {
+		for i := 0; i < len(s); {
+			rel := strings.IndexByte(s[i:], '<')
+			if rel < 0 {
+				break
+			}
+			i += rel
+			rest := s[i:]
+
+			if strings.HasPrefix(functionOpenPrefix, rest) {
+				// s ends in a partial literal prefix of "<function=".
+				pending = i
+				break
+			}
+			if strings.HasPrefix(rest, functionOpenPrefix) {
+				name := rest[len(functionOpenPrefix):]
+				if !strings.ContainsRune(name, '>') && p.hasToolNamePrefix(name) {
+					pending = i
+					break
+				}
+			}
+			i++
+		}
+	}
+
+	if overlapLen := overlap(s, toolOpenTag); overlapLen > 0 {
+		explicitStart := len(s) - overlapLen
+		if pending < 0 || explicitStart < pending {
+			pending = explicitStart
+		}
+	}
+	return pending
 }
 
 type XMLFunctionCall struct {
