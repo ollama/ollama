@@ -1297,9 +1297,13 @@ func TestLlamaServerWaitUntilRunningExtendsTimeoutOnOutputActivity(t *testing.T)
 }
 
 func TestLlamaServerCompletionRequestFormat(t *testing.T) {
+	const grammarError = "Failed to initialize samplers: failed to parse grammar"
 	tests := []struct {
 		name           string
 		format         string
+		toolGrammar    string
+		rejectFirst    string
+		wantAttempts   int
 		wantGrammar    bool
 		wantJsonSchema bool
 		wantErr        bool
@@ -1330,30 +1334,72 @@ func TestLlamaServerCompletionRequestFormat(t *testing.T) {
 			format:  `"xml"`,
 			wantErr: true,
 		},
+		{
+			name:        "automatic tool grammar",
+			toolGrammar: `root ::= "ok"`,
+			wantGrammar: true,
+		},
+		{
+			name:         "rejected tool grammar",
+			toolGrammar:  "bad grammar",
+			rejectFirst:  grammarError,
+			wantAttempts: 2,
+		},
+		{
+			name:         "rejected explicit format",
+			format:       `"json"`,
+			toolGrammar:  "unused",
+			rejectFirst:  grammarError,
+			wantAttempts: 1,
+			wantErr:      true,
+		},
+		{
+			name:         "unrelated request error",
+			toolGrammar:  `root ::= "ok"`,
+			rejectFirst:  "invalid prompt",
+			wantAttempts: 1,
+			wantErr:      true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var capturedReq llamaServerCompletionRequest
+			var attempts int
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/health" {
 					fmt.Fprint(w, `{"status":"ok"}`)
 					return
 				}
-				json.NewDecoder(r.Body).Decode(&capturedReq)
+				attempts++
+				capturedReq = llamaServerCompletionRequest{}
+				if err := json.NewDecoder(r.Body).Decode(&capturedReq); err != nil {
+					t.Error(err)
+				}
+				if capturedReq.Prompt != "test" {
+					t.Errorf("attempt %d changed the prompt to %v", attempts, capturedReq.Prompt)
+				}
+				if attempts == 1 && tt.rejectFirst != "" {
+					want := tt.toolGrammar
+					if tt.format == `"json"` {
+						want = grammarJSON
+					}
+					if capturedReq.Grammar != want {
+						t.Errorf("first grammar = %q, want %q", capturedReq.Grammar, want)
+					}
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprintf(w, `{"error":{"message":%q}}`, tt.rejectFirst)
+					return
+				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprintln(w, `data: {"content":"ok","stop":true,"timings":{"prompt_n":1,"prompt_ms":1,"predicted_n":1,"predicted_ms":1}}`)
 			}))
 			defer srv.Close()
 
-			parts := strings.Split(srv.URL, ":")
-			var portInt int
-			fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
-
 			runner := &llamaServerRunner{
-				port:    portInt,
-				cmd:     fakeRunningCmd(),
+				port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+				cmd:     &exec.Cmd{},
 				sem:     semaphore.NewWeighted(1),
 				options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 			}
@@ -1361,14 +1407,26 @@ func TestLlamaServerCompletionRequestFormat(t *testing.T) {
 			opts := api.DefaultOptions()
 			req := CompletionRequest{
 				Prompt:  "test",
+				Grammar: tt.toolGrammar,
 				Options: &opts,
 			}
 			if tt.format != "" {
 				req.Format = json.RawMessage(tt.format)
 			}
 
-			err := runner.Completion(t.Context(), req, func(cr CompletionResponse) {})
+			var done int
+			err := runner.Completion(t.Context(), req, func(cr CompletionResponse) {
+				if cr.Done {
+					done++
+				}
+			})
 
+			if tt.wantAttempts != 0 && attempts != tt.wantAttempts {
+				t.Fatalf("got %d attempts, want %d", attempts, tt.wantAttempts)
+			}
+			if (tt.wantErr && done != 0) || (!tt.wantErr && done != 1) {
+				t.Errorf("got %d completed responses, want error = %v", done, tt.wantErr)
+			}
 			if tt.wantErr {
 				if err == nil {
 					t.Fatal("expected error, got nil")

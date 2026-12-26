@@ -4,8 +4,35 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/model/parsers"
 )
+
+func TestGemma4ToolCallGrammar(t *testing.T) {
+	p := parsers.ParserForName("gemma4")
+	think := &api.ThinkValue{Value: true}
+	last := &api.Message{Role: "tool", Content: "ok"}
+	const prompt = "<tool_response|><|channel>thought\n"
+	p.Init(nil, last, think)
+	if g, prefix := grammarForCompletion(p, nil, prompt, true); g != "" || prefix != "" {
+		t.Fatal("got a grammar without tools")
+	}
+
+	p.Init(api.Tools{{Type: "function", Function: api.ToolFunction{Name: "next"}}}, last, think)
+	if g, prefix := grammarForCompletion(p, []byte(`"json"`), prompt, true); g != "" || prefix != "" {
+		t.Fatal("tool grammar overrides an explicit format")
+	}
+	// Truncation dropped the assistant turn that the tool result belonged to.
+	// The rendered prompt starts a new turn without an open thought.
+	if g, prefix := grammarForCompletion(p, nil, "<|turn>model\n", true); g == "" || prefix != "" {
+		t.Fatal("expected a tool grammar without a prefix after truncation")
+	}
+	text, thought, calls, err := p.Add("<|tool_call>call:next{}<tool_call|>", true)
+	if err != nil || text != "" || thought != "" || len(calls) != 1 || calls[0].Function.Name != "next" {
+		t.Fatalf("text %q, thought %q, calls %v, error %v", text, thought, calls, err)
+	}
+}
 
 func TestResolveGemma4Renderer(t *testing.T) {
 	tests := []struct {
