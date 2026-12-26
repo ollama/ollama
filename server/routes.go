@@ -3761,6 +3761,7 @@ func chatMessagesForRequest(m *Model, requestMessages []api.Message) []api.Messa
 
 	// Loaded runners retain m, so request messages must not share its backing slice.
 	msgs := append(slices.Clone(m.Messages), requestMessages...)
+	sortParallelToolResults(msgs)
 	if m.Config.Renderer == "inkling2" || m.Config.Renderer == "nemochonk" {
 		// Inkling2's serving protocol and Mistral's v15 format map developer
 		// instructions to system messages.
