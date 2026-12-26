@@ -525,6 +525,9 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	}
 	params = appendLlamaServerLogArgs(params)
 	params = appendJinjaArgs(params, launch.config)
+	if dir := launch.config.PrefillCacheDir; dir != "" {
+		params = append(params, "--cache-disk", dir, "--cache-disk-max-size", "8192")
+	}
 
 	params = appendMMProjArgs(params, launch)
 	params = appendDraftArgs(params, launch.draftType, launch.config.DraftModelPath, launch.opts)
@@ -1095,6 +1098,18 @@ func NewLlamaServerRunner(
 		return nil, err
 	}
 	config.DraftModelPath = splitModel.draftModelPath
+
+	// llama-server keys the cache by path, and split GGUF aliases change on each load.
+	if isEmbedding || decisionType != "" || len(splitModel.dirs) > 0 {
+		config.PrefillCacheDir = ""
+	}
+	if dir := config.PrefillCacheDir; dir != "" {
+		// llama-server rejects a missing cache directory at startup.
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			slog.Warn("prefill cache directory unavailable", "path", dir)
+			config.PrefillCacheDir = ""
+		}
+	}
 
 	gpuLibs := ml.LibraryPaths(gpus)
 	mediaMarker := newLlamaServerMediaMarker()
@@ -2974,14 +2989,32 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
 	return result.Content, nil
 }
 
+// ShutdownForReload lets llama-server flush idle slots before Close kills the process.
+func (s *llamaServerRunner) ShutdownForReload(ctx context.Context) {
+	if s.launch.config.PrefillCacheDir == "" || ctx.Err() != nil {
+		return
+	}
+	if err := s.cmd.Process.Signal(os.Interrupt); err != nil {
+		return
+	}
+	select {
+	case <-s.done:
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+		slog.Warn("timed out waiting for llama-server to flush prompt cache", "pid", s.Pid())
+	}
+}
+
 func (s *llamaServerRunner) Close() error {
 	return errors.Join(s.stopProcess(), s.removeSplitDirs())
 }
 
 func (s *llamaServerRunner) stopProcess() error {
 	if s.cmd != nil && s.cmd.Process != nil {
-		if s.cmd.ProcessState != nil {
+		select {
+		case <-s.done:
 			return nil
+		default:
 		}
 		slog.Debug("stopping llama-server", "pid", s.Pid())
 		if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {

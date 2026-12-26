@@ -84,6 +84,7 @@ type LlamaServerConfig struct {
 	ManifestDigest       string
 	DraftModelPath       string
 	DraftModelShardPaths []string
+	PrefillCacheDir      string
 }
 
 // IsLlamaCPP reports whether the server is backed by the llama.cpp

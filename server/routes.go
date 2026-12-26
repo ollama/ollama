@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -2587,6 +2588,19 @@ func Serve(ln net.Listener) error {
 	ctx, done := context.WithCancel(context.Background())
 	schedCtx, schedDone := context.WithCancel(ctx)
 	sched := InitScheduler(schedCtx)
+	if runtime.GOOS == "linux" && envconfig.PrefillCache() {
+		dir, err := os.MkdirTemp("", "ollama-prefill-cache-")
+		if err != nil {
+			slog.Warn("prefill cache disabled", "error", err)
+		} else {
+			sched.prefillCacheDir = dir
+			defer func() {
+				if err := os.RemoveAll(dir); err != nil {
+					slog.Warn("failed to remove prefill cache", "path", dir, "error", err)
+				}
+			}()
+		}
+	}
 	s.sched = sched
 	s.modelCaches.Start(ctx)
 
