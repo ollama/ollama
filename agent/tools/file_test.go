@@ -649,7 +649,7 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 	}
 
 	protected := []string{
-		outside, "../other", ".git/hooks/pre-commit", "new/.ollama/config", "new/credentials.json", "agents.md",
+		outside, "../other", ".git/hooks/pre-commit", "new/.ollama/config", "new/credentials.json", "agents.md", "docs/CLAUDE.md", "GEMINI.md",
 		"AGENTS.md.", "AGENTS.md ", "server.key.", "GIT~1/hooks/pre-commit",
 		"LaunchAgents/agent.plist", "WindowsPowerShell/Microsoft.PowerShell_profile.ps1", "Start Menu/Programs/Startup/run.cmd",
 		"id_r\u017fa", "LaunchAgent\u017f/agent.plist",

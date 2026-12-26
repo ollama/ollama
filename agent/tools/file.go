@@ -99,16 +99,16 @@ var sensitivePathNames = []string{
 var sensitiveDirNames = map[string]bool{".ssh": true, ".aws": true, ".gnupg": true, ".kube": true, ".docker": true}
 
 var (
-	autorunPathNames = []string{"*profile.ps1"}
-	autorunDirNames  = map[string]bool{"launchagents": true, "launchdaemons": true, "start menu": true, "autostart": true}
+	protectedEditNames = []string{"agents.md", "claude.md", "gemini.md", "*profile.ps1"}
+	protectedEditDirs  = map[string]bool{"launchagents": true, "launchdaemons": true, "start menu": true, "autostart": true}
 )
 
 func sensitivePath(path string) bool {
 	return matchesPath(path, sensitivePathNames, sensitiveDirNames)
 }
 
-func autorunPath(path string) bool {
-	return matchesPath(path, autorunPathNames, autorunDirNames)
+func protectedEdit(path string) bool {
+	return matchesPath(path, protectedEditNames, protectedEditDirs)
 }
 
 func matchesPath(path string, names []string, dirs map[string]bool) bool {
@@ -247,7 +247,7 @@ func (projectEdit) RequiresApproval(map[string]any, string) bool { return true }
 func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
 	path, _ := args["path"].(string)
 	rel, err := cleanRelativePath(path)
-	if err != nil || !filepath.IsLocal(rel) || strings.EqualFold(filepath.Base(rel), "AGENTS.md") {
+	if err != nil || !filepath.IsLocal(rel) {
 		return false
 	}
 	root, err := openWorkingRoot(workingDir)
@@ -256,7 +256,7 @@ func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
 	}
 	defer root.Close()
 	full := filepath.Join(root.Name(), rel)
-	if holdsHome, err := ContainsHome(root.Name()); err != nil || holdsHome || sensitivePath(full) || autorunPath(full) {
+	if holdsHome, err := ContainsHome(root.Name()); err != nil || holdsHome || sensitivePath(full) || protectedEdit(full) {
 		return false
 	}
 
