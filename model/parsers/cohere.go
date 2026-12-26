@@ -78,7 +78,10 @@ func (p *CohereParser) Init(tools []api.Tool, lastMessage *api.Message, thinkVal
 	// The template enables reasoning by default; nil means default.
 	thinkingEnabled := thinkValue == nil || thinkValue.Bool()
 
-	assistantPrefill := lastMessage != nil && lastMessage.Role == "assistant" && lastMessage.Content != ""
+	// Must match the renderer, which leaves the text open for any final
+	// assistant message without tool calls, even an empty one.
+	assistantPrefill := lastMessage != nil && len(lastMessage.ToolCalls) == 0 &&
+		(strings.EqualFold(lastMessage.Role, "assistant") || strings.EqualFold(lastMessage.Role, "chatbot"))
 	switch {
 	case assistantPrefill:
 		// The prompt left an open <|START_TEXT|> for continuation.
