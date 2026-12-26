@@ -56,7 +56,9 @@ func (m *chatModel) view() string {
 	case running:
 		page, controls := m.liveViewport(len(box))
 		lines = m.transcript.visibleLines(l.width, page, m.step())
-		if len(lines) > 0 && len(lines) < page && lines[len(lines)-1] != "" {
+		if len(lines) == 0 && m.transcript.waiting && page > 1 {
+			lines = []string{"", ""} // Where the reply starts, so the prompt doesn't move for it.
+		} else if len(lines) > 0 && len(lines) < page && lines[len(lines)-1] != "" {
 			lines = append(lines, "")
 		}
 		lines = append(lines, controls...)

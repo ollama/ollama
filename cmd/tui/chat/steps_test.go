@@ -132,8 +132,13 @@ func TestWaitingIsAStep(t *testing.T) {
 	m.Update(api.ChatRequest{})
 	m.wait()
 	see("at once", "")
+	m.transcript.waiting = true
+	before := strings.Count(m.View(), "\n")
 	wait(time.Second)
 	see("after a second", "Working...   1s")
+	if after := strings.Count(m.View(), "\n"); after != before {
+		t.Fatalf("the prompt moved from row %d to %d", before, after)
+	}
 	emit(&agent.ThinkingDelta{Thinking: "Hm."})
 	m.wait()
 	see("a moment later", "Working...   1s")
