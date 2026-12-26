@@ -51,6 +51,7 @@ type liveResponse struct {
 	word             string     // what a wait is called on screen
 	doing            string     // what the model is doing
 	doingSince       time.Time
+	reading          int // tokens in the request, until the model starts to answer
 	thinking, answer string
 	printed          int       // how much of answer is in the scrollback
 	since            time.Time // the last words, or when the model was asked
@@ -268,6 +269,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 		m.live.status = ""
 		return tea.Sequence(m.flush(s, l), m.printBlock(l, chatMetaStyle.Render("✓ Verification complete")))
 	case *agent.ThinkingDelta:
+		m.live.reading = 0
 		if !m.live.verifying {
 			m.live.status = "Thinking…"
 		}
@@ -283,7 +285,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 			return m.reflow(s, l)
 		}
 	case *agent.MessageDelta:
-		m.live.activity = nil
+		m.live.activity, m.live.reading = nil, 0
 		m.live.status = ""
 		var print tea.Cmd
 		if m.live.answer == "" {
@@ -310,6 +312,7 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 			}
 		}
 	case *agent.ToolCallDetected:
+		m.live.reading = 0
 		m.live.pending = append(m.live.pending, data.ToolCalls...)
 		m.live.status = "Checking permissions…"
 		return m.flush(s, l)

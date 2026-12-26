@@ -433,24 +433,28 @@ func (m *chatModel) step() *chatEntry {
 	return &now
 }
 
-// wait picks the word for a wait. One that's over within a second needs none,
-// and what doesn't last a second doesn't change it, so nothing flashes by.
+// wait picks the word for a wait. The first shows at once and stays a second. One
+// that would replace another has to last a second, so nothing flashes by.
 func (m *chatModel) wait() {
 	live, word := &m.transcript.live, "Working"
 	switch {
+	case live.running != nil:
+		word = "" // The command shows itself.
 	case live.status == "Thinking…":
 		word = "Thinking"
 	case !m.state.Loaded && m.answered != m.state.Model:
 		word = "Loading " + tui.TerminalText(m.state.Model)
+	case live.reading > 0:
+		word = "Reading " + tokenEstimate(live.reading) + " tokens"
 	}
 	if word != live.doing {
 		live.doing, live.doingSince = word, time.Now()
 	}
-	from := live.doingSince
-	if live.word == "" {
+	reading, from := strings.HasPrefix(live.word, "Reading"), live.doingSince
+	if live.word == "" || reading && word == "Thinking" {
 		from = live.since
 	}
-	if time.Since(from) >= time.Second {
+	if live.reading > 0 && (live.word == "" || reading) || time.Since(from) >= time.Second {
 		live.word = word
 	}
 }

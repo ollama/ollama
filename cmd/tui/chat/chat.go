@@ -286,6 +286,8 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.transcript.live.verifying {
 			m.transcript.live.status = "Verifying…"
 		}
+		m.transcript.live.reading = agent.NewPromptBudget(0, 0, "", v.Tools, "").Estimate(v.Messages)
+		m.wait()
 		return m, tea.Batch(m.turn.wait(), a.tick(300*time.Millisecond))
 	case turnTick:
 		if v.turn == m.turn && m.turn != nil {

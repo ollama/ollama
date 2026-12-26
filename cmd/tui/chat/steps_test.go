@@ -129,19 +129,20 @@ func TestWaitingIsAStep(t *testing.T) {
 		live.since, live.doingSince = live.since.Add(-d), live.doingSince.Add(-d)
 		m.wait()
 	}
-	m.Update(api.ChatRequest{})
-	m.wait()
-	see("at once", "")
 	m.transcript.waiting = true
+	see("at once", "")
 	before := strings.Count(m.View(), "\n")
+	request := api.ChatRequest{Messages: []api.Message{{Role: "user", Content: strings.Repeat("a", 50000)}}}
+	m.Update(request)
+	see("once asked", "Reading 12K tokens.")
 	wait(time.Second)
-	see("after a second", "Working...   1s")
+	see("after a second", "Reading 12K tokens...   1s")
 	if after := strings.Count(m.View(), "\n"); after != before {
 		t.Fatalf("the prompt moved from row %d to %d", before, after)
 	}
 	emit(&agent.ThinkingDelta{Thinking: "Hm."})
 	m.wait()
-	see("a moment later", "Working...   1s")
+	see("a moment later", "Thinking...   1s")
 	wait(3 * time.Second)
 	m.transcript.tally.shown = 40
 	see("after a while", "Thinking..    4s   40 tokens")
@@ -152,12 +153,14 @@ func TestWaitingIsAStep(t *testing.T) {
 			see("a command", "Ran go test ./a\n\nRunning go test ./b")
 		}
 		emit(&agent.ToolFinished{ToolCallID: id, ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: args})
-		m.Update(api.ChatRequest{})
+		m.Update(request)
 		if id == "b" {
 			see("after it", "Ran go test ./a\nRan go test ./b\n\nThinking.")
 		}
 	}
 	see("many steps", "Ran 2 commands\nRan go test ./c\nRan go test ./d\nRan go test ./e\nRan go test ./f\n\nThinking.")
+	wait(2 * time.Second)
+	see("a long read", "Ran 2 commands\nRan go test ./c\nRan go test ./d\nRan go test ./e\nRan go test ./f\n\nReading 12K tokens...   2s")
 	emit(&agent.MessageDelta{Content: "Hello"})
 	see("words", "Hello")
 	wait(2 * time.Second)
@@ -179,7 +182,7 @@ func TestSaysWhenTheModelLoads(t *testing.T) {
 	m.Update(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "Hm."}})
 	check("Thinking")
 	m.Update(api.ChatRequest{})
-	check("Working")
+	check("Reading 1 tokens")
 	m.state.Model, m.state.Loaded = "gemma3", true
-	check("Working")
+	check("Reading 1 tokens")
 }
