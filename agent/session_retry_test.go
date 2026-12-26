@@ -152,7 +152,7 @@ func TestRunSkipsValidCallsBeforeMalformedOne(t *testing.T) {
 	result, _, sink, err := runScripted(t,
 		scriptedStep{
 			responses: []api.ChatResponse{{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "1", Function: api.ToolCallFunction{Name: "read"}}}}}},
-			err:       api.StatusError{StatusCode: 500, ErrorMessage: "expected '{' in tool call"},
+			err:       api.StatusError{StatusCode: 500, ErrorMessage: "expected '{' in tool call", Code: api.ErrorCodeInvalidToolCall},
 		},
 		okStep,
 	)

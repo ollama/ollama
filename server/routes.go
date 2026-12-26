@@ -468,7 +468,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			var apiError api.StatusError
 			if errors.As(err, &apiError) {
 				if c.Writer.Written() {
-					if err := writeStreamError(c.Writer, apiError.StatusCode, apiError.ErrorMessage); err != nil {
+					if err := writeStreamError(c.Writer, apiError); err != nil {
 						slog.Error("failed to write remote stream error", "error", err)
 					}
 					return
@@ -869,7 +869,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			}
 		}
 		if parserErr != nil {
-			ch <- gin.H{"error": parserErr.Error()}
+			ch <- gin.H{"error": parserErr.Error(), "code": api.ErrorCodeInvalidToolCall}
 		}
 	}()
 
@@ -899,7 +899,8 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					status = http.StatusInternalServerError
 				}
 
-				c.JSON(status, gin.H{"error": msg})
+				code, _ := t["code"].(string)
+				c.JSON(status, errorBody(api.StatusError{ErrorMessage: msg, Code: code}))
 				return
 			default:
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "unexpected response"})
@@ -2691,9 +2692,19 @@ func waitForStream(c *gin.Context, ch chan any) {
 	c.JSON(http.StatusOK, latest)
 }
 
+func errorBody(err api.StatusError) gin.H {
+	body := gin.H{"error": err.ErrorMessage}
+	if err.Code != "" {
+		body["code"] = err.Code
+	}
+	return body
+}
+
 // writeStreamError reports an error after the response has started.
-func writeStreamError(w io.Writer, status int, message string) error {
-	return json.NewEncoder(w).Encode(gin.H{"error": message, "status_code": status})
+func writeStreamError(w io.Writer, err api.StatusError) error {
+	body := errorBody(err)
+	body["status_code"] = err.StatusCode
+	return json.NewEncoder(w).Encode(body)
 }
 
 func streamResponse(c *gin.Context, ch chan any) {
@@ -2705,7 +2716,7 @@ func streamResponse(c *gin.Context, ch chan any) {
 		}
 		if err, ok := val.(error); ok {
 			status := chatError(c.Writer, err)
-			val = gin.H{"error": status.ErrorMessage, "status": status.StatusCode}
+			val = gin.H{"error": status.ErrorMessage, "status": status.StatusCode, "code": status.Code}
 		}
 
 		// errors are provided as a gin.H with an "error" field and
@@ -2718,12 +2729,14 @@ func streamResponse(c *gin.Context, ch chan any) {
 				if !ok {
 					status = http.StatusInternalServerError
 				}
+				code, _ := h["code"].(string)
+				statusErr := api.StatusError{StatusCode: status, ErrorMessage: e, Code: code}
 
 				if !c.Writer.Written() {
 					c.Header("Content-Type", "application/json")
-					c.JSON(status, gin.H{"error": e})
+					c.JSON(status, errorBody(statusErr))
 				} else {
-					if err := writeStreamError(c.Writer, status, e); err != nil {
+					if err := writeStreamError(c.Writer, statusErr); err != nil {
 						slog.Error("streamResponse failed to encode json error", "error", err)
 					}
 				}
@@ -3094,7 +3107,7 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 				// Retain the original error for in-process chat callers.
 				c.Set(chatErrorKey, t)
 				status := chatError(c.Writer, t)
-				c.JSON(status.StatusCode, gin.H{"error": status.ErrorMessage})
+				c.JSON(status.StatusCode, errorBody(status))
 				return
 			default:
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "unexpected response"})
@@ -3287,7 +3300,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			var apiError api.StatusError
 			if errors.As(err, &apiError) {
 				if c.Writer.Written() {
-					if err := writeStreamError(c.Writer, apiError.StatusCode, apiError.ErrorMessage); err != nil {
+					if err := writeStreamError(c.Writer, apiError); err != nil {
 						slog.Error("failed to write remote stream error", "error", err)
 					}
 					return
@@ -3575,7 +3588,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			ch <- res
 		})
 		if parserErr != nil {
-			ch <- api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: parserErr.Error()}
+			ch <- api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: parserErr.Error(), Code: api.ErrorCodeInvalidToolCall}
 			return
 		}
 		if err != nil {

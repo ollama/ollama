@@ -16,27 +16,30 @@ import (
 	"github.com/ollama/ollama/llm"
 )
 
-func TestAgentRetriesMalformedToolCallAfterThinking(t *testing.T) {
+func TestAgentRetriesMalformedToolCall(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	const thinking = "<|channel>thought\nI should edit the file.<channel|>"
 	for _, tt := range []struct {
-		name, reply, message string
-		failures             int
-		wantErr              bool
+		name, parser, thinking, reply, message string
+		failures                               int
+		wantErr                                bool
 	}{
-		{"missing brace", "<|tool_call>call:edit<tool_call|>", "expected '{' in tool call", 1, false},
-		{"missing prefix", "<|tool_call>edit{}<tool_call|>", "expected 'call:' prefix", 1, false},
-		{"bad arguments", "<|tool_call>call:edit{path:}<tool_call|>", `invalid arguments in call to tool "edit"`, 2, false},
-		{"gives up", "<|tool_call>call:edit{path:}<tool_call|>", `invalid arguments in call to tool "edit"`, 3, true},
-		{"unrelated error", "", "runner stopped", 1, true},
+		{"missing brace", "gemma4", thinking, "<|tool_call>call:edit<tool_call|>", "expected '{' in tool call", 1, false},
+		{"missing prefix", "gemma4", thinking, "<|tool_call>edit{}<tool_call|>", "expected 'call:' prefix", 1, false},
+		{"bad arguments", "gemma4", thinking, "<|tool_call>call:edit{path:}<tool_call|>", `invalid arguments in call to tool "edit"`, 2, false},
+		{"gives up", "gemma4", thinking, "<|tool_call>call:edit{path:}<tool_call|>", `invalid arguments in call to tool "edit"`, 3, true},
+		{"before any output", "qwen3", "", "<tool_call>{bad</tool_call>", "failed to parse JSON", 1, false},
+		{"unrelated error", "gemma4", thinking, "", "runner stopped", 1, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var requests int
 			mock := mockRunner{
 				CompletionFn: func(_ context.Context, _ llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
 					requests++
-					fn(llm.CompletionResponse{Content: thinking})
+					if tt.thinking != "" {
+						fn(llm.CompletionResponse{Content: tt.thinking})
+					}
 					if requests <= tt.failures {
 						if tt.reply == "" {
 							return errors.New(tt.message)
@@ -49,7 +52,7 @@ func TestAgentRetriesMalformedToolCallAfterThinking(t *testing.T) {
 				},
 			}
 			s := newServerWithMockRunner(t, &mock)
-			createParserModel(t, s, "gemma", "gemma4")
+			createParserModel(t, s, "test", tt.parser)
 
 			router := gin.New()
 			router.POST("/api/chat", s.ChatHandler)
@@ -60,11 +63,15 @@ func TestAgentRetriesMalformedToolCallAfterThinking(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			var think *api.ThinkValue
+			if tt.thinking != "" {
+				think = &api.ThinkValue{Value: true}
+			}
 			session := &agent.Session{Client: api.NewClient(base, http.DefaultClient)}
 			result, err := session.Run(t.Context(), agent.RunOptions{
-				Model:       "gemma",
+				Model:       "test",
 				NewMessages: []api.Message{{Role: "user", Content: "hi"}},
-				Think:       &api.ThinkValue{Value: true},
+				Think:       think,
 			})
 			if tt.wantErr {
 				if err == nil || !strings.Contains(err.Error(), tt.message) || requests != tt.failures {

@@ -34,6 +34,8 @@ Errors are returned in the `application/json` format with the following structur
 }
 ```
 
+Some errors also include a `code` that identifies the problem. `invalid_tool_call` means the model wrote a tool call that could not be parsed. Asking the model to try again may work.
+
 For cloud requests through the local server, a `401` response may include a `signin_url`. Open it to sign in. See [Authentication](/api/authentication) for API keys and other sign-in options.
 
 [OpenAI-compatible](/api/openai-compatibility) and [Anthropic-compatible](/api/anthropic-compatibility) endpoints generally return structured error objects with fields such as `error.message` and `error.type`. For example, Anthropic-compatible errors distinguish `authentication_error`, `permission_error`, `rate_limit_error`, and `overloaded_error`.
@@ -42,7 +44,7 @@ Errors from the local cloud proxy can return an `error` string without `error.me
 
 ## Streaming errors
 
-If an error occurs mid-stream, the error will be returned as an object in the `application/x-ndjson` format with an `error` property. Since the response has already started, the status code of the response will not be changed.
+If an error occurs mid-stream, the error will be returned as an object in the `application/x-ndjson` format with an `error` property, a `status_code`, and a `code` when there is one. Since the response has already started, the status code of the response will not be changed.
 
 ```json
 {"model":"gemma4","created_at":"2025-10-26T17:21:21.196249Z","response":" Yes","done":false}

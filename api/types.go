@@ -28,7 +28,11 @@ type StatusError struct {
 	StatusCode   int
 	Status       string
 	ErrorMessage string `json:"error"`
+	Code         string `json:"code,omitempty"`
 }
+
+// ErrorCodeInvalidToolCall means the model wrote a tool call that could not be parsed.
+const ErrorCodeInvalidToolCall = "invalid_tool_call"
 
 func (e StatusError) Error() string {
 	switch {
