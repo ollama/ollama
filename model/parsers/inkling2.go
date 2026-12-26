@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -39,29 +38,9 @@ func (a *inkling2ToolArguments) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	for key := range a.All() {
-		a.Set(key, inkling2ToolValue(fields[key]))
+		a.Set(key, normalizeToolNumbers(fields[key]))
 	}
 	return nil
-}
-
-func inkling2ToolValue(value any) any {
-	switch v := value.(type) {
-	case json.Number:
-		f, _ := v.Float64() // the native decoder already validated the number
-		if math.Abs(f) >= 1<<53 && !strings.ContainsAny(v.String(), ".eE") {
-			return v
-		}
-		return f
-	case []any:
-		for i, item := range v {
-			v[i] = inkling2ToolValue(item)
-		}
-	case map[string]any:
-		for key, item := range v {
-			v[key] = inkling2ToolValue(item)
-		}
-	}
-	return value
 }
 
 type inkling2Parser struct {

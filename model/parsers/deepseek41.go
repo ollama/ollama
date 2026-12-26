@@ -155,7 +155,9 @@ func parseDeepSeek41Calls(block string, firstIndex int) ([]api.ToolCall, error) 
 			}
 			var value any = params[:valueEnd]
 			if stringValue == "false" {
-				if err := json.Unmarshal([]byte(params[:valueEnd]), &value); err != nil {
+				var err error
+				value, err = decodeDeepSeek41Parameter(params[:valueEnd])
+				if err != nil {
 					return nil, fmt.Errorf("DeepSeek V4.1 parameter %q: %w", key, err)
 				}
 			} else if stringValue != "true" {
@@ -168,4 +170,22 @@ func parseDeepSeek41Calls(block string, firstIndex int) ([]api.ToolCall, error) 
 		remaining = strings.TrimSpace(remaining[invokeEnd+len(deepseek41InvokeEnd):])
 	}
 	return calls, nil
+}
+
+func decodeDeepSeek41Parameter(raw string) (any, error) {
+	// Keep Unmarshal's rejection of trailing data and out-of-range numbers.
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return nil, err
+	}
+	// Short values cannot contain an integer at or above 2^53 in magnitude.
+	if len(raw) < len("9007199254740992") {
+		return value, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
+	}
+	return normalizeToolNumbers(value), nil
 }
