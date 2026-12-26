@@ -114,7 +114,7 @@ func TestCountGivesWayToWords(t *testing.T) {
 	m := chatModel{layout: newLayout(80, 30), state: State{Preferences: Preferences{WordWrap: true, HideThinking: true}}, turn: testTurn(t)}
 	m.transcript.size = m.layout
 	m.turn.elapsed = 5 * time.Second
-	m.transcript.tally = tally{shown: 1200}
+	m.transcript.tally = tally{down: 1200}
 	emit := func(p agent.EventPayload) { m.Update(agent.Event{Payload: p}) }
 	prompt := 0
 	see := func(when string, counts bool) {
@@ -147,22 +147,29 @@ func TestCountGivesWayToWords(t *testing.T) {
 	see("more words", false)
 }
 
-func TestCountClimbs(t *testing.T) {
-	c := tally{runes: 400}
-	for _, step := range []func(){
-		func() {},
-		func() { c.settle(&api.Metrics{EvalCount: 80}) }, // fewer than it looked
-		func() { c.runes = 800 },
+func TestCountUpThenDown(t *testing.T) {
+	m := chatModel{turn: testTurn(t)}
+	c := &m.transcript.tally
+	for _, step := range []struct {
+		do   func()
+		want string
+	}{
+		{func() { c.runes = 400 }, "  ↓ 100 tokens"},
+		{func() { c.settle(&api.Metrics{EvalCount: 80}) }, "  ↓ 100 tokens"}, // fewer than it looked
+		{func() { c.ask(5000) }, "  ↓ 100 tokens"},
+		{func() { c.asked = c.asked.Add(-time.Second) }, "  ↑ 5,000 tokens"},
+		{func() { c.runes = 800 }, "  ↓ 280 tokens"},
+		{func() { c.settle(&api.Metrics{EvalCount: 200}); c.ask(14); c.asked = c.asked.Add(-time.Second) }, "  ↓ 280 tokens"}, // too little to watch
 	} {
-		step()
-		for range 100 {
-			before := c.shown
-			if c.roll(); c.shown < before {
-				t.Fatalf("dropped from %d to %d", before, c.shown)
+		step.do()
+		for range 400 {
+			before := *c
+			if c.roll(); c.down < before.down || c.up < before.up {
+				t.Fatalf("dropped: %+v then %+v", before, *c)
 			}
 		}
-	}
-	if c.shown != 280 {
-		t.Fatalf("got %d", c.shown)
+		if got := m.tokens(); got != step.want {
+			t.Fatalf("got %q, want %q", got, step.want)
+		}
 	}
 }

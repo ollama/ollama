@@ -17,27 +17,48 @@ const tokensAfter = time.Second // A short wait needs no numbers.
 
 // tally counts the tokens the model has written since the last message. The
 // step in progress is an estimate from its text until the final count arrives.
+// On a longer wait for the first word, it counts what was sent instead.
 type tally struct {
 	wrote, runes int
-	shown        int
+	sent         int // to read before the next word
+	asked        time.Time
+	up, down     int // as shown
 }
+
+func (t *tally) ask(tokens int) { t.sent, t.asked, t.up = tokens, time.Now(), 0 }
 
 func (t *tally) settle(metrics *api.Metrics) {
 	t.wrote += metrics.EvalCount
-	t.runes = 0
+	t.runes, t.sent = 0, 0
+}
+
+func (t *tally) reading() bool {
+	return t.sent >= 100 && t.runes == 0 && time.Since(t.asked) >= time.Second
 }
 
 // roll moves the shown count toward the real one. It trails a little, so it
-// keeps climbing between steps, and it never drops.
+// keeps climbing between steps, and it never drops. Nobody says how far a model
+// has read, so that count takes its time.
 func (t *tally) roll() {
-	if to := t.wrote + agent.ApproximateTokens(t.runes); to > t.shown {
-		t.shown += (to - t.shown + 11) / 12
+	climb := func(shown *int, to, ease int) {
+		if to > *shown {
+			*shown += (to - *shown + ease - 1) / ease
+		}
+	}
+	if t.reading() {
+		climb(&t.up, t.sent, 40)
+	} else {
+		climb(&t.down, t.wrote+agent.ApproximateTokens(t.runes), 12)
 	}
 }
 
 func (m *chatModel) tokens() string {
-	if shown := m.transcript.tally.shown; shown > 0 {
-		return "  ↓ " + formatInteger(shown) + " tokens"
+	t := &m.transcript.tally
+	switch {
+	case t.reading() && t.up > 0:
+		return "  ↑ " + formatInteger(t.up) + " tokens"
+	case t.down > 0 || t.up > 0:
+		return "  ↓ " + formatInteger(max(1, t.down)) + " tokens"
 	}
 	return ""
 }
