@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"time"
+	"unicode/utf8"
 )
 
 // WebSearchContent represents the content of a search result
@@ -138,6 +139,9 @@ func (w *BrowserWebSearch) performWebSearch(ctx context.Context, queries []strin
 func truncateString(input string, limit int) string {
 	if limit <= 0 || len(input) <= limit {
 		return input
+	}
+	for limit > 0 && !utf8.RuneStart(input[limit]) {
+		limit--
 	}
 	return input[:limit]
 }

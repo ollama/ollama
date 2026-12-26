@@ -204,8 +204,7 @@ func (b *Browser) buildSearchResultsPageCollection(query string, results *WebSea
 			linkFormat := fmt.Sprintf("* 【%d†%s†%s】", linkIdx, result.Title, domain)
 			textBuilder.WriteString(linkFormat)
 
-			numChars := min(len(result.Content.FullText), 400)
-			snippet := strings.TrimSpace(result.Content.FullText[:numChars])
+			snippet := strings.TrimSpace(truncateString(result.Content.FullText, 400))
 			textBuilder.WriteString(snippet)
 			textBuilder.WriteString("\n")
 
@@ -235,8 +234,7 @@ func (b *Browser) buildSearchResultsPage(result *WebSearchResult, linkIdx int) *
 	textBuilder.WriteString(linkFormat)
 	textBuilder.WriteString("\n")
 	textBuilder.WriteString(fmt.Sprintf("URL: %s\n", result.URL))
-	numChars := min(len(result.Content.FullText), 300)
-	textBuilder.WriteString(result.Content.FullText[:numChars])
+	textBuilder.WriteString(truncateString(result.Content.FullText, 300))
 	textBuilder.WriteString("\n\n")
 
 	// Only store link and snippet if we won't be processing full text later

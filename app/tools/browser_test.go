@@ -145,6 +145,30 @@ func TestWrapLines_PreserveAndWidth(t *testing.T) {
 	}
 }
 
+func TestTruncateStringKeepsValidUTF8(t *testing.T) {
+	const input = "a\u00e9\u20ac\U0001f30f"
+	for _, tt := range []struct {
+		limit int
+		want  string
+	}{
+		{1, "a"},
+		{2, "a"},
+		{3, "a\u00e9"},
+		{5, "a\u00e9"},
+		{6, "a\u00e9\u20ac"},
+		{9, "a\u00e9\u20ac"},
+		{10, input},
+		{11, input},
+	} {
+		if got := truncateString(input, tt.limit); got != tt.want {
+			t.Errorf("truncateString(%q, %d) = %q, want %q", input, tt.limit, got, tt.want)
+		}
+	}
+	if got := truncateString("\U0001f30f", 1); got != "" {
+		t.Errorf("partial first rune: got %q, want empty string", got)
+	}
+}
+
 func TestDisplayPage_FormatHeaderAndLines(t *testing.T) {
 	b := NewBrowser(&responses.BrowserStateData{PageStack: []string{}, ViewTokens: 1024, URLToPage: map[string]*responses.Page{}})
 	p := &responses.Page{
