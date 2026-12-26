@@ -79,6 +79,7 @@ func TestIsOutOfMemoryMessage(t *testing.T) {
 	}{
 		{"cudaMalloc failed: out of memory", true},
 		{"error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)", true},
+		{"ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory", true},
 		{"failed to allocate context", true},
 		{"ggml_backend_sched_alloc_splits: failed to reserve graph buffers", true},
 		{"failed to reserve graph for quantization check", true},

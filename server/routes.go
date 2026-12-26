@@ -284,7 +284,7 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, err
 	}
 
-	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
+	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift, slices.Contains(caps, model.CapabilityTools))
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:
@@ -292,6 +292,11 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, err
 	}
 
+	if numCtxAuto && !m.IsMLX() && slices.Contains(caps, model.CapabilityCompletion) {
+		if numCtx := runner.llama.ContextLength(); numCtx > 0 {
+			opts.NumCtx = numCtx
+		}
+	}
 	return runner.llama, m, &opts, nil
 }
 

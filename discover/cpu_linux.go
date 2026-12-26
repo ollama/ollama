@@ -63,6 +63,7 @@ func getCPUMem() (memInfo, error) {
 func getCPUMemByCgroups(mem memInfo) memInfo {
 	total, err := getUint64ValueFromFile("/sys/fs/cgroup/memory.max")
 	if err == nil {
+		mem.PhysicalMemory = mem.TotalMemory
 		mem.TotalMemory = total
 	}
 	used, err := getUint64ValueFromFile("/sys/fs/cgroup/memory.current")

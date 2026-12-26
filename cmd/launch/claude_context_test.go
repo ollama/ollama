@@ -128,13 +128,13 @@ func TestClaudeResolveAutomaticContext(t *testing.T) {
 		wantRoutes []string
 	}{
 		{name: "fixed", format: "gguf", fixed: 65536, want: 65536},
-		{name: "already loaded", format: "gguf", existing: 32768, want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
-		{name: "loaded with different settings", format: "gguf", existing: 4096, want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
-		{name: "cold", format: "gguf", want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
-		{name: "MLX with a GGUF variant already running", format: "safetensors", want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
-		{name: "MLX with an old runner using the same format", format: "safetensors", sameFormat: true, digest: "selected", want: 32768, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
-		{name: "ambiguous without a digest", format: "safetensors", sameFormat: true, wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
-		{name: "selected digest absent", format: "safetensors", digest: "missing", wantRoutes: []string{"POST /api/generate", "GET /api/ps"}},
+		{name: "already loaded", format: "gguf", existing: 32768, want: 32768, wantRoutes: []string{"POST /api/chat", "GET /api/ps"}},
+		{name: "loaded with different settings", format: "gguf", existing: 4096, want: 32768, wantRoutes: []string{"POST /api/chat", "GET /api/ps"}},
+		{name: "cold", format: "gguf", want: 32768, wantRoutes: []string{"POST /api/chat", "GET /api/ps"}},
+		{name: "MLX with a GGUF variant already running", format: "safetensors", want: 32768, wantRoutes: []string{"POST /api/chat", "GET /api/ps"}},
+		{name: "MLX with an old runner using the same format", format: "safetensors", sameFormat: true, digest: "selected", want: 32768, wantRoutes: []string{"POST /api/chat", "GET /api/ps"}},
+		{name: "ambiguous without a digest", format: "safetensors", sameFormat: true, wantRoutes: []string{"POST /api/chat", "GET /api/ps"}},
+		{name: "selected digest absent", format: "safetensors", digest: "missing", wantRoutes: []string{"POST /api/chat", "GET /api/ps"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			otherFormat := "safetensors"
@@ -151,7 +151,7 @@ func TestClaudeResolveAutomaticContext(t *testing.T) {
 				requests <- req.Method + " " + req.URL.Path
 				w.Header().Set("Content-Type", "application/json")
 				switch req.URL.Path {
-				case "/api/generate":
+				case "/api/chat":
 					var load api.GenerateRequest
 					if err := json.NewDecoder(req.Body).Decode(&load); err != nil {
 						t.Error(err)
