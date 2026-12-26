@@ -22,7 +22,7 @@ type block struct {
 	step  *chatEntry
 
 	edge    bool // starts at the left edge, not in the text column
-	joins   bool // sits right under the block before it
+	joins   bool // sits right under the block before it, or the shell
 	past    bool // above what the shell has written since
 	gone    bool // leaves the conversation when an earlier message is sent again
 	printed []string
@@ -71,7 +71,7 @@ func (m *transcript) layOut(i int) []string {
 	if len(rows) == 0 {
 		return nil
 	}
-	gap := true
+	gap := i > 0 || !b.joins
 	for j := i - 1; j >= 0; j-- {
 		if before := &m.blocks[j]; !before.past && len(before.printed) > 0 {
 			gap = !b.joins

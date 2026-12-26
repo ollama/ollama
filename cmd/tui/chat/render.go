@@ -36,7 +36,6 @@ func (m *chatModel) view() string {
 	}
 	approving := m.overlay.approval != nil
 	running := m.turn != nil
-	m.composer.first = m.turn == nil && len(m.transcript.blocks) <= 1
 	m.composer.hint = ""
 	if m.turn == nil && len(m.sent) == 0 {
 		m.composer.hint = "Send a message (/? for help)"

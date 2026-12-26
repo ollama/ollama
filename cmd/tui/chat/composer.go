@@ -36,7 +36,6 @@ type composer struct {
 	dropped                        draft // cleared without being sent
 	files                          projectFiles
 	hint                           string // what an empty prompt says
-	first                          bool   // nothing but the header is above
 
 	promptHistory []string
 	promptActive  bool
@@ -154,7 +153,7 @@ func (m *composer) box(l layout) []string {
 	cursor := m.normalizedInputCursor()
 	lines, top := renderInputBoxLines(tui.TerminalText(string(m.input)), m.hint, cursor, width, clamp(height-9, 1, maxInputBoxBodyLines), m.top)
 	m.top, m.width = top, width-gutter
-	if height >= 16 && !m.first {
+	if height >= 16 {
 		lines = append([]string{""}, lines...) // A little more air than between other rows.
 	}
 	return lines

@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/cmd/tui"
+	"github.com/ollama/ollama/version"
 	"github.com/pmezard/go-difflib/difflib"
 )
 
@@ -457,12 +458,18 @@ func (m *chatModel) wait() {
 // header opens a conversation with where Ollama will be working.
 func (m *chatModel) header() block {
 	dir := tui.TerminalText(shortPath(m.state.Dir))
-	return block{make: func(width int) string {
-		name, at := bold.Render("Ollama")+"  ", dir
-		if over := lipgloss.Width(name+at) - width; over > 0 { // The end of a path says the most.
-			at = ansi.TruncateLeft(at, over+1, "…")
+	return block{joins: true, make: func(width int) string {
+		name := bold.Render("Ollama")
+		at := func(room int) string { // The end of a path says the most.
+			if over := lipgloss.Width(dir) - room; over > 0 {
+				return gray.Render(ansi.TruncateLeft(dir, over+1, "…"))
+			}
+			return gray.Render(dir)
 		}
-		return name + gray.Render(at)
+		if beside := width - len(carrot[0]) - 3; hasGrays() && beside >= 20 {
+			return besideCarrot(name, gray.Render(version.Version), at(beside))
+		}
+		return name + "  " + at(width-8)
 	}}
 }
 
