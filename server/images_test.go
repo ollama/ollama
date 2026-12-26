@@ -1333,6 +1333,62 @@ func TestPullModelManifest(t *testing.T) {
 	}
 }
 
+func TestReadRegistryBody(t *testing.T) {
+	data, err := readRegistryBody(strings.NewReader("12345"), 5)
+	if err != nil || string(data) != "12345" {
+		t.Fatalf("readRegistryBody at limit = %q, %v", data, err)
+	}
+
+	if _, err := readRegistryBody(strings.NewReader("123456"), 5); !errors.Is(err, errRegistryResponseTooLarge) {
+		t.Fatalf("readRegistryBody over limit = %v, want errRegistryResponseTooLarge", err)
+	}
+}
+
+func TestPullModelManifestTooLarge(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"layers":[`))
+		layer := bytes.Repeat([]byte(`{"digest":"sha256:0"},`), 1<<10)
+		for written := 0; written <= maxRegistryResponseSize; written += len(layer) {
+			if _, err := w.Write(layer); err != nil {
+				return
+			}
+		}
+	}))
+	defer ts.Close()
+
+	n := model.ParseName("test/model:latest")
+	n.ProtocolScheme = "http"
+	n.Host = strings.TrimPrefix(ts.URL, "http://")
+
+	if _, _, err := pullModelManifest(t.Context(), n, &registryOptions{}); !errors.Is(err, errRegistryResponseTooLarge) {
+		t.Fatalf("pullModelManifest = %v, want errRegistryResponseTooLarge", err)
+	}
+}
+
+func TestMakeRequestWithRetryTruncatesErrorBody(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		w.Write(bytes.Repeat([]byte("x"), 4*maxRegistryErrorSize))
+	}))
+	defer ts.Close()
+
+	requestURL, err := url.Parse(ts.URL + "/v2/test/model/manifests/latest")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := makeRequestWithRetry(t.Context(), http.MethodGet, requestURL, nil, nil, &registryOptions{})
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if len(err.Error()) > maxRegistryErrorSize+16 {
+		t.Fatalf("error message is %d bytes, want at most about %d", len(err.Error()), maxRegistryErrorSize)
+	}
+}
+
 // TestPullModelDuplicateDigestVerifiesBlob pulls a manifest whose config and
 // layer share a digest. The registry redirects blob downloads via Location to
 // an "internal" path serving bytes that don't match the digest, so PullModel

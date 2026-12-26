@@ -1669,7 +1669,7 @@ func pullModelManifest(ctx context.Context, n model.Name, regOpts *registryOptio
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := readRegistryBody(resp.Body, maxRegistryResponseSize)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1694,6 +1694,27 @@ func GetSHA256Digest(r io.Reader) (string, int64) {
 }
 
 var errUnauthorized = errors.New("unauthorized: access denied")
+
+// Registry responses that are read into memory are capped so a misbehaving
+// registry can't exhaust it. Manifests can list one layer per tensor, so the
+// response limit is generous.
+const (
+	maxRegistryResponseSize = 64 << 20
+	maxRegistryErrorSize    = 64 << 10
+)
+
+var errRegistryResponseTooLarge = errors.New("registry response too large")
+
+func readRegistryBody(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: exceeds %d bytes", errRegistryResponseTooLarge, limit)
+	}
+	return data, nil
+}
 
 func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.URL, headers http.Header, body io.ReadSeeker, regOpts *registryOptions) (*http.Response, error) {
 	for range 2 {
@@ -1728,7 +1749,7 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 			return nil, os.ErrNotExist
 		case resp.StatusCode >= http.StatusBadRequest:
 			defer resp.Body.Close()
-			responseBody, err := io.ReadAll(resp.Body)
+			responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRegistryErrorSize))
 			if err != nil {
 				return nil, fmt.Errorf("%d: %s", resp.StatusCode, err)
 			}
