@@ -498,7 +498,7 @@ func (m *chatModel) footer(width int) string {
 		}
 		style := gray
 		if mode == "full" {
-			style = asks
+			style = bad
 		}
 		line = style.Render(mode) + "   " + line
 	}
