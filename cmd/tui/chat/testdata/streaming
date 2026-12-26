@@ -667,12 +667,13 @@ def run(server, root, binary, screens, compaction_only):
         screen("39-again", "› 1. Approve once", "·  ask")
         tm("send-keys", "3")
         screen("40-declined", "Finished Run the check after full", "denied", "shift+tab permissions")
-        # A single prompt in a TTY uses the same chooser on stderr.
+        # A single prompt never asks, even in a TTY.
         tm("new-window", "-c", str(project), shlex.join(
             [*agent_run, "writer", "--permission-mode", "ask", "Run the check once"]) + "; read hold")
-        screen("41-single", "› 1. Approve once", "3. Deny", editor=False)
-        tm("send-keys", "1")
-        screen("42-single-result", "Finished Run the check once", editor=False)
+        screen("41-single", "Skipped: echo checking", "Finished Run the check once", editor=False, absent=("Approve once",))
+        tm("new-window", "-c", str(home), shlex.join(
+            [*agent_run, "writer", "--permission-mode", "ask", "Run the check once"]) + "; read hold")
+        screen("42-single-home", "run from a project folder", editor=False, absent=("Work here anyway?",))
         assert server.tags_requests == 1, "single-prompt run fetched the picker inventory"
         # An explicit cloud name already fetched the installed list at startup.
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL]))

@@ -178,7 +178,13 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 				return toolBatchResult{}, err
 			}
 		}
-		if !approval.Allowed() {
+		if approval.Decision == DenyCalls {
+			for i, plan := range plans {
+				if prompted[i] {
+					denied[toolArgsKey(plan.toolName, plan.args)] = approval.Reason
+				}
+			}
+		} else if !approval.Allowed() {
 			return b.deny(ctx, plans, prompted, approval, denied)
 		}
 	}

@@ -35,7 +35,8 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 		enabled, skills := t.enabled(), t.skills
 		reply.Result, err = command.Run(ctx)
 		if err == nil && (enabled != t.enabled() || skills != t.skills) {
-			err = t.loadSkills(ctx, human)
+			prompter, _ := human.(chatui.SkillPrompter)
+			err = t.loadSkills(ctx, prompter)
 		}
 		return reply, err
 	case chatui.Skill:

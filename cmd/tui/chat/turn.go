@@ -20,7 +20,7 @@ type SkillPrompter interface {
 	TrustSkills(ctx context.Context, dir string) (bool, error)
 }
 
-var _, _ SkillPrompter = (*turn)(nil), TerminalApproval{}
+var _, _ SkillPrompter = (*turn)(nil), TerminalSkillPrompter{}
 
 type reviewerMsg struct {
 	reviewer string

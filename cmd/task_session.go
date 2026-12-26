@@ -188,8 +188,8 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	t.verbose, _ = cmd.Flags().GetBool("verbose")
 	t.autoVerify, _ = cmd.Flags().GetBool("x-auto-verify")
 	if t.homePending && agent.SupportsTasks(info.Capabilities) && opts.Format == "" {
-		if !terminal {
-			return errors.New("run from a project folder to use tools without a terminal")
+		if !terminal || opts.Prompt != "" {
+			return errors.New("you're in your home folder; run from a project folder to use tools")
 		}
 		ok, err := tui.RunConfirm(fmt.Sprintf("You're in your home folder, so %s could read any of your files.\nWork here anyway?", tui.TerminalText(opts.Model)))
 		if errors.Is(err, tui.ErrCancelled) || err == nil && !ok {
@@ -214,15 +214,15 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 			return err
 		}
 	}
-	var prompt agent.ApprovalPrompter
-	if terminal {
-		prompt = chatui.TerminalApproval{}
-	}
 	if opts.Prompt == "" {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		t.sessionCtx = ctx
 		t.selectModel(ctx, opts.Model, info, true)
+		var prompt chatui.SkillPrompter
+		if terminal {
+			prompt = chatui.TerminalSkillPrompter{}
+		}
 		if err := t.loadSkills(ctx, prompt); err != nil {
 			if errors.Is(err, context.Canceled) {
 				return nil
@@ -243,8 +243,6 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		state.InitialAllocation = t.allocationRefresh()
 		return chatui.Run(ctx, state, t.conversation.prompt, t.execute)
 	}
-	trustSkills := mode == "full"
-	t.trustSkills = &trustSkills
 	t.selectModel(ctx, opts.Model, info, true)
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
@@ -264,6 +262,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	}
 	plainText := !term.IsTerminal(int(os.Stdout.Fd()))
 	var metrics api.Metrics
+	reviews := make(map[string]*agent.ReviewDecision)
 	sink := agent.EventSinkFunc(func(e agent.Event) error {
 		switch data := e.Payload.(type) {
 		case *agent.VerificationStarted:
@@ -305,18 +304,30 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 			if data.Metrics != nil {
 				metrics = *data.Metrics
 			}
+		case *agent.ApprovalReviewed:
+			for _, id := range data.ToolCallIDs {
+				reviews[id] = data.Review
+			}
 		case *agent.ToolOutput:
 			if t.verbose {
 				fmt.Fprint(os.Stderr, tui.TerminalText(data.Content))
 			}
 		case *agent.ToolFinished:
-			if data.ToolStatus == agent.ToolStatusDenied || t.verbose {
+			if data.ToolStatus == agent.ToolStatusDenied {
+				reason := "use --yolo to allow"
+				if review := reviews[data.ToolCallID]; review != nil {
+					reason = strings.Join(strings.Fields(review.Rationale), " ")
+				} else if t.approvals.Mode() == agent.ApprovalModeAuto {
+					reason = "no reviewer; use --review-model or --yolo"
+				}
+				fmt.Fprintln(os.Stderr, tui.TerminalText(fmt.Sprintf("Skipped: %s (%s)", callSummary(data.ToolName, data.Args), reason)))
+			} else if t.verbose {
 				fmt.Fprintln(os.Stderr, tui.TerminalText(data.ToolName+" · "+string(data.ToolStatus)+" · "+data.Content))
 			}
 		}
 		return nil
 	})
-	err = t.run(ctx, chatui.Input{Text: opts.Prompt}, sink, prompt, "")
+	err = t.run(ctx, chatui.Input{Text: opts.Prompt}, sink, skipApproval{}, "")
 	display.endThinking(plainText)
 	if err == nil {
 		fmt.Println()
@@ -393,7 +404,7 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 	}
 }
 
-func (t *taskSession) loadSkills(ctx context.Context, human agent.ApprovalPrompter) error {
+func (t *taskSession) loadSkills(ctx context.Context, human chatui.SkillPrompter) error {
 	if t.skills != nil || !t.enabled() || t.homePending {
 		return nil
 	}
@@ -420,18 +431,17 @@ func (t *taskSession) loadSkills(ctx context.Context, human agent.ApprovalPrompt
 	return nil
 }
 
-func (t *taskSession) trustProjectSkills(ctx context.Context, human agent.ApprovalPrompter) (bool, error) {
+func (t *taskSession) trustProjectSkills(ctx context.Context, human chatui.SkillPrompter) (bool, error) {
 	if t.trustSkills != nil {
 		return *t.trustSkills, nil
 	}
 	if t.approvals.Mode() == agent.ApprovalModeFull {
 		return true, nil
 	}
-	prompter, ok := human.(chatui.SkillPrompter)
-	if !ok {
+	if human == nil {
 		return false, nil
 	}
-	trusted, err := prompter.TrustSkills(ctx, t.dir)
+	trusted, err := human.TrustSkills(ctx, t.dir)
 	if err != nil {
 		return false, err
 	}
@@ -652,6 +662,34 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 	return p.PromptApproval(ctx, req)
 }
 
+type skipApproval struct{}
+
+func (skipApproval) PromptApproval(_ context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
+	reason := "The user is away and cannot approve this. It did not run, and neither will any other call that needs approval, including every shell command. Finish what you can with the remaining tools, then say what you could not do."
+	if req.DeniedReview != nil {
+		reason = "Auto review refused this action, so it did not run: " + req.DeniedReview.Rationale + "\nDo not retry it. Finish what you can without it, then say what you could not do."
+	}
+	return agent.Approval{Decision: agent.DenyCalls, Reason: reason, Review: req.DeniedReview}, nil
+}
+
+func callSummary(name string, args map[string]any) string {
+	for _, key := range []string{"command", "path", "url", "query", "name"} {
+		value, _ := args[key].(string)
+		line, _, more := strings.Cut(strings.TrimSpace(value), "\n")
+		if line == "" {
+			continue
+		}
+		if more {
+			line += " …"
+		}
+		if key == "command" {
+			return line
+		}
+		return name + " " + line
+	}
+	return name
+}
+
 type requestReporter interface {
 	ReportRequest(context.Context, api.ChatRequest) error
 }
@@ -672,7 +710,8 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 		}
 		t.homePending = false
 	}
-	if err := t.loadSkills(ctx, human); err != nil {
+	skills, _ := human.(chatui.SkillPrompter)
+	if err := t.loadSkills(ctx, skills); err != nil {
 		return err
 	}
 	if t.opts.MultiModal {

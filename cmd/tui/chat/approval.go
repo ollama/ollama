@@ -279,31 +279,21 @@ func (p *approvalPrompt) lines(width, height int) []string {
 	return lines
 }
 
-// TerminalApproval uses the same selector when a single prompt runs in a TTY.
-type TerminalApproval struct{}
+type TerminalSkillPrompter struct{}
 
-func (TerminalApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
-	return promptTerminal(ctx, approvalMsg{req: req})
-}
-
-func (TerminalApproval) TrustSkills(ctx context.Context, dir string) (bool, error) {
-	answer, err := promptTerminal(ctx, approvalMsg{skillsDir: dir})
-	return answer.Allowed(), err
-}
-
-func promptTerminal(ctx context.Context, msg approvalMsg) (agent.Approval, error) {
-	m := &approvalModel{approvalPrompt: newApprovalPrompt(msg), width: 80, height: 24}
+func (TerminalSkillPrompter) TrustSkills(ctx context.Context, dir string) (bool, error) {
+	m := &approvalModel{approvalPrompt: newApprovalPrompt(approvalMsg{skillsDir: dir}), width: 80, height: 24}
 	_, err := tea.NewProgram(m, tea.WithContext(ctx), tea.WithOutput(os.Stderr), tea.WithoutSignalHandler()).Run()
 	if ctx.Err() != nil {
-		return agent.Approval{}, ctx.Err()
+		return false, ctx.Err()
 	}
 	if err != nil {
-		return agent.Approval{}, err
+		return false, err
 	}
 	if m.result == nil {
-		return agent.Approval{}, context.Canceled
+		return false, context.Canceled
 	}
-	return *m.result, nil
+	return m.result.Allowed(), nil
 }
 
 type approvalModel struct {

@@ -40,8 +40,10 @@ type approvalAction uint8
 
 const (
 	// Deny ends the turn. DenyAndContinue returns a refusal to the model.
+	// DenyCalls does too, but still runs calls that needed no approval.
 	Deny approvalAction = iota
 	DenyAndContinue
+	DenyCalls
 	ApproveOnce
 	ApproveAll
 )
