@@ -98,9 +98,8 @@ func (td *TensorData) SafetensorsReader() io.Reader {
 	binary.Write(headerBuf, binary.LittleEndian, uint64(len(headerJSON)))
 	headerBuf.Write(headerJSON)
 
-	// Return multi-reader: header + tensor data
-	td.reader.Seek(0, io.SeekStart)
-	return io.MultiReader(headerBuf, td.reader)
+	// Give the wrapper its own cursor over the same raw tensor data.
+	return io.MultiReader(headerBuf, io.NewSectionReader(td.reader, 0, td.reader.Size()))
 }
 
 // SafetensorsSize returns the total size of the safetensors-wrapped tensor.
@@ -284,8 +283,8 @@ func BuildPackedSafetensorsReaderWithMetadata(tensors []*TensorData, metadata ma
 	readers := make([]io.Reader, 0, 1+len(tensors))
 	readers = append(readers, headerBuf)
 	for _, td := range tensors {
-		td.reader.Seek(0, io.SeekStart)
-		readers = append(readers, td.reader)
+		// Aliased tensors may share a source reader but need separate cursors.
+		readers = append(readers, io.NewSectionReader(td.reader, 0, td.reader.Size()))
 	}
 
 	return io.MultiReader(readers...)
