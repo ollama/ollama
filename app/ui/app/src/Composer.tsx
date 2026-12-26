@@ -383,9 +383,9 @@ function DropView({ high }: { high?: boolean }) {
   const incognito = useStore((s) => !!s.open?.chat.incognito);
   return (
     <div
-      className={`pointer-events-none absolute inset-y-1.5 right-1.5 z-30 grid animate-fade justify-items-center rounded-[14px] border-2 border-accent bg-accent-tint ${high ? "items-start pt-[16vh]" : "items-center"} ${incognito ? "left-1.5" : "left-[calc(var(--edge,0px)+6px)]"}`}
+      className={`pointer-events-none absolute inset-y-1.5 right-1.5 z-30 grid animate-fade justify-items-center rounded-[14px] border-2 border-accent bg-accent/9 ${high ? "items-start pt-[16vh]" : "items-center"} ${incognito ? "left-1.5" : "left-[calc(var(--edge,0px)+6px)]"}`}
     >
-      <span className="rounded-full bg-accent px-3.5 py-1.5 text-[13px] font-medium text-white shadow-[0_4px_14px_rgba(0,0,0,0.12)]">
+      <span className="rounded-full bg-(--system) px-3.5 py-1.5 text-[13px] font-medium text-white shadow-[0_4px_14px_rgba(0,0,0,0.12)]">
         Drop files here
       </span>
     </div>

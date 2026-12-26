@@ -68,6 +68,8 @@
   --color-glass-hover: rgba(0, 0, 0, 0.04);
   --color-glass-active: rgba(0, 0, 0, 0.1);
   --color-bubble: rgb(242, 242, 242);
+  /* The system's accent color, for the caret and check marks. */
+  --color-accent: var(--system);
   --color-blue: rgb(37, 99, 235);
   --color-orange: rgb(245, 158, 11);
   --color-blue-bg: rgb(239, 246, 255);
@@ -348,6 +350,16 @@
   }
 }
 
+/* --system is the accent color as the system has it. */
+:root {
+  --system: #007aff;
+}
+@supports (color: AccentColor) {
+  :root {
+    --system: AccentColor;
+  }
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     --color-page: rgb(22, 22, 22);
@@ -366,6 +378,7 @@
     --color-glass-hover: rgba(255, 255, 255, 0.06);
     --color-glass-active: rgba(255, 255, 255, 0.11);
     --color-bubble: rgb(42, 42, 42);
+    --color-accent: color-mix(in srgb, var(--system) 85%, white);
     --color-blue: rgb(96, 165, 250);
     --color-orange: rgb(251, 191, 36);
     --color-blue-bg: rgba(96, 165, 250, 0.14);
@@ -476,28 +489,6 @@
   background-clip: text;
   color: transparent;
   animation: shimmer 1.8s linear infinite;
-}
-
-/* The system's accent color, as the caret is, for a menu's check marks. */
-@utility text-accent {
-  color: #007aff;
-  color: AccentColor;
-}
-
-/* The accent color as a fill and an outline, for the drop view. */
-@utility bg-accent {
-  background-color: #007aff;
-  background-color: AccentColor;
-}
-@utility border-accent {
-  border-color: #007aff;
-  border-color: AccentColor;
-}
-
-/* A light tint of it, over what's under. */
-@utility bg-accent-tint {
-  background: color-mix(in srgb, #007aff 9%, transparent);
-  background: color-mix(in srgb, AccentColor 9%, transparent);
 }
 
 /* Where the find box goes: the window's top right corner, or the chat's with
@@ -650,11 +641,10 @@
   select {
     user-select: text;
   }
-  /* The caret is the system's accent color, as in a native text field. */
+  /* The caret is the accent color, as in a native text field. */
   textarea,
   input {
-    caret-color: #007aff;
-    caret-color: AccentColor;
+    caret-color: var(--color-accent);
   }
   a {
     cursor: default;
