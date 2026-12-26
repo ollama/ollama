@@ -1229,7 +1229,7 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 	selectedChildDigest := ""
 	if mf.MediaType == manifest.MediaTypeManifestList {
 		var childDigest string
-		mf, childDigest, err = pullSelectedManifest(ctx, n, mf, runner, regOpts, fn)
+		mf, childDigest, err = pullSelectedManifest(ctx, n, mf, runner, regOpts)
 		if err != nil {
 			return err
 		}
@@ -1435,7 +1435,7 @@ func checkPullRequires(requires, clientVersion string) error {
 	return nil
 }
 
-func pullSelectedManifest(ctx context.Context, n model.Name, parent *manifest.Manifest, runner string, regOpts *registryOptions, fn func(api.ProgressResponse)) (*manifest.Manifest, string, error) {
+func pullSelectedManifest(ctx context.Context, n model.Name, parent *manifest.Manifest, runner string, regOpts *registryOptions) (*manifest.Manifest, string, error) {
 	child, err := manifest.SelectManifestReferenceForRunner(parent.Manifests, runner)
 	if err != nil {
 		return nil, "", err

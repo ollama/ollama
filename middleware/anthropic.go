@@ -23,9 +23,27 @@ import (
 // AnthropicWriter wraps the response writer to transform Ollama responses to Anthropic format
 type AnthropicWriter struct {
 	BaseWriter
-	stream    bool
-	id        string
-	converter *anthropic.StreamConverter
+	stream        bool
+	id            string
+	converter     *anthropic.StreamConverter
+	maxTokens     int
+	contextLength int
+}
+
+func (w *AnthropicWriter) SetContextLength(n int) { w.contextLength = n }
+
+func (*AnthropicWriter) PromptTooLongMessage(tokens, limit int) string {
+	return anthropic.PromptTooLongMessage(tokens, limit)
+}
+
+// Ollama reports both output and context limits as "length". Use the
+// original request budget, since the runner caps num_predict to fit.
+func (w *AnthropicWriter) withContextStopReason(r api.ChatResponse) api.ChatResponse {
+	if r.DoneReason == "length" && r.EvalCount < w.maxTokens &&
+		w.contextLength > 0 && r.PromptEvalCount+r.EvalCount >= w.contextLength {
+		r.DoneReason = "model_context_window_exceeded"
+	}
+	return r
 }
 
 func (w *AnthropicWriter) writeError(data []byte) (int, error) {
@@ -59,17 +77,14 @@ func (w *AnthropicWriter) writeEvent(eventType string, data any) error {
 }
 
 func (w *AnthropicWriter) writeResponse(data []byte) (int, error) {
-	var chunk struct {
-		api.ChatResponse
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(data, &chunk); err != nil {
+	chatResponse, errMsg, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
-	if w.stream && chunk.Error != "" {
+	if w.stream && errMsg != "" {
 		return w.writeError(data)
 	}
-	chatResponse := chunk.ChatResponse
+	chatResponse = w.withContextStopReason(chatResponse)
 
 	if w.stream {
 		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
@@ -104,6 +119,8 @@ func (w *AnthropicWriter) Write(data []byte) (int, error) {
 // Anthropic-format response (server_tool_use + web_search_tool_result + text).
 type WebSearchAnthropicWriter struct {
 	BaseWriter
+	// LocalChat keeps typed runner errors through web search follow-ups.
+	LocalChat      func(context.Context, api.ChatRequest, func(api.ChatResponse) error) error
 	newLoopContext func() (context.Context, context.CancelFunc)
 	inner          *AnthropicWriter
 	req            anthropic.MessagesRequest // original Anthropic request
@@ -135,6 +152,12 @@ func (w *WebSearchAnthropicWriter) SetThinking(think *api.ThinkValue) {
 	w.chatReq.Think = think
 }
 
+func (w *WebSearchAnthropicWriter) SetContextLength(n int) { w.inner.SetContextLength(n) }
+
+func (w *WebSearchAnthropicWriter) PromptTooLongMessage(tokens, limit int) string {
+	return w.inner.PromptTooLongMessage(tokens, limit)
+}
+
 type webSearchLoopResult struct {
 	response anthropic.MessagesResponse
 	loopErr  *webSearchLoopError
@@ -164,18 +187,17 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 		return w.inner.writeError(data)
 	}
 
-	var chunk struct {
-		api.ChatResponse
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(data, &chunk); err != nil {
+	chatResponse, errMsg, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
-	if w.stream && chunk.Error != "" {
+	if w.stream && errMsg != "" {
 		w.terminalSent = true
 		return w.inner.writeError(data)
 	}
-	chatResponse := chunk.ChatResponse
+	if w.stream {
+		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+	}
 	w.recordObservedUsage(chatResponse.Metrics)
 
 	if w.stream && w.loopInFlight {
@@ -333,6 +355,11 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 
 		followUpResponse, err := w.callFollowUpChat(ctx, followUpMessages, followUpTools)
 		if err != nil {
+			if anthropic.IsPromptTooLong(err) {
+				// The search succeeded. Return its results so the client can compact and continue.
+				final := api.ChatResponse{DoneReason: "model_context_window_exceeded"}
+				return w.combineServerAndFinalContent(serverContent, final, usage), nil
+			}
 			logutil.TraceContext(ctx, "anthropic middleware: followup /api/chat failed",
 				"loop", loop,
 				"query", query,
@@ -512,7 +539,7 @@ func (w *WebSearchAnthropicWriter) startLoopContext() (context.Context, context.
 }
 
 func (w *WebSearchAnthropicWriter) combineServerAndFinalContent(serverContent []anthropic.ContentBlock, finalResponse api.ChatResponse, usage anthropic.Usage) anthropic.MessagesResponse {
-	converted := anthropic.ToMessagesResponse(w.inner.id, finalResponse)
+	converted := anthropic.ToMessagesResponse(w.inner.id, w.inner.withContextStopReason(finalResponse))
 
 	content := make([]anthropic.ContentBlock, 0, len(serverContent)+len(converted.Content))
 	content = append(content, serverContent...)
@@ -551,12 +578,22 @@ func loopServerToolUseID(messageID string, loop int) string {
 }
 
 func (w *WebSearchAnthropicWriter) callFollowUpChat(ctx context.Context, messages []api.Message, tools api.Tools) (api.ChatResponse, error) {
-	return doFollowUpChat(ctx, *w.chatReq, messages, tools)
+	if w.LocalChat == nil {
+		return doFollowUpChat(ctx, *w.chatReq, messages, tools)
+	}
+	req := *w.chatReq
+	req.Messages, req.Tools, req.Stream = messages, tools, new(false)
+	var resp api.ChatResponse
+	err := w.LocalChat(ctx, req, func(r api.ChatResponse) error {
+		KeepArgumentNumbers(r.Message)
+		resp = r
+		return nil
+	})
+	return resp, err
 }
 
 func (w *WebSearchAnthropicWriter) writePassthroughStreamChunk(chatResponse api.ChatResponse) error {
-	w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
-	events := w.inner.converter.Process(chatResponse)
+	events := w.inner.converter.Process(w.inner.withContextStopReason(chatResponse))
 	for _, event := range events {
 		switch e := event.Data.(type) {
 		case anthropic.MessageStartEvent:
@@ -778,11 +815,16 @@ func (w *WebSearchAnthropicWriter) sendError(errorCode, query string, usage anth
 	return w.writeTerminalResponse(response)
 }
 
+type anthropicRequestKey struct{}
+
+// IsAnthropicRequest also covers in-process web search follow-ups.
+func IsAnthropicRequest(ctx context.Context) bool {
+	return ctx.Value(anthropicRequestKey{}) != nil
+}
+
 // AnthropicMessagesMiddleware handles Anthropic Messages API requests
 func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		requestCtx := c.Request.Context()
-
 		var req anthropic.MessagesRequest
 		err := c.ShouldBindJSON(&req)
 		if err != nil {
@@ -815,12 +857,15 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 		// Set think to nil when being used with Anthropic API to connect to tools like claude code
 		c.Set("relax_thinking", true)
 
+		KeepArgumentNumbers(chatReq.Messages...)
 		var b bytes.Buffer
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, anthropic.NewError(http.StatusInternalServerError, err.Error()))
 			return
 		}
 
+		requestCtx := context.WithValue(c.Request.Context(), anthropicRequestKey{}, true)
+		c.Request = c.Request.WithContext(requestCtx)
 		c.Request.Body = io.NopCloser(&b)
 
 		messageID := anthropic.GenerateMessageID()
@@ -833,6 +878,7 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 			stream:     req.Stream,
 			id:         messageID,
 			converter:  anthropic.NewStreamConverter(messageID, req.Model, estimatedTokens),
+			maxTokens:  req.MaxTokens,
 		}
 
 		if req.Stream {

@@ -31,6 +31,7 @@ import (
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -284,6 +285,10 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
+		var tooLong errtypes.PromptTooLongError
+		if resp.StatusCode == http.StatusBadRequest && json.Unmarshal(respBody, &tooLong) == nil && tooLong.Valid() {
+			return tooLong
+		}
 		return api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(respBody))}
 	}
 

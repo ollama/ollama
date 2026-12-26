@@ -10,6 +10,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/types/errtypes"
 )
 
 // Model is the interface that model implementations must satisfy.
@@ -35,6 +36,15 @@ type Model interface {
 // PromptTokenValidator rejects prompt tokens a model cannot consume safely.
 type PromptTokenValidator interface {
 	ValidatePromptToken(int32) error
+}
+
+// PromptTooLong preserves the token count after any media expansion.
+func PromptTooLong(tokens, limit int) error {
+	return errtypes.PromptTooLongError{
+		PromptTokens:  tokens,
+		ContextLength: limit,
+		Message:       fmt.Sprintf("input length (%d tokens) exceeds the model's maximum context length (%d tokens)", tokens, limit),
+	}
 }
 
 // SkippedTensorsModel identifies checkpoint tensors to exclude from MLX loading.

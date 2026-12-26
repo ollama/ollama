@@ -89,7 +89,7 @@ func rendererForName(name string) Renderer {
 		renderer := &CogitoRenderer{isThinking: true}
 		return renderer
 	case "deepseek3.1":
-		renderer := &DeepSeek3Renderer{IsThinking: true, Variant: Deepseek31}
+		renderer := &DeepSeek3Renderer{IsThinking: true}
 		return renderer
 	case "deepseek-v41":
 		return &DeepSeekV41Renderer{}

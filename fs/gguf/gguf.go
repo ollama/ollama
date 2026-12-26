@@ -310,9 +310,7 @@ func readArray(f *File) (any, error) {
 	}
 }
 
-type skippedArray struct {
-	size int
-}
+type skippedArray struct{}
 
 func readArrayData[T any](f *File, n uint64) (any, error) {
 	size, err := checkedLength(n, "array size", MaxArraySize)
@@ -328,7 +326,7 @@ func readArrayData[T any](f *File, n uint64) (any, error) {
 		if _, err := io.CopyN(io.Discard, f.reader, int64(size*width)); err != nil {
 			return nil, err
 		}
-		return skippedArray{size: size}, nil
+		return skippedArray{}, nil
 	}
 
 	s := make([]T, 0, min(size, 4096))
@@ -355,7 +353,7 @@ func readArrayString(f *File, n uint64) (any, error) {
 				return nil, err
 			}
 		}
-		return skippedArray{size: size}, nil
+		return skippedArray{}, nil
 	}
 
 	s := make([]string, 0, min(size, 4096))

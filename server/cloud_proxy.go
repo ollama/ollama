@@ -201,7 +201,7 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 		return
 	}
 
-	copyProxyRequestHeaders(outReq.Header, c.Request.Header)
+	copyProxyHeaders(outReq.Header, c.Request.Header)
 	transformChat := path == "/api/chat" && c.GetBool(cloudWebSearchOrchestrationKey)
 	if transformChat {
 		// Let net/http negotiate and decode gzip. Client encodings describe the
@@ -236,7 +236,7 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 		resp.Header.Del("Content-Type")
 		resp.Header.Del("Content-Length")
 	}
-	copyProxyResponseHeaders(c.Writer.Header(), resp.Header)
+	copyProxyHeaders(c.Writer.Header(), resp.Header)
 	if transformChat {
 		c.Writer.Header().Del("Content-Encoding")
 		if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
@@ -509,21 +509,7 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func copyProxyRequestHeaders(dst, src http.Header) {
-	connectionTokens := connectionHeaderTokens(src)
-	for key, values := range src {
-		if isHopByHopHeader(key) || isConnectionTokenHeader(key, connectionTokens) {
-			continue
-		}
-
-		dst.Del(key)
-		for _, value := range values {
-			dst.Add(key, value)
-		}
-	}
-}
-
-func copyProxyResponseHeaders(dst, src http.Header) {
+func copyProxyHeaders(dst, src http.Header) {
 	connectionTokens := connectionHeaderTokens(src)
 	for key, values := range src {
 		if isHopByHopHeader(key) || isConnectionTokenHeader(key, connectionTokens) {
