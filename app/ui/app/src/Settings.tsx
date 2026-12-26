@@ -15,7 +15,7 @@ import {
   autoWorks,
 } from "./store";
 import type { Ollama } from "./types";
-import { Avatar, Page, Pill, Switch } from "./ui";
+import { Avatar, Page, Pill, Switch, Tag } from "./ui";
 import { Drawn } from "./icons";
 
 // lengths are the context lengths to choose from. 0 is the server's own, by
@@ -218,7 +218,8 @@ export function Settings() {
             <Row
               icon="terminal"
               label="Agent mode"
-              detail="Let chats work in a folder on this computer: read and edit files, run commands, and show what changed."
+              tag="Preview"
+              detail={`Let chats work in a folder on this ${computer}: read and edit files, run commands, and show what changed.`}
               control={
                 <Switch
                   label="Agent mode"
@@ -366,12 +367,14 @@ function Card({ children }: { children: ReactNode }) {
 function Row({
   icon,
   label,
+  tag,
   detail,
   control,
   children,
 }: {
   icon: string;
   label: string;
+  tag?: string;
   detail: string;
   control?: ReactNode;
   children?: ReactNode;
@@ -382,7 +385,10 @@ function Row({
         <Drawn name={icon} />
       </span>
       <div className="min-w-0 flex-1">
-        <div className="text-[14px]/6 font-medium">{label}</div>
+        <div className="flex items-center gap-2 text-[14px]/6 font-medium">
+          {label}
+          {tag && <Tag>{tag}</Tag>}
+        </div>
         <div className="text-[14px]/6 text-muted">{detail}</div>
         {children && <div className="mt-2">{children}</div>}
       </div>

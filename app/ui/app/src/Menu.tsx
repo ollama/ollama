@@ -222,20 +222,3 @@ export function Row({
     </button>
   );
 }
-
-// Tag is a small grey pill after a row's label, such as Cloud.
-export function Tag({
-  blue,
-  children,
-}: {
-  blue?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <span
-      className={`rounded-md px-1.5 py-px text-[12px] ${blue ? "bg-blue-bg text-blue" : "bg-hover text-muted"}`}
-    >
-      {children}
-    </span>
-  );
-}

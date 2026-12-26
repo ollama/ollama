@@ -250,24 +250,10 @@ export function Progress({ pull: { completed = 0, total } }: { pull: Pull }) {
   );
 }
 
-// Tag is a small pill: the model a turn ran on, or a folder.
-export function Tag({
-  icon,
-  cloud,
-  children,
-  title,
-}: {
-  icon?: string;
-  cloud?: boolean;
-  children: ReactNode;
-  title?: string;
-}) {
+// Tag is a small gray pill after a name, such as Preview.
+export function Tag({ children }: { children: ReactNode }) {
   return (
-    <span
-      title={title}
-      className={`inline-flex items-center gap-1 rounded-full px-2 py-[3px] text-[11.5px] font-medium whitespace-nowrap ${cloud ? "bg-cyan-bg text-cyan" : "bg-hover text-text2"}`}
-    >
-      {icon && <Icon name={icon} size={10} weight="semibold" />}
+    <span className="rounded-full bg-hover px-2 text-[12px]/5 font-normal text-muted">
       {children}
     </span>
   );
