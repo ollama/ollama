@@ -2557,18 +2557,18 @@ func llamaServerChatMessage(msg Message) (map[string]any, error) {
 	}
 
 	parts := make([]map[string]any, 0, len(msg.Media)+1)
-	if msg.Content != "" {
-		parts = append(parts, map[string]any{
-			"type": "text",
-			"text": msg.Content,
-		})
-	}
 	for _, media := range msg.Media {
 		part, err := llamaServerChatMediaPart(media)
 		if err != nil {
 			return nil, err
 		}
 		parts = append(parts, part)
+	}
+	if msg.Content != "" {
+		parts = append(parts, map[string]any{
+			"type": "text",
+			"text": msg.Content,
+		})
 	}
 	converted["content"] = parts
 	return converted, nil
