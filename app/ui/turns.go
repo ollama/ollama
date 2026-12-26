@@ -929,7 +929,11 @@ func (cs *chats) session(ctx context.Context, c chat, k keeper) (*agent.Session,
 		SupportsImages: sees,
 		Compactor:      &agent.SimpleCompactor{Client: cs.client, Options: agent.CompactionOptions{ContextWindowTokens: window}},
 	}
-	opts := agent.RunOptions{ChatID: c.ID, Model: name, Think: think(c.Effort)}
+	opts := agent.RunOptions{ChatID: c.ID, Model: name}
+	// The effort saved may be one for another model, which this one can't do.
+	if slices.Contains(offered(show).Levels, c.Effort) {
+		opts.Think = think(c.Effort)
+	}
 	p := k.t.p
 	usesTools := agent.SupportsTasks(show.Capabilities)
 	system := strings.TrimSpace(show.System + "\n\n" + cs.instructions(name, cloud, show.System != "", usesTools && !p.Agent))

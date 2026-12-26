@@ -70,9 +70,12 @@ export function useEfforts(): { levels: string[]; level: string } {
     // reply begins.
   }, [prefs?.model, status]);
   const now = efforts.get(prefs?.model ?? "");
+  const levels = now?.levels ?? [];
+  const chosen = prefs?.effort ?? "";
   return {
-    levels: now?.levels ?? [],
-    level: prefs?.effort || now?.default || "",
+    levels,
+    // The one saved may be for another model.
+    level: !now || levels.includes(chosen) ? chosen : (now.default ?? ""),
   };
 }
 

@@ -235,29 +235,33 @@ func efforts(ctx context.Context, client *api.Client, model string) Efforts {
 	if err != nil {
 		return Efforts{Levels: []string{"off", "low", "medium", "high"}}
 	}
+	return offered(show)
+}
+
+func offered(show *api.ShowResponse) Efforts {
 	if !slices.Contains(show.Capabilities, "thinking") {
 		return Efforts{Levels: []string{"off"}, Default: "off"}
 	}
-	var offered []string
+	var levels []string
 	var def string
 	if show.Thinking != nil {
 		for _, v := range show.Thinking.Values {
-			if e := effort(v); e != "" && !slices.Contains(offered, e) {
-				offered = append(offered, e)
+			if e := effort(v); e != "" && !slices.Contains(levels, e) {
+				levels = append(levels, e)
 			}
 		}
 		def = effort(show.Thinking.Default)
 	}
-	if slices.ContainsFunc(offered, func(e string) bool { return e != "off" && e != "on" }) {
-		offered = slices.DeleteFunc(offered, func(e string) bool { return e == "on" })
+	if slices.ContainsFunc(levels, func(e string) bool { return e != "off" && e != "on" }) {
+		levels = slices.DeleteFunc(levels, func(e string) bool { return e == "on" })
 	}
-	if len(offered) == 0 {
+	if len(levels) == 0 {
 		return Efforts{Levels: []string{"off", "low", "medium", "high"}}
 	}
-	if !slices.Contains(offered, def) {
+	if !slices.Contains(levels, def) {
 		def = ""
 	}
-	return Efforts{Levels: offered, Default: def}
+	return Efforts{Levels: levels, Default: def}
 }
 
 // effort is one of Ollama's thinking values as an effort: off, on, or a
