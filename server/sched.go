@@ -589,7 +589,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			maxNumCtx := s.maxNumCtx[schedulerModelKey(req.model)]
-			fitContext = completion && req.numCtxAuto && maxNumCtx == 0 && len(gpus) > 0 && !explicitPartialGPUOffload(req.opts, f)
+			fitContext = completion && req.numCtxAuto && maxNumCtx == 0 && req.opts.NumGPU != 0 && !explicitPartialGPUOffload(req.opts, f)
 			if fitContext {
 				req.opts.NumCtx = minFitContext(req.model)
 			} else if req.numCtxAuto && maxNumCtx > 0 {
@@ -611,6 +611,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
 			config.FitContext = fitContext
+			if fitContext && len(loadGpus) == 0 {
+				// Without a GPU, llama-server counts all the RAM in the machine.
+				config.ReservedMemory = systemInfo.PhysicalMemory - min(systemInfo.PhysicalMemory, systemInfo.FreeMemory)
+			}
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp
@@ -664,7 +668,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	if !req.model.IsMLX() {
 		// Only a model that shares these GPUs can make room.
 		req.loadGPUs = loadGpus
-		requireFull = requireFull && len(loadGpus) > 0 && !explicitPartialGPUOffload(launchOpts, f) &&
+		requireFull = requireFull && (len(loadGpus) > 0 || fitContext) && !explicitPartialGPUOffload(launchOpts, f) &&
 			s.findRunnerToUnload(loadGpus...) != nil
 	}
 

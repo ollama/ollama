@@ -874,9 +874,13 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	if !ok {
 		pad = defaultFitTargetMiB
 	}
-	reserved := make([]uint64, max(len(launch.gpus), 1))
-	for i, gpu := range launch.gpus {
-		reserved[i] = (gpu.ReservedMemory + bytesPerMiB - 1) / bytesPerMiB
+	mib := func(bytes uint64) uint64 { return (bytes + bytesPerMiB - 1) / bytesPerMiB }
+	reserved := []uint64{mib(launch.config.ReservedMemory)}
+	if len(launch.gpus) > 0 {
+		reserved = reserved[:0]
+		for _, gpu := range launch.gpus {
+			reserved = append(reserved, mib(gpu.ReservedMemory))
+		}
 	}
 	if !ok && slices.Max(reserved) == 0 {
 		return launch.extraEnvs
