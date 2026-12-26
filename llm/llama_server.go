@@ -577,6 +577,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	}
 	cmd.SysProcAttr = LlamaServerSysProcAttr
 	SetupLlamaServerCommandEnv(cmd, exe, launch.gpuLibs, launch.extraEnvsForStart())
+	cmd.Env = launch.withUnifiedSlotLimit(cmd.Env)
 
 	slog.Info("starting llama-server", "cmd", cmd)
 	slog.Debug("subprocess", "", filteredEnv(cmd.Env))
@@ -591,6 +592,30 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		return nil, 0, fmt.Errorf("assign llama-server to runner job: %w", err)
 	}
 	return cmd, port, nil
+}
+
+// withUnifiedSlotLimit keeps num_ctx per request when the user opts into a
+// shared KV pool. Otherwise llama-server gives each slot the entire pool.
+func (launch llamaServerLaunchConfig) withUnifiedSlotLimit(env []string) []string {
+	if launch.decision || launch.embedding || launch.numParallel < 2 || launch.opts.NumCtx <= 0 {
+		return env
+	}
+	var unified string
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		switch key {
+		case "LLAMA_ARG_KV_UNIFIED_PER_SLOT":
+			return env // Respect explicit overrides, including zero.
+		case "LLAMA_ARG_KV_UNIFIED":
+			unified = value
+		}
+	}
+	// Match llama.cpp's common_arg_utils::is_truthy.
+	switch unified {
+	case "1", "true", "on", "enabled":
+		return append(env, "LLAMA_ARG_KV_UNIFIED_PER_SLOT="+strconv.Itoa(launch.opts.NumCtx))
+	}
+	return env
 }
 
 // SetupLlamaServerCommandEnv configures the environment for a llama-server

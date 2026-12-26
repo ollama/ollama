@@ -4707,3 +4707,41 @@ func TestLlamaServerRejectsMediaWithTokenizedPrompt(t *testing.T) {
 		t.Fatalf("generated %v, error %v", *generated, err)
 	}
 }
+
+func TestUnifiedSlotLimit(t *testing.T) {
+	const enabled = "LLAMA_ARG_KV_UNIFIED=1"
+	const limit = "LLAMA_ARG_KV_UNIFIED_PER_SLOT="
+	for _, tt := range []struct {
+		name                string
+		env                 []string
+		parallel, ctx       int
+		embedding, decision bool
+		want                string
+	}{
+		{"default", nil, 4, 512, false, false, ""},
+		{"disabled", []string{"LLAMA_ARG_KV_UNIFIED=0"}, 4, 512, false, false, ""},
+		{"unknown", []string{"LLAMA_ARG_KV_UNIFIED=maybe"}, 4, 512, false, false, ""},
+		{"parallel", []string{"OTHER=1", enabled}, 4, 512, false, false, limit + "512"},
+		{"true", []string{"LLAMA_ARG_KV_UNIFIED=true"}, 3, 8192, false, false, limit + "8192"},
+		{"on", []string{"LLAMA_ARG_KV_UNIFIED=on"}, 2, 1024, false, false, limit + "1024"},
+		{"enabled", []string{"LLAMA_ARG_KV_UNIFIED=enabled"}, 4, 2048, false, false, limit + "2048"},
+		{"override", []string{enabled, limit + "256"}, 4, 512, false, false, ""},
+		{"uncapped", []string{limit + "0", enabled}, 4, 512, false, false, ""},
+		{"single", []string{enabled}, 1, 512, false, false, ""},
+		{"embedding", []string{enabled}, 4, 512, true, false, ""},
+		{"unknown context", []string{enabled}, 4, 0, false, false, ""},
+		{"decision", []string{enabled}, 4, 512, false, true, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			launch := llamaServerLaunchConfig{numParallel: tt.parallel, embedding: tt.embedding, decision: tt.decision}
+			launch.opts.NumCtx = tt.ctx
+			want := slices.Clone(tt.env)
+			if tt.want != "" {
+				want = append(want, tt.want)
+			}
+			if got := launch.withUnifiedSlotLimit(tt.env); !slices.Equal(got, want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+		})
+	}
+}
