@@ -1476,6 +1476,11 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	if runner.numCtxAuto && req.numCtxAuto {
 		optsNew.NumCtx = optsExisting.NumCtx
 	}
+	// Patch B: Avoid destructive runner reload thrashing when the already-loaded
+	// KV-cache context strictly subsumes the incoming request's num_ctx.
+	if optsNew.NumCtx > 0 && optsNew.NumCtx <= optsExisting.NumCtx {
+		optsNew.NumCtx = optsExisting.NumCtx
+	}
 	if runner.numBatchAuto && req.numBatchAuto {
 		optsNew.NumBatch = optsExisting.NumBatch
 	}
