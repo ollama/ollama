@@ -19,11 +19,7 @@ func (l layout) contentRows(boxHeight int) int { return max(0, l.height-boxHeigh
 func (m *chatModel) View() string {
 	view := m.view()
 	if !m.transcript.reading() && m.transcript.history == nil {
-		// One blank row between the conversation and what's live, unless it's
-		// the next step in a list.
-		if !m.transcript.continuesList() {
-			view = "\n" + view
-		}
+		view = "\n" + view // One blank row between the conversation and what's live.
 		m.transcript.viewRows = strings.Count(view, "\n") + 1
 	}
 	return inlineStart + view
@@ -50,7 +46,7 @@ func (m *chatModel) view() string {
 	var lines []string
 	switch {
 	case approving:
-		lines := hang(groupRows(m.transcript.live.explored, l.width-gutter, m.transcript.show, true))
+		lines := hang(groupRows(m.transcript.live.explored, l.width-gutter, m.transcript.show))
 		card := m.overlay.approval.lines(l.width, l.height-1)
 		if len(lines) > 0 && len(lines)+1+len(card) < l.height {
 			card = append(append(lines, ""), card...)

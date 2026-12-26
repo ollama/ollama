@@ -91,22 +91,21 @@ func TestStepsFold(t *testing.T) {
 		return newChatEntry(chatEntry{role: "tool", detail: "bash", status: status, args: map[string]any{"command": command}, content: "output of " + command})
 	}
 	read := newChatEntry(chatEntry{role: "tool", detail: "read", status: agent.ToolStatusDone, args: map[string]any{"path": "src/config.ts"}})
-	rows := func(live, open bool, steps ...chatEntry) string {
-		return stripChatANSI(strings.Join(groupRows(steps, 80, showing{output: open}, live), "\n"))
+	rows := func(open bool, steps ...chatEntry) string {
+		return stripChatANSI(strings.Join(groupRows(steps, 80, showing{output: open}), "\n"))
 	}
-	few := []chatEntry{read, step("ls", agent.ToolStatusDone), step("make", agent.ToolStatusFailed)}
-	if got := rows(false, false, few...); strings.Count(got, "\n") != 2 || !strings.Contains(got, "make failed") {
-		t.Errorf("three steps = %q", got)
+	many := []chatEntry{read, step("ls", agent.ToolStatusDone), step("make", agent.ToolStatusFailed)}
+	if got := rows(false, many[1]); got != "Ran ls" {
+		t.Errorf("one step = %q", got)
 	}
-	many := append(few, step("pwd", agent.ToolStatusDone))
-	if got := rows(false, false, many...); got != "Read config.ts, ran 3 commands, 1 failed" {
-		t.Errorf("four steps = %q", got)
+	if got := rows(false, many...); got != "Read config.ts, ran 2 commands, 1 failed" {
+		t.Errorf("steps in a row = %q", got)
 	}
-	if got := rows(true, false, many...); strings.Count(got, "\n") != 3 || !strings.Contains(got, "pwd") {
-		t.Errorf("four steps while working = %q", got)
+	if got := rows(false, append(many, step("pwd", agent.ToolStatusRunning))...); got != "Read config.ts, ran 2 commands, 1 failed\nRunning pwd" {
+		t.Errorf("while working = %q", got)
 	}
-	if got := rows(false, true, many...); strings.Count(got, "output of ") != 3 {
-		t.Errorf("four steps opened = %q", got)
+	if got := rows(true, many...); strings.Count(got, "output of ") != 2 {
+		t.Errorf("opened = %q", got)
 	}
 }
 
@@ -141,10 +140,10 @@ func TestWaitingIsAStep(t *testing.T) {
 		emit(&agent.ToolFinished{ToolCallID: id, ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: args})
 		m.Update(api.ChatRequest{})
 		if id == "b" {
-			see("after it", "Ran go test ./a\nRan go test ./b\nWorking")
+			see("after it", "Ran 2 commands\nWorking")
 		}
 	}
-	see("many steps", "Ran 4 commands\nRan go test ./c\nRan go test ./d\nWorking")
+	see("many steps", "Ran 4 commands\nWorking")
 	emit(&agent.MessageDelta{Content: "Hello"})
 	see("words", "Hello")
 	live.since = time.Now().Add(-2 * time.Second)

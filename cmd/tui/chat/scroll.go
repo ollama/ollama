@@ -24,7 +24,6 @@ type block struct {
 	edge    bool // starts at the left edge, not in the text column
 	joins   bool // sits right under the block before it
 	past    bool // above what the shell has written since
-	oneStep bool // printed as a one-line step
 	gone    bool // leaves the conversation when an earlier message is sent again
 	printed []string
 }
@@ -43,7 +42,7 @@ func (b *block) rows(width int, show showing) []string {
 	case b.step != nil:
 		return stepRows(*b.step, width, show.output)
 	case b.steps != nil:
-		return groupRows(b.steps, width, show, false)
+		return groupRows(b.steps, width, show)
 	}
 	return b.text
 }
@@ -68,7 +67,6 @@ func rowHeight(line string, width int) int {
 func (m *transcript) layOut(i int) []string {
 	b := &m.blocks[i]
 	rows := b.render(m.size.width, m.show)
-	b.oneStep = b.step != nil && len(rows) == 1
 	b.printed = nil
 	if len(rows) == 0 {
 		return nil
@@ -76,7 +74,7 @@ func (m *transcript) layOut(i int) []string {
 	gap := true
 	for j := i - 1; j >= 0; j-- {
 		if before := &m.blocks[j]; !before.past && len(before.printed) > 0 {
-			gap = !b.joins && !(b.oneStep && before.oneStep)
+			gap = !b.joins
 			break
 		}
 	}
@@ -85,20 +83,6 @@ func (m *transcript) layOut(i int) []string {
 	}
 	b.printed = rows
 	return b.paint(rows)
-}
-
-// continuesList reports whether the live view is a one-line step that will be
-// printed right under the last one.
-func (m *transcript) continuesList() bool {
-	if m.live.running == nil || m.live.running.detail != "write" || len(m.live.explored) > 0 || len(m.live.lines) > 0 {
-		return false
-	}
-	for i := m.done - 1; i >= 0; i-- {
-		if b := &m.blocks[i]; !b.past && len(b.printed) > 0 {
-			return b.oneStep
-		}
-	}
-	return false
 }
 
 func (m *transcript) add(b block) tea.Cmd {
@@ -181,7 +165,6 @@ func (m *transcript) redraw() tea.Cmd {
 // all renders the whole conversation for the reader.
 func (m *transcript) all(width int) []string {
 	var rows []string
-	tight := false
 	for i := range m.blocks {
 		b := &m.blocks[i]
 		var lines []string
@@ -191,11 +174,10 @@ func (m *transcript) all(width int) []string {
 		if len(lines) == 0 {
 			continue
 		}
-		one := b.step != nil && len(lines) == 1
-		if len(rows) > 0 && !b.joins && !(one && tight) {
+		if len(rows) > 0 && !b.joins {
 			rows = append(rows, "")
 		}
-		rows, tight = append(rows, lines...), one
+		rows = append(rows, lines...)
 	}
 	return rows
 }
@@ -321,7 +303,7 @@ func stepRows(entry chatEntry, width int, open bool) []string {
 		return rows
 	}
 	if entry.status == agent.ToolStatusRunning {
-		return []string{stepLine(entry, width, !open)}
+		return []string{stepLine(entry, width, open)}
 	}
 	v, target := toolVerb(entry.detail), toolTarget(entry.detail, entry.args)
 	shell, words := isShellToolName(entry.detail), ""
@@ -333,13 +315,13 @@ func stepRows(entry chatEntry, width int, open bool) []string {
 	var head string
 	switch entry.status {
 	case agent.ToolStatusDenied:
-		head = gray.Render("Didn’t "+strings.ToLower(v.do)) + " " + target
+		head = stepText("Didn’t "+strings.ToLower(v.do), target, open)
 	case agent.ToolStatusSkipped, agent.ToolStatusDisabled:
-		head = gray.Render("Skipped") + " " + target
+		head = stepText("Skipped", target, open)
 	default:
 		if entry.folds() {
-			head = stepLine(entry, width, !open)
-		} else if head = gray.Render(v.past) + " " + target; entry.status == agent.ToolStatusFailed {
+			head = stepLine(entry, width, open)
+		} else if head = stepText(v.past, target, open); entry.status == agent.ToolStatusFailed {
 			head = bad.Render("Couldn’t "+strings.ToLower(v.do)) + " " + target
 		}
 	}

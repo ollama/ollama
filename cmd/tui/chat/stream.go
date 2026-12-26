@@ -400,14 +400,12 @@ func (m *transcript) visibleLines(width, available int, now *chatEntry) []string
 		if now != nil {
 			steps = append(slices.Clone(steps), *now)
 		}
-		lines = groupRows(steps, width-gutter, m.show, true)
-		tail := m.outputTail(width - gutter - 2)
-		if len(lines) > 0 && strings.HasPrefix(lines[len(lines)-1], "  ") { // Under a folded step.
-			tail = indentLines(tail, "  ")
+		lines = groupRows(steps, width-gutter, m.show)
+		if m.show.output {
+			lines = append(lines, m.outputTail(width-gutter)...)
 		}
-		lines = append(lines, tail...)
 	case now != nil:
-		lines = append(slices.Clone(lines), "", stepLine(*now, width-gutter, true))
+		lines = append(slices.Clone(lines), "", stepLine(*now, width-gutter, m.show.output))
 	}
 	if m.history == nil {
 		lines = hang(lines)
