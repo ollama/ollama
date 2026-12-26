@@ -295,7 +295,7 @@ func TestResponsesCompactUsesOrdinarySelectedCloudModel(t *testing.T) {
 	if err := json.Unmarshal(bodies[0], &summaryRequest); err != nil {
 		t.Fatal(err)
 	}
-	if summaryRequest.Model != "fixture" || summaryRequest.Stream {
+	if summaryRequest.Model != "fixture:cloud" || summaryRequest.Stream {
 		t.Fatalf("unexpected upstream summary request: %+v", summaryRequest)
 	}
 	if len(summaryRequest.Tools) != 1 || summaryRequest.Tools[0].Name != openai.CreateSummaryToolName {

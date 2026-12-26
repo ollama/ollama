@@ -756,6 +756,14 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Use the returned cloud model for follow-ups and set it before emitting response.created.
+	if len(w.buffered) == 0 && response.Model != w.inner.model && isCloudModelName(w.inner.model) && isCloudModelName(response.Model) {
+		w.inner.model = response.Model
+		w.chat.Model = response.Model
+		if w.inner.stream {
+			w.inner.converter = openai.NewResponsesStreamConverter(w.inner.responseID, w.inner.itemID, response.Model, w.req)
+		}
+	}
 	if w.inner.stream {
 		w.buffered = append(w.buffered, response)
 		_, hasWebSearch, _ := findWebSearchToolCall(response.Message.ToolCalls)

@@ -115,7 +115,12 @@ func cloudPassthroughMiddleware(disabledOperation string) gin.HandlerFunc {
 			return
 		}
 
-		normalizedBody, err := replaceJSONModelField(body, modelRef.Base)
+		model = modelRef.Base
+		switch c.Request.URL.Path {
+		case "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages":
+			model += ":cloud"
+		}
+		normalizedBody, err := replaceJSONModelField(body, model)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			c.Abort()

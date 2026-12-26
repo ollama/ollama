@@ -343,7 +343,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	if modelRef.Source == modelSourceCloud {
 		// TODO(drifkin): evaluate an `/api/*` passthrough for cloud where the
 		// original body (modulo model name normalization) is sent to cloud.
-		req.Model = modelRef.Base
+		req.Model = modelRef.Base + ":cloud"
 		req.Runner = ""
 		proxyCloudJSONRequest(c, req, cloudErrRemoteInferenceUnavailable)
 		return
@@ -3142,7 +3142,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	if modelRef.Source == modelSourceCloud {
-		req.Model = modelRef.Base
+		req.Model = modelRef.Base + ":cloud"
 		req.Runner = ""
 		middleware.KeepArgumentNumbers(req.Messages...)
 		if c.GetBool(cloudWebSearchOrchestrationKey) {
