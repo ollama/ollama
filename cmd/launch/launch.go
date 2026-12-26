@@ -13,6 +13,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/config"
+	"github.com/ollama/ollama/internal/modelref"
 	modelpkg "github.com/ollama/ollama/types/model"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -187,6 +188,11 @@ type ManagedAutodiscoveryCloudIntegration interface {
 	UsesOllamaCloud() bool
 }
 
+// ConfigFileIntegration writes its own config file when launched with --config.
+type ConfigFileIntegration interface {
+	ConfigureOnly(model string, models []LaunchModel) error
+}
+
 // RestoreHintIntegration can provide a short restore command after launch
 // switches an app into a launch-managed mode.
 type RestoreHintIntegration interface {
@@ -284,7 +290,7 @@ func LaunchCmd(checkServerHeartbeat func(cmd *cobra.Command, args []string) erro
 		Short: "Launch the Ollama menu or an integration",
 		Long: `Launch the Ollama interactive menu, or directly launch a specific integration.
 
-Without arguments, this is equivalent to running 'ollama' directly.
+Without arguments, choose a model or app from the interactive menu.
 Flags and extra arguments require an integration name.
 
 Supported integrations:
@@ -328,6 +334,9 @@ Examples:
 			if len(args) > 0 && launchCommandIsClaudeDesktop(args[0]) {
 				return fmt.Errorf("Claude Desktop can only be restored from the command line: ollama launch claude-desktop --restore")
 			}
+			if len(args) > 0 && strings.EqualFold(args[0], "pi") {
+				return nil
+			}
 			return checkServerHeartbeat(cmd, args)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -365,7 +374,7 @@ Examples:
 				return nil
 			}
 
-			if modelFlag != "" && isCloudModelName(modelFlag) {
+			if !strings.EqualFold(name, "pi") && modelFlag != "" && isCloudModelName(modelFlag) {
 				if client, err := api.ClientFromEnvironment(); err == nil {
 					if disabled, _ := cloudStatusDisabled(cmd.Context(), client); disabled {
 						fmt.Fprintf(os.Stderr, "Warning: ignoring --model %s because cloud is disabled\n", modelFlag)
@@ -378,7 +387,8 @@ Examples:
 			forceConfigure := configFlag || (modelFlag == "" && !headlessYes)
 			if forceConfigure && !configFlag && modelFlag == "" {
 				if _, runner, err := LookupIntegration(name); err == nil {
-					if _, ok := runner.(ManagedAutodiscoveryIntegration); ok {
+					switch runner.(type) {
+					case ManagedAutodiscoveryIntegration, *Pi:
 						forceConfigure = false
 					}
 				}
@@ -399,7 +409,7 @@ Examples:
 		},
 	}
 
-	cmd.Flags().StringVar(&modelFlag, "model", "", "Model to use")
+	cmd.Flags().StringVarP(&modelFlag, "model", "m", "", "Model to use")
 	cmd.Flags().BoolVar(&configFlag, "config", false, "Configure without launching")
 	cmd.Flags().BoolVar(&restoreFlag, "restore", false, "Restore an integration to its default profile")
 	cmd.Flags().BoolVarP(&yesFlag, "yes", "y", false, "Automatically answer yes to confirmation prompts")
@@ -482,6 +492,25 @@ func LaunchIntegration(ctx context.Context, req IntegrationLaunchRequest) error 
 	if req.Restore {
 		return restoreIntegration(name, runner, req)
 	}
+	if pi, ok := runner.(*Pi); ok {
+		restorePolicy := withLaunchConfirmPolicy(policy.confirmPolicy())
+		defer restorePolicy()
+		if req.ConfigureOnly {
+			_, err := preparePi(req)
+			return err
+		}
+		return pi.Run(req.ModelOverride, nil, req.ExtraArgs)
+	}
+	if openCode, ok := runner.(*OpenCode); ok && !req.ConfigureOnly {
+		binary, err := selectOpenCodeProfileBinary(ctx)
+		if err != nil {
+			return err
+		}
+		// The registry runner is shared. Keep the selection local to this launch.
+		launch := *openCode
+		launch.profileBinary = &binary
+		runner = &launch
+	}
 	if policy.Confirm == LaunchConfirmAutoApprove && !isInteractiveSession() && req.ModelOverride == "" {
 		if _, ok := runner.(ManagedAutodiscoveryIntegration); !ok {
 			return fmt.Errorf("headless --yes launch for %s requires --model <model>", name)
@@ -506,6 +535,11 @@ func LaunchIntegration(ctx context.Context, req IntegrationLaunchRequest) error 
 	if managed, ok := runner.(ManagedSingleModel); ok {
 		if err := EnsureIntegrationInstalled(name, runner); err != nil {
 			return err
+		}
+		if name == chatGPTIntegrationName {
+			if err := codexAppRouterHealth(); err != nil {
+				return err
+			}
 		}
 		return launchClient.launchManagedSingleIntegration(ctx, name, runner, managed, saved, req)
 	}
@@ -590,23 +624,28 @@ func (c *launcherClient) buildLauncherIntegrationState(ctx context.Context, info
 	if err != nil {
 		return LauncherIntegrationState{}, err
 	}
+	if _, ok := integration.spec.Runner.(*Pi); ok {
+		return LauncherIntegrationState{
+			Name:            info.Name,
+			DisplayName:     info.DisplayName,
+			Description:     info.Description,
+			Installed:       integration.installed,
+			AutoInstallable: integration.autoInstallable,
+			Selectable:      integration.installed || integration.autoInstallable,
+			InstallHint:     integration.installHint,
+		}, nil
+	}
 	var currentModel string
 	var usable bool
 	if autodiscovery, ok := integration.spec.Runner.(ManagedAutodiscoveryIntegration); ok {
-		currentModel, usable, err = c.launcherManagedAutodiscoveryState(ctx, info.Name, autodiscovery)
-		if err != nil {
-			return LauncherIntegrationState{}, err
-		}
+		currentModel, usable = c.launcherManagedAutodiscoveryState(ctx, info.Name, autodiscovery)
 	} else if managed, ok := integration.spec.Runner.(ManagedSingleModel); ok {
 		currentModel, usable, err = c.launcherManagedModelState(ctx, info.Name, managed)
 		if err != nil {
 			return LauncherIntegrationState{}, err
 		}
 	} else {
-		currentModel, usable, err = c.launcherModelState(ctx, info.Name, integration.editor)
-		if err != nil {
-			return LauncherIntegrationState{}, err
-		}
+		currentModel, usable = c.launcherModelState(ctx, info.Name, integration.editor)
 	}
 
 	return LauncherIntegrationState{
@@ -624,24 +663,24 @@ func (c *launcherClient) buildLauncherIntegrationState(ctx context.Context, info
 	}, nil
 }
 
-func (c *launcherClient) launcherModelState(ctx context.Context, name string, isEditor bool) (string, bool, error) {
+func (c *launcherClient) launcherModelState(ctx context.Context, name string, isEditor bool) (string, bool) {
 	cfg, loadErr := loadStoredIntegrationConfig(name)
 	hasModels := loadErr == nil && len(cfg.Models) > 0
 	if !hasModels {
-		return "", false, nil
+		return "", false
 	}
 
 	if isEditor {
 		filtered := c.filterDisabledCloudModels(ctx, cfg.Models)
 		if len(filtered) > 0 {
-			return filtered[0], true, nil
+			return filtered[0], true
 		}
-		return cfg.Models[0], false, nil
+		return cfg.Models[0], false
 	}
 
 	model := cfg.Models[0]
 	usable, usableErr := c.savedModelUsable(ctx, model)
-	return model, usableErr == nil && usable, nil
+	return model, usableErr == nil && usable
 }
 
 func (c *launcherClient) launcherManagedModelState(ctx context.Context, name string, managed ManagedSingleModel) (string, bool, error) {
@@ -670,18 +709,18 @@ func (c *launcherClient) launcherManagedModelState(ctx context.Context, name str
 	return current, usable, nil
 }
 
-func (c *launcherClient) launcherManagedAutodiscoveryState(ctx context.Context, name string, autodiscovery ManagedAutodiscoveryIntegration) (string, bool, error) {
+func (c *launcherClient) launcherManagedAutodiscoveryState(ctx context.Context, name string, autodiscovery ManagedAutodiscoveryIntegration) (string, bool) {
 	if autodiscovery.AutodiscoveryConfigured() {
-		return autodiscovery.AutodiscoveredModel(), c.managedAutodiscoveryUsable(ctx, autodiscovery), nil
+		return autodiscovery.AutodiscoveredModel(), c.managedAutodiscoveryUsable(ctx, autodiscovery)
 	}
 
 	cfg, loadErr := loadStoredIntegrationConfig(name)
 	if loadErr == nil {
 		if current := primaryModelFromConfig(cfg); current != "" {
-			return current, false, nil
+			return current, false
 		}
 	}
-	return "", false, nil
+	return "", false
 }
 
 func (c *launcherClient) resolveRunModel(ctx context.Context, req RunModelRequest) (string, error) {
@@ -789,6 +828,9 @@ func (c *launcherClient) launchEditorIntegration(ctx context.Context, name strin
 		launchModels = c.resolveRunModels(ctx, name, models)
 	}
 
+	if name == "opencode" && len(req.ExtraArgs) == 0 {
+		launchModels = openCodeRuntimeModels(launchModels, c.recommendations(ctx))
+	}
 	return launchAfterConfiguration(name, runner, models[0], launchModels, req)
 }
 
@@ -815,10 +857,7 @@ func (c *launcherClient) launchManagedSingleIntegration(ctx context.Context, nam
 	configured := false
 	var runModels []LaunchModel
 	if needsConfigure || req.ModelOverride != "" || liveConfigMissing || liveConfigDrifted || !savedMatchesModels(saved, []string{target}) {
-		configureModels, err := c.managedSingleConfigureModels(ctx, managed, target)
-		if err != nil {
-			return err
-		}
+		configureModels := c.managedSingleConfigureModels(ctx, managed, target)
 		resolvedModels := c.resolveRunModels(ctx, name, configureModels)
 		if primary, ok := findLaunchModel(resolvedModels, target); ok {
 			runModels = []LaunchModel{primary}
@@ -955,10 +994,10 @@ func printRestoreSuccess(integration any) {
 	}
 }
 
-func (c *launcherClient) managedSingleConfigureModels(ctx context.Context, managed ManagedSingleModel, target string) ([]string, error) {
+func (c *launcherClient) managedSingleConfigureModels(ctx context.Context, managed ManagedSingleModel, target string) []string {
 	models := []string{target}
 	if _, ok := managed.(ManagedModelListConfigurer); !ok {
-		return models, nil
+		return models
 	}
 
 	items, _, err := c.loadSelectableModels(ctx, []string{target}, target, "no models available")
@@ -966,14 +1005,13 @@ func (c *launcherClient) managedSingleConfigureModels(ctx context.Context, manag
 		// Managed integrations that can use a model catalog should still be
 		// configurable with an explicit target even if the broader inventory
 		// cannot be loaded in the moment.
-		//nolint:nilerr
-		return models, nil
+		return models
 	}
 
 	for _, item := range items {
 		models = append(models, item.Name)
 	}
-	return dedupeModelList(models), nil
+	return dedupeModelList(models)
 }
 
 func (c *launcherClient) resolveSingleIntegrationTarget(ctx context.Context, name string, runner Runner, current string, req IntegrationLaunchRequest) (string, bool, error) {
@@ -1283,18 +1321,8 @@ func (c *launcherClient) ensureModelsReadyFor(ctx context.Context, models []stri
 
 	cloudModels := make(map[string]bool, len(models))
 	for _, model := range models {
-		if prompt := deprecatedLaunchModelPrompt(model, label, commandName, cloudRec, localRec); prompt != "" {
-			ok, err := ConfirmPromptWithOptions(prompt, ConfirmOptions{
-				YesLabel: "Launch anyway",
-				NoLabel:  "Pick another model",
-				Default:  ConfirmDefaultNo,
-			})
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return errDeprecatedLaunchModelDeclined
-			}
+		if err := confirmDeprecatedLaunchModel(model, label, commandName, cloudRec, localRec); err != nil {
+			return err
 		}
 		isCloudModel := isCloudModelName(model)
 		if isCloudModel {
@@ -1305,6 +1333,23 @@ func (c *launcherClient) ensureModelsReadyFor(ctx context.Context, models []stri
 		}
 	}
 	return ensureAuth(ctx, c.apiClient, cloudModels, models)
+}
+
+func confirmDeprecatedLaunchModel(model, label, commandName, cloudRec, localRec string) error {
+	if prompt := deprecatedLaunchModelPrompt(model, label, commandName, cloudRec, localRec); prompt != "" {
+		ok, err := ConfirmPromptWithOptions(prompt, ConfirmOptions{
+			YesLabel: "Launch anyway",
+			NoLabel:  "Pick another model",
+			Default:  ConfirmDefaultNo,
+		})
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errDeprecatedLaunchModelDeclined
+		}
+	}
+	return nil
 }
 
 func (c *launcherClient) agentCapableRecommendations(ctx context.Context) (cloud, local string) {
@@ -1482,9 +1527,10 @@ func hasLocalModel(inventory []LaunchModel, name string) bool {
 
 func (c *launcherClient) resolveRunModels(ctx context.Context, integration string, models []string) []LaunchModel {
 	recommendations := c.recommendations(ctx)
-	if integration == "codex" {
-		// Codex reads its /model choices from the generated catalog. Include
-		// installed tool-capable models as well as the requested starting model.
+	if integration == "codex" || integration == "kimi" {
+		// Codex reads its /model choices from a generated catalog and Kimi Code
+		// from config.toml. Include installed tool-capable models as well as the
+		// requested starting model.
 		if inventory, err := c.modelInventory().Load(ctx); err == nil {
 			cloudDisabled := false
 			if slices.ContainsFunc(inventory, func(model LaunchModel) bool { return model.Remote || isCloudModelName(model.Name) }) {
@@ -1516,15 +1562,40 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 			resolved[i].Thinking = thinking.Clone()
 		}
 	}
-	if integration != "codex" && integration != chatGPTIntegrationName && integration != codexAppIntegrationName {
+	if !slices.Contains([]string{"claude", "codex", "opencode", chatGPTIntegrationName, codexAppIntegrationName}, integration) {
 		return resolved
 	}
 	showCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	for i := range resolved {
+		if integration == "claude" {
+			resolved[i].ServingContextLength = 0
+			resolved[i].claudeContextFormat = ""
+			if resolved[i].Remote || isCloudModelName(resolved[i].Name) {
+				continue
+			}
+		}
 		if showCtx.Err() == nil {
-			if show, err := c.apiClient.Show(showCtx, &api.ShowRequest{Model: resolved[i].Name}); err == nil && show.Thinking.Valid() {
-				resolved[i].Thinking = show.Thinking.Clone()
+			if show, err := c.apiClient.Show(showCtx, &api.ShowRequest{Model: resolved[i].Name}); err == nil {
+				if show.Thinking.Valid() {
+					resolved[i].Thinking = show.Thinking.Clone()
+				}
+				// Serving limits must be fresh and come from this launch's server.
+				// Architecture metadata and automatic targets are not allocations.
+				if integration != "claude" || show.RemoteHost != "" || show.RemoteModel != "" {
+					continue
+				}
+				if show.ServingContextLength > 0 {
+					maximum, known := modelInfoContextLength(show.ModelInfo)
+					if !known || show.ServingContextLength <= maximum {
+						resolved[i].ServingContextLength = show.ServingContextLength
+					}
+				} else if show.ServingContextLength == 0 && slices.Contains(show.Capabilities, modelpkg.CapabilityCompletion) {
+					switch show.Details.Format {
+					case "gguf", "safetensors":
+						resolved[i].claudeContextFormat = show.Details.Format
+					}
+				}
 			}
 		}
 	}
@@ -1532,7 +1603,19 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 }
 
 func launchModelRecommendationKey(name string) string {
-	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), ":latest"))
+	ref, err := modelref.ParseRef(name)
+	if err != nil {
+		return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), ":latest"))
+	}
+	key := strings.ToLower(strings.TrimSuffix(ref.Base, ":latest"))
+	switch ref.Source {
+	case modelref.ModelSourceCloud:
+		return key + ":cloud"
+	case modelref.ModelSourceLocal:
+		return key + ":local"
+	default:
+		return key
+	}
 }
 
 func runIntegration(runner Runner, modelName string, models []LaunchModel, args []string) error {
@@ -1544,6 +1627,11 @@ func runIntegration(runner Runner, modelName string, models []LaunchModel, args 
 
 func launchAfterConfiguration(name string, runner Runner, model string, models []LaunchModel, req IntegrationLaunchRequest) error {
 	if req.ConfigureOnly {
+		if configurable, ok := runner.(ConfigFileIntegration); ok {
+			if err := configurable.ConfigureOnly(model, models); err != nil {
+				return err
+			}
+		}
 		launch, err := ConfirmPrompt(fmt.Sprintf("Launch %s now?", runner))
 		if err != nil {
 			return err

@@ -19,6 +19,8 @@ type multimodalConfig struct {
 	BOITokenID   int32         `json:"boi_token_id"`
 	EOITokenID   int32         `json:"eoi_token_id"`
 
+	VisionSoftTokensPerImage int32 `json:"vision_soft_tokens_per_image"`
+
 	AudioConfig  *AudioConfig `json:"audio_config"`
 	AudioTokenID int32        `json:"audio_token_id"`
 	BOATokenID   int32        `json:"boa_token_id"`
@@ -63,6 +65,11 @@ func parseMultimodalConfig(configData []byte) (multimodalConfig, error) {
 		}
 	default:
 		mm.VisionConfig = nil
+	}
+
+	// Don't shrink images below a larger budget the checkpoint declares.
+	if v := mm.VisionConfig; v != nil && mm.VisionSoftTokensPerImage > defaultVisionSoftTokens {
+		v.minSoftTokens = min(mm.VisionSoftTokensPerImage, visionSoftTokenBudgets[len(visionSoftTokenBudgets)-1])
 	}
 
 	switch a := mm.AudioConfig; {

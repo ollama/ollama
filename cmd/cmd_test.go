@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -265,6 +267,62 @@ func TestShowInfo(t *testing.T) {
 		}
 	})
 
+	t.Run("safetensors_bias_and_gamma_vectors", func(t *testing.T) {
+		bias := api.Tensor{Name: "proj.bias", Type: "BF16", Shape: []uint64{32}}
+		gamma := api.Tensor{Name: "vision.ls_1.gamma", Type: "BF16", Shape: []uint64{32}}
+		mixed := []api.Tensor{
+			{Name: "norm.weight", Type: "BF16", Shape: []uint64{32}},
+			bias,
+			{Name: "linear_attn.dt_bias", Type: "F32", Shape: []uint64{8}},
+			gamma,
+			{Name: "proj.weight", Type: "nvfp4", Shape: []uint64{32, 64}},
+			{Name: "experts.bias", Type: "F32", Shape: []uint64{4, 32}},
+			{Name: "experts.gamma", Type: "F32", Shape: []uint64{4, 32}},
+		}
+		for _, tt := range []struct {
+			name    string
+			format  string
+			tensors []api.Tensor
+			verbose bool
+			want    []string
+		}{
+			{"mixed", manifest.FormatSafetensors, mixed, true, []string{
+				"norm.weight BF16 [32]", "linear_attn.dt_bias F32 [8]",
+				"proj.weight nvfp4 [32 64]", "experts.bias F32 [4 32]", "experts.gamma F32 [4 32]",
+			}},
+			{"only filtered vectors", manifest.FormatSafetensors, []api.Tensor{bias, gamma}, true, nil},
+			{"GGUF", manifest.FormatGGUF, []api.Tensor{bias, gamma}, true, []string{"proj.bias BF16 [32]", "vision.ls_1.gamma BF16 [32]"}},
+			{"plain", manifest.FormatSafetensors, mixed, false, nil},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				var b bytes.Buffer
+				if err := showInfo(&api.ShowResponse{
+					Details:   api.ModelDetails{Format: tt.format},
+					ModelInfo: map[string]any{"general.architecture": "test"},
+					Tensors:   tt.tensors,
+				}, tt.verbose, &b); err != nil {
+					t.Fatal(err)
+				}
+				if hasMetadata := strings.Contains(b.String(), "\n  Metadata\n"); hasMetadata != tt.verbose {
+					t.Errorf("metadata section present = %t, want %t", hasMetadata, tt.verbose)
+				}
+				_, table, found := strings.Cut(b.String(), "\n  Tensors\n")
+				if found != (len(tt.want) > 0) {
+					t.Errorf("tensor section present = %t, want %t", found, len(tt.want) > 0)
+				}
+				var rows []string
+				for _, line := range strings.Split(table, "\n") {
+					if fields := strings.Fields(line); len(fields) > 0 {
+						rows = append(rows, strings.Join(fields, " "))
+					}
+				}
+				if diff := cmp.Diff(tt.want, rows); diff != "" {
+					t.Errorf("unexpected tensor rows (-want +got):\n%s", diff)
+				}
+			})
+		}
+	})
+
 	t.Run("parameters", func(t *testing.T) {
 		var b bytes.Buffer
 		if err := showInfo(&api.ShowResponse{
@@ -399,6 +457,66 @@ Weigh anchor!
 		}
 	})
 
+	t.Run("single license entry unchanged", func(t *testing.T) {
+		var b bytes.Buffer
+		license := "MIT License\nCopyright (c) Ollama\n"
+		if err := showInfo(&api.ShowResponse{
+			Details: api.ModelDetails{
+				Family:            "test",
+				ParameterSize:     "7B",
+				QuantizationLevel: "FP16",
+			},
+			License:  license,
+			Licenses: []string{license},
+		}, false, &b); err != nil {
+			t.Fatal(err)
+		}
+
+		expect := `  Model
+    architecture    test    
+    parameters      7B      
+    quantization    FP16    
+
+  License
+    MIT License             
+    Copyright (c) Ollama    
+
+`
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("multiple licenses one row each", func(t *testing.T) {
+		var b bytes.Buffer
+		licenses := []string{"MIT License\nCopyright (c) Base", "Apache License 2.0\nCopyright (c) Draft"}
+		if err := showInfo(&api.ShowResponse{
+			Details: api.ModelDetails{
+				Family:            "test",
+				ParameterSize:     "7B",
+				QuantizationLevel: "FP16",
+			},
+			License:  strings.Join(licenses, "\n"),
+			Licenses: licenses,
+		}, false, &b); err != nil {
+			t.Fatal(err)
+		}
+
+		expect := `  Model
+    architecture    test    
+    parameters      7B      
+    quantization    FP16    
+
+  License
+    MIT License           
+    Apache License 2.0    
+
+`
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
 	t.Run("capabilities", func(t *testing.T) {
 		var b bytes.Buffer
 		if err := showInfo(&api.ShowResponse{
@@ -458,6 +576,98 @@ Weigh anchor!
 			t.Errorf("unexpected output (-want +got):\n%s", diff)
 		}
 	})
+}
+
+func TestPrintLicense(t *testing.T) {
+	t.Run("single license entry", func(t *testing.T) {
+		var b bytes.Buffer
+		license := "MIT License\nCopyright (c) Ollama\n"
+		printLicense(&b, &api.ShowResponse{
+			License:  license,
+			Licenses: []string{license},
+		})
+		// matches what a single joined license printed before Licenses existed
+		expect := "MIT License\nCopyright (c) Ollama\n\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("multiple licenses separated by headers", func(t *testing.T) {
+		var b bytes.Buffer
+		licenses := []string{"MIT License\nCopyright (c) Base\n", "Apache License 2.0\nCopyright (c) Draft\n"}
+		printLicense(&b, &api.ShowResponse{
+			License:  strings.Join(licenses, "\n"),
+			Licenses: licenses,
+		})
+		expect := "License 1 of 2\n\nMIT License\nCopyright (c) Base\n\n" +
+			"License 2 of 2\n\nApache License 2.0\nCopyright (c) Draft\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("blank line before each header without trailing newlines", func(t *testing.T) {
+		var b bytes.Buffer
+		licenses := []string{"COMMUNITY LICENSE\nend of agreement.", "Acceptable Use Policy\nreport misuse"}
+		printLicense(&b, &api.ShowResponse{
+			License:  strings.Join(licenses, "\n"),
+			Licenses: licenses,
+		})
+		expect := "License 1 of 2\n\nCOMMUNITY LICENSE\nend of agreement.\n\n" +
+			"License 2 of 2\n\nAcceptable Use Policy\nreport misuse\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("fallback to joined license from older servers", func(t *testing.T) {
+		var b bytes.Buffer
+		printLicense(&b, &api.ShowResponse{License: "MIT License\nCopyright (c) Ollama\n"})
+		expect := "MIT License\nCopyright (c) Ollama\n\n"
+		if diff := cmp.Diff(expect, b.String()); diff != "" {
+			t.Errorf("unexpected output (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("no licenses prints nothing", func(t *testing.T) {
+		var b bytes.Buffer
+		printLicense(&b, &api.ShowResponse{})
+		if b.Len() > 0 {
+			t.Errorf("expected no output, got %q", b.String())
+		}
+	})
+}
+
+func TestShowLicenses(t *testing.T) {
+	cases := []struct {
+		name     string
+		resp     *api.ShowResponse
+		expected []string
+	}{
+		{
+			name:     "no license at all",
+			resp:     &api.ShowResponse{},
+			expected: nil,
+		},
+		{
+			name:     "joined license from older servers",
+			resp:     &api.ShowResponse{License: "MIT License\n"},
+			expected: []string{"MIT License\n"},
+		},
+		{
+			name:     "licenses preferred over joined license",
+			resp:     &api.ShowResponse{License: "joined", Licenses: []string{"MIT License\n", "Apache License 2.0\n"}},
+			expected: []string{"MIT License\n", "Apache License 2.0\n"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.expected, showLicenses(tc.resp)); diff != "" {
+				t.Errorf("unexpected licenses (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
 
 func TestShowInfoRendersRunnerAlternates(t *testing.T) {
@@ -576,6 +786,125 @@ func TestDeleteHandler(t *testing.T) {
 	err := DeleteHandler(cmd, []string{"test-model-not-found"})
 	if err == nil || !strings.Contains(err.Error(), "model 'test-model-not-found' not found") {
 		t.Fatalf("DeleteHandler failed: expected error about stopping non-existent model, got %v", err)
+	}
+}
+
+// Output written to a pipe or file is plain text: word wrapping's cursor
+// escapes would reach whatever reads it, such as a speech model.
+func TestRunPipedOutputIsPlain(t *testing.T) {
+	text := "The sky is blue because of a phenomenon called Rayleigh scattering. When sunlight enters the atmosphere it travels through countless tiny gas molecules."
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/show":
+			json.NewEncoder(w).Encode(api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion}})
+		case "/api/generate":
+			for _, word := range strings.SplitAfter(text, " ") {
+				json.NewEncoder(w).Encode(api.GenerateResponse{Response: word})
+			}
+			json.NewEncoder(w).Encode(api.GenerateResponse{Done: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Setenv("OLLAMA_HOST", mockServer.URL)
+	t.Cleanup(mockServer.Close)
+
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	for _, f := range []string{"keepalive", "format", "think", "voice"} {
+		cmd.Flags().String(f, "", "")
+	}
+	for _, f := range []string{"verbose", "insecure", "nowordwrap", "hidethinking"} {
+		cmd.Flags().Bool(f, false, "")
+	}
+	var err error
+	out := captureStdout(t, func() {
+		err = RunHandler(cmd, []string{"chat-model", "Why is the sky blue?"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "\x1b") || strings.TrimSpace(out) != text {
+		t.Fatalf("piped output %q, want the plain response", out)
+	}
+}
+
+// A model that both chats and speaks chats in ollama run, and speaks the text
+// when --voice is given.
+func TestRunChatSpeechModelVoice(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		voice  string
+		speaks bool
+	}{
+		{name: "chat by default"},
+		{name: "speak with voice", voice: "default", speaks: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var speech []map[string]string
+			chats := 0
+			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch r.URL.Path {
+				case "/api/show":
+					json.NewEncoder(w).Encode(api.ShowResponse{
+						Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityAudio, model.CapabilitySpeech},
+					})
+				case "/v1/audio/speech":
+					var req map[string]string
+					json.NewDecoder(r.Body).Decode(&req)
+					speech = append(speech, req)
+					w.Write(append([]byte("RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"), make([]byte, 64)...))
+				case "/api/generate", "/api/chat":
+					chats++
+					json.NewEncoder(w).Encode(api.GenerateResponse{Response: "hi", Done: true})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Setenv("OLLAMA_HOST", mockServer.URL)
+			t.Cleanup(mockServer.Close)
+
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			for _, f := range []string{"keepalive", "format", "think", "voice"} {
+				cmd.Flags().String(f, "", "")
+			}
+			for _, f := range []string{"verbose", "insecure", "nowordwrap", "hidethinking"} {
+				cmd.Flags().Bool(f, false, "")
+			}
+			if tt.voice != "" {
+				if err := cmd.Flags().Set("voice", tt.voice); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var err error
+			out := captureStdout(t, func() {
+				err = RunHandler(cmd, []string{"chat-speech-model", "Hello from Ollama."})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !tt.speaks {
+				if len(speech) != 0 || chats != 1 {
+					t.Fatalf("%d speech and %d chat requests, want a chat", len(speech), chats)
+				}
+				return
+			}
+			if chats != 0 || len(speech) != 1 {
+				t.Fatalf("%d speech and %d chat requests, want speech", len(speech), chats)
+			}
+			if got := speech[0]; got["voice"] != tt.voice || !strings.Contains(got["input"], "Hello from Ollama.") {
+				t.Fatalf("speech request %v", got)
+			}
+			if !strings.HasPrefix(out, "RIFF") {
+				t.Fatalf("output %q, want a WAV", out[:min(len(out), 16)])
+			}
+		})
 	}
 }
 
@@ -991,6 +1320,65 @@ func TestRunEmbeddingModelNoInput(t *testing.T) {
 	err := RunHandler(cmd, []string{"test-embedding-model"})
 	if err == nil || !strings.Contains(err.Error(), "embedding models require input text") {
 		t.Fatalf("expected error about missing input, got %v", err)
+	}
+}
+
+func TestSigninHandlerBrowser(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux browser selection depends on the display environment")
+	}
+
+	const signinURL = "https://ollama.com/connect?name=test&key=example"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized", "signin_url": signinURL})
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+	// Skip request signing so the test does not depend on a local keypair.
+	t.Setenv("OLLAMA_AUTH", "0")
+
+	for _, tt := range []struct {
+		name, display, wayland string
+		wantOpen               bool
+	}{
+		{name: "headless"},
+		{name: "X11", display: ":0", wantOpen: true},
+		{name: "Wayland", wayland: "wayland-0", wantOpen: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("DISPLAY", tt.display)
+			t.Setenv("WAYLAND_DISPLAY", tt.wayland)
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			// Exercise the fallback that can launch a text browser.
+			opener := filepath.Join(dir, "www-browser")
+			if err := os.WriteFile(opener, []byte("#!/bin/sh\necho \"$1\" > \"$0.log\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			var err error
+			out := captureStdout(t, func() {
+				err = SigninHandler(cmd, nil)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out, fmt.Sprintf(ConnectInstructions, signinURL)) {
+				t.Errorf("missing sign-in instructions in %q", out)
+			}
+
+			got, err := os.ReadFile(opener + ".log")
+			if !tt.wantOpen {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected no browser invocation, got %q, err %v", got, err)
+				}
+			} else if err != nil || string(got) != signinURL+"\n" {
+				t.Fatalf("browser received %q, err %v, want %q", got, err, signinURL)
+			}
+		})
 	}
 }
 
@@ -1998,7 +2386,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("skips blobs the server already has", func(t *testing.T) {
 		client, bs := newClient(t, digest)
-		if _, err := createBlob(cmd, client, src, digest, p, false); err != nil {
+		if err := createBlob(cmd, client, src, digest, p, false); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 0 {
@@ -2008,7 +2396,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("uploads to a separate store", func(t *testing.T) {
 		client, bs := newClient(t)
-		if _, err := createBlob(cmd, client, src, digest, p, false); err != nil {
+		if err := createBlob(cmd, client, src, digest, p, false); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 1 || !bs.have[digest] {
@@ -2018,7 +2406,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("writes directly to a shared store", func(t *testing.T) {
 		client, bs := newClient(t)
-		if _, err := createBlob(cmd, client, src, digest, p, true); err != nil {
+		if err := createBlob(cmd, client, src, digest, p, true); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 0 {
@@ -2039,7 +2427,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("rejects a file whose digest changed", func(t *testing.T) {
 		client, _ := newClient(t)
-		_, err := createBlob(cmd, client, src, "sha256:"+strings.Repeat("0", 64), p, true)
+		err := createBlob(cmd, client, src, "sha256:"+strings.Repeat("0", 64), p, true)
 		if err == nil || !strings.Contains(err.Error(), "changed during create") {
 			t.Fatalf("error = %v, want digest mismatch", err)
 		}
@@ -2539,6 +2927,65 @@ func TestApplyShowResponseToRunOptions(t *testing.T) {
 	}
 }
 
+func TestApplyShowResponseRetainsThinkingControls(t *testing.T) {
+	info := &api.ShowResponse{Thinking: &model.Thinking{
+		Values:  []any{false, "low", "high"},
+		Default: "high",
+	}}
+	var opts runOptions
+	applyShowResponseToRunOptions(&opts, info)
+	if diff := cmp.Diff(info.Thinking, opts.ThinkingControls); diff != "" {
+		t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+	}
+	info.Thinking.Values[1] = "max"
+	if opts.ThinkingControls.Values[1] != "low" {
+		t.Fatal("thinking controls must not share the show response's values")
+	}
+}
+
+func TestApplyShowResponseTracksNoThinking(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		info api.ShowResponse
+		want bool
+	}{
+		{"known nonthinking", api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion}}, true},
+		{"false-only descriptor", api.ShowResponse{Thinking: &model.Thinking{Values: []any{false}, Default: false}}, true},
+		{"thinking", api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityThinking}}, false},
+		{"unknown capabilities", api.ShowResponse{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := runOptions{NoThinking: !tt.want}
+			applyShowResponseToRunOptions(&opts, &tt.info)
+			if opts.NoThinking != tt.want {
+				t.Fatalf("NoThinking = %t, want %t", opts.NoThinking, tt.want)
+			}
+		})
+	}
+}
+
+func TestApplyShowResponseReplacesThinkingControls(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		next *model.Thinking
+		want *model.Thinking
+	}{
+		{"different model", &model.Thinking{Values: []any{false, true}, Default: true}, &model.Thinking{Values: []any{false, true}, Default: true}},
+		{"no metadata", nil, nil},
+		{"invalid metadata", &model.Thinking{Values: []any{false, false}, Default: false}, nil},
+		{"nonthinking model", &model.Thinking{Values: []any{false}, Default: false}, &model.Thinking{Values: []any{false}, Default: false}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts runOptions
+			applyShowResponseToRunOptions(&opts, &api.ShowResponse{Thinking: &model.Thinking{Values: []any{false, "low"}, Default: "low"}})
+			applyShowResponseToRunOptions(&opts, &api.ShowResponse{Thinking: tt.next})
+			if diff := cmp.Diff(tt.want, opts.ThinkingControls); diff != "" {
+				t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestApplyShowResponseRefreshesMultimodal(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -2574,6 +3021,24 @@ func TestApplyShowResponseRefreshesMultimodal(t *testing.T) {
 				t.Fatal("loading a text-only model did not disable media input")
 			}
 		})
+	}
+}
+
+func TestRunOptionsCopyThinkingControls(t *testing.T) {
+	original := runOptions{ThinkingControls: &model.Thinking{
+		Values:  []any{false, "low"},
+		Default: "low",
+	}}
+	copied := original.Copy()
+	if diff := cmp.Diff(original.ThinkingControls, copied.ThinkingControls); diff != "" {
+		t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+	}
+	original.ThinkingControls.Values[1] = "high"
+	if copied.ThinkingControls.Values[1] != "low" {
+		t.Fatal("copied thinking controls must be independent")
+	}
+	if !(runOptions{NoThinking: true}).Copy().NoThinking {
+		t.Fatal("copied thinking support must match the original")
 	}
 }
 
@@ -2860,6 +3325,35 @@ func TestShowInfoImageCapability(t *testing.T) {
 	}
 }
 
+func TestShowInfoSpeechVoices(t *testing.T) {
+	var b bytes.Buffer
+	err := showInfo(&api.ShowResponse{
+		Details:      api.ModelDetails{Family: "phonon", ParameterSize: "31M", QuantizationLevel: "F32"},
+		Capabilities: []model.Capability{model.CapabilitySpeech},
+		Voices:       []string{"default", "Fairy Godmother", "Zoey"},
+	}, false, &b)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expect := "  Model\n" +
+		"    architecture    phonon    \n" +
+		"    parameters      31M       \n" +
+		"    quantization    F32       \n" +
+		"\n" +
+		"  Capabilities\n" +
+		"    speech    \n" +
+		"\n" +
+		"  Voices\n" +
+		"    default            \n" +
+		"    Fairy Godmother    \n" +
+		"    Zoey               \n" +
+		"\n"
+	if diff := cmp.Diff(expect, b.String()); diff != "" {
+		t.Errorf("unexpected output (-want +got):\n%s", diff)
+	}
+}
+
 func TestPushProgressMessage(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -3062,7 +3556,10 @@ func TestLoadOrUnloadModel_CloudModelAuth(t *testing.T) {
 						}
 					}
 				case "/api/generate":
-					w.WriteHeader(http.StatusOK)
+					w.Header().Set("Content-Type", "application/json")
+					if err := json.NewEncoder(w).Encode(api.GenerateResponse{Model: tt.model, Done: true, DoneReason: "load"}); err != nil {
+						t.Errorf("encode model load response: %v", err)
+					}
 				default:
 					http.NotFound(w, r)
 				}
@@ -3179,6 +3676,54 @@ func TestFormerAgentEntryPointsAreRejected(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "unknown") {
 				t.Fatalf("former agent entry point %q returned %v, want unknown command or flag", args, err)
+			}
+		})
+	}
+}
+
+func TestShowOrPullCloudNamespace(t *testing.T) {
+	for _, experimental := range []bool{false, true} {
+		t.Run(fmt.Sprint(experimental), func(t *testing.T) {
+			var installed atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Model, Name string }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/show":
+					if req.Model == "cloud/writer" && !installed.Load() {
+						http.NotFound(w, r)
+						return
+					}
+					fmt.Fprint(w, `{}`)
+				case "/api/pull":
+					if req.Name != "cloud/writer" && req.Model != "cloud/writer" {
+						t.Errorf("unexpected pull: %+v", req)
+					}
+					installed.Store(true)
+					fmt.Fprintln(w, `{"status":"success"}`)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+			client, err := api.ClientFromEnvironment()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			cmd.Flags().Bool(experimentalChatFlag, experimental, "")
+			_, got, err := showOrPullModel(cmd, client, "cloud/writer", "", false, "run")
+			want := "cloud/writer"
+			if experimental {
+				want = "writer:cloud"
+			}
+			if err != nil || got != want || installed.Load() == experimental {
+				t.Fatalf("resolved %q, pulled %v, err %v", got, installed.Load(), err)
 			}
 		})
 	}

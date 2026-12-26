@@ -3,6 +3,7 @@
 package mlxtest
 
 import (
+	"runtime/debug"
 	"sync"
 	"testing"
 
@@ -44,6 +45,36 @@ func SkipIfUnavailable(t *testing.T) {
 	if _, err := testThread(); err != nil {
 		t.Skipf("MLX not available: %v", err)
 	}
+}
+
+// SkipHeavy skips a test dominated by MLX computation when that would run
+// on the CPU under the race detector, which dominates the race job on CI's
+// GPU-less macOS runners. The test still runs without -race and on GPUs.
+func SkipHeavy(t testing.TB) {
+	t.Helper()
+	if !raceEnabled() {
+		return
+	}
+	if _, err := testThread(); err != nil {
+		t.Skipf("MLX not available: %v", err)
+	}
+	if !mlx.GPUIsAvailable() {
+		t.Skip("skipping compute-heavy MLX test on CPU under the race detector")
+	}
+}
+
+// raceEnabled reports whether the test binary was built with -race.
+func raceEnabled() bool {
+	build, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range build.Settings {
+		if setting.Key == "-race" {
+			return true
+		}
+	}
+	return false
 }
 
 // Run executes fn on the MLX thread shared by the package's test binary.

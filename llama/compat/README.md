@@ -24,14 +24,23 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   KV edits, tensor renames, skip-prefix tracking, tensor load operations, and
   small tensor repacking primitives.
 - `001-llama-cpp-hooks.patch` - small additive call-site edits in llama.cpp files.
-  It currently touches `src/llama-model-loader.cpp` and `tools/mtmd/clip.cpp`.
+  It currently touches `src/llama-model-loader.cpp` and `tools/mtmd/mtmd-model.cpp`
+  (the file upstream refactored and renamed from `tools/mtmd/clip.cpp`, first
+  seen at b12257, upstream #31865).
+- `002-vulkan-rdna2-flash-attn.patch` - turns off the scalar flash attention
+  tuning from upstream #34153 at head size 64 on RDNA2 cards with AMD's Windows
+  driver, where it more than halves prompt speed. Remove it once upstream fixes
+  this.
+- `003-draft-compute-logs.patch` - prefixes the draft context's compute buffer
+  logs with `draft_` so Ollama can track which pool grows after model load.
+  Remove it once upstream identifies the context in these messages.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under
   this directory by numeric filename order.
 
 The compatibility source files stay in this directory and are linked into the
-fetched llama.cpp targets. The patch file only adds call sites.
+fetched llama.cpp targets. `001-llama-cpp-hooks.patch` only adds call sites.
 
 ## Load-Time Hooks
 
@@ -55,9 +64,9 @@ The layer runs at a small set of loader hook points:
    evicted when the next tensor's first range arrives) and serves each
    requested (offset, size) range from it, so quantize memory stays at one
    op tensor, matching the whole-tensor `load_data_for` read it replaced.
-4. `mtmd/clip` constructor: `translate_clip_metadata` rewrites a clip-facing
+4. `mtmd/mtmd-model` loader constructor: `translate_clip_metadata` rewrites a clip-facing
    view of monolithic GGUFs into the mmproj form expected by llama.cpp.
-5. `mtmd/clip` tensor load loop: `maybe_load_tensor` applies clip-side load
+5. `mtmd/mtmd-model` tensor load loop: `maybe_load_tensor` applies clip-side load
    operations, such as F16 to F32 promotion, QKV merge, tensor repack, tensor
    split, or zero-fill.
 
@@ -111,7 +120,7 @@ dispatching them from `translate_metadata` / `translate_clip_metadata`. For
 monolithic vision models, also update the `compatClipArches` allowlist in
 `llm/llama_server.go` so Ollama passes the main GGUF as `--mmproj`.
 
-## Regenerating the Patch File
+## Regenerating the Patch Files
 
 After a llama.cpp bump moves the insertion points, re-apply the edits to a
 fresh checkout and run:
@@ -120,8 +129,14 @@ fresh checkout and run:
 cd /path/to/llama.cpp
 git diff -- \
     src/llama-model-loader.cpp \
-    tools/mtmd/clip.cpp \
+    tools/mtmd/mtmd-model.cpp \
     > /path/to/ollama/llama/compat/001-llama-cpp-hooks.patch
+git diff -- \
+    ggml/src/ggml-vulkan/ggml-vulkan.cpp \
+    > /path/to/ollama/llama/compat/002-vulkan-rdna2-flash-attn.patch
+git diff -- \
+    src/llama-context.cpp \
+    > /path/to/ollama/llama/compat/003-draft-compute-logs.patch
 ```
 
 ## Implementation Notes

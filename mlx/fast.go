@@ -7,13 +7,20 @@ import (
 	"unsafe"
 )
 
-func FastScaledDotProductAttention(q, k, v *Array, scale float32, mode string, mask *Array) *Array {
-	return FastScaledDotProductAttentionWithSinks(q, k, v, scale, mode, mask, nil)
+// FastSDPANoWindow disables sliding-window restriction for SDPA - each
+// query attends to the full key context.
+const FastSDPANoWindow = -1
+
+func FastScaledDotProductAttention(q, k, v *Array, scale float32, windowSize int, mode string, mask *Array) *Array {
+	return FastScaledDotProductAttentionWithSinks(q, k, v, scale, windowSize, mode, mask, nil)
 }
 
 // FastScaledDotProductAttentionWithSinks adds one learned softmax denominator
 // term per query head. A sink has no corresponding value vector.
-func FastScaledDotProductAttentionWithSinks(q, k, v *Array, scale float32, mode string, mask, sinks *Array) *Array {
+//
+// windowSize restricts each query to the most recent windowSize keys
+// (sliding window attention); pass FastSDPANoWindow for full context.
+func FastScaledDotProductAttentionWithSinks(q, k, v *Array, scale float32, windowSize int, mode string, mask, sinks *Array) *Array {
 	cMode := C.CString(mode)
 	defer C.free(unsafe.Pointer(cMode))
 
@@ -33,13 +40,8 @@ func FastScaledDotProductAttentionWithSinks(q, k, v *Array, scale float32, mode 
 	}
 
 	out := New("FAST_SDPA")
-	mlxCheck(C.mlx_fast_scaled_dot_product_attention(&out.ctx, q.ctx, k.ctx, v.ctx, C.float(scale), cMode, maskCtx, sinksCtx, C.bool(false), DefaultStream().ctx))
+	mlxCheck(C.mlx_fast_scaled_dot_product_attention(&out.ctx, q.ctx, k.ctx, v.ctx, C.float(scale), C.int(windowSize), cMode, maskCtx, sinksCtx, C.bool(false), DefaultStream().ctx))
 	return out
-}
-
-type LayerNorm struct {
-	Weight *Array `weight:"weight"`
-	Bias   *Array `weight:"bias"`
 }
 
 // fastGatedDeltaUpdate applies MLX's gated-delta recurrence and returns its
@@ -72,20 +74,4 @@ func fastGatedDeltaUpdate(q, k, v, gates, beta, state, mask *Array) (y, nextStat
 	mlxCheck(C.mlx_vector_array_get(&y.ctx, outVec, C.size_t(0)))
 	mlxCheck(C.mlx_vector_array_get(&nextState.ctx, outVec, C.size_t(1)))
 	return y, nextState
-}
-
-func (r *LayerNorm) Forward(x *Array, eps float32) *Array {
-	out := New("FAST_LAYERNORM")
-	mlxCheck(C.mlx_fast_layer_norm(&out.ctx, x.ctx, r.Weight.ctx, r.Bias.ctx, C.float(eps), DefaultStream().ctx))
-	return out
-}
-
-type RMSNorm struct {
-	Weight *Array `weight:"weight"`
-}
-
-func (r *RMSNorm) Forward(x *Array, eps float32) *Array {
-	out := New("FAST_RMSNORM")
-	mlxCheck(C.mlx_fast_rms_norm(&out.ctx, x.ctx, r.Weight.ctx, C.float(eps), DefaultStream().ctx))
-	return out
 }

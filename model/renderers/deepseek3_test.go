@@ -1028,7 +1028,7 @@ He found the key, unlocking a door to forgotten memories.<｜end▁of▁sentence
 		},
 	}
 
-	renderer := &DeepSeek3Renderer{IsThinking: true, Variant: Deepseek31}
+	renderer := &DeepSeek3Renderer{IsThinking: true}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			rendered, err := renderer.Render(tt.messages, tt.tools, tt.thinkValue)

@@ -1,0 +1,13 @@
+diff --git a/mlx/c/fast.cpp b/mlx/c/fast.cpp
+index 16d63b1..ec689d0 100644
+--- a/mlx/c/fast.cpp
++++ b/mlx/c/fast.cpp
+@@ -294,6 +294,8 @@ extern "C" int mlx_fast_gated_delta_update(
+                  : std::nullopt),
+             (mask.ctx ? std::make_optional(mlx_array_get_(mask))
+                       : std::nullopt),
++            std::nullopt,
++            false,
+             mlx_stream_get_(s)));
+   } catch (std::exception& e) {
+     mlx_error(e.what());

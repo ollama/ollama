@@ -2,9 +2,11 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -20,7 +22,7 @@ func TestCopyProxyRequestHeaders_StripsConnectionTokenHeaders(t *testing.T) {
 	src.Add("X-End-To-End", "keep-me")
 
 	dst := http.Header{}
-	copyProxyRequestHeaders(dst, src)
+	copyProxyHeaders(dst, src)
 
 	if got := dst.Get("Connection"); got != "" {
 		t.Fatalf("expected Connection to be stripped, got %q", got)
@@ -47,7 +49,7 @@ func TestCopyProxyResponseHeaders_StripsConnectionTokenHeaders(t *testing.T) {
 	src.Add("X-Server-Trace", "keep-me")
 
 	dst := http.Header{}
-	copyProxyResponseHeaders(dst, src)
+	copyProxyHeaders(dst, src)
 
 	if got := dst.Get("Connection"); got != "" {
 		t.Fatalf("expected Connection to be stripped, got %q", got)
@@ -200,11 +202,7 @@ func TestCloudPassthroughMiddleware_ZstdBody(t *testing.T) {
 func TestCloudPassthroughMiddleware_ZstdBodyTooLarge(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	// Create a body that exceeds the 20MB limit
-	oversized := make([]byte, maxDecompressedBodySize+1024)
-	for i := range oversized {
-		oversized[i] = 'A'
-	}
+	oversized := bytes.Repeat([]byte("A"), maxDecompressedBodySize+1024)
 
 	var compressed bytes.Buffer
 	w, err := zstd.NewWriter(&compressed)
@@ -323,57 +321,26 @@ func TestBuildCloudSignatureChallengePreservesMalformedQuery(t *testing.T) {
 	}
 }
 
-func TestJSONLFramingResponseWriter_SplitsCoalescedLines(t *testing.T) {
+func TestCopyCloudChatResponse(t *testing.T) {
 	rec := &chunkRecorder{header: http.Header{}}
-	w := &jsonlFramingResponseWriter{ResponseWriter: rec}
-
-	payload := []byte("{\"a\":1}\n{\"b\":2}\n")
-	if n, err := w.Write(payload); err != nil {
-		t.Fatalf("write failed: %v", err)
-	} else if n != len(payload) {
-		t.Fatalf("write byte count mismatch: got %d want %d", n, len(payload))
-	}
-
-	if err := w.FlushPending(); err != nil {
-		t.Fatalf("FlushPending failed: %v", err)
+	payload := "{\"message\":{\"content\":\"first\"}}\n\n{\"done\":true}"
+	if err := copyCloudChatResponse(rec, strings.NewReader(payload), true); err != nil {
+		t.Fatal(err)
 	}
 
 	if len(rec.chunks) != 2 {
 		t.Fatalf("expected 2 framed writes, got %d", len(rec.chunks))
 	}
-	if got := string(rec.chunks[0]); got != `{"a":1}` {
+	if got := string(rec.chunks[0]); got != `{"message":{"content":"first"}}` {
 		t.Fatalf("first chunk mismatch: got %q", got)
 	}
-	if got := string(rec.chunks[1]); got != `{"b":2}` {
+	if got := string(rec.chunks[1]); got != `{"done":true}` {
 		t.Fatalf("second chunk mismatch: got %q", got)
-	}
-}
-
-func TestJSONLFramingResponseWriter_FlushPendingWritesTrailingLine(t *testing.T) {
-	rec := &chunkRecorder{header: http.Header{}}
-	w := &jsonlFramingResponseWriter{ResponseWriter: rec}
-
-	if _, err := w.Write([]byte("{\"a\":1")); err != nil {
-		t.Fatalf("write failed: %v", err)
-	}
-	if len(rec.chunks) != 0 {
-		t.Fatalf("expected no writes before newline/flush, got %d", len(rec.chunks))
-	}
-
-	if err := w.FlushPending(); err != nil {
-		t.Fatalf("FlushPending failed: %v", err)
-	}
-	if len(rec.chunks) != 1 {
-		t.Fatalf("expected 1 write after FlushPending, got %d", len(rec.chunks))
-	}
-	if got := string(rec.chunks[0]); got != `{"a":1` {
-		t.Fatalf("trailing chunk mismatch: got %q", got)
 	}
 }
 
 type chunkRecorder struct {
 	header http.Header
-	status int
 	chunks [][]byte
 }
 
@@ -381,12 +348,122 @@ func (r *chunkRecorder) Header() http.Header {
 	return r.header
 }
 
-func (r *chunkRecorder) WriteHeader(statusCode int) {
-	r.status = statusCode
-}
+func (*chunkRecorder) WriteHeader(int) {}
 
 func (r *chunkRecorder) Write(p []byte) (int, error) {
 	cp := append([]byte(nil), p...)
 	r.chunks = append(r.chunks, cp)
 	return len(p), nil
+}
+
+func TestCloudProxyAbortsInterruptedResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+
+	cases := []struct {
+		name        string
+		path        string
+		body        string
+		contentType string
+		encoding    string
+		length      string
+		http2       bool
+		upstream    string
+		cut         bool
+		wantStatus  int
+	}{
+		{
+			name:        "native stream",
+			path:        "/api/chat",
+			body:        `{"model":"test-model:cloud","messages":[{"role":"user","content":"hi"}]}`,
+			contentType: "application/x-ndjson",
+			upstream:    `{"message":{"role":"assistant","content":"Hel"},"done":false}` + "\n" + `{"message":`,
+			cut:         true,
+		},
+		{
+			name:        "http2 sse stream",
+			http2:       true,
+			path:        "/v1/chat/completions",
+			body:        `{"model":"test-model:cloud","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			contentType: "text/event-stream",
+			upstream:    `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Hel"}}]}` + "\n\n" + `data: {"id":"c1"`,
+			cut:         true,
+		},
+		{
+			name:        "before the body",
+			path:        "/v1/messages",
+			body:        `{"model":"test-model:cloud","stream":true,"max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`,
+			contentType: "text/event-stream",
+			encoding:    "gzip",
+			length:      "4096",
+			cut:         true,
+			wantStatus:  http.StatusBadGateway,
+		},
+		{
+			name:        "complete stream",
+			path:        "/v1/chat/completions",
+			body:        `{"model":"test-model:cloud","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			contentType: "text/event-stream",
+			upstream:    `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Hello"}}]}` + "\n\n" + "data: [DONE]\n\n",
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tt.contentType)
+				if tt.encoding != "" {
+					w.Header().Set("Content-Encoding", tt.encoding)
+				}
+				if tt.length != "" {
+					w.Header().Set("Content-Length", tt.length)
+				}
+				_, _ = io.WriteString(w, tt.upstream)
+				w.(http.Flusher).Flush()
+				if tt.cut {
+					panic(http.ErrAbortHandler)
+				}
+			}))
+			defer upstream.Close()
+			withCloudProxyBaseURL(t, upstream.URL)
+
+			router, err := (&Server{}).GenerateRoutes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := httptest.NewUnstartedServer(router)
+			proxy.EnableHTTP2 = tt.http2
+			proxy.StartTLS()
+			defer proxy.Close()
+
+			resp, err := proxy.Client().Post(proxy.URL+tt.path, "application/json", strings.NewReader(tt.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if tt.http2 && resp.ProtoMajor != 2 {
+				t.Fatalf("expected an HTTP/2 response, got %s", resp.Proto)
+			}
+			got, err := io.ReadAll(resp.Body)
+			if tt.wantStatus != 0 {
+				// Nothing was sent yet, so the client gets a status it can retry.
+				var payload struct {
+					Error string `json:"error"`
+				}
+				if err != nil || resp.StatusCode != tt.wantStatus || resp.Header.Get("Content-Type") != "application/json" ||
+					json.Unmarshal(got, &payload) != nil || !strings.HasPrefix(payload.Error, "failed to read cloud response: ") {
+					t.Fatalf("expected a %d JSON error, got %d %q %q (read error %v)", tt.wantStatus, resp.StatusCode, resp.Header.Get("Content-Type"), got, err)
+				}
+				return
+			}
+			if string(got) != tt.upstream {
+				t.Errorf("expected the upstream bytes %q, got %q", tt.upstream, got)
+			}
+			if tt.cut && err == nil {
+				t.Fatal("expected a read error for a response cut off upstream")
+			}
+			if !tt.cut && err != nil {
+				t.Fatalf("unexpected read error for a complete response: %v", err)
+			}
+		})
+	}
 }

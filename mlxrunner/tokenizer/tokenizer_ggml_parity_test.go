@@ -3,36 +3,25 @@ package tokenizer
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
-func llama32GGMLFixturePath(tb testing.TB, file string) string {
-	tb.Helper()
-
-	_, filename, _, ok := runtime.Caller(0)
-	if !ok {
-		tb.Fatal("failed to resolve test file path")
-	}
-
-	return filepath.Join(filepath.Dir(filename), "testdata", "llama3.2", file)
-}
-
-func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
-	tb.Helper()
-
-	f, err := os.Open(llama32GGMLFixturePath(tb, "encoder.json"))
+// The parity tests only encode and decode. Build the 128k-token fixture once.
+var llama32GGML = sync.OnceValues(func() (*Tokenizer, error) {
+	f, err := os.Open(filepath.Join("testdata", "llama3.2", "encoder.json"))
 	if err != nil {
-		tb.Fatalf("failed to open encoder.json: %v", err)
+		return nil, fmt.Errorf("failed to open encoder.json: %w", err)
 	}
 	defer f.Close()
 
 	vocab := make(map[string]int32)
 	if err := json.NewDecoder(f).Decode(&vocab); err != nil {
-		tb.Fatalf("failed to decode encoder.json: %v", err)
+		return nil, fmt.Errorf("failed to decode encoder.json: %w", err)
 	}
 
 	type addedToken struct {
@@ -49,9 +38,9 @@ func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
 		}
 	}
 
-	mf, err := os.Open(llama32GGMLFixturePath(tb, "vocab.bpe"))
+	mf, err := os.Open(filepath.Join("testdata", "llama3.2", "vocab.bpe"))
 	if err != nil {
-		tb.Fatalf("failed to open vocab.bpe: %v", err)
+		return nil, fmt.Errorf("failed to open vocab.bpe: %w", err)
 	}
 	defer mf.Close()
 
@@ -68,7 +57,7 @@ func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		tb.Fatalf("failed to read vocab.bpe: %v", err)
+		return nil, fmt.Errorf("failed to read vocab.bpe: %w", err)
 	}
 
 	payload := struct {
@@ -112,12 +101,17 @@ func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
 
 	data, err := json.Marshal(payload)
 	if err != nil {
-		tb.Fatalf("failed to marshal synthetic tokenizer.json: %v", err)
+		return nil, fmt.Errorf("failed to marshal synthetic tokenizer.json: %w", err)
 	}
 
-	tok, err := LoadFromBytes(data)
+	return LoadFromBytes(data)
+})
+
+func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
+	tb.Helper()
+	tok, err := llama32GGML()
 	if err != nil {
-		tb.Fatalf("failed to load tokenizer from fixture data: %v", err)
+		tb.Fatal(err)
 	}
 	return tok
 }

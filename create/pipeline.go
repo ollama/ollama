@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/mod/semver"
+
+	"github.com/ollama/ollama/mlxrunner/model/glm5"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -40,6 +43,21 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 	if err != nil {
 		return fmt.Errorf("read model: %w", err)
 	}
+	if inv.Config.Architecture() == "GlmMoeDsaForCausalLM" {
+		if err := glm5.ValidateConfig(inv.RawConfig); err != nil {
+			return fmt.Errorf("unsupported GLM 5.3 source config: %w", err)
+		}
+	}
+	if inv.Config.Architecture() == gradiumPhononArchitecture {
+		inv, err = prepareGradiumPhononInventory(inv)
+		if err != nil {
+			return err
+		}
+	}
+	inv, err = prepareLFM3SpeechInventory(inv)
+	if err != nil {
+		return err
+	}
 	if opts.Renderer == "clef" {
 		inv, err = prepareClefInventory(inv)
 		if err != nil {
@@ -47,7 +65,15 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 		}
 	}
 	if inv.Config.Architecture() == "Qwen3_5Model" {
-		inv, err = preparePplxInventory(inv)
+		format, formatErr := qwenDecisionFormat(modelDir)
+		if formatErr != nil {
+			return formatErr
+		}
+		if format == d3FormatID {
+			inv, err = prepareD3Inventory(inv)
+		} else {
+			inv, err = preparePplxInventory(inv)
+		}
 		if err != nil {
 			return err
 		}
@@ -62,6 +88,10 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 			return err
 		}
 	}
+	// Older releases can't run Phonon, whatever the Modelfile or client says.
+	if isPhononArchitecture(inv.Config.Architecture()) && semver.Compare("v"+modelConfig.Requires, "v"+phononMinOllamaVersion) < 0 {
+		modelConfig.Requires = phononMinOllamaVersion
+	}
 	if err := validateMLXSource(inv.Config, false, opts.Validation); err != nil {
 		return err
 	}
@@ -71,15 +101,33 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 	if inv.Config.Architecture() == "LayaForDecision" && opts.Quantize != "" {
 		return fmt.Errorf("Laya currently requires unquantized weights")
 	}
+	if isPhononArchitecture(inv.Config.Architecture()) && opts.Quantize != "" {
+		return fmt.Errorf("Phonon currently requires unquantized weights")
+	}
 	class, err := Classify(inv, opts.Quantize)
 	if err != nil {
 		return err
+	}
+	if inv.Config.Architecture() == "NemotronForDecision" {
+		inv.RawConfig, err = nemotronDecisionConfig(inv)
+		if err != nil {
+			return err
+		}
+	}
+	if isInkling2Architecture(inv.Config.Architecture()) {
+		inv.RawConfig, err = inkling2ContextConfig(inv.RawConfig)
+		if err != nil {
+			return err
+		}
 	}
 	if inv.Config.Architecture() == "KevForDecision" && class.Kind == SourceFloat && class.Quantize == "" {
 		modelConfig.FileType, err = kevFileType(inv)
 		if err != nil {
 			return err
 		}
+	}
+	if class.Kind == SourceFloat && class.Quantize == "" && modelConfig.FileType == "" {
+		modelConfig.FileType = sourceFloatFileType(inv)
 	}
 	policy, err := newTensorImportTransform(inv)
 	if err != nil {
@@ -104,6 +152,13 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 			return err
 		}
 	}
+	var engramLayer LayerInfo
+	if inv.Config.Architecture() == "DeepseekV41ForCausalLM" {
+		engramLayer, err = importDeepSeekV41EngramMetadata(ctx, modelDir, store)
+		if err != nil {
+			return fmt.Errorf("import DeepSeek V4.1 engram metadata: %w", err)
+		}
+	}
 
 	fn(fmt.Sprintf("importing %s (%d tensors%s)", modelName, len(inv.Tensors), quantizeStatus(class)))
 	layers, err := WriteBlobs(ctx, specs, modelDir, store)
@@ -117,6 +172,9 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 		return err
 	}
 	layers = append(layers, configLayers...)
+	if engramLayer.Name != "" {
+		layers = append(layers, engramLayer)
+	}
 	layers = append(layers, draftLayers...)
 	if configLayer.Digest == "" {
 		configLayer, err = store.WriteBlob(bytes.NewReader(inv.RawConfig), mediaTypeImageJSON, "config.json")
@@ -163,7 +221,16 @@ func importConfigBlobs(ctx context.Context, modelDir, namePrefix string, configO
 		if err := checkContext(ctx); err != nil {
 			return nil, LayerInfo{}, err
 		}
-		if !strings.HasSuffix(name, ".json") || name == "model.safetensors.index.json" {
+		if name == qwen4NativeTokenizer {
+			fn(fmt.Sprintf("importing tokenizer %s", name))
+			layer, err := importQwen4NativeTokenizer(ctx, modelDir, namePrefix, store)
+			if err != nil {
+				return nil, LayerInfo{}, fmt.Errorf("import %s: %w", name, err)
+			}
+			layers = append(layers, layer)
+			continue
+		}
+		if !strings.HasSuffix(name, ".json") || name == "model.safetensors.index.json" || name == "consolidated.safetensors.index.json" {
 			continue
 		}
 		fn(fmt.Sprintf("importing config %s", name))

@@ -41,6 +41,7 @@ func TestAPI(t *testing.T) {
 		"chat-logprobs",
 		"system-one",
 		"system-one-vision",
+		"system-one-audio",
 	)
 }
 
@@ -108,12 +109,16 @@ func TestContext(t *testing.T) {
 		"generate-history",
 		"parallel-generate-history",
 		"parallel-chat-history",
+		"mlx-paging",
 	)
 }
 
 func TestConcurrency(t *testing.T) {
 	runIntegrationGroup(t,
 		"concurrent-chat",
+		"concurrent-embed",
+		"concurrent-speech",
+		"mlx-batching",
 		"scheduler-multimodel",
 		"scheduler-max-queue",
 	)

@@ -3,6 +3,7 @@ package mlx
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
 )
@@ -24,8 +25,11 @@ func patternArray(dtype DType, shape []int, bias, scale float32, stride, modulus
 	}
 	values := make([]float32, size)
 	center := modulus / 2
-	for i := range values {
+	for i := range min(size, modulus) {
 		values[i] = bias + float32((i*stride)%modulus-center)*scale
+	}
+	for n := modulus; n < size; n *= 2 {
+		copy(values[n:], values[:n])
 	}
 	return FromValues(values, shape...).AsType(dtype)
 }
@@ -49,6 +53,20 @@ func requireClose(label string, got, want *Array, tol float64) error {
 		}
 	}
 	return nil
+}
+
+// requireRelative compares arrays of the same shape within rel times max|want|,
+// reading views in logical order. NaN in either array fails.
+func requireRelative(label string, got, want *Array, rel float64) error {
+	if !slices.Equal(got.Dims(), want.Dims()) {
+		return fmt.Errorf("%s shape = %v, want %v", label, got.Dims(), want.Dims())
+	}
+	got, want = Contiguous(got.AsType(DTypeFloat32), false), Contiguous(want.AsType(DTypeFloat32), false)
+	scale := 0.0
+	for _, v := range want.Floats() {
+		scale = max(scale, math.Abs(float64(v))) // max propagates NaN
+	}
+	return requireClose(label, got, want, rel*scale)
 }
 
 // requireExact compares two arrays bit-for-bit after widening to float32.

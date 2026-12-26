@@ -49,7 +49,6 @@ type Manifest struct {
 	Format        string     `json:"format,omitempty"`
 	Manifests     []Manifest `json:"manifests,omitempty"`
 
-	filepath       string
 	fi             os.FileInfo
 	digest         string
 	selectedDigest string
@@ -717,10 +716,10 @@ func parseManifestFile(name model.Name, path, root string, preferences []string)
 		return nil, err
 	}
 
-	return parseManifestData(name, path, fi, digest, data, preferences)
+	return parseManifestData(name, fi, digest, data, preferences)
 }
 
-func parseManifestData(name model.Name, path string, fi os.FileInfo, digest string, data []byte, preferences []string) (*Manifest, error) {
+func parseManifestData(name model.Name, fi os.FileInfo, digest string, data []byte, preferences []string) (*Manifest, error) {
 	m, err := parseManifest(data)
 	if err != nil {
 		return nil, err
@@ -731,7 +730,6 @@ func parseManifestData(name model.Name, path string, fi os.FileInfo, digest stri
 			return nil, err
 		}
 		selectedDigest := child.digest
-		child.filepath = path
 		child.fi = fi
 		child.digest = digest
 		child.selectedDigest = selectedDigest
@@ -757,7 +755,6 @@ func parseManifestData(name model.Name, path string, fi os.FileInfo, digest stri
 	}
 
 	m.Runner = canonicalRunner(m.Runner)
-	m.filepath = path
 	m.fi = fi
 	m.digest = digest
 	m.name = name

@@ -11,6 +11,10 @@ import (
 type Thinking struct {
 	Values  []any `json:"values"`
 	Default any   `json:"default"`
+	// Disabled lists the model's own level names that disable thinking, such
+	// as a publisher's "off", advertised alongside false. Requests for them
+	// resolve to false.
+	Disabled []string `json:"-"`
 }
 
 // Valid reports whether the descriptor has distinct controls and a supported default.
@@ -29,6 +33,11 @@ func (t *Thinking) Valid() bool {
 			return false
 		}
 		if slices.Contains(t.Values[:i], value) {
+			return false
+		}
+	}
+	for _, name := range t.Disabled {
+		if !t.Supports(name) || !t.Supports(false) {
 			return false
 		}
 	}
@@ -54,7 +63,7 @@ func (t *Thinking) Clone() *Thinking {
 	if t == nil {
 		return nil
 	}
-	return &Thinking{Values: slices.Clone(t.Values), Default: t.Default}
+	return &Thinking{Values: slices.Clone(t.Values), Default: t.Default, Disabled: slices.Clone(t.Disabled)}
 }
 
 // ThinkValue represents a boolean or model-defined thinking level.

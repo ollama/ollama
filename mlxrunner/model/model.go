@@ -10,6 +10,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/types/errtypes"
 )
 
 // Model is the interface that model implementations must satisfy.
@@ -19,16 +20,47 @@ type Model interface {
 	// stacking, quantized layer creation) happens here.
 	LoadWeights(tensors map[string]*mlx.Array) error
 
-	// NewCaches builds the cache slots this model's layers need.
+	// NewCaches builds one request's owned cache slots, usually one per model layer.
 	NewCaches() []cache.Cache
 
 	// Forward returns the hidden state to unembed and the state a draft
 	// model conditions on; plain models return the final hidden for both.
-	Forward(b *batch.Batch, cache []cache.Cache) (hidden, auxHidden *mlx.Array)
+	// Cache slots are borrowed for this call and may span several requests.
+	Forward(b *batch.Batch, cache []cache.Layer) (hidden, auxHidden *mlx.Array)
 	Unembed(x *mlx.Array) *mlx.Array
 
 	Tokenizer() *tokenizer.Tokenizer
 	MaxContextLength() int
+}
+
+// PromptTokenValidator rejects prompt tokens a model cannot consume safely.
+type PromptTokenValidator interface {
+	ValidatePromptToken(int32) error
+}
+
+// PromptTooLong preserves the token count after any media expansion.
+func PromptTooLong(tokens, limit int) error {
+	return errtypes.PromptTooLongError{
+		PromptTokens:  tokens,
+		ContextLength: limit,
+		Message:       fmt.Sprintf("input length (%d tokens) exceeds the model's maximum context length (%d tokens)", tokens, limit),
+	}
+}
+
+// SkippedTensorsModel identifies checkpoint tensors to exclude from MLX loading.
+// Names use the original safetensors namespace, including any quantization
+// companions. The model is responsible for accessing any required skipped tensors.
+type SkippedTensorsModel interface {
+	SkippedTensorNames() []string
+}
+
+// PLEPrefetcher is a model whose n-gram embedding reads its rows from the
+// model's files: PrefetchPLE pre-stages the rows the next forward will read
+// for tokens, given the token stream immediately preceding them. The
+// pre-stage only saves the forward time: a stage that does not match the
+// forward that arrives is abandoned, and the forward stages its own rows.
+type PLEPrefetcher interface {
+	PrefetchPLE(history, tokens []int32)
 }
 
 // DraftModel is an auxiliary model alongside a target that proposes speculative
@@ -44,8 +76,10 @@ type DraftModel interface {
 
 	// Forward consumes b.Hidden (the draft-conditioning state) and returns
 	// its hidden plus the aux hidden that seeds the next step. targetCaches
-	// is read-only, for drafts that attend over the target's history.
-	Forward(b *batch.Batch, targetCaches, draftCaches []cache.Cache) (hidden, auxHidden *mlx.Array)
+	// is read-only, for drafts that attend over the target's history; such a
+	// draft must report AttendsTargetHistory() true so the runner rolls the
+	// target back before the next proposal reads it.
+	Forward(b *batch.Batch, targetCaches, draftCaches []cache.Layer) (hidden, auxHidden *mlx.Array)
 
 	// Unembed projects a hidden state to vocabulary logits.
 	Unembed(x *mlx.Array) *mlx.Array
@@ -68,10 +102,27 @@ type SelfDraft interface {
 	SelfDraft() DraftModel
 }
 
+// BlockSelector is a BlockDraft with a learned selector that chooses each
+// proposal conditional on its predecessor. The runner owns sampling policy
+// and RNG; the model owns candidate scores.
+type BlockSelector interface {
+	BlockDraft
+
+	// Select proposes a block from the draft's hidden rows [B,L,H], their
+	// logits [B,L,V] and the anchor token [B] preceding the block. choose
+	// samples one of each row's unique candidate IDs, taking IDs and scores
+	// [N,K] and returning tokens [N] and probabilities [N,K]. Select returns
+	// tokens [B,L] and each position's candidate IDs and probabilities [B,L,K],
+	// which verification uses to correct the proposal. For probabilities in
+	// full vocabulary order [B,L,V], Select may return nil IDs.
+	Select(hidden, logits, anchor *mlx.Array, choose func(ids, scores *mlx.Array) (tokens, probs *mlx.Array)) (tokens, ids, probs *mlx.Array)
+}
+
 var (
-	mu            sync.Mutex
-	registry      = make(map[string]func(root *Root) (Model, error))
-	draftRegistry = make(map[string]func(root *Root, target Model) (DraftModel, error))
+	mu                       sync.Mutex
+	registry                 = make(map[string]func(root *Root) (Model, error))
+	draftRegistry            = make(map[string]func(root *Root, target Model) (DraftModel, error))
+	hostBackedTensorRegistry = make(map[string]HostBackedTensors)
 )
 
 // Register registers a model constructor by architecture name.
@@ -84,6 +135,31 @@ func Register(arch string, fn func(root *Root) (Model, error)) {
 		panic(fmt.Sprintf("model architecture %q already registered", arch))
 	}
 	registry[arch] = fn
+}
+
+// HostBackedTensors is a model's admission-time selection of the tensor
+// layers its loader keeps on the host, and the bytes of host memory the loader
+// holds to serve them, such as row caches; on unified memory those bytes share
+// the GPU's memory.
+type HostBackedTensors func(root *Root) (names []string, cacheBytes uint64, err error)
+
+// RegisterHostBackedTensors registers the model's host-backed tensor
+// selection. Unknown models count all tensor layers as GPU-resident.
+func RegisterHostBackedTensors(arch string, fn HostBackedTensors) {
+	mu.Lock()
+	defer mu.Unlock()
+	if _, exists := hostBackedTensorRegistry[arch]; exists {
+		panic(fmt.Sprintf("host-backed tensors for architecture %q already registered", arch))
+	}
+	hostBackedTensorRegistry[arch] = fn
+}
+
+// HostBackedTensorSelector returns the model's host-tensor selection, if any.
+func HostBackedTensorSelector(arch string) (HostBackedTensors, bool) {
+	mu.Lock()
+	defer mu.Unlock()
+	fn, ok := hostBackedTensorRegistry[arch]
+	return fn, ok
 }
 
 // RegisterDraft registers a draft model constructor by architecture name.

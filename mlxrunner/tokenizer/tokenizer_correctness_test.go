@@ -45,6 +45,23 @@ func TestEncodeRoundtripMiniLlama(t *testing.T) {
 	}
 }
 
+func TestDecodeMixedByteAndLiteralTokens(t *testing.T) {
+	tok, err := LoadFromBytes([]byte(`{
+		"model":{"type":"BPE","vocab":{"a":0,"Ã":1,"©":2},"merges":[]},
+		"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
+		"added_tokens":[
+			{"id":3,"content":"｜DSML｜","special":true},
+			{"id":4,"content":"Ġword","special":false}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := tok.Decode([]int32{0, 3, 1, 2, 4}), "a｜DSML｜é word"; got != want {
+		t.Fatalf("Decode = %q, want %q", got, want)
+	}
+}
+
 func TestSplitBySpecialTokensGreedyLongest(t *testing.T) {
 	data := []byte(`{
 		"model": {

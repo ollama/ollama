@@ -1,0 +1,19 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1208,5 +1208,6 @@ void llama_context::sched_reserve() {
+         }
+         if (backend_buf_exp_size[i] > 1) {
+-            LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
++            LLAMA_LOG_INFO("%s%s: %10s compute buffer size = %8.2f MiB\n",
++                    ctx_parent ? "draft_" : "", __func__,
+                     ggml_backend_buft_name(buft),
+                     backend_buf_exp_size[i] / 1024.0 / 1024.0);
+@@ -1384,5 +1385,6 @@ bool llama_context::memory_update(bool optimize) {
+             if (size > sizes_prev[i]) {
+                 backend_buf_exp_size[i] = size;
+-                LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
++                LLAMA_LOG_INFO("%s%s: %10s compute buffer size = %8.2f MiB\n",
++                        ctx_parent ? "draft_" : "", __func__,
+                         ggml_backend_buft_name(backend_buft[i]), size / 1024.0 / 1024.0);
+             }

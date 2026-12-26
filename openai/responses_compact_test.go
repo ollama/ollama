@@ -363,7 +363,7 @@ func TestPrepareTriggeredCompactionBuildsSummaryRequest(t *testing.T) {
 		t.Fatalf("unexpected callable tools: %+v", request.Tools)
 	}
 	transcript := summaryTranscriptText(t, requestBody)
-	if len(request.Input) != 5 || !strings.Contains(transcript, description) || !strings.Contains(transcript, "read_file") {
+	if len(request.Input) != 6 || !strings.Contains(transcript, description) || !strings.Contains(transcript, "read_file") {
 		t.Fatalf("summary transcript is missing tool metadata: %+v", request.Input)
 	}
 	if strings.Contains(transcript, `"instructions"`) {
@@ -385,6 +385,61 @@ func TestPrepareTriggeredCompactionBuildsSummaryRequest(t *testing.T) {
 	}
 	if payload.Retained[0].ToolCalls[0].ID != "call_1" || payload.Retained[1].ToolCallID != "call_1" {
 		t.Fatalf("tool state was not retained in order: %+v", payload.Retained)
+	}
+}
+
+func TestSummaryRequestEndsWithInstruction(t *testing.T) {
+	// A transcript that ends mid-turn invites the model to keep calling tools,
+	// so the summary instruction must come after it.
+	body := []byte(`{
+		"model":"test",
+		"stream":true,
+		"tools":[{"type":"function","name":"exec_command","parameters":{"type":"object"}}],
+		"input":[
+			{"type":"message","role":"user","content":"run the tests"},
+			{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"{\"cmd\":\"go test ./...\"}"},
+			{"type":"function_call_output","call_id":"call_1","output":"FAIL"},
+			{"type":"compaction_trigger"}
+		]
+	}`)
+	plan, requested, err := PrepareTriggeredCompaction(body)
+	if err != nil || !requested {
+		t.Fatalf("prepare: requested=%v err=%v", requested, err)
+	}
+
+	for _, tt := range []struct {
+		name   string
+		repair string
+	}{
+		{"first attempt", ""},
+		{"repair", "expected one create_summary call, got 0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			requestBody, err := plan.SummaryRequest(tt.repair)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var request struct {
+				Input []struct {
+					Role    string          `json:"role"`
+					Content json.RawMessage `json:"content"`
+				} `json:"input"`
+			}
+			if err := json.Unmarshal(requestBody, &request); err != nil {
+				t.Fatal(err)
+			}
+			last := request.Input[len(request.Input)-1]
+			var text string
+			if err := json.Unmarshal(last.Content, &text); err != nil {
+				t.Fatalf("last input is not a plain instruction: %s", last.Content)
+			}
+			if last.Role != "user" || !strings.Contains(text, "Call create_summary exactly once") {
+				t.Fatalf("summary request does not end with the instruction: role=%q content=%q", last.Role, text)
+			}
+			if tt.repair != "" && !strings.Contains(text, tt.repair) {
+				t.Fatalf("final instruction does not explain the repair: %q", text)
+			}
+		})
 	}
 }
 
@@ -447,8 +502,8 @@ func TestCompactionSendsImagesAsMultimodalInput(t *testing.T) {
 	if err := json.Unmarshal(requestBody, &request); err != nil {
 		t.Fatal(err)
 	}
-	if len(request.Input) != 2 {
-		t.Fatalf("input count=%d, want 2", len(request.Input))
+	if len(request.Input) != 3 {
+		t.Fatalf("input count=%d, want 3", len(request.Input))
 	}
 	var blocks []struct {
 		Type     string `json:"type"`
@@ -475,7 +530,7 @@ func TestCompactionSendsImagesAsMultimodalInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(chatRequest.Messages) != 2 || len(chatRequest.Messages[1].Images) != 1 || !strings.Contains(chatRequest.Messages[1].Content, "item_000001") {
+	if len(chatRequest.Messages) != 3 || len(chatRequest.Messages[1].Images) != 1 || !strings.Contains(chatRequest.Messages[1].Content, "item_000001") {
 		t.Fatalf("local Responses conversion lost the image-to-item association: %+v", chatRequest.Messages)
 	}
 }
@@ -604,8 +659,8 @@ func TestCompactionForcesActiveToolOutputImage(t *testing.T) {
 
 func TestCompactionRejectsUnsupportedImageSources(t *testing.T) {
 	for name, image := range map[string]string{
-		"file id":    `{"type":"input_image","detail":"auto","file_id":"file_123"}`,
-		"remote URL": `{"type":"input_image","detail":"auto","image_url":"https://example.com/image.png"}`,
+		"missing source": `{"type":"input_image","detail":"auto"}`,
+		"remote URL":     `{"type":"input_image","detail":"auto","image_url":"https://example.com/image.png"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			body := []byte(`{"model":"test","stream":true,"input":[{"type":"message","role":"user","content":[` + image + `]},{"type":"compaction_trigger"}]}`)
@@ -614,6 +669,54 @@ func TestCompactionRejectsUnsupportedImageSources(t *testing.T) {
 				t.Fatalf("requested=%v err=%v", requested, err)
 			}
 		})
+	}
+}
+
+func TestCompactionReplaysUnavailableImageNotice(t *testing.T) {
+	body := []byte(`{"model":"test","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"Keep this."},{"type":"input_image","file_id":"file_private"}]},{"role":"assistant","content":"Continue."},{"type":"compaction_trigger"}]}`)
+	original := bytes.Clone(body)
+	plan, requested, err := PrepareTriggeredCompaction(body)
+	if err != nil || !requested {
+		t.Fatalf("prepare: requested=%v err=%v", requested, err)
+	}
+	summaryRequest, err := plan.SummaryRequest("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const notice = "[This image is unavailable. Attach the image again, or continue without the image.]"
+	if !bytes.Contains(summaryRequest, []byte(notice)) || bytes.Contains(summaryRequest, []byte("file_private")) {
+		t.Fatalf("summary request does not identify the unavailable image safely: %s", summaryRequest)
+	}
+	result, err := plan.Complete(compactionResponseBody(t, map[string]any{
+		"summary": "The user supplied an unavailable image reference.", "retain_item_ids": []string{"item_000001"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := json.Marshal(map[string]any{"model": "test", "input": []any{result.Item, map[string]any{"role": "user", "content": "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expanded, changed, err := ExpandResponsesCompactionInput(request)
+	if err != nil || !changed {
+		t.Fatalf("expand: changed=%v err=%v", changed, err)
+	}
+	var replay ResponsesRequest
+	if err := json.Unmarshal(expanded, &replay); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := FromResponsesRequest(replay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retained bool
+	for _, msg := range chat.Messages {
+		if msg.Content == "Keep this.\n\n"+notice+"\n\n" && len(msg.Images) == 0 {
+			retained = true
+		}
+	}
+	if !retained || chat.Messages[len(chat.Messages)-1].Content != "hi" || !bytes.Equal(body, original) {
+		t.Fatalf("notice, follow-up or original history changed: %+v", chat.Messages)
 	}
 }
 
@@ -913,8 +1016,24 @@ func TestCompactionStreamContainsExactlyOneCompletedItem(t *testing.T) {
 	result := ResponsesCompactionResult{Item: ResponsesCompactionItem{Type: "compaction", EncryptedContent: `{"type":"ollama_compaction","version":1}`}}
 	events := NewResponsesCompactionStreamEvents("resp_1", "test", result)
 	var done, completed int
+	var createdAt int64
 	for _, event := range events {
 		switch event.Event {
+		case "response.created", "response.in_progress", "response.completed":
+			data := event.Data.(map[string]any)
+			response := data["response"].(map[string]any)
+			timestamp := response["created_at"].(int64)
+			if timestamp == 0 {
+				t.Fatalf("%s has zero created_at", event.Event)
+			}
+			if createdAt == 0 {
+				createdAt = timestamp
+			} else if timestamp != createdAt {
+				t.Fatalf("%s created_at = %d, want %d", event.Event, timestamp, createdAt)
+			}
+			if event.Event == "response.completed" {
+				completed++
+			}
 		case "response.output_item.done":
 			done++
 			data := event.Data.(map[string]any)
@@ -922,8 +1041,6 @@ func TestCompactionStreamContainsExactlyOneCompletedItem(t *testing.T) {
 			if item.Type != "compaction" {
 				t.Fatalf("unexpected item: %+v", item)
 			}
-		case "response.completed":
-			completed++
 		}
 	}
 	if done != 1 || completed != 1 {
@@ -940,7 +1057,7 @@ func TestCompactionMessageAgentMessage(t *testing.T) {
 		"content": [
 			{"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
 			{"type": "encrypted_content", "encrypted_content": "analyze the parser"},
-			{"type": "input_image", "image_url": "data:image/png;base64,Zml4dHVyZQ=="}
+			{"type": "input_image", "file_id": "file_stale", "image_url": "data:image/png;base64,Zml4dHVyZQ=="}
 		]
 	}`), &item)
 	if err != nil {
@@ -953,7 +1070,23 @@ func TestCompactionMessageAgentMessage(t *testing.T) {
 	}
 	want := AgentMessageEnvelopeFormat + "Message Type: NEW_TASK\nPayload:\nanalyze the parser"
 	want = fmt.Sprintf(want, "/root", "/root/worker")
-	if kind != "message" || msg.Role != "user" || msg.Content != want || len(msg.Images) != 0 {
+	if kind != "message" || msg.Role != "user" || msg.Content != want || len(msg.Images) != 1 || string(msg.Images[0]) != "fixture" {
 		t.Fatalf("kind=%q msg=%#v", kind, msg)
+	}
+}
+
+func TestCompactionKeepsArgumentNumbers(t *testing.T) {
+	const args = `{"id":9007199254740993,"items":[{"z":1.0,"a":2}],"text":"5"}`
+	message, _, err := compactionMessage(ResponsesFunctionCall{CallID: "1", Name: "f", Arguments: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := messageToResponsesItems(message, compactionFunctionName{})
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%s err=%v", items, err)
+	}
+	var item struct{ Arguments string }
+	if err := json.Unmarshal(items[0], &item); err != nil || item.Arguments != args {
+		t.Errorf("arguments = %s, want %s (err=%v)", item.Arguments, args, err)
 	}
 }

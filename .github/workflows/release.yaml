@@ -110,6 +110,7 @@ jobs:
             cuda-components:
               - '"cudart"'
               - '"nvcc"'
+              - '"nvml_dev"'
               - '"cublas"'
               - '"cublas_dev"'
             cuda-version: '12.8'
@@ -121,6 +122,7 @@ jobs:
             cuda-components:
               - '"cudart"'
               - '"nvcc"'
+              - '"nvml_dev"'
               - '"cublas"'
               - '"cublas_dev"'
               - '"crt"'
@@ -131,18 +133,22 @@ jobs:
             arch: amd64
             preset: 'CUDA 13 ARM64'
             build-steps: cuda13Arm64Cross
-            install: https://developer.download.nvidia.com/compute/cuda/13.4.2/local_installers/cuda_13.4.2_windows_x86_64.exe
+            # CUDA 13.5 ships the ARM64 cross libraries in a separate installer.
+            install: https://developer.download.nvidia.com/compute/cuda/13.5.0/local_installers/cuda_13.5.0_windows_x86_64.exe
+            cuda-cross-install: https://developer.download.nvidia.com/compute/cuda/13.5.0/local_installers/cuda_cross_arm64_13.5.0_windows.exe
             cuda-components:
               - '"cudart"'
-              - '"cudart_cross"'
               - '"nvcc"'
-              - '"nvcc_cross"'
-              - '"cublas_cross"'
+              - '"nvml_dev"'
               - '"cublas_dev"'
               - '"crt"'
               - '"nvvm"'
               - '"nvptxcompiler"'
-            cuda-version: '13.4'
+            cuda-cross-components:
+              - '"cudart_cross"'
+              - '"nvcc_cross"'
+              - '"cublas_cross"'
+            cuda-version: '13.5'
           - os: windows
             arch: amd64
             preset: 'ROCm 7'
@@ -218,18 +224,28 @@ jobs:
             C:\Program Files\AMD\ROCm
             C:\VulkanSDK
             C:\Program Files\NVIDIA\CUDNN
-          key: ${{ matrix.install }}-${{ matrix.cudnn-install }}
+          key: ${{ matrix.install }}-${{ matrix.cudnn-install }}${{ matrix.cuda-cross-install }}-${{ join(matrix.cuda-components, '-') }}-${{ join(matrix.cuda-cross-components, '-') }}
       - if: startsWith(matrix.preset, 'CUDA ') || startsWith(matrix.preset, 'MLX ')
         name: Install CUDA ${{ matrix.cuda-version }}
         run: |
           $ErrorActionPreference = "Stop"
           $ProgressPreference = 'SilentlyContinue'
           if ("${{ steps.cache-install.outputs.cache-hit }}" -ne 'true') {
-            curl.exe --fail --location --retry 3 --retry-all-errors --retry-delay 10 --remove-on-error --silent --show-error --output install.exe "${{ matrix.install }}"
+            $installerPath = Join-Path $env:RUNNER_TEMP "cuda-installer.exe"
+            curl.exe --fail --location --retry 3 --retry-all-errors --retry-delay 10 --remove-on-error --silent --show-error --output "$installerPath" "${{ matrix.install }}"
             if ($LASTEXITCODE -ne 0) { throw "CUDA download failed: $LASTEXITCODE" }
             $subpackages = @(${{ join(matrix.cuda-components, ', ') }}) | Foreach-Object {"${_}_${{ matrix.cuda-version }}"}
-            Start-Process -FilePath .\install.exe -ArgumentList (@("-s") + $subpackages) -NoNewWindow -Wait
-            Remove-Item install.exe
+            $proc = Start-Process -FilePath "$installerPath" -ArgumentList (@("-s") + $subpackages) -NoNewWindow -Wait -PassThru
+            if ($proc.ExitCode -notin @(0, 3010)) { throw "CUDA install failed: $($proc.ExitCode)" }
+
+            if ("${{ matrix.cuda-cross-install }}") {
+              $crossInstallerPath = Join-Path $env:RUNNER_TEMP "cuda-cross-installer.exe"
+              curl.exe --fail --location --retry 3 --retry-all-errors --retry-delay 10 --remove-on-error --silent --show-error --output "$crossInstallerPath" "${{ matrix.cuda-cross-install }}"
+              if ($LASTEXITCODE -ne 0) { throw "CUDA cross download failed: $LASTEXITCODE" }
+              $subpackages = @(${{ join(matrix.cuda-cross-components, ', ') }}) | Foreach-Object {"${_}_${{ matrix.cuda-version }}"}
+              $proc = Start-Process -FilePath "$crossInstallerPath" -ArgumentList (@("-s") + $subpackages) -NoNewWindow -Wait -PassThru
+              if ($proc.ExitCode -notin @(0, 3010)) { throw "CUDA cross install failed: $($proc.ExitCode)" }
+            }
           }
 
           $cudaPath = (Resolve-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\*").path
@@ -239,9 +255,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if ("${{ steps.cache-install.outputs.cache-hit }}" -ne 'true') {
-            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "install.exe" -MaximumRetryCount 3 -RetryIntervalSec 2
-            Start-Process -FilePath .\install.exe -ArgumentList '-install' -NoNewWindow -Wait
-            Remove-Item install.exe
+            $rocmInstallerPath = Join-Path $env:RUNNER_TEMP "rocm-installer.exe"
+            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "$rocmInstallerPath" -MaximumRetryCount 3 -RetryIntervalSec 2
+            Start-Process -FilePath "$rocmInstallerPath" -ArgumentList '-install' -NoNewWindow -Wait
           }
 
           $hipPath = (Resolve-Path "C:\Program Files\AMD\ROCm\*").path
@@ -256,9 +272,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if ("${{ steps.cache-install.outputs.cache-hit }}" -ne 'true') {
-            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "install.exe" -MaximumRetryCount 3 -RetryIntervalSec 2
-            Start-Process -FilePath .\install.exe -ArgumentList "-c","--am","--al","in" -NoNewWindow -Wait
-            Remove-Item install.exe
+            $vulkanInstallerPath = Join-Path $env:RUNNER_TEMP "vulkan-installer.exe"
+            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "$vulkanInstallerPath" -MaximumRetryCount 3 -RetryIntervalSec 2
+            Start-Process -FilePath "$vulkanInstallerPath" -ArgumentList "-c","--am","--al","in" -NoNewWindow -Wait
           }
           
           $vulkanPath = (Resolve-Path "C:\VulkanSDK\*").path
@@ -287,7 +303,7 @@ jobs:
           echo "CUDNN_INCLUDE_PATH=$cudnnRoot\include" | Out-File -FilePath $env:GITHUB_ENV -Append
           echo "CUDNN_LIBRARY_PATH=$cudnnRoot\lib\x64" | Out-File -FilePath $env:GITHUB_ENV -Append
           echo "$cudnnRoot\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - if: ${{ !cancelled() && steps.cache-install.outputs.cache-hit != 'true' }}
+      - if: ${{ success() && steps.cache-install.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -295,7 +311,7 @@ jobs:
             C:\Program Files\AMD\ROCm
             C:\VulkanSDK
             C:\Program Files\NVIDIA\CUDNN
-          key: ${{ matrix.install }}-${{ matrix.cudnn-install }}
+          key: ${{ matrix.install }}-${{ matrix.cudnn-install }}${{ matrix.cuda-cross-install }}-${{ join(matrix.cuda-components, '-') }}-${{ join(matrix.cuda-cross-components, '-') }}
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
         with:
@@ -501,8 +517,6 @@ jobs:
           - arch: arm64
             target: llama-server-cuda_v13
           - arch: arm64
-            target: jetpack-5
-          - arch: arm64
             target: jetpack-6
     runs-on: ${{ matrix.arch == 'arm64' && 'linux-arm64' || 'linux' }}
     environment: release
@@ -579,9 +593,7 @@ jobs:
               type=registry,ref=ollama/release:cache-arm64-llama-server-cpu
               type=registry,ref=ollama/release:cache-arm64-llama-server-cuda_v12
               type=registry,ref=ollama/release:cache-arm64-llama-server-cuda_v13
-              type=registry,ref=ollama/release:cache-arm64-jetpack-5
               type=registry,ref=ollama/release:cache-arm64-jetpack-6
-              type=registry,ref=${{ vars.DOCKER_REPO }}:latest
           - os: linux
             arch: amd64
             archive-target: archive
@@ -600,7 +612,6 @@ jobs:
               type=registry,ref=ollama/release:cache-amd64-mlx
               type=registry,ref=ollama/release:cache-amd64-llama-server-rocm_v7_2
               type=registry,ref=ollama/release:cache-amd64-llama-server-vulkan
-              type=registry,ref=${{ vars.DOCKER_REPO }}:latest
           - os: linux
             arch: amd64
             suffix: '-rocm'
@@ -617,7 +628,6 @@ jobs:
             cache-from: |
               type=registry,ref=ollama/release:cache-amd64-llama-server-cpu
               type=registry,ref=ollama/release:cache-amd64-llama-server-rocm_v7_2
-              type=registry,ref=${{ vars.DOCKER_REPO }}:latest
     runs-on: ${{ matrix.arch == 'arm64' && format('{0}-{1}', matrix.os, matrix.arch) || matrix.os }}
     environment: release
     needs: [setup-environment, linux-depends]
@@ -639,7 +649,10 @@ jobs:
           sbom: false
           build-args: ${{ matrix.build-args }}
           outputs: type=image,name=${{ vars.DOCKER_REPO }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: ${{ matrix.cache-from }}
+          # vars.DOCKER_REPO resolves empty inside strategy.matrix, so reference it at step level.
+          cache-from: |
+            type=registry,ref=${{ vars.DOCKER_REPO }}:latest
+            ${{ matrix.cache-from }}
           cache-to: type=inline
       - run: |
           mkdir -p ${{ matrix.os }}-${{ matrix.arch }}
@@ -658,8 +671,15 @@ jobs:
           provenance: false
           sbom: false
           build-args: ${{ matrix.build-args }}
-          outputs: type=local,dest=dist/${{ matrix.os }}-${{ matrix.arch }}
-          cache-from: ${{ matrix.cache-from }}
+          outputs: type=tar,dest=${{ runner.temp }}/${{ matrix.os }}-${{ matrix.arch }}.tar
+          cache-from: |
+            type=registry,ref=${{ vars.DOCKER_REPO }}:latest
+            ${{ matrix.cache-from }}
+      - name: Extract build payloads
+        run: |
+          mkdir -p dist/${{ matrix.os }}-${{ matrix.arch }}
+          tar -xpf ${{ runner.temp }}/${{ matrix.os }}-${{ matrix.arch }}.tar -C dist/${{ matrix.os }}-${{ matrix.arch }}
+          rm -f ${{ runner.temp }}/${{ matrix.os }}-${{ matrix.arch }}.tar
       - name: Verify Linux build payloads
         shell: bash
         run: |
@@ -694,13 +714,12 @@ jobs:
             case "$COMPONENT" in
               bin/ollama*)               echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}.tar.in ;;
               lib/ollama/*.so*)          echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}.tar.in ;;
-              lib/ollama/llama-server*|lib/ollama/llama-quantize*)  echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}.tar.in ;;
+              lib/ollama/llama-server*)  echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}.tar.in ;;
               lib/ollama/cuda_v*)        echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}.tar.in ;;
               lib/ollama/vulkan*)        echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}.tar.in ;;
               lib/ollama/mlx*)           echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}-mlx.tar.in ;;
               lib/ollama/include*)       echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}-mlx.tar.in ;;
               lib/ollama/*_LICENSE|lib/ollama/*_NOTICE) echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}.tar.in ;;
-              lib/ollama/cuda_jetpack5)  echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}-jetpack5.tar.in ;;
               lib/ollama/cuda_jetpack6)  echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}-jetpack6.tar.in ;;
               lib/ollama/rocm_v*)        echo $COMPONENT >>ollama-${{ matrix.os }}-${{ matrix.arch }}-rocm.tar.in ;;
             esac

@@ -6,6 +6,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -67,8 +68,22 @@ func TestUpdateStagePathHashesETag(t *testing.T) {
 	}
 }
 
+func setupUpdateTest(t *testing.T) {
+	t.Helper()
+	stage, installer, verify, downloaded := UpdateStageDir, Installer, VerifyDownload, UpdateDownloaded
+	initial, interval, base := UpdateCheckInitialDelay, UpdateCheckInterval, UpdateCheckURLBase
+	t.Cleanup(func() {
+		UpdateStageDir, Installer, VerifyDownload, UpdateDownloaded = stage, installer, verify, downloaded
+		UpdateCheckInitialDelay, UpdateCheckInterval, UpdateCheckURLBase = initial, interval, base
+	})
+	UpdateStageDir = t.TempDir()
+	UpdateDownloaded = false
+}
+
 func TestIsNewReleaseAvailable(t *testing.T) {
-	slog.SetLogLoggerLevel(slog.LevelDebug)
+	setupUpdateTest(t)
+	level := slog.SetLogLoggerLevel(slog.LevelDebug)
+	t.Cleanup(func() { slog.SetLogLoggerLevel(level) })
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/update.json" {
@@ -96,17 +111,8 @@ func TestIsNewReleaseAvailable(t *testing.T) {
 }
 
 func TestDownloadNewReleaseRejectsUnsafeHeaderFilename(t *testing.T) {
-	UpdateStageDir = t.TempDir()
-	oldInstaller := Installer
-	oldVerifyDownload := VerifyDownload
-	oldUpdateDownloaded := UpdateDownloaded
-	defer func() {
-		Installer = oldInstaller
-		VerifyDownload = oldVerifyDownload
-		UpdateDownloaded = oldUpdateDownloaded
-	}()
+	setupUpdateTest(t)
 	Installer = "OllamaSetup.exe"
-	UpdateDownloaded = false
 	VerifyDownload = func() error {
 		t.Fatal("verification should not run for rejected downloads")
 		return nil
@@ -139,17 +145,8 @@ func TestDownloadNewReleaseRejectsUnsafeHeaderFilename(t *testing.T) {
 }
 
 func TestDownloadNewReleaseDoesNotUseRawETagAsPathComponent(t *testing.T) {
-	UpdateStageDir = t.TempDir()
-	oldInstaller := Installer
-	oldVerifyDownload := VerifyDownload
-	oldUpdateDownloaded := UpdateDownloaded
-	defer func() {
-		Installer = oldInstaller
-		VerifyDownload = oldVerifyDownload
-		UpdateDownloaded = oldUpdateDownloaded
-	}()
+	setupUpdateTest(t)
 	Installer = "OllamaSetup.exe"
-	UpdateDownloaded = false
 	VerifyDownload = func() error {
 		return nil
 	}
@@ -190,6 +187,52 @@ func TestDownloadNewReleaseDoesNotUseRawETagAsPathComponent(t *testing.T) {
 	}
 }
 
+func TestDownloadNewReleaseRemovesInterruptedDownload(t *testing.T) {
+	oldStageDir := UpdateStageDir
+	oldInstaller := Installer
+	oldVerifyDownload := VerifyDownload
+	oldUpdateDownloaded := UpdateDownloaded
+	defer func() {
+		UpdateStageDir = oldStageDir
+		Installer = oldInstaller
+		VerifyDownload = oldVerifyDownload
+		UpdateDownloaded = oldUpdateDownloaded
+	}()
+	UpdateStageDir = t.TempDir()
+	Installer = "OllamaSetup.exe"
+	UpdateDownloaded = false
+	VerifyDownload = func() error {
+		t.Error("an interrupted download should not be verified")
+		return nil
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			// Promise more than is sent, so the connection drops mid-body.
+			w.Header().Set("Content-Length", "1024")
+			_, _ = w.Write([]byte("partial"))
+		}
+	}))
+	defer server.Close()
+
+	updater := &Updater{}
+	err := updater.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: server.URL + "/" + Installer})
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("DownloadNewRelease error = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+	if UpdateDownloaded {
+		t.Fatal("UpdateDownloaded should be false after an interrupted download")
+	}
+
+	files, err := filepath.Glob(filepath.Join(UpdateStageDir, "*", "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 0 {
+		t.Fatalf("interrupted download left files behind: %v", files)
+	}
+}
+
 // stopChecker cancels the background update checker and waits for its
 // goroutine to return. Tests must join it before returning: the goroutine
 // reads package-level knobs (UpdateCheckURLBase, UpdateCheckInterval, ...)
@@ -222,23 +265,8 @@ func (u *Updater) waitDownloadIdle() {
 }
 
 func TestBackgroundCheckerSkipsAlreadyStagedETagDownload(t *testing.T) {
-	UpdateStageDir = t.TempDir()
-	oldInstaller := Installer
-	oldVerifyDownload := VerifyDownload
-	oldUpdateDownloaded := UpdateDownloaded
-	oldUpdateCheckInitialDelay := UpdateCheckInitialDelay
-	oldUpdateCheckInterval := UpdateCheckInterval
-	oldUpdateCheckURLBase := UpdateCheckURLBase
-	defer func() {
-		Installer = oldInstaller
-		VerifyDownload = oldVerifyDownload
-		UpdateDownloaded = oldUpdateDownloaded
-		UpdateCheckInitialDelay = oldUpdateCheckInitialDelay
-		UpdateCheckInterval = oldUpdateCheckInterval
-		UpdateCheckURLBase = oldUpdateCheckURLBase
-	}()
+	setupUpdateTest(t)
 	Installer = "OllamaSetup.exe"
-	UpdateDownloaded = false
 	UpdateCheckInitialDelay = time.Millisecond
 	UpdateCheckInterval = 5 * time.Millisecond
 
@@ -346,7 +374,7 @@ func TestBackgroundCheckerSkipsAlreadyStagedETagDownload(t *testing.T) {
 }
 
 func TestBackgoundChecker(t *testing.T) {
-	UpdateStageDir = t.TempDir()
+	setupUpdateTest(t)
 	haveUpdate := false
 	verified := false
 	// Buffered + non-blocking send: the checker keeps calling cb every
@@ -419,7 +447,7 @@ func TestBackgoundChecker(t *testing.T) {
 }
 
 func TestAutoUpdateDisabledSkipsDownload(t *testing.T) {
-	UpdateStageDir = t.TempDir()
+	setupUpdateTest(t)
 	var downloadAttempted atomic.Bool
 	done := make(chan struct{})
 
@@ -479,8 +507,58 @@ func TestAutoUpdateDisabledSkipsDownload(t *testing.T) {
 	}
 }
 
-func TestAutoUpdateReenabledDownloadsUpdate(t *testing.T) {
+func TestBackgroundCheckerRemovesPartialDownloads(t *testing.T) {
 	UpdateStageDir = t.TempDir()
+	UpdateCheckInitialDelay = 5 * time.Millisecond
+	UpdateCheckInterval = 5 * time.Millisecond
+
+	staged := filepath.Join(UpdateStageDir, "etag", Installer)
+	partial := staged + ".partial"
+	if err := os.MkdirAll(filepath.Dir(staged), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{staged, partial} {
+		if err := os.WriteFile(name, []byte("installer"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No update is offered, so no download runs to clear the stage dir.
+	checked := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+		select {
+		case checked <- struct{}{}:
+		default:
+		}
+	}))
+	defer server.Close()
+	UpdateCheckURLBase = server.URL + "/update.json"
+
+	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}}
+	defer updater.Store.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	checkerDone := updater.startBackgroundUpdaterChecker(ctx, func(string) error { return nil })
+	defer stopChecker(t, cancel, checkerDone)
+
+	select {
+	case <-checked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no update check ran")
+	}
+
+	if _, err := os.Stat(partial); !os.IsNotExist(err) {
+		t.Errorf("partial download was not removed: %v", err)
+	}
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("finished download should be kept: %v", err)
+	}
+}
+
+func TestAutoUpdateReenabledDownloadsUpdate(t *testing.T) {
+	setupUpdateTest(t)
 	var downloadAttempted atomic.Bool
 	callbackCalled := make(chan struct{}, 1)
 
@@ -559,7 +637,7 @@ func TestAutoUpdateReenabledDownloadsUpdate(t *testing.T) {
 }
 
 func TestCancelOngoingDownload(t *testing.T) {
-	UpdateStageDir = t.TempDir()
+	setupUpdateTest(t)
 	downloadStarted := make(chan struct{})
 	downloadCancelled := make(chan struct{})
 
@@ -631,7 +709,7 @@ func TestCancelOngoingDownload(t *testing.T) {
 }
 
 func TestTriggerImmediateCheck(t *testing.T) {
-	UpdateStageDir = t.TempDir()
+	setupUpdateTest(t)
 	checkCount := atomic.Int32{}
 	checkDone := make(chan struct{}, 10)
 

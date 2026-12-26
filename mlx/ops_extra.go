@@ -21,11 +21,6 @@ func globalScaleFactor(scale *Array) *Array {
 	return DivScalar(scale, Nvfp4MaxProduct)
 }
 
-// identityGlobalScale leaves a value unchanged.
-func identityGlobalScale() *Array {
-	return FromValue(float32(Nvfp4MaxProduct))
-}
-
 // scaleAndCast applies a global scale to an output and casts back, fusing the
 // divide, multiply and cast into one kernel. Eagerly this is several: MLX
 // promotes binary operands with an astype, so a bf16 input times a float32
@@ -102,8 +97,10 @@ func Dequantize(w, scales, biases *Array, groupSize, bits int, mode string, glob
 	return out
 }
 
-// QuantizedMatmul applies globalScale to the output; MLX's quantized_matmul
-// has none of its own.
+// QuantizedMatmul passes globalScale to MLX's quantized_matmul, which applies
+// it to the fp32 accumulator inside the kernel. MLX accepts only a scalar
+// float32 scale in nvfp4 mode, so other shapes (per-row, per-bank) fall back
+// to scaling the output here.
 func QuantizedMatmul(x, w, scales, biases *Array, transpose bool, groupSize, bits int, mode string, globalScale *Array) *Array {
 	cMode := C.CString(mode)
 	defer C.free(unsafe.Pointer(cMode))
@@ -115,10 +112,21 @@ func QuantizedMatmul(x, w, scales, biases *Array, transpose bool, groupSize, bit
 		b = biases.ctx
 	}
 
+	// The native argument requires a scalar float32 scale and nvfp4 mode;
+	// globalScale is stored in that representation (ToMLXGlobalScale) but
+	// callers may hold other shapes.
+	var gs C.mlx_array
+	fallback := false
+	if globalScale != nil && (mode != "nvfp4" || globalScale.Size() != 1) {
+		fallback = true
+	} else if globalScale != nil {
+		gs = globalScale.ctx
+	}
+
 	out := New("QUANTIZED_MATMUL")
-	mlxCheck(C.mlx_quantized_matmul(&out.ctx, x.ctx, w.ctx, scales.ctx, b, C.bool(transpose), optGroupSize, optBits, cMode, DefaultStream().ctx))
-	if globalScale != nil {
-		out = scaleAndCast(out, globalScale)
+	mlxCheck(C.mlx_quantized_matmul(&out.ctx, x.ctx, w.ctx, scales.ctx, b, C.bool(transpose), optGroupSize, optBits, cMode, gs, DefaultStream().ctx))
+	if fallback {
+		return scaleAndCast(out, globalScale)
 	}
 	return out
 }
@@ -203,12 +211,6 @@ func BroadcastTo(a *Array, shape ...int32) *Array {
 	return out
 }
 
-func Tri(n, m int32, k int) *Array {
-	out := New("TRI")
-	mlxCheck(C.mlx_tri(&out.ctx, C.int(n), C.int(m), C.int(k), C.mlx_dtype(DTypeFloat32), DefaultStream().ctx))
-	return out
-}
-
 func Where(condition, a, b *Array) *Array {
 	out := New("WHERE")
 	mlxCheck(C.mlx_where(&out.ctx, condition.ctx, a.ctx, b.ctx, DefaultStream().ctx))
@@ -289,11 +291,6 @@ func PadConstant(a *Array, axes []int, lowPad, highPad []int) *Array {
 	return Pad(a, axes, lowPad, highPad, zero, "constant")
 }
 
-func DepthwiseConv1d(x, weight *Array, bias *Array) *Array {
-	groups := int32(x.Dim(x.NumDims() - 1))
-	return Conv1d(x, weight, bias, 1, 0, 1, groups)
-}
-
 // Maximum returns element-wise maximum of two arrays.
 func Maximum(a, b *Array) *Array {
 	out := New("MAXIMUM")
@@ -316,48 +313,6 @@ func Softplus(a *Array) *Array {
 // ReLU computes max(0, x).
 func ReLU(a *Array) *Array {
 	return Maximum(a, NewScalarArray(float32(0)))
-}
-
-// GLU applies Gated Linear Unit: splits x along last dim into two halves,
-// returns first * sigmoid(second).
-func GLU(a *Array) *Array {
-	lastDim := a.NumDims() - 1
-	halfSize := a.Dim(lastDim) / 2
-	first := SliceStartStop(a,
-		make([]int32, lastDim+1), // all zeros for start
-		appendDims(a, lastDim, int32(halfSize)),
-	)
-	second := SliceStartStop(a,
-		appendDimsStart(a, lastDim, int32(halfSize)),
-		appendDims(a, lastDim, int32(a.Dim(lastDim))),
-	)
-	return first.Multiply(second.Sigmoid())
-}
-
-// helper: builds stop array for SliceStartStop where the target axis = val
-func appendDims(a *Array, targetAxis int, val int32) []int32 {
-	n := a.NumDims()
-	out := make([]int32, n)
-	for i := range n {
-		if i == targetAxis {
-			out[i] = val
-		} else {
-			out[i] = int32(a.Dim(i))
-		}
-	}
-	return out
-}
-
-// helper: builds start array for SliceStartStop where the target axis = val
-func appendDimsStart(a *Array, targetAxis int, val int32) []int32 {
-	n := a.NumDims()
-	out := make([]int32, n)
-	for i := range n {
-		if i == targetAxis {
-			out[i] = val
-		}
-	}
-	return out
 }
 
 // Clamp clamps array values to [min, max].
@@ -616,10 +571,6 @@ func RMSNormFn(x, weight *Array, eps float32) *Array {
 	}
 	mlxCheck(C.mlx_fast_rms_norm(&out.ctx, x.ctx, w, C.float(eps), DefaultStream().ctx))
 	return out
-}
-
-func AddMM(c, a, b *Array, alpha, beta float32) *Array {
-	return c.Addmm(a, b, alpha, beta)
 }
 
 // Scalar helpers

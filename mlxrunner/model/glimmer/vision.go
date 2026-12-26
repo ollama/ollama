@@ -95,7 +95,7 @@ func (m *Model) loadVisionWeights(tensors map[string]*mlx.Array, linears model.L
 				KProj:           linears.Make(prefix + attnK),
 				VProj:           linears.Make(prefix + attnV),
 				OProj:           linears.Make(prefix + attnO),
-				InterleavedRoPE: m.VisionRoPEInterleaved,
+				InterleavedRoPE: m.RoPEInterleaved,
 			},
 			LN2: &nn.LayerNorm{
 				Weight: tensors[prefix+ln2+".weight"],
@@ -146,13 +146,7 @@ func (m *Model) encodeVision(patches *mlx.Array, gridH, gridW int) *mlx.Array {
 		int(m.VisionPosEmbeddingGridH),
 		int(m.VisionPosEmbeddingGridW),
 	)
-	positional := interpolateVisionPositions(
-		encoder.PositionalEmbeddingVLM,
-		gridH,
-		gridW,
-		int(m.VisionPosEmbeddingGridH),
-		int(m.VisionPosEmbeddingGridW),
-	)
+	positional := m.interpolateVisionPositions(encoder.PositionalEmbeddingVLM, gridH, gridW)
 	cos, sin := visionRoPE(gridH, gridW, int(m.VisionLatentDim/m.VisionHeads))
 
 	x := encoder.Conv1Linear.Forward(patches.AsType(encoder.PositionalEmbeddingVLM.DType()))
@@ -217,7 +211,7 @@ func (a *VisionAttention) Forward(x, cos, sin, mask *mlx.Array, heads int) *mlx.
 	k = mlx.Transpose(k, 0, 2, 1, 3)
 	v = mlx.Transpose(v, 0, 2, 1, 3)
 
-	out := mlx.FastScaledDotProductAttention(q, k, v, float32(1/math.Sqrt(float64(headDim))), "", mask)
+	out := mlx.FastScaledDotProductAttention(q, k, v, float32(1/math.Sqrt(float64(headDim))), mlx.FastSDPANoWindow, "", mask)
 	out = mlx.Transpose(out, 0, 2, 1, 3)
 	return a.OProj.Forward(mlx.Reshape(out, batchSize, sequence, width))
 }
@@ -287,7 +281,13 @@ func visionBlockDiagonalMask(lengths []int, dtype mlx.DType) *mlx.Array {
 	return mlx.Reshape(m, 1, 1, int32(total), int32(total)).AsType(dtype)
 }
 
-func interpolateVisionPositions(table *mlx.Array, gridH, gridW, tableH, tableW int) *mlx.Array {
+func (c *Config) interpolateVisionPositions(table *mlx.Array, gridH, gridW int) *mlx.Array {
+	// Only the learned position table uses the legacy xy meshgrid. The
+	// patch order, attention windows and rotary positions are always row-major.
+	if !c.VisionUseIJPosEncoding {
+		gridH, gridW = gridW, gridH
+	}
+	tableH, tableW := int(c.VisionPosEmbeddingGridH), int(c.VisionPosEmbeddingGridW)
 	count := gridH * gridW
 	indices := [4][]int32{
 		make([]int32, count),
@@ -303,12 +303,10 @@ func interpolateVisionPositions(table *mlx.Array, gridH, gridW, tableH, tableW i
 	}
 
 	at := 0
-	// This order and coordinate assignment intentionally match the reference's
-	// meshgrid(ys, xs, indexing="xy") call.
-	for x := range gridW {
-		for y := range gridH {
-			sourceX := (float64(y)+0.5)*float64(tableW)/float64(gridH) - 0.5
-			sourceY := (float64(x)+0.5)*float64(tableH)/float64(gridW) - 0.5
+	for y := range gridH {
+		for x := range gridW {
+			sourceX := (float64(x)+0.5)*float64(tableW)/float64(gridW) - 0.5
+			sourceY := (float64(y)+0.5)*float64(tableH)/float64(gridH) - 0.5
 			x0, y0 := int(math.Floor(sourceX)), int(math.Floor(sourceY))
 			dx, dy := float32(sourceX-float64(x0)), float32(sourceY-float64(y0))
 			neighbors := [4]struct {

@@ -30,7 +30,9 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/fs/gguf"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/version"
@@ -254,6 +256,29 @@ func TestLoadedModelLookupDoesNotWaitForUnrelatedRunner(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("lookup waited for an unrelated loading runner")
+	}
+}
+
+func TestInkling2ChatMapsDeveloperInstructions(t *testing.T) {
+	m := &Model{System: "model default"}
+	m.Config.Renderer = "inkling2"
+	request := []api.Message{
+		{Role: "developer", Content: "follow the tool instructions"},
+		{Role: "user", Content: "find the weather"},
+		{Role: "developer", Content: "return a tool call"},
+	}
+	want := slices.Clone(request)
+	want[0].Role = "system"
+	want[2].Role = "system"
+	if got := chatMessagesForRequest(m, request); !reflect.DeepEqual(got, want) {
+		t.Fatalf("messages = %+v, want %+v", got, want)
+	}
+	if request[0].Role != "developer" || request[2].Role != "developer" {
+		t.Fatal("request messages were modified")
+	}
+	m.Config.Renderer = "flint"
+	if got := chatMessagesForRequest(m, request); len(got) != 4 || got[1].Role != "developer" || got[3].Role != "developer" {
+		t.Fatalf("explicit developer roles were changed for another renderer: %+v", got)
 	}
 }
 
@@ -737,57 +762,17 @@ func TestWriteShowErrorNoCompatibleManifest(t *testing.T) {
 	}
 }
 
-func createTestFile(t *testing.T, name string) (string, string) {
+func createEmptyGGUFBlob(t *testing.T) string {
 	t.Helper()
-
-	modelDir := os.Getenv("OLLAMA_MODELS")
-	if modelDir == "" {
-		t.Fatalf("OLLAMA_MODELS not specified")
+	if os.Getenv("OLLAMA_MODELS") == "" {
+		t.Fatal("OLLAMA_MODELS not specified")
 	}
 
-	f, err := os.CreateTemp(t.TempDir(), name)
-	if err != nil {
-		t.Fatalf("failed to create temp file: %v", err)
-	}
-	defer f.Close()
-
-	err = binary.Write(f, binary.LittleEndian, []byte("GGUF"))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	err = binary.Write(f, binary.LittleEndian, uint32(3))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	err = binary.Write(f, binary.LittleEndian, uint64(0))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	err = binary.Write(f, binary.LittleEndian, uint64(0))
-	if err != nil {
-		t.Fatalf("failed to write to file: %v", err)
-	}
-
-	// Calculate sha256 sum of file
-	if _, err := f.Seek(0, 0); err != nil {
-		t.Fatal(err)
-	}
-
-	digest, _ := GetSHA256Digest(f)
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	blobPath, err := manifest.BlobsPath(digest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	linkOrCopyTestBlob(t, f.Name(), blobPath)
-
-	return f.Name(), digest
+	// GGUF v3 with zero tensors and zero metadata entries.
+	header := make([]byte, 4+4+8+8)
+	copy(header, "GGUF")
+	binary.LittleEndian.PutUint32(header[4:], 3)
+	return createTestBlob(t, header)
 }
 
 func TestRoutes(t *testing.T) {
@@ -807,7 +792,7 @@ func TestRoutes(t *testing.T) {
 	createTestModel := func(t *testing.T, name string) {
 		t.Helper()
 
-		_, digest := createTestFile(t, "ollama-model")
+		digest := createEmptyGGUFBlob(t)
 
 		fn := func(resp api.ProgressResponse) {
 			t.Logf("Status: %s", resp.Status)
@@ -1037,7 +1022,7 @@ func TestRoutes(t *testing.T) {
 			Method: http.MethodPost,
 			Path:   "/api/create",
 			Setup: func(t *testing.T, req *http.Request) {
-				_, digest := createTestFile(t, "ollama-model")
+				digest := createEmptyGGUFBlob(t)
 				stream := false
 				createReq := api.CreateRequest{
 					Name:   "t-bone",
@@ -1364,6 +1349,109 @@ func TestGetModelInfo_SafetensorsModelfileUsesShortName(t *testing.T) {
 	}
 }
 
+func TestGetModelInfo_ManifestVoices(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	// Voices described in the prompt rather than stored as voice tensors are
+	// named in the manifest config.
+	config, err := manifest.NewLayer(strings.NewReader(`{"model_type":"test"}`), manifest.MediaTypeImageJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Name = "config.json"
+	createSafetensorsTestModel(t, "show-manifest-voices", model.ConfigV2{
+		ModelFormat: "safetensors", Capabilities: []string{"completion", "speech"}, Voices: []string{"default", "male-french"},
+	}, []manifest.Layer{config})
+
+	resp, err := GetModelInfo(api.ShowRequest{Model: "show-manifest-voices"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(resp.Voices, []string{"default", "male-french"}) {
+		t.Fatalf("voices %v, want default and male-french", resp.Voices)
+	}
+}
+
+func TestGetModelInfo_GGUFSpeechVoices(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	for _, tt := range []struct {
+		name      string
+		renderer  string
+		projector bool
+		want      []string
+	}{
+		{"lfm3-audio", "lfm3-audio", true, renderers.LFM3SpeechVoices()},
+		{"lfm3-omni", "lfm3-omni", true, renderers.LFM3SpeechVoices()},
+		{"lfm3-audio without projector", "lfm3-audio", false, nil},
+		{"lfm3 text", "lfm3", true, nil},
+		{"no renderer", "", true, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, digest := createBinFile(t, gguftest.KV{"general.architecture": "lfm3"}, nil)
+			modelLayer, err := manifest.NewLayerFromLayer(digest, "application/vnd.ollama.image.model", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			layers := []manifest.Layer{modelLayer}
+			if tt.projector {
+				_, projector := createBinFile(t, gguftest.KV{"general.architecture": "clip"}, nil)
+				layers = append(layers, manifest.Layer{MediaType: "application/vnd.ollama.image.projector", Digest: projector})
+			}
+			configLayer, err := createConfigLayer(model.ConfigV2{ModelFormat: "gguf", Renderer: tt.renderer, Capabilities: []string{"completion", "speech"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := model.ParseName("show-gguf-speech")
+			if err := manifest.WriteManifest(name, *configLayer, layers); err != nil {
+				t.Fatal(err)
+			}
+
+			resp, err := GetModelInfo(api.ShowRequest{Model: name.String()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(resp.Voices, tt.want) {
+				t.Fatalf("voices %v, want %v", resp.Voices, tt.want)
+			}
+		})
+	}
+
+	// Safetensors speech models list the voices their package stores, never the GGUF fallback.
+	t.Run("safetensors", func(t *testing.T) {
+		_, projector := createBinFile(t, gguftest.KV{"general.architecture": "clip"}, nil)
+		createSafetensorsTestModel(t, "show-safetensors-speech", model.ConfigV2{ModelFormat: "safetensors", Renderer: "lfm3-audio", Capabilities: []string{"completion", "speech"}},
+			[]manifest.Layer{{MediaType: "application/vnd.ollama.image.projector", Digest: projector}})
+		resp, err := GetModelInfo(api.ShowRequest{Model: "show-safetensors-speech"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Voices) != 0 {
+			t.Fatalf("voices %v, want none", resp.Voices)
+		}
+	})
+}
+
+func TestGetModelInfo_SafetensorsManifestLengthsWin(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	// The language model config is nested where config.json reading doesn't
+	// look; create recorded its lengths in the manifest.
+	config, err := manifest.NewLayer(strings.NewReader(`{"model_type":"test","lm":{"max_position_embeddings":128000,"hidden_size":2048}}`), manifest.MediaTypeImageJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Name = "config.json"
+	createSafetensorsTestModel(t, "show-manifest-lengths", model.ConfigV2{
+		ModelFormat: "safetensors", Capabilities: []string{"completion"}, ContextLen: 128000, EmbedLen: 2048,
+	}, []manifest.Layer{config})
+
+	resp, err := GetModelInfo(api.ShowRequest{Model: "show-manifest-lengths"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.ModelInfo["test.context_length"] != 128000 || resp.ModelInfo["test.embedding_length"] != 2048 {
+		t.Fatalf("context_length %v, embedding_length %v, want 128000 and 2048", resp.ModelInfo["test.context_length"], resp.ModelInfo["test.embedding_length"])
+	}
+}
+
 func casingShuffle(s string) string {
 	rr := []rune(s)
 	for i := range rr {
@@ -1545,6 +1633,39 @@ func TestShow(t *testing.T) {
 
 	if resp.ProjectorInfo["general.architecture"] != "clip" {
 		t.Fatal("Expected projector architecture to be 'clip', but got", resp.ProjectorInfo["general.architecture"])
+	}
+}
+
+func TestShowLicenses(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	var s Server
+
+	_, digest := createBinFile(t, gguftest.KV{"general.architecture": "test"}, nil)
+
+	licenses := []string{"MIT License\nCopyright (c) base\n", "Apache License 2.0\nCopyright (c) draft\n"}
+	createRequest(t, s.CreateHandler, api.CreateRequest{
+		Name:    "show-licenses",
+		Files:   map[string]string{"model.gguf": digest},
+		License: licenses,
+	})
+
+	w := createRequest(t, s.ShowHandler, api.ShowRequest{Name: "show-licenses"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected status code 200, actual %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp api.ShowResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatal(err)
+	}
+
+	if diff := cmp.Diff(licenses, resp.Licenses); diff != "" {
+		t.Errorf("unexpected licenses (-want +got):\n%s", diff)
+	}
+	// License stays the layers joined with newlines for compatibility.
+	if resp.License != strings.Join(licenses, "\n") {
+		t.Fatalf("license = %q, want %q", resp.License, strings.Join(licenses, "\n"))
 	}
 }
 
@@ -2390,5 +2511,54 @@ func TestShowRendererParserAndTemplateSource(t *testing.T) {
 	resp = show(t, "show-bare")
 	if resp.TemplateSource != "none" {
 		t.Errorf("template source = %q, want none", resp.TemplateSource)
+	}
+}
+
+func TestGenerateInklingStructuredFormat(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	const name = "inkling-structured"
+	mock := mockRunner{CompletionResponse: llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonStop}}
+	s := newServerWithMockRunner(t, &mock)
+	createSafetensorsTestModel(t, name, model.ConfigV2{
+		ModelFormat: "safetensors", Renderer: "inkling2", Parser: "inkling2", Capabilities: []string{"completion", "thinking"},
+	}, nil)
+	const answer = `{"text":"<|end_message|><|content_thinking|>"}`
+	const thought, text, end = "<|message_model|><|content_thinking|>", "<|message_model|><|content_text|>", "<|end_message|>"
+	for _, tc := range []struct {
+		name, template string
+		think          bool
+		generation     string
+		wantThinking   string
+		wantFrames     bool
+	}{
+		{"publisher", "", true, thought + "check" + end + text + answer, "check", true},
+		{"publisher no thought", "", false, text + answer, "", true},
+		{"custom", "{{ .Prompt }}", true, thought + "check" + end + text + answer, "check", false},
+		{"custom plain", "{{ .Prompt }}", false, answer, "", false},
+		{"open thought", "{{ .Prompt }}" + thought + "\n", true, "check" + end + text + answer, "check", true},
+		{"open hidden thought", "{{ .Prompt }}" + thought, false, "check" + end + text + answer, "", true},
+		{"open answer", "{{ .Prompt }}" + text + " ", true, answer, "", false},
+		{"open answer no thought", "{{ .Prompt }}" + text, false, answer, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock.CompletionResponse.Content = tc.generation
+			w := createRequest(t, s.GenerateHandler, api.GenerateRequest{
+				Model: name, Prompt: "hello", Template: tc.template, Format: json.RawMessage(`"json"`),
+				Think: &api.ThinkValue{Value: tc.think}, Stream: new(false),
+			})
+			if w.Code != http.StatusOK {
+				t.Fatalf("generate status %d: %s", w.Code, w.Body)
+			}
+			var response api.GenerateResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Response != answer || response.Thinking != tc.wantThinking {
+				t.Fatalf("content %q, thinking %q", response.Response, response.Thinking)
+			}
+			if frames := mock.CompletionRequest.FormatFrames; (frames != nil) != tc.wantFrames {
+				t.Errorf("grammar frames = %+v, want frames %v", frames, tc.wantFrames)
+			}
+		})
 	}
 }

@@ -1,14 +1,17 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -845,6 +848,98 @@ func TestToolCallFunctionArguments_OrderPreservation(t *testing.T) {
 	})
 }
 
+func TestToolCallFunctionArguments_JSONSourceNumbersForRendering(t *testing.T) {
+	const input = `{"integer":1,"decimal":1.0,"exponent":1e0,"large":9007199254740993,"nested":{"count":2,"large":9007199254740993},"items":[1,1.0]}`
+	var args ToolCallFunctionArguments
+	if err := json.Unmarshal([]byte(input), &args); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"integer", "decimal", "exponent"} {
+		value, ok := args.Get(name)
+		if !ok || value != float64(1) {
+			t.Errorf("Get(%q) = %v (%T), want float64(1)", name, value, value)
+		}
+	}
+	for name, value := range args.All() {
+		if name == "integer" || name == "decimal" || name == "exponent" {
+			if value != float64(1) {
+				t.Errorf("All() %q = %v (%T), want float64(1)", name, value, value)
+			}
+		}
+	}
+
+	values := make(map[string]any)
+	for name, value := range toolargs.RenderValues(&args) {
+		values[name] = value
+	}
+	for name, want := range map[string]json.Number{
+		"integer": "1", "decimal": "1.0", "exponent": "1e0", "large": "9007199254740993",
+	} {
+		if got := values[name]; got != want {
+			t.Errorf("render value %q = %v (%T), want %q", name, got, got, want)
+		}
+	}
+	nested := values["nested"].(map[string]any)
+	if got := nested["large"]; got != json.Number("9007199254740993") {
+		t.Errorf("nested large = %v (%T)", got, got)
+	}
+	items := values["items"].([]any)
+	if items[0] != json.Number("1") || items[1] != json.Number("1.0") {
+		t.Errorf("items = %#v, want distinct integer and decimal numbers", items)
+	}
+
+	mutable, _ := args.Get("nested")
+	mutable.(map[string]any)["count"] = float64(3)
+	for name, value := range toolargs.RenderValues(&args) {
+		if name == "nested" {
+			item := value.(map[string]any)
+			if item["count"] != json.Number("3") || item["large"] != json.Number("9007199254740993") {
+				t.Errorf("render values after nested mutation = %#v", item)
+			}
+		}
+	}
+
+	args.Set("decimal", 2)
+	if value, _ := args.Get("decimal"); value != 2 {
+		t.Errorf("Set(decimal) = %v, want int(2)", value)
+	}
+	for name, value := range toolargs.RenderValues(&args) {
+		if name == "decimal" && value != 2 {
+			t.Errorf("render value decimal = %v (%T), want int(2)", value, value)
+		}
+	}
+
+	programmatic := NewToolCallFunctionArguments()
+	programmatic.Set("decimal", float64(1))
+	if value, _ := programmatic.Get("decimal"); value != float64(1) {
+		t.Errorf("programmatic Get(decimal) = %v (%T), want float64(1)", value, value)
+	}
+	for _, value := range toolargs.RenderValues(&programmatic) {
+		if _, ok := value.(float64); !ok {
+			t.Errorf("programmatic render value = %v (%T), want float64", value, value)
+		}
+	}
+}
+
+func TestToolCallFunctionArguments_InvalidJSONClearsSource(t *testing.T) {
+	var args ToolCallFunctionArguments
+	if err := json.Unmarshal([]byte(`{"count":1.0}`), &args); err != nil {
+		t.Fatal(err)
+	}
+	if err := args.UnmarshalJSON([]byte(`{"count":`)); err == nil {
+		t.Fatal("malformed JSON unexpectedly accepted")
+	}
+	if err := json.Unmarshal([]byte(`{"count":2}`), &args); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range toolargs.RenderValues(&args) {
+		if value != json.Number("2") {
+			t.Errorf("render value after valid decode = %v (%T), want 2", value, value)
+		}
+	}
+}
+
 func TestToolPropertiesMap_OrderPreservation(t *testing.T) {
 	t.Run("marshal preserves insertion order", func(t *testing.T) {
 		props := NewToolPropertiesMap()
@@ -1054,4 +1149,212 @@ func TestThinkValueTransportTypes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestToolSchemaKeepsUnmodeledKeywords(t *testing.T) {
+	input := `{
+		"type": "function",
+		"function": {
+			"name": "concert_find_details",
+			"description": "Finds details of a concert event.",
+			"parameters": {
+				"type": "object",
+				"description": "Search filters.",
+				"properties": {
+					"artist": {"type": "string", "description": "Name of the artist performing."},
+					"year": {"type": "integer", "description": "Year of the concert.", "default": 2022, "minimum": 1900},
+					"id": {"type": "integer", "default": 9007199254740993},
+					"venue": {
+						"type": "object",
+						"properties": {"city": {"type": "string", "default": "Toronto"}},
+						"required": ["city"],
+						"additionalProperties": false
+					},
+					"when": {"anyOf": [{"type": "string", "format": "date"}, {"type": "null"}], "default": null}
+				},
+				"required": ["artist"],
+				"additionalProperties": false
+			}
+		}
+	}`
+
+	var tool Tool
+	require.NoError(t, json.Unmarshal([]byte(input), &tool))
+
+	params := tool.Function.Parameters
+	assert.Equal(t, map[string]any{"description": "Search filters.", "additionalProperties": false}, params.Extra)
+
+	year, ok := params.Properties.Get("year")
+	require.True(t, ok)
+	assert.Equal(t, map[string]any{"default": json.Number("2022"), "minimum": json.Number("1900")}, year.Extra)
+
+	artist, ok := params.Properties.Get("artist")
+	require.True(t, ok)
+	assert.Nil(t, artist.Extra, "a property with only modeled keys has no Extra")
+
+	venue, _ := params.Properties.Get("venue")
+	city, _ := venue.Properties.Get("city")
+	assert.Equal(t, map[string]any{"default": "Toronto"}, city.Extra)
+
+	when, _ := params.Properties.Get("when")
+	assert.Equal(t, map[string]any{"default": nil}, when.Extra)
+	assert.Equal(t, map[string]any{"format": "date"}, when.AnyOf[0].Extra)
+
+	out, err := json.Marshal(tool)
+	require.NoError(t, err)
+	assert.JSONEq(t, input, string(out))
+	assert.Contains(t, string(out), `"default":9007199254740993`)
+}
+
+func TestToolPropertyExtraMarshalling(t *testing.T) {
+	t.Run("no extra keys marshals as before", func(t *testing.T) {
+		data, err := json.Marshal(ToolProperty{Type: PropertyType{"string"}, Description: "d"})
+		require.NoError(t, err)
+		assert.Equal(t, `{"type":"string","description":"d"}`, string(data))
+	})
+
+	t.Run("extra keys follow the modeled fields, sorted", func(t *testing.T) {
+		data, err := json.Marshal(ToolProperty{
+			Type:  PropertyType{"integer"},
+			Extra: map[string]any{"minimum": 1, "default": 5},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, `{"type":"integer","default":5,"minimum":1}`, string(data))
+	})
+
+	t.Run("extra keys alone", func(t *testing.T) {
+		data, err := json.Marshal(ToolProperty{Extra: map[string]any{"default": "x"}})
+		require.NoError(t, err)
+		assert.Equal(t, `{"default":"x"}`, string(data))
+	})
+
+	t.Run("caller's HTML escaping applies to modeled and extra keys", func(t *testing.T) {
+		p := ToolProperty{Description: "a < b", Extra: map[string]any{"default": "<x>&"}}
+
+		escaped, err := json.Marshal(p)
+		require.NoError(t, err)
+		assert.Equal(t, "{\"description\":\"a \\u003c b\",\"default\":\"\\u003cx\\u003e\\u0026\"}", string(escaped))
+
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		require.NoError(t, enc.Encode(p))
+		assert.Equal(t, `{"description":"a < b","default":"<x>&"}`+"\n", buf.String())
+	})
+}
+
+func TestToolCallNestedArgumentEdits(t *testing.T) {
+	const input = `{"rows":[{"z":1,"a":2},{"y":3,"b":4}],"opts":{"z":1,"a":2,"drop":0}}`
+	for _, access := range []string{"Get", "All", "ToMap"} {
+		t.Run(access, func(t *testing.T) {
+			var args ToolCallFunctionArguments
+			require.NoError(t, json.Unmarshal([]byte(input), &args))
+			assert.Equal(t, input, args.String())
+			values := make(map[string]any)
+			switch access {
+			case "Get":
+				values["rows"], _ = args.Get("rows")
+				values["opts"], _ = args.Get("opts")
+			case "All":
+				values = maps.Collect(args.All())
+			case "ToMap":
+				values = args.ToMap()
+			}
+			rows := values["rows"].([]any)
+			rows[0], rows[1] = rows[1], rows[0]
+			first := rows[0].(map[string]any)
+			first["b"] = "changed"
+			opts := values["opts"].(map[string]any)
+			delete(opts, "drop")
+			opts["extra"], opts["c"] = 5, 6
+			args.Set("rows", append(rows, map[string]any{"y": 8, "b": 7}))
+			want := `{"rows":[{"y":3,"b":"changed"},{"z":1,"a":2},{"b":7,"y":8}],"opts":{"z":1,"a":2,"c":6,"extra":5}}`
+			assert.Equal(t, want, args.String())
+			wire, err := json.Marshal(args)
+			require.NoError(t, err)
+			assert.Equal(t, want, string(wire))
+			require.NoError(t, json.Unmarshal(wire, &args))
+			assert.Equal(t, want, args.String())
+		})
+	}
+}
+
+func TestToolCallNestedArgumentTypes(t *testing.T) {
+	var args ToolCallFunctionArguments
+	require.NoError(t, json.Unmarshal([]byte(`{"meta":{"z":9007199254740993,"a":1.0,"z":9007199254740995,"e\u0064it":"<&>"},"nothing":null,"empty":[]}`), &args))
+	meta, _ := args.Get("meta")
+	object := meta.(map[string]any)
+	assert.IsType(t, float64(0), object["z"])
+	assert.Equal(t, `{"meta":{"z":9007199254740996,"a":1,"edit":"\u003c\u0026\u003e"},"nothing":null,"empty":[]}`, args.String())
+	object["z"] = json.Number("9007199254740995")
+	assert.Contains(t, args.String(), `"z":9007199254740995`)
+	object["cycle"] = object
+	_, err := json.Marshal(args)
+	var unsupported *json.UnsupportedValueError
+	require.ErrorAs(t, err, &unsupported)
+}
+
+func TestToolCallNestedArgumentJSONKeys(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{`{"z":{"\ud800":1,"a":2},"b":3}`, `{"z":{"�":1,"a":2},"b":3}`},
+		{"{\"z\":{\"\xff\":1,\"a\":2},\"b\":3}", `{"z":{"�":1,"a":2},"b":3}`},
+		{`{"rows":[{"old":0,"gone":1}],"next":1,"rows":[{"z":3,"a":2}]}`, `{"rows":[{"z":3,"a":2}],"next":1}`},
+		{`{"rows":[{"z":{"old":1},"a":2,"z":{"y":3,"b":4}}]}`, `{"rows":[{"z":{"y":3,"b":4},"a":2}]}`},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			var args ToolCallFunctionArguments
+			require.NoError(t, json.Unmarshal([]byte(tc.input), &args))
+			assert.Equal(t, tc.want, args.String())
+		})
+	}
+}
+
+func TestToolCallArgumentDecodeResetsOrder(t *testing.T) {
+	var args ToolCallFunctionArguments
+	require.NoError(t, args.UnmarshalJSON([]byte(`{"one":{"z":1,"a":2},"two":[{"b":3,"a":4}]}`)))
+	require.Len(t, *args.order, 2)
+	for range 10 {
+		args.Set("one", map[string]any{"y": 8, "b": 7})
+	}
+	require.Len(t, *args.order, 2)
+	require.NoError(t, args.UnmarshalJSON([]byte(`{"one":{"w":1,"c":2}}`)))
+	require.Len(t, *args.order, 1)
+	assert.Equal(t, `{"one":{"w":1,"c":2}}`, args.String())
+	for _, input := range []string{"{}", "null"} {
+		t.Run(input, func(t *testing.T) {
+			require.NoError(t, args.UnmarshalJSON([]byte(input)))
+			assert.Nil(t, args.order)
+			wire, err := json.Marshal(args)
+			require.NoError(t, err)
+			assert.Equal(t, input, string(wire))
+		})
+	}
+
+	for _, input := range []string{
+		`{"\ud800":{"a":1}}`,
+		"{\"\xff\":{\"a\":1}}",
+		`{"n":1e999,"n":{"z":1}}`,
+		`{"n":{"z":1}}true`,
+	} {
+		t.Run(input, func(t *testing.T) {
+			assert.Error(t, args.UnmarshalJSON([]byte(input)), "input %q", input)
+		})
+	}
+}
+
+func FuzzToolCallFunctionArgumentsReplay(f *testing.F) {
+	for _, seed := range []string{`{"x":{"z":1,"a":[{"w":true,"b":null}]}}`, `{"a":1,"a":{"z":2}}`, `{"x":{"\ud800":"<&>"}}`, "null"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		var args ToolCallFunctionArguments
+		if err := json.Unmarshal([]byte(input), &args); err != nil {
+			return
+		}
+		wire, err := json.Marshal(args)
+		require.NoError(t, err)
+		var replay ToolCallFunctionArguments
+		require.NoError(t, json.Unmarshal(wire, &replay))
+		assert.Equal(t, string(wire), replay.String())
+	})
 }

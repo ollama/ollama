@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/ollama/ollama/mlx"
@@ -32,11 +33,8 @@ var (
 
 // RopeParameters carries optional rope metadata embedded under rope_parameters.
 type RopeParameters struct {
-	Type                string  `json:"type"`
-	RopeType            string  `json:"rope_type"`
-	RopeTheta           float32 `json:"rope_theta"`
-	PartialRotaryFactor float32 `json:"partial_rotary_factor"`
-	MropeSection        []int32 `json:"mrope_section"`
+	nn.RopeParameters
+	MropeSection []int32 `json:"mrope_section"`
 }
 
 // Config holds Qwen 3.5 text config (top-level or nested text_config).
@@ -74,7 +72,7 @@ type Config struct {
 
 	RopeTheta           float32         `json:"rope_theta"`
 	PartialRotaryFactor float32         `json:"partial_rotary_factor"`
-	RopeScaling         map[string]any  `json:"rope_scaling"`
+	RopeScaling         *RopeParameters `json:"rope_scaling"`
 	RopeParameters      *RopeParameters `json:"rope_parameters"`
 
 	MropeSection []int32 `json:"-"`
@@ -88,8 +86,11 @@ type Config struct {
 	NoncausalFullAttention bool                              `json:"-"`
 
 	// Computed fields.
-	Scale   float32 `json:"-"`
-	RopeDim int32   `json:"-"`
+	Scale        float32    `json:"-"`
+	RopeDim      int32      `json:"-"`
+	RopeFreqs    *mlx.Array `json:"-"`
+	RopeInvFreqs []float32  `json:"-"`
+	RopeScale    *float32   `json:"-"`
 }
 
 // Model is the Qwen 3.5 model.
@@ -99,7 +100,8 @@ type Model struct {
 	Norm        *nn.RMSNorm
 	LMHead      nn.LinearLayer
 
-	MTP *MTPHead
+	MTP             *MTPHead
+	auxHiddenLayers []int
 
 	// Vision components; nil for text-only checkpoints.
 	Vision      *VisionConfig
@@ -206,6 +208,13 @@ type SwitchMLP struct {
 	UpGroupSize     int
 	GateMode        string
 	UpMode          string
+
+	// The per-expert scales the fused Metal kernels read: each bank's global
+	// scale, or MLX's identity for a bank the checkpoint ships without one,
+	// which gather_qmm leaves unscaled. nil for an unquantized or split bank.
+	// Exported like the banks above: the runner collects a model's arrays by
+	// field to keep them past the load scope.
+	GateUpKernelScale, DownKernelScale *mlx.Array
 }
 
 type stackedExpertWeights struct {
@@ -275,12 +284,16 @@ func parseConfig(configData []byte) (Config, error) {
 		return Config{}, fmt.Errorf("linear_num_value_heads (%d) must be divisible by linear_num_key_heads (%d)", cfg.LinearNumValueHeads, cfg.LinearNumKeyHeads)
 	}
 
-	if cfg.RopeParameters != nil {
-		if cfg.RopeParameters.RopeTheta > 0 {
-			cfg.RopeTheta = cfg.RopeParameters.RopeTheta
+	rope := cfg.RopeParameters
+	if rope == nil {
+		rope = cfg.RopeScaling
+	}
+	if rope != nil {
+		if rope.RopeTheta > 0 {
+			cfg.RopeTheta = rope.RopeTheta
 		}
-		if cfg.RopeParameters.PartialRotaryFactor > 0 {
-			cfg.PartialRotaryFactor = cfg.RopeParameters.PartialRotaryFactor
+		if rope.PartialRotaryFactor > 0 {
+			cfg.PartialRotaryFactor = rope.PartialRotaryFactor
 		}
 	}
 	if cfg.RopeTheta == 0 {
@@ -301,8 +314,25 @@ func parseConfig(configData []byte) (Config, error) {
 	}
 	cfg.RopeDim = ropeDim
 	cfg.MropeSection = []int32{11, 11, 10}
-	if cfg.RopeParameters != nil && len(cfg.RopeParameters.MropeSection) == 3 {
-		cfg.MropeSection = cfg.RopeParameters.MropeSection
+	if rope != nil && len(rope.MropeSection) == 3 {
+		cfg.MropeSection = rope.MropeSection
+	}
+	if rope != nil && rope.TypeName() == "yarn" {
+		params := rope.RopeParameters
+		if params.OriginalMaxPositionEmbeddings <= 0 {
+			params.OriginalMaxPositionEmbeddings = cfg.MaxPositionEmbeddings
+		}
+		var scale float32
+		cfg.RopeFreqs, scale = nn.BuildYarnRopeFreqs(int(cfg.RopeDim), cfg.RopeTheta, &params)
+		cfg.RopeScale = &scale
+		cfg.MaxPositionEmbeddings = max(cfg.MaxPositionEmbeddings, int32(float64(params.Factor)*float64(params.OriginalMaxPositionEmbeddings)))
+		if cfg.RopeFreqs != nil {
+			freqs := cfg.RopeFreqs.Floats()
+			cfg.RopeInvFreqs = make([]float32, len(freqs))
+			for i, freq := range freqs {
+				cfg.RopeInvFreqs[i] = 1 / freq
+			}
+		}
 	}
 
 	if cfg.FullAttentionInterval <= 0 {
@@ -406,32 +436,11 @@ func NewModel(root *model.Root) (model.Model, error) {
 		return nil, err
 	}
 
-	if qt := root.QuantType(); qt != "" {
-		cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode = model.QuantizationParams(qt)
-		if gs := root.GroupSize(); gs > 0 {
-			cfg.QuantGroupSize = gs
-		}
-	} else {
-		cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode = model.QuantizationParams("")
-	}
-	cfg.TensorQuant = root.AllTensorQuant()
+	cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode, cfg.TensorQuant = root.Quantization()
 
-	tokData, err := root.Manifest.ReadConfig("tokenizer.json")
+	tok, err := root.LoadTokenizer(configData)
 	if err != nil {
-		return nil, fmt.Errorf("load tokenizer config: %w", err)
-	}
-
-	tokConfig := &tokenizer.TokenizerConfig{ConfigJSON: configData}
-	if genConfigData, err := root.Manifest.ReadConfig("generation_config.json"); err == nil {
-		tokConfig.GenerationConfigJSON = genConfigData
-	}
-	if tokConfigData, err := root.Manifest.ReadConfig("tokenizer_config.json"); err == nil {
-		tokConfig.TokenizerConfigJSON = tokConfigData
-	}
-
-	tok, err := tokenizer.LoadFromBytesWithConfig(tokData, tokConfig)
-	if err != nil {
-		return nil, fmt.Errorf("parse tokenizer: %w", err)
+		return nil, err
 	}
 
 	mm, err := parseMultimodalConfig(configData)
@@ -454,62 +463,8 @@ func NewModel(root *model.Root) (model.Model, error) {
 	return m, nil
 }
 
-func tensorAny(tensors map[string]*mlx.Array, keys ...string) (*mlx.Array, string) {
-	for _, k := range keys {
-		if v := tensors[k]; v != nil {
-			return v, k
-		}
-	}
-	return nil, ""
-}
-
 func tensorByBase(tensors map[string]*mlx.Array, base string) (*mlx.Array, string) {
-	return tensorAny(tensors, base+".weight", base)
-}
-
-func supportsGatherQMM(mode string, bits int) bool {
-	switch mode {
-	case "affine":
-		return bits == 4 || bits == 8
-	case "mxfp8":
-		return bits == 8
-	case "nvfp4", "mxfp4":
-		return bits == 4
-	default:
-		return false
-	}
-}
-
-func freeTensorKeys(tensors map[string]*mlx.Array, keys ...string) {
-	for _, k := range keys {
-		if k == "" {
-			continue
-		}
-		if t := tensors[k]; t != nil {
-			delete(tensors, k)
-		}
-	}
-}
-
-func stackAndClone(parts []*mlx.Array) *mlx.Array {
-	if len(parts) == 0 {
-		return nil
-	}
-	return mlx.Stack(parts, 0).Clone()
-}
-
-func transposeExpertWeightForGatherMM(w *mlx.Array) *mlx.Array {
-	if w == nil || w.NumDims() != 3 {
-		return w
-	}
-	return mlx.Transpose(w, 0, 2, 1).Clone()
-}
-
-func fuseExpertStacks(a, b *mlx.Array, axis int) *mlx.Array {
-	if a == nil || b == nil {
-		return nil
-	}
-	return mlx.Concatenate([]*mlx.Array{a, b}, axis).Clone()
+	return model.TensorAny(tensors, base+".weight", base)
 }
 
 // fuseGateUpProjections joins gate and up stacks along the output dimension,
@@ -527,15 +482,15 @@ func fuseGateUpProjections(gate, up *stackedExpertWeights) *stackedExpertWeights
 		gate.Bits == up.Bits && gate.GroupSize == up.GroupSize && gate.Mode == up.Mode &&
 		(gate.Biases == nil) == (up.Biases == nil) {
 		fused := &stackedExpertWeights{
-			Weight:       fuseExpertStacks(gate.Weight, up.Weight, 1),
-			Scales:       fuseExpertStacks(gate.Scales, up.Scales, 1),
+			Weight:       model.FuseExpertStacks(gate.Weight, up.Weight, 1),
+			Scales:       model.FuseExpertStacks(gate.Scales, up.Scales, 1),
 			GlobalScales: gate.GlobalScales,
 			Bits:         gate.Bits,
 			GroupSize:    gate.GroupSize,
 			Mode:         gate.Mode,
 		}
 		if gate.Biases != nil {
-			fused.Biases = fuseExpertStacks(gate.Biases, up.Biases, 1)
+			fused.Biases = model.FuseExpertStacks(gate.Biases, up.Biases, 1)
 		}
 		return fused
 	}
@@ -574,7 +529,7 @@ func loadStackedProjection(tensors map[string]*mlx.Array, cfg *Config, useQuanti
 			scales,
 		)
 		globalScale = model.PrepareGatherQMMGlobalScale(globalScale, w.Dim(0))
-		if useQuantized && supportsGatherQMM(mode, bits) {
+		if useQuantized && model.SupportsGatherQMM(mode, bits) {
 			return &stackedExpertWeights{
 				Weight:       w,
 				Scales:       scales,
@@ -658,7 +613,7 @@ func collectPerExpertProjection(tensors map[string]*mlx.Array, cfg *Config, useQ
 		}
 		globalScale, globalScaleKeys := model.ReadGlobalScale(tensors, key, base+".weight", base)
 		consumedKeys = append(consumedKeys, globalScaleKeys...)
-		keepQuantized := useQuantized && supportsGatherQMM(m, b)
+		keepQuantized := useQuantized && model.SupportsGatherQMM(m, b)
 		if e == 0 {
 			quantized = keepQuantized
 		} else if quantized != keepQuantized ||
@@ -697,24 +652,24 @@ func collectPerExpertProjection(tensors map[string]*mlx.Array, cfg *Config, useQ
 		return nil
 	}
 
-	out := &stackedExpertWeights{Weight: stackAndClone(weights), Bits: bits, GroupSize: groupSize, Mode: mode}
+	out := &stackedExpertWeights{Weight: model.StackAndClone(weights), Bits: bits, GroupSize: groupSize, Mode: mode}
 	if len(scales) == len(weights) {
-		out.Scales = stackAndClone(scales)
+		out.Scales = model.StackAndClone(scales)
 	}
 	if quantized && len(biases) == len(weights) {
-		out.Biases = stackAndClone(biases)
+		out.Biases = model.StackAndClone(biases)
 	}
 	if len(globalScales) == len(weights) {
-		out.GlobalScales = mlx.Reshape(stackAndClone(globalScales), int32(len(weights)))
+		out.GlobalScales = mlx.Reshape(model.StackAndClone(globalScales), int32(len(weights)))
 	}
-	freeTensorKeys(tensors, consumedKeys...)
+	model.FreeTensorKeys(tensors, consumedKeys...)
 	return out
 }
 
 // combinedGateUpProjection loads the packed mlp.experts.gate_up_proj stack;
 // nil when the checkpoint ships gate/up separately.
 func combinedGateUpProjection(tensors map[string]*mlx.Array, cfg *Config, useQuantized bool, layerPrefix string) *stackedExpertWeights {
-	gateUp, key := tensorAny(
+	gateUp, key := model.TensorAny(
 		tensors,
 		layerPrefix+".mlp.experts.gate_up_proj.weight",
 		layerPrefix+".mlp.experts.gate_up_proj",
@@ -742,7 +697,7 @@ func combinedGateUpProjection(tensors map[string]*mlx.Array, cfg *Config, useQua
 		scales,
 	)
 	globalScale = model.PrepareGatherQMMGlobalScale(globalScale, gateUp.Dim(0))
-	if useQuantized && supportsGatherQMM(mode, bits) {
+	if useQuantized && model.SupportsGatherQMM(mode, bits) {
 		return &stackedExpertWeights{
 			Weight:       gateUp,
 			Scales:       scales,
@@ -825,7 +780,7 @@ func loadSwitchMLP(tensors map[string]*mlx.Array, cfg *Config, useQuantized bool
 			switchMLP.GateUpGroupSize = gateUpW.GroupSize
 			switchMLP.GateUpMode = gateUpW.Mode
 		} else {
-			switchMLP.GateUpWeight = transposeExpertWeightForGatherMM(gateUpW.Weight)
+			switchMLP.GateUpWeight = model.TransposeExpertWeightForGatherMM(gateUpW.Weight)
 		}
 	} else {
 		if gateW.Scales != nil {
@@ -837,7 +792,7 @@ func loadSwitchMLP(tensors map[string]*mlx.Array, cfg *Config, useQuantized bool
 			switchMLP.GateGroupSize = gateW.GroupSize
 			switchMLP.GateMode = gateW.Mode
 		} else {
-			switchMLP.GateWeight = transposeExpertWeightForGatherMM(gateW.Weight)
+			switchMLP.GateWeight = model.TransposeExpertWeightForGatherMM(gateW.Weight)
 		}
 		if upW.Scales != nil {
 			switchMLP.UpWeightQ = upW.Weight
@@ -848,7 +803,7 @@ func loadSwitchMLP(tensors map[string]*mlx.Array, cfg *Config, useQuantized bool
 			switchMLP.UpGroupSize = upW.GroupSize
 			switchMLP.UpMode = upW.Mode
 		} else {
-			switchMLP.UpWeight = transposeExpertWeightForGatherMM(upW.Weight)
+			switchMLP.UpWeight = model.TransposeExpertWeightForGatherMM(upW.Weight)
 		}
 	}
 	if downW.Scales != nil {
@@ -860,9 +815,28 @@ func loadSwitchMLP(tensors map[string]*mlx.Array, cfg *Config, useQuantized bool
 		switchMLP.DownGroupSize = downW.GroupSize
 		switchMLP.DownMode = downW.Mode
 	} else {
-		switchMLP.DownWeight = transposeExpertWeightForGatherMM(downW.Weight)
+		switchMLP.DownWeight = model.TransposeExpertWeightForGatherMM(downW.Weight)
+	}
+	// The fused Metal kernels take the two NVFP4 banks and scale each expert
+	// by a global scale, as gather_qmm does.
+	if switchMLP.GateUpWeightQ != nil && switchMLP.DownWeightQ != nil && switchMLP.GateUpBias == nil &&
+		switchMLP.DownBiases == nil && switchMLP.GateUpBits == 4 && switchMLP.GateUpGroupSize == 16 &&
+		switchMLP.GateUpMode == "nvfp4" && switchMLP.DownBits == 4 && switchMLP.DownGroupSize == 16 &&
+		switchMLP.DownMode == "nvfp4" {
+		switchMLP.GateUpKernelScale = kernelGlobalScale(switchMLP.GateUpGlobalScales, cfg.NumExperts)
+		switchMLP.DownKernelScale = kernelGlobalScale(switchMLP.DownGlobalScales, cfg.NumExperts)
 	}
 	return switchMLP, nil
+}
+
+// kernelGlobalScale is the per-expert scale the fused Metal kernels read for
+// a bank: its global scale, or MLX's identity for a bank the checkpoint ships
+// without one, which gather_qmm leaves unscaled.
+func kernelGlobalScale(globalScale *mlx.Array, experts int32) *mlx.Array {
+	if globalScale != nil {
+		return globalScale
+	}
+	return model.PrepareGatherQMMGlobalScale(model.GatherQMMIdentityScale(), int(experts))
 }
 
 func sanitizeConvWeight(w *mlx.Array) *mlx.Array {
@@ -933,14 +907,14 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		m.LMHead = m.EmbedTokens.AsLinear()
 	}
 
-	useQuantizedExperts := supportsGatherQMM(cfg.QuantMode, cfg.QuantBits)
+	useQuantizedExperts := model.SupportsGatherQMM(cfg.QuantMode, cfg.QuantBits)
 	if !useQuantizedExperts && cfg.TensorQuant != nil {
 		for _, tq := range cfg.TensorQuant {
 			if tq == nil {
 				continue
 			}
 			_, bits, mode := model.QuantizationParams(tq.QuantType)
-			if supportsGatherQMM(mode, bits) {
+			if model.SupportsGatherQMM(mode, bits) {
 				useQuantizedExperts = true
 				break
 			}
@@ -1000,15 +974,15 @@ func loadLayer(linears model.LinearFactory, tensors map[string]*mlx.Array, cfg *
 		if convWeight == nil {
 			convWeight = sanitizeConvWeight(tensors[layerPrefix+".linear_attn.conv1d"])
 		}
-		lin.NormWeight, _ = tensorAny(tensors,
+		lin.NormWeight, _ = model.TensorAny(tensors,
 			layerPrefix+".linear_attn.norm.weight",
 			layerPrefix+".linear_attn.norm",
 		)
-		lin.DtBias, _ = tensorAny(tensors,
+		lin.DtBias, _ = model.TensorAny(tensors,
 			layerPrefix+".linear_attn.dt_bias",
 			layerPrefix+".linear_attn.dt_proj",
 		)
-		lin.ALog, _ = tensorAny(tensors,
+		lin.ALog, _ = model.TensorAny(tensors,
 			layerPrefix+".linear_attn.A_log",
 			layerPrefix+".linear_attn.a_log",
 		)
@@ -1116,7 +1090,7 @@ func (m *Model) loadMTPHead(linears model.LinearFactory, tensors map[string]*mlx
 	return nil
 }
 
-func (a *FullAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, positions *mlx.Array, B, L int32, cfg *Config, mropeCos, mropeSin *mlx.Array) *mlx.Array {
+func (a *FullAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positions *mlx.Array, B, L int32, cfg *Config, mropeCos, mropeSin *mlx.Array) *mlx.Array {
 	qg := a.QProj.Forward(x)
 	qg = mlx.Reshape(qg, B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
 	q := mlx.SliceStartStop(qg, []int32{0, 0, 0, 0}, []int32{B, L, cfg.NumAttentionHeads, cfg.HeadDim})
@@ -1139,8 +1113,12 @@ func (a *FullAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, pos
 		q = applyMRoPE(q, mropeCos, mropeSin, cfg.RopeDim)
 		k = applyMRoPE(k, mropeCos, mropeSin, cfg.RopeDim)
 	} else {
-		q = mlx.RoPEWithBase(q, int(cfg.RopeDim), false, cfg.RopeTheta, 1.0, positions)
-		k = mlx.RoPEWithBase(k, int(cfg.RopeDim), false, cfg.RopeTheta, 1.0, positions)
+		q = mlx.RoPEWithFreqs(q, int(cfg.RopeDim), false, cfg.RopeTheta, 1.0, positions, cfg.RopeFreqs)
+		k = mlx.RoPEWithFreqs(k, int(cfg.RopeDim), false, cfg.RopeTheta, 1.0, positions, cfg.RopeFreqs)
+		if cfg.RopeScale != nil {
+			q = nn.ScaleRotaryPart(q, int(cfg.RopeDim), *cfg.RopeScale)
+			k = nn.ScaleRotaryPart(k, int(cfg.RopeDim), *cfg.RopeScale)
+		}
 	}
 
 	var kv nn.SDPAOption
@@ -1162,7 +1140,7 @@ func (a *FullAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, pos
 	return out
 }
 
-func (g *GatedDeltaNet) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, B, L int32, cfg *Config) *mlx.Array {
+func (g *GatedDeltaNet) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, B, L int32, cfg *Config) *mlx.Array {
 	keyDim := cfg.LinearNumKeyHeads * cfg.LinearKeyHeadDim
 	valueDim := cfg.LinearNumValueHeads * cfg.LinearValueHeadDim
 	qkvDim := 2*keyDim + valueDim
@@ -1173,20 +1151,30 @@ func (g *GatedDeltaNet) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, B, 
 	z := mlx.SliceStartStop(mixedQKVZ, []int32{0, 0, qkvDim}, []int32{B, L, qkvDim + valueDim})
 	z = mlx.Reshape(z, B, L, cfg.LinearNumValueHeads, cfg.LinearValueHeadDim)
 	convTail := cfg.LinearConvKernelDim - 1
-	var rc *cache.RecurrentCache
+	var rc cache.Recurrent
+	// A speculative verification batch defers its recurrent inputs and
+	// resolves them once acceptance picks each row's rollback boundary, so
+	// the conv and the scan run unsegmented instead of capturing per-token
+	// states: no snapshot splits are requested, and the conv window defers
+	// with the scan for resolve to reconstruct each boundary's tail from.
+	deferred, canDefer := c.(cache.RecurrentReplay)
+	canDefer = canDefer && B > 1 && L > 1
+	var splits []int
 	opts := make([]nn.RecurrentOption, 0, 3)
 	opts = append(opts, nn.WithConvSiLU())
 	if cfg.PreciseGatedDeltaDecay {
 		opts = append(opts, nn.WithPreciseGatedDeltaDecay())
 	}
-	if typed, ok := c.(*cache.RecurrentCache); ok {
+	if typed, ok := c.(cache.Recurrent); ok {
 		rc = typed
 		opts = append(opts, nn.WithRecurrentHistory(rc.Get(b, x.DType())))
-		// When the cache has scheduled per-token snapshots, segment the
-		// recurrent kernels at the interior offsets so each boundary state
-		// can be captured.
-		if splits := rc.SnapshotSplits(int(L)); len(splits) > 0 {
-			opts = append(opts, nn.WithSnapshotSplits(splits))
+		// When the cache has scheduled per-token snapshots and the forward
+		// captures them, segment the recurrent kernels at the interior
+		// offsets so each boundary state can be captured.
+		if !canDefer {
+			if splits = rc.SnapshotSplits(int(L)); len(splits) > 0 {
+				opts = append(opts, nn.WithSnapshotSplits(splits))
+			}
 		}
 	} else {
 		opts = append(opts, nn.WithRecurrentState(
@@ -1195,14 +1183,25 @@ func (g *GatedDeltaNet) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, B, 
 		))
 	}
 
-	convOut, convStates := nn.CausalConv1D(b, qkv, g.Conv1D, int(convTail), opts...)
-	out, deltaStates := nn.GatedDelta(b, convOut, mixedBA, g.DtBias, g.AExp, opts...)
+	var convOut, window *mlx.Array
+	var convStates, deltaStates []*mlx.Array
+	var out, end *mlx.Array
+	var replay nn.GatedDeltaReplay
+	if canDefer {
+		convOut, window = nn.CausalConv1DWindow(b, qkv, g.Conv1D, int(convTail), opts...)
+		out, end, replay = nn.GatedDeltaForReplay(b, convOut, mixedBA, g.DtBias, g.AExp, opts...)
+	} else {
+		convOut, convStates = nn.CausalConv1D(b, qkv, g.Conv1D, int(convTail), opts...)
+		out, deltaStates = nn.GatedDelta(b, convOut, mixedBA, g.DtBias, g.AExp, opts...)
+	}
 	outDType := out.DType()
 	out = mlx.RMSNormFn(out, g.NormWeight, cfg.RMSNormEps)
 	out = mlx.Mul(out.AsType(mlx.DTypeFloat32), mlx.SiLU(z.AsType(mlx.DTypeFloat32))).AsType(outDType)
 	out = mlx.Reshape(out, B, L, valueDim)
 	out = g.OutProj.Forward(out)
-	if rc != nil {
+	if canDefer {
+		deferred.PutReplay(b, window, end, replay)
+	} else if rc != nil {
 		rc.Put(b, convStates, deltaStates)
 	}
 	return out
@@ -1215,22 +1214,42 @@ func (m *DenseMLP) Forward(x *mlx.Array, _ *Config) *mlx.Array {
 func (s *SwitchMLP) Forward(x *mlx.Array, indices *mlx.Array, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
+	down, slots := s.forwardRouted(x, indices, cfg)
+	if slots != nil {
+		down = mlx.Take(down, slots, 0)
+	}
+	return mlx.Reshape(down, B, L, cfg.NumExpertsPerTok, cfg.HiddenSize)
+}
+
+// forwardRouted multiplies x by each route's expert and returns the routed
+// outputs flat, [rows*topK, hidden]. Rows sit in route order, or in the
+// expert-sorted order the routed GEMMs ran in with slots, the map from each
+// route position to its row, when the forward sorted the routes.
+func (s *SwitchMLP) forwardRouted(x, indices *mlx.Array, cfg *Config) (routed, slots *mlx.Array) {
+	dims := x.Dims()
+	B, L := int32(dims[0]), int32(dims[1])
 	topK := cfg.NumExpertsPerTok
+	rows := B * L
+	n := rows * topK
 
-	xExpanded := mlx.ExpandDims(mlx.ExpandDims(x, -2), -2)
-	xFlat := mlx.Reshape(xExpanded, B*L, 1, 1, cfg.HiddenSize)
-	idxFlat := mlx.Reshape(indices, B*L, topK)
+	xFlat := mlx.Reshape(mlx.ExpandDims(mlx.ExpandDims(x, -2), -2), rows, 1, 1, cfg.HiddenSize)
+	idxFlat := mlx.Reshape(indices, rows, topK)
 
-	doSort := B*L >= 64
-	var invOrder *mlx.Array
-	n := B * L * topK
-
+	doSort := rows >= 64
 	if doSort {
-		idxAll := mlx.Flatten(idxFlat)
-		order := mlx.Argsort(idxAll, 0)
-		invOrder = mlx.Argsort(order, 0)
-		xFlat = mlx.ExpandDims(mlx.Take(mlx.Squeeze(xFlat, 1), mlx.FloorDivideScalar(order, topK), 0), 1)
-		idxFlat = mlx.Reshape(mlx.Take(idxAll, order, 0), n, 1)
+		// The counting scatter orders the routes expert-major without the
+		// sort pair; the GEMMs only need each expert's rows contiguous.
+		if xSorted, idsSorted, s := MoERouteScatter(mlx.Reshape(x, rows, cfg.HiddenSize), idxFlat, int(topK), int(cfg.NumExperts)); s != nil {
+			xFlat = mlx.Reshape(xSorted, n, 1, 1, cfg.HiddenSize)
+			idxFlat = idsSorted
+			slots = s
+		} else {
+			idxAll := mlx.Flatten(idxFlat)
+			order := mlx.Argsort(idxAll, 0)
+			slots = mlx.Argsort(order, 0)
+			xFlat = mlx.ExpandDims(mlx.Take(mlx.Squeeze(xFlat, 1), mlx.FloorDivideScalar(order, topK), 0), 1)
+			idxFlat = mlx.Reshape(mlx.Take(idxAll, order, 0), n, 1)
+		}
 	}
 
 	var gate, up, down *mlx.Array
@@ -1268,37 +1287,85 @@ func (s *SwitchMLP) Forward(x *mlx.Array, indices *mlx.Array, cfg *Config) *mlx.
 	}
 
 	if doSort {
-		down = mlx.Reshape(mlx.Take(mlx.Squeeze(mlx.Squeeze(down, 2), 1), invOrder, 0), B*L, topK, cfg.HiddenSize)
-	} else {
-		down = mlx.Squeeze(down, 2)
+		// The routed GEMM's outputs sit in the expert-sorted order.
+		return mlx.Squeeze(mlx.Squeeze(down, 2), 1), slots
 	}
-
-	return mlx.Reshape(down, B, L, topK, cfg.HiddenSize)
+	return mlx.Reshape(down, n, cfg.HiddenSize), nil
 }
 
 func (m *SparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
+	rows := B * L
+	topK := cfg.NumExpertsPerTok
 
-	probs := mlx.SoftmaxAxis(m.Gate.Forward(x), -1, true)
-	neg := mlx.Neg(probs)
-	inds := mlx.Argpartition(neg, int(cfg.NumExpertsPerTok)-1, -1)
-	shape := inds.Dims()
-	inds = mlx.SliceStartStop(inds, []int32{0, 0, 0}, []int32{int32(shape[0]), int32(shape[1]), cfg.NumExpertsPerTok})
+	logits := m.Gate.Forward(x)
+	// The router kernel renormalizes the chosen experts' probabilities, so it
+	// stands in for the graph only while the config renormalizes too.
+	var indices, scores *mlx.Array
+	if cfg.NormTopKProb && topK > 1 {
+		indices, scores = RouteSoftmaxTopK(logits, int(topK))
+	}
+	if indices != nil {
+		// The fused path reads the rows flat; only the wider fallbacks below
+		// want [B, L, topK].
+		indices, scores = indices.Reshape(int(B), int(L), int(topK)), scores.Reshape(int(B), int(L), int(topK))
+	} else {
+		probs := mlx.SoftmaxAxis(logits, -1, true)
+		neg := mlx.Neg(probs)
+		inds := mlx.Argpartition(neg, int(topK)-1, -1)
+		shape := inds.Dims()
+		inds = mlx.SliceStartStop(inds, []int32{0, 0, 0}, []int32{int32(shape[0]), int32(shape[1]), topK})
 
-	scores := mlx.TakeAlongAxis(probs, inds, -1)
-	if cfg.NormTopKProb && cfg.NumExpertsPerTok > 1 {
-		sumScores := mlx.Sum(scores, -1, true)
-		scores = mlx.Div(scores, sumScores)
+		scores = mlx.TakeAlongAxis(probs, inds, -1)
+		if cfg.NormTopKProb && topK > 1 {
+			sumScores := mlx.Sum(scores, -1, true)
+			scores = mlx.Div(scores, sumScores)
+		}
+		indices = inds
 	}
 
-	expertOut := m.SwitchMLP.Forward(x, inds, cfg)
+	var shared, sharedGate *mlx.Array
+	if m.SharedExpert != nil {
+		shared = m.SharedExpert.Forward(x, cfg)
+		if m.SharedExpertGate != nil {
+			sharedGate = m.SharedExpertGate.Forward(x)
+		}
+	}
+
+	if rows < 64 && shared != nil && sharedGate != nil {
+		if out := m.fusedExperts(x, indices, scores, shared, sharedGate, int(topK)); out != nil {
+			return out
+		}
+	}
+
+	down, slots := m.SwitchMLP.forwardRouted(x, indices, cfg)
+	if slots != nil {
+		// The routed GEMM's outputs sit in the expert-sorted order; the
+		// combine gathers each row's routes through the slot map instead of a
+		// whole separate permutation pass over them. Both combines need the
+		// shared expert the kernels gate in their epilogue.
+		if shared != nil && sharedGate != nil {
+			if out := MoECombineSorted(down, slots, mlx.Reshape(scores, rows, topK),
+				mlx.Reshape(shared, rows, cfg.HiddenSize), mlx.Reshape(sharedGate, rows, 1), int(topK)); out != nil {
+				return mlx.Reshape(out, B, L, cfg.HiddenSize)
+			}
+		}
+		down = mlx.Take(down, slots, 0)
+	}
+	if shared != nil && sharedGate != nil {
+		if out := MoECombine(mlx.Reshape(down, rows, topK, cfg.HiddenSize), mlx.Reshape(scores, rows, topK),
+			mlx.Reshape(shared, rows, cfg.HiddenSize), mlx.Reshape(sharedGate, rows, 1)); out != nil {
+			return mlx.Reshape(out, B, L, cfg.HiddenSize)
+		}
+	}
+
+	expertOut := mlx.Reshape(down, B, L, topK, cfg.HiddenSize)
 	y := mlx.Sum(mlx.Mul(expertOut, mlx.ExpandDims(scores, -1)), 2, false)
 
 	if m.SharedExpert != nil {
-		shared := m.SharedExpert.Forward(x, cfg)
-		if m.SharedExpertGate != nil {
-			shared = mlx.Mul(shared, mlx.Sigmoid(m.SharedExpertGate.Forward(x)))
+		if sharedGate != nil {
+			shared = mlx.Mul(shared, mlx.Sigmoid(sharedGate))
 		}
 		y = mlx.Add(y, shared)
 	}
@@ -1306,7 +1373,23 @@ func (m *SparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	return mlx.Reshape(y, B, L, cfg.HiddenSize)
 }
 
-func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, positions *mlx.Array, B, L int32, cfg *Config, mropeCos, mropeSin *mlx.Array) *mlx.Array {
+// fusedExperts runs the routed experts of a short forward through the two
+// Metal kernels, which read every selected expert once and finish the
+// SwiGLU, the weighted route sum and the gated shared expert in their
+// epilogues. It returns nil when the kernels cannot take the inputs.
+func (m *SparseMoE) fusedExperts(x, indices, scores, shared, sharedGate *mlx.Array, topK int) *mlx.Array {
+	s := m.SwitchMLP
+	if s.GateUpKernelScale == nil || s.DownKernelScale == nil {
+		return nil
+	}
+	hidden := MoEGateUpSwiGLU(x, s.GateUpWeightQ, s.GateUpScales, s.GateUpKernelScale, indices, topK)
+	if hidden == nil {
+		return nil
+	}
+	return MoEDownCombine(hidden, s.DownWeightQ, s.DownScales, s.DownKernelScale, indices, scores, shared, sharedGate, topK)
+}
+
+func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positions *mlx.Array, B, L int32, cfg *Config, mropeCos, mropeSin *mlx.Array) *mlx.Array {
 	var r *mlx.Array
 	normed := l.InputNorm.Forward(x, cfg.RMSNormEps)
 	if l.IsLinear {
@@ -1319,7 +1402,7 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c cache.Cache, positions *
 	return mlx.Add(h, r)
 }
 
-func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (hidden, auxHidden *mlx.Array) {
+func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden *mlx.Array) {
 	dims := b.InputIDs.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 	positions := mlx.FromValues(b.SeqOffsets, len(b.SeqOffsets))
@@ -1336,14 +1419,21 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Cache) (hidden, auxHidden
 		mropeCos, mropeSin = mropeCosSin(m.Config, mp, L)
 	}
 
+	var features []*mlx.Array
 	for i, layer := range m.Layers {
-		var c cache.Cache
+		var c cache.Layer
 		if caches != nil && i < len(caches) {
 			c = caches[i]
 		}
 		h = layer.Forward(h, b, c, positions, B, L, m.Config, mropeCos, mropeSin)
+		if slices.Contains(m.auxHiddenLayers, i) {
+			features = append(features, h)
+		}
 	}
 	out := m.Norm.Forward(h, m.RMSNormEps)
+	if len(features) > 0 {
+		return out, mlx.Concatenate(features, -1)
+	}
 	return out, out
 }
 
@@ -1379,7 +1469,7 @@ func (m *Model) SelfDraft() model.DraftModel {
 
 // Forward runs one MTP step; the head's hidden also serves as the aux
 // hidden seeding the next step.
-func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Cache) (hidden, auxHidden *mlx.Array) {
+func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, auxHidden *mlx.Array) {
 	dims := b.InputIDs.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 	positions := mlx.FromValues(b.SeqOffsets, len(b.SeqOffsets))
@@ -1429,3 +1519,14 @@ func (m *Model) NewCaches() []cache.Cache {
 	}
 	return caches
 }
+
+// SetAuxHiddenLayers taps the listed layers' outputs, which Forward then
+// returns concatenated as the draft-conditioning features.
+func (m *Model) SetAuxHiddenLayers(layers []int) { m.auxHiddenLayers = append([]int(nil), layers...) }
+
+// TokenEmbeddings is the raw lookup, for a draft that embeds with the
+// target's table.
+func (m *Model) TokenEmbeddings(ids *mlx.Array) *mlx.Array { return m.EmbedTokens.Forward(ids) }
+
+// RawLogits is the head projection without any output decoration.
+func (m *Model) RawLogits(hidden *mlx.Array) *mlx.Array { return m.LMHead.Forward(hidden) }

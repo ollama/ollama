@@ -14,10 +14,9 @@ const (
 
 func TestParseNameParts(t *testing.T) {
 	cases := []struct {
-		in              string
-		want            Name
-		wantFilepath    string
-		wantValidDigest bool
+		in           string
+		want         Name
+		wantFilepath string
 	}{
 		{
 			in: "registry.ollama.ai/library/dolphin-mistral:7b-v2.6-dpo-laser-q6_K",

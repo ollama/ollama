@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
 	"net/http"
 	"slices"
 	"strings"
@@ -18,6 +17,8 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/orderedmap"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/openai"
 )
 
@@ -78,9 +79,100 @@ func (w *BaseWriter) writeError(data []byte) (int, error) {
 	return len(data), nil
 }
 
+func (w *BaseWriter) writeMidStreamError(message string, dataLen int) (int, error) {
+	d, err := json.Marshal(openai.NewError(http.StatusInternalServerError, message))
+	if err != nil {
+		return 0, err
+	}
+	if _, err := w.ResponseWriter.Write([]byte(fmt.Sprintf("data: %s\n\n", d))); err != nil {
+		return 0, err
+	}
+	if _, err := w.ResponseWriter.Write([]byte("data: [DONE]\n\n")); err != nil {
+		return 0, err
+	}
+	return dataLen, nil
+}
+
+// The SDK decodes tool arguments into float64 values. When forwarding a
+// generated call, that can round IDs or reject a whole response for 1e400.
+// Keep each argument as JSON so nested values retain their order and numbers.
+type responseArguments struct{ api.ToolCallFunctionArguments }
+
+func (a *responseArguments) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(data, []byte("null")) {
+		return a.ToolCallFunctionArguments.UnmarshalJSON(data)
+	}
+	var fields orderedmap.Map[string, json.RawMessage]
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	a.ToolCallFunctionArguments = api.NewToolCallFunctionArguments()
+	for key, raw := range fields.All() {
+		// Server-side tools read string arguments such as web_search's query.
+		if len(raw) > 0 && raw[0] == '"' {
+			var s string
+			if err := json.Unmarshal(raw, &s); err != nil {
+				return err
+			}
+			a.Set(key, s)
+		} else {
+			a.Set(key, raw)
+		}
+	}
+	return nil
+}
+
+// Decode the native chat envelope, overriding only the tool argument decoder.
+func decodeChatResponse(data []byte) (api.ChatResponse, string, error) {
+	type message api.Message // bypass Message.UnmarshalJSON and its tool call decoder
+	type toolCall struct {
+		ID       string `json:"id"`
+		Function struct {
+			api.ToolCallFunction
+			Arguments responseArguments `json:"arguments"`
+		} `json:"function"`
+	}
+	var chunk struct {
+		api.ChatResponse
+		Error   string `json:"error"`
+		Message struct {
+			message
+			ToolCalls []toolCall `json:"tool_calls"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(data, &chunk); err != nil {
+		return api.ChatResponse{}, "", err
+	}
+
+	msg := api.Message(chunk.Message.message)
+	msg.Role = strings.ToLower(msg.Role)
+	for _, call := range chunk.Message.ToolCalls {
+		fn := call.Function.ToolCallFunction
+		fn.Arguments = call.Function.Arguments.ToolCallFunctionArguments
+		msg.ToolCalls = append(msg.ToolCalls, api.ToolCall{ID: call.ID, Function: fn})
+	}
+	chunk.ChatResponse.Message = msg
+	return chunk.ChatResponse, chunk.Error, nil
+}
+
+// KeepArgumentNumbers keeps the numbers in decoded tool calls as they were
+// written, since encoding the messages again would round them.
+func KeepArgumentNumbers(messages ...api.Message) {
+	for _, message := range messages {
+		for i := range message.ToolCalls {
+			toolargs.KeepNumbers(&message.ToolCalls[i].Function.Arguments)
+		}
+	}
+}
+
 func (w *ChatWriter) writeResponse(data []byte) (int, error) {
-	var chatResponse api.ChatResponse
-	err := json.Unmarshal(data, &chatResponse)
+	if w.stream {
+		if message, ok := streamErrorMessage(data); ok {
+			return w.writeMidStreamError(message, len(data))
+		}
+	}
+
+	chatResponse, _, err := decodeChatResponse(data)
 	if err != nil {
 		return 0, err
 	}
@@ -185,6 +277,12 @@ func (w *ChatWriter) Write(data []byte) (int, error) {
 }
 
 func (w *CompleteWriter) writeResponse(data []byte) (int, error) {
+	if w.stream {
+		if message, ok := streamErrorMessage(data); ok {
+			return w.writeMidStreamError(message, len(data))
+		}
+	}
+
 	var generateResponse api.GenerateResponse
 	err := json.Unmarshal(data, &generateResponse)
 	if err != nil {
@@ -386,7 +484,7 @@ func CompletionsMiddleware() gin.HandlerFunc {
 		w := &CompleteWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            fmt.Sprintf("cmpl-%d", rand.Intn(999)),
+			id:            openai.GenerateCompletionID(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -469,6 +567,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
+		KeepArgumentNumbers(chatReq.Messages...)
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
@@ -479,7 +578,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		w := &ChatWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            fmt.Sprintf("chatcmpl-%d", rand.Intn(999)),
+			id:            openai.GenerateChatCompletionID(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -515,8 +614,21 @@ func (w *ResponsesWriter) writeEvent(eventType string, data any) error {
 }
 
 func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
-	var chatResponse api.ChatResponse
-	if err := json.Unmarshal(data, &chatResponse); err != nil {
+	if w.stream {
+		if message, ok := streamErrorMessage(data); ok {
+			w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+			for _, event := range w.converter.ResponseFailed(map[string]any{
+				"error": openai.ResponsesError{Code: "server_error", Message: message},
+			}) {
+				if err := w.writeEvent(event.Event, event.Data); err != nil {
+					return 0, err
+				}
+			}
+			return len(data), nil
+		}
+	}
+	chatResponse, _, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
 
@@ -538,6 +650,18 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 	completedAt := time.Now().Unix()
 	response.CompletedAt = &completedAt
 	return len(data), json.NewEncoder(w.ResponseWriter).Encode(response)
+}
+
+// Once HTTP 200 is committed, native generation failures arrive in-band.
+// Presence of the error field matters even when its message is empty.
+func streamErrorMessage(data []byte) (string, bool) {
+	var envelope struct {
+		Error *string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil || envelope.Error == nil {
+		return "", false
+	}
+	return *envelope.Error, true
 }
 
 func (w *ResponsesWriter) Write(data []byte) (int, error) {
@@ -620,9 +744,16 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 	if w.Status() != http.StatusOK {
 		return len(data), w.writeWebSearchError(decodeWebSearchResponseError(w.Status(), data), api.Metrics{})
 	}
+	if w.inner.stream {
+		if _, ok := streamErrorMessage(data); ok {
+			w.done = true
+			w.buffered = nil
+			return w.inner.writeResponse(data)
+		}
+	}
 
-	var response api.ChatResponse
-	if err := json.Unmarshal(data, &response); err != nil {
+	response, _, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
 	if w.inner.stream {
@@ -1153,8 +1284,7 @@ func (w *WebSearchResponsesWriter) writeWebSearchError(err error, usage api.Metr
 	}
 	w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 	response := map[string]any{
-		"id": w.inner.responseID, "object": "response", "status": "failed", "model": w.req.Model,
-		"output": []any{}, "error": map[string]any{"code": errorCode, "message": message},
+		"error": map[string]any{"code": errorCode, "message": message},
 		"usage": map[string]any{
 			"input_tokens":         usage.PromptEvalCount,
 			"output_tokens":        usage.EvalCount,
@@ -1165,15 +1295,10 @@ func (w *WebSearchResponsesWriter) writeWebSearchError(err error, usage api.Metr
 	if signinURL != "" {
 		response["signin_url"] = signinURL
 	}
-	initialEvents := w.inner.converter.Process(api.ChatResponse{})
-	for _, event := range initialEvents {
+	for _, event := range w.inner.converter.ResponseFailed(response) {
 		if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
 			return err
 		}
-	}
-	event := w.inner.converter.ResponseFailed(response)
-	if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-		return err
 	}
 	w.done = true
 	return nil
@@ -1232,6 +1357,7 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		// Pass streaming preference to the underlying chat request
 		chatReq.Stream = &streamRequested
 
+		KeepArgumentNumbers(chatReq.Messages...)
 		var b bytes.Buffer
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
@@ -1240,8 +1366,8 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 
 		c.Request.Body = io.NopCloser(&b)
 
-		responseID := fmt.Sprintf("resp_%d", rand.Intn(999999))
-		itemID := fmt.Sprintf("msg_%d", rand.Intn(999999))
+		responseID := openai.GenerateResponseID()
+		itemID := openai.GenerateMessageID()
 
 		w := &ResponsesWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},
@@ -1275,116 +1401,6 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		} else {
 			c.Writer = w
 		}
-		c.Next()
-	}
-}
-
-// TranscriptionWriter collects streamed chat responses and outputs a transcription response.
-type TranscriptionWriter struct {
-	BaseWriter
-	responseFormat string
-	text           strings.Builder
-}
-
-func (w *TranscriptionWriter) Write(data []byte) (int, error) {
-	code := w.ResponseWriter.Status()
-	if code != http.StatusOK {
-		return w.writeError(data)
-	}
-
-	var chatResponse api.ChatResponse
-	if err := json.Unmarshal(data, &chatResponse); err != nil {
-		return 0, err
-	}
-
-	w.text.WriteString(chatResponse.Message.Content)
-
-	if chatResponse.Done {
-		text := strings.TrimSpace(w.text.String())
-
-		if w.responseFormat == "text" {
-			w.ResponseWriter.Header().Set("Content-Type", "text/plain")
-			_, err := w.ResponseWriter.Write([]byte(text))
-			if err != nil {
-				return 0, err
-			}
-			return len(data), nil
-		}
-
-		w.ResponseWriter.Header().Set("Content-Type", "application/json")
-		resp := openai.TranscriptionResponse{Text: text}
-		if err := json.NewEncoder(w.ResponseWriter).Encode(resp); err != nil {
-			return 0, err
-		}
-	}
-
-	return len(data), nil
-}
-
-// TranscriptionMiddleware handles /v1/audio/transcriptions requests.
-// It accepts multipart/form-data with an audio file and converts it to a chat request.
-func TranscriptionMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		// Parse multipart form (limit 25MB).
-		if err := c.Request.ParseMultipartForm(25 << 20); err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "failed to parse multipart form: "+err.Error()))
-			return
-		}
-
-		model := c.Request.FormValue("model")
-		if model == "" {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "model is required"))
-			return
-		}
-
-		file, _, err := c.Request.FormFile("file")
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "file is required: "+err.Error()))
-			return
-		}
-		defer file.Close()
-
-		audioData, err := io.ReadAll(file)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, "failed to read audio file"))
-			return
-		}
-
-		if len(audioData) == 0 {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, "audio file is empty"))
-			return
-		}
-
-		req := openai.TranscriptionRequest{
-			Model:          model,
-			AudioData:      audioData,
-			ResponseFormat: c.Request.FormValue("response_format"),
-			Language:       c.Request.FormValue("language"),
-			Prompt:         c.Request.FormValue("prompt"),
-		}
-
-		chatReq, err := openai.FromTranscriptionRequest(req)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
-			return
-		}
-
-		var b bytes.Buffer
-		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
-			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
-			return
-		}
-
-		c.Request.Body = io.NopCloser(&b)
-		c.Request.ContentLength = int64(b.Len())
-		c.Request.Header.Set("Content-Type", "application/json")
-
-		w := &TranscriptionWriter{
-			BaseWriter:     BaseWriter{ResponseWriter: c.Writer},
-			responseFormat: req.ResponseFormat,
-		}
-
-		c.Writer = w
 		c.Next()
 	}
 }

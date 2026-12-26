@@ -1,16 +1,22 @@
 package server
 
-import "context"
+import (
+	"context"
+
+	"github.com/ollama/ollama/api"
+)
 
 type modelCaches struct {
 	recommendations *modelRecommendationsCache
 	show            *modelShowCache
 }
 
-func newModelCaches() *modelCaches {
+func newModelCaches(getShowModelInfo func(api.ShowRequest) (*api.ShowResponse, error)) *modelCaches {
+	show := newModelShowCache()
+	show.getModelInfo = getShowModelInfo
 	return &modelCaches{
 		recommendations: newModelRecommendationsCache(),
-		show:            newModelShowCache(),
+		show:            show,
 	}
 }
 

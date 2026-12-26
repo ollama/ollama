@@ -140,8 +140,17 @@ func TestGemma4QuantizationType(t *testing.T) {
 		{"gate_proj int4", transform26B, "model.layers.0.mlp.gate_proj.weight", aligned, "int4", "int4"},
 		{"up_proj int4", transform26B, "model.layers.0.mlp.up_proj.weight", aligned, "int4", "int4"},
 
+		// Per-layer embeddings use eight bits or stay at source precision.
+		{"PLE affine", transform26B, "model.embed_tokens_per_layer.weight", aligned, "int4", "int8"},
+		{"PLE floating point", transform26B, "embed_tokens_per_layer.weight", aligned, "nvfp4", "mxfp8"},
+		{"PLE unaligned", transform26B, "embed_tokens_per_layer.weight", []int32{8, 48}, "nvfp4", ""},
+		{"PLE unquantized", transform26B, "embed_tokens_per_layer.weight", aligned, "", ""},
+		{"PLE vision", transform26B, "model.vision_tower.embed_tokens_per_layer.weight", aligned, "nvfp4", ""},
+		{"PLE audio", transform26B, "model.audio_tower.embed_tokens_per_layer.weight", aligned, "int4", ""},
+		{"PLE shared projection", transform26B, "model.per_layer_model_projection.weight", aligned, "mxfp8", ""},
+		{"PLE layer projection", transform26B, "model.layers.0.per_layer_projection.weight", aligned, "int4", "int4"},
+
 		// === Non-quantizable tensors: always bf16 ===
-		{"embed_tokens per_layer skip", transform26B, "model.embed_tokens_per_layer.weight", aligned, "int4", ""},
 		{"norm", transform26B, "model.layers.0.input_layernorm.weight", []int32{2816}, "int4", ""},
 		{"router scale", transform26B, "model.layers.0.router.scale", []int32{2816}, "int4", ""},
 

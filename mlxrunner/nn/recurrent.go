@@ -136,6 +136,52 @@ func resolveRecurrentConfig(opts []RecurrentOption) recurrentConfig {
 // unsegmented conv.
 func CausalConv1D(b *batch.Batch, input *mlx.Array, conv *Conv1d, convTail int, opts ...RecurrentOption) (out *mlx.Array, states []*mlx.Array) {
 	cfg := resolveRecurrentConfig(opts)
+	L := int32(input.Dim(1))
+	window := causalConvInput(b, input, cfg, L)
+	if cfg.convSiLU {
+		if w := depthwiseConvWeight(conv); w != nil {
+			out = mlx.DepthwiseConvSiLU(window, w, conv.Bias, int(L))
+		} else {
+			out = mlx.SiLU(conv.Forward(window))
+		}
+	} else {
+		out = conv.Forward(window)
+	}
+	return out, causalConvTails(b, window, convTail, cfg.splits, L)
+}
+
+// CausalConv1DWindow runs CausalConv1D's forward without its boundary tails
+// and returns the conv window it read — the [B, convTail + L, D] rows, prior
+// state first — for callers that defer their boundary states instead of
+// capturing them: a speculative replay reconstructs each boundary's tail from
+// the window, so the forward slices no tails at all.
+func CausalConv1DWindow(b *batch.Batch, input *mlx.Array, conv *Conv1d, convTail int, opts ...RecurrentOption) (out, window *mlx.Array) {
+	cfg := resolveRecurrentConfig(opts)
+	L := int32(input.Dim(1))
+	window = causalConvInput(b, input, cfg, L)
+	if cfg.convSiLU {
+		if w := depthwiseConvWeight(conv); w != nil {
+			out = mlx.DepthwiseConvSiLU(window, w, conv.Bias, int(L))
+		} else {
+			out = mlx.SiLU(conv.Forward(window))
+		}
+	} else {
+		out = conv.Forward(window)
+	}
+	return out, window
+}
+
+// CausalConvWindow returns a window prefixed with the cached history and the
+// input tails to save at snapshot boundaries. Use it for convolutions whose
+// coefficients depend on the current token.
+func CausalConvWindow(b *batch.Batch, input *mlx.Array, convTail int, opts ...RecurrentOption) (window *mlx.Array, states []*mlx.Array) {
+	cfg := resolveRecurrentConfig(opts)
+	L := int32(input.Dim(1))
+	window = causalConvInput(b, input, cfg, L)
+	return window, causalConvTails(b, window, convTail, cfg.splits, L)
+}
+
+func causalConvInput(b *batch.Batch, input *mlx.Array, cfg recurrentConfig, L int32) *mlx.Array {
 	var prior *mlx.Array
 	if cfg.history != nil {
 		prior = cfg.history.ConvState()
@@ -145,28 +191,20 @@ func CausalConv1D(b *batch.Batch, input *mlx.Array, conv *Conv1d, convTail int, 
 
 	// concat is [prior(convTail); input]; each boundary tail is sliced from it
 	// below.
-	L := int32(input.Dim(1))
 	if mask := paddingMask(b, L); mask != nil {
 		zero := mlx.FromValue(float32(0)).AsType(input.DType())
 		input = mlx.Where(mlx.ExpandDims(mask, 2), input, zero)
 	}
-	concat := mlx.Concatenate([]*mlx.Array{prior, input}, 1)
-	if cfg.convSiLU {
-		if w := depthwiseConvWeight(conv); w != nil {
-			out = mlx.DepthwiseConvSiLU(concat, w, conv.Bias, int(L))
-		} else {
-			out = mlx.SiLU(conv.Forward(concat))
-		}
-	} else {
-		out = conv.Forward(concat)
-	}
+	return mlx.Concatenate([]*mlx.Array{prior, input}, 1)
+}
 
+func causalConvTails(b *batch.Batch, concat *mlx.Array, convTail int, splits []int, L int32) []*mlx.Array {
 	// Snapshot the conv tail at each segment boundary: interior splits in
 	// ascending order, then the forward end at L. Each boundary at offset O
 	// captures input positions [O-convTail, O) — the trailing convTail rows of
 	// the window through token O.
-	segs := segmentRanges(cfg.splits, L)
-	states = make([]*mlx.Array, 0, len(segs))
+	segs := segmentRanges(splits, L)
+	states := make([]*mlx.Array, 0, len(segs))
 	for _, s := range segs {
 		st := convStateAt(concat, b.SeqQueryLens, convTail, s.end)
 		if L > 1 {
@@ -175,7 +213,7 @@ func CausalConv1D(b *batch.Batch, input *mlx.Array, conv *Conv1d, convTail int, 
 		}
 		states = append(states, st)
 	}
-	return out, states
+	return states
 }
 
 // depthwiseConvWeight returns the [C, K] weight view the fused conv kernel
@@ -260,6 +298,67 @@ func GatedDelta(b *batch.Batch, convOut, ba, dtBias, aExp *mlx.Array, opts ...Re
 		var y *mlx.Array
 		y, state, _ = run(sliceSeg(convOut, seg), sliceSeg(ba, seg), dtBias, aExp, state, sliceSeg(mask, seg), false)
 		outs = append(outs, y)
+		states = append(states, state)
+	}
+	return mlx.Concatenate(outs, 1), states
+}
+
+// GatedDeltaProduct runs the Gated DeltaProduct recurrence: per token the state
+// decays once, takes P delta-rule (Householder) updates, then is read with q.
+// It is the gated delta rule over L*P steps in which only a token's first step
+// decays and only its last step reads the state, the layout the reference
+// implementation runs.
+//
+// q is [B, L, H, Dk] and k is [B, L, H, P, Dk], both already normalized and
+// scaled; v is [B, L, H, P, Dv]; logDecay is [B, L, H] and beta [B, L, H, P].
+// Padded positions leave the state unchanged. Prior state comes from exactly
+// one of WithRecurrentHistory or WithRecurrentState. Splits behave as in
+// GatedDelta, in tokens. Returns the output [B, L, H, Dv] and the delta state
+// at each boundary, ending with the forward-end state.
+func GatedDeltaProduct(b *batch.Batch, q, k, v, logDecay, beta *mlx.Array, opts ...RecurrentOption) (*mlx.Array, []*mlx.Array) {
+	cfg := resolveRecurrentConfig(opts)
+	state := cfg.deltaState
+	if cfg.history != nil {
+		state = cfg.history.DeltaState()
+	}
+
+	B, L := int32(k.Dim(0)), int32(k.Dim(1))
+	H, P, Dk, Dv := int32(k.Dim(2)), int32(k.Dim(3)), int32(k.Dim(4)), int32(v.Dim(4))
+	decay := mlx.Exp(logDecay)
+	if mask := paddingMask(b, L); mask != nil {
+		// A padded step neither decays nor updates the state.
+		zero := mlx.FromValue(float32(0)).AsType(beta.DType())
+		one := mlx.FromValue(float32(1)).AsType(decay.DType())
+		decay = mlx.Where(mlx.ExpandDims(mask, 2), decay, one)
+		beta = mlx.Where(mlx.ExpandDims(mlx.ExpandDims(mask, 2), 3), beta, zero)
+	}
+
+	// Steps are laid out [B, L, P, H, ...] and flattened to L*P.
+	stepQ := mlx.Concatenate([]*mlx.Array{mlx.Zeros(q.DType(), int(B), int(L), int(P-1), int(H), int(Dk)), mlx.ExpandDims(q, 2)}, 2)
+	stepK := mlx.Transpose(k, 0, 1, 3, 2, 4)
+	stepV := mlx.Transpose(v, 0, 1, 3, 2, 4)
+	ones := mlx.AddScalar(mlx.Zeros(decay.DType(), int(B), int(L), int(P-1), int(H)), 1)
+	stepDecay := mlx.Concatenate([]*mlx.Array{mlx.ExpandDims(decay, 2), ones}, 2)
+	stepBeta := mlx.Transpose(beta, 0, 1, 3, 2)
+
+	flat := func(x *mlx.Array, s seg) *mlx.Array {
+		x = sliceSeg(x, s)
+		dims := x.Dims()
+		shape := []int32{B, int32(dims[1] * dims[2])}
+		for _, d := range dims[3:] {
+			shape = append(shape, int32(d))
+		}
+		return mlx.Reshape(x, shape...)
+	}
+	segs := segmentRanges(cfg.splits, L)
+	outs := make([]*mlx.Array, 0, len(segs))
+	states := make([]*mlx.Array, 0, len(segs))
+	for _, s := range segs {
+		var y *mlx.Array
+		y, state = mlx.GatedDeltaRecurrence(flat(stepQ, s), flat(stepK, s), flat(stepV, s), flat(stepDecay, s), flat(stepBeta, s), state)
+		n := s.end - s.start
+		y = mlx.Reshape(y, B, n, P, H, Dv)
+		outs = append(outs, mlx.Squeeze(mlx.SliceStartStop(y, []int32{0, 0, P - 1, 0, 0}, []int32{B, n, P, H, Dv}), 2))
 		states = append(states, state)
 	}
 	return mlx.Concatenate(outs, 1), states
