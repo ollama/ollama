@@ -330,6 +330,50 @@ func TestCogitoParser_StreamingEdgeCases(t *testing.T) {
 			hasThinkingSupport: false,
 		},
 		{
+			name: "whitespace_before_tool_calls_in_separate_chunk",
+			chunks: []string{
+				"Content before.\n\n",
+				"<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>test\n```json\n{}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+			},
+			expectedContent: "Content before.",
+			expectedToolCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name:      "test",
+						Arguments: testArgs(map[string]any{}),
+					},
+				},
+			},
+			hasThinkingSupport: false,
+		},
+		{
+			name: "whitespace_only_tool_call_preamble",
+			chunks: []string{
+				"\n",
+				"<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>test\n```json\n{}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>",
+			},
+			expectedContent: "",
+			expectedToolCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name:      "test",
+						Arguments: testArgs(map[string]any{}),
+					},
+				},
+			},
+			hasThinkingSupport: false,
+		},
+		{
+			name: "whitespace_inside_content_is_kept",
+			chunks: []string{
+				"Line one.\n\n",
+				"Line two.  ",
+				"",
+			},
+			expectedContent:    "Line one.\n\nLine two.  ",
+			hasThinkingSupport: false,
+		},
+		{
 			name: "thinking_disabled_with_split_tags",
 			chunks: []string{
 				"Content with </thi",

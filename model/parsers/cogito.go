@@ -123,6 +123,10 @@ func (cogitoEventToolCall) isCogitoEvent()        {}
 func (p *CogitoParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
 	events := p.parseEvents()
+	if done && p.state == CogitoCollectingContent && p.buffer.Len() > 0 {
+		events = append(events, cogitoEventContent{content: p.buffer.String()})
+		p.buffer.Reset()
+	}
 
 	var toolCalls []api.ToolCall
 	var contentSb strings.Builder
@@ -242,9 +246,18 @@ func (p *CogitoParser) eat() ([]cogitoEvent, bool) {
 			}
 			return events, true
 		default: // otherwise its content
+			// Withhold trailing whitespace: if a tool call follows, it is trimmed
+			// like it is when the tag arrives in the same chunk. Add flushes it at
+			// the end of the stream.
+			whitespaceLen := trailingWhitespaceLen(bufStr)
+			ambiguousStart := len(bufStr) - whitespaceLen
+
+			unambiguous := bufStr[:ambiguousStart]
+			ambiguous := bufStr[ambiguousStart:]
 			p.buffer.Reset()
-			if len(bufStr) > 0 {
-				events = append(events, cogitoEventContent{content: bufStr})
+			p.buffer.WriteString(ambiguous)
+			if len(unambiguous) > 0 {
+				events = append(events, cogitoEventContent{content: unambiguous})
 			}
 			return events, false
 		}
