@@ -604,7 +604,7 @@ func TestOpenCodeLaunchRecommendationOutputCeiling(t *testing.T) {
 					fmt.Fprint(w, `{}`)
 				case "/api/status":
 					fmt.Fprint(w, `{"cloud":{"disabled":true}}`)
-				case "/api/generate":
+				case "/api/chat":
 					fmt.Fprint(w, `{"done":true,"done_reason":"load"}`)
 				case "/api/ps":
 					if !metadataAvailable {

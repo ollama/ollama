@@ -43,6 +43,9 @@ type LlmRequest struct {
 	// the largest context that fits.
 	numCtxAuto bool
 
+	// tools is true when the request has tools, which need a larger context.
+	tools bool
+
 	// loadGPUs are the GPUs that need more free memory after a failed load.
 	loadGPUs []ml.DeviceInfo
 
@@ -236,7 +239,7 @@ func minimumRunnerContextLength(m *Model) int {
 	return 4
 }
 
-func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool) (chan *runnerRef, chan error) {
+func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, sessionDuration *api.Duration, numCtxAuto bool, numBatchAuto bool, shift *bool, tools bool) (chan *runnerRef, chan error) {
 	opts.NumCtx = max(opts.NumCtx, minimumRunnerContextLength(m))
 
 	req := &LlmRequest{
@@ -249,6 +252,7 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 		numCtxAuto:      numCtxAuto,
 		numBatchAuto:    numBatchAuto,
 		shift:           shift,
+		tools:           tools,
 	}
 
 	key := schedulerModelKey(req.model)
@@ -575,6 +579,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	loadGpus := gpus
 	var launchOpts api.Options
 	var fitContext bool
+	var minFitCtx int
 
 	if llama == nil {
 		var err error
@@ -591,7 +596,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			maxNumCtx := s.maxNumCtx[schedulerModelKey(req.model)]
 			fitContext = completion && req.numCtxAuto && maxNumCtx == 0 && req.opts.NumGPU != 0 && !explicitPartialGPUOffload(req.opts, f)
 			if fitContext {
-				req.opts.NumCtx = minFitContext(req.model)
+				minFitCtx = req.minFitContext()
+				req.opts.NumCtx = minFitCtx
 			} else if req.numCtxAuto && maxNumCtx > 0 {
 				req.opts.NumCtx = maxNumCtx
 			}
@@ -707,6 +713,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			if req.numCtxAuto && s.halveContext(req.model, llama.ContextLength()) {
 				return true
 			}
+			if !req.model.IsMLX() {
+				err = fmt.Errorf("not enough memory to load %s with a context length of %d", req.model.ShortName, llama.ContextLength())
+			}
 		}
 
 		req.errCh <- err
@@ -755,6 +764,7 @@ iGPUScan:
 		loading:         true,
 		pid:             llama.Pid(),
 		numCtxAuto:      req.numCtxAuto,
+		minFitCtx:       minFitCtx,
 		numBatchAuto:    req.numBatchAuto,
 		useMMapAuto:     req.useMMapAuto,
 		contextShift:    req.model.ModelPath != "" && launchContextShift(req.shift, req.model),
@@ -807,19 +817,24 @@ iGPUScan:
 	return false
 }
 
-// minFitContext is the least context to load automatically. llama-server moves
-// layers to the CPU rather than fit less.
-func minFitContext(m *Model) int {
-	if m.CheckCapabilities(model.CapabilityTools) == nil {
-		return 16384
+// The least context to load automatically. llama-server moves layers to the CPU
+// rather than fit less.
+const (
+	minFitContext      = 4096
+	minFitContextTools = 16384
+)
+
+func (req *LlmRequest) minFitContext() int {
+	if req.tools {
+		return minFitContextTools
 	}
-	return 4096
+	return minFitContext
 }
 
 // halveContext makes a model that ran out of memory with nothing left to unload
 // use half the context until Ollama restarts, unless it's already at the minimum.
 func (s *Scheduler) halveContext(m *Model, numCtx int) bool {
-	half := max(numCtx/2, minFitContext(m))
+	half := max(numCtx/2, minFitContext)
 	if m.IsMLX() || half >= numCtx {
 		return false
 	}
@@ -1300,6 +1315,7 @@ type runnerRef struct {
 	modelKey     string
 	numParallel  int
 	numCtxAuto   bool
+	minFitCtx    int // least context llama-server could pick, 0 if it didn't
 	numBatchAuto bool
 	useMMapAuto  bool
 	contextShift bool
@@ -1346,6 +1362,10 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	optsNew := req.opts.Runner
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
 	if runner.numCtxAuto && req.numCtxAuto {
+		minCtx := req.minFitContext()
+		if runner.minFitCtx > 0 && runner.minFitCtx < minCtx && optsExisting.NumCtx < effectiveContext(minCtx, runner.trainContext) {
+			return "request has tools, which need a larger context"
+		}
 		optsNew.NumCtx = optsExisting.NumCtx
 	}
 	if runner.numBatchAuto && req.numBatchAuto {

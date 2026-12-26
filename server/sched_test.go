@@ -239,7 +239,7 @@ func TestSchedVisionContextFloor(t *testing.T) {
 		opts := api.DefaultOptions()
 		opts.NumCtx = 128
 
-		s.getRunner(ctx, visionModel, opts, nil, true, false, nil)
+		s.getRunner(ctx, visionModel, opts, nil, true, false, nil, false)
 
 		req := <-s.pendingReqCh
 		require.Equal(t, 2048, req.opts.NumCtx)
@@ -251,7 +251,7 @@ func TestSchedVisionContextFloor(t *testing.T) {
 		opts := api.DefaultOptions()
 		opts.NumCtx = 128
 
-		s.getRunner(ctx, visionModel, opts, nil, false, false, nil)
+		s.getRunner(ctx, visionModel, opts, nil, false, false, nil, false)
 
 		req := <-s.pendingReqCh
 		require.Equal(t, 2048, req.opts.NumCtx)
@@ -586,10 +586,10 @@ func TestSchedGetRunner(t *testing.T) {
 	s.getSystemInfoFn = getSystemInfoFn
 	s.newServerFn = a.newServer
 	slog.Info("a")
-	successCh1a, errCh1a := s.getRunner(a.ctx, a.req.model, a.req.opts, a.req.sessionDuration, false, false, nil)
+	successCh1a, errCh1a := s.getRunner(a.ctx, a.req.model, a.req.opts, a.req.sessionDuration, false, false, nil, false)
 	require.Len(t, s.pendingReqCh, 1)
 	slog.Info("b")
-	successCh1b, errCh1b := s.getRunner(b.ctx, b.req.model, b.req.opts, b.req.sessionDuration, false, false, nil)
+	successCh1b, errCh1b := s.getRunner(b.ctx, b.req.model, b.req.opts, b.req.sessionDuration, false, false, nil, false)
 	require.Len(t, s.pendingReqCh, 1)
 	require.Empty(t, successCh1b)
 	require.Len(t, errCh1b, 1)
@@ -613,7 +613,7 @@ func TestSchedGetRunner(t *testing.T) {
 
 	c.req.model.ModelPath = "bad path"
 	slog.Info("c")
-	successCh1c, errCh1c := s.getRunner(c.ctx, c.req.model, c.req.opts, c.req.sessionDuration, false, false, nil)
+	successCh1c, errCh1c := s.getRunner(c.ctx, c.req.model, c.req.opts, c.req.sessionDuration, false, false, nil, false)
 	// Starts in pending channel, then should be quickly processed to return an error
 	time.Sleep(50 * time.Millisecond) // Long enough for the "a" model to expire and unload
 	require.Empty(t, successCh1c)
@@ -648,7 +648,7 @@ func TestSchedGetRunnerUsesDigestKeyWhenModelPathEmpty(t *testing.T) {
 	s.loadedMu.Unlock()
 
 	reqModel := &Model{Name: "safetensors-b", Digest: "sha-b"}
-	successCh, errCh := s.getRunner(ctx, reqModel, opts, nil, false, false, nil)
+	successCh, errCh := s.getRunner(ctx, reqModel, opts, nil, false, false, nil, false)
 
 	require.Empty(t, successCh)
 	require.Empty(t, errCh)
@@ -685,7 +685,7 @@ func TestSchedGetRunnerUsesManifestDigestKeyWhenModelPathEmpty(t *testing.T) {
 	s.loadedMu.Unlock()
 
 	reqModel := &Model{Name: "list", Digest: "parent", ManifestDigest: "child-b"}
-	successCh, errCh := s.getRunner(ctx, reqModel, opts, nil, false, false, nil)
+	successCh, errCh := s.getRunner(ctx, reqModel, opts, nil, false, false, nil, false)
 
 	require.Empty(t, successCh)
 	require.Empty(t, errCh)
@@ -714,7 +714,7 @@ func TestSchedGetRunnerReusesSameDigestWhenModelPathEmpty(t *testing.T) {
 	s.loadedMu.Unlock()
 
 	reqCtx, cancelReq := context.WithCancel(ctx)
-	successCh, errCh := s.getRunner(reqCtx, &Model{Name: "safetensors-a-copy", Digest: "sha-a"}, opts, nil, false, false, nil)
+	successCh, errCh := s.getRunner(reqCtx, &Model{Name: "safetensors-a-copy", Digest: "sha-a"}, opts, nil, false, false, nil, false)
 	cancelReq()
 
 	select {
@@ -824,7 +824,7 @@ func TestSchedPrematureExpired(t *testing.T) {
 	s.getGpuFn = getGpuFn
 	s.getSystemInfoFn = getSystemInfoFn
 	s.newServerFn = scenario1a.newServer
-	successCh1a, errCh1a := s.getRunner(scenario1a.ctx, scenario1a.req.model, scenario1a.req.opts, scenario1a.req.sessionDuration, false, false, nil)
+	successCh1a, errCh1a := s.getRunner(scenario1a.ctx, scenario1a.req.model, scenario1a.req.opts, scenario1a.req.sessionDuration, false, false, nil, false)
 	require.Len(t, s.pendingReqCh, 1)
 	s.Run(ctx)
 	select {
@@ -1908,6 +1908,7 @@ func TestSchedLoadOOM(t *testing.T) {
 				s.loaded[name] = &runnerRef{modelKey: name, llama: &mockLlm{modelPath: name}, gpus: []ml.DeviceID{gpu.DeviceID}}
 			}
 			scenario := newScenarioRequestWithContext(t, t.Context(), "model", format.GigaByte, nil, nil, 131072)
+			scenario.req.model.ShortName = "model"
 			scenario.req.opts.NumCtx = 65536
 			scenario.req.numCtxAuto = auto
 			var attempts []string
@@ -1926,7 +1927,7 @@ func TestSchedLoadOOM(t *testing.T) {
 					delete(s.loaded, r.modelKey)
 				}
 			}
-			require.ErrorIs(t, <-scenario.req.errCh, loadCrash)
+			require.EqualError(t, <-scenario.req.errCh, "not enough memory to load model with a context length of "+want[len(want)-1])
 			require.Equal(t, want, attempts)
 		})
 	}
@@ -2044,6 +2045,55 @@ func TestSchedLoadNonOOMWithOtherModelsFailsFast(t *testing.T) {
 		require.ErrorIs(t, err, loadCrash)
 	case <-time.After(100 * time.Millisecond):
 		t.Fatal("expected error on errCh immediately")
+	}
+}
+
+func TestSchedToolsNeedLargerContext(t *testing.T) {
+	m := &Model{ModelPath: "/tmp/model.gguf"}
+	for _, tt := range []struct {
+		name                        string
+		minFitCtx, numCtx, trainCtx int
+		tools, wantReload           bool
+	}{
+		{"chat", 4096, 6144, 131072, false, false},
+		{"tools", 4096, 6144, 131072, true, true},
+		{"already large enough", 4096, 20480, 131072, true, false},
+		{"model's maximum", 4096, 8192, 8192, true, false},
+		{"loaded for tools", 16384, 16384, 131072, true, false},
+		{"halved", 0, 8192, 131072, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := api.DefaultOptions()
+			opts.NumCtx = tt.numCtx
+			runner := &runnerRef{llama: &mockLlm{}, Options: &opts, numCtxAuto: true, minFitCtx: tt.minFitCtx, trainContext: tt.trainCtx, contextShift: true}
+			runner.model.Store(m)
+			req := &LlmRequest{model: m, opts: api.DefaultOptions(), numCtxAuto: true, tools: tt.tools}
+			require.Equal(t, tt.wantReload, runner.needsReload(t.Context(), req))
+		})
+	}
+}
+
+func TestSchedFitsContextToRAMWithoutGPU(t *testing.T) {
+	for _, loaded := range []bool{false, true} {
+		s := InitScheduler(t.Context())
+		scenario := newScenarioRequestWithContext(t, t.Context(), "model", format.GigaByte, nil, nil, 131072)
+		if loaded {
+			s.loaded["existing"] = &runnerRef{llama: &mockLlm{}}
+			scenario.srv.loadErr = llm.ErrLoadRequiredFull
+		}
+		scenario.req.numCtxAuto = true
+		scenario.req.opts.NumGPU = -1
+		var got llm.LlamaServerConfig
+		s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			got = config
+			return scenario.srv, nil
+		}
+
+		// A container that can use 8 GB of a 64 GB machine, with 6 GB of it free.
+		info := ml.SystemInfo{PhysicalMemory: 64 << 30, TotalMemory: 8 << 30, FreeMemory: 6 << 30}
+		require.Equal(t, loaded, s.load(scenario.req, info, nil, loaded), "unload the other model first")
+		require.True(t, got.FitContext)
+		require.EqualValues(t, 58<<30, got.ReservedMemory)
 	}
 }
 
