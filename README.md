@@ -330,6 +330,7 @@ console.log(response.message.content);
 - [Langfuse](https://langfuse.com/docs/integrations/ollama) - Open source LLM observability
 - [HoneyHive](https://docs.honeyhive.ai/integrations/ollama) - AI observability and evaluation for agents
 - [MLflow Tracing](https://mlflow.org/docs/latest/llms/tracing/index.html#automatic-tracing) - Open source LLM observability
+- [AFHQ local agent observability](https://github.com/ms1ny-hue/afhq-arize-agent-observability) - Reproducible local model routing and regression testing with Ollama, Phoenix and a read-only MCP service
 
 ### Database & Embeddings
 
