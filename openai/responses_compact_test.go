@@ -586,6 +586,51 @@ func TestCompactionImageRetentionIsModelSelectedAndReplayed(t *testing.T) {
 	})
 }
 
+func TestCompactionReplaysReasoningWithoutSplittingToolPair(t *testing.T) {
+	plan, err := PrepareStandaloneCompaction([]byte(`{"model":"test","input":[
+		{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"Check the result."}]},
+		{"type":"message","role":"assistant","content":"Looking it up."},
+		{"type":"function_call_output","call_id":"call_1","output":"42"}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := plan.Complete(compactionResponseBody(t, map[string]any{
+		"summary":         "Lookup complete.",
+		"retain_item_ids": []string{"item_000001", "item_000002", "item_000003", "item_000004"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := json.Marshal(map[string]any{"model": "test", "input": []any{result.Item}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expanded, changed, err := ExpandResponsesCompactionInput(replay)
+	if err != nil || !changed {
+		t.Fatalf("expand: changed=%v err=%v", changed, err)
+	}
+	var req ResponsesRequest
+	if err := json.Unmarshal(expanded, &req); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.Messages) != 4 {
+		t.Fatalf("want summary pair and one tool pair, got %+v", chat.Messages)
+	}
+	assistant, output := chat.Messages[2], chat.Messages[3]
+	if len(assistant.ToolCalls) != 1 || assistant.ToolCalls[0].ID != "call_1" || output.ToolCallID != "call_1" {
+		t.Fatalf("tool pair split: %+v", chat.Messages)
+	}
+	if assistant.Thinking != "Check the result." || assistant.Content != "Looking it up." {
+		t.Fatalf("expected reasoning and text on the tool call, got %+v", assistant)
+	}
+}
+
 func TestCompactionReplaysRetainedToolOutputImagesWithTheirCall(t *testing.T) {
 	body := []byte(`{
 		"model":"test","stream":true,
