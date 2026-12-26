@@ -150,7 +150,7 @@ func (f *File) readTensor() (TensorInfo, error) {
 
 	shape := make([]uint64, dims)
 	for i := range dims {
-		shape[i], err = read[uint64](f)
+		shape[i], err = readLength(f)
 		if err != nil {
 			return TensorInfo{}, err
 		}
@@ -236,8 +236,16 @@ func read[T any](f *File) (t T, err error) {
 	return t, err
 }
 
+func readLength(f *File) (uint64, error) {
+	if f.Version == 1 {
+		n, err := read[uint32](f)
+		return uint64(n), err
+	}
+	return read[uint64](f)
+}
+
 func readString(f *File) (string, error) {
-	n, err := read[uint64](f)
+	n, err := readLength(f)
 	if err != nil {
 		return "", err
 	}
@@ -275,7 +283,7 @@ func readArray(f *File) (any, error) {
 		return nil, err
 	}
 
-	n, err := read[uint64](f)
+	n, err := readLength(f)
 	if err != nil {
 		return nil, err
 	}
@@ -370,7 +378,7 @@ func readArrayString(f *File, n uint64) (any, error) {
 }
 
 func skipString(f *File) error {
-	length, err := read[uint64](f)
+	length, err := readLength(f)
 	if err != nil {
 		return err
 	}
