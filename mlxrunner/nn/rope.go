@@ -14,6 +14,8 @@ type RopeParameters struct {
 	PartialRotaryFactor           float32  `json:"partial_rotary_factor"`
 	Factor                        float32  `json:"factor"`
 	OriginalMaxPositionEmbeddings int32    `json:"original_max_position_embeddings"`
+	LowFreqFactor                 float32  `json:"low_freq_factor"`
+	HighFreqFactor                float32  `json:"high_freq_factor"`
 	BetaFast                      float32  `json:"beta_fast"`
 	BetaSlow                      float32  `json:"beta_slow"`
 	AttentionFactor               *float32 `json:"attention_factor"`
@@ -85,6 +87,44 @@ func BuildYarnRopeFreqs(dim int, base float32, rp *RopeParameters) (*mlx.Array, 
 	arr := mlx.FromValues(freqs, half)
 	mlx.Eval(arr)
 	return arr, attentionFactor
+}
+
+// Llama3InvFreqs ports transformers' _compute_llama3_parameters.
+func Llama3InvFreqs(dim int, base float32, rp *RopeParameters) []float64 {
+	half := dim / 2
+	factor := float64(rp.Factor)
+	lowFreqFactor := float64(rp.LowFreqFactor)
+	highFreqFactor := float64(rp.HighFreqFactor)
+	oldContextLen := float64(rp.OriginalMaxPositionEmbeddings)
+	lowFreqWavelen := oldContextLen / lowFreqFactor
+	highFreqWavelen := oldContextLen / highFreqFactor
+
+	invFreqs := make([]float64, half)
+	for i := range half {
+		invFreq := 1.0 / math.Pow(float64(base), float64(2*i)/float64(dim))
+		wavelen := 2 * math.Pi / invFreq
+		switch {
+		case wavelen > lowFreqWavelen:
+			invFreq /= factor
+		case wavelen >= highFreqWavelen:
+			smooth := (oldContextLen/wavelen - lowFreqFactor) / (highFreqFactor - lowFreqFactor)
+			invFreq = (1-smooth)*invFreq/factor + smooth*invFreq
+		}
+		invFreqs[i] = invFreq
+	}
+	return invFreqs
+}
+
+// BuildLlama3RopeFreqs returns llama3 rotary frequencies for mlx.RoPEWithFreqs.
+func BuildLlama3RopeFreqs(dim int, base float32, rp *RopeParameters) *mlx.Array {
+	invFreqs := Llama3InvFreqs(dim, base, rp)
+	freqs := make([]float32, len(invFreqs))
+	for i, inv := range invFreqs {
+		freqs[i] = float32(1.0 / inv)
+	}
+	arr := mlx.FromValues(freqs, len(freqs))
+	mlx.Eval(arr)
+	return arr
 }
 
 func yarnCorrectionRange(betaFast, betaSlow float32, dim int, base float32, maxPosition int32, truncate bool) (float64, float64) {
