@@ -1076,6 +1076,56 @@ func TestLlamaServerContextError(t *testing.T) {
 	}
 }
 
+func TestLlamaServerOutOfMemoryDuringOtherRequests(t *testing.T) {
+	status := &StatusWriter{}
+	var runner *llamaServerRunner
+	complete := func(prompt string) error {
+		return runner.Completion(t.Context(), CompletionRequest{Prompt: prompt}, func(CompletionResponse) {})
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"status":"ok"}`)
+	})
+	mux.HandleFunc("/completion", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "other request") {
+			fmt.Fprint(w, "data: {\"content\":\"hi\",\"stop\":true}\n\n")
+			return
+		}
+		if strings.Contains(string(body), "runs out") {
+			fmt.Fprintln(status, "ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory")
+			// Another request that starts now must not hide the message.
+			if err := complete("other request"); err != nil {
+				t.Error(err)
+			}
+		}
+		fmt.Fprint(w, "data: {\"error\":{\"message\":\"Compute error.\"}}\n\n")
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	runner = &llamaServerRunner{
+		port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+		cmd:     fakeRunningCmd(),
+		sem:     semaphore.NewWeighted(2),
+		status:  status,
+		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+	}
+
+	if err := complete("runs out"); !IsOutOfMemory(err) {
+		t.Errorf("parallel requests: got %v, want out of memory", err)
+	}
+	if err := complete("fails later"); err == nil || IsOutOfMemory(err) {
+		t.Errorf("a later failure: got %v, want an unrelated error", err)
+	}
+
+	// Every request fails once a Mac's GPU has run out of memory, even if that
+	// was logged before the first one started.
+	fmt.Fprintln(status, "error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)")
+	if err := complete("fails later"); !IsOutOfMemory(err) {
+		t.Errorf("after a Metal error: got %v, want out of memory", err)
+	}
+}
+
 func TestLlamaServerStatusErrorMessageIncludesOOMStatus(t *testing.T) {
 	status := &StatusWriter{}
 	status.SetLastError("error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)")
