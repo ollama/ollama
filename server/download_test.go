@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -192,6 +193,58 @@ func TestDownloadRedirect(t *testing.T) {
 		} else if err == nil || !strings.Contains(err.Error(), "not allowed") || hits.Load() != 0 {
 			t.Fatalf("download: error = %v, requests = %d, want rejection before request", err, hits.Load())
 		}
+	}
+}
+
+func TestDownloadDirectResponse(t *testing.T) {
+	payload := []byte("direct blob")
+	digest := "sha256:" + strings.Repeat("1", 64)
+	blobPath := "/v2/test/blobs/" + digest
+
+	for _, tc := range []struct {
+		name     string
+		redirect bool
+	}{
+		{name: "direct 200"},
+		{name: "same-origin redirect to 200", redirect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.redirect && r.URL.Path == blobPath {
+					http.Redirect(w, r, "/download", http.StatusTemporaryRedirect)
+					return
+				}
+				w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+			}))
+			t.Cleanup(server.Close)
+
+			requestURL, err := url.Parse(server.URL + blobPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			download := &blobDownload{
+				Name:   filepath.Join(t.TempDir(), "blob"),
+				Digest: digest,
+				Total:  int64(len(payload)),
+			}
+			if err := download.newPart(0, int64(len(payload))); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := download.run(ctx, requestURL, &registryOptions{Insecure: true}); err != nil {
+				t.Fatalf("run() error = %v, want nil", err)
+			}
+			got, err := os.ReadFile(download.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("downloaded blob = %q, want %q", got, payload)
+			}
+		})
 	}
 }
 

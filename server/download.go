@@ -251,18 +251,28 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 				continue
 			}
 			defer resp.Body.Close()
+			var loc *url.URL
 			switch resp.StatusCode {
-			case http.StatusOK, http.StatusMovedPermanently, http.StatusFound,
+			case http.StatusOK:
+				// A registry may serve the blob directly instead of redirecting
+				// to a CDN. A 200 response has no Location header, so use the
+				// URL that produced it, which already reflects any same-origin
+				// redirects followed during discovery.
+				loc = resp.Request.URL
+				if err := transfer.ValidateRedirectScheme(loc, requestURL.String()); err != nil {
+					return nil, err
+				}
+			case http.StatusMovedPermanently, http.StatusFound,
 				http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+				loc, err = resp.Location()
+				if err != nil {
+					return nil, err
+				}
+				if err := transfer.ValidateRedirectTarget(ctx, loc, requestURL.String(), opts.Insecure); err != nil {
+					return nil, err
+				}
 			default:
 				return nil, fmt.Errorf("unexpected status code %d", resp.StatusCode)
-			}
-			loc, err := resp.Location()
-			if err != nil {
-				return nil, err
-			}
-			if err := transfer.ValidateRedirectTarget(ctx, loc, requestURL.String(), opts.Insecure); err != nil {
-				return nil, err
 			}
 			return loc, nil
 		}
