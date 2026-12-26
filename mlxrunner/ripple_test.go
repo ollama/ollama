@@ -560,9 +560,8 @@ func runRippleDFlash2Request(t *testing.T, r *Runner, prompt string, count int) 
 	request := rippleRunnerRequest(t, r, prompt, count)
 	// The shared helper requests logprobs, which would silently park drafting.
 	request.SamplerOpts.Logprobs, request.SamplerOpts.TopLogprobs = false, 0
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	request.Ctx = ctx
+	// CPU-only race builds can take over 30s per request. The package timeout catches hangs.
+	request.Ctx = t.Context()
 	if err := runRippleScheduledRequest(r, request); err != nil {
 		t.Fatal(err)
 	}
@@ -679,7 +678,7 @@ func TestRippleRunnerDFlash2(t *testing.T) {
 		r, d := loadRippleDFlash2Runner(t, name)
 		request := rippleRunnerRequest(t, r, prompt, 16)
 		request.SamplerOpts.Logprobs, request.SamplerOpts.TopLogprobs = false, 0
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		request.Ctx = ctx
 		request.Responses = make(chan CompletionResponse)
