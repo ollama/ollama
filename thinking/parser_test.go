@@ -264,6 +264,47 @@ func TestThinkingStreaming(t *testing.T) {
 				},
 			},
 		},
+		{
+			desc: "special token single-chunk closing delimiter",
+			steps: []step{
+				{
+					input:          "<think>",
+					wantThinking:   "",
+					wantContent:    "",
+					wantStateAfter: thinkingState_ThinkingStartedEatingWhitespace,
+				},
+				{
+					input:          "\n",
+					wantThinking:   "",
+					wantContent:    "",
+					wantStateAfter: thinkingState_ThinkingStartedEatingWhitespace,
+				},
+				{
+					input:          "Let me add 2+2.",
+					wantThinking:   "Let me add 2+2.",
+					wantContent:    "",
+					wantStateAfter: thinkingState_Thinking,
+				},
+				{
+					input:          "</think>",
+					wantThinking:   "",
+					wantContent:    "",
+					wantStateAfter: thinkingState_ThinkingDoneEatingWhitespace,
+				},
+				{
+					input:          "\n\n",
+					wantThinking:   "",
+					wantContent:    "",
+					wantStateAfter: thinkingState_ThinkingDoneEatingWhitespace,
+				},
+				{
+					input:          "4.",
+					wantThinking:   "",
+					wantContent:    "4.",
+					wantStateAfter: thinkingState_ThinkingDone,
+				},
+			},
+		},
 	}
 
 	for _, c := range cases {
