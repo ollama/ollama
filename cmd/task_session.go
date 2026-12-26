@@ -27,7 +27,7 @@ import (
 
 const experimentalChatFlag = "experimental-chat"
 
-var taskFlags = []string{"auto", "yolo", "review-model", "permission-mode", "x-auto-verify"}
+var taskFlags = []string{"auto", "yolo", "review-model", "permission-mode", "x-auto-verify", "acp"}
 
 func addTaskFlags(cmd *cobra.Command) {
 	flags := cmd.Flags()
@@ -37,6 +37,7 @@ func addTaskFlags(cmd *cobra.Command) {
 	flags.Bool("auto", false, "Enable tools with auto review (default in interactive chat)")
 	flags.Bool("x-auto-verify", false, "Experimentally verify work after five or more tool calls")
 	flags.Bool("yolo", false, "Enable tools and run them without approval")
+	flags.Bool("acp", false, "Serve a trusted Agent Client Protocol client over stdio")
 	cmd.MarkFlagsMutuallyExclusive("auto", "yolo", "permission-mode")
 	for _, name := range taskFlags {
 		flags.MarkHidden(name)
@@ -63,6 +64,9 @@ func experimentalChat(cmd *cobra.Command) bool {
 
 func validateRunArgs(cmd *cobra.Command, args []string) error {
 	if experimentalChat(cmd) {
+		if acpEnabled(cmd) {
+			return validateACP(cmd, args)
+		}
 		return nil
 	}
 	for _, name := range taskFlags {
@@ -345,6 +349,16 @@ func (t *taskSession) enabled() bool {
 
 func (t *taskSession) selectModel(ctx context.Context, name string, info *api.ShowResponse, load bool) {
 	starting := t.sessionCtx != nil && t.info == nil
+	t.configureModel(name, info, load)
+	if !starting && !t.cloud {
+		t.checkAllocation(ctx)
+	}
+	if t.enabled() && !t.homePending {
+		t.loadSkills()
+	}
+}
+
+func (t *taskSession) configureModel(name string, info *api.ShowResponse, load bool) {
 	t.approvals.ClearScopes()
 	t.info = info
 	t.cloud = info.RemoteHost != "" || info.RemoteModel != "" || modelref.HasExplicitCloudSource(name)
@@ -376,14 +390,8 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 		}
 	}
 	t.allocated = 0
-	if !starting && !t.cloud {
-		t.checkAllocation(ctx)
-	}
 	if t.window == 0 && !t.cloud {
 		t.window = 8192
-	}
-	if t.enabled() && !t.homePending {
-		t.loadSkills()
 	}
 }
 
@@ -554,7 +562,7 @@ func (t *taskSession) compactor() *agent.SimpleCompactor {
 	return &agent.SimpleCompactor{Client: t.client, Options: agent.CompactionOptions{ContextWindowTokens: t.window}}
 }
 
-func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
+func (t *taskSession) core(extra ...agent.Tool) (*agent.Session, agent.RunOptions) {
 	s := &agent.Session{
 		Client: t.client, WorkingDir: t.dir, DisableTools: !t.enabled(),
 		SupportsImages: t.opts.MultiModal, ApprovalState: &t.approvals,
@@ -569,7 +577,11 @@ func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
 	if t.enabled() {
 		opts.AutoVerify = t.autoVerify
 		s.Tools = &agent.Registry{}
-		for _, tool := range []agent.Tool{&tools.Read{Outputs: &t.outputs}, &tools.Edit{}, &tools.Write{}, &tools.Bash{Outputs: &t.outputs}} {
+		s.Tools.Register(&tools.Read{Outputs: &t.outputs})
+		s.Tools.Register(&tools.Edit{})
+		s.Tools.Register(&tools.Write{})
+		s.Tools.Register(&tools.Bash{Outputs: &t.outputs})
+		for _, tool := range extra {
 			s.Tools.Register(tool)
 		}
 		if t.web && t.cloudEnabled {

@@ -50,7 +50,7 @@ func TestRunRequiresExperimentalChat(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("OLLAMA_HOST", server.URL)
-	for _, flag := range []string{"--auto", "--auto=false", "--yolo", "--permission-mode=full", "--review-model=reader", "--x-auto-verify"} {
+	for _, flag := range []string{"--auto", "--auto=false", "--yolo", "--permission-mode=full", "--review-model=reader", "--x-auto-verify", "--acp"} {
 		root := NewCLI()
 		root.SetArgs([]string{"run", "writer", flag, "hello"})
 		name, _, _ := strings.Cut(flag, "=")
@@ -94,7 +94,7 @@ func TestRunExperimentalHelp(t *testing.T) {
 		if err := root.Execute(); err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range []string{"auto", "yolo", "review-model", "permission-mode", "x-auto-verify"} {
+		for _, name := range taskFlags {
 			if strings.Contains(help.String(), "--"+name) != enabled {
 				t.Errorf("unexpected --%s visibility in %v", name, args)
 			}

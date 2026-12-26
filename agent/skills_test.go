@@ -262,3 +262,32 @@ func TestSkillContentListsDirectoryAndResources(t *testing.T) {
 		t.Fatalf("content missing resource listing: %q", content)
 	}
 }
+
+func TestBundledSkillsUseTheExistingCatalog(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv(SkillsDirEnv, t.TempDir())
+	dir := t.TempDir()
+	c, err := LoadDefaultSkills(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"setup-acp"} {
+		skill, err := c.Load(name)
+		if err != nil || skill.Instructions == "" || strings.Count(c.SystemContext(), "- "+name+":") != 1 {
+			t.Fatalf("load %s: %v, %v", name, skill, err)
+		}
+		if skill.Path != "" || strings.Contains(skill.Content(), "Skill directory:") {
+			t.Fatalf("unexpected file dependency: %s", skill.Content())
+		}
+	}
+	writeCatalogSkill(t, filepath.Join(dir, ".ollama", "skills"), "setup-acp", "project override")
+	c, err = LoadDefaultSkills(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skill, err := c.Load("setup-acp")
+	if err != nil || !strings.Contains(skill.Instructions, "project override") || strings.Count(c.SystemContext(), "- setup-acp:") != 1 {
+		t.Fatalf("project override lost: %v, %v", skill, err)
+	}
+}

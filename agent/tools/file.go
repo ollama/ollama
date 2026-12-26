@@ -30,6 +30,7 @@ const (
 
 type Read struct {
 	Outputs *ShellOutputs
+	Editor  *Editor
 }
 
 func (r *Read) Name() string {
@@ -136,6 +137,17 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if log != nil {
 		return readText(ctx, log, path, log.Size(), args)
 	}
+	var editorPathName string
+	if r.Editor != nil && r.Editor.ReadText != nil {
+		name, exists, err := editorPath(toolCtx.WorkingDir, path, true)
+		if err != nil {
+			return agent.ToolResult{}, err
+		}
+		if !exists {
+			return r.Editor.read(ctx, name, path, args)
+		}
+		editorPathName = name
+	}
 	file, info, err := openRegularFile(toolCtx.WorkingDir, path, true)
 	if err != nil {
 		return agent.ToolResult{}, err
@@ -148,6 +160,9 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	}
 	if imageKind != "" {
 		return readImageResult(toolCtx, file, path, imageKind, info.Size(), args)
+	}
+	if editorPathName != "" {
+		return r.Editor.read(ctx, editorPathName, path, args)
 	}
 	return readText(ctx, file, path, info.Size(), args)
 }
@@ -223,7 +238,7 @@ func sniffImageKind(file *os.File) (string, error) {
 	return readImageKinds[http.DetectContentType(buf[:n])], nil
 }
 
-type Edit struct{}
+type Edit struct{ Editor *Editor }
 
 func (e *Edit) Name() string {
 	return "edit"
@@ -283,6 +298,9 @@ func (e *Edit) ApprovalScopeIn(args map[string]any, workingDir string) string {
 }
 
 func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
+	if e.Editor != nil {
+		return e.Editor.apply(ctx, toolCtx, e.Name(), args)
+	}
 	path, err := agent.RequiredStringArg(args, "path")
 	if err != nil {
 		return agent.ToolResult{}, err
@@ -322,12 +340,24 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	}
 	content := string(contentBytes)
 
+	updated, result, err := applyEdits(path, content, edits, replaceAll)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	if err := writeFileAtomic(toolCtx.WorkingDir, path, []byte(updated), info.Mode().Perm()); err != nil {
+		return agent.ToolResult{}, err
+	}
+
+	return result, nil
+}
+
+func applyEdits(path, content string, edits []editReplacement, replaceAll bool) (string, agent.ToolResult, error) {
 	var updated string
 	replacements := 0
 	if replaceAll {
 		matches := strings.Count(content, edits[0].OldText)
 		if matches == 0 {
-			return agent.ToolResult{}, fmt.Errorf("old_text was not found in %s", path)
+			return "", agent.ToolResult{}, fmt.Errorf("old_text was not found in %s", path)
 		}
 		updated = strings.ReplaceAll(content, edits[0].OldText, edits[0].NewText)
 		replacements = matches
@@ -337,11 +367,11 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		for i, edit := range edits {
 			offset := strings.Index(content, edit.OldText)
 			if offset < 0 {
-				return agent.ToolResult{}, editNotFoundError(path, i, len(edits))
+				return "", agent.ToolResult{}, editNotFoundError(path, i, len(edits))
 			}
 			// Count skips overlapping matches, e.g. "aba" in "ababa".
 			if strings.Contains(content[offset+1:], edit.OldText) {
-				return agent.ToolResult{}, editAmbiguousError(path, i, len(edits), strings.Count(content, edit.OldText))
+				return "", agent.ToolResult{}, editAmbiguousError(path, i, len(edits), strings.Count(content, edit.OldText))
 			}
 			matched = append(matched, editMatch{
 				editIndex: i,
@@ -356,7 +386,7 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		for i := 1; i < len(matched); i++ {
 			prev, cur := matched[i-1], matched[i]
 			if prev.offset+prev.length > cur.offset {
-				return agent.ToolResult{}, fmt.Errorf("edits[%d] and edits[%d] overlap in %s; merge them into one edit or target disjoint text", prev.editIndex, cur.editIndex, path)
+				return "", agent.ToolResult{}, fmt.Errorf("edits[%d] and edits[%d] overlap in %s; merge them into one edit or target disjoint text", prev.editIndex, cur.editIndex, path)
 			}
 		}
 
@@ -369,21 +399,17 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	}
 
 	if updated == content {
-		return agent.ToolResult{}, fmt.Errorf("edit produced no changes in %s; replacement text is identical to the original", path)
+		return "", agent.ToolResult{}, fmt.Errorf("edit produced no changes in %s; replacement text is identical to the original", path)
 	}
 	if len(updated) > maxReadBytes {
-		return agent.ToolResult{}, fmt.Errorf("edited content is too large (%d bytes)", len(updated))
-	}
-
-	if err := writeFileAtomic(toolCtx.WorkingDir, path, []byte(updated), info.Mode().Perm()); err != nil {
-		return agent.ToolResult{}, err
+		return "", agent.ToolResult{}, fmt.Errorf("edited content is too large (%d bytes)", len(updated))
 	}
 
 	message := fmt.Sprintf("Updated %s (%d edit%s, %d replacement%s).", path, len(edits), plural(len(edits)), replacements, plural(replacements))
 	if diff := editUnifiedDiff(path, content, updated); diff != "" {
 		message += "\n" + diff
 	}
-	return agent.ToolResult{Content: message}, nil
+	return updated, agent.ToolResult{Content: message}, nil
 }
 
 type editReplacement struct {
