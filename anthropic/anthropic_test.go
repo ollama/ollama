@@ -2031,6 +2031,43 @@ func TestConvertMessage_ServerToolUse(t *testing.T) {
 	}
 }
 
+func TestConvertMessage_WebSearchHistory(t *testing.T) {
+	msg := MessageParam{
+		Role: "assistant",
+		Content: []ContentBlock{
+			{Type: "server_tool_use", ID: "srvtoolu_1", Name: "web_search", Input: makeArgs("query", "Paris")},
+			{Type: "web_search_tool_result", ToolUseID: "srvtoolu_1", Content: []WebSearchResult{
+				{Type: "web_search_result", Title: "Paris", URL: "https://example.com/paris"},
+			}},
+			{Type: "server_tool_use", ID: "srvtoolu_2", Name: "web_search", Input: makeArgs("query", "London")},
+			{Type: "web_search_tool_result", ToolUseID: "srvtoolu_2", Content: []WebSearchResult{
+				{Type: "web_search_result", Title: "London", URL: "https://example.com/london"},
+			}},
+			{Type: "text", Text: ptr("Here are both results.")},
+		},
+	}
+
+	messages, err := newMessageConverter(nil).convertMessage(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 5 {
+		t.Fatalf("expected two search calls, their results and the answer, got %+v", messages)
+	}
+	for i, id := range []string{"srvtoolu_1", "srvtoolu_2"} {
+		call, result := messages[2*i], messages[2*i+1]
+		if call.Role != "assistant" || call.Content != "" || len(call.ToolCalls) != 1 || call.ToolCalls[0].ID != id {
+			t.Errorf("expected search call %s, got %+v", id, call)
+		}
+		if result.Role != "tool" || result.ToolCallID != id {
+			t.Errorf("expected result for %s, got %+v", id, result)
+		}
+	}
+	if diff := cmp.Diff(api.Message{Role: "assistant", Content: "Here are both results."}, messages[4]); diff != "" {
+		t.Errorf("final answer mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestConvertMessage_WebSearchToolResult(t *testing.T) {
 	msg := MessageParam{
 		Role: "user",
