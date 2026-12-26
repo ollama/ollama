@@ -243,6 +243,126 @@ func TestCheckpointInterruptedByNextRequest(t *testing.T) {
 	})
 }
 
+func TestCheckpointPublishesWrittenState(t *testing.T) {
+	for _, state := range []string{"reused", "released"} {
+		t.Run(state, func(t *testing.T) {
+			root := t.TempDir()
+			ctx := t.Context()
+			mlxtest.Run(t, func(t *mlxtest.T) {
+				mlx.Scoped(func() {
+					c := newPrefixCache(checkpointTestCaches())
+					defer c.close()
+					tokens := []int32{1, 2, 3, 4, 5, 6, 7}
+					s := c.beginScore(tokens, nil)
+					checkpointTestFeed(c.caches, s.remaining)
+					s.close()
+					store, err := openCacheDiskStore(ctx, root, cacheTestNamespace("written"), 0, checkpointDiskTTL)
+					if err != nil {
+						t.Fatal(err)
+					}
+					d, err := openCheckpointCache(ctx, store, "written", c.caches, make(chan struct{}, 1))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer d.close()
+					node := c.activePath[len(c.activePath)-1]
+					if err := d.start(c, node, nil); err != nil {
+						t.Fatal(err)
+					}
+					// Accept all tensor writes, but leave publication for the next
+					// maintenance step, when the slot has been reused or released.
+					for {
+						job := d.job
+						select {
+						case result := <-job.done:
+							if err := job.completeIO(result); err != nil {
+								t.Fatal(err)
+							}
+						case <-ctx.Done():
+							t.Fatal(ctx.Err())
+						}
+						complete := true
+						for i, counts := range job.counts {
+							for j, count := range counts {
+								complete = complete && len(job.record.Layers[i].Segments[j].Tensors) == count
+							}
+						}
+						if complete {
+							break
+						}
+						if _, err := d.step(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if state == "reused" {
+						next := c.beginScore([]int32{10, 11, 12}, nil)
+						checkpointTestFeed(c.caches, next.remaining)
+						next.close()
+						if !checkpointRetained(c, node) {
+							t.Fatal("slot reuse lost the original checkpoint")
+						}
+					} else {
+						c.close()
+					}
+					job := d.job
+					if _, err := d.step(); err != nil {
+						t.Fatalf("discarded fully written checkpoint: %v", err)
+					}
+					select {
+					case result := <-job.done:
+						if err := job.completeIO(result); err != nil {
+							t.Fatal(err)
+						}
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+					if _, err := d.step(); err != nil {
+						t.Fatal(err)
+					}
+					if d.job != nil || len(d.saved) != 1 {
+						t.Fatalf("publication left job=%v and %d saved checkpoints", d.job != nil, len(d.saved))
+					}
+					if state == "reused" {
+						if got := c.caches[0].State()[0].AsType(mlx.DTypeInt32).Ints(); !slices.Equal(got, []int32{10, 11, 12}) {
+							t.Fatalf("publication changed the active request: %v", got)
+						}
+					}
+					c.close()
+					p := d.restore(c, tokens, nil, len(tokens), 0)
+					if p == nil {
+						t.Fatal("fully written checkpoint cannot be restored")
+					}
+					if _, err := p.stepAll(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if err := p.commit(); err != nil {
+						t.Fatal(err)
+					}
+					fresh := checkpointTestCaches()
+					defer func() {
+						for _, layer := range fresh {
+							if layer != nil {
+								layer.Free()
+							}
+						}
+					}()
+					checkpointTestFeed(fresh, tokens)
+					for i, layer := range c.caches {
+						if layer == nil {
+							continue
+						}
+						for j, a := range layer.State() {
+							if !slices.Equal(a.Floats(), fresh[i].State()[j].Floats()) {
+								t.Fatalf("restored layer %d array %d changed during slot reuse", i, j)
+							}
+						}
+					}
+				})
+			})
+		})
+	}
+}
+
 func TestCheckpointDiskChurn(t *testing.T) {
 	root := t.TempDir()
 	ctx := t.Context()
