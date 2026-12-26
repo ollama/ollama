@@ -61,15 +61,12 @@ export function Composer({
   ref,
   scroller,
   centered,
-  outro,
   onSend,
 }: {
   ref: Ref<HTMLFormElement>;
   scroller: RefObject<HTMLDivElement | null>;
-  // centered puts the box in the middle of the chat, with outro under it,
-  // until something's said.
+  // centered puts the box in the middle of the chat until something's said.
   centered?: boolean;
-  outro?: ReactNode;
   onSend(): void;
 }) {
   const open = useStore((s) => s.open);
@@ -375,7 +372,6 @@ export function Composer({
           <ModelMenu />
           <ContextMenu />
         </div>
-        {outro}
       </form>
     </>
   );

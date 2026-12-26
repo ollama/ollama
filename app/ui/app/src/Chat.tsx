@@ -8,7 +8,6 @@ import {
 import { CloudAsk, DownloadAsk } from "./Ask";
 import { Thread } from "./Blocks";
 import { Composer } from "./Composer";
-import { computer } from "./bridge";
 import { changed, glide, glideDown, held, lift, lowest, still } from "./motion";
 import { blank, landed, useStore } from "./store";
 import { Veils } from "./ui";
@@ -266,21 +265,11 @@ export function Chat() {
         ref={composer}
         scroller={scroller}
         centered={quiet}
-        outro={quiet && incognito && <IncognitoNote />}
         onSend={() => {
           follow.current.on = follow.current.sent = true;
           stick();
         }}
       />
     </div>
-  );
-}
-
-function IncognitoNote() {
-  return (
-    <p className="absolute top-full m-0 mt-3 w-[calc(100%-2*var(--inset))] max-w-[712px] animate-fade px-[18px] text-[13px] leading-[1.5] text-muted">
-      Incognito chats aren't saved on this {computer} or listed with the others.
-      They're gone when you leave or quit.
-    </p>
   );
 }
