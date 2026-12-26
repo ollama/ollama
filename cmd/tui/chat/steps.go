@@ -16,7 +16,7 @@ import (
 // Steps show one by one as they run, the latest few when there are many. Once
 // they're done they are one gray line, so the words stand out.
 const (
-	stepsShown    = 3
+	stepsShown    = 5
 	filesNamed    = 3
 	stepTimeAfter = time.Second
 	workTimeAfter = 10 * time.Second

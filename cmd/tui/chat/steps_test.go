@@ -145,7 +145,7 @@ func TestWaitingIsAStep(t *testing.T) {
 	wait(3 * time.Second)
 	m.transcript.tally.shown = 40
 	see("after a while", "Thinking..    4s   40 tokens")
-	for _, id := range []string{"a", "b", "c", "d"} {
+	for _, id := range []string{"a", "b", "c", "d", "e", "f"} {
 		args := map[string]any{"command": "go test ./" + id}
 		emit(&agent.ToolStarted{ToolCallID: id, ToolName: "bash", Args: args})
 		if id == "b" {
@@ -157,7 +157,7 @@ func TestWaitingIsAStep(t *testing.T) {
 			see("after it", "Ran go test ./a\nRan go test ./b\n\nThinking.")
 		}
 	}
-	see("many steps", "Ran 2 commands\nRan go test ./c\nRan go test ./d\n\nThinking.")
+	see("many steps", "Ran 2 commands\nRan go test ./c\nRan go test ./d\nRan go test ./e\nRan go test ./f\n\nThinking.")
 	emit(&agent.MessageDelta{Content: "Hello"})
 	see("words", "Hello")
 	wait(2 * time.Second)
