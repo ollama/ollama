@@ -80,6 +80,7 @@ func (w *BaseWriter) writeError(data []byte) (int, error) {
 }
 
 func (w *BaseWriter) writeMidStreamError(message string, dataLen int) (int, error) {
+	w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 	d, err := json.Marshal(openai.NewError(http.StatusInternalServerError, message))
 	if err != nil {
 		return 0, err
@@ -89,6 +90,9 @@ func (w *BaseWriter) writeMidStreamError(message string, dataLen int) (int, erro
 	}
 	if _, err := w.ResponseWriter.Write([]byte("data: [DONE]\n\n")); err != nil {
 		return 0, err
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
 	return dataLen, nil
 }
@@ -166,10 +170,13 @@ func KeepArgumentNumbers(messages ...api.Message) {
 }
 
 func (w *ChatWriter) writeResponse(data []byte) (int, error) {
-	if w.stream {
-		if message, ok := streamErrorMessage(data); ok {
+	if message, ok := streamErrorMessage(data); ok {
+		if w.stream {
 			return w.writeMidStreamError(message, len(data))
 		}
+		w.ResponseWriter.Header().Set("Content-Type", "application/json")
+		errResp := openai.NewError(http.StatusInternalServerError, message)
+		return len(data), json.NewEncoder(w.ResponseWriter).Encode(errResp)
 	}
 
 	chatResponse, _, err := decodeChatResponse(data)
@@ -277,10 +284,13 @@ func (w *ChatWriter) Write(data []byte) (int, error) {
 }
 
 func (w *CompleteWriter) writeResponse(data []byte) (int, error) {
-	if w.stream {
-		if message, ok := streamErrorMessage(data); ok {
+	if message, ok := streamErrorMessage(data); ok {
+		if w.stream {
 			return w.writeMidStreamError(message, len(data))
 		}
+		w.ResponseWriter.Header().Set("Content-Type", "application/json")
+		errResp := openai.NewError(http.StatusInternalServerError, message)
+		return len(data), json.NewEncoder(w.ResponseWriter).Encode(errResp)
 	}
 
 	var generateResponse api.GenerateResponse
