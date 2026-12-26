@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -33,17 +34,24 @@ func TestStopIsIdempotent(t *testing.T) {
 // TestStopStopsRendering verifies the render loop exits, so no further output
 // is written after Stop returns.
 func TestStopStopsRendering(t *testing.T) {
-	var buf bytes.Buffer
-	p := NewProgress(&buf)
-	p.Add("bar", NewBar("test", 100, 0))
-	time.Sleep(250 * time.Millisecond) // let a few ticks render
-	p.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		p := NewProgress(&buf)
+		p.Add("bar", NewBar("test", 100, 0))
+		time.Sleep(250 * time.Millisecond) // let a few ticks render
+		synctest.Wait()
+		if buf.Len() == 0 {
+			t.Fatal("no output before Stop")
+		}
+		p.Stop()
 
-	settled := buf.Len()
-	time.Sleep(300 * time.Millisecond) // several tick intervals
-	if buf.Len() != settled {
-		t.Fatalf("render loop still writing after Stop: %d -> %d bytes", settled, buf.Len())
-	}
+		settled := buf.Len()
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait()
+		if buf.Len() != settled {
+			t.Fatalf("render loop still writing after Stop: %d -> %d bytes", settled, buf.Len())
+		}
+	})
 }
 
 // TestStopReapsGoroutines verifies Stop reaps the render and spinner
@@ -74,19 +82,26 @@ func TestStopReapsGoroutines(t *testing.T) {
 
 // TestSpinnerStopStopsAnimating verifies Spinner.Stop halts its goroutine.
 func TestSpinnerStopStopsAnimating(t *testing.T) {
-	s := NewSpinner("working")
-	time.Sleep(250 * time.Millisecond)
-	s.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		s := NewSpinner("working")
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		s.Stop()
 
-	s.mu.Lock()
-	settled := s.value
-	s.mu.Unlock()
+		s.mu.Lock()
+		settled := s.value
+		s.mu.Unlock()
+		if settled == 0 {
+			t.Fatal("spinner did not advance before Stop")
+		}
 
-	time.Sleep(300 * time.Millisecond)
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.value != settled {
-		t.Fatalf("spinner still animating after Stop: %d -> %d", settled, s.value)
-	}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.value != settled {
+			t.Fatalf("spinner still animating after Stop: %d -> %d", settled, s.value)
+		}
+	})
 }

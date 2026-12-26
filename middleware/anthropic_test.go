@@ -27,15 +27,6 @@ func captureAnthropicRequest(capturedRequest any) gin.HandlerFunc {
 	}
 }
 
-// testProps creates ToolPropertiesMap from a map (convenience function for tests)
-func testProps(m map[string]api.ToolProperty) *api.ToolPropertiesMap {
-	props := api.NewToolPropertiesMap()
-	for k, v := range m {
-		props.Set(k, v)
-	}
-	return props
-}
-
 func TestAnthropicMessagesMiddleware(t *testing.T) {
 	type testCase struct {
 		name string
@@ -167,7 +158,7 @@ func TestAnthropicMessagesMiddleware(t *testing.T) {
 							Parameters: api.ToolFunctionParameters{
 								Type:     "object",
 								Required: []string{"location"},
-								Properties: testProps(map[string]api.ToolProperty{
+								Properties: testPropsMap(map[string]api.ToolProperty{
 									"location": {Type: api.PropertyType{"string"}},
 								}),
 							},
@@ -348,6 +339,12 @@ func TestAnthropicMessagesMiddleware(t *testing.T) {
 
 			if capturedRequest == nil {
 				t.Fatal("request was not captured")
+			}
+			if capturedRequest.Truncate == nil || *capturedRequest.Truncate {
+				t.Error("expected truncate=false")
+			}
+			if capturedRequest.Shift == nil || *capturedRequest.Shift {
+				t.Error("expected shift=false")
 			}
 
 			// Compare relevant fields
@@ -602,6 +599,14 @@ func TestAnthropicWriter_ErrorFromRoutes(t *testing.T) {
 			errorPayload:  gin.H{"error": "model is required"},
 			wantErrorType: "invalid_request_error",
 			wantMessage:   "model is required",
+		},
+		{
+			name:          "remote prompt overflow with web search",
+			statusCode:    http.StatusBadRequest,
+			errorPayload:  gin.H{"error": "The prompt is too long: 5010, model maximum context length: 4096 (ref: fixture)"},
+			wantErrorType: "invalid_request_error",
+			wantMessage:   "prompt is too long: 5010 tokens > 4096 maximum",
+			webSearch:     true,
 		},
 		{
 			name:          "500 with gin.H error (internal error)",

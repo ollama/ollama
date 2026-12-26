@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"hash/crc32"
 	"image"
 	"image/png"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/types/errtypes"
 )
 
 const transparentPaletteGIF = "47494638396101000100810000d2214d00000000000000000021f90401000000002c000000000100010000080400010404003b"
@@ -50,7 +52,9 @@ func TestPrepareMediaRejectsOverContextBeforeDecode(t *testing.T) {
 	if _, _, err := image.DecodeConfig(bytes.NewReader(data[:33])); err != nil {
 		t.Fatalf("truncated image header is invalid: %v", err)
 	}
-	if _, err := m.PrepareMedia(segments); err == nil || !strings.Contains(err.Error(), "context") {
+	_, err := m.PrepareMedia(segments)
+	var tooLong errtypes.PromptTooLongError
+	if !errors.As(err, &tooLong) || tooLong.ContextLength != 16384 || tooLong.PromptTokens < 16384 || !strings.HasPrefix(err.Error(), "molmo3: input length") {
 		t.Fatalf("PrepareMedia error = %v, want a context error before pixel decode", err)
 	}
 }

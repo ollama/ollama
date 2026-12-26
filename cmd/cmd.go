@@ -56,7 +56,6 @@ import (
 	"github.com/ollama/ollama/readline"
 	"github.com/ollama/ollama/server"
 	"github.com/ollama/ollama/types/model"
-	"github.com/ollama/ollama/types/syncmap"
 	"github.com/ollama/ollama/version"
 )
 
@@ -416,38 +415,23 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 	var g errgroup.Group
 	g.SetLimit(max(runtime.GOMAXPROCS(0)-1, 1))
 
-	files := syncmap.NewSyncMap[string, string]()
-	fileNames := createRequestFileNames(req.Files)
-	for f, digest := range req.Files {
-		g.Go(func() error {
-			if _, err := createBlob(cmd, client, f, digest, p, local); err != nil {
-				return err
-			}
-
-			files.Store(fileNames[f], digest)
-			return nil
-		})
+	queueBlobs := func(files map[string]string) map[string]string {
+		names := createRequestFileNames(files)
+		digests := make(map[string]string, len(files))
+		for path, digest := range files {
+			digests[names[path]] = digest
+			g.Go(func() error {
+				return createBlob(cmd, client, path, digest, p, local)
+			})
+		}
+		return digests
 	}
 
-	draftFiles := syncmap.NewSyncMap[string, string]()
-	draftFileNames := createRequestFileNames(req.DraftFiles)
-	for f, digest := range req.DraftFiles {
-		g.Go(func() error {
-			if _, err := createBlob(cmd, client, f, digest, p, local); err != nil {
-				return err
-			}
-
-			draftFiles.Store(draftFileNames[f], digest)
-			return nil
-		})
-	}
-
+	req.Files = queueBlobs(req.Files)
+	req.DraftFiles = queueBlobs(req.DraftFiles)
 	if err := g.Wait(); err != nil {
 		return err
 	}
-
-	req.Files = files.Items()
-	req.DraftFiles = draftFiles.Items()
 
 	bars := make(map[string]*progress.Bar)
 	fn := func(resp api.ProgressResponse) error {
@@ -573,28 +557,28 @@ func sharedBlobStore(ctx context.Context, client *api.Client) bool {
 // createBlob makes the file at path available to the server under digest,
 // writing it straight into the shared blob store when local is set and
 // uploading it otherwise. Blobs the server already has are skipped.
-func createBlob(cmd *cobra.Command, client *api.Client, path string, digest string, p *progress.Progress, local bool) (string, error) {
+func createBlob(cmd *cobra.Command, client *api.Client, path string, digest string, p *progress.Progress, local bool) error {
 	if exists, err := client.HeadBlob(cmd.Context(), digest); err != nil {
-		return "", err
+		return err
 	} else if exists {
-		return digest, nil
+		return nil
 	}
 
 	realPath, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", err
+		return err
 	}
 
 	bin, err := os.Open(realPath)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer bin.Close()
 
 	// Get file info to retrieve the size
 	fileInfo, err := bin.Stat()
 	if err != nil {
-		return "", err
+		return err
 	}
 	fileSize := fileInfo.Size()
 
@@ -625,17 +609,14 @@ func createBlob(cmd *cobra.Command, client *api.Client, path string, digest stri
 	if local {
 		layer, err := manifest.NewLayer(reader, "")
 		if err != nil {
-			return "", err
+			return err
 		}
 		if layer.Digest != digest {
-			return "", fmt.Errorf("%s changed during create: expected digest %s, got %s", path, digest, layer.Digest)
+			return fmt.Errorf("%s changed during create: expected digest %s, got %s", path, digest, layer.Digest)
 		}
-		return digest, nil
+		return nil
 	}
-	if err := client.CreateBlob(cmd.Context(), digest, reader); err != nil {
-		return "", err
-	}
-	return digest, nil
+	return client.CreateBlob(cmd.Context(), digest, reader)
 }
 
 type progressWriter struct {

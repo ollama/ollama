@@ -103,6 +103,8 @@ func TestProjectConvQ8MatchesSeparate(t *testing.T) {
 		dtype    mlx.DType
 	}{
 		{1, false, mlx.DTypeBFloat16},
+		{3, false, mlx.DTypeBFloat16},
+		{3, true, mlx.DTypeFloat32},
 		{8, true, mlx.DTypeFloat32},
 	} {
 		t.Run(fmt.Sprintf("%dtokensres%v%v", tc.tokens, tc.residual, tc.dtype), func(t *testing.T) {

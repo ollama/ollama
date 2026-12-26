@@ -20,7 +20,19 @@ func TestMain(m *testing.M) {
 		runOMPTestHelper()
 		return
 	}
-	os.Exit(m.Run())
+	// The blocked probe inherits a profile fixture as TMPDIR and is killed
+	// before cleanup. It never needs a launcher in that profile.
+	if runtime.GOOS != "darwin" || os.Getenv("OLLAMA_TEST_CODEX_COMMAND_FINISHED") != "" {
+		os.Exit(m.Run())
+	}
+	cleanup, err := setupScriptLauncher()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
 }
 
 func runOMPTestHelper() {
@@ -116,11 +128,18 @@ func TestOMPRun_WebSearchPluginLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		dst := filepath.Join(dir, ompExecutableNames()[0])
+		// Windows cannot unlink a hard link to the running test executable.
+		if runtime.GOOS != "windows" {
+			if err := os.Link(src, dst); err == nil {
+				return
+			}
+		}
+		// The binary and the test directory may be on different volumes.
 		data, err := os.ReadFile(src)
 		if err != nil {
 			t.Fatal(err)
 		}
-		dst := filepath.Join(dir, ompExecutableNames()[0])
 		if err := os.WriteFile(dst, data, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -139,17 +158,18 @@ func TestOMPRun_WebSearchPluginLifecycle(t *testing.T) {
 		t.Setenv("OLLAMA_HOST", srv.URL)
 	}
 
+	bin := t.TempDir()
+	seedOMPHelperBinary(t, bin)
 	setup := func(t *testing.T, pluginList string, cloudDisabled bool) (string, *OMP) {
 		t.Helper()
 		tmpDir := t.TempDir()
 		setOMPTestHome(t, tmpDir)
-		t.Setenv("PATH", tmpDir)
+		t.Setenv("PATH", bin)
 		t.Setenv("OLLAMA_LAUNCH_OMP_TEST_HELPER", "1")
 		t.Setenv("OLLAMA_LAUNCH_OMP_TEST_PLUGIN_LIST", pluginList)
 		logPath := filepath.Join(tmpDir, "omp.log")
 		t.Setenv("OLLAMA_LAUNCH_OMP_TEST_LOG", logPath)
 		setCloudStatus(t, cloudDisabled)
-		seedOMPHelperBinary(t, tmpDir)
 		return logPath, &OMP{}
 	}
 

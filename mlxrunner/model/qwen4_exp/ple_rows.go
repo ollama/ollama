@@ -242,7 +242,6 @@ func (t *hostPLETable) stageIDs(ids []int32) (pleStageResult, error) {
 // goroutine, off the MLX thread, and the forward that kicked the ticket waits
 // when it reaches the PLE layer.
 type pleStageTicket struct {
-	table *hostPLETable
 	ids   []int32
 	shape []int
 
@@ -254,7 +253,7 @@ type pleStageTicket struct {
 
 // startStage kicks the stage of ids, gathered to the layout of shape.
 func (t *hostPLETable) startStage(ids []int32, shape []int) *pleStageTicket {
-	ticket := &pleStageTicket{table: t, ids: ids, shape: shape, done: make(chan struct{})}
+	ticket := &pleStageTicket{ids: ids, shape: shape, done: make(chan struct{})}
 	t.stages.Add(1)
 	go func() {
 		defer t.stages.Done()

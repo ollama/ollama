@@ -638,20 +638,14 @@ func (c *launcherClient) buildLauncherIntegrationState(ctx context.Context, info
 	var currentModel string
 	var usable bool
 	if autodiscovery, ok := integration.spec.Runner.(ManagedAutodiscoveryIntegration); ok {
-		currentModel, usable, err = c.launcherManagedAutodiscoveryState(ctx, info.Name, autodiscovery)
-		if err != nil {
-			return LauncherIntegrationState{}, err
-		}
+		currentModel, usable = c.launcherManagedAutodiscoveryState(ctx, info.Name, autodiscovery)
 	} else if managed, ok := integration.spec.Runner.(ManagedSingleModel); ok {
 		currentModel, usable, err = c.launcherManagedModelState(ctx, info.Name, managed)
 		if err != nil {
 			return LauncherIntegrationState{}, err
 		}
 	} else {
-		currentModel, usable, err = c.launcherModelState(ctx, info.Name, integration.editor)
-		if err != nil {
-			return LauncherIntegrationState{}, err
-		}
+		currentModel, usable = c.launcherModelState(ctx, info.Name, integration.editor)
 	}
 
 	return LauncherIntegrationState{
@@ -669,24 +663,24 @@ func (c *launcherClient) buildLauncherIntegrationState(ctx context.Context, info
 	}, nil
 }
 
-func (c *launcherClient) launcherModelState(ctx context.Context, name string, isEditor bool) (string, bool, error) {
+func (c *launcherClient) launcherModelState(ctx context.Context, name string, isEditor bool) (string, bool) {
 	cfg, loadErr := loadStoredIntegrationConfig(name)
 	hasModels := loadErr == nil && len(cfg.Models) > 0
 	if !hasModels {
-		return "", false, nil
+		return "", false
 	}
 
 	if isEditor {
 		filtered := c.filterDisabledCloudModels(ctx, cfg.Models)
 		if len(filtered) > 0 {
-			return filtered[0], true, nil
+			return filtered[0], true
 		}
-		return cfg.Models[0], false, nil
+		return cfg.Models[0], false
 	}
 
 	model := cfg.Models[0]
 	usable, usableErr := c.savedModelUsable(ctx, model)
-	return model, usableErr == nil && usable, nil
+	return model, usableErr == nil && usable
 }
 
 func (c *launcherClient) launcherManagedModelState(ctx context.Context, name string, managed ManagedSingleModel) (string, bool, error) {
@@ -715,18 +709,18 @@ func (c *launcherClient) launcherManagedModelState(ctx context.Context, name str
 	return current, usable, nil
 }
 
-func (c *launcherClient) launcherManagedAutodiscoveryState(ctx context.Context, name string, autodiscovery ManagedAutodiscoveryIntegration) (string, bool, error) {
+func (c *launcherClient) launcherManagedAutodiscoveryState(ctx context.Context, name string, autodiscovery ManagedAutodiscoveryIntegration) (string, bool) {
 	if autodiscovery.AutodiscoveryConfigured() {
-		return autodiscovery.AutodiscoveredModel(), c.managedAutodiscoveryUsable(ctx, autodiscovery), nil
+		return autodiscovery.AutodiscoveredModel(), c.managedAutodiscoveryUsable(ctx, autodiscovery)
 	}
 
 	cfg, loadErr := loadStoredIntegrationConfig(name)
 	if loadErr == nil {
 		if current := primaryModelFromConfig(cfg); current != "" {
-			return current, false, nil
+			return current, false
 		}
 	}
-	return "", false, nil
+	return "", false
 }
 
 func (c *launcherClient) resolveRunModel(ctx context.Context, req RunModelRequest) (string, error) {
@@ -863,10 +857,7 @@ func (c *launcherClient) launchManagedSingleIntegration(ctx context.Context, nam
 	configured := false
 	var runModels []LaunchModel
 	if needsConfigure || req.ModelOverride != "" || liveConfigMissing || liveConfigDrifted || !savedMatchesModels(saved, []string{target}) {
-		configureModels, err := c.managedSingleConfigureModels(ctx, managed, target)
-		if err != nil {
-			return err
-		}
+		configureModels := c.managedSingleConfigureModels(ctx, managed, target)
 		resolvedModels := c.resolveRunModels(ctx, name, configureModels)
 		if primary, ok := findLaunchModel(resolvedModels, target); ok {
 			runModels = []LaunchModel{primary}
@@ -1003,10 +994,10 @@ func printRestoreSuccess(integration any) {
 	}
 }
 
-func (c *launcherClient) managedSingleConfigureModels(ctx context.Context, managed ManagedSingleModel, target string) ([]string, error) {
+func (c *launcherClient) managedSingleConfigureModels(ctx context.Context, managed ManagedSingleModel, target string) []string {
 	models := []string{target}
 	if _, ok := managed.(ManagedModelListConfigurer); !ok {
-		return models, nil
+		return models
 	}
 
 	items, _, err := c.loadSelectableModels(ctx, []string{target}, target, "no models available")
@@ -1014,14 +1005,13 @@ func (c *launcherClient) managedSingleConfigureModels(ctx context.Context, manag
 		// Managed integrations that can use a model catalog should still be
 		// configurable with an explicit target even if the broader inventory
 		// cannot be loaded in the moment.
-		//nolint:nilerr
-		return models, nil
+		return models
 	}
 
 	for _, item := range items {
 		models = append(models, item.Name)
 	}
-	return dedupeModelList(models), nil
+	return dedupeModelList(models)
 }
 
 func (c *launcherClient) resolveSingleIntegrationTarget(ctx context.Context, name string, runner Runner, current string, req IntegrationLaunchRequest) (string, bool, error) {

@@ -60,12 +60,8 @@ if [ "$#" = 0 ]; then echo launched >> %q; echo "launch=$OLLAMA_LAUNCH_PI" >> %q
 if [ "$1 $2 $3 $4" = "--provider ollama --model ollama/cloud/fixture" ]; then echo "launch=$OLLAMA_LAUNCH_PI" >> %q; exit 0; fi
 exit 1
 `, logPath, logPath, logPath, logPath, logPath)
-	if err := os.WriteFile(filepath.Join(root, "pi"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "npm"), []byte("#!/bin/sh\necho '{}'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, filepath.Join(root, "pi"), script)
+	linkScript(t, filepath.Join(root, "npm"), "#!/bin/sh\necho '{}'\n")
 	t.Setenv("PATH", root)
 	t.Setenv("OLLAMA_LAUNCH_PI", "0")
 	t.Setenv("FORCE_COLOR", "1")
