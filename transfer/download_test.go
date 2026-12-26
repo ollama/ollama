@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -169,13 +170,13 @@ func digestOf(data []byte) string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(data))
 }
 
-// smallChunks shrinks the range and small-blob sizes so that tests can split
-// blobs into many ranges without much data, and makes retries quick.
+// smallChunks shrinks the range size so that tests can split blobs into many
+// ranges without much data, and makes retries quick.
 func smallChunks(t *testing.T) {
 	t.Helper()
-	oldChunk, oldSmall, oldDelay, oldWindow := chunkSize, smallSize, retryDelay, retryWindow
-	chunkSize, smallSize, retryDelay, retryWindow = 64<<10, 16<<10, time.Millisecond, 500*time.Millisecond
-	t.Cleanup(func() { chunkSize, smallSize, retryDelay, retryWindow = oldChunk, oldSmall, oldDelay, oldWindow })
+	oldChunk, oldDelay, oldWindow := chunkSize, retryDelay, retryWindow
+	chunkSize, retryDelay, retryWindow = 64<<10, time.Millisecond, 500*time.Millisecond
+	t.Cleanup(func() { chunkSize, retryDelay, retryWindow = oldChunk, oldDelay, oldWindow })
 }
 
 func checkBlob(t *testing.T, dir string, b Blob, want []byte) {
@@ -204,7 +205,7 @@ func TestDownloadBlobsOfEverySize(t *testing.T) {
 	smallChunks(t)
 	var datas [][]byte
 	var blobs []Blob
-	for i, size := range []int{0, 1, 1000, int(smallSize), 40 << 10, int(chunkSize) - 1, int(chunkSize), int(chunkSize) + 1, 5*int(chunkSize) + 12345} {
+	for i, size := range []int{0, 1, 1000, 16 << 10, 40 << 10, int(chunkSize) - 1, int(chunkSize), int(chunkSize) + 1, 5*int(chunkSize) + 12345} {
 		data, b := randomBlob(size, uint64(i))
 		datas, blobs = append(datas, data), append(blobs, b)
 	}
@@ -235,8 +236,8 @@ func TestDownloadParallelRanges(t *testing.T) {
 	}
 	checkBlob(t, dir, blob, data)
 
-	if got := tr.maxActive.Load(); got < minStreams {
-		t.Errorf("max concurrent range requests = %d, want at least %d", got, minStreams)
+	if got := tr.maxActive.Load(); got < 10 {
+		t.Errorf("max concurrent range requests = %d, want most of the 21 at once", got)
 	}
 	// Every chunk is fetched exactly once, as one aligned range.
 	seen := make(map[string]int)
@@ -743,8 +744,10 @@ func TestDownloadConcurrentPullTakesOver(t *testing.T) {
 	// The first pull owns the download; the second waits on it. Cancelling
 	// the first must not fail the second.
 	ctx, cancel := context.WithCancel(t.Context())
+	opts := tr.options(dir, blob)
+	opts.MaxStreams = 2 // so the first pull is still going when it's cancelled
 	first := make(chan error)
-	go func() { first <- Download(ctx, tr.options(dir, blob)) }()
+	go func() { first <- Download(ctx, opts) }()
 	for tr.served.Load() == 0 {
 		time.Sleep(time.Millisecond)
 	}
@@ -1012,30 +1015,50 @@ func TestDownloadBoundsOpenBlobs(t *testing.T) {
 		data, b := randomBlob(1000, uint64(i))
 		datas, blobs = append(datas, data), append(blobs, b)
 	}
-	tr := newTestRegistry(t, datas...)
-	tr.setHook(func(w http.ResponseWriter, r *http.Request, digest string, start int64) bool {
-		time.Sleep(100 * time.Millisecond) // long enough for progress to sample mid-pull
-		return false
-	})
 	dir := t.TempDir()
+	tr := newTestRegistry(t, datas...)
 
-	var peak int
-	opts := tr.options(dir, blobs...)
-	opts.Progress = func([]int64) {
-		entries, _ := os.ReadDir(dir)
-		open := 0
-		for _, e := range entries {
-			if strings.HasSuffix(e.Name(), "-partial") {
-				open++
+	// Hold a full batch of single-range requests at the CDN. Reading the
+	// directory while workers rename files and open the next ones can count
+	// partials from two different batches in one ReadDir call.
+	var mu sync.Mutex
+	var waiting int
+	batch := make(chan struct{})
+	tr.setHook(func(w http.ResponseWriter, r *http.Request, digest string, start int64) bool {
+		mu.Lock()
+		ready := batch
+		waiting++
+		if waiting == maxStreams {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Error(err)
 			}
+			open := 0
+			for _, e := range entries {
+				if strings.HasSuffix(e.Name(), "-partial") {
+					open++
+				}
+			}
+			if open != maxStreams {
+				t.Errorf("%d partial blobs with %d requests blocked", open, maxStreams)
+			}
+			close(ready)
+			batch = make(chan struct{})
+			waiting = 0
 		}
-		peak = max(peak, open)
-	}
-	if err := Download(t.Context(), opts); err != nil {
+		mu.Unlock()
+
+		select {
+		case <-ready:
+			return false
+		case <-r.Context().Done():
+			return true
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := Download(ctx, tr.options(dir, blobs...)); err != nil {
 		t.Fatal(err)
-	}
-	if peak > maxStreams {
-		t.Errorf("%d blobs were open at once, want at most %d", peak, maxStreams)
 	}
 	checkClean(t, dir)
 }
@@ -1077,6 +1100,733 @@ func TestLoadDropsUnusableRecord(t *testing.T) {
 	for _, name := range []string{b.record(), b.partial()} {
 		if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("kept %s, which didn't fit: %v", filepath.Base(name), err)
+		}
+	}
+}
+
+func TestDownloadRangePlan(t *testing.T) {
+	for _, tc := range []struct {
+		size, chunk int64
+		streams     int
+	}{
+		{0, 64 << 20, 64}, {64 << 20, 64 << 20, 64}, {64<<20 + 1, 16 << 20, 16},
+		{1 << 30, 16 << 20, 16}, {1<<30 + 1, 32 << 20, 16}, {2 << 30, 32 << 20, 16},
+		{2<<30 + 1, 64 << 20, 16}, {largeBlob - 1, 64 << 20, 16},
+		{largeBlob, 32 << 20, 64}, {128 << 30, 32 << 20, 64},
+		{128<<30 + 1, 64 << 20, 64}, {maxBlobSize, 64 << 20, 64},
+	} {
+		if got := rangeSize(tc.size); got != tc.chunk {
+			t.Errorf("size %d: chunk = %d, want %d", tc.size, got, tc.chunk)
+		}
+		opts := DownloadOptions{Blobs: []Blob{{Size: 5}, {Size: tc.size}}}
+		d, err := newDownloader(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.streams != tc.streams {
+			t.Errorf("size %d: %d workers, want %d", tc.size, d.streams, tc.streams)
+		}
+		if proto := d.bulk.Transport.(*rangeTransport).storage.Protocols; !proto.HTTP1() || proto.HTTP2() {
+			t.Fatal("bulk storage transport must use HTTP/1.1")
+		}
+		opts.MaxStreams = 2
+		d, err = newDownloader(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.streams != 2 {
+			t.Errorf("size %d: explicit concurrency limit ignored", tc.size)
+		}
+	}
+}
+
+func TestDownloadSharesStorageLocation(t *testing.T) {
+	smallChunks(t)
+	data, b := randomBlob(12*int(chunkSize), 23)
+	tr := newTestRegistry(t, data)
+	dir := t.TempDir()
+	if err := Download(t.Context(), tr.options(dir, b)); err != nil {
+		t.Fatal(err)
+	}
+	if got := tr.registryHits.Load(); got != 1 {
+		t.Errorf("expected one registry lookup, got %d", got)
+	}
+	checkBlob(t, dir, b, data)
+}
+
+func TestDownloadResumeLayouts(t *testing.T) {
+	for _, tc := range []struct {
+		name, record            string
+		length, chunk, received int64
+	}{
+		{"previous layout", `{"chunk":67108864,"written":[1234,0]}`, 1234, 64 << 20, 1234},
+		{"new layout", `{"chunk":16777216,"written":[1234,0,0,0,0,0,0,0]}`, 1234, 16 << 20, 1234},
+		{"overflow", `{"chunk":67108864,"written":[0,9223372036854775807]}`, 1234, 16 << 20, 0},
+		{"oversized file", `{"chunk":67108864,"written":[1234,0]}`, 128<<20 + 1, 16 << 20, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &blob{Blob: Blob{Size: 128 << 20}, path: filepath.Join(t.TempDir(), "blob")}
+			if err := os.WriteFile(b.record(), []byte(tc.record), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(b.partial(), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(b.partial(), tc.length); err != nil {
+				t.Fatal(err)
+			}
+			b.load()
+			if b.chunk != tc.chunk || b.received.Load() != tc.received {
+				t.Fatalf("got chunk %d, received %d", b.chunk, b.received.Load())
+			}
+		})
+	}
+}
+
+func TestDownloadSingleRangeResume(t *testing.T) {
+	data, entry := randomBlob(3<<20, 11)
+	tr := newTestRegistry(t, data)
+	dir := t.TempDir()
+	opts := tr.options(dir, entry)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tr.setHook(func(w http.ResponseWriter, r *http.Request, digest string, start int64) bool {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", entry.Size-1, entry.Size))
+		w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(data[:1<<20])
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		return true
+	})
+	opts.Progress = func(p []int64) {
+		if p[0] >= 1<<20 {
+			cancel()
+		}
+	}
+	if err := Download(ctx, opts); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel: %v", err)
+	}
+	tr.setHook(nil)
+	opts.Progress = nil
+	if err := Download(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	got := tr.seenRanges()
+	if len(got) != 2 || got[1] != "bytes=1048576-3145727" {
+		t.Fatalf("ranges %v", got)
+	}
+	checkBlob(t, dir, entry, data)
+	checkClean(t, dir)
+}
+
+func TestDownloadEarlyEOF(t *testing.T) {
+	data, b := randomBlob(2<<20, 12)
+	tr := newTestRegistry(t, data)
+	tr.setHook(func(w http.ResponseWriter, r *http.Request, digest string, start int64) bool {
+		if start != 0 {
+			return false
+		}
+		w.Header().Set("Content-Length", strconv.FormatInt(b.Size, 10))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", b.Size-1, b.Size))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(data[:1<<20])
+		return true
+	})
+	old := retryDelay
+	retryDelay = time.Minute
+	t.Cleanup(func() { retryDelay = old })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	if err := Download(ctx, tr.options(dir, b)); err != nil {
+		t.Fatal(err)
+	}
+	if got := tr.seenRanges(); len(got) != 2 || got[1] != "bytes=1048576-2097151" {
+		t.Fatalf("ranges %v", got)
+	}
+	checkBlob(t, dir, b, data)
+}
+
+func TestDownloadRejectsConflictingSizes(t *testing.T) {
+	data, b := randomBlob(2048, 7)
+	tr := newTestRegistry(t, data)
+	other := b
+	other.Size++
+	if err := Download(t.Context(), tr.options(t.TempDir(), b, other)); err == nil || tr.registryHits.Load() != 0 {
+		t.Fatalf("error = %v, registry requests = %d", err, tr.registryHits.Load())
+	}
+}
+
+func TestDownloadRangeMetadata(t *testing.T) {
+	for _, value := range []string{"bytes 4-7/8", "Bytes 4-7/*"} {
+		if !validContentRange(value, 4, 8, 8) {
+			t.Errorf("rejected %q", value)
+		}
+	}
+	data, b := randomBlob(2048, 3)
+	for _, tc := range []struct{ value, length string }{
+		{"bytes 0-2047/2049", "2048"},
+		{"bytes 0-2046/2048", "2048"},
+		{"bytes 0-2047/2048", "2047"},
+		{"bytes 0-2047/2048 extra", "2048"},
+	} {
+		tr := newTestRegistry(t, data)
+		tr.setHook(func(w http.ResponseWriter, r *http.Request, digest string, start int64) bool {
+			w.Header().Set("Content-Range", tc.value)
+			w.Header().Set("Content-Length", tc.length)
+			w.WriteHeader(http.StatusPartialContent)
+			return true
+		})
+		if err := Download(t.Context(), tr.options(t.TempDir(), b)); !errors.Is(err, errResponse) {
+			t.Errorf("accepted %+v: %v", tc, err)
+		}
+	}
+}
+
+func TestDownloadStorageProtocolFallback(t *testing.T) {
+	base, err := url.Parse("https://registry.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage, err := url.Parse("https://storage.example/file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := downloader{base: base}
+	b := &blob{ready: make(chan struct{})}
+	b.location.Store(storage)
+	var bulk, normal int
+	closed := errors.New("storage refused HTTP/1.1")
+	d.bulk = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		bulk++
+		return nil, closed
+	})}
+	d.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		normal++
+		if req.URL.Host != storage.Host || req.Header.Get("Range") != "bytes=1-2" || req.Header.Get("Accept-Encoding") != "identity" {
+			t.Fatalf("incorrect retry: %v", req)
+		}
+		return &http.Response{Request: req, StatusCode: http.StatusPartialContent, Body: http.NoBody}, nil
+	})}
+	if _, err := d.get(t.Context(), b, "bytes=1-2"); !errors.Is(err, closed) {
+		t.Fatalf("first request: %v", err)
+	}
+	resp, err := d.get(t.Context(), b, "bytes=1-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if bulk != 1 || normal != 1 {
+		t.Fatalf("bulk %d, normal %d", bulk, normal)
+	}
+}
+
+func TestDownloadWorkersForNewBlobs(t *testing.T) {
+	// When a second blob arrives while a worker is busy, it should not
+	// have to wait for that worker if another slot is available.
+	one, a := randomBlob(1024, 20)
+	two, b := randomBlob(1024, 21)
+	tr := newTestRegistry(t, one, two)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started, release := make(chan struct{}), make(chan struct{})
+	tr.setHook(func(w http.ResponseWriter, r *http.Request, digest string, start int64) bool {
+		if digest == a.Digest {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+		return false
+	})
+	dir := t.TempDir()
+	opts := tr.options(dir, a, b)
+	opts.MaxStreams = 2
+	d, err := newDownloader(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.client.CloseIdleConnections()
+	defer d.bulk.CloseIdleConnections()
+	d.ctx, d.cancel = context.WithCancelCause(ctx)
+	defer d.cancel(nil)
+	d.pending = 2
+	d.done = make(chan struct{})
+	secondDone := make(chan struct{})
+	first := &blob{Blob: a, path: filepath.Join(dir, digestToPath(a.Digest)), release: func() {}}
+	second := &blob{Blob: b, path: filepath.Join(dir, digestToPath(b.Digest)), release: func() { close(secondDone) }}
+	d.add(first)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	d.add(second)
+	select {
+	case <-secondDone:
+	case <-ctx.Done():
+		t.Error("second blob blocked on the first")
+	}
+	close(release)
+	d.wg.Wait()
+	checkBlob(t, dir, a, one)
+	checkBlob(t, dir, b, two)
+}
+
+func TestDownloadInterleavesShards(t *testing.T) {
+	smallChunks(t)
+	first, a := randomBlob(8*int(chunkSize), 101)
+	second, b := randomBlob(5*int(chunkSize)+1, 102)
+	tr := newTestRegistry(t, first, second)
+	started := make(chan struct{})
+	var once sync.Once
+	tr.setHook(func(w http.ResponseWriter, r *http.Request, digest string, start int64) bool {
+		if digest == b.Digest {
+			once.Do(func() { close(started) })
+		}
+		if digest == a.Digest {
+			select {
+			case <-started:
+			case <-r.Context().Done():
+				return true
+			}
+		}
+		return false
+	})
+	dir := t.TempDir()
+	opts := tr.options(dir, a, b)
+	opts.MaxStreams = 2
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	if err := Download(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	checkBlob(t, dir, a, first)
+	checkBlob(t, dir, b, second)
+	if n := tr.maxActive.Load(); n > 2 {
+		t.Fatalf("got %d requests in flight, limit 2", n)
+	}
+}
+
+func TestDownloadQueueResumesHoles(t *testing.T) {
+	smallChunks(t)
+	// The middle file has no missing ranges. It still needs a hash pass.
+	a := &blob{Blob: Blob{Size: 4 * chunkSize}, chunk: chunkSize, written: []int64{chunkSize, 0, chunkSize, 7}}
+	b := &blob{Blob: Blob{Size: chunkSize}, chunk: chunkSize, written: []int64{chunkSize}}
+	c := &blob{Blob: Blob{Size: 2 * chunkSize}, chunk: chunkSize, written: []int64{0, 0}}
+	d := downloader{streams: 2, queue: []work{{a, 0}, {b, 0}, {c, 0}}}
+	for i, want := range []work{{a, 1}, {b, -1}, {a, 3}, {c, 0}, {c, 1}} {
+		if got := d.take(); got != want {
+			t.Fatalf("dispatch %d: got %v, want %v", i, got, want)
+		}
+		if d.active > d.streams {
+			t.Fatal("opened too many files")
+		}
+		if i == 2 {
+			d.active--
+		} // first file is now complete
+	}
+	if len(d.queue) != 0 {
+		t.Fatal("extra work queued")
+	}
+}
+
+func TestDownloadBoundedShardQueue(t *testing.T) {
+	smallChunks(t)
+	var all [][]byte
+	var manifest []Blob
+	for i := range 2*shardWindow + 3 {
+		data, b := randomBlob((2+i%4)*int(chunkSize)+i, uint64(100+i))
+		all = append(all, data)
+		manifest = append(manifest, b)
+	}
+	tr := newTestRegistry(t, all...)
+	dir := t.TempDir()
+	opts := tr.options(dir, manifest...)
+	opts.MaxStreams = 3
+	var excessive atomic.Bool
+	tr.setHook(func(w http.ResponseWriter, r *http.Request, digest string, start int64) bool {
+		entries, _ := os.ReadDir(dir)
+		n := 0
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), "-partial") {
+				n++
+			}
+		}
+		if n > opts.MaxStreams {
+			excessive.Store(true)
+		}
+		return false
+	})
+	if err := Download(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if excessive.Load() {
+		t.Fatal("more partial files open than worker slots")
+	}
+	for i, b := range manifest {
+		checkBlob(t, dir, b, all[i])
+	}
+	checkClean(t, dir)
+}
+
+func TestDownloadLargestLayerSetsWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		sizes []int64
+		want  int
+	}{
+		{[]int64{4 << 30, 4 << 30, 4 << 30, 4 << 30}, bulkStreams},
+		{[]int64{4 << 30, largeBlob, 13}, 64},
+		{[]int64{largeBlob, 4 << 30, 13}, 64},
+	} {
+		var opts DownloadOptions
+		for _, n := range tc.sizes {
+			opts.Blobs = append(opts.Blobs, Blob{Size: n})
+		}
+		d, err := newDownloader(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.streams != tc.want {
+			t.Errorf("sizes %v: got %d workers, want %d", tc.sizes, d.streams, tc.want)
+		}
+	}
+}
+
+// A 17-shard model must dispatch to the final shard before issuing a
+// second range to the first one. MaxStreams is always authoritative.
+func TestDownloadWideShards(t *testing.T) {
+	var opts DownloadOptions
+	for i := range 17 {
+		opts.Blobs = append(opts.Blobs, Blob{Size: (3 << 30) + int64(i)})
+	}
+	for _, limit := range []int{0, 3, 32} {
+		opts.MaxStreams = limit
+		d, err := newDownloader(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := limit
+		if want == 0 {
+			want = maxStreams
+		}
+		if d.streams != want {
+			t.Fatalf("limit %d got %d", want, d.streams)
+		}
+		for _, file := range opts.Blobs {
+			b := &blob{Blob: file, chunk: chunkSize, written: make([]int64, 49)}
+			d.queue = append(d.queue, work{b, 0})
+		}
+		for i := range min(len(opts.Blobs), d.streams) {
+			w := d.take()
+			if w.i != 0 || w.b.Size != opts.Blobs[i].Size {
+				t.Fatalf("dispatch %d got %d:%d", i, w.b.Size, w.i)
+			}
+		}
+		w := d.take()
+		if w.i != 1 || w.b.Size != opts.Blobs[0].Size {
+			t.Fatalf("did not circle back, got %d:%d", w.b.Size, w.i)
+		}
+	}
+}
+func TestDownloadWindowBounds(t *testing.T) {
+	for _, tc := range []struct {
+		count           int
+		size            int64
+		window, streams int
+	}{
+		{8, 3 << 30, 8, 16}, {9, 3 << 30, 9, 36}, {17, 3 << 30, 17, 64},
+		{10000, 3 << 30, 32, 64}, {10000, 250 << 20, 8, 16}, {10000, 1 << 20, 8, 64},
+	} {
+		opts := DownloadOptions{}
+		for range tc.count {
+			opts.Blobs = append(opts.Blobs, Blob{Size: tc.size})
+		}
+		d, err := newDownloader(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.window != tc.window || d.streams != tc.streams {
+			t.Fatalf("%d x %d got window %d streams %d", tc.count, tc.size, d.window, d.streams)
+		}
+	}
+}
+
+// A gap with a GiB of later data blocks hashing, even with more work queued.
+// A replacement that finishes within the full timeout keeps its connection.
+func TestDownloadResumesLargeGap(t *testing.T) {
+	testSlowRange(t, 64<<10, 600*time.Millisecond, 2)
+}
+
+// A second trickling response keeps the no-progress watchdog alive.
+// Bound the restarts, then let even a slow fourth response finish.
+func TestDownloadSlowReplacement(t *testing.T) {
+	testSlowRange(t, 224<<10, 300*time.Millisecond, 4)
+}
+
+func testSlowRange(t *testing.T, size int, timeout time.Duration, want int) {
+	t.Helper()
+	old := stallTimeout
+	stallTimeout = timeout
+	t.Cleanup(func() { stallTimeout = old })
+	data, desc := randomBlob(size, 99)
+	desc.Size = largeBlob
+	tr := newTestRegistry(t, data)
+	tr.setHook(func(w http.ResponseWriter, r *http.Request, digest string, start int64) bool {
+		end := int64(len(data))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end-1, desc.Size))
+		w.Header().Set("Content-Length", strconv.FormatInt(end-start, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		for off := start; off < end; off += 4096 {
+			if off != start {
+				time.Sleep(25 * time.Millisecond)
+			}
+			if _, err := w.Write(data[off:min(off+4096, end)]); err != nil {
+				return true
+			}
+			w.(http.Flusher).Flush()
+		}
+		return true
+	})
+	dir := t.TempDir()
+	d, err := newDownloader(tr.options(dir, desc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.client.CloseIdleConnections()
+	defer d.bulk.CloseIdleConnections()
+	d.ctx = t.Context()
+	d.typical.Store(8 << 20)
+	b := &blob{Blob: desc, chunk: int64(len(data)), path: filepath.Join(dir, "layer"), written: []int64{0}}
+	if err := b.open(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.close()
+	b.received.Store((1 << 30) + b.chunk)
+	d.queue = []work{{b, 1}}
+	if err := d.retry(b, 0); err != nil {
+		t.Fatal(err)
+	}
+	ranges := tr.seenRanges()
+	if len(ranges) != want || d.restarts.Load() != int64(want-1) || d.retries.Load() != 0 {
+		t.Fatalf("expected %d requests with work queued, got %v", want, ranges)
+	}
+	prev := int64(-1)
+	for _, r := range ranges {
+		off := rangeStart(&http.Request{Header: http.Header{"Range": {r}}})
+		if off <= prev || off >= int64(len(data)) {
+			t.Fatalf("bad resume offsets: %v", ranges)
+		}
+		prev = off
+	}
+	got, err := os.ReadFile(b.partial())
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("bad resumed data, err %v", err)
+	}
+}
+
+// The first multi-range redirect must use the same pool as subsequent
+// ranges without changing registry protocol negotiation or forwarding auth.
+func TestDownloadFirstRangeProtocol(t *testing.T) {
+	server := func(handler http.HandlerFunc) *httptest.Server {
+		s := httptest.NewUnstartedServer(handler)
+		s.EnableHTTP2 = true
+		s.StartTLS()
+		t.Cleanup(s.Close)
+		return s
+	}
+	storage := server(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("registry authorization reached storage")
+		}
+		if r.Header.Get("Range") != "bytes=0-0" {
+			t.Error("range lost on redirect")
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write([]byte{1})
+	})
+	registry := server(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 || r.Header.Get("Authorization") != "Bearer test" {
+			t.Error("registry should negotiate HTTP/2 with auth")
+		}
+		http.Redirect(w, r, storage.URL, http.StatusTemporaryRedirect)
+	})
+	d, err := newDownloader(DownloadOptions{BaseURL: registry.URL, Token: "test", AllowPrivateHosts: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.client.CloseIdleConnections()
+	defer d.bulk.CloseIdleConnections()
+	roots := x509.NewCertPool()
+	roots.AddCert(storage.Certificate())
+	roots.AddCert(registry.Certificate())
+	pool := d.bulk.Transport.(*rangeTransport)
+	for _, tr := range []*http.Transport{pool.control, pool.storage} {
+		tr.TLSClientConfig = &tls.Config{RootCAs: roots}
+	}
+	for _, tc := range []struct {
+		size int64
+		want int
+	}{{1, 2}, {3 << 30, 1}, {largeBlob, 1}} {
+		b := &blob{Blob: Blob{Size: tc.size}}
+		if tc.size > chunkSize {
+			b.ready = make(chan struct{})
+		}
+		for range 2 {
+			r, err := d.get(t.Context(), b, "bytes=0-0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			io.Copy(io.Discard, r.Body)
+			r.Body.Close()
+			if r.ProtoMajor != tc.want {
+				t.Errorf("size %d negotiated %v, want HTTP/%d", tc.size, r.Proto, tc.want)
+			}
+		}
+	}
+}
+
+func TestDownloadStorageVersionFallback(t *testing.T) {
+	data, desc := randomBlob(4096, 31)
+	tr := newTestRegistry(t, data)
+	var count atomic.Int32
+	tr.setHook(func(w http.ResponseWriter, r *http.Request, _ string, _ int64) bool {
+		if count.Add(1) == 1 {
+			w.WriteHeader(http.StatusHTTPVersionNotSupported)
+			return true
+		}
+		return false
+	})
+	d, err := newDownloader(tr.options(t.TempDir(), desc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.client.CloseIdleConnections()
+	defer d.bulk.CloseIdleConnections()
+	b := &blob{Blob: desc, ready: make(chan struct{})}
+	if _, err := d.get(t.Context(), b, "bytes=0-9"); err == nil || !b.fallback.Load() {
+		t.Fatal("storage protocol refusal did not enable fallback")
+	}
+	resp, err := d.get(t.Context(), b, "bytes=0-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+}
+
+func TestDownloadLargeResumeLayout(t *testing.T) {
+	for _, layout := range []int64{32 << 20, 64 << 20} {
+		b := &blob{Blob: Blob{Size: largeBlob}, path: filepath.Join(t.TempDir(), "large")}
+		record := fmt.Sprintf(`{"chunk":%d,"written":[19%s]}`, layout, strings.Repeat(",0", int(largeBlob/layout)-1))
+		if err := os.WriteFile(b.record(), []byte(record), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(b.partial(), make([]byte, 19), 0600); err != nil {
+			t.Fatal(err)
+		}
+		b.load()
+		if b.chunk != layout || b.received.Load() != 19 {
+			t.Errorf("resume lost bytes with chunk %d", layout)
+		}
+	}
+}
+
+func TestRangeReadBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		ms   int
+		want int
+	}{
+		{0, 512 << 10}, {20, 512 << 10}, {25, 512 << 10}, {26, 520 << 10},
+		{50, 1000 << 10}, {100, 2000 << 10}, {101, 0}, {10000, 0},
+	} {
+		if got := rangeReadBuffer(time.Duration(tc.ms) * time.Millisecond); got != tc.want {
+			t.Errorf("dial %d ms: buffer %d, want %d", tc.ms, got, tc.want)
+		}
+	}
+}
+
+// The socket hint must wrap the checked storage dialer, never replace it.
+func TestDownloadWidePoolDial(t *testing.T) {
+	d, err := newDownloader(DownloadOptions{BaseURL: "https://registry.example", Blobs: []Blob{{Size: largeBlob}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.client.CloseIdleConnections()
+	defer d.bulk.CloseIdleConnections()
+	dial := d.bulk.Transport.(*rangeTransport).storage.DialContext
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	conn, err := dial(t.Context(), "tcp4", l.Addr().String())
+	if conn != nil {
+		conn.Close()
+	}
+	if !errors.Is(err, errRedirectNotAllowed) {
+		t.Fatalf("private address: got %v", err)
+	}
+}
+
+func TestDownloadSlowRestartBudget(t *testing.T) {
+	const end = 3 * 32 << 20
+	for _, tc := range []struct {
+		name      string
+		size, lag int64
+		restarts  int
+		want      bool
+	}{
+		{"first", largeBlob, 1 << 30, 0, true},
+		{"slow replacement", largeBlob, 1 << 30, 1, true},
+		{"second replacement", largeBlob, 1 << 30, 2, true},
+		{"limit", largeBlob, 1 << 30, 3, false},
+		{"small gap", largeBlob, (1 << 30) - 1, 1, false},
+		{"small layer", largeBlob - 1, 1 << 30, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &blob{Blob: Blob{Size: tc.size}}
+			b.received.Store(end + tc.lag)
+			if got := b.restartSlow(end, tc.restarts); got != tc.want {
+				t.Fatalf("restartSlow = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Ordinary retries and partial files keep their grace period. Only a
+// replacement for a known slow range can use the short interval.
+func TestDownloadSlowThreshold(t *testing.T) {
+	const chunk = 64 << 20
+	for _, size := range []int64{3 << 30, largeBlob} {
+		b := &blob{Blob: Blob{Size: size}, chunk: chunk, parallel: true}
+		lead := int64(2 * chunk)
+		if size >= largeBlob {
+			lead = 1 << 30
+		}
+		b.received.Store(chunk + lead - 1)
+		if b.restartSlow(chunk, 1) || b.slowThreshold(false, chunk, 1) != stallTimeout {
+			t.Fatal("small lead triggered an early restart")
+		}
+		b.received.Add(1)
+		if !b.restartSlow(chunk, 1) || b.slowThreshold(true, chunk, 0) != stallTimeout/3 {
+			t.Fatal("slow range not eligible")
+		}
+		for _, n := range []int{1, 2} {
+			if b.slowThreshold(false, chunk, n) != stallTimeout/3 {
+				t.Fatalf("replacement %d got full interval", n)
+			}
+		}
+		if b.restartSlow(chunk, 3) || b.slowThreshold(false, chunk, 3) != stallTimeout {
+			t.Fatal("unbounded early restart")
+		}
+		if b.slowThreshold(false, chunk, 0) != stallTimeout {
+			t.Fatal("shortened interval on an ordinary resume")
+		}
+		b.parallel = false
+		if b.slowThreshold(false, chunk, 1) != stallTimeout || (size < largeBlob && b.restartSlow(chunk, 0)) {
+			t.Fatal("changed slow response behavior in a smaller pool")
 		}
 	}
 }

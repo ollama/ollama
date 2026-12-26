@@ -50,7 +50,7 @@ type DownloadOptions struct {
 	// of Blobs.
 	Progress func(completed []int64)
 
-	MaxStreams        int                                                                // Ceiling on parallel bandwidth streams (default 64)
+	MaxStreams        int                                                                // Requests in flight (default 16–64, based on layer size and count)
 	Token             string                                                             // Auth token (optional)
 	GetToken          func(ctx context.Context, challenge AuthChallenge) (string, error) // Token refresh callback
 	UserAgent         string                                                             // User-Agent header (optional, has default)
