@@ -286,7 +286,7 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 			return err
 		}
 
-		opts.Token = token
+		opts.setToken(token)
 		fallthrough
 	case resp.StatusCode >= http.StatusBadRequest:
 		w.Rollback()

@@ -237,8 +237,7 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 		for {
 			// shallow clone opts to be used in the closure
 			// without affecting the outer opts.
-			newOpts := new(registryOptions)
-			*newOpts = *opts
+			newOpts := opts.clone()
 
 			newOpts.CheckRedirect = downloadDiscoveryRedirect(requestURL)
 
