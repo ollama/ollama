@@ -1222,65 +1222,61 @@ func TestDownloadCancellation(t *testing.T) {
 func TestUploadCancellation(t *testing.T) {
 	t.Parallel()
 	clientDir := t.TempDir()
-	blob, _ := createTestBlob(t, clientDir, 100*1024) // 100KB (smaller for faster test)
+	blob, _ := createTestBlob(t, clientDir, 1024)
 
-	var serverURL string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodHead:
-			http.NotFound(w, r)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-		case http.MethodPost:
-			w.Header().Set("Location", fmt.Sprintf("%s/v2/library/_/blobs/uploads/1", serverURL))
-			w.WriteHeader(http.StatusAccepted)
-
-		case http.MethodPatch:
-			// Read slowly so the cancellation has time to interrupt the body upload.
-			buf := make([]byte, 1024)
-			for {
-				_, err := r.Body.Read(buf)
-				if err != nil {
-					break
+		var canceledAt time.Time
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.Method {
+			case http.MethodHead:
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+			case http.MethodPost:
+				return &http.Response{
+					StatusCode: http.StatusAccepted,
+					Header:     http.Header{"Location": {"/upload"}},
+					Body:       http.NoBody,
+				}, nil
+			case http.MethodPatch:
+				defer r.Body.Close()
+				// Cancel with the rest of the PATCH body still in flight.
+				if _, err := io.CopyN(io.Discard, r.Body, 1); err != nil {
+					return nil, err
 				}
-				time.Sleep(5 * time.Millisecond)
+				canceledAt = time.Now()
+				cancel()
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-time.After(time.Second):
+					t.Error("PATCH did not observe cancellation")
+					return nil, context.DeadlineExceeded
+				}
+			default:
+				t.Errorf("unexpected request: %s", r.Method)
+				return nil, errors.New("unexpected request")
 			}
-			w.Header().Set("Docker-Upload-Location", r.URL.Path)
-			w.WriteHeader(http.StatusAccepted)
+		})}
 
-		case http.MethodPut:
-			w.WriteHeader(http.StatusCreated)
+		err := Upload(ctx, UploadOptions{
+			Blobs:   []Blob{blob},
+			BaseURL: "https://example.com",
+			SrcDir:  clientDir,
+			Client:  client,
+		})
+		if canceledAt.IsZero() {
+			t.Fatalf("Upload returned before the PATCH body was read: %v", err)
 		}
-	}))
-	defer func() {
-		server.CloseClientConnections()
-		server.Close()
-	}()
-	serverURL = server.URL
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		cancel()
-	}()
-
-	start := time.Now()
-	err := Upload(ctx, UploadOptions{
-		Blobs:   []Blob{blob},
-		BaseURL: server.URL,
-		SrcDir:  clientDir,
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Upload returned %v, want context.Canceled", err)
+		}
+		// Fake time only advances if the upload waits, e.g. for a retry.
+		if elapsed := time.Since(canceledAt); elapsed != 0 {
+			t.Errorf("Upload waited %v after cancellation", elapsed)
+		}
 	})
-	elapsed := time.Since(start)
-
-	if err == nil {
-		t.Fatal("Expected error from cancellation")
-	}
-
-	if elapsed > 500*time.Millisecond {
-		t.Errorf("Cancellation took %v, expected faster", elapsed)
-	}
-
-	t.Logf("Upload cancellation worked in %v", elapsed)
 }
 
 // ==================== Progress Tracking Tests ====================
