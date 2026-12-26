@@ -649,3 +649,58 @@ func TestConcatTensorData(t *testing.T) {
 		t.Fatalf("cross-boundary ReadAt = %v, %v", crossing, err)
 	}
 }
+
+func TestScalarTensorShapeEncodesAsJSONArray(t *testing.T) {
+	data := make([]byte, 4)
+	binary.LittleEndian.PutUint32(data, 0x3f800000)
+
+	td := NewTensorDataFromBytes("scalar", "F32", nil, data)
+	stBytes, err := io.ReadAll(td.SafetensorsReader())
+	if err != nil {
+		t.Fatalf("SafetensorsReader read failed: %v", err)
+	}
+	if int64(len(stBytes)) != td.SafetensorsSize() {
+		t.Fatalf("SafetensorsSize() = %d, want %d", td.SafetensorsSize(), len(stBytes))
+	}
+
+	var headerSize uint64
+	if err := binary.Read(bytes.NewReader(stBytes[:8]), binary.LittleEndian, &headerSize); err != nil {
+		t.Fatalf("read header size: %v", err)
+	}
+	headerStr := string(stBytes[8 : 8+headerSize])
+	if !strings.Contains(headerStr, `"shape":[]`) || strings.Contains(headerStr, `"shape":null`) {
+		t.Fatalf("unexpected header JSON: %s", headerStr)
+	}
+
+	stPath := filepath.Join(t.TempDir(), "scalar.safetensors")
+	if err := os.WriteFile(stPath, stBytes, 0o600); err != nil {
+		t.Fatalf("write temp safetensors: %v", err)
+	}
+	ext, err := OpenForExtraction(stPath)
+	if err != nil {
+		t.Fatalf("OpenForExtraction failed: %v", err)
+	}
+	ext.Close()
+
+	joined, err := ConcatTensorData("scalar_concat", "F32", []int32{}, []*TensorData{
+		NewTensorDataFromBytes("part", "F32", []int32{1}, data),
+	})
+	if err != nil {
+		t.Fatalf("ConcatTensorData failed: %v", err)
+	}
+	if joined.Shape == nil || len(joined.Shape) != 0 {
+		t.Fatalf("joined.Shape = %#v, want non-nil empty slice", joined.Shape)
+	}
+
+	packedBytes, err := io.ReadAll(BuildPackedSafetensorsReader([]*TensorData{joined}))
+	if err != nil {
+		t.Fatalf("BuildPackedSafetensorsReader read failed: %v", err)
+	}
+	if err := binary.Read(bytes.NewReader(packedBytes[:8]), binary.LittleEndian, &headerSize); err != nil {
+		t.Fatalf("read packed header size: %v", err)
+	}
+	packedHeaderStr := string(packedBytes[8 : 8+headerSize])
+	if !strings.Contains(packedHeaderStr, `"shape":[]`) || strings.Contains(packedHeaderStr, `"shape":null`) {
+		t.Fatalf("unexpected packed header JSON: %s", packedHeaderStr)
+	}
+}
