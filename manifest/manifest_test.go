@@ -1529,6 +1529,76 @@ func TestTensorLayers(t *testing.T) {
 	}
 }
 
+func corruptManifest(t *testing.T, name model.Name) {
+	t.Helper()
+	path, err := V2PathForName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRemoveNamedRemovesCorruptManifest(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	name := model.ParseName("example")
+	if err := WriteManifest(name, Layer{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	corruptManifest(t, name)
+
+	if _, err := RemoveNamed(name); err != nil {
+		t.Fatalf("RemoveNamed corrupt manifest error = %v", err)
+	}
+	path, err := V2PathForName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Fatalf("corrupt manifest path still exists: %v", err)
+	}
+}
+
+func TestRemoveNamedKeepsSharedBlobsWhenManifestIsCorrupt(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	shared := writeManifestBlobForTest(t, []byte("shared weights"))
+	configA := writeManifestBlobForTest(t, []byte("config a"))
+	configB := writeManifestBlobForTest(t, []byte("config b"))
+	dataA, err := json.Marshal(createManifestForTest(configA, shared, RunnerGGML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataB, err := json.Marshal(createManifestForTest(configB, shared, RunnerGGML))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nameA := model.ParseName("example-a")
+	nameB := model.ParseName("example-b")
+	if err := WriteManifestData(nameA, dataA); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteManifestData(nameB, dataB); err != nil {
+		t.Fatal(err)
+	}
+	corruptManifest(t, nameA)
+
+	if _, err := RemoveNamed(nameB); err == nil {
+		t.Fatal("RemoveNamed succeeded while another manifest is corrupt")
+	}
+
+	blob, err := BlobsPath(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(blob); err != nil {
+		t.Fatalf("shared blob removed while corrupt manifest exists: %v", err)
+	}
+}
+
 func TestReadConfig(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 

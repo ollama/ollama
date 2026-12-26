@@ -19,6 +19,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
+
+	"github.com/ollama/ollama/manifest"
 )
 
 var (
@@ -152,6 +154,9 @@ func download(ctx context.Context, opts DownloadOptions) error {
 		})
 	}
 	err := g.Wait()
+	if err == nil {
+		err = manifest.SyncDir(filepath.Clean(opts.DestDir))
+	}
 	elapsed := time.Since(start)
 	done := d.progress.completed.Load() - alreadyCompleted
 	mbps := float64(done) / 1e6 / max(0.001, elapsed.Seconds())
@@ -336,7 +341,12 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 		// Don't remove .tmp here — download() handles cleanup based on blob size
 		return existingSize + n, err
 	}
-	f.Close()
+	if err := f.Sync(); err != nil {
+		return existingSize + n, err
+	}
+	if err := f.Close(); err != nil {
+		return existingSize + n, err
+	}
 
 	if got := fmt.Sprintf("sha256:%x", h.Sum(nil)); got != blob.Digest {
 		os.Remove(tmp)
@@ -347,7 +357,10 @@ func (d *downloader) save(ctx context.Context, cancel context.CancelCauseFunc, b
 		os.Remove(tmp)
 		return totalWritten, fmt.Errorf("size mismatch")
 	}
-	return totalWritten, os.Rename(tmp, dest)
+	if err := os.Rename(tmp, dest); err != nil {
+		return totalWritten, err
+	}
+	return totalWritten, nil
 }
 
 // copy streams src to dst, cancelling the caller's request context when the

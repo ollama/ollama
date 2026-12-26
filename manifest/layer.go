@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -55,6 +56,9 @@ func NewLayer(r io.Reader, mediatype string) (Layer, error) {
 		return Layer{}, err
 	}
 
+	if err := temp.Sync(); err != nil {
+		return Layer{}, err
+	}
 	if err := temp.Close(); err != nil {
 		return Layer{}, err
 	}
@@ -69,6 +73,9 @@ func NewLayer(r io.Reader, mediatype string) (Layer, error) {
 	if _, err := os.Stat(blob); err != nil {
 		status = "creating new layer"
 		if err := os.Rename(temp.Name(), blob); err != nil {
+			return Layer{}, err
+		}
+		if err := SyncDir(filepath.Dir(blob)); err != nil {
 			return Layer{}, err
 		}
 		if err := os.Chmod(blob, 0o644); err != nil {
@@ -88,7 +95,7 @@ func NewLayer(r io.Reader, mediatype string) (Layer, error) {
 }
 
 func NewLayerFromFile(path, mediatype string) (Layer, error) {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return Layer{}, err
 	}
@@ -96,6 +103,10 @@ func NewLayerFromFile(path, mediatype string) (Layer, error) {
 	sha256sum := sha256.New()
 	n, err := io.Copy(sha256sum, f)
 	if err != nil {
+		f.Close()
+		return Layer{}, err
+	}
+	if err := f.Sync(); err != nil {
 		f.Close()
 		return Layer{}, err
 	}
@@ -113,6 +124,9 @@ func NewLayerFromFile(path, mediatype string) (Layer, error) {
 	if _, err := os.Stat(blob); err != nil {
 		status = "creating new layer"
 		if err := os.Rename(path, blob); err != nil {
+			return Layer{}, err
+		}
+		if err := SyncDir(filepath.Dir(blob)); err != nil {
 			return Layer{}, err
 		}
 		if err := os.Chmod(blob, 0o644); err != nil {
