@@ -37,6 +37,7 @@ type SessionState struct {
 	Model, Dir, Reviewer string
 	ReviewerPending      bool
 	ThinkingEffort       string
+	DefaultEffort        string // the level the model uses when none is chosen
 	Context              int
 	MultiModal           bool
 	Commands             Catalog

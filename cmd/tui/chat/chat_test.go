@@ -703,22 +703,30 @@ func TestReviewerSelectionRespectsLatestPermissions(t *testing.T) {
 
 func TestFooter(t *testing.T) {
 	for _, tc := range []struct {
-		state  SessionState
-		mode   agent.ApprovalMode
-		tokens int
-		want   string
+		state       SessionState
+		mode        agent.ApprovalMode
+		tokens      int
+		notice      string
+		left, right string
 	}{
-		{SessionState{Model: "qwen4"}, agent.ApprovalModeReview, 0, "ask   qwen4"},
-		{SessionState{Model: "deepseek:cloud", ThinkingEffort: "high", Reviewer: "r"}, agent.ApprovalModeAuto, 0, "auto   deepseek cloud high"},
-		{SessionState{Model: "qwen4", ReviewerPending: true}, agent.ApprovalModeAuto, 0, "auto   qwen4"},
-		{SessionState{Model: "qwen4"}, agent.ApprovalModeAuto, 0, "ask   qwen4"},
-		{SessionState{Model: "qwen4", Context: 1000}, agent.ApprovalModeFull, 750, "context 75% full   full   qwen4"},
+		{SessionState{Model: "qwen4"}, agent.ApprovalModeReview, 0, "", "ask", "qwen4"},
+		{SessionState{Model: "kimi:cloud", DefaultEffort: "max", Reviewer: "r"}, agent.ApprovalModeAuto, 0, "", "auto", "kimi cloud max"},
+		{SessionState{Model: "kimi:cloud", DefaultEffort: "max", ThinkingEffort: "low", Reviewer: "r"}, agent.ApprovalModeAuto, 0, "Stopping…", "auto   Stopping…", "kimi cloud low"},
+		{SessionState{Model: "qwen4", ReviewerPending: true}, agent.ApprovalModeAuto, 0, "", "auto", "qwen4"},
+		{SessionState{Model: "qwen4"}, agent.ApprovalModeAuto, 0, "", "ask", "qwen4"},
+		{SessionState{Model: "qwen4", Context: 1000}, agent.ApprovalModeFull, 750, "", "full", "context 75% full   qwen4"},
 	} {
 		tc.state.Permissions = &agent.ApprovalState{}
 		tc.state.Permissions.SetMode(tc.mode)
-		m := chatModel{state: State{SessionState: tc.state}, transcript: transcript{tokens: tc.tokens}}
-		if got := strings.TrimSpace(stripChatANSI(m.footer(80))); got != tc.want {
-			t.Errorf("footer = %q, want %q", got, tc.want)
+		m := chatModel{state: State{SessionState: tc.state}, transcript: transcript{tokens: tc.tokens}, notice: tc.notice}
+		got := stripChatANSI(m.footer(60))
+		if want := "  " + tc.left + strings.Repeat(" ", 58-ansi.StringWidth(tc.left+tc.right)) + tc.right; got != want {
+			t.Errorf("footer = %q, want %q", got, want)
+		}
+		for width := range 60 {
+			if got := m.footer(width); ansi.StringWidth(got) > max(width, 8) {
+				t.Errorf("wider than %d: %q", width, got)
+			}
 		}
 	}
 }

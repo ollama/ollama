@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -491,8 +492,8 @@ func (m *chatModel) header() block {
 	}}
 }
 
-// footer sits under the prompt: how much Ollama may do on its own, and the model
-// at the edge, where it stays put. A notice goes to their left.
+// footer sits under the prompt: how much Ollama may do on its own, with any
+// notice, and the model at the other edge.
 func (m *chatModel) footer(width int) string {
 	s := m.state
 	name, cloud := strings.CutSuffix(tui.TerminalText(s.Model), ":cloud")
@@ -502,12 +503,12 @@ func (m *chatModel) footer(width int) string {
 	if cloud {
 		name += " cloud"
 	}
-	effort := s.ThinkingEffort
-	if m.pendingEffort != "" {
-		effort = m.pendingEffort
+	effort := cmp.Or(m.pendingEffort, s.ThinkingEffort)
+	if effort == "" || effort == "auto" {
+		effort = s.DefaultEffort
 	}
 	switch effort {
-	case "", "auto":
+	case "":
 	case "true", "on":
 		name += " thinking on"
 	case "false", "off":
@@ -515,7 +516,13 @@ func (m *chatModel) footer(width int) string {
 	default:
 		name += " " + effort
 	}
-	line := gray.Render(name)
+	right := gray.Render(name)
+	if s.Context > 0 {
+		if percent := 100 * m.transcript.tokens / s.Context; percent >= 70 {
+			right = gray.Render(fmt.Sprintf("context %d%% full", percent)) + "   " + right
+		}
+	}
+	var left []string
 	if s.Permissions != nil {
 		mode := s.Permissions.EffectiveMode(s.Reviewer != "").String()
 		if s.ReviewerPending && s.Permissions.Mode() == agent.ApprovalModeAuto {
@@ -525,18 +532,15 @@ func (m *chatModel) footer(width int) string {
 		if mode == "full" {
 			style = bad
 		}
-		line = style.Render(mode) + "   " + line
-	}
-	if s.Context > 0 {
-		if percent := 100 * m.transcript.tokens / s.Context; percent >= 70 {
-			line = gray.Render(fmt.Sprintf("context %d%% full", percent)) + "   " + line
-		}
+		left = append(left, style.Render(mode))
 	}
 	if m.notice != "" {
-		notice := gray.Render(tui.TerminalText(m.notice))
-		if line = notice + "   " + line; lipgloss.Width(line) > width {
-			line = notice
-		}
+		left = append(left, gray.Render(tui.TerminalText(m.notice)))
 	}
-	return bottom(line, width)
+	line := strings.Repeat(" ", gutter) + strings.Join(left, "   ")
+	if room := width - lipgloss.Width(line) - 3; m.notice == "" || lipgloss.Width(right) <= room {
+		right = ansi.Truncate(right, max(0, room), "…")
+		return line + bottom(right, width-lipgloss.Width(line))
+	}
+	return ansi.Truncate(line, width, "…") // The notice needs the room.
 }

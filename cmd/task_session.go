@@ -508,6 +508,9 @@ func (t *taskSession) state() chatui.SessionState {
 	if t.opts.Think != nil {
 		s.ThinkingEffort = fmt.Sprint(t.opts.Think.Value)
 	}
+	if controls := t.opts.ThinkingControls; controls != nil {
+		s.DefaultEffort, _ = controls.Default.(string)
+	}
 	if t.enabled() {
 		s.Permissions = &t.approvals
 		s.Reviewer = t.reviewer()
