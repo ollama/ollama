@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"runtime"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
@@ -2567,6 +2568,13 @@ func Serve(ln net.Listener) error {
 		}
 	}
 
+
+ // Prevent Windows from sleeping while the server is running
+ var prevState uint32
+ if runtime.GOOS == "windows" {
+ 	prevState, _ = preventWindowsSleep()
+ }
+
 	s := &Server{addr: ln.Addr()}
 	s.modelCaches = newModelCaches(s.getLocalShowModelInfo)
 	if err := s.initRequestLogging(); err != nil {
@@ -2655,6 +2663,11 @@ func Serve(ln net.Listener) error {
 		return err
 	}
 	<-ctx.Done()
+
+ // Restore Windows sleep state on exit
+ if runtime.GOOS == "windows" {
+ 	restoreWindowsSleep(prevState)
+ }
 	return nil
 }
 
