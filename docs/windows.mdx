@@ -68,7 +68,7 @@ the explorer window by hitting `<Ctrl>+R` and type in:
   - _server.log_ contains the most recent server logs
   - _upgrade.log_ contains log output for upgrades
 - `explorer %LOCALAPPDATA%\Programs\Ollama` contains the binaries (The installer adds this to your user PATH)
-- `explorer %HOMEPATH%\.ollama` contains models and configuration
+- `explorer "%USERPROFILE%\.ollama"` opens the configuration directory. By default, models are in its `models` subdirectory. If set, `OLLAMA_MODELS` points to the models directory instead.
 - `explorer %TEMP%` contains temporary executable files in one or more `ollama*` directories
 
 ## Uninstall
