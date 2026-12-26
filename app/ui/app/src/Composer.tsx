@@ -18,6 +18,7 @@ import {
   ModelMenu,
 } from "./Pickers";
 import { Picture } from "./Picture";
+import { Greeting, Hello } from "./Start";
 import {
   agentMode,
   blank,
@@ -60,16 +61,14 @@ export function Composer({
   ref,
   scroller,
   centered,
-  intro,
   outro,
   onSend,
 }: {
   ref: Ref<HTMLFormElement>;
   scroller: RefObject<HTMLDivElement | null>;
-  // centered puts the box in the middle of the chat, with intro above it
-  // and outro under it, until something's said.
+  // centered puts the box in the middle of the chat, with outro under it,
+  // until something's said.
   centered?: boolean;
-  intro?: ReactNode;
   outro?: ReactNode;
   onSend(): void;
 }) {
@@ -94,6 +93,7 @@ export function Composer({
   }, [chat]);
   const canAdd = useStore((s) => s.app?.host.files);
   const works = useStore(agentMode);
+  const incognito = !!open?.chat.incognito;
   const box = useRef<HTMLTextAreaElement>(null);
   const commands = useRef<Handle>(null);
   const [cursor, setCursor] = useState(0);
@@ -241,9 +241,8 @@ export function Composer({
           submit();
         }}
         data-beside
-        className={`beside pointer-events-none absolute inset-x-0 z-[5] flex flex-col items-center pb-2 [--inset:24px] transition-[bottom] duration-300 ease-card *:pointer-events-auto ${centered ? "bottom-[calc(50%-120px)]" : "bottom-0"}`}
+        className={`beside pointer-events-none absolute inset-x-0 z-[5] flex flex-col items-center pb-2 [--inset:24px] transition-[bottom] duration-300 ease-card *:pointer-events-auto ${centered ? "bottom-[calc(50%-60px)]" : "bottom-0"}`}
       >
-        {intro}
         <WaitingPill scroller={scroller} />
         {!!open?.queued?.length && (
           <Waiting chat={open.chat.id} queued={open.queued} />
@@ -260,7 +259,13 @@ export function Composer({
           data-fills
           className={`raised relative flex w-full max-w-[712px] cursor-text flex-col rounded-[28px] p-[10px] ${canAdd ? "" : "pl-5"}`}
         >
-          {!busy && !open?.chat.incognito && <Newer />}
+          {centered && incognito ? (
+            <Hello text={text} says={<Greeting incognito />} incognito />
+          ) : centered ? (
+            <Hello text={text} says={<Newer or={<Greeting />} />} />
+          ) : (
+            !busy && !incognito && <Newer />
+          )}
           {(text.startsWith("/") || word(text, cursor)) && (
             <Commands
               ref={commands}
@@ -475,8 +480,9 @@ const looked = new Map<string, boolean>();
 
 // Newer floats over the message box while ollama.com has a newer version of the
 // model in use, as the Ollama app always said, and downloads it in the chat.
-// It waits for a reply to finish.
-function Newer() {
+// It waits for a reply to finish. In a new chat it's said in place of the
+// greeting, or.
+function Newer({ or }: { or?: ReactNode }) {
   const model = useStore((s) => s.app?.prefs.model ?? "");
   const [newer, setNewer] = useState(false);
 
@@ -495,14 +501,16 @@ function Newer() {
     };
   }, [model]);
 
-  if (!newer) return null;
+  if (!newer) return or;
   const close = () => {
     looked.set(model, false);
     setNewer(false);
     focusComposer();
   };
   return (
-    <div className="absolute bottom-[calc(100%+8px)] left-1/2 flex max-w-full -translate-x-1/2 animate-rise cursor-default items-center gap-2 float rounded-full py-1 pr-1.5 pl-3 text-[12.5px] whitespace-nowrap text-text2">
+    <div
+      className={`flex items-center gap-2 whitespace-nowrap ${or ? "h-7 text-[15px] text-ink" : "absolute bottom-[calc(100%+8px)] left-1/2 max-w-full -translate-x-1/2 animate-rise cursor-default float rounded-full py-1 pr-1.5 pl-3 text-[12.5px] text-text2"}`}
+    >
       <span className="truncate">A newer {modelName(model)} is available</span>
       <button
         type="button"

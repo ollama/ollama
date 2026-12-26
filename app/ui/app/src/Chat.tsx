@@ -10,9 +10,8 @@ import { Thread } from "./Blocks";
 import { Composer } from "./Composer";
 import { computer } from "./bridge";
 import { changed, glide, glideDown, held, lift, lowest, still } from "./motion";
-import { Hello } from "./Start";
 import { blank, landed, useStore } from "./store";
-import { Icon, Veils } from "./ui";
+import { Veils } from "./ui";
 
 // Chat is the chat column: the chat scrolls under the llama and the
 // message box, which floats over its foot.
@@ -267,7 +266,6 @@ export function Chat() {
         ref={composer}
         scroller={scroller}
         centered={quiet}
-        intro={quiet && (incognito ? <IncognitoIntro /> : <Hello />)}
         outro={quiet && incognito && <IncognitoNote />}
         onSend={() => {
           follow.current.on = follow.current.sent = true;
@@ -278,18 +276,9 @@ export function Chat() {
   );
 }
 
-function IncognitoIntro() {
-  return (
-    <div className="mb-6 flex animate-fade items-center gap-2.5 text-ink">
-      <Icon name="ghost" size={22} />
-      <h1 className="m-0 text-[26px] font-semibold">You're incognito</h1>
-    </div>
-  );
-}
-
 function IncognitoNote() {
   return (
-    <p className="m-0 mt-5 max-w-[360px] animate-fade text-center text-[13px] leading-[1.5] text-muted">
+    <p className="absolute top-full m-0 mt-3 w-[calc(100%-2*var(--inset))] max-w-[712px] animate-fade px-[18px] text-[13px] leading-[1.5] text-muted">
       Incognito chats aren't saved on this {computer} or listed with the others.
       They're gone when you leave or quit.
     </p>
