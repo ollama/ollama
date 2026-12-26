@@ -915,6 +915,9 @@ func FromCompleteRequest(r CompletionRequest) (api.GenerateRequest, error) {
 	options := make(map[string]any)
 
 	switch stop := r.Stop.(type) {
+	case nil:
+	case []string:
+		options["stop"] = stop
 	case string:
 		options["stop"] = []string{stop}
 	case []any:
@@ -927,6 +930,8 @@ func FromCompleteRequest(r CompletionRequest) (api.GenerateRequest, error) {
 			}
 		}
 		options["stop"] = stops
+	default:
+		return api.GenerateRequest{}, fmt.Errorf("invalid type for 'stop' field: %T", stop)
 	}
 
 	if r.MaxTokens != nil {
