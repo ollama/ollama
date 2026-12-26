@@ -119,7 +119,7 @@ func TestStatusLine(t *testing.T) {
 	see := func(when, line string) {
 		t.Helper()
 		view := ansi.Strip(m.View())
-		if !strings.Contains(view, "\n  "+line+"\n") {
+		if line == "" && strings.Contains(view, "tokens") || !strings.Contains(view, "\n  "+line) {
 			t.Fatalf("%s: want %q:\n%s", when, line, view)
 		}
 		if at := m.transcript.sent + strings.Count(view, "\n"); at < prompt {
@@ -128,25 +128,25 @@ func TestStatusLine(t *testing.T) {
 			prompt = at
 		}
 	}
-	see("before a reply", "5s   Thinking")
+	see("before a reply", "Thinking 5s")
 	m.transcript.tally.shown = 1200
 	for _, id := range []string{"a", "b", "c", "d"} {
 		args := map[string]any{"command": "go test ./" + id}
 		emit(&agent.ToolStarted{ToolCallID: id, ToolName: "bash", Args: args})
-		see("a quick command", "5s   1,200 tokens   Thinking")
+		see("a quick command", "Thinking 5s   1,200 tokens")
 		emit(&agent.ToolFinished{ToolCallID: id, ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: args})
 	}
 	emit(&agent.ToolStarted{ToolName: "bash", Args: map[string]any{"command": "make"}})
 	m.transcript.live.running.started = time.Now().Add(-time.Second)
 	m.Update(turnTick{m.turn, m.turn.started.Add(5 * time.Second)})
-	see("a long command", "5s   1,200 tokens")
+	see("a long command", "")
 	emit(&agent.ToolFinished{ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: map[string]any{"command": "make"}})
 	m.Update(api.ChatRequest{})
-	see("after it", "5s   1,200 tokens   Thinking")
+	see("after it", "Thinking 5s   1,200 tokens")
 	emit(&agent.MessageDelta{Content: "Hello"})
-	see("words", "5s   1,200 tokens")
+	see("words", "")
 	m.transcript.live.heard = time.Now().Add(-2 * time.Second)
-	see("a pause", "5s   1,200 tokens   Thinking")
+	see("a pause", "Thinking 5s   1,200 tokens")
 }
 
 func TestCountOnlyGrows(t *testing.T) {

@@ -86,7 +86,7 @@ func (m *chatModel) liveViewport(boxHeight int) (int, []string) {
 	l := m.layout
 	available := l.contentRows(boxHeight + 1)
 	controls := m.queuedRows(l.width)
-	if l.height < 16 {
+	if l.height < 16 && m.statusLine(l.width) != "" {
 		controls = append(append(hang([]string{m.statusLine(l.width - gutter)}), ""), controls...)
 	}
 	controls = controls[max(0, len(controls)-available):]

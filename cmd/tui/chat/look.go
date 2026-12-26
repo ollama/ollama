@@ -404,26 +404,26 @@ func keys(width int, pairs ...string) string {
 	return bottom(gray.Render(strings.Join(out, "   ")), width)
 }
 
-// statusLine is how long the prompt has been running, how much the model has
-// written, and what it's doing when nothing else on screen shows that.
+// statusLine says what's going on while there's no output, and nothing otherwise.
 func (m *chatModel) statusLine(width int) string {
-	live, facts := &m.transcript.live, []string{tookText(m.turn.elapsed)}
-	if tokens := m.transcript.tally.shown; tokens > 0 {
-		facts = append(facts, countOf(tokens, "token"))
-	}
+	live, status := &m.transcript.live, "Thinking"
 	switch {
 	case m.turn.ctx.Err() != nil:
-		facts = append(facts, "Stopping")
+		return gray.Render("Stopping")
 	case m.asking != nil:
-		facts = append(facts, "Waiting to ask you something")
+		return gray.Render("Waiting to ask you something")
 	case strings.HasPrefix(live.status, "Retrying"):
-		facts = append(facts, strings.TrimSuffix(live.status, "…"))
+		return gray.Render(strings.TrimSuffix(live.status, "…"))
 	case strings.HasPrefix(live.status, "Compacting"):
-		facts = append(facts, "Compacting")
-	case live.thinks():
-		facts = append(facts, "Thinking")
+		status = "Compacting"
+	case !live.silent():
+		return ""
 	}
-	return gray.Render(ansi.Truncate(strings.Join(facts, "   "), width, "…"))
+	status += " " + tookText(m.turn.elapsed)
+	if tokens := m.transcript.tally.shown; tokens > 0 {
+		status += "   " + countOf(tokens, "token")
+	}
+	return gray.Render(ansi.Truncate(status, width, "…"))
 }
 
 // header opens a conversation with where Ollama will be working.
