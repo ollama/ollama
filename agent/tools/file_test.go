@@ -766,20 +766,45 @@ func TestReadAllowsAbsolutePathWithInnerDotDot(t *testing.T) {
 	}
 }
 
-func TestReadRejectsAbsoluteDirectory(t *testing.T) {
+func TestReadDirectory(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
-		t.Fatal(err)
+	for name, content := range map[string]string{
+		".gitignore": "*.log\nbuild/\n", "build/result": "", "private.pem": "", "id_rsa.pub": "", ".env": "",
+		"README.md": "not shown", "src/.gitignore": "local.go\n", "src/local.go": "", "src/debug.log": "",
+		"src/app.go": "", "src/pkg/run.go": "", "src/config.json": "",
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-
-	_, err := (&Read{}).Execute(context.Background(), agent.ToolContext{WorkingDir: dir}, map[string]any{
-		"path": filepath.Join(dir, "sub"),
-	})
-	if err == nil {
-		t.Fatal("expected absolute directory to fail")
+	_ = os.Symlink(t.TempDir(), filepath.Join(dir, "external"))
+	read := &Read{}
+	tc := agent.ToolContext{WorkingDir: dir}
+	for _, tt := range []struct{ path, want string }{
+		{".", "README.md\nsrc/\n"}, {dir, "README.md\nsrc/\n"},
+		{"src/", "app.go\nconfig.json\npkg/\n"}, {filepath.Join(dir, "src"), "app.go\nconfig.json\npkg/\n"},
+	} {
+		args := map[string]any{"path": tt.path}
+		if read.RequiresApproval(args, dir) {
+			t.Errorf("prompt for %q", tt.path)
+		}
+		got, err := read.Execute(t.Context(), tc, args)
+		if err != nil || got.Content != tt.want {
+			t.Errorf("read %q = %q, %v", tt.path, got.Content, err)
+		}
 	}
-	if !strings.Contains(err.Error(), "is a directory") {
-		t.Fatalf("err = %v", err)
+	got, err := read.Execute(t.Context(), tc, map[string]any{"path": "src", "start": 2, "end": 2})
+	if err != nil || got.Content != "config.json\n" {
+		t.Fatalf("directory range = %q, %v", got.Content, err)
+	}
+	for _, path := range []string{"build", "external", ".."} {
+		if _, err := read.Execute(t.Context(), tc, map[string]any{"path": path}); err == nil {
+			t.Errorf("listed %q", path)
+		}
 	}
 }
 

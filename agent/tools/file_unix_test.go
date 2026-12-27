@@ -21,9 +21,14 @@ func TestOpenRegularFileRejectsFIFO(t *testing.T) {
 		t.Skipf("mkfifo unavailable: %v", err)
 	}
 
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
 	done := make(chan error, 1)
 	go func() {
-		file, _, err := openRegularFile(dir, "pipe", false)
+		file, _, err := openRegularFile(root, "pipe", "pipe")
 		if file != nil {
 			file.Close()
 		}
@@ -150,5 +155,60 @@ func TestFileToolsPreservePathWhitespace(t *testing.T) {
 				t.Fatalf("%q = %q, %v, want %q", path, data, err, want)
 			}
 		}
+	}
+}
+
+func TestWriteFileModes(t *testing.T) {
+	old := syscall.Umask(0o022)
+	defer syscall.Umask(old)
+	tc := agent.ToolContext{WorkingDir: t.TempDir()}
+	write := func(name string, want os.FileMode) {
+		t.Helper()
+		if _, err := (&Write{}).Execute(t.Context(), tc, map[string]any{"path": name, "content": "example"}); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(filepath.Join(tc.WorkingDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("mode for %s = %#o, want %#o", name, got, want)
+		}
+	}
+	write("code.go", 0o644)
+	write(".env.local", 0o600)
+	write("secrets.json", 0o600)
+	write("secrets/config.json", 0o600)
+	write("config/app.env", 0o600)
+	write("tls/private.key", 0o600)
+	write(".ssh/config", 0o600)
+	syscall.Umask(0o077)
+	write("private.go", 0o600)
+	if err := os.Chmod(filepath.Join(tc.WorkingDir, "code.go"), 0o751); err != nil {
+		t.Fatal(err)
+	}
+	write("code.go", 0o751)
+}
+
+func TestWriteReplacesWriteOnlyFile(t *testing.T) {
+	tc := agent.ToolContext{WorkingDir: t.TempDir()}
+	path := filepath.Join(tc.WorkingDir, "note")
+	if err := os.WriteFile(path, []byte("old"), 0o200); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(path); err == nil {
+		t.Skip("process can read write-only files")
+	} else if !os.IsPermission(err) {
+		t.Fatal(err)
+	}
+	result, err := (&Write{}).Execute(t.Context(), tc, map[string]any{"path": "note", "content": "new"})
+	if err != nil || result.Content != "Wrote 3 bytes to note" {
+		t.Fatalf("write = %q, %v", result.Content, err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "new" {
+		t.Fatalf("content = %q, %v", data, err)
 	}
 }
