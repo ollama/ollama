@@ -83,7 +83,7 @@ func (m confirmModel) View() string {
 		noBtn = confirmActiveStyle.Render(" " + noLabel + " ")
 	}
 
-	s := selectorTitleStyle.Render(m.prompt) + "\n\n"
+	s := selectorTitleStyle.Width(m.width).Render(m.prompt) + "\n\n"
 	s += "  " + yesBtn + "  " + noBtn + "\n\n"
 	s += selectorHelpStyle.Render("←/→ navigate • enter confirm • esc cancel")
 
