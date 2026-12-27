@@ -110,8 +110,8 @@ func TestThinkingClose(t *testing.T) {
 		{parser: "laguna", think: think(true), want: thinkTag},
 		{parser: "laguna"},
 		{parser: "ministral", think: think(true)},
-		{parser: "glimmer", want: []string{"<|start|>assistant to=user<|message|>", "<|start|>assistant<|message|>"}},
-		{parser: "glimmer", think: think(false)},
+		{parser: "glimmer", want: []string{" to=user<|message|>", "<|start|>assistant<|message|>"}},
+		{parser: "glimmer", think: think(false), want: []string{" to=user<|message|>", "<|start|>assistant<|message|>"}},
 		{parser: "harmony", want: []string{
 			"<|end|><|start|>assistant<|channel|>final<|message|>",
 			"<|end|><|start|>assistant<|channel|>final <|constrain|>json<|message|>",

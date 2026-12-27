@@ -1501,3 +1501,71 @@ func TestParseGemma4ToolCall_RawQuotedStructuralString(t *testing.T) {
 		t.Fatalf("tool call mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
+	parser := &Gemma4Parser{hasThinkingSupport: true}
+	parser.Init(nil, nil, &api.ThinkValue{Value: false})
+
+	input := `<|tool_call>call:request_user_input{questions:[{header:<|"|>Scope<|"|>,id:<|"|>scope<|"|>,options:[{label:<|"|>All<|"|>,description:<|"|>Every item<|"|>},{label:<|"|>Some<|"|>,description:<|"|>A subset<|"|>}],question:<|"|>Which items [A or B]?<|"|>]}<tool_call|>`
+	content, _, toolCalls, err := parser.Add(input, true)
+	if err != nil {
+		t.Fatalf("Add() error = %v", err)
+	}
+	if content != "" {
+		t.Errorf("content = %q, want empty", content)
+	}
+
+	want := []api.ToolCall{{
+		Function: api.ToolCallFunction{
+			Name: "request_user_input",
+			Arguments: testArgs(map[string]any{
+				"questions": []any{map[string]any{
+					"header": "Scope",
+					"id":     "scope",
+					"options": []any{
+						map[string]any{"label": "All", "description": "Every item"},
+						map[string]any{"label": "Some", "description": "A subset"},
+					},
+					"question": "Which items [A or B]?",
+				}},
+			}),
+		},
+	}}
+	if diff := cmp.Diff(want, toolCalls, argsComparer); diff != "" {
+		t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
+	const args = `{questions:[{id:"source",options:[{label:Metrics (e.g., CPU, memory),description:"Metrics"},{label:Docs (e.g., guides)"}]]}`
+
+	tests := []struct {
+		name   string
+		chunks []string
+	}{
+		{name: "closed_call", chunks: []string{"Let me ask.<|tool_call>call:request_user_input" + args + "<tool_call|>"}},
+		{name: "unclosed_call_at_done", chunks: []string{"<|tool_call>call:request_user_input" + args}},
+		{name: "streamed_call", chunks: []string{"<|tool_call>call:request_user_input{questions:[", args[len("{questions:["):], "<tool_call|>"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := &Gemma4Parser{hasThinkingSupport: true}
+			parser.Init(nil, nil, &api.ThinkValue{Value: false})
+
+			var err error
+			for i, chunk := range tt.chunks {
+				_, _, _, err = parser.Add(chunk, i == len(tt.chunks)-1)
+				if err != nil {
+					break
+				}
+			}
+			if err == nil {
+				t.Fatal("Add() error = nil, want an invalid tool call error")
+			}
+			if !strings.Contains(err.Error(), `invalid arguments in call to tool "request_user_input"`) {
+				t.Errorf("error = %q, want it to name the tool", err)
+			}
+		})
+	}
+}

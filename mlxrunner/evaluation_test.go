@@ -166,6 +166,54 @@ func (m *cachedRowTestModel) Forward(b *batch.Batch, layers []cache.Layer) (*mlx
 	return conv.Add(delta), nil
 }
 
+type alignedScoreTestModel struct{ cachedRowTestModel }
+
+func (*alignedScoreTestModel) AlignPrefillToSnapshots() {}
+
+func (m *alignedScoreTestModel) Forward(b *batch.Batch, layers []cache.Layer) (*mlx.Array, *mlx.Array) {
+	hidden, _ := m.cachedRowTestModel.Forward(b, layers)
+	return mlx.AddScalar(hidden, float32(b.InputIDs.Dim(1))), nil
+}
+
+func TestScoreUsesExistingAlignedPrefillPlan(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		m := &alignedScoreTestModel{}
+		r := newScoreTestRunner(m)
+		defer func() { r.scoreCache.close() }()
+		chunk := prefillChunkSize()
+		original := slices.Repeat([]int32{2}, chunk+5)
+		edited := slices.Clone(original)
+		edited[chunk] = 9
+		for _, tc := range []struct {
+			tokens []int32
+			cached int
+		}{
+			{original, 0},
+			{original, chunk + 1},
+			{edited, chunk},
+		} {
+			input := &model.PreparedRequest{Tokens: tc.tokens}
+			cold := newScoreTestRunner(&alignedScoreTestModel{})
+			want, _, err := cold.scoreHiddenRow(context.Background(), input, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := want.Floats()
+			cold.scoreCache.close()
+			got, reused, err := r.scoreHiddenRow(context.Background(), input, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reused != tc.cached {
+				t.Fatalf("reused %d tokens, want %d", reused, tc.cached)
+			}
+			if !slices.Equal(got.Floats(), values) {
+				t.Fatal("cached and cold hidden rows differ")
+			}
+		}
+	})
+}
+
 func TestCachedForwardBatchesAndRestores(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		m := &cachedRowTestModel{}
@@ -189,12 +237,14 @@ func TestCachedForwardBatchesAndRestores(t *testing.T) {
 			cached := make([]int, 2)
 			for id, tokens := range prompts {
 				done[id] = make(chan error, 1)
+				var state *evaluationState
 				req := &evaluationRequest{ctx: context.Background(), done: done[id], open: func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
 					p := r.openEvaluation(slot, &model.PreparedRequest{Tokens: tokens, ScorePrefix: 2 - id}, nil, func(h *mlx.Array) error { got[id] = h.Floats(); return nil })
-					cached[id] = p.position
+					state = p
 					return p, nil
 				}}
 				s.admitEvaluation(req, s.selectSlot(req))
+				cached[id] = state.position
 			}
 			for s.slots[0].busy() || s.slots[1].busy() {
 				s.step()
@@ -262,9 +312,11 @@ func TestCachedForwardChunkBoundaries(t *testing.T) {
 
 func TestCachedEvaluationReusesBusyPeer(t *testing.T) {
 	ctx := t.Context()
+	root := t.TempDir()
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		m := &cachedRowTestModel{}
-		r := &Runner{Model: m, parallel: 2}
+		r := &Runner{Model: m, parallel: 2, checkpoints: testRunnerCheckpoints(root)}
+		defer r.checkpoints.close()
 		s := &batchScheduler{r: r, slots: make([]*batchSlot, 2)}
 		defer func() {
 			for _, slot := range s.slots {
@@ -289,11 +341,20 @@ func TestCachedEvaluationReusesBusyPeer(t *testing.T) {
 		if err := <-warm.done; err != nil {
 			t.Fatal(err)
 		}
+		if err := r.flushCheckpoints(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if d := r.checkpoints.open(s.slots[0].scoreCache); d == nil || len(d.saved) == 0 {
+			t.Fatal("warm prefix was not saved to disk")
+		}
 		// Slot zero is occupied by another request before the fork arrives.
 		next := open(append(slices.Clone(prefix), 30))
 		s.admitEvaluation(next, s.selectSlot(next))
 		fork := open(append(slices.Clone(prefix), 20))
 		s.admitEvaluation(fork, s.selectSlot(fork))
+		if s.slots[1].evaluation.state.restore != nil {
+			t.Fatal("resident peer prefix was replaced by a disk restore")
+		}
 		if got := s.slots[1].evaluation.state.position; got != len(prefix) {
 			t.Fatalf("busy-peer cached tokens %d, want %d", got, len(prefix))
 		}

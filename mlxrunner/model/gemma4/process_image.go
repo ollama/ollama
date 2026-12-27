@@ -69,6 +69,9 @@ func dynamicVisionTargetSize(height, width int, cfg *VisionConfig) (int32, int32
 	compactTower := cfg.ModelType == "gemma4_vision" && cfg.HiddenSize == 768 && cfg.NumHiddenLayers == 16
 	var targetH, targetW int32
 	for _, budget := range visionSoftTokenBudgets {
+		if budget < cfg.minSoftTokens {
+			continue
+		}
 		var err error
 		targetH, targetW, err = visionTargetSize(height, width, patch, pool, budget)
 		if err != nil {

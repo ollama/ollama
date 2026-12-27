@@ -23,6 +23,7 @@ func TestDetectSafetensorsCapabilities(t *testing.T) {
 		{name: "qwen3.5 always thinks", configJSON: `{"architectures":["Qwen3_5MoeForConditionalGeneration"],"model_type":"qwen3_5_moe"}`, want: modelCapabilities{thinking: true}},
 		{name: "qwen3-next always thinks", configJSON: `{"architectures":["Qwen3NextForCausalLM"]}`, want: modelCapabilities{thinking: true}},
 		{name: "qwen4 always thinks", configJSON: `{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp"}`, want: modelCapabilities{thinking: true}},
+		{name: "qwen4 moe always thinks", configJSON: `{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}`, want: modelCapabilities{thinking: true}},
 		{name: "vision config", configJSON: `{"architectures":["Gemma4ForConditionalGeneration"],"vision_config":{}}`, want: modelCapabilities{vision: true}},
 		{name: "flat vision flag", configJSON: `{"architectures":["MuseGlimmerForConditionalGeneration"],"has_vision":true}`, want: modelCapabilities{vision: true}},
 		{name: "audio config", configJSON: `{"architectures":["Qwen3OmniForConditionalGeneration"],"audio_config":{}}`, want: modelCapabilities{audio: true}},
@@ -42,6 +43,20 @@ func TestDetectSafetensorsCapabilities(t *testing.T) {
 	}
 }
 
+func TestMolmo3Metadata(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"architectures":["Molmo3ForConditionalGeneration"],"model_type":"molmo3","vision_config":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := inferConfigForTest(t, dir, "", "")
+	if got.Parser != "" || got.Renderer != "molmo3" {
+		t.Fatalf("parser/renderer = %q/%q, want empty/molmo3", got.Parser, got.Renderer)
+	}
+	if want := []string{"completion", "vision"}; !slices.Equal(got.Capabilities, want) {
+		t.Fatalf("capabilities = %v, want %v", got.Capabilities, want)
+	}
+}
+
 func TestInferSafetensorsConfigAppliesOverrides(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"architectures":["Qwen3ForCausalLM"]}`), 0o644); err != nil {
@@ -57,6 +72,29 @@ func TestInferSafetensorsConfigAppliesOverrides(t *testing.T) {
 	}
 	if want := []string{"completion", "tools"}; !slices.Equal(config.Capabilities, want) {
 		t.Fatalf("capabilities = %v, want %v", config.Capabilities, want)
+	}
+}
+
+func TestGemma4RendererFromTemplate(t *testing.T) {
+	for _, tc := range []struct{ template, override, want string }{
+		{"nemotron", "", "gemma4-nemotron"},
+		{"nemotron", "gemma4-small", "gemma4-small"},
+		{"e2b", "", "gemma4"},
+		{"31b", "", "gemma4"},
+	} {
+		dir := t.TempDir()
+		writeConfigJSON(t, dir, `{"architectures":["Gemma4ForConditionalGeneration"],"model_type":"gemma4"}`)
+		data, err := os.ReadFile("../model/renderers/testdata/gemma4_" + tc.template + "_chat_template.jinja2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "chat_template.jinja"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := inferConfigForTest(t, dir, "", tc.override)
+		if got.Renderer != tc.want || got.Parser != "gemma4" {
+			t.Errorf("%s (override %q): got %s/%s, want %s/gemma4", tc.template, tc.override, got.Renderer, got.Parser, tc.want)
+		}
 	}
 }
 
@@ -210,6 +248,12 @@ func TestInferSafetensorsConfigFamilies(t *testing.T) {
 			wantRenderer: "qwen3.8",
 		},
 		{
+			name:         "qwen4 moe",
+			config:       `{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}`,
+			wantParser:   "qwen4",
+			wantRenderer: "qwen4",
+		},
+		{
 			name:         "gemma4 vision and audio",
 			config:       `{"architectures":["Gemma4ForConditionalGeneration"],"vision_config":{},"audio_config":{}}`,
 			wantParser:   "gemma4",
@@ -221,6 +265,15 @@ func TestInferSafetensorsConfigFamilies(t *testing.T) {
 			config:       `{"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","has_vision":true}`,
 			wantParser:   "glimmer",
 			wantRenderer: "glimmer",
+			wantCaps:     []string{"completion", "vision", "tools", "thinking"},
+		},
+		{
+			name:         "glimmer 1.5 standalone template",
+			config:       `{"architectures":["MuseGlimmerForConditionalGeneration"],"vision_config":{}}`,
+			chatTemplate: `{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}`,
+			standalone:   true,
+			wantParser:   "glimmer",
+			wantRenderer: "glimmer-1.5",
 			wantCaps:     []string{"completion", "vision", "tools", "thinking"},
 		},
 		{
@@ -305,7 +358,8 @@ func TestInferSafetensorsConfigFamilies(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(tt.config), 0o600); err != nil {
+			configData := []byte(tt.config)
+			if err := os.WriteFile(filepath.Join(dir, "config.json"), configData, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if tt.decisionSidecar {
@@ -348,6 +402,7 @@ func TestInferSafetensorsCapabilitiesFromParser(t *testing.T) {
 		{parser: "poolside-v1", want: []string{"completion", "tools", "thinking"}},
 		{parser: "functiongemma", want: []string{"completion", "tools"}},
 		{parser: "glimmer", want: []string{"completion", "tools", "thinking"}},
+		{parser: "deepseek-v41", want: []string{"completion", "tools", "thinking"}},
 	} {
 		t.Run(tt.parser, func(t *testing.T) {
 			dir := t.TempDir()

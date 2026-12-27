@@ -10,6 +10,26 @@ pre, code, .font-mono {
     height: 44px;
 }
 
+/* Separate the native API links while keeping the group heading available to screen readers. */
+:is(#sidebar, #mobile-nav) div:has(> .sidebar-group-header + .sidebar-group > li > a[href="/api/chat"]) {
+    margin-block-start: 0.75rem;
+}
+
+.sidebar-group-header:has(+ .sidebar-group > li > a[href="/api/chat"]) {
+    border-block-start: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+    margin: 0 1rem 0.75rem;
+    padding: 0;
+}
+
+.sidebar-group-header:has(+ .sidebar-group > li > a[href="/api/chat"]) > .sidebar-title {
+    clip-path: inset(50%);
+    height: 1px;
+    overflow: hidden;
+    position: absolute;
+    white-space: nowrap;
+    width: 1px;
+}
+
 .eyebrow {
     color: #666;
     font-weight: 400;

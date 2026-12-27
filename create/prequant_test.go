@@ -227,6 +227,51 @@ func TestPlanPrequantizedModelOptExpertBankRejectsIncompleteScale(t *testing.T) 
 	}
 }
 
+func TestPlanPrequantizedPreservesIndexedMoEExperts(t *testing.T) {
+	const group = "model.language_model.layers.0.moe.experts."
+	inv := newInventory(sourceModelConfig{Architectures: []string{"Gemma4ForConditionalGeneration"}}, map[string]string{
+		group + "0.gate_proj.weight": "BF16",
+		group + "1.gate_proj.weight": "BF16",
+		"linear.weight":              "U32",
+		"linear.scales":              "F16",
+	})
+	class, err := Classify(inv, "")
+	if err != nil || class.Kind != SourcePrequantized {
+		t.Fatalf("Classify() = %+v, %v, want prequantized", class, err)
+	}
+	specs, err := Plan(inv, class, defaultQuantPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"linear.weight", group + "0.gate_proj.weight", group + "1.gate_proj.weight"}
+	if got := specNames(specs); !slices.Equal(got, want) {
+		t.Fatalf("blobs = %v, want %v", got, want)
+	}
+}
+
+func TestPlanPrequantizedPreservesMixedExpertProjections(t *testing.T) {
+	const prefix = "model.layers.2.mlp.experts."
+	tensors := map[string]string{
+		prefix + "0.gate_proj.weight":         "U8",
+		prefix + "0.gate_proj.weight_scale":   "F8_E4M3",
+		prefix + "0.gate_proj.weight_scale_2": "F32",
+		prefix + "1.gate_proj.weight":         "U8",
+		prefix + "1.gate_proj.weight_scale":   "F8_E4M3",
+		prefix + "1.gate_proj.weight_scale_2": "F32",
+		prefix + "0.down_proj.weight":         "BF16",
+		prefix + "1.down_proj.weight":         "BF16",
+	}
+	inv := newInventory(sourceModelConfig{Architectures: []string{"Qwen3_5MoeForConditionalGeneration"}}, tensors)
+	specs, err := Plan(inv, Classification{Kind: SourcePrequantized}, defaultQuantPolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{prefix + "0.down_proj.weight", prefix + "0.gate_proj.weight", prefix + "1.down_proj.weight", prefix + "1.gate_proj.weight"}
+	if got := specNames(specs); !slices.Equal(got, want) {
+		t.Fatalf("blobs = %v, want %v", got, want)
+	}
+}
+
 func TestPlanPrequantizedModelOptMixedPrecision(t *testing.T) {
 	inv := newInventory(sourceModelConfig{}, map[string]string{
 		"fp4.weight":         "U8",
@@ -426,5 +471,65 @@ func TestPlanPrequantizedRetainsKVCacheScales(t *testing.T) {
 		if !ok || len(spec.Tensors) != 1 || sourceName(spec.Tensors[0]) != name {
 			t.Errorf("%s = %+v ok=%v, want unchanged standalone tensor", name, spec, ok)
 		}
+	}
+}
+
+func TestModelOptScalarFP8RequiresValidPairs(t *testing.T) {
+	cfg := sourceModelConfig{QuantizationConfig: sourceQuantization{QuantMethod: "modelopt"}}
+	for _, tc := range []struct {
+		name          string
+		weight, scale []int32
+		dtype         string
+	}{
+		{"misaligned", []int32{2, 33}, nil, "F32"},
+		{"empty", []int32{0, 32}, nil, "F32"},
+		{"rank", []int32{2, 2, 32}, nil, "F32"},
+		{"missing", []int32{2, 32}, nil, ""},
+		{"vector", []int32{2, 32}, []int32{2}, "F32"},
+		{"block", []int32{2, 32}, []int32{1, 1}, "F32"},
+		{"wrong type", []int32{2, 32}, nil, "BF16"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := newInventory(cfg, map[string]string{"other.weight": "U8", "other.weight_scale": "F8_E4M3"})
+			inv.Tensors["linear.weight"] = SourceTensor{Name: "linear.weight", Dtype: "F8_E4M3", Shape: tc.weight}
+			if tc.dtype != "" {
+				inv.Tensors["linear.weight_scale"] = SourceTensor{Name: "linear.weight_scale", Dtype: tc.dtype, Shape: tc.scale}
+			}
+			if _, err := planPrequantized(inv); err == nil || !strings.Contains(err.Error(), "linear.weight") {
+				t.Fatalf("malformed FP8 projection: %v", err)
+			}
+		})
+	}
+}
+
+func TestModelOptScalarFP8Scope(t *testing.T) {
+	inv := newInventory(fp8BlockConfig(128, 128), map[string]string{"l.weight": "F8_E4M3FN"})
+	inv.Tensors["l.weight_scale"] = SourceTensor{Name: "l.weight_scale", Dtype: "F32", Shape: []int32{1}}
+	if _, _, ok := matchPrequant("l.weight", inv); ok {
+		t.Fatal("matched non-ModelOpt FP8 as prequantized")
+	}
+	inv.Config.QuantizationConfig = sourceQuantization{QuantMethod: "modelopt"}
+	inv.Config.Quantization = sourceQuantization{Mode: "nvfp4", Bits: 4, GroupSize: 16}
+	spec, consumed, ok := matchPrequant("l.weight", inv)
+	if !ok || spec.Metadata["group_size"] != "32" || !slices.Equal(consumed, []string{"l.weight_scale"}) {
+		t.Fatalf("scalar FP8: metadata %v, consumed %v, matched %v", spec.Metadata, consumed, ok)
+	}
+	for _, name := range []string{"l.input_scale", "l.input_global_scale"} {
+		inv.Tensors[name] = SourceTensor{Name: name, Dtype: "F32", Shape: []int32{1}}
+		if _, used, ok := matchPrequant("l.weight", inv); !ok || !slices.Equal(used, []string{"l.weight_scale", name}) {
+			t.Errorf("activation scale %s: consumed %v, matched %v", name, used, ok)
+		}
+		delete(inv.Tensors, name)
+	}
+	for _, name := range []string{"l.weight_scale_2", "l.input_scale", "l.input_global_scale"} {
+		inv.Tensors[name] = SourceTensor{Name: name, Dtype: "F32", Shape: []int32{2}}
+		if _, err := planPrequantized(inv); err == nil {
+			t.Errorf("accepted incompatible %s", name)
+		}
+		delete(inv.Tensors, name)
+	}
+	delete(inv.Tensors, "l.weight")
+	if _, err := planPrequantized(inv); err == nil || !strings.Contains(err.Error(), "l.weight_scale") {
+		t.Fatalf("orphaned multiplier: %v", err)
 	}
 }

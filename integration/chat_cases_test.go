@@ -77,7 +77,10 @@ func chatModelRequest(model string) (api.ChatRequest, []string) {
 	anyResp := blueSkyExpected
 
 	// Special cases
-	if model == "duckdb-nsql" {
+	if model == "qwen3.5:2b" || model == "qwen3.5:2b-nvfp4" {
+		// Forcing 0.1 can make these models loop in thinking until the token limit.
+		delete(req.Options, "temperature")
+	} else if model == "duckdb-nsql" {
 		anyResp = []string{"select", "from"}
 	} else if model == "granite3-guardian" || model == "shieldgemma" || model == "llama-guard3" || model == "bespoke-minicheck" {
 		anyResp = []string{"yes", "no", "safe", "unsafe"}
