@@ -1,6 +1,7 @@
 package tokenizer
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -9,7 +10,8 @@ import (
 )
 
 func TestLongNFCSequences(t *testing.T) {
-	tok := &Tokenizer{normalizeNFC: true}
+	tok := &Tokenizer{}
+	tok.loadNormalizer(normalizerJSON{Type: "NFC"})
 	acute := strings.Repeat("\u0301", 31)
 	for _, tc := range []struct{ name, input, want string }{
 		{"compose", "a" + acute, "á" + strings.Repeat("\u0301", 30)},
@@ -51,6 +53,53 @@ func TestNFCBlocks(t *testing.T) {
 				t.Fatalf("isNFC(%q) = %t", text, !(want == text))
 			}
 		}
+	}
+}
+
+func TestNormalizerOrder(t *testing.T) {
+	tok := loadTestTokenizer(t, []byte(`{
+		"model":{"type":"BPE","vocab":{"a":0},"merges":[]},
+		"normalizer":{"type":"Sequence","normalizers":[
+			{"type":"Prepend","prepend":"e"},
+			{"type":"Sequence","normalizers":[{"type":"NFC"},{"type":"Prepend","prepend":"X"}]}
+		]}
+	}`))
+	// NFC composes the first prefix with the input before the second prefix.
+	if got := tok.normalize("\u0301"); got != "Xé" {
+		t.Errorf("normalized %q, want Xé", got)
+	}
+
+	// Replace applies to the input space, but the later prefix stays literal.
+	tok = loadTestTokenizer(t, []byte(`{
+		"model":{"type":"BPE","vocab":{" ":0,"▁":1,"a":2},"merges":[]},
+		"normalizer":{"type":"Sequence","normalizers":[
+			{"type":"Replace","pattern":{"String":" "},"content":"▁"},
+			{"type":"Prepend","prepend":" "}
+		]},
+		"decoder":{"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "}]}
+	}`))
+	if got, want := tok.Encode(" a", false), []int32{0, 1, 2}; !slices.Equal(got, want) {
+		t.Errorf("Encode = %v, want %v", got, want)
+	}
+}
+
+func TestPrependParallel(t *testing.T) {
+	tok := loadTestTokenizer(t, []byte(`{
+		"model":{"type":"BPE","vocab":{"a":0,"▁":1,"▁a":2},"merges":["▁ a"]},
+		"normalizer":{"type":"Sequence","normalizers":[
+			{"type":"Prepend","prepend":"▁"},
+			{"type":"Replace","pattern":{"String":" "},"content":"▁"}
+		]},
+		"decoder":{"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "}]}
+	}`))
+	// Each worker starts at a space. Only the first span needs a prefix.
+	text := strings.Repeat("a ", encodeParallelMinInputBytes)
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+	want := tok.Encode(text, false)
+	runtime.GOMAXPROCS(4)
+	if got := tok.Encode(text, false); !slices.Equal(got, want) {
+		t.Fatalf("parallel encoding changed token IDs: got %d tokens, want %d", len(got), len(want))
 	}
 }
 

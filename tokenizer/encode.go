@@ -20,16 +20,29 @@ type encodeChunk struct {
 	lstrip, rstrip bool // stripping may extend into an adjacent segment
 }
 
+type normalizerStep struct {
+	kind   string
+	prefix string
+}
+
 func (t *Tokenizer) normalize(s string) string {
-	if t.normalizeNFC {
-		s = normalizeNFC(s)
-	}
-	// Hugging Face's Prepend normalizer leaves empty input unchanged.
-	if t.normalizePrepend != "" && s != "" {
-		s = t.normalizePrepend + s
-	}
-	if t.normalizeSpaces && !t.inlineSpaces {
-		s = strings.ReplaceAll(s, " ", "▁")
+	return t.normalizePart(s, true)
+}
+
+func (t *Tokenizer) normalizePart(s string, first bool) string {
+	for _, step := range t.normalizers {
+		switch step.kind {
+		case "NFC":
+			s = normalizeNFC(s)
+		case "Prepend":
+			if first && s != "" {
+				s = step.prefix + s
+			}
+		case "Replace":
+			if !t.inlineSpaces {
+				s = strings.ReplaceAll(s, " ", "▁")
+			}
+		}
 	}
 	return s
 }

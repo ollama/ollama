@@ -201,10 +201,11 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		}
 	}
 
-	// When nothing needs to inspect normalized text, map ASCII space to
-	// the SentencePiece marker during symbol lookup instead of copying s.
-	if t.typ == TokenizerSentencePiece && t.normalizeSpaces && t.metaspace == nil &&
-		!t.ignoreMerges && t.normalizedTokenMatcher.first == nil {
+	// Only defer a final space replacement to symbol lookup. A later
+	// Prepend could introduce spaces that must stay literal.
+	last := len(t.normalizers) - 1
+	if t.typ == TokenizerSentencePiece && last >= 0 && t.normalizers[last].kind == "Replace" &&
+		t.metaspace == nil && !t.ignoreMerges && t.normalizedTokenMatcher.first == nil {
 		t.inlineSpaces = true
 		t.vocab.byteIDs[' '] = t.vocab.runeID('▁')
 	}
@@ -500,21 +501,34 @@ type normalizerJSON struct {
 	Normalizers []normalizerJSON `json:"normalizers"`
 }
 
-// loadNormalizer enables the supported normalizers, including those nested in
-// a Sequence. Llama 2 style tokenizers use Sequence[Prepend("▁"), Replace(" ", "▁")].
+// Flatten nested sequences in execution order. Prepend can occur more than
+// once, and its output is only affected by the steps that follow it.
 func (t *Tokenizer) loadNormalizer(n normalizerJSON) {
 	switch n.Type {
 	case "Sequence":
 		for _, step := range n.Normalizers {
 			t.loadNormalizer(step)
 		}
+		return
 	case "NFC":
-		t.normalizeNFC = true
+		t.hasNFC = true
+		t.postNFCPrefix = ""
 	case "Prepend":
-		t.normalizePrepend = n.Prepend
-	case "Replace":
-		if n.Pattern.String != nil && *n.Pattern.String == " " && n.Content == "▁" {
-			t.normalizeSpaces = true
+		if n.Prepend == "" {
+			return
 		}
+		t.hasPrepend = true
+		if t.hasNFC {
+			t.postNFCPrefix = n.Prepend + t.postNFCPrefix
+		}
+	case "Replace":
+		if n.Pattern.String == nil || *n.Pattern.String != " " || n.Content != "▁" {
+			return
+		}
+		t.normalizeSpaces = true
+		t.postNFCPrefix = strings.ReplaceAll(t.postNFCPrefix, " ", "▁")
+	default:
+		return
 	}
+	t.normalizers = append(t.normalizers, normalizerStep{kind: n.Type, prefix: n.Prepend})
 }

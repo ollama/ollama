@@ -39,8 +39,10 @@ type Tokenizer struct {
 	specialTokenMatcher    addedTokenMatcher
 	normalizedTokenMatcher addedTokenMatcher
 	typ                    TokenizerType // Algorithm type
-	normalizeNFC           bool
-	normalizePrepend       string
+	normalizers            []normalizerStep
+	hasPrepend             bool
+	hasNFC                 bool
+	postNFCPrefix          string // prefix added after the last NFC step
 	normalizeSpaces        bool
 	inlineSpaces           bool
 	ignoreMerges           bool

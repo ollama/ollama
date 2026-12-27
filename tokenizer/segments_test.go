@@ -63,6 +63,15 @@ func TestEncodeSegments(t *testing.T) {
 // prompt does, for every tokenizer flavour.
 func TestEncodeSegmentsMatchesEncode(t *testing.T) {
 	for name, src := range map[string]string{
+		"prepend": `{
+			"model":{"type":"BPE","vocab":{"a":0,"b":1,"▁":2,"▁a":3},"merges":["▁ a"]},
+			"normalizer":{"type":"Sequence","normalizers":[
+				{"type":"Prepend","prepend":"▁"},
+				{"type":"Replace","pattern":{"String":" "},"content":"▁"}
+			]},
+			"decoder":{"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "}]},
+			"added_tokens":[{"id":4,"content":"<x>","special":true},{"id":5,"content":"[x]","normalized":true}]
+		}`,
 		"bpe":       `{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2,"Ġ":3,"Ġa":4},"merges":["a b","Ġ a"]},"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"added_tokens":[{"id":5,"content":"<x>","special":true}]}`,
 		"metaspace": `{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2,"▁":3,"▁a":4,"▁ab":5},"merges":["a b","▁ a","▁a b"]},"pre_tokenizer":{"type":"Metaspace","replacement":"▁","prepend_scheme":"first","split":false},"added_tokens":[{"id":6,"content":"<x>","special":true}]}`,
 	} {
@@ -173,7 +182,7 @@ func FuzzEncodeSegments(f *testing.F) {
 
 func TestEncodeSegmentsNFC(t *testing.T) {
 	tok := loadTestTokenizer(t, miniLlamaBytes(t))
-	tok.normalizeNFC = true
+	tok.loadNormalizer(normalizerJSON{Type: "NFC"})
 	for _, tc := range []struct{ left, right, composed string }{
 		{"e", "\u0301", "é"},
 		{"ᄀ", "ᅡᆨ", "각"},
@@ -193,5 +202,19 @@ func TestEncodeSegmentsNFC(t *testing.T) {
 	want := tok.Encode("e<|end_of_text|>\u0301", false)
 	if got := tok.EncodeSegments(segs, false); !slices.Equal(got, want) {
 		t.Errorf("composed across a marker: got %v, want %v", got, want)
+	}
+}
+
+func TestEncodeSegmentsPrependAfterNFC(t *testing.T) {
+	tok := loadTestTokenizer(t, []byte(`{
+		"model":{"type":"BPE","vocab":{"e":0,"Ì":1,"ģ":2,"Ã":3,"©":4,"a":5},"merges":[]},
+		"normalizer":{"type":"Sequence","normalizers":[{"type":"NFC"},{"type":"Prepend","prepend":"e"}]},
+		"added_tokens":[{"id":6,"content":"[x]","normalized":true}]
+	}`))
+	// The initial accent must not compose with a prefix added after NFC.
+	// The accent in the next segment still composes with the preceding e.
+	segments := []Segment{{Text: "\u0301e", Literal: true}, {Text: "\u0301"}}
+	if got, want := tok.EncodeSegments(segments, false), tok.Encode("\u0301e\u0301", false); !slices.Equal(got, want) {
+		t.Errorf("EncodeSegments = %v, Encode = %v", got, want)
 	}
 }
