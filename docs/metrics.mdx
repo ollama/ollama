@@ -46,6 +46,8 @@ These have a `model` label, with the name used in the request, and a `reason` la
 | `ollama_load_duration_seconds_total` | counter | Time requests spent waiting for the model to load |
 | `ollama_total_duration_seconds_total` | counter | Total time of complete responses |
 
+`ollama_model_memory_bytes` is a gauge with the memory used by each loaded model, by `model` and `device`. Its `model` is the full name that `ollama ps` shows, such as `qwen3:latest`, even if requests leave out the tag. It goes away when the model is unloaded.
+
 `http_requests_total` counts requests to every endpoint, including those for cloud models. Its labels are `action`, `status` (such as `Not Found`) and `status_code`. The `action` is the last part of the path, such as `chat` or `pull`. Every request is also counted under the action `all`, so select one or the other.
 
 For `ollama_requests_total`, `status` is one of these:
@@ -95,4 +97,4 @@ Prompt tokens processed per second, without cached ones, for each model:
 
 ## Privacy
 
-Metrics never include prompts, responses, API keys or addresses. They do show how busy the server is, and the names of the models it has used, to anyone who can reach it.
+Metrics never include prompts, responses, API keys or addresses. They do show how busy the server is, and the names of the models it has loaded, to anyone who can reach it.

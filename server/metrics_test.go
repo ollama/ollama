@@ -257,11 +257,13 @@ func TestMetricsLoads(t *testing.T) {
 	require.EqualValues(t, 1, got[`ollama_model_loads_total{outcome="success"}`])
 	require.EqualValues(t, 70, got[`ollama_memory_bytes{device="gpu"}`])
 	require.EqualValues(t, 30, got[`ollama_memory_bytes{device="cpu"}`])
+	require.EqualValues(t, 70, got[`ollama_model_memory_bytes{model="test:latest",device="gpu"}`])
+	require.EqualValues(t, 30, got[`ollama_model_memory_bytes{model="test:latest",device="cpu"}`])
 
 	post(t, t.Context(), srv.URL+"/api/generate", `{"model":"test","keep_alive":0}`)
 	require.Eventually(t, func() bool {
-		got, _ := scrapeMetrics(t, srv)
-		return got[`ollama_memory_bytes{device="gpu"}`] == 0
+		got, body := scrapeMetrics(t, srv)
+		return got[`ollama_memory_bytes{device="gpu"}`] == 0 && !strings.Contains(body, "ollama_model_memory_bytes{")
 	}, 5*time.Second, time.Millisecond)
 
 	loadErr = errors.New("failed")

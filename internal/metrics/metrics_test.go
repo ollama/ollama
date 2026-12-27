@@ -24,7 +24,7 @@ func TestWrite(t *testing.T) {
 	r.FirstToken()
 	r.Done(10, 4, 5, 100*time.Millisecond)
 	r.Finish(200)
-	r.ModelLoaded(func() (uint64, uint64) { return 100, 70 })
+	r.ModelLoaded("a", func() (uint64, uint64) { return 100, 70 })
 
 	got := scrape(t, &m)
 	for _, want := range []string{
@@ -48,6 +48,35 @@ func TestWrite(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, got)
 		}
 	}
+}
+
+func TestMemoryByModel(t *testing.T) {
+	var m Metrics
+	_, r := m.Start(t.Context())
+	size := func() (uint64, uint64) { return 100, 70 }
+	unload := r.ModelLoaded("a", size)
+	r.ModelLoaded("a", size)
+	r.ModelLoaded("b", size)
+
+	check := func(gpu, cpu string) {
+		t.Helper()
+		got := scrape(t, &m)
+		for _, want := range []string{
+			`ollama_model_memory_bytes{model="a",device="gpu"} ` + gpu + "\n",
+			`ollama_model_memory_bytes{model="a",device="cpu"} ` + cpu + "\n",
+			`ollama_model_memory_bytes{model="b",device="gpu"} 70` + "\n",
+		} {
+			if strings.Count(got, want) != 1 {
+				t.Errorf("want one %q in\n%s", want, got)
+			}
+		}
+		if n := strings.Count(got, `ollama_model_memory_bytes{model="a"`); n != 2 {
+			t.Errorf("got %d series for a, want 2", n)
+		}
+	}
+	check("140", "60")
+	unload()
+	check("70", "30")
 }
 
 func TestStatus(t *testing.T) {
