@@ -42,6 +42,13 @@ type approvalPrompt struct {
 
 func newApprovalPrompt(msg approvalMsg) *approvalPrompt {
 	p := &approvalPrompt{approvalMsg: msg}
+	if msg.trustDir != "" {
+		p.choices = []approvalChoice{
+			{"No, exit", agent.Approval{Decision: agent.DenyAndContinue}},
+			{"Yes, I trust this folder", agent.Approval{Decision: agent.ApproveOnce}},
+		}
+		return p
+	}
 	p.choices = append(p.choices, approvalChoice{"Approve once", agent.Approval{Decision: agent.ApproveOnce}})
 	if scopes := approvalScopes(msg.req); len(scopes) > 0 {
 		p.choices = append(p.choices, approvalChoice{approvalScopeLabel(msg.req), agent.Approval{Decision: agent.ApproveScopes(scopes)}})
@@ -59,8 +66,6 @@ func approvalScopeLabel(req agent.ApprovalRequest) string {
 		return "Always allow this command"
 	case "read", "write", "edit":
 		return "Always allow " + name + " on this file"
-	case "skill":
-		return "Always allow this skill"
 	case "web_search":
 		return "Always allow web searches"
 	case "web_fetch":
@@ -212,30 +217,36 @@ func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
 	case tea.KeyEnter:
 		return &p.choices[p.cursor].decision
 	case tea.KeyRunes:
-		switch msg.String() {
+		switch key := msg.String(); key {
 		case "1", "2", "3":
 			if i := int(msg.Runes[0] - '1'); i < count {
 				return &p.choices[i].decision
 			}
-		case "y":
-			return &p.choices[0].decision
-		case "n":
-			return &p.choices[count-1].decision
+		case "y", "n":
+			for i := range p.choices {
+				if p.choices[i].decision.Allowed() == (key == "y") {
+					return &p.choices[i].decision
+				}
+			}
 		}
 	}
 	return nil
 }
 
 func (p *approvalPrompt) lines(width, height int) []string {
+	title := "Allow this action?"
 	detail := approvalLines(p.req, width)
+	if p.trustDir != "" {
+		title = "Trust this folder?"
+		detail = strings.Split(ansi.Hardwrap(tui.TerminalText(p.trustDir), width, true), "\n")
+	}
 	room := height - len(p.choices)
 	p.page = max(1, room-2)
 	p.maxOffset = max(0, len(detail)-p.page)
 	p.offset = min(p.offset, p.maxOffset)
 	var lines []string
 	if room >= 2 {
-		title := "Allow this action?"
-		if room == 2 && p.maxOffset > 0 {
+		if room == 2 && p.maxOffset > 0 && p.trustDir == "" {
 			title = "Allow?  pgup/pgdn"
 		}
 		lines = append(lines, chatHeaderStyle.Render(ansi.Truncate(title, width, "…")))
@@ -265,22 +276,21 @@ func (p *approvalPrompt) lines(width, height int) []string {
 	return lines
 }
 
-// TerminalApproval uses the same selector when a single prompt runs in a TTY.
-type TerminalApproval struct{}
+type TerminalTrustPrompter struct{}
 
-func (TerminalApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
-	m := &approvalModel{approvalPrompt: newApprovalPrompt(approvalMsg{req: req}), width: 80, height: 24}
+func (TerminalTrustPrompter) TrustFolder(ctx context.Context, dir string) (bool, error) {
+	m := &approvalModel{approvalPrompt: newApprovalPrompt(approvalMsg{trustDir: dir}), width: 80, height: 24}
 	_, err := tea.NewProgram(m, tea.WithContext(ctx), tea.WithOutput(os.Stderr), tea.WithoutSignalHandler()).Run()
 	if ctx.Err() != nil {
-		return agent.Approval{}, ctx.Err()
+		return false, ctx.Err()
 	}
 	if err != nil {
-		return agent.Approval{}, err
+		return false, err
 	}
 	if m.result == nil {
-		return agent.Approval{}, context.Canceled
+		return false, context.Canceled
 	}
-	return *m.result, nil
+	return m.result.Allowed(), nil
 }
 
 type approvalModel struct {

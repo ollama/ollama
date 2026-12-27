@@ -22,6 +22,14 @@ import (
 type taskApprovalPrompt struct {
 	requests []agent.ApprovalRequest
 	decision agent.ApprovalDecision
+
+	trust        bool
+	trustPrompts int
+}
+
+func (p *taskApprovalPrompt) TrustFolder(context.Context, string) (bool, error) {
+	p.trustPrompts++
+	return p.trust, nil
 }
 
 func (p *taskApprovalPrompt) PromptApproval(_ context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
@@ -139,6 +147,63 @@ func TestTaskAutoProjectEdits(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(s.dir, "note.txt")); err != nil || len(human.requests) != tc.prompts {
 			t.Errorf("allocation %d: %d prompts, want %d, %v", tc.allocation, len(human.requests), tc.prompts, err)
 		}
+	}
+}
+
+func TestProjectSkillTrust(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("OLLAMA_SKILLS", filepath.Join(home, ".ollama", "skills"))
+	skill := func(dir, root, description string) {
+		t.Helper()
+		path := filepath.Join(dir, root, "skills", "review")
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		content := "---\nname: review\ndescription: " + description + "\n---\nReview changes."
+		if err := os.WriteFile(filepath.Join(path, "SKILL.md"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mode := "ask"
+	check := func(dir string, human chatui.TrustPrompter, want string) {
+		t.Helper()
+		s := taskSession{dir: dir, info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+		s.setMode(mode)
+		for range 2 {
+			s.skills = nil
+			if err := s.loadSkills(t.Context(), human); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, opts := s.core()
+		if got, err := s.skills.Load("review"); err != nil || got.Description != want || !strings.Contains(opts.SystemPrompt, want) {
+			t.Fatalf("%s: got %q, %v, want %q in catalog and prompt", dir, got.Description, err, want)
+		}
+	}
+
+	human := &taskApprovalPrompt{trust: true}
+	skill(home, ".ollama", "Personal review")
+	check(home, human, "Personal review")
+	check(project, human, "Personal review")
+	skill(project, ".agents", "Project review")
+	check(project, human, "Project review")
+	check(project, nil, "Personal review")
+	check(project, skipApproval{}, "Project review")
+	mode = "full"
+	check(project, human, "Project review")
+	check(project, nil, "Project review")
+
+	human.trust = false
+	s := taskSession{dir: project, info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
+	s.setMode("ask")
+	reply, err := s.execute(t.Context(), chatui.Input{Text: "hello"}, nil, human)
+	if _, exits := reply.Action.(chatui.Exit); err != nil || !exits || s.skills != nil {
+		t.Fatalf("untrusted folder: action %T, skills %v, %v", reply.Action, s.skills, err)
+	}
+	if human.trustPrompts != 2 || len(human.requests) != 0 {
+		t.Fatalf("skill prompts = %d, want 2; approvals = %+v", human.trustPrompts, human.requests)
 	}
 }
 
