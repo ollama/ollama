@@ -3,6 +3,7 @@ package tokenizer_test
 import (
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/tokenizer"
@@ -71,5 +72,21 @@ func TestAddedTokenOptions(t *testing.T) {
 	const literal = "x <r>  x"
 	if got := tok.Decode(tok.EncodeLiteral(literal)); got != literal {
 		t.Errorf("literal whitespace lost: %q", got)
+	}
+	// Each target worker boundary lands next to a token. The whitespace
+	// there must stay with the token, even on a warm cache.
+	for _, tc := range []struct {
+		text string
+		want []int32
+	}{
+		{"<r>  x x", []int32{13, 2, 3, 2}},
+		{"<l>xxxxx\n", []int32{12, 2, 2, 2, 2, 2}},
+		{"ê\u0301  x x", []int32{17, 2, 3, 2}},
+	} {
+		for range 2 {
+			if got := tok.Encode(strings.Repeat(tc.text, 1024)+"<l>", false); !slices.Equal(got[:len(got)-1], slices.Repeat(tc.want, 1024)) {
+				t.Errorf("large input changed stripping in %q", tc.text)
+			}
+		}
 	}
 }

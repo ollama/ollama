@@ -224,6 +224,7 @@ func (t *Tokenizer) prepare() {
 	var wg sync.WaitGroup
 	wg.Go(t.vocab.prepareFilter)
 	wg.Go(t.prepareEarlyPairs)
+	t.preparePieces()
 	wg.Wait()
 }
 
@@ -468,7 +469,7 @@ func initByteTokens(t *Tokenizer) {
 
 // Once merge rules and byte IDs have been resolved, the reverse map is
 // only used for whole-token matches. Convert the byte alphabet once here
-// instead of converting every input chunk.
+// instead of converting the input on every cache miss.
 func (t *Tokenizer) prepareWholeTokens() {
 	v := t.vocab
 	raw := make(map[string]int32, len(v.Reverse))

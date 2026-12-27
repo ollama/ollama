@@ -31,6 +31,9 @@ type bpePairHeap []bpePair
 // calls, since clearing it costs as much as encoding a short prompt.
 type encoder struct {
 	*Tokenizer
+	tables  *pieceTables
+	blocks  [8]wordMasks
+	ends    [1024]uint32 // positions where words end
 	symbols [maxSmallMerge]int32
 	merges  [maxSmallMerge]bpeMerge
 }
@@ -45,7 +48,10 @@ func (t *Tokenizer) newEncoder() *encoder {
 
 // release drops references to the model.
 func (e *encoder) release() {
-	e.Tokenizer = nil
+	if e.tables != nil {
+		e.tables.release()
+	}
+	e.Tokenizer, e.tables = nil, nil
 	encoders.Put(e)
 }
 

@@ -247,6 +247,19 @@ func TestEncodeBatchBoundaries(t *testing.T) {
 	}
 }
 
+func TestEncodeAllocs(t *testing.T) {
+	tok := loadLlama32FromGGMLFixture(t)
+	// AllocsPerRun uses one CPU. Streaming ordinary words should only need
+	// the caller's output slice, regardless of how many words are encoded.
+	for _, text := range []string{"Hello world", strings.Repeat("Hello world ", 512)} {
+		if allocs := testing.AllocsPerRun(20, func() {
+			tok.Encode(text, false)
+		}); allocs > 1 {
+			t.Errorf("Encode on %d bytes allocated %g times", len(text), allocs)
+		}
+	}
+}
+
 func TestEncodeConcurrent(t *testing.T) {
 	tok := loadTestTokenizer(t, miniLlamaBytes(t))
 	inputs := []string{
