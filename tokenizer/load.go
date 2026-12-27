@@ -49,15 +49,9 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 			Merges       [][2]string      `json:"merges"`
 		} `json:"model"`
 		PreTokenizer json.RawMessage `json:"pre_tokenizer"`
-		Normalizer   struct {
-			Type    string `json:"type"`
-			Pattern struct {
-				String *string `json:"String"`
-			} `json:"pattern"`
-			Content string `json:"content"`
-		} `json:"normalizer"`
-		Decoder     decoderConfig `json:"decoder"`
-		AddedTokens []struct {
+		Normalizer   normalizerJSON  `json:"normalizer"`
+		Decoder      decoderConfig   `json:"decoder"`
+		AddedTokens  []struct {
 			addedTokenOptions
 			ID         int32  `json:"id"`
 			Content    string `json:"content"`
@@ -125,8 +119,7 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		}
 	}
 
-	t.normalizeNFC = raw.Normalizer.Type == "NFC"
-	t.normalizeSpaces = raw.Normalizer.Type == "Replace" && raw.Normalizer.Pattern.String != nil && *raw.Normalizer.Pattern.String == " " && raw.Normalizer.Content == "▁"
+	t.loadNormalizer(raw.Normalizer)
 	t.ignoreMerges = raw.Model.IgnoreMerges
 	var pre struct {
 		Type string `json:"type"`
@@ -208,10 +201,11 @@ func loadFromTokenizerJSON(data []byte) (*Tokenizer, error) {
 		}
 	}
 
-	// When nothing needs to inspect normalized text, map ASCII space to
-	// the SentencePiece marker during symbol lookup instead of copying s.
-	if t.typ == TokenizerSentencePiece && t.normalizeSpaces && t.metaspace == nil &&
-		!t.ignoreMerges && t.normalizedTokenMatcher.first == nil {
+	// Only defer a final space replacement to symbol lookup. A later
+	// Prepend could introduce spaces that must stay literal.
+	last := len(t.normalizers) - 1
+	if t.typ == TokenizerSentencePiece && last >= 0 && t.normalizers[last].kind == "Replace" &&
+		t.metaspace == nil && !t.ignoreMerges && t.normalizedTokenMatcher.first == nil {
 		t.inlineSpaces = true
 		t.vocab.byteIDs[' '] = t.vocab.runeID('▁')
 	}
@@ -495,4 +489,46 @@ token:
 		t.maxTokenBytes = max(t.maxTokenBytes, len(text))
 	}
 	v.Reverse = raw
+}
+
+type normalizerJSON struct {
+	Type    string `json:"type"`
+	Prepend string `json:"prepend"`
+	Pattern struct {
+		String *string `json:"String"`
+	} `json:"pattern"`
+	Content     string           `json:"content"`
+	Normalizers []normalizerJSON `json:"normalizers"`
+}
+
+// Flatten nested sequences in execution order. Prepend can occur more than
+// once, and its output is only affected by the steps that follow it.
+func (t *Tokenizer) loadNormalizer(n normalizerJSON) {
+	switch n.Type {
+	case "Sequence":
+		for _, step := range n.Normalizers {
+			t.loadNormalizer(step)
+		}
+		return
+	case "NFC":
+		t.hasNFC = true
+		t.postNFCPrefix = ""
+	case "Prepend":
+		if n.Prepend == "" {
+			return
+		}
+		t.hasPrepend = true
+		if t.hasNFC {
+			t.postNFCPrefix = n.Prepend + t.postNFCPrefix
+		}
+	case "Replace":
+		if n.Pattern.String == nil || *n.Pattern.String != " " || n.Content != "▁" {
+			return
+		}
+		t.normalizeSpaces = true
+		t.postNFCPrefix = strings.ReplaceAll(t.postNFCPrefix, " ", "▁")
+	default:
+		return
+	}
+	t.normalizers = append(t.normalizers, normalizerStep{kind: n.Type, prefix: n.Prepend})
 }

@@ -405,10 +405,11 @@ func (t *Tokenizer) cut(s string, i, limit int) int {
 }
 
 // Plain text can be cut before its added tokens are found, unless they
-// contain or strip whitespace. Markup and literal text have to be told apart
-// first.
+// contain or strip whitespace. Apply Prepend before splitting so workers
+// don't each add a prefix to their span.
 func (p *parallelEncode) splitInput(input encodeInput, n int) bool {
-	p.raw = !input.literal && input.segments == nil && !p.tok.specialTokenMatcher.spaces && !p.tok.normalizedTokenMatcher.spaces
+	p.raw = !input.literal && input.segments == nil && !p.tok.hasPrepend &&
+		!p.tok.specialTokenMatcher.spaces && !p.tok.normalizedTokenMatcher.spaces
 	if p.raw {
 		return p.splitText(input.text, n)
 	}

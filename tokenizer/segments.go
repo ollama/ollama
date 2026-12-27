@@ -72,8 +72,10 @@ func cutSegmentRun(segments []Segment) (Segment, []Segment) {
 // across segment boundaries, but must stop at the previous or next token.
 func (t *Tokenizer) splitSegments(segments []Segment, normalized bool, emit func(encodeChunk)) {
 	m := &t.specialTokenMatcher
+	var prefix string
 	if normalized {
 		m = &t.normalizedTokenMatcher
+		prefix = t.postNFCPrefix
 	}
 
 	pending := make([]Segment, 0, 4)
@@ -90,15 +92,20 @@ func (t *Tokenizer) splitSegments(segments []Segment, normalized bool, emit func
 			return
 		}
 		if !normalized && t.normalizedTokenMatcher.first != nil {
+			// Literal boundaries affect matching, but the whole run between
+			// added tokens shares a single prefix.
 			for i := range pending {
-				pending[i].Text = t.normalize(pending[i].Text)
+				pending[i].Text = t.normalizePart(pending[i].Text, i == 0)
 			}
 			t.splitSegments(pending, true, emit)
 		} else {
-			// Recompose across literal boundaries only after matching.
 			text := joinSegmentText(pending)
-			if !normalized || len(pending) > 1 {
+			if !normalized {
 				text = t.normalize(text)
+			} else if len(pending) > 1 && t.hasNFC {
+				// Recompose across literal boundaries, excluding any prefix
+				// added after NFC. Only the first run can contain that prefix.
+				text = prefix + normalizeNFC(text[len(prefix):])
 			}
 			emit(encodeChunk{text: text})
 		}
@@ -134,6 +141,7 @@ func (t *Tokenizer) splitSegments(segments []Segment, normalized bool, emit func
 			}
 			flush(part.lstrip)
 			emit(part)
+			prefix = ""
 			stripLeft = part.rstrip
 		}
 	}

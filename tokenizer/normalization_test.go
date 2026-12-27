@@ -1,6 +1,7 @@
 package tokenizer
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -9,7 +10,8 @@ import (
 )
 
 func TestLongNFCSequences(t *testing.T) {
-	tok := &Tokenizer{normalizeNFC: true}
+	tok := &Tokenizer{}
+	tok.loadNormalizer(normalizerJSON{Type: "NFC"})
 	acute := strings.Repeat("\u0301", 31)
 	for _, tc := range []struct{ name, input, want string }{
 		{"compose", "a" + acute, "á" + strings.Repeat("\u0301", 30)},
@@ -51,6 +53,53 @@ func TestNFCBlocks(t *testing.T) {
 				t.Fatalf("isNFC(%q) = %t", text, !(want == text))
 			}
 		}
+	}
+}
+
+func TestNormalizerOrder(t *testing.T) {
+	tok := loadTestTokenizer(t, []byte(`{
+		"model":{"type":"BPE","vocab":{"a":0},"merges":[]},
+		"normalizer":{"type":"Sequence","normalizers":[
+			{"type":"Prepend","prepend":"e"},
+			{"type":"Sequence","normalizers":[{"type":"NFC"},{"type":"Prepend","prepend":"X"}]}
+		]}
+	}`))
+	// NFC composes the first prefix with the input before the second prefix.
+	if got := tok.normalize("\u0301"); got != "Xé" {
+		t.Errorf("normalized %q, want Xé", got)
+	}
+
+	// Replace applies to the input space, but the later prefix stays literal.
+	tok = loadTestTokenizer(t, []byte(`{
+		"model":{"type":"BPE","vocab":{" ":0,"▁":1,"a":2},"merges":[]},
+		"normalizer":{"type":"Sequence","normalizers":[
+			{"type":"Replace","pattern":{"String":" "},"content":"▁"},
+			{"type":"Prepend","prepend":" "}
+		]},
+		"decoder":{"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "}]}
+	}`))
+	if got, want := tok.Encode(" a", false), []int32{0, 1, 2}; !slices.Equal(got, want) {
+		t.Errorf("Encode = %v, want %v", got, want)
+	}
+}
+
+func TestPrependParallel(t *testing.T) {
+	tok := loadTestTokenizer(t, []byte(`{
+		"model":{"type":"BPE","vocab":{"a":0,"▁":1,"▁a":2},"merges":["▁ a"]},
+		"normalizer":{"type":"Sequence","normalizers":[
+			{"type":"Prepend","prepend":"▁"},
+			{"type":"Replace","pattern":{"String":" "},"content":"▁"}
+		]},
+		"decoder":{"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "}]}
+	}`))
+	// Each worker starts at a space. Only the first span needs a prefix.
+	text := strings.Repeat("a ", encodeParallelMinInputBytes)
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+	want := tok.Encode(text, false)
+	runtime.GOMAXPROCS(4)
+	if got := tok.Encode(text, false); !slices.Equal(got, want) {
+		t.Fatalf("parallel encoding changed token IDs: got %d tokens, want %d", len(got), len(want))
 	}
 }
 
@@ -290,6 +339,44 @@ func TestAddedTokenNormalization(t *testing.T) {
 				{name: "space word", input: " a", want: []int32{0, 2}},
 				{name: "prefix only", input: "a", want: []int32{0, 2}},
 				{name: "literal token", input: "▁a", want: []int32{3}},
+			},
+		},
+		{
+			// Llama 2, TinyLlama and CodeLlama use this normalizer sequence.
+			name: "sequence_prepend_replace",
+			tokenizer: `{
+  "added_tokens": [
+    {"id": 0, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 1, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 2, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 9, "content": "[x]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": true, "special": false}
+  ],
+  "normalizer": {"type": "Sequence", "normalizers": [
+    {"type": "Prepend", "prepend": "▁"},
+    {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}
+  ]},
+  "pre_tokenizer": null,
+  "decoder": {"type": "Sequence", "decoders": [
+    {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+    {"type": "ByteFallback"}, {"type": "Fuse"}, {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+  ]},
+  "model": {
+    "type": "BPE", "unk_token": "<unk>", "fuse_unk": true, "byte_fallback": true,
+    "vocab": {"<unk>": 0, "<s>": 1, "</s>": 2, "▁": 3, "a": 4, "b": 5, "▁a": 6, "▁b": 7, "▁▁": 8, "[x]": 9},
+    "merges": ["▁ a", "▁ b", "▁ ▁"]
+  }
+}`,
+			cases: []normalizationCase{
+				{name: "empty", input: "", want: []int32{}},
+				{name: "word", input: "a", want: []int32{6}},
+				{name: "words", input: "a b", want: []int32{6, 7}},
+				{name: "leading space", input: " a", want: []int32{3, 6}},
+				{name: "leading spaces", input: "  a", want: []int32{8, 6}},
+				{name: "after special token", input: "<s>a", want: []int32{1, 6}},
+				{name: "around special token", input: "a<s>b", want: []int32{6, 1, 7}},
+				{name: "before special token", input: "a</s>", want: []int32{6, 2}},
+				{name: "normalized added token", input: "[x]", want: []int32{9}},
+				{name: "normalized added token after word", input: "a [x]", want: []int32{6, 9}},
 			},
 		},
 	} {
