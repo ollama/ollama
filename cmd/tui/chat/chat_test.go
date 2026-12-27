@@ -78,6 +78,21 @@ func TestApprovalStopsOrDeniesWithoutRunning(t *testing.T) {
 	}
 }
 
+func TestFolderTrustPrompt(t *testing.T) {
+	p := newApprovalPrompt(approvalMsg{trustDir: `C:\new\project`})
+	if view := strings.Join(p.lines(80, 24), "\n"); !strings.Contains(view, `C:\new\project`) {
+		t.Fatalf("unexpected prompt:\n%s", view)
+	}
+	for key, want := range map[string]bool{"1": false, "2": true, "n": false, "y": true} {
+		if got := p.choose(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)}); got == nil || got.Allowed() != want {
+			t.Errorf("%q = %+v, want trusted %t", key, got, want)
+		}
+	}
+	if got := p.choose(tea.KeyMsg{Type: tea.KeyEnter}); got == nil || got.Allowed() {
+		t.Errorf("enter = %+v, want untrusted", got)
+	}
+}
+
 func TestApprovalSelector(t *testing.T) {
 	const scope = "bash\x00/project\x00go test"
 	for _, tc := range []struct {

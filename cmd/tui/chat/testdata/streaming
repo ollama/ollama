@@ -1001,8 +1001,18 @@ def run(server, root, binary, screens, compaction_only):
         (skill / "SKILL.md").write_text(
             "---\nname: release-notes\ndescription: |\n  Draft release notes from commits and\n"
             "  pull requests for this release. Include migration steps.\n---\nRead the changes.")
+        tm("new-window", "-c", str(project), shlex.join(
+            [*agent_run, "writer", "--permission-mode", "ask", "Check skills once"]) + "; read hold")
+        screen("53-single", "Finished Check skills once", editor=False, absent=("Trust this folder?",))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]) + "; echo exit $?; read hold")
+        screen("53-trust", "Trust this folder?", "› 1. No, exit", "2. Yes, I trust this folder", editor=False,
+               absent=("release-notes", "Draft release notes"))
+        tm("send-keys", "Enter")
+        screen("53-trust-no", "exit 0", editor=False)
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]))
         tm("resize-window", "-x", "120", "-y", "18")
+        screen("53-trust-yes", "Trust this folder?", editor=False)
+        tm("send-keys", "2")
         resized("53-ready", 120, "writer:cloud")
         send("Check this release")
         screen("53-footer", "Finished Check this release", "100 in · 30 out · 40% cached · 100 tok/s", "shift+tab permissions")
@@ -1042,6 +1052,7 @@ def run(server, root, binary, screens, compaction_only):
         assert history.count("Finished Check this release") == 1, history
 
         (project / "AGENTS.md").write_text("Use the instructions from launch.")
+        (skill / "SKILL.md").unlink()
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--hidethinking", "--permission-mode", "ask"]))
         tm("resize-window", "-x", "124", "-y", "54")
         resized("54-ready", 124, "writer:cloud")

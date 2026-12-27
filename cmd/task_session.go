@@ -169,6 +169,7 @@ type taskSession struct {
 	systemSet, autoVerify                              bool
 	allocated, window                                  int
 	skills                                             *agent.SkillCatalog
+	trusted                                            bool
 	conversation                                       taskConversation
 	outputs                                            tools.ShellOutputs
 	approvals                                          agent.ApprovalState
@@ -218,6 +219,16 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		defer cancel()
 		t.sessionCtx = ctx
 		t.selectModel(ctx, opts.Model, info, true)
+		var prompt chatui.TrustPrompter
+		if terminal {
+			prompt = chatui.TerminalTrustPrompter{}
+		}
+		if err := t.loadSkills(ctx, prompt); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, errUntrusted) {
+				return nil
+			}
+			return err
+		}
 		state := chatui.State{SessionState: t.state(), Preferences: chatui.Preferences{
 			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap,
 			HideThinking: opts.HideThinking,
@@ -403,16 +414,23 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 	if t.window == 0 && !t.cloud {
 		t.window = 8192
 	}
-	if t.enabled() && !t.homePending {
-		t.loadSkills()
-	}
 }
 
-func (t *taskSession) loadSkills() {
-	if t.skills != nil {
-		return
+func (t *taskSession) loadSkills(ctx context.Context, human chatui.TrustPrompter) error {
+	if t.skills != nil || !t.enabled() || t.homePending {
+		return nil
 	}
-	t.skills, _ = agent.LoadDefaultSkills(t.dir)
+	project := ""
+	if !inHome(t.dir) && agent.HasProjectSkills(t.dir) {
+		trusted, err := t.trustFolder(ctx, human)
+		if err != nil {
+			return err
+		}
+		if trusted {
+			project = t.dir
+		}
+	}
+	t.skills, _ = agent.LoadDefaultSkills(project)
 	if t.skills != nil {
 		var reserved []string
 		for _, cmd := range t.commands() {
@@ -422,6 +440,26 @@ func (t *taskSession) loadSkills() {
 		}
 		t.skills.ExcludeNames(reserved)
 	}
+	return nil
+}
+
+var errUntrusted = errors.New("folder is not trusted")
+
+func (t *taskSession) trustFolder(ctx context.Context, human chatui.TrustPrompter) (bool, error) {
+	if !t.trusted && t.approvals.Mode() != agent.ApprovalModeFull {
+		if human == nil {
+			return false, nil
+		}
+		trusted, err := human.TrustFolder(ctx, t.dir)
+		if err != nil {
+			return false, err
+		}
+		if !trusted {
+			return false, errUntrusted
+		}
+	}
+	t.trusted = true
+	return true, nil
 }
 
 func (t *taskSession) allocationRefresh() chatui.SessionRefresh {
@@ -652,6 +690,8 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 
 type skipApproval struct{}
 
+func (skipApproval) TrustFolder(context.Context, string) (bool, error) { return true, nil }
+
 func (skipApproval) PromptApproval(_ context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
 	reason := "The user is away and cannot approve this. It did not run, and neither will any other call that needs approval, including every shell command. Finish what you can with the remaining tools, then say what you could not do."
 	if req.DeniedReview != nil {
@@ -697,7 +737,10 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 			return errors.New("home folder access declined")
 		}
 		t.homePending = false
-		t.loadSkills()
+	}
+	skills, _ := human.(chatui.TrustPrompter)
+	if err := t.loadSkills(ctx, skills); err != nil {
+		return err
 	}
 	if t.opts.MultiModal {
 		text, imgs, err := filedata.Extract(in.Text)

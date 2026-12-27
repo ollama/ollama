@@ -127,7 +127,7 @@ func (o *overlay) pickerKey(k tea.KeyMsg) string {
 	return ""
 }
 
-// A home-folder confirmation has no grantable scope. It must always get
+// Home-folder and project skill prompts have no grantable scope. Both need
 // an explicit answer, even if Shift+Tab would otherwise switch to Full.
 func (m *chatModel) permissionKey(k tea.KeyMsg) bool {
 	o, s := &m.overlay, m.state
