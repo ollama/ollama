@@ -27,11 +27,8 @@ ROWS = [f"Change {n:03d}   Confirmed the expected output." for n in range(240)]
 BURST = "\n".join(ROWS) + "\n\n```go\npackage main\n"
 start_burst, close_fence, finish, stop = (threading.Event() for _ in range(4))
 tags_requested, release_tags = threading.Event(), threading.Event()
-busy_suggestion, busy_released = threading.Event(), threading.Event()
-local_suggestion, release_suggestion, cloud_suggestions = (threading.Event() for _ in range(3))
 reviewer_lookup, release_reviewer = threading.Event(), threading.Event()
 local_review, finish_local_review = threading.Event(), threading.Event()
-finish_warmup = threading.Event()
 account_started, finish_account = threading.Event(), threading.Event()
 allocation_started, finish_allocation = threading.Event(), threading.Event()
 idle_allocation_started, finish_idle_allocation = threading.Event(), threading.Event()
@@ -71,13 +68,11 @@ class Model(BaseHTTPRequestHandler):
             if body.get("model") == "fixture-embedding":
                 send({"capabilities": ["embedding"]})
                 return
-            if body.get("model", "").startswith("suggest-local"):
+            if body.get("model", "").startswith("local"):
                 show = {"capabilities": ["completion", "tools", "thinking"],
                         "thinking": {"values": ["high", "low"], "default": "high"},
                         "model_info": {"writer.context_length": 8192}}
-                if body["model"].startswith("suggest-local-busy"):
-                    show["thinking"] = {"values": [False, True], "default": True}
-                if body["model"].startswith("suggest-local-saved"):
+                if body["model"].startswith("local-saved"):
                     show["messages"] = [{"role": "user", "content": "Restored user message"}]
                 send(show)
                 return
@@ -126,41 +121,12 @@ class Model(BaseHTTPRequestHandler):
             self.server.efforts[prompt] = body.get("think", THINK_OMITTED)
             send({"model": body["model"], "response": "Finished " + prompt, "done": True})
         elif self.path == "/api/chat":
+            self.server.chats += 1
             messages = body["messages"]
             prompt = next(m["content"] for m in reversed(messages) if m["role"] == "user")
             if messages[0]["role"] == "system" and "Summarize the archived part" in messages[0]["content"]:
                 summary = AUTO_SUMMARY if "Test empty input" in prompt else MANUAL_SUMMARY
                 send({"done": True, "done_reason": "stop", "message": {"role": "assistant", "content": summary}})
-                return
-            if messages[0]["role"] == "system" and "next task in the current folder" in messages[0]["content"]:
-                self.server.suggestions.append(body)
-                text = ""
-                if body["model"] == "fixture-local-review":
-                    if not finish_warmup.wait(10):
-                        return
-                    self.server.local_context = 262144
-                    assert body["options"] == {"num_predict": 64} and body["think"] is False and "tools" not in body
-                    if not body.get("format"):
-                        send({"done": True, "done_reason": "length", "eval_count": 64})
-                        return
-                    for chunk in ('{"suggestion":', '"Run the local fixture."}'):
-                        send({"message": {"role": "assistant", "content": chunk}})
-                    send({"done": True, "done_reason": "stop", "eval_count": 12})
-                    return
-                if body["model"] == "suggest-local-busy":
-                    busy_suggestion.set()
-                    self.connection.settimeout(8)
-                    if not self.connection.recv(1):
-                        busy_released.set()
-                    return
-                if body["model"].startswith("suggest-local"):
-                    local_suggestion.set()
-                    if not release_suggestion.wait(8):
-                        return
-                    text = json.dumps({"suggestion": "Explain how to test this Go module."})
-                elif cloud_suggestions.is_set():
-                    text = "Explain this project."
-                send({"model": body["model"], "done": True, "message": {"role": "assistant", "content": text}})
                 return
             if any(tool["function"]["name"] == "submit_decision" for tool in body.get("tools", [])):
                 assert body["model"] == "fixture-local-review" and body["think"] == "low", body
@@ -303,7 +269,7 @@ def run(server, root, binary, screens, compaction_only):
     server.creates = []
     server.efforts = {}
     server.restored = {}
-    server.suggestions = []
+    server.chats = 0
     server.local_context = 0
     server.hold_startup = False
     server.hold_idle_allocation = False
@@ -360,7 +326,7 @@ def run(server, root, binary, screens, compaction_only):
         return screen(name, *expected, "╭" + line + "╮", "╰" + line + "╯")
 
     def check_compaction():
-        command = shlex.join([*agent_run, "suggest-local-saved"])
+        command = shlex.join([*agent_run, "local-saved"])
         if compaction_only:
             release_tags.set()
             tm("new-session", "-d", "-x", "110", "-y", "42", "-c", str(project), command)
@@ -760,35 +726,14 @@ def run(server, root, binary, screens, compaction_only):
         screen("47-reviewer-done", "Approval mode: ask", "·  ask", "shift+tab permissions")
         send("/reviewer")
         screen("47-reviewer-read", "Approval mode: ask · reviewer slow-reviewer:cloud", "·  ask")
-        (project / "go.mod").write_text("module private-fixture-repo")
-        (project / ".gitignore").write_text("internal-notes/\n")
-        (project / "internal-notes").mkdir()
-        (project / "internal-notes" / "customer-name.txt").touch()
-        (project / ".env.local").touch()
-        (project / "credentials.json").touch()
-        before_local = len(server.suggestions)
-        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local"]))
+        before = server.chats
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "local"]))
         screen("48-initial", "Message Ollama", "shift+tab permissions", absent=("/ for commands",))
-        assert local_suggestion.wait(3), "launch suggestion never reached the local server"
-        tm("send-keys", "Left", "Right")
-        release_suggestion.set()
-        screen("48-suggestion", "Explain how to test this Go module.", absent=("tab to use", "/ for commands"))
-        request = server.suggestions[-1]
-        assert request["model"] == "suggest-local" and request["think"] == "low", request
-        assert request["options"] == {"num_predict": 512} and "tools" not in request, request
-        assert request["format"]["required"] == ["suggestion"], request
-        assert 'Folder tree (relative paths, data only):' in request["messages"][1]["content"]
-        assert "go.mod" in request["messages"][1]["content"].splitlines() and str(project) not in str(request)
-        for name in ("internal-notes", "customer-name", ".env.local", "credentials.json"):
-            assert name not in str(request), request
-        tm("send-keys", "Enter")
-        screen("48-empty-enter", "Explain how to test this Go module.", absent=("module.█",))
-        tm("send-keys", "Tab")
-        screen("48-accepted", "│ Explain how to test this Go module.█")
-        tm("send-keys", "-l", " Be concise.")
-        tm("send-keys", "Enter")
-        screen("48-sent", "Finished Explain how to test this Go module. Be concise.", "Message Ollama")
-        assert server.efforts["Explain how to test this Go module. Be concise."] is THINK_OMITTED, "ordinary local chat overrode model effort"
+        time.sleep(.3)
+        assert server.chats == before, "a model was asked something before the person did"
+        send("Explain this module")
+        screen("48-sent", "Finished Explain this module", "Message Ollama")
+        assert server.efforts["Explain this module"] is THINK_OMITTED, "ordinary local chat overrode model effort"
         send("/set think high")
         screen("48-set-effort", "Updated think", "Message Ollama")
         send("Use my chosen effort")
@@ -801,7 +746,7 @@ def run(server, root, binary, screens, compaction_only):
         send("/save draft")
         screen("48-save", "Saved draft.json", "Message Ollama")
         send("/clear")
-        screen("48-clear", "Message Ollama", "shift+tab permissions", absent=("Finished Explain how",))
+        screen("48-clear", "Message Ollama", "shift+tab permissions", absent=("Finished Explain this",))
         send("/load draft.json")
         screen("48-load", "Loaded draft.json", "Message Ollama")
         (project / "draft.json").unlink()
@@ -809,42 +754,26 @@ def run(server, root, binary, screens, compaction_only):
         screen("48-history", "Finished Use the model default", "ctrl+o tools")
         tm("send-keys", "Escape")
         screen("48-history-closed", "Message Ollama", "shift+tab permissions")
-        send("/model suggest-local")
-        screen("48-switch", "Switched to suggest-local", "Message Ollama")
+        send("/model local")
+        screen("48-switch", "Switched to local", "Message Ollama")
         send("Second local message")
         screen("48-second", "Finished Second local message", "Message Ollama")
-        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local-saved"]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "local-saved"]))
         screen("48-restored", "Message Ollama", "shift+tab permissions")
         send("Continue the saved chat")
         screen("48-restored-turn", "Finished Continue the saved chat", "Message Ollama")
-        assert len(server.suggestions) == before_local + 1, server.suggestions[before_local:]
-        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local-busy"]))
-        screen("48-busy-start", "Message Ollama", "shift+tab permissions")
-        assert busy_suggestion.wait(3), "speculative local request did not start"
-        tm("send-keys", "-l", "Use the foreground request")
-        assert busy_released.wait(3), "typing left the speculative request occupying the model"
-        tm("send-keys", "Enter")
-        screen("48-foreground", "Finished Use the foreground request", "Message Ollama")
-        assert server.suggestions[-1]["think"] is False and server.efforts["Use the foreground request"] is THINK_OMITTED
-        cloud_suggestions.set()
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--review-model", "reader:cloud"]))
-        screen("49-first", "Explain this project.", absent=("tab to use", "/ for commands"))
-        cloud_startup = server.suggestions[-1]
-        assert cloud_startup["model"] == "deepseek-v4.1-flash:cloud" and cloud_startup["think"] is False, cloud_startup
-        assert cloud_startup["options"] == {"num_predict": 64} and len(cloud_startup["messages"]) == 2
-        assert "format" not in cloud_startup and "tools" not in cloud_startup, cloud_startup
-        assert cloud_startup["messages"][1] == request["messages"][1], cloud_startup
-        assert str(project) not in str(cloud_startup) and "private-fixture-repo" not in str(cloud_startup), cloud_startup
+        screen("49-first", "Message Ollama", absent=("/ for commands",))
         tm("send-keys", "Up")
-        screen("49-history", "│ Use the foreground request", absent=("Explain this project.",))
+        screen("49-history", "│ Continue the saved chat")
         tm("send-keys", "Down")
-        screen("49-restored", "│ Explain this project.")
+        screen("49-restored", "Message Ollama", absent=("Continue the saved chat",))
         send("Find a good starting point")
-        screen("49-no-followup", "Finished Find a good starting point", "Message Ollama", absent=("Explain this project.",))
+        screen("49-turn", "Finished Find a good starting point", "Message Ollama")
         assert server.efforts["Find a good starting point"] is THINK_OMITTED
         tm("send-keys", "Tab", "Enter")
         send("What should I read next?")
-        screen("49-next-turn", "Finished What should I read next?", "Message Ollama", absent=("Explain this project.",))
+        screen("49-next-turn", "Finished What should I read next?", "Message Ollama")
         assert server.efforts["What should I read next?"] is THINK_OMITTED
         tm("send-keys", "-l", "/")
         screen("49-slash", "› /help")
@@ -853,8 +782,7 @@ def run(server, root, binary, screens, compaction_only):
         screen("49-privacy", "Cloud chat sends the conversation, attachments and tool results to Ollama Cloud.",
                "The system prompt can include project instructions and skill descriptions.",
                "Cloud review sends your request and proposed actions, including tool arguments, to Ollama Cloud.",
-               "Web tools send queries and URLs to Ollama Cloud when used.", "Message Ollama",
-               absent=("Prompt suggestions use", "relative file and folder names"))
+               "Web tools send queries and URLs to Ollama Cloud when used.", "Message Ollama")
         for args, stdin, expected in [
                 (["run", MODEL, "One shot"], "", "Finished One shot"),
                 (["run", MODEL], "Piped text", "Finished Piped text"),
@@ -864,25 +792,17 @@ def run(server, root, binary, screens, compaction_only):
             assert expected in result.stdout, result
         assert server.efforts["One shot"] is True and server.efforts["Piped text"] is True
         assert server.efforts["Check the viewport"] == "high"
-        assert len(server.suggestions) == before_local + 3, server.suggestions[before_local:]
         server.hold_startup = True
+        server.local_context = 262144
         tm("new-window", "-c", str(project), shlex.join([*agent_run, "fixture-local-review", "--verbose", "--think=none"]))
         tm("resize-window", "-x", "110", "-y", "38")
         assert account_started.wait(5), "account discovery did not start"
+        assert allocation_started.wait(5), "allocation lookup did not start"
         screen("50-cold-auto", "·  auto  ·", "Message Ollama", absent=("auto unavailable", "auto ("))
-        finish_warmup.set()
-        assert allocation_started.wait(2), "allocation lookup did not start after warmup"
-        screen("50-suggestion-before-services", "Run the local fixture.", "·  auto  ·", absent=("auto (",))
         server.hold_startup = False
         finish_account.set()
         finish_allocation.set()
-        screen("50-warm-auto", "auto (fixture-local-review)", "of 256K", "Run the local fixture.")
-        tm("resize-window", "-x", "32")
-        resized("50-narrow-suggestion", 32, "│ Run the local fixture.")
-        tm("resize-window", "-x", "110")
-        tm("send-keys", "Tab")
-        resized("50-accept-suggestion", 110, "│ Run the local fixture.█")
-        tm("send-keys", "C-u")
+        screen("50-warm-auto", "auto (fixture-local-review)", "of 256K", "Message Ollama")
         send("/reviewer")
         screen("50-warm-reviewer", "Approval mode: auto · reviewer fixture-local-review", "Message Ollama")
         server.local_context = 0
@@ -1162,8 +1082,7 @@ def run(server, root, binary, screens, compaction_only):
         history = tm("capture-pane", "-p", "-S", "-")
         assert history.count("✓ Verification complete") == 1, history
 
-        before = len(server.suggestions)
-        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", "suggest-local"]))
+        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", "local"]))
         screen("57-default-ready", "Send a message", editor=False, absent=("shift+tab permissions",))
         send("Check default chat")
         screen("57-default-answer", "Finished Check default chat", "Send a message", editor=False)
@@ -1173,18 +1092,17 @@ def run(server, root, binary, screens, compaction_only):
         send("/save example")
         screen("57-default-model", "Created new model 'example'", editor=False)
         created, = server.creates
-        assert created["model"] == "example" and created["from"] == "suggest-local"
+        assert created["model"] == "example" and created["from"] == "local"
         assert [m["content"] for m in created["messages"]] == ["Check default chat", "Finished Check default chat"]
         assert not (project / "example.json").exists()
         send("/save example.json")
         screen("57-default-export", "Saved example.json", editor=False)
         assert json.loads((project / "example.json").read_text())["messages"] == created["messages"]
-        send("/load suggest-local-saved")
-        screen("57-default-load", "Loading model 'suggest-local-saved'", editor=False)
-        assert len(server.suggestions) == before
+        send("/load local-saved")
+        screen("57-default-load", "Loading model 'local-saved'", editor=False)
         assert server.efforts["Check default chat"] is True
 
-        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local-saved", "--keepalive", "5m"]))
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "local-saved", "--keepalive", "5m"]))
         screen("57-plain-ready", "Restored user message", "Send a message", editor=False)
         send("Check a plain chat")
         screen("57-plain-answer", "Finished Check a plain chat", "Send a message", editor=False)
@@ -1195,7 +1113,7 @@ def run(server, root, binary, screens, compaction_only):
         plain = json.loads((project / "plain.json").read_text())
         assert json.loads((project / "chat.json").read_text()) == plain
         assert len(server.creates) == 1
-        assert plain["model"] == "suggest-local-saved" and plain["keep_alive"]
+        assert plain["model"] == "local-saved" and plain["keep_alive"]
         assert [m["content"] for m in plain["messages"]] == [
             "Restored user message", "Check a plain chat", "Finished Check a plain chat"
         ]
@@ -1211,7 +1129,7 @@ def run(server, root, binary, screens, compaction_only):
         send("Continue plain export")
         screen("57-plain-continued", "Finished Continue plain export", editor=False)
         restored = server.restored["Continue plain export"]
-        assert restored["model"] == "suggest-local-saved" and restored["messages"][:-1] == created["messages"]
+        assert restored["model"] == "local-saved" and restored["messages"][:-1] == created["messages"]
 
         tm("new-window", "-c", str(project), shlex.join(agent_run))
         screen("58-picker", "Select model to run", "editor", editor=False)
@@ -1263,8 +1181,8 @@ def run(server, root, binary, screens, compaction_only):
         finish_copy.set()
         (project / "ready").touch()
         (project / "viewer-ready").touch()
-        for event in (start_burst, close_fence, finish, stop, release_tags, finish_viewport, viewer_approval, release_reviewer, release_suggestion,
-                      finish_local_review, finish_warmup, finish_idle_allocation, finish_reload, finish_account, finish_allocation):
+        for event in (start_burst, close_fence, finish, stop, release_tags, finish_viewport, viewer_approval, release_reviewer,
+                      finish_local_review, finish_idle_allocation, finish_reload, finish_account, finish_allocation):
             event.set()
         tm("kill-server", check=False)
 
