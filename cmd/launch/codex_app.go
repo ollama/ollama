@@ -1370,7 +1370,9 @@ func codexAppDefaultModelMetadata() codexAppModelMetadata {
 
 func codexAppModelMetadataFromLaunchModel(model LaunchModel) codexAppModelMetadata {
 	metadata := codexAppDefaultModelMetadata()
-	if model.ContextLength > 0 {
+	if model.ServingContextLength > 0 && !model.Remote && !isCloudModelName(model.Name) {
+		metadata.contextWindow = model.ServingContextLength
+	} else if model.ContextLength > 0 {
 		metadata.contextWindow = model.ContextLength
 	}
 	if model.HasCapability("vision") {

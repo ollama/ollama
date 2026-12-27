@@ -3772,3 +3772,56 @@ func mustWriteCodexAppTestCatalog(t *testing.T, slugs ...string) string {
 	}
 	return catalogPath
 }
+
+func TestCodexAppConfigureUsesServingContextLength(t *testing.T) {
+	setTestHome(t, t.TempDir())
+
+	models := []LaunchModel{
+		{Name: "gemma4-fast", ContextLength: 262_144, ServingContextLength: 32_768},
+		{Name: "serving-only", ServingContextLength: 16_384},
+		{Name: "auto-local", ContextLength: 65_536},
+		{Name: "default-local"},
+		{Name: "example:cloud", ContextLength: 1_048_576, ServingContextLength: 32_768},
+		{Name: "remote-alias", Remote: true, ContextLength: 200_000, ServingContextLength: 32_768},
+	}
+	if err := (&CodexApp{}).ConfigureWithModels("gemma4-fast", models); err != nil {
+		t.Fatalf("ConfigureWithModels returned error: %v", err)
+	}
+
+	data, err := os.ReadFile(mustCodexAppModelCatalogPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var catalog struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(data, &catalog); err != nil {
+		t.Fatalf("catalog should be valid JSON: %v", err)
+	}
+
+	want := map[string]float64{
+		"gemma4-fast":   32_768,
+		"serving-only":  16_384,
+		"auto-local":    65_536,
+		"default-local": 128_000,
+		"example:cloud": 1_048_576,
+		"remote-alias":  200_000,
+	}
+	for _, entry := range catalog.Models {
+		slug, _ := entry["slug"].(string)
+		wantCtx, ok := want[slug]
+		if !ok {
+			continue
+		}
+		if got := entry["context_window"]; got != wantCtx {
+			t.Errorf("context_window for %q = %v, want %v", slug, got, wantCtx)
+		}
+		if got := entry["max_context_window"]; got != wantCtx {
+			t.Errorf("max_context_window for %q = %v, want %v", slug, got, wantCtx)
+		}
+		delete(want, slug)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing catalog entries: %v", want)
+	}
+}

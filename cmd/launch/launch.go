@@ -1567,6 +1567,7 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 	}
 	showCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	codexApp := integration == chatGPTIntegrationName || integration == codexAppIntegrationName
 	for i := range resolved {
 		if integration == "claude" {
 			resolved[i].ServingContextLength = 0
@@ -1574,6 +1575,8 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 			if resolved[i].Remote || isCloudModelName(resolved[i].Name) {
 				continue
 			}
+		} else if codexApp {
+			resolved[i].ServingContextLength = 0
 		}
 		if showCtx.Err() == nil {
 			if show, err := c.apiClient.Show(showCtx, &api.ShowRequest{Model: resolved[i].Name}); err == nil {
@@ -1582,7 +1585,7 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 				}
 				// Serving limits must be fresh and come from this launch's server.
 				// Architecture metadata and automatic targets are not allocations.
-				if integration != "claude" || show.RemoteHost != "" || show.RemoteModel != "" {
+				if (!codexApp && integration != "claude") || resolved[i].Remote || isCloudModelName(resolved[i].Name) || show.RemoteHost != "" || show.RemoteModel != "" {
 					continue
 				}
 				if show.ServingContextLength > 0 {
@@ -1590,7 +1593,7 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 					if !known || show.ServingContextLength <= maximum {
 						resolved[i].ServingContextLength = show.ServingContextLength
 					}
-				} else if show.ServingContextLength == 0 && slices.Contains(show.Capabilities, modelpkg.CapabilityCompletion) {
+				} else if integration == "claude" && show.ServingContextLength == 0 && slices.Contains(show.Capabilities, modelpkg.CapabilityCompletion) {
 					switch show.Details.Format {
 					case "gguf", "safetensors":
 						resolved[i].claudeContextFormat = show.Details.Format
