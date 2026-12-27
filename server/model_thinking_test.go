@@ -204,16 +204,20 @@ func TestThinkingResolvedBeforeRenderAndParse(t *testing.T) {
 				if requested != nil {
 					think = &api.ThinkValue{Value: requested}
 				}
+				var budget *int32
+				if requested == "low" {
+					budget = new(int32(12))
+				}
 				var content, reasoning string
 				if endpoint == "chat" {
-					w = createRequest(t, s.ChatHandler, api.ChatRequest{Model: "thinking-qwen", Messages: []api.Message{{Role: "user", Content: "hello"}}, Think: think, Stream: &stream})
+					w = createRequest(t, s.ChatHandler, api.ChatRequest{Model: "thinking-qwen", Messages: []api.Message{{Role: "user", Content: "hello"}}, Think: think, ThinkingBudget: budget, Stream: &stream})
 					var resp api.ChatResponse
 					if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 						t.Fatal(err)
 					}
 					content, reasoning = resp.Message.Content, resp.Message.Thinking
 				} else {
-					w = createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "thinking-qwen", Prompt: "hello", Think: think, Stream: &stream})
+					w = createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "thinking-qwen", Prompt: "hello", Think: think, ThinkingBudget: budget, Stream: &stream})
 					var resp api.GenerateResponse
 					if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 						t.Fatal(err)
@@ -222,6 +226,9 @@ func TestThinkingResolvedBeforeRenderAndParse(t *testing.T) {
 				}
 				if w.Code != http.StatusOK {
 					t.Fatalf("status %d: %s", w.Code, w.Body.String())
+				}
+				if !reflect.DeepEqual(mock.CompletionRequest.ThinkingBudget, budget) {
+					t.Fatalf("thinking budget changed for think=%v", requested)
 				}
 				prompt := mock.CompletionRequest.Prompt
 				if strings.Contains(prompt, "Reasoning effort is set to xhigh") != (requested == "xhigh") {
@@ -427,5 +434,17 @@ func TestThinkingHarmonyDiscoveryPreservesInference(t *testing.T) {
 				t.Fatalf("expected minimum reasoning: %s", mock.CompletionRequest.Prompt)
 			}
 		})
+	}
+}
+
+func TestInvalidThinkingBudget(t *testing.T) {
+	s := &Server{}
+	for _, handler := range []gin.HandlerFunc{s.ChatHandler, s.GenerateHandler} {
+		for _, budget := range []any{-1, 1.5, "12", int64(1 << 31)} {
+			w := createRequest(t, handler, map[string]any{"model": "test", "thinking_budget": budget})
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "thinking_budget") {
+				t.Errorf("budget %v: got %d %s", budget, w.Code, w.Body.String())
+			}
+		}
 	}
 }

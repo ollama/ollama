@@ -115,6 +115,10 @@ type GenerateRequest struct {
 	// before this option was introduced)
 	Think *ThinkValue `json:"think,omitempty"`
 
+	// ThinkingBudget limits reasoning tokens on supported models. Zero requests
+	// immediate closure of the thinking block. Nil leaves generation unchanged.
+	ThinkingBudget *int32 `json:"thinking_budget,omitempty"`
+
 	// Truncate is a boolean that, when set to true, truncates the chat history messages
 	// if the rendered prompt exceeds the context length limit.
 	Truncate *bool `json:"truncate,omitempty"`
@@ -166,6 +170,10 @@ type ChatRequest struct {
 	// Think controls whether thinking/reasoning models will think before
 	// responding. Can be a boolean (true/false) or a model-defined thinking level.
 	Think *ThinkValue `json:"think,omitempty"`
+
+	// ThinkingBudget limits reasoning tokens on supported models. Zero requests
+	// immediate closure of the thinking block. Nil leaves generation unchanged.
+	ThinkingBudget *int32 `json:"thinking_budget,omitempty"`
 
 	// Truncate is a boolean that, when set to true, truncates the chat history messages
 	// if the rendered prompt exceeds the context length limit.

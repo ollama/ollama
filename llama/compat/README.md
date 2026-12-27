@@ -34,6 +34,9 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
 - `003-draft-compute-logs.patch` - prefixes the draft context's compute buffer
   logs with `draft_` so Ollama can track which pool grows after model load.
   Remove it once upstream identifies the context in these messages.
+- `004-reasoning-budget-prefill.patch` - primes the reasoning sampler for
+  rendered prompts that already include the opening tag. Remove once upstream
+  supports reasoning prefill on the completion endpoint.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under

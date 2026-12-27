@@ -331,6 +331,11 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 		return
 	}
 
+	if req.ThinkingBudget != nil && *req.ThinkingBudget < 0 {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "thinking_budget must be non-negative"})
+		return
+	}
+
 	if len(body.Think) > 0 {
 		if err := json.Unmarshal(body.Think, &req.Think); err != nil {
 			err = s.thinkingInputError(c.Request.Context(), req.Model, err)
@@ -786,6 +791,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			PreservedTokens: preservedTokensForCompletion(builtinParser),
 			LeadingBOS:      leadingBOS,
 			ThinkingClose:   thinkingClose,
+			ThinkingBudget:  req.ThinkingBudget,
 			FormatFrames:    formatFrames,
 		}, func(cr llm.CompletionResponse) {
 			if parserErr != nil {
@@ -3140,6 +3146,11 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		return
 	}
 
+	if req.ThinkingBudget != nil && *req.ThinkingBudget < 0 {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "thinking_budget must be non-negative"})
+		return
+	}
+
 	if len(body.Think) > 0 {
 		if err := json.Unmarshal(body.Think, &req.Think); err != nil {
 			err = s.thinkingInputError(c.Request.Context(), req.Model, err)
@@ -3482,6 +3493,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			ToolCallTag:     toolCallTagForCompletion(toolParser),
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
+			ThinkingBudget:  req.ThinkingBudget,
 			FormatFrames:    formatFrames,
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {
@@ -3599,14 +3611,15 @@ func prepareNativeChatRequest(ctx context.Context, m *Model, r llm.LlamaServer, 
 func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model, r llm.LlamaServer, opts *api.Options, msgs []api.Message, checkpointStart, checkpointLoaded time.Time) {
 	truncate := req.Truncate == nil || *req.Truncate
 	nativeReq, err := prepareNativeChatRequest(c.Request.Context(), m, r, opts, llm.ChatRequest{
-		Messages:    msgs,
-		Tools:       req.Tools,
-		Format:      req.Format,
-		Options:     opts,
-		Think:       req.Think,
-		Shift:       req.Shift == nil || *req.Shift,
-		Logprobs:    req.Logprobs,
-		TopLogprobs: req.TopLogprobs,
+		Messages:       msgs,
+		Tools:          req.Tools,
+		Format:         req.Format,
+		Options:        opts,
+		Think:          req.Think,
+		ThinkingBudget: req.ThinkingBudget,
+		Shift:          req.Shift == nil || *req.Shift,
+		Logprobs:       req.Logprobs,
+		TopLogprobs:    req.TopLogprobs,
 
 		DropIncompleteToolCalls: middleware.IsAnthropicRequest(c.Request.Context()),
 	}, truncate)

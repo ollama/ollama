@@ -231,8 +231,9 @@ type CompletionRequest struct {
 	// ThinkingClose holds the strings any of which ends the thinking the
 	// response begins with, which Format leaves free; none when the response
 	// starts in content.
-	ThinkingClose []string
-	FormatFrames  *model.StructuredOutputFrames // MLX framed structured output, when the parser supplies it
+	ThinkingClose  []string
+	ThinkingBudget *int32
+	FormatFrames   *model.StructuredOutputFrames // MLX framed structured output, when the parser supplies it
 
 	// Logprobs specifies whether to include log probabilities in the response
 	Logprobs bool
@@ -242,12 +243,13 @@ type CompletionRequest struct {
 }
 
 type ChatRequest struct {
-	Messages []api.Message
-	Tools    api.Tools
-	Format   json.RawMessage
-	Options  *api.Options
-	Think    *api.ThinkValue
-	Shift    bool
+	Messages       []api.Message
+	Tools          api.Tools
+	Format         json.RawMessage
+	Options        *api.Options
+	Think          *api.ThinkValue
+	ThinkingBudget *int32
+	Shift          bool
 
 	// Omit unfinished calls when generation hits a token limit.
 	DropIncompleteToolCalls bool

@@ -93,6 +93,27 @@ The reasoning output and answer use separate fields. Chat returns `message.think
   </Tab>
 </Tabs>
 
+## Limit thinking tokens
+
+On supported local models, set `thinking_budget` on `/api/chat` or `/api/generate` to limit the first thinking block. For example, allow 128 thinking tokens within a total of 512 generated tokens.
+
+```shell
+curl http://localhost:11434/api/generate -d '{
+  "model": "qwen3.5",
+  "prompt": "What is 19 times 23?",
+  "think": true,
+  "thinking_budget": 128,
+  "options": {"num_predict": 512},
+  "stream": false
+}'
+```
+
+The budget leaves the model's `think` setting and default unchanged. Omit it for normal generation. Use a non-negative integer, with zero to close thinking immediately. The sampler can finish a UTF-8 character before closing the block. The closing tokens and answer also count toward `num_predict`, so leave room for both.
+
+A short budget can cut off a thought mid-sentence. The model may continue its explanation in the answer after the thinking block closes.
+
+This applies to llama-server completions with recognized `<think>` or Gemma 4 thought markers, and native chat templates that supply reasoning markers. Raw prompts, MLX and models without supported markers ignore the budget.
+
 ## Stream the reasoning trace
 
 Thinking streams interleave reasoning tokens before answer tokens. Detect the first `thinking` chunk to render a "thinking" section, then switch to the final reply once `message.content` arrives.
