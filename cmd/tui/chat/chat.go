@@ -101,6 +101,8 @@ type chatModel struct {
 	layout     layout
 
 	notice, armedKey string
+	passing          bool // notice goes away by itself
+	passed           int  // counts those, so only the last one's timer matters
 	queued           []queuedInput
 	sent             []sent
 	sentID           int
@@ -241,8 +243,35 @@ func (m *chatModel) start(in Input) tea.Cmd {
 	return tea.Batch(m.turn.tick(), m.turn.wait())
 }
 
+// noticeTakes is how long a notice stays when it only confirms what was done.
+const noticeTakes = 2 * time.Second
+
+type noticeOver struct {
+	number int
+	text   string
+}
+
+// confirm shows a notice that goes away by itself.
+func (m *chatModel) confirm(text string) { m.notice, m.passing = text, true }
+
 func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	_, cmd := m.update(msg)
+	if m.passing {
+		// Started here, the timer can't hold up commands that run one by one.
+		m.passing = false
+		m.passed++
+		over := noticeOver{m.passed, m.notice}
+		cmd = tea.Batch(cmd, tea.Tick(noticeTakes, func(time.Time) tea.Msg { return over }))
+	}
+	return m, cmd
+}
+
+func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch v := msg.(type) {
+	case noticeOver:
+		if v == (noticeOver{m.passed, m.notice}) {
+			m.notice = ""
+		}
 	case allocationMsg:
 		if m.allocation == v.request && m.turn == nil {
 			m.allocation = nil
@@ -414,7 +443,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.transcript.leftScreen()
 		return m, m.title()
 	case chatClipboardCopiedMsg:
-		m.notice = fmt.Sprintf("Copied %d characters", v.chars)
+		m.confirm(fmt.Sprintf("Copied %d characters", v.chars))
 	case chatClipboardErrorMsg:
 		m.notice = v.err.Error()
 	}

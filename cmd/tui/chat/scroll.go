@@ -305,15 +305,15 @@ func (m *chatModel) toggle(output bool) tea.Cmd {
 	t := &m.transcript
 	if output {
 		t.show.output = !t.show.output
-		m.notice = map[bool]string{true: "Output shown", false: "Output hidden"}[t.show.output]
+		m.confirm(map[bool]string{true: "Output shown", false: "Output hidden"}[t.show.output])
 	} else {
 		if m.state.SuppressThinking {
-			m.notice = "Thinking hidden by --hidethinking"
+			m.confirm("Thinking hidden by --hidethinking")
 			return nil
 		}
 		t.show.thinking = !t.show.thinking
 		m.state.HideThinking = !t.show.thinking
-		m.notice = map[bool]string{true: "Thinking shown", false: "Thinking hidden"}[t.show.thinking]
+		m.confirm(map[bool]string{true: "Thinking shown", false: "Thinking hidden"}[t.show.thinking])
 	}
 	if t.history != nil {
 		m.layoutHistory()
