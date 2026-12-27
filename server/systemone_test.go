@@ -175,6 +175,8 @@ func TestSystemOneHandler(t *testing.T) {
 	createSafetensorsTestModel(t, "safetensors-tev1", config, []manifest.Layer{params})
 	config.Renderer = "d3"
 	createSafetensorsTestModel(t, "safetensors-d3", config, []manifest.Layer{params})
+	config.Renderer = "nemotron-decision"
+	createSafetensorsTestModel(t, "safetensors-nemotron", config, []manifest.Layer{params})
 	config.Renderer = "autotrust-decision"
 	createSafetensorsTestModel(t, "safetensors-autotrust-decision", config, []manifest.Layer{params})
 	config.Renderer = "strands"
@@ -237,6 +239,8 @@ func TestSystemOneHandler(t *testing.T) {
 	const prefix = `{"model":"decision-test","state":"`
 	const suffix = `","questions":{"refund":{"type":"noul","instructions":"Refund requested?","criteria":{}}}}`
 	stateLimit := (64 << 10) - len(prefix) - len(suffix)
+	const nemotronPrefix = `{"model":"safetensors-nemotron","state":"`
+	nemotronLimit := (64 << 10) - len(nemotronPrefix) - len(suffix)
 	image := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("image"), 16<<10))
 	const imagePrefix = `{"model":"safetensors-clef","state":"x","questions":{"refund":{"type":"noul","instructions":"q"}},"images":["`
 	largeText := strings.Replace(prefix+strings.Repeat("x", stateLimit+1)+suffix, "decision-test", "safetensors-clef", 1)
@@ -284,6 +288,7 @@ func TestSystemOneHandler(t *testing.T) {
 		{"missing model", `{"model":"missing","state":"x","questions":{"x":{"type":"noul","instructions":"q"}}}`, nil, 404, 0, false},
 		{"cloud", `{"model":"decision:cloud","state":"x","questions":{"x":{"type":"noul","instructions":"q"}}}`, nil, 400, 0, false},
 		{"safetensors success", `{"model":"safetensors-decision","state":"x","questions":{"refund":{"type":"noul","instructions":"q"}}}`, nil, 200, 1, false},
+		{"Nemotron safetensors", `{"model":"safetensors-nemotron","state":"x","questions":{"refund":{"type":"noul","instructions":"q"}}}`, nil, 200, 1, false},
 		{"D3 safetensors", `{"model":"safetensors-d3","state":"x","questions":{"pick":{"type":"choice","instructions":"q","criteria":{"a":null,"b":null}}}}`, nil, 200, 1, false},
 		{"AutoTrust decision safetensors", `{"model":"safetensors-autotrust-decision","state":"x","questions":{"pick":{"type":"choice","instructions":"q","criteria":{"a":null,"b":null}}}}`, nil, 200, 1, false},
 		{"AutoTrust decision needs six score levels", `{"model":"safetensors-autotrust-decision","state":"x","questions":{"rating":{"type":"score","instructions":"q","criteria":[0,1,2,3,4]}}}`, nil, 400, 0, false},
@@ -304,6 +309,8 @@ func TestSystemOneHandler(t *testing.T) {
 		{"Tev1 empty description", `{"model":"safetensors-tev1","state":"x","questions":{"refund":{"type":"choice","instructions":"q","criteria":{"a":"","b":"B"}}}}`, nil, 400, 0, false},
 		{"safetensors missing capability", `{"model":"safetensors-undeclared","state":"x","questions":{"x":{"type":"noul","instructions":"q"}}}`, nil, 400, 0, false},
 		{"bad JSON", `{`, nil, 400, 0, false},
+		{"Nemotron at text limit", nemotronPrefix + strings.Repeat("x", nemotronLimit) + suffix, nil, 200, 1, false},
+		{"Nemotron over text limit", nemotronPrefix + strings.Repeat("x", nemotronLimit+1) + suffix, nil, 413, 0, false},
 		{"at text limit", prefix + strings.Repeat("<", stateLimit) + suffix, nil, 200, 1, false},
 		{"over text limit", prefix + strings.Repeat("x", stateLimit+1) + suffix, nil, 413, 0, false},
 		{"oversized missing model returns not found", strings.Replace(prefix+strings.Repeat("x", stateLimit+32)+suffix, "decision-test", "missing", 1), nil, 404, 0, false},
@@ -454,6 +461,10 @@ func TestSystemOneHandler(t *testing.T) {
 					if len(runner.request.Rows) != 0 {
 						t.Fatal("pointer head must bypass chat templates")
 					}
+				} else if ref.model.Load().Config.Renderer == "nemotron-decision" {
+					if n := runner.request.Native; n == nil || len(n.Questions) != 1 || n.Questions[0].Name != "refund" || prompt != "" {
+						t.Fatalf("expected native question, got %+v", runner.request)
+					}
 				} else if ref.model.Load().HasGoTemplate {
 					if !strings.HasPrefix(prompt, "custom:system:Model-specific scoring instructions.\nuser:") || !strings.HasSuffix(prompt, "answer:") {
 						t.Fatalf("scorer did not receive the Modelfile template output: %q", prompt)
@@ -546,5 +557,11 @@ func TestSystemOneHandlerCloudPassthrough(t *testing.T) {
 	}
 	if len(decisionResp.Answers) != 1 {
 		t.Fatalf("expected one answer, got %s", string(body))
+	}
+}
+
+func TestNemotronMetadataBounded(t *testing.T) {
+	if !isSafetensorsMetadataFile("decision.json") {
+		t.Error("no size limit for decision.json")
 	}
 }

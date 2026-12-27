@@ -6,7 +6,8 @@ Use Ollama's API to build applications with cloud or local models.
 
 ## Get started
 
-Call cloud models with an [API key](https://ollama.com/settings/keys). No Ollama installation required. Start with the [API quickstart](/quickstart#build-an-application).
+- **Through your local Ollama server.** With Ollama installed, [sign in](/api/authentication#signing-in) with `ollama signin` or in the Ollama app. Send requests to your local API using a `:cloud` model available to your account, such as `gemma4:cloud`. Inference runs in Ollama's cloud. Ollama handles authentication, so you can send requests without creating or passing an API key.
+- **Directly through the hosted API.** To call cloud models at `https://ollama.com`, use an [Ollama API key](/cloud/api). You can follow the [API quickstart](/quickstart#build-an-application) without installing Ollama.
 
 To run models on your computer, [install Ollama and run a local model](/quickstart#run-a-model-locally).
 
@@ -20,13 +21,11 @@ To run models on your computer, [install Ollama and run a local model](/quicksta
 
 The Anthropic client appends `/v1/messages` to its base URL.
 
-Cloud requests need an API key. Local requests do not. To use cloud models through your local server, [sign in to Ollama](/api/authentication#signing-in).
-
 Creating or deleting models requires a local Ollama server. For supported API features, see [OpenAI compatibility](/api/openai-compatibility) and [Anthropic compatibility](/api/anthropic-compatibility).
 
 ## Ollama API example
 
-Set `OLLAMA_API_KEY` to your [API key](https://ollama.com/settings/keys), then call a cloud model:
+To call a cloud model directly, set `OLLAMA_API_KEY` to your [API key](https://ollama.com/settings/keys):
 
 ```shell
 curl https://ollama.com/api/chat \

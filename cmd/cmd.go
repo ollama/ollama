@@ -38,6 +38,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/term"
 
+	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/config"
 	"github.com/ollama/ollama/cmd/launch"
@@ -55,7 +56,6 @@ import (
 	"github.com/ollama/ollama/readline"
 	"github.com/ollama/ollama/server"
 	"github.com/ollama/ollama/types/model"
-	"github.com/ollama/ollama/types/syncmap"
 	"github.com/ollama/ollama/version"
 )
 
@@ -415,38 +415,23 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 	var g errgroup.Group
 	g.SetLimit(max(runtime.GOMAXPROCS(0)-1, 1))
 
-	files := syncmap.NewSyncMap[string, string]()
-	fileNames := createRequestFileNames(req.Files)
-	for f, digest := range req.Files {
-		g.Go(func() error {
-			if _, err := createBlob(cmd, client, f, digest, p, local); err != nil {
-				return err
-			}
-
-			files.Store(fileNames[f], digest)
-			return nil
-		})
+	queueBlobs := func(files map[string]string) map[string]string {
+		names := createRequestFileNames(files)
+		digests := make(map[string]string, len(files))
+		for path, digest := range files {
+			digests[names[path]] = digest
+			g.Go(func() error {
+				return createBlob(cmd, client, path, digest, p, local)
+			})
+		}
+		return digests
 	}
 
-	draftFiles := syncmap.NewSyncMap[string, string]()
-	draftFileNames := createRequestFileNames(req.DraftFiles)
-	for f, digest := range req.DraftFiles {
-		g.Go(func() error {
-			if _, err := createBlob(cmd, client, f, digest, p, local); err != nil {
-				return err
-			}
-
-			draftFiles.Store(draftFileNames[f], digest)
-			return nil
-		})
-	}
-
+	req.Files = queueBlobs(req.Files)
+	req.DraftFiles = queueBlobs(req.DraftFiles)
 	if err := g.Wait(); err != nil {
 		return err
 	}
-
-	req.Files = files.Items()
-	req.DraftFiles = draftFiles.Items()
 
 	bars := make(map[string]*progress.Bar)
 	fn := func(resp api.ProgressResponse) error {
@@ -572,28 +557,28 @@ func sharedBlobStore(ctx context.Context, client *api.Client) bool {
 // createBlob makes the file at path available to the server under digest,
 // writing it straight into the shared blob store when local is set and
 // uploading it otherwise. Blobs the server already has are skipped.
-func createBlob(cmd *cobra.Command, client *api.Client, path string, digest string, p *progress.Progress, local bool) (string, error) {
+func createBlob(cmd *cobra.Command, client *api.Client, path string, digest string, p *progress.Progress, local bool) error {
 	if exists, err := client.HeadBlob(cmd.Context(), digest); err != nil {
-		return "", err
+		return err
 	} else if exists {
-		return digest, nil
+		return nil
 	}
 
 	realPath, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", err
+		return err
 	}
 
 	bin, err := os.Open(realPath)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer bin.Close()
 
 	// Get file info to retrieve the size
 	fileInfo, err := bin.Stat()
 	if err != nil {
-		return "", err
+		return err
 	}
 	fileSize := fileInfo.Size()
 
@@ -624,17 +609,14 @@ func createBlob(cmd *cobra.Command, client *api.Client, path string, digest stri
 	if local {
 		layer, err := manifest.NewLayer(reader, "")
 		if err != nil {
-			return "", err
+			return err
 		}
 		if layer.Digest != digest {
-			return "", fmt.Errorf("%s changed during create: expected digest %s, got %s", path, digest, layer.Digest)
+			return fmt.Errorf("%s changed during create: expected digest %s, got %s", path, digest, layer.Digest)
 		}
-		return digest, nil
+		return nil
 	}
-	if err := client.CreateBlob(cmd.Context(), digest, reader); err != nil {
-		return "", err
-	}
-	return digest, nil
+	return client.CreateBlob(cmd.Context(), digest, reader)
 }
 
 type progressWriter struct {
@@ -773,25 +755,26 @@ func handleCloudAuthorizationError(err error) bool {
 // TEMP(drifkin): To match legacy `ollama run some-model:cloud` behavior, we
 // best-effort pull cloud stub files for any explicit cloud source models.
 // Remove this once `/api/tags` is cloud-aware.
-func ensureCloudStub(ctx context.Context, client *api.Client, modelName string) {
+// Return the installed list for the chat picker only if no pull changed it.
+func ensureCloudStub(ctx context.Context, client *api.Client, modelName string) *api.ListResponse {
 	if !modelref.HasExplicitCloudSource(modelName) {
-		return
+		return nil
 	}
 
 	normalizedName, _, err := modelref.NormalizePullName(modelName)
 	if err != nil {
 		slog.Warn("failed to normalize pull name", "model", modelName, "error", err, "normalizedName", normalizedName)
-		return
+		return nil
 	}
 
 	listResp, err := client.List(ctx)
 	if err != nil {
 		slog.Warn("failed to list models", "error", err)
-		return
+		return nil
 	}
 
 	if hasListedModelName(listResp.Models, modelName) || hasListedModelName(listResp.Models, normalizedName) {
-		return
+		return listResp
 	}
 
 	logutil.Trace("pulling cloud stub", "model", modelName, "normalizedName", normalizedName)
@@ -803,6 +786,7 @@ func ensureCloudStub(ctx context.Context, client *api.Client, modelName string) 
 	if err != nil {
 		slog.Warn("failed to pull cloud stub", "model", modelName, "error", err)
 	}
+	return nil
 }
 
 func hasListedModelName(models []api.ListModelResponse, name string) bool {
@@ -821,7 +805,14 @@ func hasListedModelName(models []api.ListModelResponse, name string) bool {
 // name the caller should continue with. verb is the user-facing command
 // ("run" or "pull") used in hint text.
 func showOrPullModel(cmd *cobra.Command, client *api.Client, name, runner string, insecure bool, verb string) (*api.ShowResponse, string, error) {
-	info, err := client.Show(cmd.Context(), &api.ShowRequest{Model: name, Runner: runner})
+	var info *api.ShowResponse
+	var err error
+	if experimentalChat(cmd) {
+		info, name, err = showRunModel(cmd.Context(), client, name, runner, true)
+	} else {
+		// Without -x, cloud/ is a registry namespace like any other.
+		info, err = client.Show(cmd.Context(), &api.ShowRequest{Model: name, Runner: runner})
+	}
 	if err == nil {
 		return info, name, nil
 	}
@@ -841,13 +832,23 @@ func showOrPullModel(cmd *cobra.Command, client *api.Client, name, runner string
 }
 
 func RunHandler(cmd *cobra.Command, args []string) error {
-	interactive := true
+	if len(args) == 0 {
+		if !experimentalChat(cmd) || !isInteractiveTerminal() {
+			return errors.New("ollama run needs a model, like: ollama run gemma4")
+		}
+		name, err := launch.ResolveRunModel(cmd.Context(), launch.RunModelRequest{ForcePicker: true})
+		if errors.Is(err, tui.ErrCancelled) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		args = []string{name}
+	}
 
 	opts := runOptions{
-		Model:       args[0],
-		WordWrap:    os.Getenv("TERM") == "xterm-256color",
-		Options:     map[string]any{},
-		ShowConnect: true,
+		Model:   args[0],
+		Options: map[string]any{},
 	}
 
 	if flag := cmd.Flags().Lookup("runner"); flag != nil {
@@ -901,21 +902,23 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		}
 		opts.KeepAlive = &api.Duration{Duration: d}
 	}
+	var taskFlag string
+	for _, name := range taskFlags {
+		if f := cmd.Flags().Lookup(name); f != nil && f.Changed && (f.Value.Type() != "bool" || f.Value.String() == "true") {
+			taskFlag = name
+			break
+		}
+	}
+	if mode, _ := cmd.Flags().GetString("permission-mode"); !slices.Contains([]string{"", "ask", "auto", "full"}, mode) {
+		return fmt.Errorf("--permission-mode takes ask, auto or full, not %q", mode)
+	}
 
 	prompts := args[1:]
 	stdinPiped := !term.IsTerminal(int(os.Stdin.Fd()))
-	if stdinPiped {
-		opts.ShowConnect = false
-		opts.WordWrap = false
-		interactive = false
-	}
-	if len(prompts) > 0 {
-		interactive = false
-	}
-	// Be quiet if we're redirecting to a pipe or file
-	if !term.IsTerminal(int(os.Stdout.Fd())) {
-		interactive = false
-	}
+	stdoutTTY := term.IsTerminal(int(os.Stdout.Fd()))
+	terminal := !stdinPiped && stdoutTTY
+	interactive := terminal && len(prompts) == 0
+	opts.ShowConnect = !stdinPiped
 
 	nowrap, err := cmd.Flags().GetBool("nowordwrap")
 	if err != nil {
@@ -923,7 +926,7 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	}
 	// Wrapping rewrites the line with cursor escapes, which only a terminal
 	// can interpret; piped or redirected output stays plain text.
-	opts.WordWrap = !nowrap && term.IsTerminal(int(os.Stdout.Fd()))
+	opts.WordWrap = !nowrap && stdoutTTY
 
 	// Fill out the rest of the options based on information about the
 	// model.
@@ -937,7 +940,7 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	info, name, err := showOrPullModel(cmd, client, args[0], opts.Runner, insecure, "run")
+	info, name, err := showOrPullModel(cmd, client, opts.Model, opts.Runner, insecure, "run")
 	if err != nil {
 		if handleCloudAuthorizationError(err) {
 			return nil
@@ -948,21 +951,13 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	// variant), so make sure downstream requests use it.
 	opts.Model = name
 
-	ensureCloudStub(cmd.Context(), client, name)
-
-	opts.Think, err = inferThinkingOption(&info.Capabilities, &opts, thinkFlag.Changed)
-	if err != nil {
-		return err
-	}
+	installed := ensureCloudStub(cmd.Context(), client, name)
 
 	applyShowResponseToRunOptions(&opts, info)
 
-	// prepend stdin to the prompt if provided; speech models read it as it
-	// arrives instead. Models that also chat speak when --voice is given and
-	// chat otherwise.
-	speech := slices.Contains(info.Capabilities, model.CapabilitySpeech) &&
-		(!slices.Contains(info.Capabilities, model.CapabilityCompletion) || cmd.Flags().Changed("voice"))
-	if stdinPiped && !speech {
+	capability := runCapability(info.Capabilities, cmd.Flags().Changed("voice"))
+	// Speech streams stdin. The other handlers consume a text prompt.
+	if stdinPiped && capability != model.CapabilitySpeech {
 		in, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			return err
@@ -976,21 +971,38 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	}
 	opts.Prompt = strings.Join(prompts, " ")
 
-	if slices.Contains(info.Capabilities, model.CapabilityDecision) {
-		return runDecision(cmd, opts, interactive)
-	}
-	if cmd.Flags().Changed("ask") {
+	if cmd.Flags().Changed("ask") && capability != model.CapabilityDecision {
 		return fmt.Errorf("%s is not a decision model, so it can't answer --ask questions", name)
 	}
-	if cmd.Flags().Changed("voice") && !speech {
+	if cmd.Flags().Changed("voice") && capability != model.CapabilityDecision && !slices.Contains(info.Capabilities, model.CapabilitySpeech) {
 		return fmt.Errorf("%s is not a speech model, so it can't use --voice", name)
 	}
 
-	// Check if this is an embedding model
-	isEmbeddingModel := slices.Contains(info.Capabilities, model.CapabilityEmbedding)
-
-	// If it's an embedding model, handle embedding generation
-	if isEmbeddingModel {
+	mode := runPermissionMode(cmd, interactive)
+	agentChat := mode != "off" && capability == model.CapabilityCompletion && useAgentSession(interactive, opts, info)
+	if !agentChat || !interactive {
+		opts.Think, err = inferThinkingOption(&info.Capabilities, &opts, thinkFlag.Changed)
+		if err != nil {
+			return err
+		}
+	}
+	tools := opts.Format == "" && agent.SupportsTasks(info.Capabilities)
+	if taskFlag != "" && !(agentChat && tools) {
+		if taskFlag == "x-auto-verify" && mode == "off" && tools {
+			return errors.New("enable tools with --permission-mode, --auto or --yolo to use --x-auto-verify for a one-shot run")
+		}
+		if taskFlag == "review-model" && mode == "off" && tools {
+			return errors.New("use --auto with --review-model for a one-shot run")
+		}
+		return fmt.Errorf("--%s requires a tool-capable task session", taskFlag)
+	}
+	if agentChat {
+		return runAgentSession(cmd, client, opts, info, mode, installed)
+	}
+	switch capability {
+	case model.CapabilityDecision:
+		return runDecision(cmd, opts, interactive)
+	case model.CapabilityEmbedding:
 		if opts.Prompt == "" {
 			return errors.New("embedding models require input text. Usage: ollama run " + name + " \"your text here\"")
 		}
@@ -1007,9 +1019,7 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		}
 
 		return generateEmbedding(cmd, name, opts.Prompt, opts.KeepAlive, truncate, dimensions)
-	}
-
-	if speech {
+	case model.CapabilitySpeech:
 		voice, err := cmd.Flags().GetString("voice")
 		if err != nil {
 			return err
@@ -1019,9 +1029,7 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 			input = os.Stdin
 		}
 		return runSpeech(cmd.Context(), name, voice, opts.Prompt, input, interactive)
-	}
-
-	if slices.Contains(info.Capabilities, model.CapabilityImage) {
+	case model.CapabilityImage:
 		return errors.New("image generation models are not currently supported")
 	}
 
@@ -1062,6 +1070,21 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+func runCapability(caps []model.Capability, voice bool) model.Capability {
+	switch {
+	case slices.Contains(caps, model.CapabilityDecision):
+		return model.CapabilityDecision
+	case slices.Contains(caps, model.CapabilityEmbedding):
+		return model.CapabilityEmbedding
+	case slices.Contains(caps, model.CapabilitySpeech) && (voice || !slices.Contains(caps, model.CapabilityCompletion)):
+		return model.CapabilitySpeech
+	case slices.Contains(caps, model.CapabilityImage):
+		return model.CapabilityImage
+	default:
+		return model.CapabilityCompletion
+	}
+}
+
 func SigninHandler(cmd *cobra.Command, args []string) error {
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
@@ -1076,7 +1099,9 @@ func SigninHandler(cmd *cobra.Command, args []string) error {
 			fmt.Println()
 
 			if aErr.SigninURL != "" {
-				_ = browser.OpenURL(aErr.SigninURL)
+				if launch.ShouldOpenBrowser() {
+					_ = browser.OpenURL(aErr.SigninURL)
+				}
 				fmt.Printf(ConnectInstructions, aErr.SigninURL)
 			}
 			return nil
@@ -1397,7 +1422,7 @@ func ShowHandler(cmd *cobra.Command, args []string) error {
 	if flagsSet == 1 {
 		switch showType {
 		case "license":
-			fmt.Println(resp.License)
+			printLicense(os.Stdout, resp)
 		case "modelfile":
 			fmt.Println(resp.Modelfile)
 		case "parameters":
@@ -1412,6 +1437,37 @@ func ShowHandler(cmd *cobra.Command, args []string) error {
 	}
 
 	return showInfo(resp, verbose, os.Stdout)
+}
+
+// showLicenses returns the license layers to display. Older servers send
+// only the joined License string and no list, so fall back to it.
+func showLicenses(resp *api.ShowResponse) []string {
+	if len(resp.Licenses) > 0 {
+		return resp.Licenses
+	}
+	if resp.License != "" {
+		return []string{resp.License}
+	}
+	return nil
+}
+
+// printLicense writes the license text. When a model carries more than one
+// license, each is printed under its own header so the boundaries are clear.
+func printLicense(w io.Writer, resp *api.ShowResponse) {
+	licenses := showLicenses(resp)
+	if len(licenses) > 1 {
+		for i, license := range licenses {
+			if i > 0 {
+				fmt.Fprintln(w)
+			}
+			fmt.Fprintf(w, "License %d of %d\n\n", i+1, len(licenses))
+			fmt.Fprintln(w, strings.TrimRight(license, "\n"))
+		}
+		return
+	}
+	if len(licenses) == 1 {
+		fmt.Fprintln(w, licenses[0])
+	}
 }
 
 func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
@@ -1662,9 +1718,18 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 		})
 	}
 
-	if resp.License != "" {
-		tableRender("License", func() [][]string {
-			return head(resp.License, 2)
+	if licenses := showLicenses(resp); len(licenses) > 0 {
+		tableRender("License", func() (rows [][]string) {
+			if len(licenses) == 1 {
+				return head(licenses[0], 2)
+			}
+			for _, license := range licenses {
+				line, _, _ := strings.Cut(strings.TrimSpace(license), "\n")
+				if line != "" {
+					rows = append(rows, []string{"", line})
+				}
+			}
+			return rows
 		})
 	}
 
@@ -1842,24 +1907,26 @@ func pullModelWithProgress(ctx context.Context, client *api.Client, name, runner
 type generateContextKey string
 
 type runOptions struct {
-	Model          string
-	Runner         string
-	ParentModel    string
-	LoadedMessages []api.Message
-	Prompt         string
-	Messages       []api.Message
-	WordWrap       bool
-	Format         string
-	System         string
-	Images         []api.ImageData
-	Options        map[string]any
-	MultiModal     bool
-	KeepAlive      *api.Duration
-	Think          *api.ThinkValue
-	HideThinking   bool
-	ShowConnect    bool
-	Decision       bool
-	Questions      *api.SystemOneQuestions
+	Model            string
+	Runner           string
+	ParentModel      string
+	LoadedMessages   []api.Message
+	Prompt           string
+	Messages         []api.Message
+	WordWrap         bool
+	Format           string
+	System           string
+	Images           []api.ImageData
+	Options          map[string]any
+	MultiModal       bool
+	KeepAlive        *api.Duration
+	Think            *api.ThinkValue
+	ThinkingControls *model.Thinking
+	NoThinking       bool
+	HideThinking     bool
+	ShowConnect      bool
+	Decision         bool
+	Questions        *api.SystemOneQuestions
 }
 
 func (r runOptions) Copy() runOptions {
@@ -1896,30 +1963,40 @@ func (r runOptions) Copy() runOptions {
 	}
 
 	return runOptions{
-		Model:          r.Model,
-		Runner:         r.Runner,
-		ParentModel:    r.ParentModel,
-		LoadedMessages: loadedMessages,
-		Prompt:         r.Prompt,
-		Messages:       messages,
-		WordWrap:       r.WordWrap,
-		Format:         r.Format,
-		System:         r.System,
-		Images:         images,
-		Options:        opts,
-		MultiModal:     r.MultiModal,
-		KeepAlive:      r.KeepAlive,
-		Think:          think,
-		HideThinking:   r.HideThinking,
-		ShowConnect:    r.ShowConnect,
-		Decision:       r.Decision,
-		Questions:      r.Questions,
+		Model:            r.Model,
+		Runner:           r.Runner,
+		ParentModel:      r.ParentModel,
+		LoadedMessages:   loadedMessages,
+		Prompt:           r.Prompt,
+		Messages:         messages,
+		WordWrap:         r.WordWrap,
+		Format:           r.Format,
+		System:           r.System,
+		Images:           images,
+		Options:          opts,
+		MultiModal:       r.MultiModal,
+		KeepAlive:        r.KeepAlive,
+		Think:            think,
+		ThinkingControls: r.ThinkingControls.Clone(),
+		NoThinking:       r.NoThinking,
+		HideThinking:     r.HideThinking,
+		ShowConnect:      r.ShowConnect,
+		Decision:         r.Decision,
+		Questions:        r.Questions,
 	}
 }
 
 func applyShowResponseToRunOptions(opts *runOptions, info *api.ShowResponse) {
 	opts.ParentModel = info.Details.ParentModel
 	opts.LoadedMessages = slices.Clone(info.Messages)
+	opts.ThinkingControls = nil
+	if info.Thinking.Valid() {
+		opts.ThinkingControls = info.Thinking.Clone()
+	}
+	opts.NoThinking = len(info.Capabilities) > 0 && !slices.Contains(info.Capabilities, model.CapabilityThinking)
+	if opts.ThinkingControls != nil && len(opts.ThinkingControls.Values) == 1 && opts.ThinkingControls.Supports(false) {
+		opts.NoThinking = true
+	}
 	opts.MultiModal = slices.Contains(info.Capabilities, model.CapabilityVision) ||
 		slices.Contains(info.Capabilities, model.CapabilityAudio)
 
@@ -1936,8 +2013,30 @@ func applyShowResponseToRunOptions(opts *runOptions, info *api.ShowResponse) {
 }
 
 type displayResponseState struct {
-	lineLength int
-	wordBuffer string
+	lineLength      int
+	wordBuffer      string
+	thinking        bool
+	thinkingNewline bool
+}
+
+func (s *displayResponseState) showThinking(text string, wordWrap, plainText bool) {
+	if !s.thinking {
+		fmt.Print(thinkingOutputOpeningText(plainText))
+		s.thinking = true
+	}
+	s.thinkingNewline = strings.HasSuffix(text, "\n")
+	displayResponse(text, wordWrap, s)
+}
+
+func (s *displayResponseState) endThinking(plainText bool) {
+	if !s.thinking {
+		return
+	}
+	if !s.thinkingNewline {
+		fmt.Println()
+	}
+	fmt.Print(thinkingOutputClosingText(plainText))
+	*s = displayResponseState{}
 }
 
 func displayResponse(content string, wordWrap bool, state *displayResponseState) {
@@ -2012,6 +2111,21 @@ func thinkingOutputClosingText(plainText bool) string {
 	return readline.ColorGrey + readline.ColorBold + text + readline.ColorDefault
 }
 
+func (opts runOptions) chatRequest() api.ChatRequest {
+	if opts.Format == "json" {
+		opts.Format = `"json"`
+	}
+	return api.ChatRequest{
+		Model:     opts.Model,
+		Runner:    opts.Runner,
+		Messages:  opts.Messages,
+		Format:    json.RawMessage(opts.Format),
+		Options:   opts.Options,
+		Think:     opts.Think,
+		KeepAlive: opts.KeepAlive,
+	}
+}
+
 func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
@@ -2039,8 +2153,6 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 	var thinkingContent strings.Builder
 	var latest api.ChatResponse
 	var fullResponse strings.Builder
-	var thinkTagOpened bool = false
-	var thinkTagClosed bool = false
 
 	role := "assistant"
 
@@ -2053,24 +2165,13 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 
 		role = response.Message.Role
 		if response.Message.Thinking != "" && !opts.HideThinking {
-			if !thinkTagOpened {
-				fmt.Print(thinkingOutputOpeningText(false))
-				thinkTagOpened = true
-				thinkTagClosed = false
-			}
 			thinkingContent.WriteString(response.Message.Thinking)
-			displayResponse(response.Message.Thinking, opts.WordWrap, state)
+			state.showThinking(response.Message.Thinking, opts.WordWrap, false)
 		}
 
 		content := response.Message.Content
-		if thinkTagOpened && !thinkTagClosed && (content != "" || len(response.Message.ToolCalls) > 0) {
-			if !strings.HasSuffix(thinkingContent.String(), "\n") {
-				fmt.Println()
-			}
-			fmt.Print(thinkingOutputClosingText(false))
-			thinkTagOpened = false
-			thinkTagClosed = true
-			state = &displayResponseState{}
+		if content != "" || len(response.Message.ToolCalls) > 0 {
+			state.endThinking(false)
 		}
 		// purposefully not putting thinking blocks in the response, which would
 		// only be needed if we later added tool calling to the cli (they get
@@ -2090,24 +2191,8 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 		return nil
 	}
 
-	if opts.Format == "json" {
-		opts.Format = `"` + opts.Format + `"`
-	}
-
-	req := &api.ChatRequest{
-		Model:    opts.Model,
-		Runner:   opts.Runner,
-		Messages: opts.Messages,
-		Format:   json.RawMessage(opts.Format),
-		Options:  opts.Options,
-		Think:    opts.Think,
-	}
-
-	if opts.KeepAlive != nil {
-		req.KeepAlive = opts.KeepAlive
-	}
-
-	if err := client.Chat(cancelCtx, req, fn); err != nil {
+	req := opts.chatRequest()
+	if err := client.Chat(cancelCtx, &req, fn); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, nil
 		}
@@ -2170,9 +2255,6 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 	}()
 
 	var state *displayResponseState = &displayResponseState{}
-	var thinkingContent strings.Builder
-	var thinkTagOpened bool = false
-	var thinkTagClosed bool = false
 
 	plainText := !term.IsTerminal(int(os.Stdout.Fd()))
 
@@ -2185,23 +2267,10 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 		}
 
 		if response.Thinking != "" && !opts.HideThinking {
-			if !thinkTagOpened {
-				fmt.Print(thinkingOutputOpeningText(plainText))
-				thinkTagOpened = true
-				thinkTagClosed = false
-			}
-			thinkingContent.WriteString(response.Thinking)
-			displayResponse(response.Thinking, opts.WordWrap, state)
+			state.showThinking(response.Thinking, opts.WordWrap, plainText)
 		}
-
-		if thinkTagOpened && !thinkTagClosed && (content != "" || len(response.ToolCalls) > 0) {
-			if !strings.HasSuffix(thinkingContent.String(), "\n") {
-				fmt.Println()
-			}
-			fmt.Print(thinkingOutputClosingText(plainText))
-			thinkTagOpened = false
-			thinkTagClosed = true
-			state = &displayResponseState{}
+		if content != "" || len(response.ToolCalls) > 0 {
+			state.endThinking(plainText)
 		}
 
 		displayResponse(content, opts.WordWrap, state)
@@ -2387,42 +2456,19 @@ Environment Variables:
 }
 
 func launchInteractiveModel(cmd *cobra.Command, modelName string) error {
-	opts := runOptions{
-		Model:       modelName,
-		WordWrap:    os.Getenv("TERM") == "xterm-256color",
-		Options:     map[string]any{},
-		ShowConnect: true,
-	}
-
-	client, err := api.ClientFromEnvironment()
+	run, _, err := cmd.Root().Find([]string{"run"})
 	if err != nil {
 		return err
 	}
-
-	info, resolvedModel, err := showOrPullModel(cmd, client, modelName, "", false, "run")
-	if err != nil {
-		if handleCloudAuthorizationError(err) {
-			return nil
+	run.SetContext(cmd.Context())
+	for _, name := range []string{"verbose", "nowordwrap", experimentalChatFlag} {
+		if flag := cmd.Flags().Lookup(name); flag != nil && flag.Changed {
+			if err := run.Flags().Set(name, flag.Value.String()); err != nil {
+				return err
+			}
 		}
-		return err
 	}
-	opts.Model = resolvedModel
-	ensureCloudStub(cmd.Context(), client, opts.Model)
-
-	opts.Think, err = inferThinkingOption(&info.Capabilities, &opts, false)
-	if err != nil {
-		return err
-	}
-
-	applyShowResponseToRunOptions(&opts, info)
-
-	if err := loadOrUnloadModel(cmd, &opts); err != nil {
-		return fmt.Errorf("error loading model: %w", err)
-	}
-	if err := generateInteractive(cmd, opts); err != nil {
-		return fmt.Errorf("error running model: %w", err)
-	}
-	return nil
+	return RunHandler(run, []string{modelName})
 }
 
 // runInteractiveTUI runs the main interactive TUI menu.
@@ -2582,6 +2628,7 @@ func NewCLI() *cobra.Command {
 	rootCmd.Flags().BoolP("version", "v", false, "Show version information")
 	rootCmd.Flags().Bool("verbose", false, "Show timings for response")
 	rootCmd.Flags().Bool("nowordwrap", false, "Don't wrap words to the next line automatically")
+	rootCmd.Flags().BoolP(experimentalChatFlag, "x", false, "Use experimental chat when running a model")
 
 	createCmd := &cobra.Command{
 		Use:   "create MODEL",
@@ -2626,7 +2673,7 @@ func NewCLI() *cobra.Command {
     --level "Routine" \
     --level "Soon" \
     --level "Immediate" < ticket.txt`,
-		Args:    cobra.MinimumNArgs(1),
+		Args:    validateRunArgs,
 		PreRunE: checkServerHeartbeat,
 		RunE:    RunHandler,
 	}
@@ -2638,7 +2685,7 @@ func NewCLI() *cobra.Command {
 	runCmd.Flags().String("format", "", "Response format (e.g. json)")
 	runCmd.Flags().String("runner", "", "Runner to use for manifest list selection (mlx, ggml, llamacpp)")
 	runCmd.Flags().MarkHidden("runner")
-	runCmd.Flags().String("think", "", "Enable thinking mode: true/false or high/medium/low for supported models")
+	runCmd.Flags().String("think", "", "Set thinking to true, false, or a level supported by the model")
 	runCmd.Flags().Lookup("think").NoOptDefVal = "true"
 	runCmd.Flags().Bool("hidethinking", false, "Hide thinking output (if provided)")
 	runCmd.Flags().Bool("truncate", false, "For embedding models: truncate inputs exceeding context length (default: true). Set --truncate=false to error instead")
@@ -2648,6 +2695,7 @@ func NewCLI() *cobra.Command {
 	runCmd.Flags().Var(questionFlag{"ask", &asked}, "ask", "Ask a decision model a question, answered yes or no unless --choice or --level follow")
 	runCmd.Flags().Var(questionFlag{"choice", &asked}, "choice", `Add a label for the preceding --ask to choose from, e.g. billing="Payments and refunds"`)
 	runCmd.Flags().Var(questionFlag{"level", &asked}, "level", "Add a level to score the preceding --ask on, from lowest to highest")
+	addTaskFlags(runCmd)
 
 	stopCmd := &cobra.Command{
 		Use:     "stop MODEL",

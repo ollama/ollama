@@ -13,7 +13,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/nn"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 func init() {
@@ -96,7 +96,6 @@ type Layer struct {
 	Attention         *Attention
 	MLP               MLPBlock
 
-	LayerIdx  int32
 	IsSliding bool
 }
 
@@ -494,7 +493,7 @@ func NewModel(root *model.Root) (model.Model, error) {
 		tok:    tok,
 	}
 	for i := range cfg.NumHiddenLayers {
-		m.Layers[i] = &Layer{LayerIdx: i, IsSliding: layerIsSliding(&cfg, i)}
+		m.Layers[i] = &Layer{IsSliding: layerIsSliding(&cfg, i)}
 	}
 	return m, nil
 }
@@ -915,7 +914,6 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	for i := range cfg.NumHiddenLayers {
 		layerPrefix := fmt.Sprintf("%slayers.%d", prefix, i)
 		layer := &Layer{
-			LayerIdx:  i,
 			IsSliding: layerIsSliding(cfg, i),
 			Attention: &Attention{NumHeads: numHeadsForLayer(cfg, i)},
 		}

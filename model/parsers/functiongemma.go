@@ -24,7 +24,6 @@ const (
 type FunctionGemmaParser struct {
 	state     FunctionGemmaParserState
 	buffer    strings.Builder
-	tools     []api.Tool
 	callIndex int
 }
 
@@ -40,7 +39,6 @@ func (p *FunctionGemmaParser) PreservedTokens() []string {
 }
 
 func (p *FunctionGemmaParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
-	p.tools = tools
 	p.state = FunctionGemmaCollectingContent
 	p.callIndex = 0
 	return tools
@@ -142,15 +140,12 @@ func (p *FunctionGemmaParser) eat() ([]functionGemmaEvent, bool) {
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
 
-			var events []functionGemmaEvent
-			if tc, err := p.parseToolCall(split[0]); err == nil {
-				events = append(events, functionGemmaEventToolCall{toolCall: tc})
-			}
+			call := p.parseToolCall(split[0])
 
 			if !strings.Contains(remaining, functionGemmaFunctionCallOpen) {
 				p.state = FunctionGemmaCollectingContent
 			}
-			return events, true
+			return []functionGemmaEvent{functionGemmaEventToolCall{toolCall: call}}, true
 		}
 		return nil, false
 	}
@@ -161,13 +156,13 @@ func (p *FunctionGemmaParser) eat() ([]functionGemmaEvent, bool) {
 // Matches call:function_name{args}
 var functionGemmaCallRegex = regexp.MustCompile(`call:([^{]+)\{(.*)\}`)
 
-func (p *FunctionGemmaParser) parseToolCall(content string) (api.ToolCall, error) {
+func (p *FunctionGemmaParser) parseToolCall(content string) api.ToolCall {
 	toolCall := api.ToolCall{}
 
 	// Extract function name and arguments
 	match := functionGemmaCallRegex.FindStringSubmatch(content)
 	if len(match) < 3 {
-		return toolCall, nil
+		return toolCall
 	}
 
 	toolCall.Function.Name = match[1]
@@ -176,7 +171,7 @@ func (p *FunctionGemmaParser) parseToolCall(content string) (api.ToolCall, error
 	// Parse arguments
 	toolCall.Function.Arguments = p.parseArguments(argsStr)
 
-	return toolCall, nil
+	return toolCall
 }
 
 // parseArguments parses the key:value,key:value format
@@ -329,8 +324,7 @@ func parseNumber(s string) (any, bool) {
 	}
 
 	// Try float
-	var floatVal float64
-	if _, err := fmt.Sscanf(s, "%f", &floatVal); err == nil {
+	if floatVal, ok := parseFiniteFloat(strings.TrimSpace(s)); ok {
 		return floatVal, true
 	}
 
