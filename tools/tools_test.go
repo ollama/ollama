@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"text/template"
@@ -1101,6 +1102,24 @@ func TestFindArguments(t *testing.T) {
 		{
 			name:   "invalid JSON",
 			buffer: []byte(`{format: fahrenheit, location: "San Francisco"}`),
+			want:   nil,
+		},
+		{
+			name:   "numeric arguments",
+			buffer: []byte(`{"name":"lookup","arguments":{"id":9007199254740993,"prices":[1.234567890123456789]}}`),
+			want: map[string]any{
+				"id":     json.Number("9007199254740993"),
+				"prices": []any{json.Number("1.234567890123456789")},
+			},
+		},
+		{
+			name:   "stringified numeric arguments",
+			buffer: []byte(`{"name":"lookup","arguments":"{\"id\":18446744073709551615}"}`),
+			want:   map[string]any{"id": json.Number("18446744073709551615")},
+		},
+		{
+			name:   "trailing data in stringified arguments",
+			buffer: []byte(`{"name":"lookup","arguments":"{\"id\":1} {}"}`),
 			want:   nil,
 		},
 		{

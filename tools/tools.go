@@ -3,6 +3,7 @@ package tools
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"strings"
 	"text/template"
 
@@ -220,6 +221,17 @@ func findTool(tools []api.Tool, buf []byte) (*api.Tool, int) {
 	return nil, 0
 }
 
+// Decode tool arguments without rounding JSON numbers through float64.
+func decodeToolObject(data []byte) (map[string]any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var obj map[string]any
+	if dec.Decode(&obj) != nil || dec.Decode(&struct{}{}) != io.EOF {
+		return nil, false
+	}
+	return obj, true
+}
+
 // findArguments returns the first object that appears to be
 // arguments for the provided tool in the provided buffer,
 // returning nil if no arguments are found and the end position
@@ -268,8 +280,8 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 			if braces == 0 && start != -1 {
 				object := buffer[start : i+1]
 
-				var data map[string]any
-				if err := json.Unmarshal(object, &data); err != nil {
+				data, ok := decodeToolObject(object)
+				if !ok {
 					// not a valid object, keep looking
 					start = -1
 					continue
@@ -282,10 +294,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 							return args, true
 						}
 						if argsStr, ok := obj[name].(string); ok {
-							var argsData map[string]interface{}
-							if err := json.Unmarshal([]byte(argsStr), &argsData); err == nil {
-								return argsData, ok
-							}
+							return decodeToolObject([]byte(argsStr))
 						}
 						return nil, false
 					}
