@@ -245,7 +245,6 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		} else {
 			t.refreshModels(installed)
 		}
-		state.InitialSuggestion = t.suggestion()
 		state.InitialAllocation = t.allocationRefresh()
 		return chatui.Run(ctx, state, t.conversation.prompt, t.execute)
 	}

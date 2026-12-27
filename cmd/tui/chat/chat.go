@@ -25,7 +25,6 @@ type SessionRefresh func(context.Context) func() SessionState
 type State struct {
 	SessionState
 	Preferences
-	InitialSuggestion Suggest
 	InitialAllocation SessionRefresh
 	DiscoverAccount   SessionRefresh
 }
@@ -95,7 +94,6 @@ type chatModel struct {
 
 	notice, armedKey string
 	pendingEffort    string
-	suggestion       *suggestionRequest
 	pendingAccount   accountMsg
 	allocation       *allocationRequest
 }
@@ -108,9 +106,6 @@ func Run(ctx context.Context, state State, initial []api.Message, exec Execute) 
 		composer:   newComposer(state.History),
 		transcript: transcript{tmux: os.Getenv("TMUX") != ""},
 		layout:     newLayout(80, 24),
-	}
-	if len(initial) != 0 {
-		m.state.InitialSuggestion = nil
 	}
 	m.loadTranscript(initial)
 	output := &inlineOutput{File: os.Stdout}
@@ -144,17 +139,12 @@ func (m *chatModel) loadTranscript(messages []api.Message) {
 
 func (m *chatModel) Init() tea.Cmd {
 	header := m.transcript.printBlock(m.layout, chatHeaderStyle.Render("Ollama")+"  "+tui.TerminalText(m.state.Model)+"\n"+chatMetaStyle.Render(tui.TerminalText(m.state.Dir))+"\n")
-	suggest := m.requestSuggestion(m.state.InitialSuggestion)
-	m.state.InitialSuggestion = nil
-	var account, allocation tea.Cmd
+	var account tea.Cmd
 	if discover := m.state.DiscoverAccount; discover != nil {
 		account = func() tea.Msg { return accountMsg(discover(m.ctx)) }
 		m.state.DiscoverAccount = nil
 	}
-	if suggest == nil {
-		allocation = m.refreshAllocation(m.state.InitialAllocation)
-	}
-	return tea.Batch(header, suggest, account, allocation)
+	return tea.Batch(header, account, m.refreshAllocation(m.state.InitialAllocation))
 }
 
 type accountMsg func() SessionState
@@ -186,7 +176,6 @@ func (m *chatModel) start(in Input) tea.Cmd {
 		m.allocation.cancel()
 		m.allocation = nil
 	}
-	m.dismissSuggestion()
 	m.notice = ""
 	in.ThinkingEffort, m.pendingEffort = m.pendingEffort, ""
 	work, _ := in.Command.(Work)
@@ -206,12 +195,6 @@ func (m *chatModel) start(in Input) tea.Cmd {
 
 func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch v := msg.(type) {
-	case suggestionMsg:
-		if v.request == m.suggestion && v.request != nil {
-			m.suggestion = nil
-			m.composer.suggestion = v.text
-		}
-		return m, m.refreshAllocation(m.state.InitialAllocation)
 	case allocationMsg:
 		if m.allocation == v.request && m.turn == nil {
 			m.allocation = nil
@@ -350,20 +333,6 @@ func (m *chatModel) scrollWheel(msg tea.MouseMsg) {
 
 func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
 	key := k.String()
-	if key == "tab" && !k.Paste && m.composer.suggestion != "" && m.canSuggest() {
-		m.composer.insertInputRunes([]rune(m.composer.suggestion))
-		m.dismissSuggestion()
-		return nil
-	}
-	switch key {
-	case "up", "down", "left", "right":
-	case "enter":
-		if len(m.composer.input) != 0 {
-			m.dismissSuggestion()
-		}
-	default:
-		m.dismissSuggestion()
-	}
 	if m.armedKey != "" && m.armedKey != key {
 		m.armedKey, m.notice = "", ""
 	}
