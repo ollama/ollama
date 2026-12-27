@@ -22,6 +22,7 @@ import (
 	"golang.org/x/text/language"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/mlxrunner/model/audio"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/openai"
@@ -379,6 +380,7 @@ func (w *audioTextWriter) done() {
 }
 
 func (w *audioTextWriter) fail(status int, message string) {
+	metrics.FromContext(w.c.Request.Context()).Fail(status)
 	if !w.started {
 		openAIError(w.c, status, message)
 		return

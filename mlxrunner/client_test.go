@@ -17,10 +17,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
@@ -374,4 +376,45 @@ func TestClientTokenizeSegments(t *testing.T) {
 	if got, err := client.Tokenize(t.Context(), "a<x><x>"); err != nil || !slices.Equal(got, []int{0, 11, 11}) {
 		t.Fatalf("Tokenize = %v, %v; want [0 11 11]", got, err)
 	}
+}
+
+func TestClientCompletionCountsWaiting(t *testing.T) {
+	admit, finish := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		<-admit
+		w.(http.Flusher).Flush()
+		<-finish
+		fmt.Fprintln(w, `{"Done":true}`)
+	}))
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+
+	var m metrics.Metrics
+	ctx, req := m.Start(t.Context())
+	errCh := make(chan error, 1)
+	go func() { errCh <- client.Completion(ctx, llm.CompletionRequest{}, func(llm.CompletionResponse) {}) }()
+	waitFor := func(want string) {
+		t.Helper()
+		var got strings.Builder
+		for range 5000 {
+			got.Reset()
+			if err := m.Write(&got); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(got.String(), want) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Errorf("never saw %q", want)
+	}
+	waitFor("ollama_requests_waiting 1\n")
+	close(admit)
+	waitFor("ollama_requests_running 1\n")
+	close(finish)
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	req.Finish(http.StatusOK)
+	waitFor("ollama_requests_running 0\n")
 }
