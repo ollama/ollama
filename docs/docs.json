@@ -219,7 +219,6 @@
               "/integrations/vscode",
               "/integrations/cline",
               "/integrations/jetbrains",
-              "/integrations/roo-code",
               "/integrations/xcode",
               "/integrations/zed"
             ]
