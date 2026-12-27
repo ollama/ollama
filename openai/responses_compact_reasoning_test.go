@@ -2,7 +2,10 @@ package openai
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
+
+	"github.com/ollama/ollama/api"
 )
 
 func TestCompactionRetainedReasoningReplay(t *testing.T) {
@@ -14,7 +17,7 @@ func TestCompactionRetainedReasoningReplay(t *testing.T) {
 		{
 			name:      "summary",
 			reasoning: `{"type":"reasoning","summary":[{"type":"summary_text","text":"Check the cache. "},{"type":"summary_text","text":"Then inspect the caller."}]}`,
-			want:      "Check the cache. Then inspect the caller.",
+			want:      "Check the cache. \nThen inspect the caller.",
 		},
 		{
 			name:      "opaque state",
@@ -59,14 +62,43 @@ func TestCompactionRetainedReasoningReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(chat.Messages) != 4 {
-				t.Fatalf("want summary pair and two retained messages, got %+v", chat.Messages)
+			if len(chat.Messages) != 3 {
+				t.Fatalf("want summary pair and one assistant message, got %+v", chat.Messages)
 			}
-			if got := chat.Messages[2]; got.Role != "assistant" || got.Thinking != test.want {
-				t.Errorf("replayed reasoning = %+v, want thinking %q", got, test.want)
+			if got := chat.Messages[2]; got.Role != "assistant" || got.Thinking != test.want || got.Content != "I will inspect the caller." {
+				t.Errorf("replayed assistant = %+v, want thinking %q with its content", got, test.want)
 			}
-			if got := chat.Messages[3]; got.Role != "assistant" || got.Content != "I will inspect the caller." {
-				t.Errorf("replayed assistant changed: %+v", got)
+		})
+	}
+}
+
+func TestMessageToResponsesItemsThinkingOnly(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		message api.Message
+		want    []string
+	}{
+		{"thinking only", api.Message{Role: "assistant", Thinking: "Check the cache."}, []string{"reasoning"}},
+		{"thinking and content", api.Message{Role: "assistant", Thinking: "Check the cache.", Content: "Done."}, []string{"reasoning", "message"}},
+		{"empty", api.Message{Role: "assistant"}, []string{"message"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			items, err := messageToResponsesItems(test.message, compactionFunctionName{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, item := range items {
+				var value struct {
+					Type string `json:"type"`
+				}
+				if err := json.Unmarshal(item, &value); err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, value.Type)
+			}
+			if !slices.Equal(got, test.want) {
+				t.Errorf("item types = %v, want %v", got, test.want)
 			}
 		})
 	}

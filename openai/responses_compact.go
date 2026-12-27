@@ -403,11 +403,9 @@ func payloadToResponsesItems(payload OllamaCompactionPayload) ([]json.RawMessage
 func messageToResponsesItems(message api.Message, standaloneName compactionFunctionName) ([]json.RawMessage, error) {
 	var values []any
 	if message.Thinking != "" {
-		// Match ToResponse's plaintext replay format for Ollama-owned thinking.
 		values = append(values, map[string]any{
-			"type":              "reasoning",
-			"summary":           []map[string]string{{"type": "summary_text", "text": message.Thinking}},
-			"encrypted_content": message.Thinking,
+			"type":    "reasoning",
+			"summary": []map[string]string{{"type": "summary_text", "text": message.Thinking}},
 		})
 	}
 	if message.Role == "tool" {
@@ -445,7 +443,7 @@ func messageToResponsesItems(message api.Message, standaloneName compactionFunct
 				"type": "function_call_output", "call_id": message.ToolCallID, "output": output,
 			})
 		}
-	} else if message.Content != "" || len(message.Images) > 0 || len(message.ToolCalls) == 0 {
+	} else if message.Content != "" || len(message.Images) > 0 || (len(message.ToolCalls) == 0 && message.Thinking == "") {
 		content, err := responsesContentValue(message.Content, message.Images)
 		if err != nil {
 			return nil, err
