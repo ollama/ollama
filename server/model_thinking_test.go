@@ -1,11 +1,13 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -428,4 +430,137 @@ func TestThinkingHarmonyDiscoveryPreservesInference(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTemplateThinkingPreservesSpecialTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	// Go template with inferred <think>...</think> tags and no built-in PARSER,
+	// matching Qwen4-Exp GGUFs where <think> and </think> are special tokens.
+	const qwen4ExpTemplate = `{{- range .Messages }}
+{{- if eq .Role "user" }}<|im_start|>user
+{{ .Content }}<|im_end|>
+{{- else if eq .Role "assistant" }}<|im_start|>assistant
+{{- if .Thinking }}<think>
+{{ .Thinking }}
+</think>
+{{ end }}{{ .Content }}<|im_end|>
+{{- end }}
+{{- end }}<|im_start|>assistant
+{{ if .IsThinkSet }}{{ if .Think }}<think>
+{{ else }}<think>
+</think>
+{{ end }}{{ end }}`
+
+	// Simulate a decoder that drops unpreserved special tokens (such as token
+	// IDs 248068/248069 for <think> and </think>) unless listed in PreservedTokens.
+	streamWithSpecialTokens := func(_ context.Context, req llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
+		tokens := []struct {
+			text    string
+			special bool
+		}{
+			{text: "Let me add 2+2.", special: false},
+			{text: "</think>", special: true},
+			{text: "\n\n", special: false},
+			{text: "4.", special: false},
+		}
+		for _, tok := range tokens {
+			if tok.special && !slices.Contains(req.PreservedTokens, tok.text) {
+				continue
+			}
+			fn(llm.CompletionResponse{Content: tok.text})
+		}
+		fn(llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonStop})
+		return nil
+	}
+
+	mock := mockRunner{CompletionFn: streamWithSpecialTokens}
+	s := newServerWithMockRunner(t, &mock)
+	createMinimalGGUFModel(t, s, "qwen4exp-special-think", nil, qwen4ExpTemplate, map[string]any{
+		"capabilities": []any{"completion", "thinking"},
+	})
+
+	stream := false
+	thinkTrue := &api.ThinkValue{Value: true}
+	thinkFalse := &api.ThinkValue{Value: false}
+
+	t.Run("chat with think=true preserves special think tokens and splits answer", func(t *testing.T) {
+		mock.CompletionRequest = llm.CompletionRequest{}
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model:    "qwen4exp-special-think",
+			Messages: []api.Message{{Role: "user", Content: "What is 2+2?"}},
+			Think:    thinkTrue,
+			Stream:   &stream,
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body.String())
+		}
+		for _, want := range []string{"<think>", "</think>"} {
+			if !slices.Contains(mock.CompletionRequest.PreservedTokens, want) {
+				t.Fatalf("expected PreservedTokens to contain %q, got %#v", want, mock.CompletionRequest.PreservedTokens)
+			}
+		}
+		var resp api.ChatResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if resp.Message.Thinking != "Let me add 2+2." {
+			t.Fatalf("Thinking = %q, want %q", resp.Message.Thinking, "Let me add 2+2.")
+		}
+		if resp.Message.Content != "4." {
+			t.Fatalf("Content = %q, want %q", resp.Message.Content, "4.")
+		}
+	})
+
+	t.Run("generate with think=true preserves special think tokens and splits answer", func(t *testing.T) {
+		mock.CompletionRequest = llm.CompletionRequest{}
+		w := createRequest(t, s.GenerateHandler, api.GenerateRequest{
+			Model:  "qwen4exp-special-think",
+			Prompt: "What is 2+2?",
+			Think:  thinkTrue,
+			Stream: &stream,
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body.String())
+		}
+		for _, want := range []string{"<think>", "</think>"} {
+			if !slices.Contains(mock.CompletionRequest.PreservedTokens, want) {
+				t.Fatalf("expected PreservedTokens to contain %q, got %#v", want, mock.CompletionRequest.PreservedTokens)
+			}
+		}
+		var resp api.GenerateResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if resp.Thinking != "Let me add 2+2." {
+			t.Fatalf("Thinking = %q, want %q", resp.Thinking, "Let me add 2+2.")
+		}
+		if resp.Response != "4." {
+			t.Fatalf("Response = %q, want %q", resp.Response, "4.")
+		}
+	})
+
+	t.Run("chat with think=false does not preserve think tokens", func(t *testing.T) {
+		mock.CompletionRequest = llm.CompletionRequest{}
+		mock.CompletionFn = func(_ context.Context, _ llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
+			fn(llm.CompletionResponse{Content: "4.", Done: true, DoneReason: llm.DoneReasonStop})
+			return nil
+		}
+		defer func() { mock.CompletionFn = streamWithSpecialTokens }()
+
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model:    "qwen4exp-special-think",
+			Messages: []api.Message{{Role: "user", Content: "What is 2+2?"}},
+			Think:    thinkFalse,
+			Stream:   &stream,
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body.String())
+		}
+		if len(mock.CompletionRequest.PreservedTokens) != 0 {
+			t.Fatalf("expected empty PreservedTokens when think=false, got %#v", mock.CompletionRequest.PreservedTokens)
+		}
+	})
 }

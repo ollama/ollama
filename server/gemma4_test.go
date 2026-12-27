@@ -5,6 +5,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/ollama/ollama/model/parsers"
+	thinkingparser "github.com/ollama/ollama/thinking"
 )
 
 func TestResolveGemma4Renderer(t *testing.T) {
@@ -99,16 +100,60 @@ func TestResolveGemma4Renderer(t *testing.T) {
 }
 
 func TestPreservedTokensForCompletion(t *testing.T) {
-	got := preservedTokensForCompletion(parsers.ParserForName("gemma4"))
-	want := []string{
-		"<|channel>",
-		"<channel|>",
-		"<|tool_call>",
-		"<tool_call|>",
-		"<|tool_response>",
-		`<|"|>`,
+	tests := []struct {
+		name           string
+		builtinParser  parsers.Parser
+		thinkTagParser *thinkingparser.Parser
+		want           []string
+	}{
+		{
+			name:          "builtin parser tokens",
+			builtinParser: parsers.ParserForName("gemma4"),
+			want: []string{
+				"<|channel>",
+				"<channel|>",
+				"<|tool_call>",
+				"<tool_call|>",
+				"<|tool_response>",
+				`<|"|>`,
+			},
+		},
+		{
+			name: "inferred thinking tags",
+			thinkTagParser: &thinkingparser.Parser{
+				OpeningTag: "<think>",
+				ClosingTag: "</think>",
+			},
+			want: []string{"<think>", "</think>"},
+		},
+		{
+			name:          "builtin parser takes precedence over inferred thinking tags",
+			builtinParser: parsers.ParserForName("gemma4"),
+			thinkTagParser: &thinkingparser.Parser{
+				OpeningTag: "<think>",
+				ClosingTag: "</think>",
+			},
+			want: []string{
+				"<|channel>",
+				"<channel|>",
+				"<|tool_call>",
+				"<tool_call|>",
+				"<|tool_response>",
+				`<|"|>`,
+			},
+		},
+		{
+			name: "nil parsers",
+			want: nil,
+		},
 	}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Fatalf("preserved tokens mismatch (-want +got):\n%s", diff)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := preservedTokensForCompletion(tt.builtinParser, tt.thinkTagParser)
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Fatalf("preserved tokens mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
