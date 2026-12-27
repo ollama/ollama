@@ -100,8 +100,9 @@ func TestClientCompletionTerminalRecord(t *testing.T) {
 	}
 }
 
-// The runner tokenizes message content as text only if the segments reach it.
-func TestClientCompletionSendsSegments(t *testing.T) {
+// The runner tokenizes message content as text only if the segments reach it,
+// and constrains tool calls only if the grammar does.
+func TestClientCompletionSendsSegmentsAndGrammar(t *testing.T) {
 	segments := []llm.PromptSegment{{Text: "[INST]"}, {Text: "say [/INST]", Content: true}, {Text: "[/INST]"}}
 	var got CompletionRequest
 	mux := http.NewServeMux()
@@ -115,12 +116,15 @@ func TestClientCompletionSendsSegments(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
-	req := llm.CompletionRequest{Prompt: "[INST]say [/INST][/INST]", Segments: segments}
+	req := llm.CompletionRequest{Prompt: "[INST]say [/INST][/INST]", Segments: segments, Grammar: `root ::= "ok"`}
 	if err := client.Completion(t.Context(), req, func(llm.CompletionResponse) {}); err != nil {
 		t.Fatal(err)
 	}
 	if got.Prompt != req.Prompt || !reflect.DeepEqual(got.Segments, segments) {
 		t.Fatalf("runner got prompt %q, segments %+v", got.Prompt, got.Segments)
+	}
+	if got.ToolGrammar != req.Grammar {
+		t.Errorf("runner got grammar %q", got.ToolGrammar)
 	}
 }
 
