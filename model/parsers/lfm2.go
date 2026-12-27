@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/toolargs"
@@ -666,6 +667,95 @@ func parsePythonArgs(argsStr string, args *api.ToolCallFunctionArguments) error 
 	return nil
 }
 
+// unescapePythonString decodes Python string escape sequences in s. The
+// escapes \n, \t, \r, \a, \b, \f, \v, \\, \', \", \uXXXX and \UXXXXXXXX are
+// replaced by the characters they stand for. Any other escape sequence is
+// kept as written, so text such as a regex \d or a path with backslashes is
+// left alone. Decoding only happens in the quoted values of Python-style tool
+// calls, where the model writes Python string literals.
+func unescapePythonString(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+
+		switch s[i+1] {
+		case 'n':
+			b.WriteByte('\n')
+			i++
+		case 't':
+			b.WriteByte('\t')
+			i++
+		case 'r':
+			b.WriteByte('\r')
+			i++
+		case 'a':
+			b.WriteByte('\a')
+			i++
+		case 'b':
+			b.WriteByte('\b')
+			i++
+		case 'f':
+			b.WriteByte('\f')
+			i++
+		case 'v':
+			b.WriteByte('\v')
+			i++
+		case '\\':
+			b.WriteByte('\\')
+			i++
+		case '\'':
+			b.WriteByte('\'')
+			i++
+		case '"':
+			b.WriteByte('"')
+			i++
+		case 'u':
+			if i+6 <= len(s) {
+				if v, err := strconv.ParseUint(s[i+2:i+6], 16, 32); err == nil {
+					r := rune(v)
+					end := i + 6
+					// Python writes code points above the BMP as a surrogate
+					// pair, two \uXXXX escapes, so combine them here.
+					if r >= 0xD800 && r <= 0xDBFF && end+6 <= len(s) && s[end] == '\\' && s[end+1] == 'u' {
+						if lo, err := strconv.ParseUint(s[end+2:end+6], 16, 32); err == nil && lo >= 0xDC00 && lo <= 0xDFFF {
+							r = 0x10000 + (r-0xD800)<<10 + (rune(lo) - 0xDC00)
+							end += 6
+						}
+					}
+					if utf8.ValidRune(r) {
+						b.WriteRune(r)
+						i = end - 1
+						continue
+					}
+				}
+			}
+			b.WriteByte('\\')
+		case 'U':
+			if i+10 <= len(s) {
+				if v, err := strconv.ParseUint(s[i+2:i+10], 16, 32); err == nil && utf8.ValidRune(rune(v)) {
+					b.WriteRune(rune(v))
+					i += 9
+					continue
+				}
+			}
+			b.WriteByte('\\')
+		default:
+			// Unknown escape: keep the backslash and let the next iteration
+			// write the character after it.
+			b.WriteByte('\\')
+		}
+	}
+	return b.String()
+}
+
 func parsePythonArgValue(s string, i int) (any, int, error) {
 	if i >= len(s) {
 		return nil, i, errors.New("invalid argument: missing value")
@@ -682,7 +772,7 @@ func parsePythonArgValue(s string, i int) (any, int, error) {
 				continue
 			}
 			if s[i] == quote {
-				value := s[start:i]
+				value := unescapePythonString(s[start:i])
 				i++
 				return value, i, nil
 			}

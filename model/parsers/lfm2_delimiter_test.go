@@ -7,10 +7,12 @@ import (
 )
 
 func TestLFM2ToolDelimiterInQuotedArgument(t *testing.T) {
-	// LFM2 returns the existing raw escape spelling in quoted arguments.
-	const firstText = `escaped \" before <|tool_call_end|> after\\`
+	// Escape sequences in quoted arguments are decoded once the call is parsed.
+	const firstRaw = `escaped \" before <|tool_call_end|> after\\`
+	const firstWant = `escaped " before <|tool_call_end|> after\`
+	const secondWant = `single '<literal>' and <|tool_call_end|>`
 	const secondRaw = `single \'<literal>\' and <|tool_call_end|>`
-	const first = `[say(text="` + firstText + `")]` + lfm2ToolCallEndTag
+	const first = `[say(text="` + firstRaw + `")]` + lfm2ToolCallEndTag
 	const second = `[say(text='` + secondRaw + `')]` + lfm2ToolCallEndTag
 	check := func(t *testing.T, chunks []string) {
 		t.Helper()
@@ -29,7 +31,7 @@ func TestLFM2ToolDelimiterInQuotedArgument(t *testing.T) {
 		if content != "Lead.Tail." || len(calls) != 2 {
 			t.Fatalf("content=%q calls=%v", content, calls)
 		}
-		for i, want := range []string{firstText, secondRaw} {
+		for i, want := range []string{firstWant, secondWant} {
 			call := calls[i].Function
 			if got, _ := call.Arguments.Get("text"); got != want || call.Name != "say" || call.Index != i {
 				t.Fatalf("call %d: name=%q index=%d text=%#v, want say(%q)", i, call.Name, call.Index, got, want)

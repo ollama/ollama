@@ -888,7 +888,7 @@ func TestLFM2Parser_parseToolCallsContent(t *testing.T) {
 					Function: api.ToolCallFunction{
 						Name: "bash",
 						Arguments: testArgs(map[string]any{
-							"command": `echo \'hello\'`,
+							"command": `echo 'hello'`,
 						}),
 					},
 				},
@@ -990,7 +990,7 @@ func TestLFM2Parser_parseToolCallsContent(t *testing.T) {
 					Function: api.ToolCallFunction{
 						Name: "write_file",
 						Arguments: testArgs(map[string]any{
-							"content": "line1\\nline2\\nline3",
+							"content": "line1\nline2\nline3",
 						}),
 					},
 				},
@@ -1351,6 +1351,78 @@ func TestLFM2JSONToolCallPreservesText(t *testing.T) {
 			}
 			if got.String() != tc.input {
 				t.Fatalf("got %q, want %q", got.String(), tc.input)
+			}
+		})
+	}
+}
+
+func TestLFM2Parser_PythonStringEscapes(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    map[string]any
+	}{
+		{
+			name:    "newlines_in_quoted_argument",
+			content: `write_file(path='notes/todo.md', content='# Ideas\n\n1. Add tests')`,
+			want: map[string]any{
+				"path":    "notes/todo.md",
+				"content": "# Ideas\n\n1. Add tests",
+			},
+		},
+		{
+			name:    "tabs_carriage_returns_and_backslashes",
+			content: `write_file(content="a\tb\rc\\d")`,
+			want: map[string]any{
+				"content": "a\tb\rc\\d",
+			},
+		},
+		{
+			name:    "escaped_quotes",
+			content: `say(text='it\'s "fine"', other="say \"hi\"")`,
+			want: map[string]any{
+				"text":  `it's "fine"`,
+				"other": `say "hi"`,
+			},
+		},
+		{
+			name:    "unicode_escapes",
+			content: `print(text="caf\u00e9 \u2713 \ud83d\ude00")`,
+			want: map[string]any{
+				"text": "caf\u00e9 \u2713 \U0001F600",
+			},
+		},
+		{
+			name:    "escaped_backslash_is_not_a_newline",
+			content: `write_file(content='C:\\new\\table')`,
+			want: map[string]any{
+				"content": `C:\new\table`,
+			},
+		},
+		{
+			name:    "unknown_escapes_stay_literal",
+			content: `search(pattern='\d+\s+\q')`,
+			want: map[string]any{
+				"pattern": `\d+\s+\q`,
+			},
+		},
+	}
+
+	parser := &LFM2Parser{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			call, err := parser.parseToolCallContent(tt.content)
+			if err != nil {
+				t.Fatalf("parseToolCallContent() error = %v", err)
+			}
+			for key, want := range tt.want {
+				got, ok := call.Function.Arguments.Get(key)
+				if !ok {
+					t.Fatalf("argument %q missing, got %v", key, call.Function.Arguments.ToMap())
+				}
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Errorf("argument %q mismatch (-want +got):\n%s", key, diff)
+				}
 			}
 		})
 	}
