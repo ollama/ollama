@@ -5,16 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 )
 
-// The parity tests only encode and decode. Build the 128k-token fixture once.
-var llama32GGML = sync.OnceValues(func() (*Tokenizer, error) {
-	f, err := os.Open(filepath.Join("testdata", "llama3.2", "encoder.json"))
+// Build the 128k-token fixture once. Each test gets its own tokenizer, since
+// some of them replace its cache.
+var llama32GGML = sync.OnceValues(func() ([]byte, error) {
+	f, err := os.Open("testdata/llama3.2/encoder.json")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open encoder.json: %w", err)
 	}
@@ -39,7 +39,7 @@ var llama32GGML = sync.OnceValues(func() (*Tokenizer, error) {
 		}
 	}
 
-	mf, err := os.Open(filepath.Join("testdata", "llama3.2", "vocab.bpe"))
+	mf, err := os.Open("testdata/llama3.2/vocab.bpe")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open vocab.bpe: %w", err)
 	}
@@ -105,16 +105,16 @@ var llama32GGML = sync.OnceValues(func() (*Tokenizer, error) {
 		return nil, fmt.Errorf("failed to marshal synthetic tokenizer.json: %w", err)
 	}
 
-	return LoadFromBytes(data)
+	return data, nil
 })
 
 func loadLlama32FromGGMLFixture(tb testing.TB) *Tokenizer {
 	tb.Helper()
-	tok, err := llama32GGML()
+	data, err := llama32GGML()
 	if err != nil {
 		tb.Fatal(err)
 	}
-	return tok
+	return loadTestTokenizer(tb, data)
 }
 
 func TestGGMLLlamaKnownEncodings(t *testing.T) {

@@ -14,9 +14,11 @@ const defaultBPEPattern = contractions + `| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|
 
 type pretokenizer struct {
 	re                  *regexp.Regexp
+	words               wordPattern
 	whitespaceGroup     int
 	numberGroup         int
 	requireWordBoundary bool
+	first               wordPattern // the known pattern that starts with this stage
 	behavior            string
 	invert              bool
 	prefixSpace         bool
@@ -93,6 +95,9 @@ func loadPretokenizers(data json.RawMessage) ([]pretokenizer, error) {
 
 func compileSplit(pattern, behavior string, invert bool) (pretokenizer, error) {
 	pt := pretokenizer{behavior: behavior, invert: invert, whitespaceGroup: -1}
+	if behavior == "" || behavior == "Isolated" {
+		pt.words = wordPatterns[pattern]
+	}
 	switch behavior {
 	case "", "Isolated", "Removed", "MergedWithPrevious", "MergedWithNext", "Contiguous":
 	default:
@@ -104,10 +109,16 @@ func compileSplit(pattern, behavior string, invert bool) (pretokenizer, error) {
 	case `\d{1,3}(?=(?:\d{3})*\b)`:
 		pt.numberGroup = 1
 		pt.requireWordBoundary = true
+		if behavior == "" || behavior == "Isolated" {
+			pt.first = northWords
+		}
 		pattern = `(\p{Nd}+)`
 	case `(?:\r?\n)+(?!\r?\n)`:
 		// A maximal newline run already satisfies the negative lookahead.
 		pattern = `(?:\r?\n)+`
+		if behavior == "MergedWithNext" {
+			pt.first = lagunaWords
+		}
 	}
 	// Only the matched trailing-whitespace alternative may backtrack. Other
 	// alternatives that consume whitespace keep their original boundaries.
@@ -296,8 +307,9 @@ func (p pretokenizer) matches(text string) iter.Seq2[int, int] {
 	}
 }
 
-// split emits slices of the original text. Keeping just the pending start
-// lets adjacent delimiters merge without copying or concatenating strings.
+// split emits slices of the original text, for patterns and text that the masks
+// don't handle. Keeping just the pending start lets adjacent delimiters merge
+// without copying or concatenating strings.
 func (p pretokenizer) split(text string, yield func(string)) {
 	if text == "" {
 		return

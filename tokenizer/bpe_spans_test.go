@@ -74,6 +74,7 @@ func FuzzBPEMerges(f *testing.F) {
 		"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"aa":3,"aaa":4,"ab":5,"aab":6,"baa":7,"bc":8,"abc":9},
 		"merges":["aa b","b aa","aa a","a a","ab c","b c","a b","a bc"]}
 	}`))
+	tok.pretokenizer = []pretokenizer{{words: qwenWords}}
 	// The early merge table needs unambiguous byte spellings.
 	for b, id := range tok.vocab.byteIDs[:128] {
 		if id < 0 {
@@ -136,6 +137,7 @@ func TestSentencePieceMergeBoundaries(t *testing.T) {
 		},"merges":[["▁","a"],["▁","▁"],["\n","\n"],["\t","\t"],["<","/"],["▁","</"],[">","▁</"]]}
 	}`))
 	whole := *tok
+	whole.pieces = nil
 	whole.spaceJoins = nil
 	whole.inlineSpaces = false
 	for _, repeats := range []int{4, 512} {
