@@ -1315,3 +1315,95 @@ func TestSettingsPreservesConcurrentCodexDesktopAcknowledgment(t *testing.T) {
 		t.Error("settings response returned a stale acknowledgment")
 	}
 }
+
+func TestModelPullDoesNotAddEmptyReply(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		update     bool
+		cancelPull bool
+	}{
+		{name: "update existing model", update: true},
+		{name: "cancel missing model download", cancelPull: true},
+		{name: "reply after downloading model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var pulls atomic.Int32
+			inference := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/show":
+					if !tc.update && pulls.Load() == 0 {
+						http.Error(w, "model not found", http.StatusNotFound)
+						return
+					}
+					fmt.Fprintln(w, "{}")
+				case "/api/pull":
+					pulls.Add(1)
+					if tc.cancelPull {
+						cancel()
+						return
+					}
+					fmt.Fprintln(w, `{"status":"success"}`)
+				case "/api/chat":
+					fmt.Fprintln(w, `{"model":"fixture","message":{"role":"assistant","content":"answer"},"done":true}`)
+				default:
+					t.Errorf("unexpected inference request: %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer inference.Close()
+			t.Setenv("OLLAMA_HOST", inference.URL)
+
+			db := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+			defer db.Close()
+			chat := store.NewChat("test-chat")
+			chat.Messages = append(chat.Messages, store.NewMessage("user", "first question", nil))
+			if err := db.SetChat(*chat); err != nil {
+				t.Fatal(err)
+			}
+
+			input := responses.ChatRequest{Model: "fixture", ForceUpdate: tc.update}
+			if !tc.update {
+				input.Prompt = "second question"
+			}
+			body, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/chat/test-chat", bytes.NewReader(body)).WithContext(ctx)
+			req.SetPathValue("id", chat.ID)
+			err = (&Server{Store: db}).chat(httptest.NewRecorder(), req)
+			if (err != nil) != tc.cancelPull || pulls.Load() != 1 {
+				t.Fatalf("pulls = %d, handler error = %v", pulls.Load(), err)
+			}
+			got, err := db.Chat(chat.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"first question"}
+			if !tc.update {
+				want = append(want, "second question")
+			}
+			if !tc.update && !tc.cancelPull {
+				want = append(want, "answer")
+			}
+			if len(got.Messages) != len(want) {
+				t.Fatalf("got %d messages after pull, want %d: %+v", len(got.Messages), len(want), got.Messages)
+			}
+			for i, text := range want {
+				role := "user"
+				if text == "answer" {
+					role = "assistant"
+					if got.Messages[i].Model != input.Model {
+						t.Fatalf("reply model = %q", got.Messages[i].Model)
+					}
+				}
+				if got.Messages[i].Role != role || got.Messages[i].Content != text {
+					t.Fatalf("message %d = %+v", i, got.Messages[i])
+				}
+			}
+		})
+	}
+}
