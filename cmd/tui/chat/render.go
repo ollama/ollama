@@ -47,8 +47,8 @@ func (m *chatModel) view() string {
 	case approving:
 		lines := hang(groupRows(m.transcript.live.explored, l.width-gutter, m.transcript.show, true))
 		card := m.overlay.approval.lines(l.width, l.height-1)
-		if len(lines) > 0 && len(lines)+1+len(card) < l.height {
-			card = append(append(lines, ""), card...)
+		if room := l.height - len(card) - 2; len(lines) > 0 && room > 0 {
+			card = append(append(lines[max(0, len(lines)-room):], ""), card...)
 		}
 		return strings.Join(card, "\n")
 	case m.transcript.history != nil:
