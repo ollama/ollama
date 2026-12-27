@@ -24,7 +24,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/model"
 	_ "github.com/ollama/ollama/mlxrunner/model/architectures"
 	"github.com/ollama/ollama/mlxrunner/sample"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 // request is a short-lived struct that carries a completion request through
@@ -159,6 +159,13 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 			err = e
 			return nil
 		}
+		defer func() {
+			if err != nil {
+				if closer, ok := m.(interface{ Close() error }); ok {
+					_ = closer.Close()
+				}
+			}
+		}()
 
 		var skippedTensors []string
 		if s, ok := m.(model.SkippedTensorsModel); ok {
@@ -253,6 +260,11 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 func (r *Runner) Close() {
 	r.checkpoints.close()
 	r.checkpoints = nil
+	if closer, ok := r.Model.(interface{ Close() error }); ok {
+		if err := closer.Close(); err != nil {
+			slog.Warn("close model resources", "error", err)
+		}
+	}
 	r.cache.close()
 	r.cache = nil
 	if r.grammarEngine != nil {
@@ -387,19 +399,31 @@ func loadTensorsFromManifest(root *model.Root, skippedTensors []string) (map[str
 		skip[name] = true
 	}
 	skipped, skippedBytes := 0, 0
-	// Phase 1: Load all tensors raw from all blobs
-	rawTensors := make(map[string]*mlx.Array)
+	layers := root.Manifest.TensorLayers()
+	unique := layers[:0]
+	var weightBytes int64
 	seen := make(map[string]bool)
-	for _, layer := range root.Manifest.TensorLayers() {
+	for _, layer := range layers {
 		if seen[layer.Digest] {
 			continue
 		}
 		seen[layer.Digest] = true
+		weightBytes += layer.Size
+		unique = append(unique, layer)
+	}
+	load := mlx.Load
+	if useUncachedMetalWeightReads(weightBytes) {
+		load = mlx.LoadUncached
+	}
+
+	// Phase 1: Load all tensors raw from all blobs.
+	rawTensors := make(map[string]*mlx.Array)
+	for _, layer := range unique {
 		blobPath, err := manifest.BlobsPath(layer.Digest)
 		if err != nil {
 			return nil, err
 		}
-		for name, arr := range mlx.Load(blobPath) {
+		for name, arr := range load(blobPath) {
 			// Native safetensors loads are lazy. Filter excluded arrays before
 			// the Metal pre-pass materializes their payloads, including when a
 			// blob also contains tensors needed by the target or draft model.
@@ -467,7 +491,7 @@ func (r *Runner) Run(ctx context.Context, stop <-chan struct{}, host, port strin
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 
-	g.Go(func() error { return r.runBatchRequests(ctx, stop) })
+	g.Go(func() error { return (&batchScheduler{r: r}).run(ctx, stop) })
 
 	g.Go(func() error {
 		slog.Info("Starting HTTP server", "host", host, "port", port)

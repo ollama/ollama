@@ -305,6 +305,13 @@ func (c *prefixCache) switchToPath(newPath []*trieNode, matched int) {
 	rewindTarget := min(ancestorOffset, matched)
 	c.rewind(rewindTarget)
 	pageInCount := c.restoreSnapshots(newPath, matched, ancestorOffset)
+	// A cache that had to go back to a snapshot can end up behind the others.
+	// They may not be able to rewind that far either, and need theirs too.
+	for target := matched; c.minCacheOffset() < target; {
+		target = c.minCacheOffset()
+		c.rewind(target)
+		pageInCount += c.restoreSnapshots(newPath, target, ancestorOffset)
+	}
 	c.activePath = newPath
 	minOff := c.alignCaches()
 
@@ -810,7 +817,7 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int,
 					}
 				}
 			}
-			if oldest == nil || cmp.Or(cmp.Compare(preferred[n], preferred[oldest]), n.lastUsed.Compare(oldest.lastUsed), cmp.Compare(oldest.endOffset, n.endOffset), cmp.Compare(oldest.snapshotBytes(), n.snapshotBytes())) < 0 {
+			if oldest == nil || colderHistory(n, oldest, preferred) {
 				owner, oldest = c, n
 			}
 			return true
@@ -838,6 +845,15 @@ func oldestColdHistory(caches, idle []*prefixCache, preferred map[*trieNode]int,
 		owner, oldest, idleSelected = c, n, true
 	}
 	return owner, oldest, idleSelected
+}
+
+// colderHistory reports whether n should be evicted before than. Sizes only
+// break ties because summing them reads every layer's snapshot.
+func colderHistory(n, than *trieNode, preferred map[*trieNode]int) bool {
+	if c := cmp.Or(cmp.Compare(preferred[n], preferred[than]), n.lastUsed.Compare(than.lastUsed), cmp.Compare(than.endOffset, n.endOffset)); c != 0 {
+		return c < 0
+	}
+	return than.snapshotBytes() < n.snapshotBytes()
 }
 
 // cacheEviction identifies one trie node in the scheduler's stable cache slots.

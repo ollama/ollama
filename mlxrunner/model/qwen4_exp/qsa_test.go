@@ -13,8 +13,8 @@ import (
 
 func TestQSASelectsCompressedBlocksAndCausalTail(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		cfg := &Config{IndexerBudget: 8, IndexerCompressRatio: 4}
-		scores := mlx.FromValues([]float32{0.1, 4, 2, 3}, 1, 1, 4)
+		cfg := &Config{IndexerBudget: 8, IndexerCompressRatio: 4, IndexerHeadDim: 128}
+		scores := mlx.FromValues([]float32{0.1, 4, 2, 3}, 1, 1, 1, 4)
 		b := &batch.Batch{SeqOffsets: []int32{16}}
 
 		blocks, queryEnds := qsaLogicalBlocks(scores, b, 16, cfg)
@@ -36,10 +36,10 @@ func TestQSASelectsCompressedBlocksAndCausalTail(t *testing.T) {
 
 func TestQSASelectionMasksFutureBlocks(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		cfg := &Config{IndexerBudget: 8, IndexerCompressRatio: 4}
+		cfg := &Config{IndexerBudget: 8, IndexerCompressRatio: 4, IndexerHeadDim: 128}
 		// Only block 0 and token 4 are visible. Give every future block a much
 		// larger score so the test fails if selection sees cached-but-causal-junk.
-		scores := mlx.FromValues([]float32{0.1, 100, 90, 80, 70}, 1, 1, 5)
+		scores := mlx.FromValues([]float32{0.1, 100, 90, 80, 70}, 1, 1, 1, 5)
 		b := &batch.Batch{SeqOffsets: []int32{4}}
 
 		blocks, queryEnds := qsaLogicalBlocks(scores, b, 20, cfg)
@@ -64,7 +64,7 @@ func TestQSASparseAttentionMatchesReference(t *testing.T) {
 		blocks := mlx.FromValues([]int32{2, 0}, 1, 1, 2)
 		queryEnds := mlx.FromValues([]int32{3}, 1, 1)
 
-		out := qsaSparseAttention(q, nn.NewKVHistory(k, v, nil), blocks, queryEnds, cfg)
+		out := qsaSparseAttention(q, nn.NewKVHistory(k, v, nil), blocks, queryEnds, k.Dim(2), cfg)
 		out = out.AsType(mlx.DTypeFloat32)
 		mlx.Eval(out)
 		got := out.Floats()
@@ -88,7 +88,7 @@ func TestQSASparseAttentionIgnoresInvalidRows(t *testing.T) {
 		blocks := mlx.FromValues([]int32{-1, 1}, 1, 1, 2)
 		queryEnds := mlx.FromValues([]int32{2}, 1, 1)
 
-		out := qsaSparseAttention(q, nn.NewKVHistory(k, v, nil), blocks, queryEnds, cfg)
+		out := qsaSparseAttention(q, nn.NewKVHistory(k, v, nil), blocks, queryEnds, k.Dim(2), cfg)
 		out = out.AsType(mlx.DTypeFloat32)
 		mlx.Eval(out)
 		if got, want := out.Floats(), []float32{7, 3}; !slices.Equal(got, want) {
@@ -112,7 +112,7 @@ func TestQSASparseAttentionKeepsBatchRowsIndependent(t *testing.T) {
 		blocks := mlx.FromValues([]int32{0, 1}, 2, 1, 1)
 		queryEnds := mlx.FromValues([]int32{2, 2}, 2, 1)
 
-		out := qsaSparseAttention(q, nn.NewKVHistory(k, v, nil), blocks, queryEnds, cfg)
+		out := qsaSparseAttention(q, nn.NewKVHistory(k, v, nil), blocks, queryEnds, k.Dim(2), cfg)
 		out = out.AsType(mlx.DTypeFloat32)
 		mlx.Eval(out)
 		if got, want := out.Floats(), []float32{10, 1, 40, 4}; !slices.Equal(got, want) {

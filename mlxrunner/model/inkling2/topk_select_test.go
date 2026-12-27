@@ -64,6 +64,7 @@ func TestTopKSelect(t *testing.T) {
 // ascending on ties, on the selection kernel and the graph fallback alike,
 // plus the k range it rejects.
 func TestTopKValues(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	withMLXThread(t, func(t *mlxtest.T) {
 		cases := []struct {
 			name       string

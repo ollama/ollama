@@ -29,3 +29,7 @@ func cacheDiskSpace(path string) (int64, int64, error) {
 	blockSize := uint64(stat.Bsize)
 	return int64(stat.Blocks * blockSize), int64(stat.Bavail * blockSize), nil
 }
+
+func openCheckpointLock(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDWR, 0)
+}

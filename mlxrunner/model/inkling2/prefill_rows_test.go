@@ -104,14 +104,14 @@ func TestGlobalPrefillMatchesStockGraph(t *testing.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("requires Metal")
 		}
-		for _, tc := range []struct{ prefix, queries int }{{0, 300}, {900, 300}, {2048, 2048}} {
+		for _, tc := range []struct{ heads, prefix, queries int }{{miniHeads, 0, 300}, {miniHeads, 900, 300}, {miniHeads, 2048, 2048}, {smallHeads, 0, 300}, {smallHeads, 900, 300}, {smallHeads, 2048, 2048}} {
 			mlx.Scoped(func() {
 				values := func(heads, steps, channels int, factor float32) *mlx.Array {
 					data := mlx.Arange(0, float64(heads*steps*channels), 1, mlx.DTypeFloat32)
 					return mlx.Sin(mlx.MulScalar(data, factor)).AsType(mlx.DTypeBFloat16).Reshape(1, steps, heads, channels).Transpose(0, 2, 1, 3)
 				}
-				q := values(24, tc.queries, 128, .017).AsType(mlx.DTypeFloat32)
-				table, sink := values(24, tc.queries, 1024, -.009), values(24, tc.queries, 1, .005)
+				q := values(tc.heads, tc.queries, 128, .017).AsType(mlx.DTypeFloat32)
+				table, sink := values(tc.heads, tc.queries, 1024, -.009), values(tc.heads, tc.queries, 1, .005)
 				store := cache.NewKVCache()
 				defer store.Free()
 				if tc.prefix > 0 {
@@ -127,11 +127,11 @@ func TestGlobalPrefillMatchesStockGraph(t *testing.T) {
 				}
 				got := relativeSDPA(b, q, nil, nil, table, sink, h, 0, scale, nil)
 				if got.DType() != mlx.DTypeFloat32 || !slices.Equal(got.Dims(), direct.Dims()) {
-					t.Fatalf("prefix %d, %d queries: attention is %v %v, want FP32 %v", tc.prefix, tc.queries, got.DType(), got.Dims(), direct.Dims())
+					t.Fatalf("%d heads, prefix %d, %d queries: attention is %v %v, want FP32 %v", tc.heads, tc.prefix, tc.queries, got.DType(), got.Dims(), direct.Dims())
 				}
 				same := got.View(mlx.DTypeUint32).Equal(direct.View(mlx.DTypeUint32)).AsType(mlx.DTypeInt32).Reshape(-1).SumAxis(0, false).Int()
 				if int(same) != direct.Size() {
-					t.Fatalf("prefix %d, %d queries: %d of %d entries differ from the BF16-probability kernel", tc.prefix, tc.queries, direct.Size()-int(same), direct.Size())
+					t.Fatalf("%d heads, prefix %d, %d queries: %d of %d entries differ from the BF16-probability kernel", tc.heads, tc.prefix, tc.queries, direct.Size()-int(same), direct.Size())
 				}
 				want := relativeWindowSDPA(b, q, table, sink, h.K().Dim(2), 0, scale, nn.WithKVHistory(h.AsType(mlx.DTypeFloat32)))
 				diff := mlx.Sub(got, want)
@@ -143,9 +143,9 @@ func TestGlobalPrefillMatchesStockGraph(t *testing.T) {
 				// of one. Means of many zero-mean values are small, so the relative
 				// difference is reported but not bounded.
 				if math.IsNaN(worst) || worst > 1.0/256 {
-					t.Fatalf("prefix %d, %d queries: max abs difference %.3g from the stock graph", tc.prefix, tc.queries, worst)
+					t.Fatalf("%d heads, prefix %d, %d queries: max abs difference %.3g from the stock graph", tc.heads, tc.prefix, tc.queries, worst)
 				}
-				t.Logf("prefix %d, %d queries: max abs difference %.3g, relative L2 %.3g", tc.prefix, tc.queries, worst, rel)
+				t.Logf("%d heads, prefix %d, %d queries: max abs difference %.3g, relative L2 %.3g", tc.heads, tc.prefix, tc.queries, worst, rel)
 			})
 		}
 	})

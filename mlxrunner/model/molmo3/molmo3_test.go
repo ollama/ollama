@@ -28,7 +28,7 @@ func TestConfig(t *testing.T) {
 	}
 }
 
-func TestUnembedSuppressesGroundingTokens(t *testing.T) {
+func TestUnembedEndsTurnOnGroundingTokens(t *testing.T) {
 	var cfg map[string]any
 	if err := json.Unmarshal([]byte(tinyConfig(t)), &cfg); err != nil {
 		t.Fatal(err)
@@ -36,6 +36,8 @@ func TestUnembedSuppressesGroundingTokens(t *testing.T) {
 	for i, name := range []string{"point_patch_id", "point_subpatch_id", "point_loc_id", "seg_mask_id", "center_patch_id", "corresponding_patch_id"} {
 		cfg[name] = 130 + i
 	}
+	const eos = 128
+	cfg["eos_token_id"] = eos
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -49,8 +51,9 @@ func TestUnembedSuppressesGroundingTokens(t *testing.T) {
 		if err := m.LoadWeights(testTensors(&m.Config.TextConfig)); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(mlx.Collect(m), m.SuppressLogitBias) {
-			t.Fatal("output suppression bias is not retained with the model")
+		retained := mlx.Collect(m)
+		if !slices.Contains(retained, m.SuppressLogitBias) || !slices.Contains(retained, m.EndMask) {
+			t.Fatal("output suppression arrays are not retained with the model")
 		}
 		hidden := mlx.FromValues(slices.Repeat([]float32{1, 2, 3, 4, 5, 6, 7, 8}, 4), 2, 2, 8)
 		raw := m.LMHead.Forward(m.Norm.Forward(hidden, m.Config.TextConfig.RMSNormEps)).Floats()
@@ -62,6 +65,15 @@ func TestUnembedSuppressesGroundingTokens(t *testing.T) {
 				if id >= 130 && id < 136 {
 					if !math.IsInf(float64(got[at]), -1) || math.IsInf(float64(raw[at]), 0) {
 						t.Errorf("row %d grounding token %d logit = %g, raw = %g", row, id, got[at], raw[at])
+					}
+				} else if id == eos {
+					// EOS takes the grounding tokens' probability.
+					sum := math.Exp(float64(raw[at]))
+					for g := 130; g < 136; g++ {
+						sum += math.Exp(float64(raw[row*vocab+g]))
+					}
+					if want := math.Log(sum); math.Abs(float64(got[at])-want) > 1e-4*max(1, math.Abs(want)) {
+						t.Errorf("row %d EOS logit = %g, want %g", row, got[at], want)
 					}
 				} else if got[at] != raw[at] {
 					t.Errorf("row %d ordinary token %d logit = %g, want %g", row, id, got[at], raw[at])

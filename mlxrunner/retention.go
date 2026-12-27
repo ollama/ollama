@@ -46,6 +46,7 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 			}
 		}
 	}
+	s.limitArrays(caches, idle, incoming, destination)
 	var observation discover.MemoryHeadroom
 	var err error
 	if s.memory == nil {
@@ -93,6 +94,31 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 	// Active rows may need a copy before writing shared buffers. The idle-row
 	// allowance is measured during trimming because eviction can release it.
 	trimHistory(s.r.checkpoints, caches, idle, s.matchingHistory(incoming, destination), observation, s.snapshotWorkspace+working)
+}
+
+// limitArrays evicts cold history while live arrays exceed half of MLX's
+// resource limit, leaving the rest for weights and in-flight work. Each trie
+// node holds buffers for every cache layer, so short requests can hit the
+// limit long before memory runs low.
+func (s *batchScheduler) limitArrays(caches, idle []*prefixCache, incoming queuedRequest, destination int) {
+	if s.arrayLimit == 0 {
+		s.arrayLimit = -1
+		if limit, err := mlx.ResourceLimit(); err == nil && limit > 0 {
+			s.arrayLimit = limit / 2
+		}
+	}
+	if s.arrayLimit < 0 || mlx.LiveArrays() <= s.arrayLimit {
+		return
+	}
+	before := mlx.LiveArrays()
+	trimArrays(caches, idle, s.matchingHistory(incoming, destination), s.arrayLimit)
+	logutil.Trace("MLX array limit", "limit", s.arrayLimit, "before", before, "after", mlx.LiveArrays())
+}
+
+// trimArrays evicts cold history until at most limit arrays are live.
+func trimArrays(caches, idle []*prefixCache, preferred map[*trieNode]int, limit int) {
+	for mlx.LiveArrays() > limit && evictColdHistory(caches, idle, preferred, false) {
+	}
 }
 
 // Prefer the arriving request's matching paths, including peer-slot donors.

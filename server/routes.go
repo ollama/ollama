@@ -39,6 +39,7 @@ import (
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/internal/proxy"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
@@ -114,6 +115,7 @@ type Server struct {
 	defaultNumCtx int
 	requestLogger *inferenceRequestLogger
 	modelCaches   *modelCaches
+	metrics       metrics.Metrics
 }
 
 func init() {
@@ -284,12 +286,20 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, err
 	}
 
+	req := metrics.FromContext(ctx)
+	ready := req.Wait()
+	defer ready()
 	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:
 	case err = <-errCh:
+		if ctx.Err() == nil && !errors.Is(err, ErrMaxQueue) {
+			req.ModelLoadFailed()
+		}
 		return nil, nil, nil, err
+	case <-ctx.Done():
+		return nil, nil, nil, ctx.Err()
 	}
 
 	return runner.llama, m, &opts, nil
@@ -382,6 +392,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	}
 
 	if m.Config.RemoteHost != "" && m.Config.RemoteModel != "" {
+		metrics.FromContext(c.Request.Context()).Discard()
 		if disabled, _ := internalcloud.Status(); disabled {
 			c.JSON(http.StatusForbidden, gin.H{"error": internalcloud.DisabledError(cloudErrRemoteInferenceUnavailable)})
 			return
@@ -585,6 +596,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	}
 
 	prompt := req.Prompt
+	var segments []llm.PromptSegment
 	var leadingBOS string
 	if !req.Raw {
 		tmpl := m.Template
@@ -685,7 +697,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					prompt = b.String()
 				}
 			} else {
-				prompt, media, err = chatPrompt(c.Request.Context(), m, r.Tokenize, optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
+				prompt, media, segments, err = chatPrompt(c.Request.Context(), m, promptTokenizer(r), optionsForPrompt(opts, r), values.Messages, []api.Tool{}, req.Think, genTruncate)
 				if err != nil {
 					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 					return
@@ -696,6 +708,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 						for j := range media[i].TagOffsets {
 							media[i].TagOffsets[j] += b.Len()
 						}
+					}
+					if segments != nil {
+						segments = append([]llm.PromptSegment{{Text: b.String(), Tokens: req.Context}}, segments...)
 					}
 					b.WriteString(prompt)
 					prompt = b.String()
@@ -760,6 +775,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 
 		if err := r.Completion(ctx, llm.CompletionRequest{
 			Prompt:          prompt,
+			Segments:        segments,
 			Media:           media,
 			Format:          req.Format,
 			Options:         opts,
@@ -789,6 +805,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				},
 				Logprobs: toAPILogprobs(cr.Logprobs),
 			}
+			measureResponse(ctx, cr.Done, res.Metrics)
 
 			if builtinParser != nil {
 				content, thinking, toolCalls, err := builtinParser.Add(cr.Content, cr.Done)
@@ -818,7 +835,14 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
 
 				if !req.Raw {
-					tokens, err := r.Tokenize(c.Request.Context(), prompt+sb.String())
+					var tokens []int
+					var err error
+					if segments != nil {
+						segs := append(slices.Clip(segments), llm.PromptSegment{Text: sb.String()})
+						tokens, err = promptTokenizer(r)(c.Request.Context(), prompt+sb.String(), segs)
+					} else {
+						tokens, err = r.Tokenize(c.Request.Context(), prompt+sb.String())
+					}
 					if err != nil {
 						ch <- gin.H{"error": err.Error()}
 						return
@@ -1035,7 +1059,7 @@ func (s *Server) SystemOneHandler(c *gin.Context) {
 	}
 	var encoding string
 	switch m.Config.Renderer {
-	case "tev1", "clef", "strands", "kev", "pplx", "d3", "autotrust-decision", "d1":
+	case "tev1", "clef", "strands", "kev", "pplx", "d3", "autotrust-decision", "d1", "nemotron-decision":
 		encoding = m.Config.Renderer
 	}
 	compiled, err := decision.Compile(req, encoding)
@@ -1409,6 +1433,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
+	metrics.FromContext(ctx).Done(int(totalTokens), 0, 0, 0)
 	resp := api.EmbedResponse{
 		Model:           req.Model,
 		Embeddings:      embeddings,
@@ -1479,13 +1504,14 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 		return
 	}
 
-	embedding, _, err := r.Embedding(c.Request.Context(), req.Prompt, nil)
+	embedding, tokenCount, err := r.Embedding(c.Request.Context(), req.Prompt, nil)
 	if err != nil {
 		s.sched.expireRunnersForRuntimeOOM(m, err)
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": strings.TrimSpace(err.Error())})
 		return
 	}
 
+	metrics.FromContext(c.Request.Context()).Done(tokenCount, 0, 0, 0)
 	var e []float64
 	for _, v := range embedding {
 		e = append(e, float64(v))
@@ -1537,6 +1563,7 @@ func (s *Server) PullHandler(c *gin.Context) {
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
+		defer recoverStreamPanic(c.Request.Context(), ch)
 		fn := func(r api.ProgressResponse) {
 			ch <- r
 		}
@@ -1591,6 +1618,7 @@ func (s *Server) PushHandler(c *gin.Context) {
 	ch := make(chan any)
 	go func() {
 		defer close(ch)
+		defer recoverStreamPanic(c.Request.Context(), ch)
 		fn := func(r api.ProgressResponse) {
 			ch <- r
 		}
@@ -2421,11 +2449,16 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	}
 	corsConfig.AllowOrigins = envconfig.AllowedOrigins()
 
-	r := gin.Default()
+	r := gin.New()
 	r.HandleMethodNotAllowed = true
 	r.Use(
+		// Abort after Logger finishes and outside Recovery so net/http sees ErrAbortHandler.
+		abortInterruptedCloudResponse,
+		gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/metrics"}}),
+		gin.Recovery(),
 		cors.New(corsConfig),
 		allowedHostsMiddleware(s.addr),
+		s.measureRequest,
 	)
 
 	// General
@@ -2434,6 +2467,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.HEAD("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": version.Version}) })
 	r.GET("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": version.Version}) })
 	r.GET("/api/status", s.StatusHandler)
+	r.GET("/metrics", s.MetricsHandler)
 	// Codex uses this existing Ollama listener for both native and Ollama
 	// models. The proxy selects the upstream per request.
 	r.Any(proxy.CodexDesktopPathPrefix+"/*path", gin.WrapH(codexDesktopProxy))
@@ -2528,9 +2562,6 @@ func Serve(ln net.Listener) error {
 	}
 
 	if !envconfig.NoPrune() {
-		if err := mlxrunner.PruneCache(); err != nil {
-			slog.Warn("KV cache cleanup deferred", "error", err)
-		}
 		if _, err := manifest.Manifests(false); err != nil {
 			slog.Warn("corrupt manifests detected, skipping prune operation.  Re-pull or delete to clear", "error", err)
 		} else {
@@ -2598,6 +2629,12 @@ func Serve(ln net.Listener) error {
 		sched.unloadAllRunners()
 		done()
 	}()
+
+	if !envconfig.NoPrune() {
+		if err := mlxrunner.PruneCache(schedCtx); err != nil {
+			slog.Warn("KV cache cleanup deferred", "error", err)
+		}
+	}
 
 	s.sched.Run(schedCtx)
 
@@ -2671,6 +2708,10 @@ func streamResponse(c *gin.Context, ch chan any) {
 		if !ok {
 			return false
 		}
+		if err, ok := val.(error); ok {
+			status := chatError(c.Writer, err)
+			val = gin.H{"error": status.ErrorMessage, "status": status.StatusCode}
+		}
 
 		// errors are provided as a gin.H with an "error" field and
 		// an optional "status" field.  For errors that are streamed
@@ -2682,6 +2723,7 @@ func streamResponse(c *gin.Context, ch chan any) {
 				if !ok {
 					status = http.StatusInternalServerError
 				}
+				metrics.FromContext(c.Request.Context()).Fail(status)
 
 				if !c.Writer.Written() {
 					c.Header("Content-Type", "application/json")
@@ -2698,14 +2740,14 @@ func streamResponse(c *gin.Context, ch chan any) {
 
 		bts, err := json.Marshal(val)
 		if err != nil {
-			slog.Info(fmt.Sprintf("streamResponse: json.Marshal failed with %s", err))
+			slog.Info("streamResponse: json.Marshal failed", "error", err)
 			return false
 		}
 
 		// Delineate chunks with new-line delimiter
 		bts = append(bts, '\n')
 		if _, err := w.Write(bts); err != nil {
-			slog.Info(fmt.Sprintf("streamResponse: w.Write failed with %s", err))
+			slog.Info("streamResponse: w.Write failed", "error", err)
 			return false
 		}
 
@@ -3021,6 +3063,20 @@ func shouldUseGoTemplate(m *Model) bool {
 	return !m.PreferChatTemplate && envconfig.GoTemplate(true)
 }
 
+const chatErrorKey = "chat_error"
+
+func chatError(w gin.ResponseWriter, err error) api.StatusError {
+	var serr api.StatusError
+	if !errors.As(err, &serr) {
+		return api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: err.Error()}
+	}
+	var tooLong errtypes.PromptTooLongError
+	if formatter, ok := w.(interface{ PromptTooLongMessage(int, int) string }); ok && errors.As(err, &tooLong) {
+		serr.ErrorMessage = formatter.PromptTooLongMessage(tooLong.PromptTokens, tooLong.ContextLength)
+	}
+	return serr
+}
+
 func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 	if req.Stream != nil && !*req.Stream {
 		var resp api.ChatResponse
@@ -3040,18 +3096,12 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 				if len(t.Logprobs) > 0 {
 					allLogprobs = append(allLogprobs, t.Logprobs...)
 				}
-			case gin.H:
-				msg, ok := t["error"].(string)
-				if !ok {
-					msg = "unexpected error format in response"
-				}
-
-				status, ok := t["status"].(int)
-				if !ok {
-					status = http.StatusInternalServerError
-				}
-
-				c.JSON(status, gin.H{"error": msg})
+			case error:
+				// Retain the original error for in-process chat callers.
+				c.Set(chatErrorKey, t)
+				status := chatError(c.Writer, t)
+				metrics.FromContext(c.Request.Context()).Fail(status.StatusCode)
+				c.JSON(status.StatusCode, gin.H{"error": status.ErrorMessage})
 				return
 			default:
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "unexpected response"})
@@ -3112,6 +3162,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	if modelRef.Source == modelSourceCloud {
 		req.Model = modelRef.Base
 		req.Runner = ""
+		middleware.KeepArgumentNumbers(req.Messages...)
 		if c.GetBool(cloudWebSearchOrchestrationKey) {
 			proxyCloudJSONRequestWithPath(c, req, "/api/chat", cloudErrRemoteInferenceUnavailable)
 			return
@@ -3167,6 +3218,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	if m.Config.RemoteHost != "" && m.Config.RemoteModel != "" {
+		metrics.FromContext(c.Request.Context()).Discard()
 		if disabled, _ := internalcloud.Status(); disabled {
 			c.JSON(http.StatusForbidden, gin.H{"error": internalcloud.DisabledError(cloudErrRemoteInferenceUnavailable)})
 			return
@@ -3193,6 +3245,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		}
 
 		req.Messages = chatMessagesForRequest(m, req.Messages)
+		middleware.KeepArgumentNumbers(req.Messages...)
 
 		for k, v := range m.Options {
 			if _, ok := req.Options[k]; !ok {
@@ -3207,6 +3260,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		c.Header("Content-Type", contentType)
 
 		fn := func(resp api.ChatResponse) error {
+			middleware.KeepArgumentNumbers(resp.Message)
 			resp.Model = origModel
 			resp.RemoteModel = m.Config.RemoteModel
 			resp.RemoteHost = m.Config.RemoteHost
@@ -3332,6 +3386,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	if w, ok := c.Writer.(interface{ SetThinking(*api.ThinkValue) }); ok {
 		w.SetThinking(req.Think)
 	}
+	if w, ok := c.Writer.(interface{ SetContextLength(int) }); ok {
+		w.SetContextLength(r.ContextLength())
+	}
+	if w, ok := c.Writer.(*middleware.WebSearchAnthropicWriter); ok && w.LocalChat == nil {
+		w.LocalChat = s.chat
+	}
 
 	if chatModeForModel(m) == chatExecutionModeNative {
 		s.handleNativeChat(c, req, m, r, opts, msgs, checkpointStart, checkpointLoaded)
@@ -3359,7 +3419,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		truncate = false
 	}
 	promptOpts := optionsForPrompt(opts, r)
-	prompt, media, err := chatPrompt(c.Request.Context(), m, r.Tokenize, promptOpts, msgs, processedTools, req.Think, truncate)
+	prompt, media, segments, err := chatPrompt(c.Request.Context(), m, promptTokenizer(r), promptOpts, msgs, processedTools, req.Think, truncate)
 	if err != nil {
 		slog.Error("chat prompt error", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -3409,6 +3469,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 		thinkingClose, formatFrames := prepareStructuredOutput(builtinParser, thinkTagParser, req.Format, prompt)
 		err := r.Completion(ctx, llm.CompletionRequest{
 			Prompt:          prompt,
+			Segments:        segments,
 			Media:           media,
 			Format:          req.Format,
 			JSONDocument:    jsonDocument,
@@ -3440,6 +3501,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				},
 				Logprobs: toAPILogprobs(r.Logprobs),
 			}
+			measureResponse(ctx, r.Done, res.Metrics)
 
 			if r.Done {
 				res.DoneReason = r.DoneReason.String()
@@ -3450,6 +3512,9 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			if builtinParser != nil {
 				slog.Log(ctx, logutil.LevelTrace, "builtin parser input", "parser", parserName, "content", r.Content)
 
+				if p, ok := builtinParser.(parsers.CutOffParser); ok && r.Done && r.DoneReason == llm.DoneReasonLength {
+					p.CutOff()
+				}
 				content, thinking, toolCalls, err := builtinParser.Add(r.Content, r.Done)
 				if err != nil {
 					parserErr = err
@@ -3485,14 +3550,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 			if len(req.Tools) > 0 {
 				toolCalls, content := toolParser.Add(res.Message.Content)
-				if len(content) > 0 {
+				if len(content) > 0 || len(toolCalls) > 0 {
 					res.Message.Content = content
-				} else if len(toolCalls) > 0 {
 					for i := range toolCalls {
 						toolCalls[i].ID = toolCallId()
 					}
 					res.Message.ToolCalls = toolCalls
-					res.Message.Content = ""
 				} else if res.Message.Thinking != "" {
 					// don't return, fall through to send
 				} else {
@@ -3515,17 +3578,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			ch <- res
 		})
 		if parserErr != nil {
-			ch <- gin.H{"error": parserErr.Error()}
+			ch <- api.StatusError{StatusCode: http.StatusInternalServerError, ErrorMessage: parserErr.Error()}
 			return
 		}
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
-			var serr api.StatusError
-			if errors.As(err, &serr) {
-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
-			} else {
-				ch <- gin.H{"error": err.Error()}
-			}
+			ch <- err
 		}
 	}()
 
@@ -3549,6 +3607,8 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		Shift:       req.Shift == nil || *req.Shift,
 		Logprobs:    req.Logprobs,
 		TopLogprobs: req.TopLogprobs,
+
+		DropIncompleteToolCalls: middleware.IsAnthropicRequest(c.Request.Context()),
 	}, truncate)
 	if err != nil {
 		slog.Error("chat template prompt error", "error", err)
@@ -3603,6 +3663,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 				},
 				Logprobs: toAPILogprobs(r.Logprobs),
 			}
+			measureResponse(c.Request.Context(), r.Done, res.Metrics)
 
 			if res.Message.Role == "" {
 				res.Message.Role = "assistant"
@@ -3618,12 +3679,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		})
 		if err != nil {
 			s.sched.expireRunnersForRuntimeOOM(m, err)
-			var serr api.StatusError
-			if errors.As(err, &serr) {
-				ch <- gin.H{"error": serr.ErrorMessage, "status": serr.StatusCode}
-			} else {
-				ch <- gin.H{"error": err.Error()}
-			}
+			ch <- err
 		}
 	}()
 
@@ -3726,8 +3782,9 @@ func chatMessagesForRequest(m *Model, requestMessages []api.Message) []api.Messa
 
 	// Loaded runners retain m, so request messages must not share its backing slice.
 	msgs := append(slices.Clone(m.Messages), requestMessages...)
-	if m.Config.Renderer == "inkling2" {
-		// Inkling2's serving protocol maps developer instructions to system messages.
+	if m.Config.Renderer == "inkling2" || m.Config.Renderer == "nemochonk" {
+		// Inkling2's serving protocol and Mistral's v15 format map developer
+		// instructions to system messages.
 		for i := range msgs {
 			if msgs[i].Role == "developer" {
 				msgs[i].Role = "system"

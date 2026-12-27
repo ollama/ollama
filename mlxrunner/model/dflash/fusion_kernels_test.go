@@ -153,3 +153,51 @@ func TestDFlashConvAddNormWideDeclines(t *testing.T) {
 		})
 	})
 }
+
+// Declined fused launches return nil, and dflashConvAddNorm's stock path
+// matches the fused kernel bit for bit.
+func TestDFlashFusionDeclinesToStock(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			if !mlx.MetalIsAvailable() {
+				t.Skip("requires Metal")
+			}
+			r := rand.New(rand.NewSource(13))
+			const seq, heads, headDim, width, taps, group, eps = 4, 8, 128, 2304, 2, 16, 1e-6
+			x := mlx.Reshape(dffusionValues(r, seq*heads*headDim), 1, seq, heads, headDim)
+			nw := dffusionVector(r, headDim)
+			positions := mlx.FromValues([]int32{17}, 1)
+			groups := width / group
+			h := mlx.Reshape(dffusionValues(r, seq*width), 1, seq, width)
+			res := mlx.Reshape(dffusionValues(r, seq*width), 1, seq, width)
+			d := mlx.Reshape(dffusionValues(r, seq*2*taps*groups), 1, seq, 2, taps, int32(groups))
+			conv := &convolution{Base: mlx.Reshape(dffusionValues(r, 2*taps*width), 2, taps, width), Group: group, Kernel: taps}
+			norm := &nn.RMSNorm{Weight: dffusionVector(r, width)}
+
+			if normRope(x, nw, positions, heads, seq, headDim, 10000, false, eps) == nil {
+				t.Fatal("norm+rope did not take the test shape")
+			}
+			wantSum, wantNormed := convAddNorm(res, h, d, conv, norm, eps)
+			if wantSum == nil {
+				t.Fatal("conv+add+norm did not take the test shape")
+			}
+			mlx.Eval(wantSum, wantNormed)
+
+			savedNormRope, savedConvAddNorm := normRopeKernel, convAddNormKernel
+			normRopeKernel = mlx.NewKernel(mlx.KernelSpec{Name: "dflash_unavailable"})
+			convAddNormKernel = mlx.NewKernel(mlx.KernelSpec{Name: "dflash_unavailable"})
+			defer func() { normRopeKernel, convAddNormKernel = savedNormRope, savedConvAddNorm }()
+
+			if normRope(x, nw, positions, heads, seq, headDim, 10000, false, eps) != nil {
+				t.Fatal("norm+rope returned output with its kernel unavailable")
+			}
+			if s, n := convAddNorm(res, h, d, conv, norm, eps); s != nil || n != nil {
+				t.Fatal("conv+add+norm returned output with its kernel unavailable")
+			}
+			sum, normed := dflashConvAddNorm(res, h, d, conv, norm, eps)
+			if !slices.Equal(dffusionFloats(sum), dffusionFloats(wantSum)) || !slices.Equal(dffusionFloats(normed), dffusionFloats(wantNormed)) {
+				t.Fatal("declined conv+add+norm stock path differs from the fused kernel")
+			}
+		})
+	})
+}

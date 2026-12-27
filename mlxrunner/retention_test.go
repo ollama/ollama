@@ -324,6 +324,10 @@ func TestPressureCompactsOldCheckpointsWithoutLosingLatestPrefix(t *testing.T) {
 		if !mlx.GPUIsAvailable() {
 			t.Skip("GPU allocator counters required")
 		}
+		// An oversized buffer reused from a previous test would make
+		// the physical allocation larger than the checkpoint's byte count.
+		mlx.DefaultStream().Synchronize()
+		mlx.ClearCache()
 		c := nativeRetentionHistory()
 		defer c.close()
 		frontier := c.activePath[len(c.activePath)-1]
@@ -332,6 +336,7 @@ func TestPressureCompactsOldCheckpointsWithoutLosingLatestPrefix(t *testing.T) {
 		if saved == 0 {
 			t.Fatal("fixture needs an independently owned old sliding state")
 		}
+		mlx.DefaultStream().Synchronize()
 		before, retained := mlx.ActiveMemory(), c.pagedOutBytes
 		t.Logf("before active=%d retained=%d old=%d", before, retained, saved)
 		mlx.ResetPeakMemory()
@@ -389,6 +394,85 @@ func TestRetainedHistoryStopsAfterMeetingLimit(t *testing.T) {
 		trimHistory(nil, []*prefixCache{c}, nil, nil, memory, reserve)
 		if mlx.ActiveMemory() != after || len(c.activePath) != 3 {
 			t.Fatal("rechecking the same limit discarded more history")
+		}
+	})
+}
+
+func TestArrayLimitEvictsColdHistory(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		c := nativeRetentionHistory()
+		defer c.close()
+		frontier := c.activePath[len(c.activePath)-1]
+		live := mlx.LiveArrays()
+		trimArrays([]*prefixCache{c}, nil, nil, live)
+		if mlx.LiveArrays() != live || len(c.activePath) != 4 {
+			t.Fatal("history evicted within the array limit")
+		}
+		// The oldest checkpoint owns arrays, so evicting it alone meets the limit.
+		trimArrays([]*prefixCache{c}, nil, nil, live-1)
+		if got := mlx.LiveArrays(); got > live-1 {
+			t.Fatalf("live arrays = %d, want at most %d", got, live-1)
+		}
+		if len(c.activePath) != 3 || c.activePath[2] != frontier {
+			t.Fatal("array limit evicted more than the oldest checkpoint")
+		}
+		input := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+		if session := c.beginScore(input, nil); len(session.remaining) != 0 {
+			t.Fatalf("latest prefix reprocessed %d tokens", len(session.remaining))
+		}
+	})
+}
+
+func TestAdmissionEvictsHistoryOverArrayLimit(t *testing.T) {
+	ctx := t.Context()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("requires Metal")
+		}
+		tok := newTestTokenizer(t, []int32{7})
+		r := &Runner{Model: &schedulingModel{fakeMTPModel: fakeMTPModel{tok: tok}}, Tokenizer: tok, Sampler: sample.New(4096)}
+		defer r.Sampler.Free()
+		s := &batchScheduler{r: r, slots: make([]*batchSlot, 1), memory: ampleMemory()}
+		defer func() {
+			if s.snapshotTimer != nil {
+				s.snapshotTimer.Stop()
+			}
+			if s.memory != nil {
+				s.memory.Close()
+			}
+			if slot := s.slots[0]; slot != nil {
+				if slot.request != nil {
+					s.finish(slot, context.Canceled)
+				}
+				slot.cache.close()
+			}
+		}()
+		for round, tokens := range [][]int32{{1, 1, 1}, {2, 2, 2}, {3, 3, 3}} {
+			if round == 2 {
+				if s.arrayLimit <= 0 {
+					t.Fatalf("array limit %d was not read from the device", s.arrayLimit)
+				}
+				s.arrayLimit = 1 // force eviction
+			}
+			req := request{
+				Ctx: ctx, Tokens: tokens, Responses: make(chan CompletionResponse, 8),
+				CompletionRequest: CompletionRequest{Options: api.Options{NumPredict: 2}},
+			}
+			mlx.Scoped(func() { s.admit(req) })
+			// Unrelated history is kept until the limit is lowered.
+			if kept, want := len(s.slots[0].cache.root.children), []int{0, 1, 0}[round]; kept != want {
+				t.Fatalf("round %d: admission kept %d unrelated branches, want %d", round, kept, want)
+			}
+			for i := 0; i < 20 && s.slots[0].request != nil; i++ {
+				mlx.Scoped(func() { s.step() })
+			}
+			if s.slots[0].request != nil {
+				t.Fatalf("round %d: request did not finish", round)
+			}
+			text, final := collectResponses(req.Responses)
+			if want := strings.Repeat(tok.Decode(tokens[:1]), 2); text != want || !final.Done || final.EvalCount != 2 {
+				t.Fatalf("round %d: output %q (%+v), want %q", round, text, final, want)
+			}
 		}
 	})
 }

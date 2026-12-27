@@ -5,7 +5,9 @@ package mlx
 import "C"
 
 import (
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"unsafe"
 )
@@ -27,7 +29,9 @@ type gpuKernel struct {
 	// metal compiles when first evaluated, past any fallback, so a kernel that
 	// can launch on macOS 14 or 15 must compile with that runtime's Metal 3
 	// compiler (no lambdas). Kernels that use Metal 4 tensor ops (the M5
-	// neural accelerators) gate on hasMetalTensorOps.
+	// neural accelerators) gate on hasMetalTensorOps, and each new launch
+	// configuration of one is built once before it is returned (see
+	// verifyTensorOps).
 	metal gpuSource
 	cuda  gpuSource
 
@@ -47,6 +51,12 @@ type gpuKernel struct {
 	metalOnce     sync.Once
 	metalKernel   C.mlx_fast_metal_kernel
 	metalDisabled bool
+
+	// tensorOps marks a Metal source that uses Metal 4 tensor ops, and
+	// tensorOpsBuilt the launch configurations already evaluated once (see
+	// verifyTensorOps).
+	tensorOps      bool
+	tensorOpsBuilt map[string]bool
 
 	cudaOnce     sync.Once
 	cudaKernel   C.mlx_fast_cuda_kernel
@@ -142,6 +152,7 @@ func (k *gpuKernel) getMetal() (C.mlx_fast_metal_kernel, bool) {
 			k.disableMetal("no source", nil)
 			return
 		}
+		k.tensorOps = usesMetalTensorOps(k.metal)
 
 		inputs, freeInputs, err := cStringVector(k.inputs)
 		if err != nil {
@@ -187,6 +198,9 @@ func (k *gpuKernel) applyMetal(launch gpuLaunch) ([]*Array, bool) {
 	}
 	kernel, ok := k.getMetal()
 	if !ok {
+		return nil, false
+	}
+	if k.tensorOps && !hasMetalTensorOps() {
 		return nil, false
 	}
 
@@ -268,7 +282,73 @@ func (k *gpuKernel) applyMetal(launch gpuLaunch) ([]*Array, bool) {
 		outs[i] = New(out.Name)
 		mlxCheck(C.mlx_vector_array_get(&outs[i].ctx, outVec, C.size_t(i)))
 	}
+	if k.tensorOps && !k.verifyTensorOps(launch, outs) {
+		return nil, false
+	}
 	return outs, true
+}
+
+// usesMetalTensorOps reports whether a Metal source uses Metal 4 tensor ops.
+func usesMetalTensorOps(src gpuSource) bool {
+	for _, marker := range []string{"<metal_tensor>", "mpp::tensor_ops"} {
+		if strings.Contains(src.header, marker) || strings.Contains(src.source, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyTensorOps evaluates a tensor-op kernel's outputs the first time each
+// launch configuration is seen, and reports whether they built. MLX compiles
+// a custom kernel only when it is first evaluated, after the caller has
+// committed to it, so a compiler that cannot build the kernel would otherwise
+// panic the runner with "Unable to load kernel". A failure here disables
+// tensor ops for the process, and the caller falls back to its stock path.
+//
+// The evaluation is the launch's own work, done once and early; the outputs
+// stay evaluated. It must not run inside a compiled function's trace.
+func (k *gpuKernel) verifyTensorOps(launch gpuLaunch, outs []*Array) bool {
+	key := tensorOpsBuildKey(launch)
+	if k.tensorOpsBuilt[key] {
+		return true
+	}
+	if err := tryEval(outs...); err != nil {
+		tensorOpsFailed.Store(true)
+		k.disableMetal("Metal tensor-op kernel failed to build; disabling Metal tensor ops", err)
+		return false
+	}
+	if k.tensorOpsBuilt == nil {
+		k.tensorOpsBuilt = make(map[string]bool)
+	}
+	k.tensorOpsBuilt[key] = true
+	return true
+}
+
+// tensorOpsBuildKey identifies the pipeline MLX builds for a launch. Like
+// MLX's kernel name, it covers the template arguments, the output types, and
+// each input's type and address space: a scalar or an array of fewer than 8
+// elements is passed in constant memory, anything larger in device memory.
+func tensorOpsBuildKey(launch gpuLaunch) string {
+	var b strings.Builder
+	for _, arg := range launch.dtypes {
+		fmt.Fprintf(&b, "%s=%d;", arg.Name, arg.DType)
+	}
+	for _, arg := range launch.ints {
+		fmt.Fprintf(&b, "%s=%d;", arg.Name, arg.Value)
+	}
+	for _, in := range launch.inputs {
+		space := "d"
+		if in.NumDims() == 0 {
+			space = "s"
+		} else if in.Size() < 8 {
+			space = "c"
+		}
+		fmt.Fprintf(&b, "in%d%s;", in.DType(), space)
+	}
+	for _, out := range launch.outputs {
+		fmt.Fprintf(&b, "out%d;", out.DType)
+	}
+	return b.String()
 }
 
 func (k *gpuKernel) getCUDA() (C.mlx_fast_cuda_kernel, bool) {

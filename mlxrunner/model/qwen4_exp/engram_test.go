@@ -20,6 +20,7 @@ func TestEngramHashes(t *testing.T) {
 		}
 		cfg := &Config{NGramSize: 3, HeadsPerNGram: 2, EOSTokenID: 9}
 		p.initHashConstants(cfg)
+		p.initHostHash(cfg)
 		b := &batch.Batch{InputIDs: mlx.FromValues([]int32{1, 9, 2, 3}, 1, 4)}
 		history := mlx.FromValues([]int64{7, 8}, 1, 2)
 
@@ -30,6 +31,12 @@ func TestEngramHashes(t *testing.T) {
 		want := []int32{10, 15, 33, 48, 8, 15, 28, 41, 10, 15, 27, 42, 3, 14, 33, 44}
 		if !slices.Equal(values, want) {
 			t.Fatalf("hashes = %v, want %v", values, want)
+		}
+
+		// The host mirror must name the same rows without the device.
+		host := p.hostHash.ids(history.Int64s(), b.InputIDs.Ints())
+		if !slices.Equal(host, want) {
+			t.Fatalf("host hashes = %v, want %v", host, want)
 		}
 	})
 }
@@ -187,6 +194,7 @@ func TestEngramIndependentOwners(t *testing.T) {
 }
 
 func TestEngramSnapshotRetainsOnlyTail(t *testing.T) {
+	mlxtest.SkipHeavy(t)
 	for _, mode := range []string{"direct", "scheduled", "live"} {
 		for _, dtype := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
 			for _, tokens := range []int{128, 1024} {

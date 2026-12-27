@@ -84,6 +84,11 @@ func (s shortConv) forwardAdd(x, residual *mlx.Array, dtype mlx.DType, b *batch.
 // Longer forwards copy them out, so a held snapshot does not keep the whole
 // forward's input alive.
 func putConvStates(recurrent cache.Recurrent, b *batch.Batch, history *nn.RecurrentHistory, x, next *mlx.Array) {
+	// A speculative batch selects each row's state after acceptance from
+	// the prior states and inputs, rather than keeping one per boundary.
+	if d, ok := recurrent.(cache.ConvDeferrer); ok && d.DeferConv(b, history.ConvState(), x) {
+		return
+	}
 	splits := recurrent.SnapshotSplits(x.Dim(1))
 	states := make([]*mlx.Array, 0, len(splits)+1)
 	if len(splits) > 0 {

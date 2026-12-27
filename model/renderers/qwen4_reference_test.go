@@ -10,6 +10,7 @@ package renderers
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -637,13 +638,61 @@ func TestQwen4RendererMatchesReference(t *testing.T) {
 	}
 }
 
-// The advertised levels are exactly the publisher's SUPPORTED_REASONING_EFFORTS,
-// with "off" spelled as false.
+// The advertised levels are Qwen's published SUPPORTED_REASONING_EFFORTS,
+// "off" included, plus Ollama's boolean false.
 func TestQwen4RendererThinkingLevels(t *testing.T) {
 	got := (&qwen4Renderer{}).Thinking()
-	want := []any{false, "low", "high", "xhigh"}
+	want := []any{false, "off", "low", "high", "xhigh"}
 	if !cmp.Equal(got.Values, want) || got.Default != "high" {
 		t.Fatalf("Thinking() = %v default %v, want %v default high", got.Values, got.Default, want)
+	}
+}
+
+// Every thinking control a client can send, resolved against the advertised
+// levels as the server does, renders the publisher's effort for it, and the
+// output parser reads the model's direct answer as content exactly when that
+// effort is off.
+func TestQwen4RendererResolvedEffort(t *testing.T) {
+	r := &qwen4Renderer{}
+	for _, tc := range []struct {
+		think any
+		want  string
+	}{
+		{nil, "high"},
+		{false, "off"},
+		{true, "high"},
+		{"off", "off"},
+		{"low", "low"},
+		{"high", "high"},
+		{"xhigh", "xhigh"},
+		{"medium", "high"},
+		{"max", "high"},
+	} {
+		t.Run(fmt.Sprint(tc.think), func(t *testing.T) {
+			var requested *api.ThinkValue
+			if tc.think != nil {
+				requested = &api.ThinkValue{Value: tc.think}
+			}
+			resolved := ResolveThinking(requested, r.Thinking())
+			got, err := qwen4ReasoningEffort(resolved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("think %v renders effort %q, want %q", tc.think, got, tc.want)
+			}
+
+			const answer = "Hey! How's it going?"
+			parser := parsers.ParserForName("qwen4")
+			parser.Init(nil, nil, resolved)
+			content, thinking, _, err := parser.Add(answer, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if off := tc.want == "off"; off && (content != answer || thinking != "") || !off && (thinking != answer || content != "") {
+				t.Fatalf("think %v (effort %s) parses thinking %q content %q", tc.think, tc.want, thinking, content)
+			}
+		})
 	}
 }
 

@@ -2,6 +2,7 @@ package inkling2
 
 import (
 	"math"
+	"math/bits"
 
 	"github.com/ollama/ollama/mlx"
 )
@@ -31,7 +32,11 @@ func shortMatmulLaunch(x, weight *mlx.Array, wide bool, cap float32) *mlx.Array 
 		return nil
 	}
 	rows, width, columns := x.Dim(0), x.Dim(1), weight.Dim(0)
-	if rows < 1 || rows > shortMatmulRows || width%8 != 0 || weight.Dim(1) != width || columns < 1 ||
+	limit := shortMatmulRows
+	if columns >= 32768 {
+		limit = vocabularyRows
+	}
+	if rows < 1 || rows > limit || width%8 != 0 || weight.Dim(1) != width || columns < 1 ||
 		uint64(weight.Size()) > math.MaxUint32 {
 		return nil
 	}
@@ -43,11 +48,11 @@ func shortMatmulLaunch(x, weight *mlx.Array, wide bool, cap float32) *mlx.Array 
 	if wide || x.DType() == mlx.DTypeFloat32 || weight.DType() == mlx.DTypeFloat32 {
 		out = mlx.DTypeFloat32
 	}
-	// Vocabulary-sized products stage the rows once per threadgroup for four
-	// columns per SIMD group. Narrow ones spread over more threadgroups.
-	staged, perSimdgroup, simdgroups := 0, 1, 8
+	// Vocabulary-sized products compute several columns per SIMD group (see
+	// vocabularyColumns). Narrow ones spread over more threadgroups.
+	perSimdgroup, simdgroups := 1, 8
 	if columns >= 32768 {
-		staged, perSimdgroup = 1, 4
+		perSimdgroup = vocabularyColumns(rows)
 	}
 	if columns < 1024 {
 		simdgroups = 2
@@ -57,10 +62,10 @@ func shortMatmulLaunch(x, weight *mlx.Array, wide bool, cap float32) *mlx.Array 
 		Inputs: []*mlx.Array{x, weight},
 		DTypes: []mlx.KernelDTypeArg{{Name: "OutT", DType: out}},
 		Ints: []mlx.KernelIntArg{
-			{Name: "Rows", Value: rows},
+			{Name: "Rows", Value: shortRowsCompiled(rows)},
+			{Name: "Total", Value: rows},
 			{Name: "Width", Value: width},
 			{Name: "Columns", Value: perSimdgroup},
-			{Name: "Staged", Value: staged},
 			{Name: "CapBits", Value: int(math.Float32bits(cap))},
 		},
 		Outputs:     []mlx.KernelOutput{{Name: "short_matmul", Shape: []int32{int32(rows), int32(columns)}, DType: out}},
@@ -71,6 +76,27 @@ func shortMatmulLaunch(x, weight *mlx.Array, wide bool, cap float32) *mlx.Array 
 		return nil
 	}
 	return result[0]
+}
+
+// vocabularyRows bounds the rows of one vocabulary-sized short product, so
+// two requests' verification rows share one read of the head.
+const vocabularyRows = 16
+
+// vocabularyColumns is the columns one SIMD group computes in a
+// vocabulary-sized product of rows: two, or three past eight rows.
+func vocabularyColumns(rows int) int {
+	if rows > 8 {
+		return 3
+	}
+	return 2
+}
+
+// shortRowsCompiled is the row count a short product's kernel compiles for:
+// the next power of two. The actual count bounds the row loops through a
+// run-time zero offset, which keeps the compiler from unrolling them for an
+// odd count alone. Each row's sums run in the same order either way.
+func shortRowsCompiled(rows int) int {
+	return 1 << bits.Len(uint(rows-1))
 }
 
 // load8 reads eight consecutive values as FP32.
@@ -94,60 +120,63 @@ var shortMatmulKernel = mlx.NewKernel(mlx.KernelSpec{
 	Inputs:  []string{"x", "weight"},
 	Outputs: []string{"y"},
 	Metal: mlx.KernelSource{Header: load8Header, Source: `
-// Each lane reduces 8 consecutive values of every 256 in the same order
-// whether or not the rows are staged, for any row count.
+// Each lane reduces 8 consecutive values of every 256 in the same order for
+// any row count.
 const uint columns = weight_shape[0];
+// Rows is at least Total, the row count. Where they differ the loops stop at
+// Total through base, a run-time zero, which keeps them rolled (see
+// shortRowsCompiled); a bound computed once measured slower.
+const uint base = Rows == Total ? 0 : threadgroup_position_in_grid.y * Rows;
 const uint lane = thread_index_in_simdgroup, threads = threads_per_threadgroup.x;
 const uint first = (threadgroup_position_in_grid.x * (threads / 32) + simdgroup_index_in_threadgroup) * Columns;
-threadgroup float staged[Staged ? Rows * 256 : 1];
-static_assert(Columns * Rows <= 32, "one lane per result");
 float acc[Columns][Rows] = {};
 for (uint k0 = 0; k0 < Width; k0 += 256) {
-    if (Staged) {
-        for (uint i = thread_index_in_threadgroup; i < Rows * 256; i += threads) {
-            uint k = k0 + i % 256;
-            staged[i] = k < Width ? float(x[(i / 256) * Width + k]) : 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
     uint k = k0 + lane * 8;
-    for (uint c = 0; c < Columns && k < Width; ++c) {
-        if (first + c >= columns) break;
-        float wv[8];
-        load8(weight + size_t(first + c) * Width + k, wv);
-        for (uint m = 0; m < Rows; ++m) {
-            float xv[8];
-            if (Staged) {
-                for (uint j = 0; j < 8; ++j) xv[j] = staged[m * 256 + lane * 8 + j];
+    if (k < Width) {
+        // Load every column's weights, then read each row once for all of
+        // them: each (column, row) sum still runs over k in order.
+        float wv[Columns][8];
+        for (uint c = 0; c < Columns; ++c) {
+            if (first + c < columns) {
+                load8(weight + size_t(first + c) * Width + k, wv[c]);
             } else {
-                load8(x + m * Width + k, xv);
+                for (uint j = 0; j < 8; ++j) wv[c][j] = 0.0f;
             }
-            for (uint j = 0; j < 8; ++j) acc[c][m] = fma(xv[j], wv[j], acc[c][m]);
+        }
+        for (uint m = 0; m < Rows && (Rows == Total || base + m < Total); ++m) {
+            float xv[8];
+            load8(x + m * Width + k, xv);
+            for (uint c = 0; c < Columns; ++c) {
+                for (uint j = 0; j < 8; ++j) acc[c][m] = fma(xv[j], wv[c][j], acc[c][m]);
+            }
         }
     }
-    if (Staged) threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 if (CapBits == 0) {
     for (uint c = 0; c < Columns; ++c) {
-        for (uint m = 0; m < Rows; ++m) {
+        for (uint m = 0; m < Rows && (Rows == Total || base + m < Total); ++m) {
             float sum = simd_sum(acc[c][m]);
             if (lane == 0 && first + c < columns) y[m * columns + first + c] = OutT(sum);
         }
     }
     return;
 }
-// A capped result's tanh is costly; lane c * Rows + m finishes result (c, m).
-float mine = 0.0f;
+// A capped result's tanh is costly; lane r % 32 finishes result
+// r = c * Rows + m.
+constexpr uint Results = Columns * Rows;
+float mine[(Results + 31) / 32] = {};
 for (uint c = 0; c < Columns; ++c) {
-    for (uint m = 0; m < Rows; ++m) {
+    for (uint m = 0; m < Rows && (Rows == Total || base + m < Total); ++m) {
         float sum = simd_sum(acc[c][m]);
-        if (lane == c * Rows + m) mine = sum;
+        if (lane == (c * Rows + m) % 32) mine[(c * Rows + m) / 32] = sum;
     }
 }
-const uint c = lane / Rows, m = lane % Rows;
-if (c < Columns && first + c < columns) {
-    float cap = as_type<float>(CapBits);
-    y[m * columns + first + c] = OutT(metal::precise::tanh(mine / cap) * cap);
+for (uint r = lane; r < Results; r += 32) {
+    const uint c = r / Rows, m = r % Rows;
+    if (first + c < columns && (Rows == Total || base + m < Total)) {
+        float cap = as_type<float>(CapBits);
+        y[m * columns + first + c] = OutT(metal::precise::tanh(mine[r / 32] / cap) * cap);
+    }
 }
 `},
 })

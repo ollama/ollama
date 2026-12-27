@@ -2,6 +2,7 @@ package qwen4_exp
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -215,6 +216,168 @@ func TestLinearAttentionIndependentCacheRows(t *testing.T) {
 							t.Fatalf("row %d state %d element %d = %g, want %g", row, j, k, av[k], bv[k])
 						}
 					}
+				}
+			}
+		}
+	})
+}
+
+func TestMTPHeadIndependentCacheRows(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		weight := func(rows, cols int) *mlx.Array {
+			values := make([]float32, rows*cols)
+			for i := range values {
+				values[i] = float32((i*7)%23-11) * .025
+			}
+			return mlx.FromValues(values, rows, cols).AsType(mlx.DTypeBFloat16)
+		}
+		linear := func(out, in int) nn.LinearLayer { return nn.NewLinear(weight(out, in), nil) }
+		norm := func(width int) *nn.RMSNorm {
+			return nn.NewRMSNorm(mlx.AddScalar(mlx.Zeros(mlx.DTypeBFloat16, width), 1), 1e-6)
+		}
+		connection := func() *hyperConnection {
+			return &hyperConnection{
+				Norm:         &streamRMSNorm{Weight: mlx.AddScalar(mlx.Zeros(mlx.DTypeBFloat16, 4, 16), 1)},
+				InputMixDown: linear(8, 64), InputMixUp: linear(64, 8), BlockInject: linear(4, 64),
+				Count: mlx.NewScalarArray(float32(4)).AsType(mlx.DTypeBFloat16),
+			}
+		}
+		cfg := &Config{
+			HiddenSize: 16, HCCount: 4, HCLowRank: 8, RMSNormEps: 1e-6,
+			NumAttentionHeads: 2, NumKeyValueHeads: 1, HeadDim: 8, RopeDim: 8,
+			RopeParameters: ropeParameters{RopeTheta: 10000}, Scale: float32(1 / math.Sqrt(8)),
+			IndexerNumHeads: 2, IndexerKVHeads: 1, IndexerHeadDim: 8, IndexerBudget: 8, IndexerCompressRatio: 2,
+			NumExperts: 4, NumExpertsPerTok: 2,
+		}
+		embed := nn.NewEmbedding(weight(16, 16))
+		draft := &mtpDraft{Config: cfg, EmbedTokens: embed, LMHead: embed.AsLinear(), MTP: &MTPHead{
+			EmbeddingNorm: norm(16), HiddenNorm: norm(64), FCEmbedding: linear(16, 16), FCHidden: linear(16, 16), Mixer: connection(),
+			Layer: &Layer{
+				AttentionConnection: connection(), MLPConnection: connection(),
+				Attention: &fullAttention{
+					QProj: linear(32, 16), KProj: linear(8, 16), VProj: linear(8, 16), OProj: linear(16, 16), QNorm: norm(8), KNorm: norm(8),
+					Indexer: &attentionIndexer{QKProj: linear(24, 16), QNorm: norm(8), KNorm: norm(8)},
+				},
+				MoE: &sparseMoE{
+					Gate: linear(4, 16), GateUp: &expertProjection{Weight: weight(4*16, 48).Reshape(4, 16, 48)},
+					Down: &expertProjection{Weight: weight(4*24, 16).Reshape(4, 24, 16)}, SharedGate: linear(1, 16),
+					Shared: &denseMLP{GateProj: linear(24, 16), UpProj: linear(24, 16), DownProj: linear(16, 24)},
+				},
+			},
+		}}
+		owners, refs := make([][]cache.Cache, 3), make([][]cache.Cache, 3)
+		for i := range owners {
+			owners[i], refs[i] = draft.NewCaches(), draft.NewCaches()
+			if len(owners[i]) != 2 {
+				t.Fatal("MTP must retain both attention and index caches")
+			}
+			for _, c := range append(append([]cache.Cache(nil), owners[i]...), refs[i]...) {
+				defer c.Free()
+			}
+		}
+		aux, refAux := make([]*mlx.Array, 3), make([]*mlx.Array, 3)
+		run := func(rows []int, width int, caches [][]cache.Cache, carried []*mlx.Array) []*mlx.Array {
+			b := &batch.Batch{}
+			var ids []int32
+			var hiddens []*mlx.Array
+			bundles := make([][]cache.Cache, len(rows))
+			for i, row := range rows {
+				position := caches[row][0].Offset()
+				b.SeqOffsets = append(b.SeqOffsets, int32(position))
+				b.SeqQueryLens = append(b.SeqQueryLens, int32(width))
+				bundles[i] = caches[row]
+				values := make([]float32, width*64)
+				for column := range width {
+					ids = append(ids, int32((row*7+(position+column)*3)%16))
+					for j := range 64 {
+						values[column*64+j] = float32((row*11+(position+column)*13+j*7)%29-14) * .04
+					}
+				}
+				if width == 1 && carried[row] != nil {
+					hiddens = append(hiddens, carried[row])
+				} else {
+					hiddens = append(hiddens, mlx.FromValues(values, 1, width, 64).AsType(mlx.DTypeBFloat16))
+				}
+			}
+			b.InputIDs, b.Hidden = mlx.FromValues(ids, len(rows), width), mlx.Concatenate(hiddens, 0)
+			layers, err := cache.Batch(bundles)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hidden, next := draft.Forward(b, nil, layers)
+			if hidden.Dim(-1) != 16 || next.Dim(-1) != 64 {
+				t.Fatalf("MTP collapsed stream state: hidden=%v aux=%v", hidden.Dims(), next.Dims())
+			}
+			for i, row := range rows {
+				carried[row] = next.Slice(mlx.Slice(i, i+1), mlx.Slice(width-1), mlx.Slice())
+			}
+			return []*mlx.Array{hidden, next, draft.Unembed(hidden)}
+		}
+		// One row remains dense while another selects sparse history blocks.
+		for row, width := range []int{3, 11, 6} {
+			mlx.Eval(append(run([]int{row}, width, owners, aux), run([]int{row}, width, refs, refAux)...)...)
+		}
+		for step, rows := range [][]int{{0, 1, 2}, {2, 0}, {1}, {1, 2, 0}} {
+			width := 1
+			if step == 1 {
+				width = 2 // Equal pending writes at unequal absolute positions.
+			}
+			beforeAux, beforeRefAux := append([]*mlx.Array(nil), aux...), append([]*mlx.Array(nil), refAux...)
+			actual := run(rows, width, owners, aux)
+			independent := make([][]*mlx.Array, 3)
+			for _, row := range rows {
+				for i, a := range run([]int{row}, width, refs, refAux) {
+					independent[i] = append(independent[i], a)
+				}
+			}
+			var expected []*mlx.Array
+			for _, rows := range independent {
+				expected = append(expected, mlx.Concatenate(rows, 0))
+			}
+			outputs := len(actual)
+			for _, row := range rows {
+				for j, c := range owners[row] {
+					if c.Offset() != refs[row][j].Offset() || c.Offset() != owners[row][0].Offset() {
+						t.Fatalf("row %d cache %d lost position", row, j)
+					}
+					actual = append(actual, c.State()...)
+					expected = append(expected, refs[row][j].State()...)
+				}
+			}
+			for i, a := range actual {
+				b := expected[i]
+				if !slices.Equal(a.Dims(), b.Dims()) || a.DType() != b.DType() {
+					t.Fatalf("rows %v array %d dimensions=%v, want %v", rows, i, a.Dims(), b.Dims())
+				}
+				if a.Size() == 0 {
+					// Rollback below the indexer budget can leave empty compressed
+					// cache roots, but the model outputs must remain nonempty.
+					if i < outputs {
+						t.Fatalf("rows %v output %d is empty", rows, i)
+					}
+					continue
+				}
+				a, b = a.AsType(mlx.DTypeFloat32), b.AsType(mlx.DTypeFloat32)
+				mlx.Eval(a, b)
+				av, bv := a.Floats(), b.Floats()
+				for j, want := range bv {
+					got := av[j]
+					if math.IsNaN(float64(got)) || math.IsInf(float64(got), 0) || math.IsNaN(float64(want)) || math.IsInf(float64(want), 0) || math.Abs(float64(got-want)) > .02*math.Max(1, math.Abs(float64(want))) {
+						t.Fatalf("rows %v array %d value %d=%g, want %g", rows, i, j, got, want)
+					}
+				}
+			}
+			if step == 1 {
+				// Reject this tentative run, restoring both caches and each row's
+				// pre-proposal stream state before continuing in a different order.
+				for _, row := range rows {
+					position := owners[row][0].Offset() - width
+					for _, c := range append(append([]cache.Cache(nil), owners[row]...), refs[row]...) {
+						if !c.Restore(nil, position) {
+							t.Fatal("draft cache rollback failed")
+						}
+					}
+					aux[row], refAux[row] = beforeAux[row], beforeRefAux[row]
 				}
 			}
 		}

@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1391,6 +1393,65 @@ func TestRunEmbeddingModelNoInput(t *testing.T) {
 	}
 }
 
+func TestSigninHandlerBrowser(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux browser selection depends on the display environment")
+	}
+
+	const signinURL = "https://ollama.com/connect?name=test&key=example"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized", "signin_url": signinURL})
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+	// Skip request signing so the test does not depend on a local keypair.
+	t.Setenv("OLLAMA_AUTH", "0")
+
+	for _, tt := range []struct {
+		name, display, wayland string
+		wantOpen               bool
+	}{
+		{name: "headless"},
+		{name: "X11", display: ":0", wantOpen: true},
+		{name: "Wayland", wayland: "wayland-0", wantOpen: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("DISPLAY", tt.display)
+			t.Setenv("WAYLAND_DISPLAY", tt.wayland)
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			// Exercise the fallback that can launch a text browser.
+			opener := filepath.Join(dir, "www-browser")
+			if err := os.WriteFile(opener, []byte("#!/bin/sh\necho \"$1\" > \"$0.log\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			var err error
+			out := captureStdout(t, func() {
+				err = SigninHandler(cmd, nil)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out, fmt.Sprintf(ConnectInstructions, signinURL)) {
+				t.Errorf("missing sign-in instructions in %q", out)
+			}
+
+			got, err := os.ReadFile(opener + ".log")
+			if !tt.wantOpen {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected no browser invocation, got %q, err %v", got, err)
+				}
+			} else if err != nil || string(got) != signinURL+"\n" {
+				t.Fatalf("browser received %q, err %v, want %q", got, err, signinURL)
+			}
+		})
+	}
+}
+
 func TestRunHandler_CloudAuthErrorOnShow_PrintsSigninMessage(t *testing.T) {
 	var generateCalled bool
 
@@ -2395,7 +2456,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("skips blobs the server already has", func(t *testing.T) {
 		client, bs := newClient(t, digest)
-		if _, err := createBlob(cmd, client, src, digest, p, false); err != nil {
+		if err := createBlob(cmd, client, src, digest, p, false); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 0 {
@@ -2405,7 +2466,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("uploads to a separate store", func(t *testing.T) {
 		client, bs := newClient(t)
-		if _, err := createBlob(cmd, client, src, digest, p, false); err != nil {
+		if err := createBlob(cmd, client, src, digest, p, false); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 1 || !bs.have[digest] {
@@ -2415,7 +2476,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("writes directly to a shared store", func(t *testing.T) {
 		client, bs := newClient(t)
-		if _, err := createBlob(cmd, client, src, digest, p, true); err != nil {
+		if err := createBlob(cmd, client, src, digest, p, true); err != nil {
 			t.Fatal(err)
 		}
 		if bs.posts != 0 {
@@ -2436,7 +2497,7 @@ func TestCreateBlob(t *testing.T) {
 
 	t.Run("rejects a file whose digest changed", func(t *testing.T) {
 		client, _ := newClient(t)
-		_, err := createBlob(cmd, client, src, "sha256:"+strings.Repeat("0", 64), p, true)
+		err := createBlob(cmd, client, src, "sha256:"+strings.Repeat("0", 64), p, true)
 		if err == nil || !strings.Contains(err.Error(), "changed during create") {
 			t.Fatalf("error = %v, want digest mismatch", err)
 		}
@@ -2936,6 +2997,65 @@ func TestApplyShowResponseToRunOptions(t *testing.T) {
 	}
 }
 
+func TestApplyShowResponseRetainsThinkingControls(t *testing.T) {
+	info := &api.ShowResponse{Thinking: &model.Thinking{
+		Values:  []any{false, "low", "high"},
+		Default: "high",
+	}}
+	var opts runOptions
+	applyShowResponseToRunOptions(&opts, info)
+	if diff := cmp.Diff(info.Thinking, opts.ThinkingControls); diff != "" {
+		t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+	}
+	info.Thinking.Values[1] = "max"
+	if opts.ThinkingControls.Values[1] != "low" {
+		t.Fatal("thinking controls must not share the show response's values")
+	}
+}
+
+func TestApplyShowResponseTracksNoThinking(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		info api.ShowResponse
+		want bool
+	}{
+		{"known nonthinking", api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion}}, true},
+		{"false-only descriptor", api.ShowResponse{Thinking: &model.Thinking{Values: []any{false}, Default: false}}, true},
+		{"thinking", api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityThinking}}, false},
+		{"unknown capabilities", api.ShowResponse{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := runOptions{NoThinking: !tt.want}
+			applyShowResponseToRunOptions(&opts, &tt.info)
+			if opts.NoThinking != tt.want {
+				t.Fatalf("NoThinking = %t, want %t", opts.NoThinking, tt.want)
+			}
+		})
+	}
+}
+
+func TestApplyShowResponseReplacesThinkingControls(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		next *model.Thinking
+		want *model.Thinking
+	}{
+		{"different model", &model.Thinking{Values: []any{false, true}, Default: true}, &model.Thinking{Values: []any{false, true}, Default: true}},
+		{"no metadata", nil, nil},
+		{"invalid metadata", &model.Thinking{Values: []any{false, false}, Default: false}, nil},
+		{"nonthinking model", &model.Thinking{Values: []any{false}, Default: false}, &model.Thinking{Values: []any{false}, Default: false}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var opts runOptions
+			applyShowResponseToRunOptions(&opts, &api.ShowResponse{Thinking: &model.Thinking{Values: []any{false, "low"}, Default: "low"}})
+			applyShowResponseToRunOptions(&opts, &api.ShowResponse{Thinking: tt.next})
+			if diff := cmp.Diff(tt.want, opts.ThinkingControls); diff != "" {
+				t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestApplyShowResponseRefreshesMultimodal(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -2971,6 +3091,24 @@ func TestApplyShowResponseRefreshesMultimodal(t *testing.T) {
 				t.Fatal("loading a text-only model did not disable media input")
 			}
 		})
+	}
+}
+
+func TestRunOptionsCopyThinkingControls(t *testing.T) {
+	original := runOptions{ThinkingControls: &model.Thinking{
+		Values:  []any{false, "low"},
+		Default: "low",
+	}}
+	copied := original.Copy()
+	if diff := cmp.Diff(original.ThinkingControls, copied.ThinkingControls); diff != "" {
+		t.Fatalf("thinking controls mismatch (-want +got):\n%s", diff)
+	}
+	original.ThinkingControls.Values[1] = "high"
+	if copied.ThinkingControls.Values[1] != "low" {
+		t.Fatal("copied thinking controls must be independent")
+	}
+	if !(runOptions{NoThinking: true}).Copy().NoThinking {
+		t.Fatal("copied thinking support must match the original")
 	}
 }
 
@@ -3488,7 +3626,10 @@ func TestLoadOrUnloadModel_CloudModelAuth(t *testing.T) {
 						}
 					}
 				case "/api/generate":
-					w.WriteHeader(http.StatusOK)
+					w.Header().Set("Content-Type", "application/json")
+					if err := json.NewEncoder(w).Encode(api.GenerateResponse{Model: tt.model, Done: true, DoneReason: "load"}); err != nil {
+						t.Errorf("encode model load response: %v", err)
+					}
 				default:
 					http.NotFound(w, r)
 				}
@@ -3605,6 +3746,54 @@ func TestFormerAgentEntryPointsAreRejected(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "unknown") {
 				t.Fatalf("former agent entry point %q returned %v, want unknown command or flag", args, err)
+			}
+		})
+	}
+}
+
+func TestShowOrPullCloudNamespace(t *testing.T) {
+	for _, experimental := range []bool{false, true} {
+		t.Run(fmt.Sprint(experimental), func(t *testing.T) {
+			var installed atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Model, Name string }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/show":
+					if req.Model == "cloud/writer" && !installed.Load() {
+						http.NotFound(w, r)
+						return
+					}
+					fmt.Fprint(w, `{}`)
+				case "/api/pull":
+					if req.Name != "cloud/writer" && req.Model != "cloud/writer" {
+						t.Errorf("unexpected pull: %+v", req)
+					}
+					installed.Store(true)
+					fmt.Fprintln(w, `{"status":"success"}`)
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+			client, err := api.ClientFromEnvironment()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			cmd.Flags().Bool(experimentalChatFlag, experimental, "")
+			_, got, err := showOrPullModel(cmd, client, "cloud/writer", "", false, "run")
+			want := "cloud/writer"
+			if experimental {
+				want = "writer:cloud"
+			}
+			if err != nil || got != want || installed.Load() == experimental {
+				t.Fatalf("resolved %q, pulled %v, err %v", got, installed.Load(), err)
 			}
 		})
 	}
