@@ -285,7 +285,7 @@ func TestMetricsByModel(t *testing.T) {
 	srv := newMetricsServer(t, newServerWithMockRunner(t, &mockRunner{
 		LlamaServer: embedRunner{},
 		CompletionFn: func(_ context.Context, _ llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
-			fn(llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonLength, PromptEvalCount: 10, PromptEvalDuration: 2 * time.Second, EvalCount: 5, EvalDuration: time.Second})
+			fn(llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonLength, PromptEvalCount: 10, PromptEvalCachedCount: testIntPtr(4), PromptEvalDuration: 2 * time.Second, EvalCount: 5, EvalDuration: time.Second})
 			return nil
 		},
 		ChatFn: func(_ context.Context, _ llm.ChatRequest, fn func(llm.ChatResponse)) error {
@@ -313,6 +313,8 @@ func TestMetricsByModel(t *testing.T) {
 		`ollama_prompt_eval_duration_seconds_total{model="native",reason="stop"}`:     4,
 		`ollama_eval_total{model="native",reason="stop"}`:                             6,
 		`ollama_eval_duration_seconds_total{model="native",reason="stop"}`:            3,
+		`ollama_prompt_eval_cached_total{model="rendered",reason="length"}`:           8,
+		`ollama_prompt_eval_cached_total{model="native",reason="stop"}`:               0,
 		`ollama_prompt_eval_total{model="native",reason=""}`:                          7,
 	} {
 		require.Equal(t, want, got[name], name)

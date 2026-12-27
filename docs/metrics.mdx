@@ -39,6 +39,7 @@ These have a `model` label, with the name used in the request, and a `reason` la
 | Metric | Type | Description |
 | :- | :- | :- |
 | `ollama_prompt_eval_total` | counter | Prompt tokens, including cached ones |
+| `ollama_prompt_eval_cached_total` | counter | Prompt tokens reused from the cache |
 | `ollama_prompt_eval_duration_seconds_total` | counter | Time spent evaluating prompts |
 | `ollama_eval_total` | counter | Generated tokens |
 | `ollama_eval_duration_seconds_total` | counter | Time spent generating tokens |
@@ -84,6 +85,12 @@ Generated tokens per second, for each model:
 
 ```
 sum by (model) (rate(ollama_eval_total[5m])) / sum by (model) (rate(ollama_eval_duration_seconds_total[5m]))
+```
+
+Prompt tokens processed per second, without cached ones, for each model:
+
+```
+(sum by (model) (rate(ollama_prompt_eval_total[5m])) - sum by (model) (rate(ollama_prompt_eval_cached_total[5m]))) / sum by (model) (rate(ollama_prompt_eval_duration_seconds_total[5m]))
 ```
 
 ## Privacy

@@ -72,11 +72,14 @@ func measureResponse(ctx context.Context, done bool, m api.Metrics) {
 		req.FirstToken()
 		return
 	}
-	var cached int
-	if m.PromptEvalCachedCount != nil {
-		cached = *m.PromptEvalCachedCount
+	req.Done(m.PromptEvalCount, cachedTokens(m), m.EvalCount, m.EvalDuration)
+}
+
+func cachedTokens(m api.Metrics) int {
+	if m.PromptEvalCachedCount == nil {
+		return 0
 	}
-	req.Done(m.PromptEvalCount, cached, m.EvalCount, m.EvalDuration)
+	return *m.PromptEvalCachedCount
 }
 
 // measureModel records a complete response under the name the client used for
@@ -84,6 +87,7 @@ func measureResponse(ctx context.Context, done bool, m api.Metrics) {
 func (s *Server) measureModel(model, reason string, m api.Metrics) {
 	s.metrics.AddModelUsage(model, reason, metrics.ModelUsage{
 		PromptTokens:     m.PromptEvalCount,
+		CachedTokens:     cachedTokens(m),
 		CompletionTokens: m.EvalCount,
 		Total:            m.TotalDuration,
 		Load:             m.LoadDuration,

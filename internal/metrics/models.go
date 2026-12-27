@@ -13,8 +13,8 @@ type modelKey struct{ model, reason string }
 
 // ModelUsage is the work done for one or more complete responses of a model.
 type ModelUsage struct {
-	PromptTokens, CompletionTokens  int
-	Total, Load, Prompt, Completion time.Duration
+	PromptTokens, CachedTokens, CompletionTokens int
+	Total, Load, Prompt, Completion              time.Duration
 }
 
 // AddModelUsage records a complete response. Only call it once a model has
@@ -28,6 +28,7 @@ func (m *Metrics) AddModelUsage(model, reason string, u ModelUsage) {
 	k := modelKey{model, reason}
 	sum := m.usage[k]
 	sum.PromptTokens += u.PromptTokens
+	sum.CachedTokens += u.CachedTokens
 	sum.CompletionTokens += u.CompletionTokens
 	sum.Total += u.Total
 	sum.Load += u.Load
@@ -49,6 +50,7 @@ func (m *Metrics) writeModelUsage(b *bytes.Buffer) {
 		value      func(ModelUsage) any
 	}{
 		{"prompt_eval_total", "Prompt tokens by model, including cached ones.", func(u ModelUsage) any { return u.PromptTokens }},
+		{"prompt_eval_cached_total", "Prompt tokens reused from the cache by model.", func(u ModelUsage) any { return u.CachedTokens }},
 		{"prompt_eval_duration_seconds_total", "Time spent evaluating prompts by model.", func(u ModelUsage) any { return u.Prompt.Seconds() }},
 		{"eval_total", "Generated tokens by model.", func(u ModelUsage) any { return u.CompletionTokens }},
 		{"eval_duration_seconds_total", "Time spent generating tokens by model.", func(u ModelUsage) any { return u.Completion.Seconds() }},
