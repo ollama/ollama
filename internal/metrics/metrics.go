@@ -37,6 +37,7 @@ type Metrics struct {
 	mu     sync.Mutex
 	models map[uint64]func() (total, vram uint64)
 	usage  map[modelKey]ModelUsage
+	http   map[httpKey]uint64
 }
 
 type histogram struct {
@@ -127,6 +128,7 @@ func (m *Metrics) Write(w io.Writer) error {
 	fmt.Fprintf(&b, "ollama_memory_bytes{device=\"cpu\"} %d\n", cpu)
 
 	m.writeModelUsage(&b)
+	m.writeHTTP(&b)
 
 	_, err := w.Write(b.Bytes())
 	return err

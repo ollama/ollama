@@ -44,7 +44,9 @@ These have a `model` label, with the name used in the request, and a `reason` la
 | `ollama_load_duration_seconds_total` | counter | Time requests spent waiting for the model to load |
 | `ollama_total_duration_seconds_total` | counter | Total time of complete responses |
 
-`status` is one of these:
+`http_requests_total` counts requests to every endpoint, including those for cloud models. Its labels are `action`, `status` (such as `Not Found`) and `status_code`. The `action` is the last part of the path, such as `chat` or `pull`. Every request is also counted under the action `all`, so select one or the other.
+
+For `ollama_requests_total`, `status` is one of these:
 
 | Status | Meaning |
 | :- | :- |
@@ -55,7 +57,7 @@ These have a `model` label, with the name used in the request, and a `reason` la
 | `500` | Failed, including partway through a response |
 | `503` | Turned away because the queue was full |
 
-Requests to cloud models aren't counted. Tokens are counted when a response finishes, so canceled and failed requests don't add any.
+Requests to cloud models aren't counted in the `ollama_` metrics. Tokens are counted when a response finishes, so canceled and failed requests don't add any.
 
 ## Example queries
 

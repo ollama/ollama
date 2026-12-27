@@ -54,8 +54,9 @@ func scrapeMetrics(t *testing.T, srv *httptest.Server) (map[string]float64, stri
 		if strings.HasPrefix(lines.Text(), "#") {
 			continue
 		}
-		name, value, ok := strings.Cut(lines.Text(), " ")
-		require.True(t, ok, lines.Text())
+		i := strings.LastIndex(lines.Text(), " ") // label values can have spaces
+		require.Positive(t, i, lines.Text())
+		name, value := lines.Text()[:i], lines.Text()[i+1:]
 		values[name], err = strconv.ParseFloat(value, 64)
 		require.NoError(t, err)
 	}
@@ -94,6 +95,8 @@ func TestMetricsRevealNothing(t *testing.T) {
 	}
 
 	after, body := scrapeMetrics(t, srv)
+	// Series for routes and statuses appear when first used.
+	maps.DeleteFunc(after, func(name string, _ float64) bool { return strings.HasPrefix(name, "http_requests_total{") })
 	require.Equal(t, slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after)))
 	require.EqualValues(t, 1000, after[`ollama_requests_total{status="404"}`])
 	require.NotContains(t, body, "secret")
@@ -318,4 +321,27 @@ func TestMetricsByModel(t *testing.T) {
 		require.Positive(t, got["ollama_total_duration_seconds_total{"+series+"}"], series)
 		require.Positive(t, got["ollama_load_duration_seconds_total{"+series+"}"], series)
 	}
+}
+
+func TestMetricsHTTPRequests(t *testing.T) {
+	srv := newMetricsServer(t, &Server{sched: InitScheduler(t.Context())})
+	for _, path := range []string{"/", "/api/version", "/unknown/secret"} {
+		resp, err := http.Get(srv.URL + path)
+		require.NoError(t, err)
+		resp.Body.Close()
+	}
+	post(t, t.Context(), srv.URL+"/v1/chat/completions", "{")
+
+	got, body := scrapeMetrics(t, srv)
+	for name, want := range map[string]float64{
+		`http_requests_total{action="all",status="OK",status_code="200"}`:           2,
+		`http_requests_total{action="all",status="Not Found",status_code="404"}`:    1,
+		`http_requests_total{action="all",status="Bad Request",status_code="400"}`:  1,
+		`http_requests_total{action="head",status="OK",status_code="200"}`:          1,
+		`http_requests_total{action="version",status="OK",status_code="200"}`:       1,
+		`http_requests_total{action="chat",status="Bad Request",status_code="400"}`: 1,
+	} {
+		require.Equal(t, want, got[name], name)
+	}
+	require.NotContains(t, body, "secret")
 }

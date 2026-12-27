@@ -42,6 +42,30 @@ func (s *Server) measureRequest(c *gin.Context) {
 	status = c.Writer.Status()
 }
 
+// countHTTP counts requests to every route, not only those for inference.
+func (s *Server) countHTTP(c *gin.Context) {
+	c.Next()
+	status := c.Writer.Status()
+	s.metrics.CountHTTP("all", status)
+	if route := c.FullPath(); route != "" {
+		s.metrics.CountHTTP(routeAction(route), status)
+	}
+}
+
+// routeAction names a route by its last part, so /api/pull is "pull".
+func routeAction(route string) string {
+	switch route {
+	case "/v1/chat/completions":
+		return "chat"
+	case "/v1/embeddings":
+		return "embed"
+	}
+	if strings.Count(route, "/") < 2 {
+		return "head"
+	}
+	return route[strings.LastIndex(route, "/")+1:]
+}
+
 func measureResponse(ctx context.Context, done bool, m api.Metrics) {
 	req := metrics.FromContext(ctx)
 	if !done {
