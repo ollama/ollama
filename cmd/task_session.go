@@ -237,7 +237,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		}
 		state := chatui.State{SessionState: t.state(), Preferences: chatui.Preferences{
 			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap,
-			HideThinking: opts.HideThinking,
+			HideThinking: opts.HideThinking || !cmd.Flags().Changed("think") && !cmd.Flags().Changed("verbose"),
 		}}
 		if discover {
 			state.DiscoverAccount = t.discoverAccount()
@@ -571,10 +571,14 @@ func (t *taskSession) state() chatui.SessionState {
 		Model: t.modelLabel(), Dir: t.dir, Context: t.window,
 		MultiModal:       t.opts.MultiModal,
 		SuppressThinking: t.opts.HideThinking,
+		Loaded:           t.cloud || t.allocated > 0,
 		Commands:         t.commands(),
 	}
 	if t.opts.Think != nil {
 		s.ThinkingEffort = fmt.Sprint(t.opts.Think.Value)
+	}
+	if controls := t.opts.ThinkingControls; controls != nil {
+		s.DefaultEffort, _ = controls.Default.(string)
 	}
 	if t.enabled() {
 		s.Permissions = &t.approvals
@@ -623,12 +627,16 @@ func (t *taskSession) compactor() *agent.SimpleCompactor {
 }
 
 func (t *taskSession) core() (*agent.Session, agent.RunOptions) {
+	return t.coreFor(t.conversation.prompt)
+}
+
+func (t *taskSession) coreFor(prompt []api.Message) (*agent.Session, agent.RunOptions) {
 	s := &agent.Session{
 		Client: t.client, WorkingDir: t.dir, DisableTools: !t.enabled(),
 		SupportsImages: t.opts.MultiModal, ApprovalState: &t.approvals,
 	}
 	opts := agent.RunOptions{
-		Model: t.opts.Model, Messages: t.conversation.prompt, SystemPrompt: t.opts.System,
+		Model: t.opts.Model, Messages: prompt, SystemPrompt: t.opts.System,
 		Options: t.opts.Options, Think: t.opts.Think, Format: t.opts.Format,
 	}
 	if t.opts.Format == "" {
@@ -744,10 +752,23 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 		in.Text = text
 		in.Images = append(in.Images, imgs...)
 	}
-	s, options := t.core()
+	// Stage the shorter history until the first request passes preflight. In
+	// particular, don't append over a sent message we may need to keep.
+	next := t.conversation
+	if in.Back > 0 {
+		next.back(in.Back)
+	}
+	s, options := t.coreFor(next.prompt)
 	// Only the conversation client participates. Review and compaction have private prompts.
-	if reporter, ok := sink.(requestReporter); ok {
-		s.ReportRequest = reporter.ReportRequest
+	started := false
+	s.ReportRequest = func(ctx context.Context, req api.ChatRequest) error {
+		if reporter, ok := sink.(requestReporter); ok {
+			if err := reporter.ReportRequest(ctx, req); err != nil {
+				return err
+			}
+		}
+		started = true
+		return nil
 	}
 	options.SkillName = skill
 	options.NewMessages = []api.Message{{Role: "user", Content: in.Text, Images: in.Images}}
@@ -758,7 +779,10 @@ func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.Event
 		if t.systemSet && options.SystemPrompt == "" && len(result.Messages) > 0 && result.Messages[0].Role == "system" && result.Messages[0].Content == "" {
 			result.Messages = result.Messages[1:]
 		}
-		t.conversation.prompt = result.Messages
+		if started {
+			next.record(in.ID, result.Messages)
+			t.conversation = next
+		}
 		if result.Status == agent.RunStatusDenied {
 			return errors.New("tool execution denied")
 		}
