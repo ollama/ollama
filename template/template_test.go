@@ -734,6 +734,74 @@ func TestTemplateArgumentsRange(t *testing.T) {
 	}
 }
 
+func TestTemplateToolParametersKeepUnmodeledKeywords(t *testing.T) {
+	// Keywords the api structs do not model, such as $schema and
+	// additionalProperties on parameters, are kept in Extra. Converting
+	// tools for a template must not drop them, or the model never sees
+	// the schema the client sent.
+	input := `[{
+		"type": "function",
+		"function": {
+			"name": "select",
+			"description": "Select a schema.",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"selectSchema": {
+						"anyOf": [{
+							"type": "object",
+							"properties": {
+								"operation": {"type": "string", "const": "get-teams"},
+								"params": {"type": "object", "properties": {}, "additionalProperties": false}
+							},
+							"required": ["operation", "params"],
+							"additionalProperties": false
+						}]
+					}
+				},
+				"required": ["selectSchema"],
+				"additionalProperties": false,
+				"$schema": "http://json-schema.org/draft-07/schema#"
+			}
+		}
+	}]`
+
+	var tools api.Tools
+	if err := json.Unmarshal([]byte(input), &tools); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tmpl := range []string{
+		`{{- range .Messages }}{{- end }}{{ json .Tools }}`,
+		`{{- range .Messages }}{{- end }}{{ .Tools }}`,
+	} {
+		template, err := Parse(tmpl)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var buf bytes.Buffer
+		err = template.Execute(&buf, Values{
+			Messages: []api.Message{{Role: "user", Content: "test"}},
+			Tools:    tools,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var got, want any
+		if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+			t.Fatalf("rendered tools are not valid JSON: %s, error: %v", buf.String(), err)
+		}
+		if err := json.Unmarshal([]byte(input), &want); err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("rendered tools differ from the schema the client sent (-want +got):\n%s\nrendered: %s", diff, buf.String())
+		}
+	}
+}
+
 func TestTemplatePropertiesRange(t *testing.T) {
 	// Test that we can range over Properties in templates
 	// Note: template must reference .Messages to trigger the modern code path that converts Tools

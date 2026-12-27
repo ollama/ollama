@@ -382,6 +382,53 @@ type templateToolFunctionParameters struct {
 	Items      any                `json:"items,omitempty"`
 	Required   []string           `json:"required,omitempty"`
 	Properties templateProperties `json:"properties"`
+
+	// Extra holds schema keywords the fields above do not model, such as
+	// $schema and additionalProperties. It mirrors
+	// api.ToolFunctionParameters.Extra so converting tools for a template
+	// does not strip them from the rendered prompt.
+	Extra map[string]any `json:"-"`
+}
+
+var templateToolFunctionParametersKeys = []string{"type", "$defs", "items", "required", "properties"}
+
+func (p templateToolFunctionParameters) MarshalJSON() ([]byte, error) {
+	type plain templateToolFunctionParameters
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(plain(p)); err != nil {
+		return nil, err
+	}
+	out := bytes.TrimRight(buf.Bytes(), "\n")
+	if len(p.Extra) == 0 {
+		return out, nil
+	}
+
+	// Splice the extra keys in after the modeled fields, sorted so the
+	// rendered prompt is stable, the same way api marshals them.
+	res := bytes.NewBuffer(append([]byte(nil), out[:len(out)-1]...))
+	for _, k := range slices.Sorted(maps.Keys(p.Extra)) {
+		if slices.ContainsFunc(templateToolFunctionParametersKeys, func(known string) bool {
+			return strings.EqualFold(known, k)
+		}) {
+			continue
+		}
+		var vb bytes.Buffer
+		ve := json.NewEncoder(&vb)
+		ve.SetEscapeHTML(false)
+		if err := ve.Encode(p.Extra[k]); err != nil {
+			return nil, err
+		}
+		kb, _ := json.Marshal(k)
+		res.WriteByte(',')
+		res.Write(kb)
+		res.WriteByte(':')
+		res.Write(bytes.TrimRight(vb.Bytes(), "\n"))
+	}
+	res.WriteByte('}')
+	return res.Bytes(), nil
 }
 
 // templateToolCall is a template-compatible representation of api.ToolCall
@@ -428,6 +475,7 @@ func convertToolsForTemplate(tools api.Tools) templateTools {
 					Items:      tool.Function.Parameters.Items,
 					Required:   tool.Function.Parameters.Required,
 					Properties: templateProperties(tool.Function.Parameters.Properties.ToMap()),
+					Extra:      tool.Function.Parameters.Extra,
 				},
 			},
 		}
