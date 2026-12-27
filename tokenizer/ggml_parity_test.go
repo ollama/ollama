@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -130,7 +131,7 @@ func TestGGMLLlamaKnownEncodings(t *testing.T) {
 
 	for input, want := range cases {
 		got := tok.Encode(input, false)
-		if !equalIDs(got, want) {
+		if !slices.Equal(got, want) {
 			t.Fatalf("encode mismatch for %q:\n got:  %v\n want: %v", input, got, want)
 		}
 	}
@@ -162,7 +163,7 @@ func TestGGMLLlamaRepeatedZeros(t *testing.T) {
 	for n, want := range cases {
 		input := strings.Repeat("0", n)
 		got := tok.Encode(input, false)
-		if !equalIDs(got, want) {
+		if !slices.Equal(got, want) {
 			t.Fatalf("encode mismatch for %q:\n got:  %v\n want: %v", input, got, want)
 		}
 	}

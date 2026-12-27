@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
-	"strings"
+	"sync"
 )
 
 // LoadTiktoken loads a byte-pair vocabulary whose token ranks also order the
@@ -33,10 +35,9 @@ func LoadTiktoken(data []byte, pattern string, reserved int, config *TokenizerCo
 			BOS:     -1,
 			PAD:     -1,
 		},
-		pretokenizer:    []pretokenizer{split},
-		ignoreMerges:    true,
-		nativeRankCount: len(lines),
-		specialTokens:   make(map[string]int32, reserved),
+		pretokenizer:  []pretokenizer{split},
+		ignoreMerges:  true,
+		specialTokens: make(map[string]int32, reserved),
 	}
 
 	for i, line := range lines {
@@ -45,28 +46,15 @@ func LoadTiktoken(data []byte, pattern string, reserved int, config *TokenizerCo
 			return nil, fmt.Errorf("invalid tiktoken entry at line %d", i+1)
 		}
 		rank, err := strconv.Atoi(string(fields[1]))
-		if err != nil || rank < 0 || rank >= len(lines) || t.vocab.Values[rank] != "" {
-			return nil, fmt.Errorf("invalid or duplicate tiktoken rank at line %d", i+1)
+		if err != nil || rank < 0 || rank >= len(lines) {
+			return nil, fmt.Errorf("invalid tiktoken rank at line %d", i+1)
 		}
-		raw, err := base64.StdEncoding.DecodeString(string(fields[0]))
-		if err != nil {
-			return nil, fmt.Errorf("invalid tiktoken token at line %d", i+1)
+		if err := t.addRank(rank, string(fields[0])); err != nil {
+			return nil, fmt.Errorf("invalid tiktoken entry at line %d: %w", i+1, err)
 		}
-		var encoded strings.Builder
-		for _, b := range raw {
-			encoded.WriteRune(byteToRune[b])
-		}
-		value := encoded.String()
-		if _, exists := t.vocab.Reverse[value]; exists {
-			return nil, fmt.Errorf("duplicate tiktoken token at line %d", i+1)
-		}
-		t.vocab.Values[rank] = value
-		t.vocab.Reverse[value] = int32(rank)
 	}
-	for b, r := range byteToRune {
-		if _, ok := t.vocab.Reverse[string(r)]; !ok {
-			return nil, fmt.Errorf("tiktoken vocabulary is missing byte 0x%02x", b)
-		}
+	if err := t.compileRanks(); err != nil {
+		return nil, fmt.Errorf("tiktoken: %w", err)
 	}
 
 	var metadata struct {
@@ -92,46 +80,63 @@ func LoadTiktoken(data []byte, pattern string, reserved int, config *TokenizerCo
 		}
 		t.vocab.Values[id] = value
 		t.specialTokens[value] = int32(id)
-		t.specialTokenMatcher.add(value, value)
+		t.specialTokenMatcher.add(value, value, addedTokenOptions{})
 	}
-	// Every valid split has the rank of its joined token. Build the pairs
-	// once so native ranks use the same merge loop as other BPE tokenizers.
-	t.vocab.Merges = make(map[string]int, len(lines))
-	for rank, value := range t.vocab.Values[:len(lines)] {
-		for split := range value {
-			if split == 0 {
-				continue
-			}
-			left, right := value[:split], value[split:]
-			if _, ok := t.vocab.Reverse[left]; !ok {
-				continue
-			}
-			if _, ok := t.vocab.Reverse[right]; ok {
-				t.vocab.Merges[left+" "+right] = rank
-			}
-		}
-	}
-	initByteTokens(t)
-	loadSpecialTokenConfigFromBytes(t, config)
+	applySpecialTokenConfig(t, config)
+	t.prepare()
 	return t, nil
 }
 
-func (t *Tokenizer) decodeTiktoken(ids []int32) string {
-	var text strings.Builder
-	for _, id := range ids {
-		if id < 0 || int(id) >= len(t.vocab.Values) {
-			continue
+// addRank adds an entry of a native vocabulary, whose text is in base64.
+func (t *Tokenizer) addRank(id int, text string) error {
+	raw, err := base64.StdEncoding.DecodeString(text)
+	if err != nil {
+		return err
+	}
+	token := string(raw)
+	if _, ok := t.vocab.Reverse[token]; ok || token == "" || t.vocab.Values[id] != "" {
+		return errors.New("duplicate token or rank")
+	}
+	t.vocab.Values[id], t.vocab.Reverse[token] = token, int32(id)
+	t.maxTokenBytes = max(t.maxTokenBytes, len(token))
+	return nil
+}
+
+// compileRanks finds the merge rules before special tokens are added. Native
+// vocabularies assign every valid split of a token the rank of that token.
+func (t *Tokenizer) compileRanks() error {
+	v := t.vocab
+	for b := range v.byteIDs {
+		id, ok := v.Reverse[string([]byte{byte(b)})]
+		if !ok {
+			return fmt.Errorf("vocabulary is missing byte 0x%02x", b)
 		}
-		token := t.vocab.Values[id]
-		if int(id) < t.nativeRankOffset || int(id) >= t.nativeRankOffset+t.nativeRankCount {
-			text.WriteString(token)
-			continue
-		}
-		for _, value := range token {
-			if b, ok := decodeByteLevelRune(value); ok {
-				text.WriteByte(b)
+		v.byteIDs[b] = id
+	}
+	rules := make([][][3]int32, runtime.GOMAXPROCS(0))
+	var wg sync.WaitGroup
+	for w := range rules {
+		wg.Go(func() {
+			batch := make([][3]int32, 0, 2*len(v.Reverse)/len(rules))
+			for id := w; id < len(v.Values); id += len(rules) {
+				token := v.Values[id]
+				for i := 1; i < len(token); i++ {
+					if left, ok := v.Reverse[token[:i]]; ok {
+						if right, ok := v.Reverse[token[i:]]; ok {
+							batch = append(batch, [3]int32{left, right, int32(id)})
+						}
+					}
+				}
 			}
+			rules[w] = batch
+		})
+	}
+	wg.Wait()
+	v.mergeRules = make(map[[2]int32]bpeMerge, 2*len(v.Reverse))
+	for _, batch := range rules {
+		for _, r := range batch {
+			v.mergeRules[[2]int32{r[0], r[1]}] = bpeMerge{rank: r[2], id: r[2]}
 		}
 	}
-	return text.String()
+	return nil
 }
