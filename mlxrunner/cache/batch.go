@@ -16,6 +16,15 @@ type Batcher interface {
 	Batch([]Cache) (Layer, error)
 }
 
+// RowCaches exposes the per-request caches a batched layer view borrows. A
+// forward whose per-request computation runs each row separately (a packed
+// ragged verify) uses it to drive each owner's own state — per-request
+// snapshot boundaries cannot align across rows. A layer that is not a batched
+// view does not implement it.
+type RowCaches interface {
+	RowCaches() []Cache
+}
+
 // Batch borrows one cache bundle per request for an unpadded forward with
 // equal query lengths. It neither owns nor rearranges the original caches.
 // Keep every owner alive until the forward and its state evaluate.
@@ -92,6 +101,10 @@ type batchedLayer struct {
 	rows []Cache
 }
 
+// RowCaches implements the RowCaches accessor for every batched view built
+// by Batch.
+func (c *batchedLayer) RowCaches() []Cache { return c.rows }
+
 func (c *batchedLayer) State() []*mlx.Array {
 	var state []*mlx.Array
 	for _, row := range c.rows {
@@ -101,6 +114,20 @@ func (c *batchedLayer) State() []*mlx.Array {
 }
 
 func (c *batchedLayer) check(b *batch.Batch) {
+	if b.Packed() {
+		if len(b.SeqOffsets) != len(c.rows) || len(b.SeqQueryLens) != len(c.rows) {
+			panic("cache batch: expected one query row per cache")
+		}
+		_, length := b.Rows()
+		total := 0
+		for _, n := range b.SeqQueryLens {
+			total += int(n)
+		}
+		if total != length {
+			panic("cache batch: packed query lengths do not cover the forward's rows")
+		}
+		return
+	}
 	if b.InputIDs.Dim(0) != len(c.rows) || b.InputIDs.Dim(1) < 1 ||
 		len(b.SeqOffsets) != len(c.rows) || len(b.SeqQueryLens) != len(c.rows) {
 		panic("cache batch: expected equal-length query rows")
@@ -116,11 +143,28 @@ type attentionBatch struct{ batchedLayer }
 
 func (c *attentionBatch) Update(b *batch.Batch, keys, values *mlx.Array) *nn.KVHistory {
 	c.check(b)
-	if keys.Dim(0) != len(c.rows) || values.Dim(0) != len(c.rows) || keys.Dim(2) != b.InputIDs.Dim(1) || values.Dim(2) != b.InputIDs.Dim(1) {
+	if b.Packed() {
+		// A packed forward carries every row's keys and values in one
+		// [1, heads, tokens, dim] pair.
+		if _, length := b.Rows(); keys.Dim(0) != 1 || values.Dim(0) != 1 || keys.Dim(2) != length || values.Dim(2) != length {
+			panic("cache batch: key/value shape does not match query rows")
+		}
+	} else if keys.Dim(0) != len(c.rows) || values.Dim(0) != len(c.rows) || keys.Dim(2) != b.InputIDs.Dim(1) || values.Dim(2) != b.InputIDs.Dim(1) {
 		panic("cache batch: key/value shape does not match query rows")
 	}
 	histories := make([]*nn.KVHistory, len(c.rows))
 	for i, row := range c.rows {
+		if b.Packed() {
+			// A packed segment is a view of the shared buffer, and an empty
+			// cache retains its first prompt directly: copy that one out.
+			_, count := b.RowExtent(i)
+			k, v := b.RowSlice(keys, i, 2), b.RowSlice(values, i, 2)
+			if row.Offset() == 0 && count > 1 {
+				k, v = mlx.Contiguous(k, false), mlx.Contiguous(v, false)
+			}
+			histories[i] = row.(Attention).Update(b.Row(i), k, v)
+			continue
+		}
 		var k, v *mlx.Array
 		if row.Offset() == 0 && keys.Dim(2) > 1 {
 			// An empty cache may retain its first prompt directly. Give it

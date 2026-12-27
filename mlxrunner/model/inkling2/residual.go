@@ -13,7 +13,7 @@ const residualEpsilon = 1e-6
 // A matrix of queries returns a separate mixture for each input projection.
 func mixResiduals(sources []*mlx.Array, query *mlx.Array, normalizeValues bool) *mlx.Array {
 	if normalizeValues {
-		if mixed := mlx.BlockResidualMix(sources, query, residualEpsilon); mixed != nil {
+		if mixed := blockResidualMix(sources, query, residualEpsilon); mixed != nil {
 			return mixed
 		}
 	}
@@ -53,7 +53,7 @@ func (s residualStream) mix(query *mlx.Array, normalizeValues bool) *mlx.Array {
 func (s residualStream) mixNorm(query, weight *mlx.Array, cfg textConfig) *mlx.Array {
 	if cfg.NormalizeResidualValues && query.NumDims() == 1 {
 		sources := append(s.blocks[:len(s.blocks):len(s.blocks)], s.partial)
-		if y := mlx.BlockResidualMixNorm(sources, query, weight, residualEpsilon, cfg.NormEps); y != nil {
+		if y := blockResidualMixNorm(sources, query, weight, residualEpsilon, cfg.NormEps); y != nil {
 			return y
 		}
 	}
@@ -118,18 +118,18 @@ type messageGate struct {
 func (g messageGate) apply(input, messages *mlx.Array, index int) *mlx.Array {
 	if input.NumDims() == 3 && input.Dim(1) <= shortTargetRows {
 		// Short forwards normalize inside the down product.
-		if compressed := mlx.LoopControllerDown(input, 1, messages, index, 1, g.Stack, residualEpsilon); compressed != nil {
-			if out := mlx.LoopControllerGate(input, 1, messages, index, compressed, g.Gates); out != nil {
+		if compressed := loopControllerDown(input, 1, messages, index, 1, g.Stack, residualEpsilon); compressed != nil {
+			if out := loopControllerGate(input, 1, messages, index, compressed, g.Gates); out != nil {
 				return out.Reshape(input.Dims()...)
 			}
 		}
 	}
 	message := selectMessage(messages, index)
-	if paired := mlx.RMSNormPairRoundBF16(input, message, residualEpsilon); paired != nil {
+	if paired := rmsNormPairRoundBF16(input, message, residualEpsilon); paired != nil {
 		compressed := projectTarget(g.Down, paired).AsType(mlx.DTypeFloat32)
 		rank := compressed.Dim(-1)
 		compressed = compressed.Reshape(1, compressed.Size()/rank, rank)
-		if out := mlx.LoopControllerGate(input, 1, messages, index, compressed, g.Gates); out != nil {
+		if out := loopControllerGate(input, 1, messages, index, compressed, g.Gates); out != nil {
 			return out.Reshape(input.Dims()...)
 		}
 	}

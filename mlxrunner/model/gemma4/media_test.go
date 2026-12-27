@@ -2,6 +2,7 @@ package gemma4
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/png"
 	"slices"
@@ -36,6 +37,21 @@ func TestParseMultimodalConfig(t *testing.T) {
 	}
 	if mm.VisionConfig.RopeTheta != 100 || !mm.VisionConfig.Standardize {
 		t.Fatalf("vision config = %+v", mm.VisionConfig)
+	}
+	if mm.VisionConfig.minSoftTokens != 0 {
+		t.Fatalf("default budget set a minimum of %d", mm.VisionConfig.minSoftTokens)
+	}
+
+	for _, c := range []struct{ declared, want int32 }{{560, 560}, {1120, 1120}, {4096, 1120}} {
+		hi, err := parseMultimodalConfig(bytes.Replace(visionJSON,
+			[]byte(`"vision_soft_tokens_per_image": 280`),
+			fmt.Appendf(nil, `"vision_soft_tokens_per_image": %d`, c.declared), 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hi.VisionConfig.minSoftTokens; got != c.want {
+			t.Fatalf("declared %d: minimum = %d, want %d", c.declared, got, c.want)
+		}
 	}
 
 	cfg, err := parseTextConfig(visionJSON)

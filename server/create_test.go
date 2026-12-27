@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -72,7 +73,7 @@ func TestStageSafetensorsSourceFilesRejectsOversizedMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, name := range []string{"config.json", "joint_head_config.json"} {
+	for _, name := range []string{"config.json", "joint_head_config.json", "params.json", "tekken.json", "consolidated.safetensors.index.json"} {
 		t.Run(name, func(t *testing.T) {
 			dir, cleanup, err := stageSafetensorsSourceFiles(t.Context(), map[string]string{name: digest})
 			if cleanup != nil {
@@ -88,39 +89,40 @@ func TestStageSafetensorsSourceFilesRejectsOversizedMetadata(t *testing.T) {
 	}
 }
 
-func TestRecoverCreatePanic(t *testing.T) {
-	var sent any
+func TestRecoverStreamPanic(t *testing.T) {
+	ch := make(chan any, 1)
 	func() {
-		defer recoverCreatePanic(func(resp any) bool {
-			sent = resp
-			return true
-		})
-
+		defer recoverStreamPanic(t.Context(), ch)
 		panic("boom")
 	}()
 
-	h, ok := sent.(gin.H)
-	if !ok {
-		t.Fatalf("sent response type = %T, want gin.H", sent)
+	if len(ch) != 1 {
+		t.Fatal("no response sent")
 	}
-
-	if got, want := h["error"], "internal server error"; got != want {
-		t.Fatalf("sent error = %q, want %q", got, want)
+	if h, ok := (<-ch).(gin.H); !ok || h["error"] != "internal server error" {
+		t.Fatalf("sent %v, want internal server error", h)
 	}
 }
 
-func TestRecoverCreatePanicNoPanic(t *testing.T) {
-	called := false
+func TestRecoverStreamPanicNoPanic(t *testing.T) {
+	ch := make(chan any, 1)
 	func() {
-		defer recoverCreatePanic(func(resp any) bool {
-			called = true
-			return true
-		})
+		defer recoverStreamPanic(t.Context(), ch)
 	}()
 
-	if called {
-		t.Fatal("recoverCreatePanic sent a response without a panic")
+	if len(ch) != 0 {
+		t.Fatal("sent a response without a panic")
 	}
+}
+
+func TestRecoverStreamPanicClientGone(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	func() {
+		// Nobody reads ch, so this must not block once ctx is done.
+		defer recoverStreamPanic(ctx, make(chan any))
+		panic("boom")
+	}()
 }
 
 func TestRemoteURL(t *testing.T) {

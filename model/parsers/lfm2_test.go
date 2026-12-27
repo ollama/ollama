@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -1266,6 +1267,90 @@ func TestLFM2Parser_ImagePlaceholdersPreserved(t *testing.T) {
 			}
 			if len(calls) != 0 {
 				t.Fatalf("expected no tool calls, got %d", len(calls))
+			}
+		})
+	}
+}
+
+func TestLFM2JSONToolCall(t *testing.T) {
+	const call = "<tool_call>\n" + `{"name": "get_weather", "arguments": {"location": "Boston"}}` + "\n</tool_call>"
+	const reasoning = "<think>Checking the city.</think>"
+	const boston = `{"location":"Boston"}`
+	const largeIDs = `{"id":9007199254740993,"items":[{"id":9007199254740995}]}`
+	tools := []api.Tool{{Function: api.ToolFunction{Name: "get_weather"}}}
+	for _, tc := range []struct {
+		name, input, content, thinking, args string
+		think                                bool
+	}{
+		{"exact integer IDs", `<tool_call>{"name":"get_weather","arguments":` + largeIDs + `}</tool_call>`, "", "", largeIDs, false},
+		{"direct", call, "", "", boston, false},
+		{"inline reasoning", reasoning + "\n" + call, reasoning, "", boston, false},
+		{"separate reasoning", reasoning + call, "", "Checking the city.", boston, true},
+		{"arguments first", `<tool_call>{"arguments":{"location":"Boston"},"name":"get_weather"}</tool_call>`, "", "", boston, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for split := 0; split <= len(tc.input); split++ {
+				p := &LFM2Parser{hasThinkingSupport: true}
+				p.Init(tools, nil, &api.ThinkValue{Value: tc.think})
+				text, thinking, calls, err := p.Add(tc.input[:split], false)
+				if err != nil || len(calls) != 0 {
+					t.Fatalf("split %d: premature call %v or error %v", split, calls, err)
+				}
+				end, thought, calls, err := p.Add(tc.input[split:], true)
+				if err != nil || text+end != tc.content || thinking+thought != tc.thinking || len(calls) != 1 {
+					t.Fatalf("split %d: text=%q thinking=%q calls=%v err=%v", split, text+end, thinking+thought, calls, err)
+				}
+				f := calls[0].Function
+				if f.Index != 0 || f.Name != "get_weather" || f.Arguments.String() != tc.args {
+					t.Fatalf("split %d: got call %d %s(%s), want get_weather(%s)", split, f.Index, f.Name, f.Arguments.String(), tc.args)
+				}
+			}
+		})
+	}
+}
+
+func TestLFM2JSONToolCallPreservesText(t *testing.T) {
+	const call = `<tool_call>{"name":"get_weather","arguments":{}}</tool_call>`
+	tools := []api.Tool{{Function: api.ToolFunction{Name: "get_weather"}}}
+	for _, tc := range []struct {
+		name, input string
+		tools       []api.Tool
+		last        *api.Message
+	}{
+		{"undeclared", `<tool_call>{"name":"other","arguments":{}}</tool_call>`, tools, nil},
+		{"no tools", call, nil, nil},
+		{"prefill", call, tools, &api.Message{Role: "assistant"}},
+		{"example", "Example: " + call, tools, nil},
+		{"trailing prose", call + " is an example", tools, nil},
+		{"reasoning", "<think>" + call + "</think>", tools, nil},
+		{"truncated", call[:len(call)-1], tools, nil},
+		{"partial tag", "<tool_", tools, nil},
+		{"partial thinking close", "<think>Checking</thi", tools, nil},
+		{"malformed", `<tool_call>{"name":"get_weather","arguments":{,}}</tool_call>`, tools, nil},
+		{"missing", `<tool_call>{"name":"get_weather"}</tool_call>`, tools, nil},
+		{"null", `<tool_call>{"name":"get_weather","arguments":null}</tool_call>`, tools, nil},
+		{"array", `<tool_call>{"name":"get_weather","arguments":[]}</tool_call>`, tools, nil},
+		{"extra field", `<tool_call>{"name":"get_weather","arguments":{},"example":true}</tool_call>`, tools, nil},
+		{"duplicate", `<tool_call>{"name":"get_weather","name":"get_weather","arguments":{}}</tool_call>`, tools, nil},
+		{"multiple", call + call, tools, nil},
+		{"trailing JSON", `<tool_call>{"name":"get_weather","arguments":{}}{}</tool_call>`, tools, nil},
+		{"unclosed reasoning", "<think>Example: " + call, tools, nil},
+		{"quoted arguments", `<tool_call>{"name":"get_weather","arguments":"{}"}</tool_call>`, tools, nil},
+		{"duplicate arguments", `<tool_call>{"name":"get_weather","arguments":{},"arguments":{}}</tool_call>`, tools, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &LFM2Parser{hasThinkingSupport: true}
+			p.Init(tc.tools, tc.last, &api.ThinkValue{Value: false})
+			var got strings.Builder
+			for i := 0; i <= len(tc.input); i++ {
+				text, thinking, calls, err := p.Add(tc.input[i:min(i+1, len(tc.input))], i == len(tc.input))
+				if err != nil || thinking != "" || len(calls) != 0 {
+					t.Fatalf("unexpected output %q %v %v", thinking, calls, err)
+				}
+				got.WriteString(text)
+			}
+			if got.String() != tc.input {
+				t.Fatalf("got %q, want %q", got.String(), tc.input)
 			}
 		})
 	}
