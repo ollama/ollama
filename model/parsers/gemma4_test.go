@@ -1,8 +1,10 @@
 package parsers
 
 import (
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -1567,5 +1569,94 @@ func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
 				t.Errorf("error = %q, want it to name the tool", err)
 			}
 		})
+	}
+}
+
+func TestGemma4Parser_MalformedToolCallErrorIncludesRawCall(t *testing.T) {
+	tools := []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "terminal"}}}
+
+	tests := []struct {
+		name    string
+		input   string
+		wantErr string
+	}{
+		{
+			name:    "call without braces",
+			input:   `<|tool_call>call:python3 ~/tools/notes.py search milk<|"|>}<tool_call|>`,
+			wantErr: `expected '{' in tool call; raw tool call: "call:python3 ~/tools/notes.py search milk<|\"|>}"`,
+		},
+		{
+			name:    "program name used as tool name",
+			input:   `<|tool_call>call:python3:~/tools/calc.py calc "17 * 23"<tool_call|>`,
+			wantErr: `expected '{' in tool call; raw tool call: "call:python3:~/tools/calc.py calc \"17 * 23\""`,
+		},
+		{
+			name:    "streamed call without braces",
+			input:   `<|tool_call>call:notes.py lists<tool_call|>`,
+			wantErr: `expected '{' in tool call; raw tool call: "call:notes.py lists"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := &Gemma4Parser{}
+			parser.Init(tools, nil, nil)
+
+			var chunks []string
+			if tt.name == "streamed call without braces" {
+				chunks = []string{tt.input[:14], tt.input[14:22], tt.input[22:]}
+			} else {
+				chunks = []string{tt.input}
+			}
+
+			var err error
+			for i, chunk := range chunks {
+				_, _, _, err = parser.Add(chunk, i == len(chunks)-1)
+				if err != nil {
+					break
+				}
+			}
+			if err == nil {
+				t.Fatal("Add() error = nil, want a malformed tool call error")
+			}
+			if err.Error() != tt.wantErr {
+				t.Errorf("error = %q, want %q", err.Error(), tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestGemma4RawToolCallForError(t *testing.T) {
+	if got, want := gemma4RawToolCallForError("  call:notes.py lists\n"), `"call:notes.py lists"`; got != want {
+		t.Errorf("gemma4RawToolCallForError() = %s, want %s", got, want)
+	}
+
+	// A long call is cut on a rune boundary and marked as truncated.
+	long := "call:terminal " + strings.Repeat("é", gemma4RawToolCallMaxErrorLen)
+	got := gemma4RawToolCallForError(long)
+	if !strings.HasSuffix(got, " (truncated)") {
+		t.Fatalf("gemma4RawToolCallForError() = %s, want a truncated result", got)
+	}
+	unquoted, err := strconv.Unquote(strings.TrimSuffix(got, " (truncated)"))
+	if err != nil {
+		t.Fatalf("truncated result is not a quoted string: %v", err)
+	}
+	if !utf8.ValidString(unquoted) {
+		t.Errorf("truncated result splits a UTF-8 rune: %q", unquoted)
+	}
+	if len(unquoted) > gemma4RawToolCallMaxErrorLen || !strings.HasPrefix(long, unquoted) {
+		t.Errorf("truncated result = %d bytes, want a prefix of at most %d bytes", len(unquoted), gemma4RawToolCallMaxErrorLen)
+	}
+}
+
+func TestGemma4Parser_ValidToolCallUnaffectedByErrorText(t *testing.T) {
+	parser := &Gemma4Parser{}
+	parser.Init([]api.Tool{{Type: "function", Function: api.ToolFunction{Name: "terminal"}}}, nil, nil)
+	_, _, calls, err := parser.Add(`<|tool_call>call:terminal{command:<|"|>ls<|"|>}<tool_call|>`, true)
+	if err != nil {
+		t.Fatalf("Add() error = %v", err)
+	}
+	if len(calls) != 1 || calls[0].Function.Name != "terminal" {
+		t.Fatalf("calls = %+v, want one call to terminal", calls)
 	}
 }

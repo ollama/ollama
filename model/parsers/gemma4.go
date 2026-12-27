@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -138,7 +139,9 @@ func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string
 			if err != nil {
 				slog.Warn("gemma4 tool call parsing failed", "error", err)
 				logutil.Trace("gemma4 tool call parsing failed", "content", event.content)
-				return "", "", nil, err
+				// Include the raw call so clients can repair it or retry; it is
+				// otherwise only visible in the server log at trace level.
+				return "", "", nil, fmt.Errorf("%w; raw tool call: %s", err, gemma4RawToolCallForError(event.content))
 			}
 			toolCalls = append(toolCalls, toolCall)
 		case gemma4EventThinkingContent:
@@ -396,6 +399,24 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	}
 
 	return events, false
+}
+
+// gemma4RawToolCallMaxErrorLen bounds how much of a malformed tool call is
+// copied into the error returned to the client.
+const gemma4RawToolCallMaxErrorLen = 2048
+
+// gemma4RawToolCallForError quotes the raw text of a tool call that could not be
+// parsed, shortened to gemma4RawToolCallMaxErrorLen bytes on a rune boundary.
+func gemma4RawToolCallForError(content string) string {
+	raw := strings.TrimSpace(content)
+	if len(raw) <= gemma4RawToolCallMaxErrorLen {
+		return strconv.Quote(raw)
+	}
+	cut := gemma4RawToolCallMaxErrorLen
+	for cut > 0 && !utf8.RuneStart(raw[cut]) {
+		cut--
+	}
+	return strconv.Quote(raw[:cut]) + " (truncated)"
 }
 
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:
