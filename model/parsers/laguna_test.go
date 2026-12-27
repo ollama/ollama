@@ -593,6 +593,38 @@ func TestLagunaParserPrimedThinkingThenContent(t *testing.T) {
 	}
 }
 
+func TestLagunaParserStreamsThinking(t *testing.T) {
+	for _, name := range []string{"laguna", "poolside-v1"} {
+		t.Run(name, func(t *testing.T) {
+			parser := ParserForName(name)
+			parser.Init(nil, nil, &api.ThinkValue{Value: true})
+
+			steps := []struct {
+				chunk    string
+				content  string
+				thinking string
+			}{
+				{chunk: "Let", thinking: "Let"},
+				{chunk: " me", thinking: " me"},
+				{chunk: " check", thinking: " check"},
+				// trailing whitespace is held in case the closing tag follows
+				{chunk: "\n"},
+				{chunk: "</think>"},
+				{chunk: "Done", content: "Done"},
+			}
+			for i, step := range steps {
+				content, thinking, calls, err := parser.Add(step.chunk, i == len(steps)-1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if content != step.content || thinking != step.thinking || len(calls) != 0 {
+					t.Fatalf("chunk %q: content=%q thinking=%q calls=%d, want content=%q thinking=%q", step.chunk, content, thinking, len(calls), step.content, step.thinking)
+				}
+			}
+		})
+	}
+}
+
 func TestLagunaParserSplitToolTag(t *testing.T) {
 	parser := ParserForName("laguna")
 	parser.Init(lagunaTestTools(), nil, &api.ThinkValue{Value: true})
