@@ -1775,32 +1775,36 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 		requestURL.Scheme = "http"
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, requestURL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-
-	if headers != nil {
-		req.Header = headers
-	}
-
-	if regOpts != nil {
-		if regOpts.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+regOpts.Token)
-		} else if regOpts.Username != "" && regOpts.Password != "" {
-			req.SetBasicAuth(regOpts.Username, regOpts.Password)
-		}
-	}
-
-	req.Header.Set("User-Agent", fmt.Sprintf("ollama/%s (%s %s) Go/%s", version.Version, runtime.GOARCH, runtime.GOOS, runtime.Version()))
-
-	if s := req.Header.Get("Content-Length"); s != "" {
-		contentLength, err := strconv.ParseInt(s, 10, 64)
+	buildReq := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, method, requestURL.String(), body)
 		if err != nil {
 			return nil, err
 		}
 
-		req.ContentLength = contentLength
+		if headers != nil {
+			req.Header = headers
+		}
+
+		if regOpts != nil {
+			if regOpts.Token != "" {
+				req.Header.Set("Authorization", "Bearer "+regOpts.Token)
+			} else if regOpts.Username != "" && regOpts.Password != "" {
+				req.SetBasicAuth(regOpts.Username, regOpts.Password)
+			}
+		}
+
+		req.Header.Set("User-Agent", fmt.Sprintf("ollama/%s (%s %s) Go/%s", version.Version, runtime.GOARCH, runtime.GOOS, runtime.Version()))
+
+		if s := req.Header.Get("Content-Length"); s != "" {
+			contentLength, err := strconv.ParseInt(s, 10, 64)
+			if err != nil {
+				return nil, err
+			}
+
+			req.ContentLength = contentLength
+		}
+
+		return req, nil
 	}
 
 	var checkRedirect func(req *http.Request, via []*http.Request) error
@@ -1827,15 +1831,42 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 		}
 	}
 
-	c := &http.Client{
-		CheckRedirect: checkRedirect,
+	clientFor := func(classical bool) *http.Client {
+		c := &http.Client{
+			CheckRedirect: checkRedirect,
+		}
+		switch {
+		case testMakeRequestDialContext != nil:
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.DialContext = testMakeRequestDialContext
+			if classical {
+				tr = applyClassicalCurves(tr)
+			}
+			c.Transport = tr
+		case classical:
+			c.Transport = classicalRegistryTransport()
+		}
+		return c
 	}
-	if testMakeRequestDialContext != nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.DialContext = testMakeRequestDialContext
-		c.Transport = tr
+
+	// Plain HTTP requests have no TLS handshake to retry.
+	if requestURL.Scheme != "https" {
+		req, err := buildReq()
+		if err != nil {
+			return nil, err
+		}
+		return transfer.Do(clientFor(false), req)
 	}
-	return transfer.Do(c, req)
+
+	primaryClient := clientFor(false)
+	fallbackClient := clientFor(true)
+	return doRegistryRequest(
+		requestURL.Hostname(),
+		buildReq,
+		seekRewind(body),
+		func(req *http.Request) (*http.Response, error) { return transfer.Do(primaryClient, req) },
+		func(req *http.Request) (*http.Response, error) { return transfer.Do(fallbackClient, req) },
+	)
 }
 
 // getValue returns the value of key in a WWW-Authenticate challenge. The
