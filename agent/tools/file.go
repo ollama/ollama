@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -97,21 +98,48 @@ var sensitivePathNames = []string{
 
 var sensitiveDirNames = map[string]bool{".ssh": true, ".aws": true, ".gnupg": true, ".kube": true, ".docker": true}
 
+var (
+	protectedEditNames = []string{
+		"agents.md", "claude.md", "gemini.md", ".mcp.json", ".claude.json",
+		".gitconfig", ".gitmodules", ".envrc", ".ripgreprc", "*profile.ps1",
+		".bashrc", ".bash_profile", ".bash_login", ".bash_aliases", ".bash_logout",
+		".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout", ".profile",
+		".yarnrc", ".yarnrc.yml", ".pnp.cjs", ".pnp.loader.mjs", ".pnpmfile.cjs", "bunfig.toml", ".bunfig.toml",
+		".bazelrc", ".bazelversion", ".bazeliskrc", "gradle-wrapper.properties", "maven-wrapper.properties",
+		".pre-commit-config.yaml", "lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml",
+		".devcontainer.json", "pyrightconfig.json",
+	}
+	protectedEditDirs = map[string]bool{
+		".git": true, ".config/git": true, ".husky": true,
+		".agents": true, ".ollama": true, ".claude": true,
+		".vscode": true, ".idea": true, ".devcontainer": true,
+		".cargo": true, ".yarn": true, ".mvn": true,
+		"launchagents": true, "launchdaemons": true, "start menu": true, "autostart": true,
+	}
+)
+
 func sensitivePath(path string) bool {
+	return matchesPath(path, sensitivePathNames, sensitiveDirNames)
+}
+
+func protectedEdit(path string) bool {
+	// Claude Code keeps whole checkouts here, not settings.
+	path = strings.ReplaceAll(filepath.ToSlash(path), "/.claude/worktrees/", "/")
+	return matchesPath(path, protectedEditNames, protectedEditDirs)
+}
+
+func matchesPath(path string, names []string, dirs map[string]bool) bool {
 	parts := strings.FieldsFunc(cases.Fold().String(path), func(r rune) bool { return r == '/' || r == '\\' })
 	if len(parts) == 0 {
 		return false
 	}
-	for _, part := range parts[:len(parts)-1] {
-		if sensitiveDirNames[part] {
+	for i, part := range parts {
+		if dirs[part] || i > 0 && dirs[parts[i-1]+"/"+part] {
 			return true
 		}
 	}
 	base := parts[len(parts)-1]
-	if sensitiveDirNames[base] {
-		return true
-	}
-	for _, pattern := range sensitivePathNames {
+	for _, pattern := range names {
 		if ok, _ := filepath.Match(pattern, base); ok {
 			return true
 		}
@@ -224,7 +252,77 @@ func sniffImageKind(file *os.File) (string, error) {
 	return readImageKinds[http.DetectContentType(buf[:n])], nil
 }
 
-type Edit struct{}
+var windowsAlias = regexp.MustCompile(`[. ]$|~[0-9]`)
+
+type projectEdit struct{}
+
+func (projectEdit) RequiresApproval(map[string]any, string) bool { return true }
+
+func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
+	path, _ := args["path"].(string)
+	rel, err := cleanRelativePath(path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	root, err := openWorkingRoot(workingDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	full := filepath.Join(root.Name(), rel)
+	if holdsHome, err := ContainsHome(root.Name()); err != nil || holdsHome || sensitivePath(full) || protectedEdit(full) {
+		return false
+	}
+
+	var current string
+	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if windowsAlias.MatchString(part) {
+			return false
+		}
+		current = filepath.Join(current, part)
+		info, err := root.Lstat(current)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		if current == rel {
+			return info.Mode().IsRegular()
+		}
+		if !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// ContainsHome reports whether dir is the home folder or a folder above it.
+func ContainsHome(dir string) (bool, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return false, err
+	}
+	if home, err = canonicalPath(home); err != nil {
+		return false, err
+	}
+	for {
+		if parent, err := os.Stat(home); err == nil && os.SameFile(info, parent) {
+			return true, nil
+		}
+		next := filepath.Dir(home)
+		if next == home {
+			return false, nil
+		}
+		home = next
+	}
+}
+
+type Edit struct{ projectEdit }
 
 func (e *Edit) Name() string {
 	return "edit"
@@ -272,10 +370,6 @@ func (e *Edit) Schema() api.ToolFunction {
 			Required:   []string{"path", "edits"},
 		},
 	}
-}
-
-func (e *Edit) RequiresApproval(map[string]any, string) bool {
-	return true
 }
 
 func (e *Edit) ApprovalScopeIn(args map[string]any, workingDir string) string {
