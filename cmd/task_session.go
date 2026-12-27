@@ -105,6 +105,13 @@ func inHome(dir string) bool {
 	return errA == nil && errB == nil && os.SameFile(a, b)
 }
 
+func homePlace(dir string) string {
+	if inHome(dir) {
+		return "your home directory"
+	}
+	return "a directory containing your home directory"
+}
+
 func hasAudio(prompt string) bool {
 	for _, name := range extractFileNames(prompt) {
 		path := normalizeFilePath(name)
@@ -182,23 +189,22 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		return err
 	}
 	terminal := isInteractiveTerminal() && term.IsTerminal(int(os.Stderr.Fd()))
-	t := &taskSession{client: client, dir: dir, opts: opts, history: !envconfig.NoHistory(), homePending: inHome(dir) && mode != "full"}
+	holdsHome, _ := tools.ContainsHome(dir)
+	t := &taskSession{client: client, dir: dir, opts: opts, history: !envconfig.NoHistory(), homePending: holdsHome && mode != "full"}
 	defer t.outputs.Close()
 	t.setMode(mode)
 	t.verbose, _ = cmd.Flags().GetBool("verbose")
 	t.autoVerify, _ = cmd.Flags().GetBool("x-auto-verify")
 	if t.homePending && agent.SupportsTasks(info.Capabilities) && opts.Format == "" {
 		if !terminal {
-			return errors.New("run from a project folder to use tools without a terminal")
+			return fmt.Errorf("you're in %s; run from a project folder to use tools", homePlace(dir))
 		}
-		ok, err := tui.RunConfirm(fmt.Sprintf("You're in your home folder, so %s could read any of your files.\nWork here anyway?", tui.TerminalText(opts.Model)))
-		if errors.Is(err, tui.ErrCancelled) || err == nil && !ok {
-			return nil
-		}
-		if err != nil {
+		if _, err := t.trustFolder(ctx, chatui.TerminalTrustPrompter{}); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, errUntrusted) {
+				return nil
+			}
 			return err
 		}
-		t.homePending = false
 	}
 	raw, _ := cmd.Flags().GetString("review-model")
 	remote := info.RemoteHost != "" || info.RemoteModel != "" || modelref.HasExplicitCloudSource(opts.Model)
@@ -417,16 +423,17 @@ func (t *taskSession) selectModel(ctx context.Context, name string, info *api.Sh
 }
 
 func (t *taskSession) loadSkills(ctx context.Context, human chatui.TrustPrompter) error {
-	if t.skills != nil || !t.enabled() || t.homePending {
+	if t.skills != nil || !t.enabled() {
 		return nil
 	}
 	project := ""
-	if !inHome(t.dir) && agent.HasProjectSkills(t.dir) {
+	hasSkills := !inHome(t.dir) && agent.HasProjectSkills(t.dir)
+	if t.homePending || hasSkills {
 		trusted, err := t.trustFolder(ctx, human)
 		if err != nil {
 			return err
 		}
-		if trusted {
+		if trusted && hasSkills {
 			project = t.dir
 		}
 	}
@@ -448,6 +455,9 @@ var errUntrusted = errors.New("folder is not trusted")
 func (t *taskSession) trustFolder(ctx context.Context, human chatui.TrustPrompter) (bool, error) {
 	if !t.trusted && t.approvals.Mode() != agent.ApprovalModeFull {
 		if human == nil {
+			if t.homePending {
+				return false, errors.New("confirm home folder access in a terminal")
+			}
 			return false, nil
 		}
 		trusted, err := human.TrustFolder(ctx, t.dir)
@@ -458,7 +468,7 @@ func (t *taskSession) trustFolder(ctx context.Context, human chatui.TrustPrompte
 			return false, errUntrusted
 		}
 	}
-	t.trusted = true
+	t.trusted, t.homePending = true, false
 	return true, nil
 }
 
@@ -723,23 +733,8 @@ type requestReporter interface {
 }
 
 func (t *taskSession) run(ctx context.Context, in chatui.Input, sink agent.EventSink, human agent.ApprovalPrompter, skill string) error {
-	if t.enabled() && t.homePending {
-		if human == nil {
-			return errors.New("confirm home folder access in a terminal")
-		}
-		req := agent.ApprovalRequest{WorkingDir: t.dir}
-		req.AddToolCall("", "Work in your home folder? The model could read your files.", "", map[string]any{"path": t.dir})
-		a, err := human.PromptApproval(ctx, req)
-		if err != nil {
-			return err
-		}
-		if a.Decision != agent.ApproveOnce && a.Decision != agent.ApproveAll {
-			return errors.New("home folder access declined")
-		}
-		t.homePending = false
-	}
-	skills, _ := human.(chatui.TrustPrompter)
-	if err := t.loadSkills(ctx, skills); err != nil {
+	truster, _ := human.(chatui.TrustPrompter)
+	if err := t.loadSkills(ctx, truster); err != nil {
 		return err
 	}
 	if t.opts.MultiModal {
