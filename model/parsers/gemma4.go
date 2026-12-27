@@ -174,18 +174,6 @@ func (p *Gemma4Parser) parseEvents(done bool) []gemma4Event {
 	return all
 }
 
-// longestOverlap returns the longest overlap between the suffix of bufStr and
-// a prefix of any of the given tags.
-func longestOverlap(bufStr string, tags ...string) int {
-	maxOverlap := 0
-	for _, tag := range tags {
-		if o := overlap(bufStr, tag); o > maxOverlap {
-			maxOverlap = o
-		}
-	}
-	return maxOverlap
-}
-
 func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	var events []gemma4Event
 	bufStr := p.buffer.String()
@@ -211,8 +199,8 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			return events, true
 		}
 
-		// Check for tool call open tag
-		if idx := strings.Index(bufStr, gemma4ToolCallOpenTag); idx != -1 {
+		// Without declared tools, tool call examples are ordinary response text.
+		if idx := strings.Index(bufStr, gemma4ToolCallOpenTag); idx != -1 && len(p.tools) > 0 {
 			contentBefore := bufStr[:idx]
 			remaining := bufStr[idx+len(gemma4ToolCallOpenTag):]
 
@@ -228,7 +216,11 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 		// Check for partial tag overlap
 		if !done {
-			if overlapLen := longestOverlap(bufStr, gemma4ThinkingOpenTag, gemma4ToolCallOpenTag); overlapLen > 0 {
+			overlapLen := overlap(bufStr, gemma4ThinkingOpenTag)
+			if len(p.tools) > 0 {
+				overlapLen = max(overlapLen, overlap(bufStr, gemma4ToolCallOpenTag))
+			}
+			if overlapLen > 0 {
 				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
 				trailingLen := trailingWhitespaceLen(beforePartialTag)
 				ambiguousStart := len(beforePartialTag) - trailingLen
