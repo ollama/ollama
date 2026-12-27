@@ -235,10 +235,6 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	t.selectModel(ctx, opts.Model, info, true)
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
-	var prompt agent.ApprovalPrompter
-	if terminal {
-		prompt = chatui.TerminalApproval{}
-	}
 	if t.verbose && t.enabled() {
 		fmt.Fprintln(os.Stderr, t.privacy())
 	} else if t.enabled() && !t.cloud && t.approvals.Mode() == agent.ApprovalModeAuto && t.cloudReviewer() {
@@ -246,6 +242,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	}
 	var display displayResponseState
 	separate := false
+	var text string
 	startOutput := func() {
 		if separate {
 			fmt.Print("\n\n")
@@ -255,10 +252,12 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	}
 	plainText := !term.IsTerminal(int(os.Stdout.Fd()))
 	var metrics api.Metrics
+	reviews := make(map[string]*agent.ReviewDecision)
 	sink := agent.EventSinkFunc(func(e agent.Event) error {
 		switch data := e.Payload.(type) {
 		case *agent.VerificationStarted:
 			display.endThinking(plainText)
+			text = ""
 			separate = !terminal
 			if terminal {
 				fmt.Println()
@@ -275,14 +274,15 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		case *agent.MessageDelta:
 			display.endThinking(plainText)
 			startOutput()
+			text += data.Content
 			if opts.WordWrap && opts.Format == "" {
 				displayResponse(tui.TerminalText(data.Content), true, &display)
 			} else {
-				text := data.Content
+				content := data.Content
 				if terminal {
-					text = tui.TerminalText(text)
+					content = tui.TerminalText(content)
 				}
-				_, err := fmt.Fprint(os.Stdout, text)
+				_, err := fmt.Fprint(os.Stdout, content)
 				return err
 			}
 		case *agent.ThinkingDelta:
@@ -292,22 +292,43 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 			}
 		case *agent.ToolCallDetected:
 			display.endThinking(plainText)
+			if strings.TrimSpace(text) != "" {
+				newlines := len(text) - len(strings.TrimRight(text, "\n"))
+				fmt.Print(strings.Repeat("\n", max(0, 2-newlines)))
+				display = displayResponseState{}
+			}
+			text = ""
 		case *agent.MetricsEvent:
 			if data.Metrics != nil {
 				metrics = *data.Metrics
+			}
+		case *agent.ApprovalReviewed:
+			for _, id := range data.ToolCallIDs {
+				reviews[id] = data.Review
 			}
 		case *agent.ToolOutput:
 			if t.verbose {
 				fmt.Fprint(os.Stderr, tui.TerminalText(data.Content))
 			}
 		case *agent.ToolFinished:
-			if data.ToolStatus == agent.ToolStatusDenied || t.verbose {
+			if data.ToolStatus == agent.ToolStatusDenied {
+				reason := "use --yolo to allow"
+				if review := reviews[data.ToolCallID]; review != nil {
+					reason = strings.Join(strings.Fields(review.Rationale), " ")
+				} else if t.approvals.Mode() == agent.ApprovalModeAuto {
+					reason = "no reviewer; use --review-model or --yolo"
+				}
+				fmt.Fprintln(os.Stderr, tui.TerminalText(fmt.Sprintf("Skipped: %s (%s)", callSummary(data.ToolName, data.Args), reason)))
+			} else if t.verbose {
 				fmt.Fprintln(os.Stderr, tui.TerminalText(data.ToolName+" · "+string(data.ToolStatus)+" · "+data.Content))
+			} else if verb := map[string]string{"edit": "Edited", "write": "Wrote"}[data.ToolName]; verb != "" && data.ToolStatus == agent.ToolStatusDone {
+				path, _ := data.Args["path"].(string)
+				fmt.Fprintln(os.Stderr, tui.TerminalText(verb+": "+strings.Join(strings.Fields(path), " ")))
 			}
 		}
 		return nil
 	})
-	err = t.run(ctx, chatui.Input{Text: opts.Prompt}, sink, prompt, "")
+	err = t.run(ctx, chatui.Input{Text: opts.Prompt}, sink, skipApproval{}, "")
 	display.endThinking(plainText)
 	if err == nil {
 		fmt.Println()
@@ -627,6 +648,34 @@ func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequ
 		Next:     a.next,
 	}
 	return p.PromptApproval(ctx, req)
+}
+
+type skipApproval struct{}
+
+func (skipApproval) PromptApproval(_ context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
+	reason := "The user is away and cannot approve this. It did not run, and neither will any other call that needs approval, including every shell command. Finish what you can with the remaining tools, then say what you could not do."
+	if req.DeniedReview != nil {
+		reason = "Auto review refused this action, so it did not run: " + req.DeniedReview.Rationale + "\nDo not retry it. Finish what you can without it, then say what you could not do."
+	}
+	return agent.Approval{Decision: agent.DenyCalls, Reason: reason, Review: req.DeniedReview}, nil
+}
+
+func callSummary(name string, args map[string]any) string {
+	for _, key := range []string{"command", "path", "url", "query", "name"} {
+		value, _ := args[key].(string)
+		line, _, more := strings.Cut(strings.TrimSpace(value), "\n")
+		if line == "" {
+			continue
+		}
+		if more {
+			line += " …"
+		}
+		if key == "command" {
+			return line
+		}
+		return name + " " + line
+	}
+	return name
 }
 
 type requestReporter interface {
