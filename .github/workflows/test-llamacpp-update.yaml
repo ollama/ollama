@@ -233,7 +233,7 @@ jobs:
             case "${COMPONENT}" in
               bin/ollama*)              echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}.tar.in ;;
               lib/ollama/*.so*)         echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}.tar.in ;;
-              lib/ollama/llama-server*|lib/ollama/llama-quantize*) echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}.tar.in ;;
+              lib/ollama/llama-server*) echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}.tar.in ;;
               lib/ollama/cuda_v*)       echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}.tar.in ;;
               lib/ollama/vulkan*)       echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}.tar.in ;;
               lib/ollama/mlx*)          echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}-mlx.tar.in ;;
@@ -382,20 +382,20 @@ jobs:
           $ErrorActionPreference = "Stop"
           $ProgressPreference = 'SilentlyContinue'
           if ("${{ steps.cache-install.outputs.cache-hit }}" -ne 'true') {
-            curl.exe --fail --location --retry 3 --retry-all-errors --retry-delay 10 --remove-on-error --silent --show-error --output install.exe "${{ matrix.install }}"
+            $installerPath = Join-Path $env:RUNNER_TEMP "cuda-installer.exe"
+            curl.exe --fail --location --retry 3 --retry-all-errors --retry-delay 10 --remove-on-error --silent --show-error --output "$installerPath" "${{ matrix.install }}"
             if ($LASTEXITCODE -ne 0) { throw "CUDA download failed: $LASTEXITCODE" }
             $subpackages = @(${{ join(matrix.cuda-components, ', ') }}) | Foreach-Object {"${_}_${{ matrix.cuda-version }}"}
-            $installer = Start-Process -FilePath .\install.exe -ArgumentList (@("-s") + $subpackages) -NoNewWindow -Wait -PassThru
-            if ($installer.ExitCode -notin @(0, 3010)) { throw "CUDA install failed: $($installer.ExitCode)" }
-            Remove-Item install.exe
+            $proc = Start-Process -FilePath "$installerPath" -ArgumentList (@("-s") + $subpackages) -NoNewWindow -Wait -PassThru
+            if ($proc.ExitCode -notin @(0, 3010)) { throw "CUDA install failed: $($proc.ExitCode)" }
 
             if ("${{ matrix.cuda-cross-install }}") {
-              curl.exe --fail --location --retry 3 --retry-all-errors --retry-delay 10 --remove-on-error --silent --show-error --output install-cross.exe "${{ matrix.cuda-cross-install }}"
+              $crossInstallerPath = Join-Path $env:RUNNER_TEMP "cuda-cross-installer.exe"
+              curl.exe --fail --location --retry 3 --retry-all-errors --retry-delay 10 --remove-on-error --silent --show-error --output "$crossInstallerPath" "${{ matrix.cuda-cross-install }}"
               if ($LASTEXITCODE -ne 0) { throw "CUDA cross download failed: $LASTEXITCODE" }
               $subpackages = @(${{ join(matrix.cuda-cross-components, ', ') }}) | Foreach-Object {"${_}_${{ matrix.cuda-version }}"}
-              $installer = Start-Process -FilePath .\install-cross.exe -ArgumentList (@("-s") + $subpackages) -NoNewWindow -Wait -PassThru
-              if ($installer.ExitCode -notin @(0, 3010)) { throw "CUDA cross install failed: $($installer.ExitCode)" }
-              Remove-Item install-cross.exe
+              $proc = Start-Process -FilePath "$crossInstallerPath" -ArgumentList (@("-s") + $subpackages) -NoNewWindow -Wait -PassThru
+              if ($proc.ExitCode -notin @(0, 3010)) { throw "CUDA cross install failed: $($proc.ExitCode)" }
             }
           }
 
@@ -406,9 +406,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if ("${{ steps.cache-install.outputs.cache-hit }}" -ne 'true') {
-            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "install.exe" -MaximumRetryCount 3 -RetryIntervalSec 2
-            Start-Process -FilePath .\install.exe -ArgumentList '-install' -NoNewWindow -Wait
-            Remove-Item install.exe
+            $rocmInstallerPath = Join-Path $env:RUNNER_TEMP "rocm-installer.exe"
+            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "$rocmInstallerPath" -MaximumRetryCount 3 -RetryIntervalSec 2
+            Start-Process -FilePath "$rocmInstallerPath" -ArgumentList '-install' -NoNewWindow -Wait
           }
 
           $hipPath = (Resolve-Path "C:\Program Files\AMD\ROCm\*").path
@@ -423,9 +423,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if ("${{ steps.cache-install.outputs.cache-hit }}" -ne 'true') {
-            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "install.exe" -MaximumRetryCount 3 -RetryIntervalSec 2
-            Start-Process -FilePath .\install.exe -ArgumentList "-c","--am","--al","in" -NoNewWindow -Wait
-            Remove-Item install.exe
+            $vulkanInstallerPath = Join-Path $env:RUNNER_TEMP "vulkan-installer.exe"
+            Invoke-WebRequest -Uri "${{ matrix.install }}" -OutFile "$vulkanInstallerPath" -MaximumRetryCount 3 -RetryIntervalSec 2
+            Start-Process -FilePath "$vulkanInstallerPath" -ArgumentList "-c","--am","--al","in" -NoNewWindow -Wait
           }
 
           $vulkanPath = (Resolve-Path "C:\VulkanSDK\*").path

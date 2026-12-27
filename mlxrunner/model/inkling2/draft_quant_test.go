@@ -12,6 +12,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/nn"
+	"github.com/ollama/ollama/mlxrunner/sample"
 )
 
 func draftTestValues(rng *rand.Rand, scale float64, shape ...int) *mlx.Array {
@@ -45,32 +46,70 @@ func requireDrift(t *mlxtest.T, name string, got, want *mlx.Array, maxRelativeL2
 	}
 }
 
-// requireIdentical fails unless got and want hold the same bits.
+// requireIdentical requires nonempty, finite arrays with the same bits.
 func requireIdentical(t *mlxtest.T, name string, got, want *mlx.Array) {
 	t.Helper()
+	if err := identicalDraftArrays(got, want); err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+}
+
+func identicalDraftArrays(got, want *mlx.Array) error {
 	if got.DType() != want.DType() || !slices.Equal(got.Dims(), want.Dims()) {
-		t.Fatalf("%s: %v %v, want %v %v", name, got.DType(), got.Dims(), want.DType(), want.Dims())
+		return fmt.Errorf("%v %v, want %v %v", got.DType(), got.Dims(), want.DType(), want.Dims())
+	}
+	if got.Size() == 0 {
+		return fmt.Errorf("empty arrays")
 	}
 	g := mlx.Contiguous(got.AsType(mlx.DTypeFloat32), false).Floats()
 	w := mlx.Contiguous(want.AsType(mlx.DTypeFloat32), false).Floats()
 	for i := range w {
-		if math.Float32bits(g[i]) != math.Float32bits(w[i]) {
-			t.Fatalf("%s: value %d is %g, want %g", name, i, g[i], w[i])
+		if math.IsNaN(float64(g[i])) || math.IsInf(float64(g[i]), 0) || math.IsNaN(float64(w[i])) || math.IsInf(float64(w[i]), 0) {
+			return fmt.Errorf("non-finite value %d: got %g, want %g", i, g[i], w[i])
 		}
+		if math.Float32bits(g[i]) != math.Float32bits(w[i]) {
+			return fmt.Errorf("value %d is %g, want %g", i, g[i], w[i])
+		}
+	}
+	return nil
+}
+
+func TestIdenticalDraftArraysRejectInvalidComparisons(t *testing.T) {
+	nan, inf := float32(math.NaN()), float32(math.Inf(1))
+	for _, tc := range []struct {
+		name      string
+		got, want []float32
+		valid     bool
+	}{
+		{"equal", []float32{1, 2}, []float32{1, 2}, true},
+		{"unequal", []float32{1, 2}, []float32{1, 3}, false},
+		{"empty", nil, nil, false},
+		{"actual nan", []float32{nan}, []float32{1}, false},
+		{"expected nan", []float32{1}, []float32{nan}, false},
+		{"matching nan", []float32{nan}, []float32{nan}, false},
+		{"matching infinity", []float32{inf}, []float32{inf}, false},
+	} {
+		mlxtest.RunSubtest(t, tc.name, func(t *mlxtest.T) {
+			mlx.Scoped(func() {
+				array := func(values []float32) *mlx.Array {
+					if len(values) == 0 {
+						return mlx.Zeros(mlx.DTypeFloat32, 0)
+					}
+					return mlx.FromValues(values, len(values))
+				}
+				if err := identicalDraftArrays(array(tc.got), array(tc.want)); (err == nil) != tc.valid {
+					t.Fatalf("comparison error = %v, want valid %t", err, tc.valid)
+				}
+			})
+		})
 	}
 }
 
 // requireClose fails unless max|got-want| is within fraction of max|want|.
 func requireClose(t *mlxtest.T, name string, got, want *mlx.Array, fraction float64) {
 	t.Helper()
-	if !slices.Equal(got.Dims(), want.Dims()) {
-		t.Fatalf("%s: shape %v, want %v", name, got.Dims(), want.Dims())
-	}
-	got, want = got.AsType(mlx.DTypeFloat32), want.AsType(mlx.DTypeFloat32)
-	diff := float64(mlx.Sub(got, want).Abs().Reshape(-1).MaxAxis(0, false).Float())
-	scale := float64(want.Abs().Reshape(-1).MaxAxis(0, false).Float())
-	if !(diff <= scale*fraction) {
-		t.Fatalf("%s: largest difference %g for values up to %g", name, diff, scale)
+	if err := requireRelative(name, got, want, fraction); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -85,7 +124,7 @@ func TestDraftProjectionMatchesStock(t *testing.T) {
 			rng := rand.New(rand.NewPCG(7, 23))
 			const width = 512
 			weights := []*mlx.Array{draftTestValues(rng, 0.03, 384, width), draftTestValues(rng, 0.03, 128, width), draftTestValues(rng, 0.03, 128, width)}
-			for _, rows := range []int{1, 3, 8} {
+			for _, rows := range []int{1, 3, 8, 24} {
 				x := draftTestValues(rng, 1, 1, rows, width)
 				for _, bits := range []int{0, 8, draftVocabularyBits} {
 					p := newDraftProjection(bits, weights...)
@@ -345,4 +384,173 @@ func TestDraftQuantizedHeadTracksBF16(t *testing.T) {
 			requireDrift(t, "proposal scores", gotScores, wantScores, 3e-2)
 		})
 	})
+}
+
+func TestDraftBatchIndependentContexts(t *testing.T) {
+	for _, bits := range []int{0, draftBits} {
+		mlxtest.RunSubtest(t, fmt.Sprintf("bits=%d", bits), func(t *mlxtest.T) {
+			mlx.Scoped(func() {
+				rng := rand.New(rand.NewPCG(37, 11))
+				const vocab = 256
+				c := draftConfig{
+					Width: 128, NumLayers: 2, Heads: 4, KVHeads: 2, HeadDim: 32, FFWidth: 256,
+					LocalLayers: []int{0}, Window: 16, RopeTheta: 1e6, Epsilon: 1e-6, Block: 8,
+					StateWidth: 64, HeadType: "rnn_hidden", Taps: []int{1, 2},
+				}
+				target := &targetModel{
+					config:    textConfig{HiddenSize: c.Width, VocabSize: vocab, UnpaddedVocab: vocab, NormEps: 1e-6, LogitCap: 30},
+					Embed:     nn.NewEmbedding(draftTestValues(rng, 1, vocab, c.Width)),
+					EmbedNorm: mlx.AddScalar(draftTestValues(rng, 0.1, c.Width).AsType(mlx.DTypeFloat32), 1),
+					Output:    nn.NewLinear(draftTestValues(rng, 0.1, vocab, c.Width), nil),
+				}
+				d := &draft{config: c, target: target, prefix: "draft."}
+				vocabularyBits := 0
+				if bits > 0 {
+					vocabularyBits = draftVocabularyBits
+				}
+				if err := d.loadWeights(draftTestTensors(rng, c, vocab), bits, vocabularyBits); err != nil {
+					t.Fatal(err)
+				}
+				// Isolate selection from ForwardBatch rounding by feeding the same
+				// computed hiddens and logits to the row and shared selectors.
+				for _, rows := range []int{4, 8} {
+					serialSampler, sharedSampler := sample.New(vocab), sample.New(vocab)
+					defer serialSampler.Free()
+					defer sharedSampler.Free()
+					anchors, slotIDs := make([]int32, rows), make([]int, rows)
+					for i := range rows {
+						anchors[i], slotIDs[i] = int32(i+1), 19-2*i
+						opts := sample.Options{
+							Temperature: []float32{0, 0.7, 1.2}[i%3], UseSeed: true, Seed: 91 + 37*i,
+							TopK: 13 + i, TopP: 0.85, MinP: 0.04, RepeatLastN: 16, RepeatPenalty: 1.1 + float32(i)*0.01,
+							PresencePenalty: 0.1, FrequencyPenalty: 0.1,
+						}
+						history := []int32{int32(i + 1), int32(i + 3), int32(i + 1)}
+						serialSampler.Add(slotIDs[i], opts, history)
+						sharedSampler.Add(slotIDs[i], opts, history)
+					}
+					for round := range 4 {
+						h := draftTestValues(rand.New(rand.NewPCG(uint64(rows), uint64(round+1))), 0.2, rows, 3, 2*c.Width)
+						logits := d.Unembed(h)
+						sharedTokens, _, sharedProbs := d.SelectBatch(h, logits, mlx.FromValues(anchors, rows),
+							func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+								tokens, probs := make([]*mlx.Array, rows), make([]*mlx.Array, rows)
+								for i := range rows {
+									row := mlx.Slice(i, i+1)
+									token, dist := sharedSampler.SampleCandidates(slotIDs[i], ids.Slice(row, mlx.Slice()), scores.Slice(row, mlx.Slice()))
+									tokens[i], probs[i] = token, dist.Probs
+								}
+								return mlx.Concatenate(tokens, 0), mlx.Concatenate(probs, 0)
+							})
+						for i := range rows {
+							label := fmt.Sprintf("seeded selector rows%d round%d slot%d", rows, round, slotIDs[i])
+							row := mlx.Slice(i, i+1)
+							serialTokens, _, serialProbs := d.Select(h.Slice(row, mlx.Slice(), mlx.Slice()), logits.Slice(row, mlx.Slice(), mlx.Slice()), mlx.FromValues(anchors[i:i+1], 1),
+								func(ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+									token, dist := serialSampler.SampleCandidates(slotIDs[i], ids, scores)
+									return token, dist.Probs
+								})
+							requireIdentical(t, label+" tokens", sharedTokens.Slice(row, mlx.Slice()), serialTokens)
+							requireIdentical(t, label+" probabilities", sharedProbs.Slice(row, mlx.Slice(), mlx.Slice()), serialProbs)
+							// Proposal draws must leave history untouched and advance only
+							// their own seeded stream before the next target draw.
+							targetLogits := draftTestValues(rand.New(rand.NewPCG(uint64(i+1), uint64(round+7))), 1, 1, vocab)
+							serialDist := serialSampler.Distribution(slotIDs[i], targetLogits, nil)
+							sharedDist := sharedSampler.Distribution(slotIDs[i], targetLogits, nil)
+							requireIdentical(t, label+" target distribution", sharedDist.Probs, serialDist.Probs)
+							if serialDist.IDs != nil {
+								requireIdentical(t, label+" target support", sharedDist.IDs, serialDist.IDs)
+							}
+							serialNext := serialSampler.Sample([]int{slotIDs[i]}, targetLogits)
+							sharedNext := sharedSampler.Sample([]int{slotIDs[i]}, targetLogits)
+							requireIdentical(t, label+" next target token", sharedNext.Token, serialNext.Token)
+						}
+					}
+				}
+				features := func(row, count, round int) *mlx.Array {
+					if count == 0 {
+						return nil
+					}
+					return draftTestValues(rand.New(rand.NewPCG(uint64(row+1), uint64(round+1))), 1, 1, count, len(c.Taps)*c.Width)
+				}
+				const rows = 3
+				serial, together := make([][]cache.Cache, rows), make([][]cache.Cache, rows)
+				for i, seed := range []int{0, 3, 19} {
+					serial[i], together[i] = d.NewCaches(), d.NewCaches()
+					for _, states := range [][]cache.Cache{serial[i], together[i]} {
+						for _, state := range states {
+							defer state.Free()
+						}
+						if seed > 0 {
+							d.Forward(&batch.Batch{SeqOffsets: []int32{0}, Hidden: features(i, seed, 0)}, nil, cache.Layers(states))
+						}
+					}
+				}
+				for round, counts := range [][]int{{2, 0, 1}, {0, 3, 2}, {1, 2, 0}, {0, 0, 0}} {
+					inputs := make([]*batch.Batch, rows)
+					want := make([]*mlx.Array, rows)
+					for i, count := range counts {
+						offset := serial[i][0].Offset()
+						inputs[i] = &batch.Batch{
+							InputIDs:   mlx.FromValues([]int32{int32(i + 1), 0, 0, 0, 0, 0, 0, 0}, 1, 8),
+							SeqOffsets: []int32{int32(offset)}, SeqQueryLens: []int32{8}, Hidden: features(i, count, round+1),
+						}
+						for _, states := range [][]cache.Cache{serial[i], together[i]} {
+							for _, state := range states {
+								state.PrepareSnapshots([]int{offset + count})
+							}
+						}
+						want[i], _ = d.Forward(inputs[i], nil, cache.Layers(serial[i]))
+					}
+					got := d.ForwardBatch(inputs, together)
+					logits := d.Unembed(got.Slice(mlx.Slice(), mlx.Slice(1, 4), mlx.Slice()))
+					choose := func(_ *mlx.Array, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
+						return scores.Argmax(-1, false).AsType(mlx.DTypeInt32), mlx.SoftmaxAxis(scores.AsType(mlx.DTypeFloat32), -1, true)
+					}
+					allAnchors := mlx.FromValues([]int32{1, 2, 3}, rows)
+					allTokens, _, allProbabilities := d.SelectBatch(got.Slice(mlx.Slice(), mlx.Slice(1, 4), mlx.Slice()), logits, allAnchors, choose)
+					for i := range rows {
+						label := fmt.Sprintf("round %d row %d", round, i)
+						row := got.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())
+						// Serial and batched projections can select different matrix kernels.
+						// Allow BF16 rounding in computed hiddens; committed features must match exactly.
+						requireDrift(t, label+" hidden", row.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, c.Width)), want[i].Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, c.Width)), 1e-2)
+						requireIdentical(t, label+" last committed feature", row.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(c.Width, mlx.End)), want[i].Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(c.Width, mlx.End)))
+						// Compare selectors using identical hiddens and logits so forward
+						// rounding cannot change their conditional distributions.
+						short := row.Slice(mlx.Slice(), mlx.Slice(1, 4), mlx.Slice())
+						anchor := inputs[i].InputIDs.Slice(mlx.Slice(), mlx.Slice(0, 1)).Squeeze(1)
+						tokens, _, probabilities := d.Select(short, logits.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice()), anchor, choose)
+						requireIdentical(t, label+" shared selector tokens", allTokens.Slice(mlx.Slice(i, i+1), mlx.Slice()), tokens)
+						requireIdentical(t, label+" shared selector probabilities", allProbabilities.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice()), probabilities)
+						for layer := range serial[i] {
+							a, b := together[i][layer], serial[i][layer]
+							if a.Offset() != b.Offset() {
+								t.Fatalf("%s layer %d offset=%d want=%d", label, layer, a.Offset(), b.Offset())
+							}
+							for state, value := range a.State() {
+								requireDrift(t, fmt.Sprintf("%s layer %d state %d", label, layer, state), value, b.State()[state], 1e-2)
+							}
+							boundary := int(inputs[i].SeqOffsets[0]) + counts[i]
+							for _, state := range []cache.Cache{a, b} {
+								snapshots := state.TakeSnapshots()
+								if len(snapshots) != 1 {
+									t.Fatalf("%s layer %d snapshots=%d want=1", label, layer, len(snapshots))
+								}
+								if !state.Restore(nil, boundary) && !state.Restore(snapshots[0], boundary) {
+									t.Fatalf("%s layer %d failed rollback to %d", label, layer, boundary)
+								}
+								if snapshots[0] != nil {
+									snapshots[0].Close()
+								}
+							}
+							for state, value := range a.State() {
+								requireIdentical(t, fmt.Sprintf("%s restored layer %d state %d", label, layer, state), value, b.State()[state])
+							}
+						}
+					}
+				}
+			})
+		})
+	}
 }

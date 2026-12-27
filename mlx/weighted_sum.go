@@ -31,7 +31,7 @@ out[row * D + col] = static_cast<T>(sum);
 	fallback: func(launch gpuLaunch) []*Array {
 		in := launch.inputs
 		indices := in[weightedSumIndices]
-		if launch.ints[weightedSumGather].value == 0 {
+		if launch.ints[weightedSumGather].Value == 0 {
 			indices = nil
 		}
 		return []*Array{gatherWeightedSumGraph(in[weightedSumValues], in[weightedSumScores], indices)}

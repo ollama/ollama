@@ -26,8 +26,13 @@ func loadSafetensorsStream() C.mlx_stream {
 
 // LoadSafetensorsNative loads a safetensors file using MLX's native loader.
 func LoadSafetensorsNative(path string) (*SafetensorsFile, error) {
-	var arrays C.mlx_map_string_to_array
-	var metadata C.mlx_map_string_to_string
+	return openSafetensors(path, func(out *SafetensorsFile, path *C.char, stream C.mlx_stream) C.int {
+		return C.mlx_load_safetensors(&out.arrays, &out.metadata, path, stream)
+	})
+}
+
+func openSafetensors(path string, load func(*SafetensorsFile, *C.char, C.mlx_stream) C.int) (*SafetensorsFile, error) {
+	out := &SafetensorsFile{}
 
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
@@ -38,11 +43,11 @@ func LoadSafetensorsNative(path string) (*SafetensorsFile, error) {
 	}
 	defer freeStream(stream)
 
-	if err := mlxError(C.mlx_load_safetensors(&arrays, &metadata, cPath, stream)); err != nil {
+	if err := mlxError(load(out, cPath, stream)); err != nil {
 		return nil, fmt.Errorf("failed to load safetensors %s: %w", path, err)
 	}
 
-	return &SafetensorsFile{arrays: arrays, metadata: metadata}, nil
+	return out, nil
 }
 
 // Get retrieves a tensor by name.
@@ -67,22 +72,6 @@ func (s *SafetensorsFile) Get(name string) *Array {
 	return arr
 }
 
-// GetMetadata retrieves a metadata value by key.
-func (s *SafetensorsFile) GetMetadata(key string) string {
-	cKey := C.CString(key)
-	defer C.free(unsafe.Pointer(cKey))
-
-	var cValue *C.char
-	rc := C.mlx_map_string_to_string_get(&cValue, s.metadata, cKey)
-	if err := lastError(); err != nil {
-		panic(err)
-	}
-	if rc != 0 {
-		return ""
-	}
-	return C.GoString(cValue)
-}
-
 // Free releases the loaded safetensors maps.
 func (s *SafetensorsFile) Free() {
 	if s == nil {
@@ -93,8 +82,12 @@ func (s *SafetensorsFile) Free() {
 }
 
 func Load(path string) iter.Seq2[string, *Array] {
+	return loadArrays(path, LoadSafetensorsNative)
+}
+
+func loadArrays(path string, open func(string) (*SafetensorsFile, error)) iter.Seq2[string, *Array] {
 	return func(yield func(string, *Array) bool) {
-		sf, err := LoadSafetensorsNative(path)
+		sf, err := open(path)
 		if err != nil {
 			return
 		}

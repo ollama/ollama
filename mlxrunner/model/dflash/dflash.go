@@ -6,6 +6,7 @@ package dflash
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 
@@ -75,6 +76,21 @@ type Config struct {
 	ConvKernelSize int
 	SelectorRank   int
 	SelectorTopK   int
+
+	// FinalLogitSoftcap, when positive, caps the selector's candidate scores
+	// as cap*tanh(x/cap): the unary logits before the edge correction is added,
+	// or the corrected scores when SoftcapAfterCorrection.
+	FinalLogitSoftcap      float32
+	SoftcapAfterCorrection bool
+}
+
+// layerInputTapper is a target whose layer output and the next layer's input
+// differ, as a hyper-connection target's residual streams and the mixed
+// branch input do.
+type layerInputTapper interface {
+	// TapLayerInputs makes SetAuxHiddenLayers' ids select the hidden state
+	// entering the layer after each id; false keeps the layer outputs.
+	TapLayerInputs(bool)
 }
 
 // draftTarget is what dflash requires of its target beyond model.Model.
@@ -181,6 +197,9 @@ func parseConfig(data []byte) (*Config, error) {
 			ConvKernelSize  int    `json:"conv_kernel_size"`
 			SelectorRank    int    `json:"selector_rank"`
 			SelectorTopK    int    `json:"selector_top_k"`
+			// Softcap is an optional float; mode defaults to before_correction.
+			Softcap     float32 `json:"final_logit_softcapping"`
+			SoftcapMode string  `json:"selector_softcap_mode"`
 		} `json:"dflash_config"`
 		NumTargetLayers int      `json:"num_target_layers"`
 		VocabSize       int32    `json:"vocab_size"`
@@ -215,6 +234,17 @@ func parseConfig(data []byte) (*Config, error) {
 		ConvKernelSize:    raw.DFlashConfig.ConvKernelSize,
 		SelectorRank:      raw.DFlashConfig.SelectorRank,
 		SelectorTopK:      raw.DFlashConfig.SelectorTopK,
+		FinalLogitSoftcap: raw.DFlashConfig.Softcap,
+	}
+	switch raw.DFlashConfig.SoftcapMode {
+	case "", "before_correction":
+	case "after_correction":
+		cfg.SoftcapAfterCorrection = true
+	default:
+		return nil, fmt.Errorf("unsupported dflash selector_softcap_mode %q", raw.DFlashConfig.SoftcapMode)
+	}
+	if cfg.FinalLogitSoftcap < 0 || math.IsNaN(float64(cfg.FinalLogitSoftcap)) || math.IsInf(float64(cfg.FinalLogitSoftcap), 0) {
+		return nil, fmt.Errorf("dflash final_logit_softcapping must be a finite non-negative number, got %g", cfg.FinalLogitSoftcap)
 	}
 	if cfg.HiddenSize <= 0 || cfg.NumHiddenLayers <= 0 || cfg.NumAttentionHeads <= 0 || cfg.NumKeyValueHeads <= 0 || cfg.HeadDim <= 0 {
 		return nil, fmt.Errorf("dflash dimensions must be positive: hidden_size %d, num_hidden_layers %d, num_attention_heads %d, num_key_value_heads %d, head_dim %d", cfg.HiddenSize, cfg.NumHiddenLayers, cfg.NumAttentionHeads, cfg.NumKeyValueHeads, cfg.HeadDim)
@@ -260,7 +290,9 @@ func parseConfig(data []byte) (*Config, error) {
 			return nil, fmt.Errorf("dflash target_layer_ids must be ascending and non-negative")
 		}
 	}
-	if n := max(raw.NumTargetLayers, raw.DFlashConfig.NumTargetLayers); n > 0 && cfg.TargetLayerIDs[len(cfg.TargetLayerIDs)-1] >= n {
+	// A tap equal to the layer count reads the final norm's output, which only
+	// some targets provide; newModel checks it against the target.
+	if n := max(raw.NumTargetLayers, raw.DFlashConfig.NumTargetLayers); n > 0 && cfg.TargetLayerIDs[len(cfg.TargetLayerIDs)-1] > n {
 		return nil, fmt.Errorf("dflash target layer %d out of range for %d target layers",
 			cfg.TargetLayerIDs[len(cfg.TargetLayerIDs)-1], n)
 	}
@@ -320,7 +352,11 @@ func newModel(root *model.Root, targetModel model.Model, ctxLayerNorm bool) (*Mo
 	if n := max(trained.NumTargetLayers, trained.DFlashConfig.NumTargetLayers); n > 0 && n != target.NumLayers() {
 		return nil, fmt.Errorf("dflash draft trained for %d target layers, target has %d", n, target.NumLayers())
 	}
-	if last := cfg.TargetLayerIDs[len(cfg.TargetLayerIDs)-1]; last >= target.NumLayers() {
+	finalNorm := false
+	if t, ok := target.(interface{ FinalNormTap() bool }); ok {
+		finalNorm = t.FinalNormTap()
+	}
+	if last := cfg.TargetLayerIDs[len(cfg.TargetLayerIDs)-1]; last > target.NumLayers() || (last == target.NumLayers() && !finalNorm) {
 		return nil, fmt.Errorf("dflash target layer %d out of range for %d target layers", last, target.NumLayers())
 	}
 
@@ -330,14 +366,35 @@ func newModel(root *model.Root, targetModel model.Model, ctxLayerNorm bool) (*Mo
 	if w := emb.Dim(2); w != int(cfg.HiddenSize) {
 		return nil, fmt.Errorf("dflash draft trained for hidden size %d, target has %d", cfg.HiddenSize, w)
 	}
+	// A target may score a prefix of the draft's vocabulary, leaving out the
+	// padded rows a checkpoint stores but never predicts.
 	vocab := target.RawLogits(emb).Dim(2)
-	if cfg.VocabSize > 0 && int(cfg.VocabSize) != vocab {
+	if cfg.VocabSize > 0 && vocab > int(cfg.VocabSize) {
 		return nil, fmt.Errorf("dflash draft trained for a %d-token vocabulary, target has %d", cfg.VocabSize, vocab)
 	}
 	if cfg.MaskTokenID < 0 || int(cfg.MaskTokenID) >= vocab {
 		return nil, fmt.Errorf("dflash mask token %d outside the target's %d-token vocabulary", cfg.MaskTokenID, vocab)
 	}
 	target.SetAuxHiddenLayers(cfg.TargetLayerIDs)
+	if t, ok := target.(layerInputTapper); ok {
+		// Only a target whose layer inputs differ from its outputs reads the
+		// draft's capture format: a SpecForge/SGLang export trained on the
+		// hidden state entering each tapped layer, any other export on the
+		// layer output, the default.
+		var artifact struct {
+			SpecforgeArtifact struct {
+				Format string `json:"format"`
+			} `json:"specforge_artifact"`
+		}
+		_ = json.Unmarshal(configData, &artifact)
+		format := artifact.SpecforgeArtifact.Format
+		t.TapLayerInputs(format == "sglang")
+		if format != "" && format != "sglang" {
+			// Unknown exporters keep the layer-output taps; a draft trained on
+			// other captures would draft poorly rather than fail.
+			slog.Warn("dflash draft has an unrecognized specforge_artifact format; tapping layer outputs", "format", format)
+		}
+	}
 
 	tensorPrefix := root.Draft.TensorPrefix
 	if tensorPrefix == "" {
@@ -367,6 +424,8 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		if m.LMHead == nil {
 			return fmt.Errorf("dflash config requires its own lm_head weight")
 		}
+	} else if t, ok := m.target.(interface{ DraftHead() nn.LinearLayer }); ok {
+		m.LMHead = t.DraftHead()
 	}
 	for name, dst := range map[string]**nn.RMSNorm{
 		"hidden_norm.weight": &m.HiddenNorm,
@@ -592,15 +651,18 @@ func (m *Model) NewCaches() []cache.Cache {
 	if target, ok := m.target.(interface{ DraftWindow() int }); ok {
 		draftWindow = target.DraftWindow()
 	}
+	// A round writes the accepted context rows and the next block, each at
+	// most a block wide; longer writes are prefill chunks.
+	appendRows := 2 * m.BlockSize
 	for i, layer := range m.Layers {
 		if layer.IsSliding {
 			window := int(m.SlidingWindow)
 			if draftWindow > 0 {
 				window = min(window, draftWindow)
 			}
-			caches[i] = cache.NewRotatingKVCache(window)
+			caches[i] = cache.NewOrderedWindowKVCacheAppending(window, appendRows)
 		} else if draftWindow > 0 {
-			caches[i] = cache.NewRotatingKVCache(draftWindow)
+			caches[i] = cache.NewOrderedWindowKVCacheAppending(draftWindow, appendRows)
 		} else {
 			caches[i] = cache.NewKVCache()
 		}
@@ -621,8 +683,132 @@ func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
 // call just extends the context, with no context the block drafts from
 // whatever is already cached.
 func (m *Model) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, auxHidden *mlx.Array) {
-	kv := draftCaches
+	return m.forward(b, draftCaches, nil)
+}
 
+// ForwardBatch shares the projections for equal-width proposal blocks. Only
+// the new context features are padded; each cache still receives its own real
+// context and block in one write, with no padded positions in its history.
+func (m *Model) ForwardBatch(rows []*batch.Batch, caches [][]cache.Cache) *mlx.Array {
+	b, layers, contextLengths := cache.BatchProposals(rows, caches)
+	hidden, _ := m.forward(b, layers, contextLengths)
+	return hidden
+}
+
+func (m *Model) forward(b *batch.Batch, kv []cache.Layer, contextLengths []int) (hidden, auxHidden *mlx.Array) {
+	return m.forwardAhead(b, kv, contextLengths, nil)
+}
+
+// ahead is a block drafted before the host knows how many of its context
+// rows the target accepted. The rows are all projected; count, on the device,
+// masks the ones past the accepted prefix and places the block after them.
+type ahead struct {
+	count *mlx.Array // int32 [1]
+	// masks holds a mask per (window, history, causal); windows holds each layer's
+	// window, 0 for full attention.
+	masks   map[[3]int]*mlx.Array
+	windows []int
+	// keys and values are each layer's context rows, for CommitContext once
+	// the host has read the count.
+	keys, values []*mlx.Array
+}
+
+// ForwardAhead drafts the block that follows the first count rows of
+// b.Hidden without writing the caches, so the verification that decides
+// count can still be running. It returns each layer's context keys and values
+// for CommitContext, or nils when the caches cannot take the path.
+func (m *Model) ForwardAhead(b *batch.Batch, count *mlx.Array, kv []cache.Layer) (hidden *mlx.Array, keys, values []*mlx.Array) {
+	if b.Hidden == nil || b.InputIDs == nil || b.InputIDs.Dim(0) != 1 || len(b.SeqOffsets) != 1 || len(kv) < len(m.Layers) {
+		return nil, nil, nil
+	}
+	a := &ahead{count: count, masks: make(map[[3]int]*mlx.Array), windows: make([]int, len(m.Layers))}
+	for i := range m.Layers {
+		// The mask assumes each cache's rows are oldest first and end where
+		// the context starts.
+		offset := -1
+		switch c := kv[i].(type) {
+		case *cache.KVCache:
+			offset = c.Offset()
+		case *cache.RotatingKVCache:
+			if a.windows[i] = c.OrderedWindow(); a.windows[i] > 0 && c.Offset() > 0 {
+				offset = c.Offset()
+			}
+		}
+		if offset != int(b.SeqOffsets[0]) {
+			return nil, nil, nil
+		}
+	}
+	hidden, _ = m.forwardAhead(b, kv, nil, a)
+	return hidden, a.keys, a.values
+}
+
+// ForwardVerified drafts the block that follows the first rows of b.Hidden
+// and writes those rows to the caches. It projects every row, as ForwardAhead
+// does, so a block drafted after the host reads the count matches one drafted
+// ahead bit for bit; nil when the caches cannot take the path.
+func (m *Model) ForwardVerified(b *batch.Batch, rows int, kv []cache.Layer) *mlx.Array {
+	hidden, keys, values := m.ForwardAhead(b, mlx.FromValues([]int32{int32(rows)}, 1), kv)
+	if hidden != nil {
+		m.CommitContext(int(b.SeqOffsets[0]), rows, keys, values, kv)
+	}
+	return hidden
+}
+
+// CommitContext writes the first rows of the context rows ForwardAhead
+// projected.
+func (m *Model) CommitContext(offset, rows int, keys, values []*mlx.Array, kv []cache.Layer) {
+	b := &batch.Batch{SeqOffsets: []int32{int32(offset)}}
+	for i := range m.Layers {
+		kv[i].(cache.Attention).Update(b,
+			keys[i].Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, rows), mlx.Slice()),
+			values[i].Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, rows), mlx.Slice()))
+	}
+}
+
+// aheadMask is the additive mask [1, 1, length or 1, history+context+length]
+// over a layer's keys: its cache's rows, the context rows and the block. A
+// history or context column sits at its own place in the sequence and a block
+// column after the accepted count; context rows from count on are hidden, a
+// causal layer hides later columns and a windowed one columns a window or more
+// behind the query. Places are relative to the cache's oldest row.
+func aheadMask(history, context, length, window int, count *mlx.Array, causal bool, dtype mlx.DType) *mlx.Array {
+	if window == 0 && history > 0 {
+		// Every history column is visible, however long the cache.
+		tail := aheadMask(0, context, length, 0, count, causal, dtype)
+		return mlx.Zeros(dtype, 1, 1, tail.Dim(2), history).Concatenate(3, tail)
+	}
+	total := history + context + length
+	place, moves, row := make([]int32, total), make([]int32, total), make([]int32, total)
+	for i := range total {
+		place[i], row[i] = int32(i), -1
+		if i >= history+context {
+			place[i], moves[i] = int32(i-context), 1
+		} else if i >= history {
+			row[i] = int32(i - history)
+		}
+	}
+	visible := mlx.FromValues(row, 1, total).Less(count)
+	queries := 1
+	if causal || window > 0 {
+		queries = length
+		at := mlx.FromValues(place, 1, total).Add(mlx.FromValues(moves, 1, total).Multiply(count))
+		query := make([]int32, length)
+		for i := range query {
+			query[i] = int32(history + i)
+		}
+		q := mlx.FromValues(query, length, 1).Add(count)
+		if causal {
+			visible = visible.Multiply(at.LessEqual(q))
+		}
+		if window > 0 {
+			visible = visible.Multiply(q.Less(at.Add(mlx.FromValues([]int32{int32(window)}, 1))))
+		}
+	}
+	mask := mlx.Where(visible, mlx.FromValue(float32(0)), mlx.FromValue(float32(math.Inf(-1))))
+	return mask.Reshape(1, 1, queries, total).AsType(dtype)
+}
+
+func (m *Model) forwardAhead(b *batch.Batch, kv []cache.Layer, contextLengths []int, a *ahead) (hidden, auxHidden *mlx.Array) {
 	var hctx *mlx.Array
 	nCtx := int32(0)
 	if b.Hidden != nil {
@@ -638,7 +824,7 @@ func (m *Model) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, a
 		hctx = m.HiddenNorm.Forward(m.FC.Forward(features), m.RMSNormEps)
 		nCtx = int32(b.Hidden.Dim(1))
 	}
-	ctxPositions := mlx.FromValues([]int32{b.SeqOffsets[0]}, 1)
+	ctxPositions := mlx.FromValues(b.SeqOffsets, len(b.SeqOffsets))
 
 	var h, blockPositions *mlx.Array
 	var bb *batch.Batch
@@ -647,11 +833,23 @@ func (m *Model) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, a
 		dims := b.InputIDs.Dims()
 		B, L = int32(dims[0]), int32(dims[1])
 		h = m.target.TokenEmbeddings(b.InputIDs)
-		blockStart := b.SeqOffsets[0] + nCtx
-		bb = &batch.Batch{InputIDs: b.InputIDs, SeqOffsets: []int32{blockStart}, SeqQueryLens: b.SeqQueryLens}
-		blockPositions = mlx.FromValues([]int32{blockStart}, 1)
+		blockStarts := make([]int32, len(b.SeqOffsets))
+		for i, offset := range b.SeqOffsets {
+			n := nCtx
+			if contextLengths != nil {
+				n = int32(contextLengths[i])
+			}
+			blockStarts[i] = offset + n
+		}
+		bb = &batch.Batch{InputIDs: b.InputIDs, SeqOffsets: blockStarts, SeqQueryLens: b.SeqQueryLens}
+		blockPositions = mlx.FromValues(blockStarts, len(blockStarts))
+		if a != nil {
+			blockPositions = mlx.FromValues(b.SeqOffsets, len(b.SeqOffsets)).Add(a.count)
+		}
 	}
 
+	x := h
+	var normed *mlx.Array
 	for i, layer := range m.Layers {
 		var ctxK, ctxV *mlx.Array
 		if hctx != nil {
@@ -668,21 +866,24 @@ func (m *Model) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden, a
 		if layer.IsCausal {
 			mask = nn.CausalMask()
 		}
-		h = layer.Forward(h, ctxK, ctxV, kv[i], bb, blockPositions, mask, B, L, m.Config)
+		if normed == nil {
+			normed = layer.InputNorm.Forward(x, m.RMSNormEps)
+		}
+		hA, tapsA := layer.AttentionConv.prepare(normed)
+		hA = layer.Attention.forward(hA, ctxK, ctxV, kv[i], bb, blockPositions, mask, B, L, m.Config, a)
+		x, normed = dflashConvAddNorm(x, hA, tapsA, layer.AttentionConv, layer.PostAttnNorm, m.RMSNormEps)
+		hM, tapsM := layer.MLPConv.prepare(normed)
+		hM = layer.MLP.Forward(hM)
+		next := m.Norm
+		if i+1 < len(m.Layers) {
+			next = m.Layers[i+1].InputNorm
+		}
+		x, normed = dflashConvAddNorm(x, hM, tapsM, layer.MLPConv, next, m.RMSNormEps)
 	}
-	if h == nil {
+	if normed == nil {
 		return nil, nil
 	}
-	hidden = m.Norm.Forward(h, m.RMSNormEps)
-	return hidden, hidden
-}
-
-func (l *Layer) Forward(x, ctxK, ctxV *mlx.Array, c cache.Layer, bb *batch.Batch, positions *mlx.Array, mask nn.AttentionMask, B, L int32, cfg *Config) *mlx.Array {
-	h, kernel := l.AttentionConv.prepare(l.InputNorm.Forward(x, cfg.RMSNormEps))
-	h = l.Attention.Forward(h, ctxK, ctxV, c, bb, positions, mask, B, L, cfg)
-	x = x.Add(l.AttentionConv.finish(h, kernel))
-	h, kernel = l.MLPConv.prepare(l.PostAttnNorm.Forward(x, cfg.RMSNormEps))
-	return x.Add(l.MLPConv.finish(l.MLP.Forward(h), kernel))
+	return normed, normed
 }
 
 // contextKV projects feature rows into the layer's context K/V.
@@ -693,12 +894,16 @@ func (a *Attention) contextKV(hctx *mlx.Array, positions *mlx.Array, cfg *Config
 	dims := hctx.Dims()
 	B, S := int32(dims[0]), int32(dims[1])
 	k, v = a.splitKV(a.KVProj.Forward(hctx), B, S, cfg)
-	k = a.KNorm.Forward(k, cfg.RMSNormEps)
-	k = mlx.Transpose(k, 0, 2, 1, 3)
-	v = mlx.Transpose(v, 0, 2, 1, 3)
-	if !a.NoRoPE {
-		k = mlx.RoPEWithBase(k, int(cfg.HeadDim), cfg.RopeInterleaved, cfg.RopeTheta, 1.0, positions)
+	if out := a.normRope(k, a.KNorm, positions, int(cfg.NumKeyValueHeads), cfg); out != nil {
+		k = out
+	} else {
+		k = a.KNorm.Forward(k, cfg.RMSNormEps)
+		k = mlx.Transpose(k, 0, 2, 1, 3)
+		if !a.NoRoPE {
+			k = mlx.RoPEWithBase(k, int(cfg.HeadDim), cfg.RopeInterleaved, cfg.RopeTheta, 1.0, positions)
+		}
 	}
+	v = mlx.Transpose(v, 0, 2, 1, 3)
 	return k, v
 }
 
@@ -710,19 +915,37 @@ func (a *Attention) splitKV(kv *mlx.Array, B, L int32, cfg *Config) (k, v *mlx.A
 }
 
 func (a *Attention) Forward(x, ctxK, ctxV *mlx.Array, c cache.Layer, bb *batch.Batch, positions *mlx.Array, mask nn.AttentionMask, B, L int32, cfg *Config) *mlx.Array {
+	return a.forward(x, ctxK, ctxV, c, bb, positions, mask, B, L, cfg, nil)
+}
+
+// forward reads the cache and masks the context rows instead of writing them
+// when ah is set.
+func (a *Attention) forward(x, ctxK, ctxV *mlx.Array, c cache.Layer, bb *batch.Batch, positions *mlx.Array, mask nn.AttentionMask, B, L int32, cfg *Config, ah *ahead) *mlx.Array {
 	q := mlx.Reshape(a.QProj.Forward(x), B, L, cfg.NumAttentionHeads, cfg.HeadDim)
 	k, v := a.splitKV(a.KVProj.Forward(x), B, L, cfg)
 
-	q = a.QNorm.Forward(q, cfg.RMSNormEps)
-	k = a.KNorm.Forward(k, cfg.RMSNormEps)
-
-	q = mlx.Transpose(q, 0, 2, 1, 3)
-	k = mlx.Transpose(k, 0, 2, 1, 3)
+	if out := a.normRope(q, a.QNorm, positions, int(cfg.NumAttentionHeads), cfg); out != nil {
+		q = out
+	} else {
+		q = a.QNorm.Forward(q, cfg.RMSNormEps)
+		q = mlx.Transpose(q, 0, 2, 1, 3)
+		if !a.NoRoPE {
+			q = mlx.RoPEWithBase(q, int(cfg.HeadDim), cfg.RopeInterleaved, cfg.RopeTheta, 1.0, positions)
+		}
+	}
+	if out := a.normRope(k, a.KNorm, positions, int(cfg.NumKeyValueHeads), cfg); out != nil {
+		k = out
+	} else {
+		k = a.KNorm.Forward(k, cfg.RMSNormEps)
+		k = mlx.Transpose(k, 0, 2, 1, 3)
+		if !a.NoRoPE {
+			k = mlx.RoPEWithBase(k, int(cfg.HeadDim), cfg.RopeInterleaved, cfg.RopeTheta, 1.0, positions)
+		}
+	}
 	v = mlx.Transpose(v, 0, 2, 1, 3)
 
-	if !a.NoRoPE {
-		q = mlx.RoPEWithBase(q, int(cfg.HeadDim), cfg.RopeInterleaved, cfg.RopeTheta, 1.0, positions)
-		k = mlx.RoPEWithBase(k, int(cfg.HeadDim), cfg.RopeInterleaved, cfg.RopeTheta, 1.0, positions)
+	if ah != nil {
+		return a.OProj.Forward(a.attendAhead(ah, x, q, k, v, ctxK, ctxV, c, bb, mask.IsCausal(), L, cfg))
 	}
 
 	if ctxK != nil {
@@ -744,6 +967,34 @@ func (a *Attention) Forward(x, ctxK, ctxV *mlx.Array, c cache.Layer, bb *batch.B
 		out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, cfg.NumAttentionHeads*cfg.HeadDim)
 	}
 	return a.OProj.Forward(out)
+}
+
+// attendAhead attends the block over the cache's rows, every context row and
+// the block, masked by the device count, and keeps the context rows for
+// CommitContext instead of writing them.
+func (a *Attention) attendAhead(ah *ahead, x, q, k, v, ctxK, ctxV *mlx.Array, c cache.Layer, bb *batch.Batch, causal bool, L int32, cfg *Config) *mlx.Array {
+	window := ah.windows[len(ah.keys)]
+	ah.keys, ah.values = append(ah.keys, ctxK), append(ah.values, ctxV)
+	keys, values := ctxK.Concatenate(2, k), ctxV.Concatenate(2, v)
+	history := 0
+	if hist := c.(cache.Attention).View(bb); hist.K() != nil {
+		history = hist.K().Dim(2)
+		keys, values = hist.K().Concatenate(2, keys), hist.V().Concatenate(2, values)
+	}
+	key := [3]int{window, history, 0}
+	if causal {
+		key[2] = 1
+	}
+	mask := ah.masks[key]
+	if mask == nil {
+		mask = aheadMask(history, ctxK.Dim(2), int(L), window, ah.count, causal, q.DType())
+		ah.masks[key] = mask
+	}
+	out := mlx.Transpose(mlx.FastScaledDotProductAttention(q, keys, values, cfg.Scale, mlx.FastSDPANoWindow, "array", mask), 0, 2, 1, 3)
+	if a.GProj != nil {
+		out = mlx.Mul(out, mlx.ExpandDims(mlx.SoftplusF32(a.GProj.Forward(x)), -1))
+	}
+	return mlx.Reshape(out, 1, L, cfg.NumAttentionHeads*cfg.HeadDim)
 }
 
 func (m *MLP) Forward(x *mlx.Array) *mlx.Array {

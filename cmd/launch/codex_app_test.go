@@ -76,9 +76,7 @@ func stubCodexAppProcessCommands(t *testing.T, commands map[string]string) {
 
 	binDir := t.TempDir()
 	for name, script := range commands {
-		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		linkScript(t, filepath.Join(binDir, name), "#!/bin/sh\n"+script)
 	}
 	// Never fall back to the real osascript or another system command.
 	t.Setenv("PATH", binDir)
@@ -786,8 +784,13 @@ func TestCodexAppManagedAuthLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := info.Mode().Perm(); got != 0o600 {
-			t.Fatalf("auth mode = %o, want 600", got)
+		wantMode := os.FileMode(0o600)
+		if runtime.GOOS == "windows" {
+			// Windows reports the read-only attribute, not Unix permission bits.
+			wantMode = 0o666
+		}
+		if got := info.Mode().Perm(); got != wantMode {
+			t.Fatalf("auth mode = %o, want %o", got, wantMode)
 		}
 
 		if err := restoreCodexAppProfile(); err != nil {
@@ -2466,9 +2469,7 @@ func TestDefaultCodexAppRunDebugModelsUsesScratchWorkingDirectory(t *testing.T) 
 		t.Skip("shell fixture is Unix-only")
 	}
 	executable := filepath.Join(t.TempDir(), "codex-fixture")
-	if err := os.WriteFile(executable, []byte("#!/bin/sh\npwd\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, executable, "#!/bin/sh\npwd\n")
 	scratch := t.TempDir()
 	output, err := defaultCodexAppRunDebugModels(executable, scratch, false)
 	if err != nil {

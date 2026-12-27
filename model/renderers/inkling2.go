@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -34,8 +33,10 @@ func inkling2Audio(data []byte) bool {
 
 func (*inkling2Renderer) Thinking() *model.Thinking {
 	return &model.Thinking{
-		Values:  []any{false, true, "none", "minimal", "low", "medium", "high", "xhigh", "max"},
-		Default: "high",
+		// The template's none and xhigh repeat false and max.
+		Values:   []any{false, "none", "minimal", "low", "medium", "high", "xhigh", "max"},
+		Default:  "high",
+		Disabled: []string{"none"},
 	}
 }
 
@@ -103,8 +104,6 @@ func inkling2Tools(tools []api.Tool) (string, error) {
 	return PythonJSONCompact(specs)
 }
 
-var inkling2ImageMarker = regexp.MustCompile(`\[img-[0-9]+\]`)
-
 // RenderInkling2WithImages records each attachment tag's byte offset in the
 // prompt. Text may contain identical tags, including an entire image frame.
 func RenderInkling2WithImages(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, map[int][]int, error) {
@@ -138,7 +137,7 @@ func (r *inkling2Renderer) writeContent(out *strings.Builder, role string, messa
 	}
 	content = prefix.String() + content
 	previous := 0
-	for _, span := range inkling2ImageMarker.FindAllStringIndex(content, -1) {
+	for _, span := range indexedImageTag.FindAllStringIndex(content, -1) {
 		marker := content[span[0]:span[1]]
 		i, ok := tags[marker]
 		if !ok {
