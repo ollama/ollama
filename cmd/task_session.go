@@ -33,7 +33,7 @@ func addTaskFlags(cmd *cobra.Command) {
 	flags := cmd.Flags()
 	flags.BoolP(experimentalChatFlag, "x", false, "Use experimental chat (see ollama run -x --help)")
 	flags.String("review-model", "", "Choose an Ollama model for Auto review (MODEL or MODEL:cloud)")
-	flags.String("permission-mode", "", "Select the agent's approval mode: ask, auto, or full (allow every action)")
+	flags.String("permission-mode", "", "Select the agent's approval mode: ask (allow ordinary project edits, ask before shell commands), auto, or full (allow every action)")
 	flags.Bool("auto", false, "Enable tools with auto review (default in interactive chat)")
 	flags.Bool("x-auto-verify", false, "Experimentally verify work after five or more tool calls")
 	flags.Bool("yolo", false, "Enable tools and run them without approval")
@@ -596,17 +596,30 @@ type taskApproval struct {
 	next    agent.ApprovalPrompter
 }
 
+func (a taskApproval) refreshReviewer(ctx context.Context) error {
+	t := a.session
+	if t.approvals.Mode() != agent.ApprovalModeAuto || t.override != "" || t.cloud {
+		return nil
+	}
+	t.checkAllocation(ctx)
+	if reporter, ok := a.next.(interface {
+		ReportReviewer(ctx context.Context, reviewer string, window int) error
+	}); ok {
+		return reporter.ReportReviewer(ctx, t.reviewer(), t.window)
+	}
+	return nil
+}
+
+func (a taskApproval) EffectiveMode(ctx context.Context) agent.ApprovalMode {
+	// Reporting only fails when the turn is canceled, which stops the batch.
+	_ = a.refreshReviewer(ctx)
+	return a.session.approvals.EffectiveMode(a.session.reviewer() != "")
+}
+
 func (a taskApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
 	t := a.session
-	if t.approvals.Mode() == agent.ApprovalModeAuto && t.override == "" && !t.cloud {
-		t.checkAllocation(ctx)
-		if reporter, ok := a.next.(interface {
-			ReportReviewer(ctx context.Context, reviewer string, window int) error
-		}); ok {
-			if err := reporter.ReportReviewer(ctx, t.reviewer(), t.window); err != nil {
-				return agent.Approval{}, err
-			}
-		}
+	if err := a.refreshReviewer(ctx); err != nil {
+		return agent.Approval{}, err
 	}
 	p := agent.AutoReviewPrompter{
 		State:    &t.approvals,

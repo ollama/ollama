@@ -6,10 +6,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/api"
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
 	"github.com/ollama/ollama/types/model"
@@ -23,6 +27,105 @@ type taskApprovalPrompt struct {
 func (p *taskApprovalPrompt) PromptApproval(_ context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
 	p.requests = append(p.requests, req)
 	return agent.Approval{Decision: p.decision}, nil
+}
+
+type taskToolBatch []api.ToolCall
+
+func (calls taskToolBatch) Chat(_ context.Context, req *api.ChatRequest, send api.ChatResponseFunc) error {
+	reply := api.Message{Role: "assistant"}
+	if req.Messages[len(req.Messages)-1].Role == "tool" {
+		reply.Content = "done"
+	} else {
+		reply.ToolCalls = calls
+	}
+	return send(api.ChatResponse{Message: reply, Done: true})
+}
+
+func TestTaskAskProjectFiles(t *testing.T) {
+	s := taskSession{dir: t.TempDir(), opts: runOptions{Model: "writer"}, info: &api.ShowResponse{
+		Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools},
+	}}
+	core, opts := s.core()
+	opts.NewMessages = []api.Message{{Role: "user", Content: "update note"}}
+	call := func(name, key, value string) api.ToolCall {
+		c := api.ToolCall{ID: name + " " + value, Function: api.ToolCallFunction{Name: name}}
+		c.Function.Arguments.Set(key, value)
+		return c
+	}
+	write := call("write", "path", "docs/note.txt")
+	write.Function.Arguments.Set("content", "original")
+	edit := call("edit", "path", "docs/note.txt")
+	edit.Function.Arguments.Set("edits", []any{map[string]any{"old_text": "original", "new_text": "edited"}})
+
+	s.setMode("ask")
+	core.Client, core.ApprovalPrompter = taskToolBatch{write, edit}, taskApproval{session: &s}
+	if _, err := core.Run(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(s.dir, "docs/note.txt")); err != nil || string(got) != "edited" {
+		t.Fatalf("project edit = %q, %v", got, err)
+	}
+
+	shell := (&tools.Bash{}).Name()
+	secret := call("write", "path", ".env")
+	search := call(shell, "command", "git grep edited")
+	core.Client = taskToolBatch{write, edit, secret, search}
+	for _, tc := range []struct {
+		mode string
+		want []string
+	}{
+		{"auto", []string{write.ID, edit.ID, secret.ID, search.ID}},
+		{"ask", []string{secret.ID, search.ID}},
+	} {
+		s.setMode(tc.mode)
+		human := &taskApprovalPrompt{decision: agent.Deny}
+		core.ApprovalPrompter = human
+		if result, err := core.Run(t.Context(), opts); err != nil || result.Status != agent.RunStatusDenied {
+			t.Fatalf("%s: expected denied batch, got %v, %v", tc.mode, result, err)
+		}
+		var got []string
+		for _, req := range human.requests {
+			for _, c := range req.Calls {
+				got = append(got, c.ToolCallID)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s prompted for %v, want %v", tc.mode, got, tc.want)
+		}
+	}
+}
+
+func TestTaskAutoProjectEdits(t *testing.T) {
+	const threshold = 128 * 1024
+	for _, tc := range []struct{ allocation, prompts int }{{threshold - 1, 0}, {threshold, 1}} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/ps" {
+				http.Error(w, "reviewer unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			json.NewEncoder(w).Encode(api.ProcessResponse{Models: []api.ProcessModelResponse{{Name: "writer:latest", ContextLength: tc.allocation}}})
+		}))
+		base, _ := url.Parse(server.URL)
+		s := taskSession{client: api.NewClient(base, server.Client()), dir: t.TempDir(), opts: runOptions{Model: "writer"}, info: &api.ShowResponse{
+			Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools},
+		}}
+		s.setMode("auto")
+		core, opts := s.core()
+		opts.NewMessages = []api.Message{{Role: "user", Content: "write a note"}}
+		write := api.ToolCall{ID: "write", Function: api.ToolCallFunction{Name: "write"}}
+		write.Function.Arguments.Set("path", "note.txt")
+		write.Function.Arguments.Set("content", "text")
+		human := &taskApprovalPrompt{decision: agent.ApproveOnce}
+		core.Client, core.ApprovalPrompter = taskToolBatch{write}, taskApproval{session: &s, next: human}
+		_, err := core.Run(t.Context(), opts)
+		server.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(s.dir, "note.txt")); err != nil || len(human.requests) != tc.prompts {
+			t.Errorf("allocation %d: %d prompts, want %d, %v", tc.allocation, len(human.requests), tc.prompts, err)
+		}
+	}
 }
 
 func TestHomeConfirmationRejectsToolGrant(t *testing.T) {

@@ -125,6 +125,9 @@ func reviewerStatus(mode, effective agent.ApprovalMode, reviewer string, usage b
 		text += " · Auto resumes when a reviewer is available"
 	}
 	if usage {
+		if effective == agent.ApprovalModeReview {
+			text += "\nAsk allows ordinary project edits and asks before shell commands."
+		}
 		text += "\n" + reviewerUsage
 	}
 	return text
