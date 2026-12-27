@@ -93,6 +93,20 @@ func TestTaskAskProjectFiles(t *testing.T) {
 			t.Errorf("%s prompted for %v, want %v", tc.mode, got, tc.want)
 		}
 	}
+
+	if err := os.Remove(filepath.Join(s.dir, "docs/note.txt")); err != nil {
+		t.Fatal(err)
+	}
+	core.ApprovalPrompter = taskApproval{session: &s, next: skipApproval{}}
+	if result, err := core.Run(t.Context(), opts); err != nil || result.Status != agent.RunStatusDone {
+		t.Fatalf("one-shot run stopped on a refusal: %+v, %v", result, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(s.dir, "docs/note.txt")); err != nil || string(got) != "edited" {
+		t.Fatalf("a refusal skipped the project edit: %q, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(s.dir, ".env")); !os.IsNotExist(err) {
+		t.Fatalf("one-shot run wrote .env: %v", err)
+	}
 }
 
 func TestTaskAutoProjectEdits(t *testing.T) {
@@ -150,9 +164,9 @@ func TestTaskAutoApprovalFallback(t *testing.T) {
 		reason      string
 	}{
 		{"small allocation asks", threshold - 1, true, ""},
-		{"small allocation denies headless", threshold - 1, false, "No eligible reviewer"},
+		{"small allocation skips one-shot", threshold - 1, false, "cannot approve"},
 		{"review failure asks", threshold, true, "unavailable"},
-		{"review failure denies headless", threshold, false, "unavailable"},
+		{"review failure skips one-shot", threshold, false, "unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +187,7 @@ func TestTaskAutoApprovalFallback(t *testing.T) {
 			base, _ := url.Parse(server.URL)
 			s := taskSession{client: api.NewClient(base, server.Client()), opts: runOptions{Model: "writer"}, allocated: threshold}
 			s.setMode("auto")
-			p := taskApproval{session: &s}
+			p := taskApproval{session: &s, next: skipApproval{}}
 			human := taskApprovalPrompt{decision: agent.ApproveOnce}
 			if tc.interactive {
 				p.next = &human
@@ -181,7 +195,7 @@ func TestTaskAutoApprovalFallback(t *testing.T) {
 			req := agent.ApprovalRequest{Task: "test"}
 			req.AddToolCall("1", "bash", "", map[string]any{"command": "go test"})
 			got, err := p.PromptApproval(t.Context(), req)
-			if err != nil || got.Allowed() != tc.interactive || got.Decision == agent.DenyAndContinue {
+			if err != nil || got.Allowed() != tc.interactive || (got.Decision == agent.DenyCalls) == tc.interactive {
 				t.Fatalf("approval = %+v, error = %v", got, err)
 			}
 			if !tc.interactive {
