@@ -71,6 +71,24 @@ func TestParseRef(t *testing.T) {
 			wantSource: ModelSourceUnspecified,
 		},
 		{
+			name:       "cloud suffix without model",
+			input:      ":cloud",
+			wantErr:    ErrModelRequired,
+			wantSource: ModelSourceUnspecified,
+		},
+		{
+			name:       "local suffix without model",
+			input:      ":local",
+			wantErr:    ErrModelRequired,
+			wantSource: ModelSourceUnspecified,
+		},
+		{
+			name:       "legacy cloud suffix without model",
+			input:      ":-cloud",
+			wantErr:    ErrModelRequired,
+			wantSource: ModelSourceUnspecified,
+		},
+		{
 			name:       "empty input",
 			input:      "   ",
 			wantErr:    ErrModelRequired,

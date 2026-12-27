@@ -34,6 +34,9 @@ func ParseRef(raw string) (ParsedRef, error) {
 	}
 
 	base, source, explicit := parseSourceSuffix(raw)
+	if strings.Trim(base, " \t:/-") == "" {
+		return zero, ErrModelRequired
+	}
 	if explicit {
 		if _, _, nested := parseSourceSuffix(base); nested {
 			return zero, fmt.Errorf("%w: %q", ErrConflictingSourceSuffix, raw)
