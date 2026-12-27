@@ -392,9 +392,7 @@ func (m *transcript) visibleLines(width, available int, now *chatEntry) []string
 		lines, scroll = m.history.lines, m.history.scroll
 	} else {
 		steps, words := m.live.explored, m.live.lines
-		if m.show.output {
-			steps = steps[max(0, len(steps)-2*available):] // More can't fit.
-		}
+		steps = steps[max(0, len(steps)-2*available):] // More can't fit.
 		if last := len(steps) - 1; now == nil && len(words) == 0 && last >= 0 && steps[last].role == "tool" && !m.show.output {
 			steps, now = steps[:last], &steps[last] // It stands apart until the next one, so nothing moves.
 		}

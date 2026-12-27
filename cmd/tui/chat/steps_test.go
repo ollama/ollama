@@ -167,7 +167,7 @@ func TestStepsStayListed(t *testing.T) {
 		t.Errorf("one step = %q", got)
 	}
 	seven := append(many, step("a", agent.ToolStatusDone), step("b", agent.ToolStatusDone), step("c", agent.ToolStatusDone), step("d", agent.ToolStatusDone))
-	if got := rows(false, false, seven...); got != "Read config.ts, ran 2 commands, 1 failed\nRan a\nRan b\nRan c\nRan d" || got != rows(true, false, seven...) {
+	if got := rows(false, false, seven...); got != "Read src/config.ts\nRan ls\nRan make failed\nRan a\nRan b\nRan c\nRan d" || got != rows(true, false, seven...) {
 		t.Errorf("steps in a row = %q", got)
 	}
 	if got := rows(true, false, append(many, step("pwd", agent.ToolStatusRunning))...); got != "Read src/config.ts\nRan ls\nRan make failed\nRunning pwd" {
@@ -235,9 +235,9 @@ func TestWaitingIsAStep(t *testing.T) {
 			see("after it", "Ran go test ./a\nRan go test ./b\n\nThinking.")
 		}
 	}
-	see("many steps", "Ran 2 commands\nRan go test ./c\nRan go test ./d\nRan go test ./e\nRan go test ./f\n\nThinking.")
+	see("many steps", "Ran go test ./a\nRan go test ./b\nRan go test ./c\nRan go test ./d\nRan go test ./e\nRan go test ./f\n\nThinking.")
 	wait(2 * time.Second)
-	see("a long read", "Ran 2 commands\nRan go test ./c\nRan go test ./d\nRan go test ./e\nRan go test ./f\n\nReading 12K tokens...   2s")
+	see("a long read", "Ran go test ./a\nRan go test ./b\nRan go test ./c\nRan go test ./d\nRan go test ./e\nRan go test ./f\n\nReading 12K tokens...   2s")
 	m.transcript.size = m.layout
 	rows := func() int {
 		n := strings.Count(m.View(), "\n")

@@ -1,9 +1,7 @@
 package chat
 
 import (
-	"path"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
@@ -13,15 +11,9 @@ import (
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-// Steps show one by one as they run and stay when they're done, in gray, so the
-// words stand out and nothing moves. When there are many, the first row sums up
-// the earlier ones.
-const (
-	stepsShown    = 5
-	filesNamed    = 3
-	stepTimeAfter = time.Second
-	workTimeAfter = 10 * time.Second
-)
+// Steps show one by one as they run and all stay when they're done, in gray, so
+// the words stand out and nothing moves.
+const stepTimeAfter = time.Second
 
 // folds reports whether a step joins the ones around it. An edit shows its
 // change, and a step the person refused says so.
@@ -93,84 +85,6 @@ func stepText(verb, target string, bright bool) string {
 	return gray.Render(verb + " " + target)
 }
 
-// workLine is a run of steps as one sentence.
-func workLine(steps []chatEntry, width int) string {
-	var read, wrote, skills, others []string
-	commands, searches, pages, failed := 0, 0, 0, 0
-	for _, e := range steps {
-		if e.status == agent.ToolStatusFailed {
-			failed++
-		}
-		target := toolTarget(e.detail, e.args)
-		add := func(to *[]string, name string) {
-			if !slices.Contains(*to, name) {
-				*to = append(*to, name)
-			}
-		}
-		switch {
-		case isShellToolName(e.detail):
-			commands++
-		case e.detail == "read":
-			add(&read, path.Base(strings.ReplaceAll(target, `\`, "/")))
-		case e.detail == "write":
-			add(&wrote, path.Base(strings.ReplaceAll(target, `\`, "/")))
-		case e.detail == "web_search":
-			searches++
-		case e.detail == "web_fetch":
-			pages++
-		case e.detail == "skill":
-			add(&skills, target)
-		default:
-			add(&others, tui.TerminalText(e.detail))
-		}
-	}
-	var parts []string
-	part := func(verb, what string) {
-		if len(parts) == 0 {
-			verb = strings.ToUpper(verb[:1]) + verb[1:]
-		}
-		parts = append(parts, gray.Render(verb+" "+what))
-	}
-	for _, files := range []struct {
-		verb  string
-		names []string
-	}{{"read", read}, {"wrote", wrote}} {
-		names := strings.Join(files.names, ", ")
-		if n := len(files.names); n > filesNamed || lipgloss.Width(names) > width/2 {
-			names = countOf(n, "file")
-		}
-		if names != "" {
-			part(files.verb, names)
-		}
-	}
-	if commands > 0 {
-		part("ran", countOf(commands, "command"))
-	}
-	if searches == 1 {
-		part("searched", "the web")
-	} else if searches > 1 {
-		part("searched", "the web "+formatInteger(searches)+" times")
-	}
-	if pages > 0 {
-		part("opened", countOf(pages, "page"))
-	}
-	if len(skills) > 0 {
-		part("loaded", strings.Join(skills, ", "))
-	}
-	if len(others) > 0 {
-		part("used", strings.Join(others, ", "))
-	}
-	line := strings.Join(parts, gray.Render(", "))
-	if failed > 0 {
-		line += gray.Render(", ") + bad.Render(formatInteger(failed)+" failed")
-	}
-	first, last := steps[0], steps[len(steps)-1]
-	if took := last.started.Add(last.took).Sub(first.started); !first.started.IsZero() && took >= workTimeAfter {
-		line += gray.Render("   " + tookText(took))
-	}
-	return ansi.Truncate(line, width, "…")
-}
-
 // groupRows draws steps in a row, with the thinking between them if it's shown.
 func groupRows(steps []chatEntry, width int, show showing, live bool) []string {
 	var rows []string
@@ -191,10 +105,6 @@ func groupRows(steps []chatEntry, width int, show showing, live bool) []string {
 		case len(group) == 1 && !live:
 			lines = stepRows(group[0], width, false)
 		default:
-			if len(group) > stepsShown {
-				earlier := len(group) - stepsShown + 1
-				lines, group = append(lines, workLine(group[:earlier], width)), group[earlier:]
-			}
 			for _, step := range group {
 				lines = append(lines, stepLine(step, width, live))
 			}
