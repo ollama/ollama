@@ -207,16 +207,32 @@ func TestProjectSkillTrust(t *testing.T) {
 	}
 }
 
-func TestHomeConfirmationRejectsToolGrant(t *testing.T) {
-	s := taskSession{
-		info:        &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}},
-		dir:         t.TempDir(),
-		homePending: true,
+func TestHomeTrust(t *testing.T) {
+	session := func() *taskSession {
+		return &taskSession{
+			info:        &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}},
+			dir:         t.TempDir(),
+			homePending: true,
+		}
 	}
-	human := taskApprovalPrompt{decision: agent.ApproveScopes{"read one file"}}
-	err := s.run(t.Context(), chatui.Input{Text: "check the project"}, nil, &human, "")
-	if err == nil || err.Error() != "home folder access declined" || !s.homePending || len(human.requests) != 1 {
-		t.Fatalf("home pending = %v, prompts = %d, error = %v", s.homePending, len(human.requests), err)
+	s, human := session(), &taskApprovalPrompt{}
+	reply, err := s.execute(t.Context(), chatui.Input{Text: "check the project"}, nil, human)
+	if _, exits := reply.Action.(chatui.Exit); err != nil || !exits || !s.homePending || human.trustPrompts != 1 {
+		t.Fatalf("declined: action %T, home pending %v, prompts %d, %v", reply.Action, s.homePending, human.trustPrompts, err)
+	}
+	if err := session().loadSkills(t.Context(), nil); err == nil {
+		t.Fatal("used tools at home with nobody to ask")
+	}
+	human.trust = true
+	s = session()
+	for range 2 {
+		s.skills = nil
+		if err := s.loadSkills(t.Context(), human); err != nil || s.homePending {
+			t.Fatalf("trusted: home pending %v, %v", s.homePending, err)
+		}
+	}
+	if human.trustPrompts != 2 {
+		t.Fatalf("trust prompts = %d, want 2", human.trustPrompts)
 	}
 }
 
