@@ -518,6 +518,23 @@ func TestEditUnifiedDiff(t *testing.T) {
 	}
 }
 
+func TestEditUnifiedDiffFinalNewline(t *testing.T) {
+	const header = "--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n"
+	const marker = "\\ No newline at end of file\n"
+	for _, tt := range []struct {
+		before, after, want string
+	}{
+		{"one", "one\n", header + "-one\n" + marker + "+one\n"},
+		{"one\n", "one", header + "-one\n+one\n" + marker},
+		{"one", "two", header + "-one\n" + marker + "+two\n" + marker},
+		{"one", "one", ""},
+	} {
+		if got := editUnifiedDiff("x.txt", tt.before, tt.after); got != tt.want {
+			t.Errorf("diff from %q to %q = %q, want %q", tt.before, tt.after, got, tt.want)
+		}
+	}
+}
+
 func TestEditRejectsEscapingPath(t *testing.T) {
 	dir := t.TempDir()
 	_, err := (&Edit{}).Execute(context.Background(), agent.ToolContext{WorkingDir: dir}, map[string]any{
