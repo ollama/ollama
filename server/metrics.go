@@ -82,10 +82,10 @@ func cachedTokens(m api.Metrics) int {
 	return *m.PromptEvalCachedCount
 }
 
-// measureModel records a complete response under the name the client used for
-// the model. Embeddings have no reason.
-func (s *Server) measureModel(model, reason string, m api.Metrics) {
-	s.metrics.AddModelUsage(model, reason, metrics.ModelUsage{
+// measureModel records a complete response under the full name of the model, so
+// that it doesn't depend on how clients write it. Embeddings have no reason.
+func (s *Server) measureModel(model *Model, reason string, m api.Metrics) {
+	s.metrics.AddModelUsage(model.ShortName, reason, metrics.ModelUsage{
 		PromptTokens:     m.PromptEvalCount,
 		CachedTokens:     cachedTokens(m),
 		CompletionTokens: m.EvalCount,

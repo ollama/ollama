@@ -34,7 +34,7 @@ scrape_configs:
 | `ollama_memory_bytes` | gauge | Memory used by loaded models by `device`: `gpu` or `cpu` |
 | `ollama_build_info` | gauge | Start time of the server in Unix seconds, by `version` |
 
-These have a `model` label, with the name used in the request, and a `reason` label, which is `stop` or `length`, or empty for embeddings:
+These have a `model` label, with the full name that `ollama ps` shows, such as `qwen3:latest`, even if requests leave out the tag. They also have a `reason` label, which is `stop` or `length`, or empty for embeddings:
 
 | Metric | Type | Description |
 | :- | :- | :- |
@@ -46,7 +46,7 @@ These have a `model` label, with the name used in the request, and a `reason` la
 | `ollama_load_duration_seconds_total` | counter | Time requests spent waiting for the model to load |
 | `ollama_total_duration_seconds_total` | counter | Total time of complete responses |
 
-`ollama_model_memory_bytes` is a gauge with the memory used by each loaded model, by `model` and `device`. Its `model` is the full name that `ollama ps` shows, such as `qwen3:latest`, even if requests leave out the tag. It goes away when the model is unloaded.
+`ollama_model_memory_bytes` is a gauge with the memory used by each loaded model, by `model` and `device`. It goes away when the model is unloaded.
 
 `http_requests_total` counts requests to every endpoint, including those for cloud models. Its labels are `action`, `status` (such as `Not Found`) and `status_code`. The `action` is the last part of the path, such as `chat` or `pull`. Every request is also counted under the action `all`, so select one or the other.
 
