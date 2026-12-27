@@ -1477,8 +1477,44 @@ func TestFromResponsesRequest_FunctionCallOutput(t *testing.T) {
 	if toolMsg.ToolCallID != "call_abc123" {
 		t.Errorf("expected ToolCallID 'call_abc123', got %q", toolMsg.ToolCallID)
 	}
-	if toolMsg.ToolName != "" {
-		t.Errorf("paired output name %q would override the original call's name", toolMsg.ToolName)
+	if toolMsg.ToolName != "get_weather" {
+		t.Errorf("paired output name = %q, want the original call's name %q", toolMsg.ToolName, "get_weather")
+	}
+}
+
+func TestFromResponsesRequest_FunctionCallOutputToolName(t *testing.T) {
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(`{"model":"test-model","input":[
+		{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{}"},
+		{"type":"function_call","call_id":"call_2","namespace":"clock","name":"get_time","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_2","output":"noon"},
+		{"type":"function_call_output","call_id":"call_1","output":"sunny"},
+		{"type":"function_call","call_id":"call_1","name":"get_news","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_1","output":"no news"},
+		{"type":"function_call_output","call_id":"call_3","output":"no matching call"}
+	]}`), &req); err != nil {
+		t.Fatal(err)
+	}
+
+	chatReq, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := make(map[string]string)
+	for _, msg := range chatReq.Messages {
+		if msg.Role == "tool" {
+			got[msg.Content] = msg.ToolName
+		}
+	}
+	want := map[string]string{
+		"noon":             "clock.get_time",
+		"sunny":            "get_weather",
+		"no news":          "get_news",
+		"no matching call": "",
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("tool result names (-want +got):\n%s", diff)
 	}
 }
 
