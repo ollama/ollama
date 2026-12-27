@@ -32,7 +32,8 @@ const (
 	gemma4StringDelimiter  = `<|"|>`
 )
 
-var gemma4QuotedStringRe = regexp.MustCompile(`(?s)<\|"\|>(.*?)<\|"\|>`)
+// A letter right after the tag starts a call. Otherwise the tag is just text.
+var gemma4ToolCallStartRe = regexp.MustCompile(`<\|tool_call>[A-Za-z_]`)
 
 type Gemma4Parser struct {
 	state                 Gemma4ParserState
@@ -195,10 +196,15 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 	switch p.state {
 	case Gemma4CollectingContent:
-		// Check for thinking open tag
-		if idx := strings.Index(bufStr, gemma4ThinkingOpenTag); idx != -1 {
-			contentBefore := bufStr[:idx]
-			remaining := bufStr[idx+len(gemma4ThinkingOpenTag):]
+		// A channel marker inside a tool argument belongs to the call.
+		callAt := -1
+		if start := gemma4ToolCallStartRe.FindStringIndex(bufStr); start != nil {
+			callAt = start[0]
+		}
+		thoughtAt := strings.Index(bufStr, gemma4ThinkingOpenTag)
+		if thoughtAt >= 0 && (callAt < 0 || thoughtAt < callAt) {
+			contentBefore := bufStr[:thoughtAt]
+			remaining := bufStr[thoughtAt+len(gemma4ThinkingOpenTag):]
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
@@ -211,10 +217,9 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			return events, true
 		}
 
-		// Check for tool call open tag
-		if idx := strings.Index(bufStr, gemma4ToolCallOpenTag); idx != -1 {
-			contentBefore := bufStr[:idx]
-			remaining := bufStr[idx+len(gemma4ToolCallOpenTag):]
+		if callAt >= 0 {
+			contentBefore := bufStr[:callAt]
+			remaining := bufStr[callAt+len(gemma4ToolCallOpenTag):]
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
@@ -324,7 +329,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		return events, false
 
 	case Gemma4CollectingToolCall:
-		if idx := strings.Index(bufStr, gemma4ToolCallCloseTag); idx != -1 {
+		if idx := gemma4ToolCallEnd(bufStr, done); idx != -1 {
 			toolCallContent := bufStr[:idx]
 			remaining := bufStr[idx+len(gemma4ToolCallCloseTag):]
 			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
@@ -398,6 +403,35 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	return events, false
 }
 
+// gemma4ToolCallEnd returns the start of the call's closing tag, or -1 if it
+// isn't there yet. A tag inside a string is part of the string, unless the reply
+// is done and the string was never closed.
+func gemma4ToolCallEnd(s string, done bool) int {
+	// Most chunks have no closer yet. Only scan strings once we see one.
+	closeAt := strings.Index(s, gemma4ToolCallCloseTag)
+	for i := 0; i < closeAt; {
+		if s[i] != '"' && !strings.HasPrefix(s[i:], gemma4StringDelimiter) {
+			i++
+			continue
+		}
+		i = gemma4StringEnd(s, i)
+		if i < 0 {
+			if done {
+				return closeAt
+			}
+			return -1
+		}
+		if i > closeAt {
+			next := strings.Index(s[i:], gemma4ToolCallCloseTag)
+			if next < 0 {
+				return -1
+			}
+			closeAt = i + next
+		}
+	}
+	return closeAt
+}
+
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:
 // call:NAME{key:value,key:value}
 func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error) {
@@ -438,34 +472,19 @@ func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error)
 
 // gemma4ArgsToJSON converts Gemma 4's custom argument format to valid JSON.
 func gemma4ArgsToJSON(s string) string {
-	var quotedStrings []string
-	text := gemma4QuotedStringRe.ReplaceAllStringFunc(s, func(match string) string {
-		submatches := gemma4QuotedStringRe.FindStringSubmatch(match)
-		quotedStrings = append(quotedStrings, submatches[1])
-		return "\x00" + string(rune(len(quotedStrings)-1)) + "\x00"
-	})
-
-	text = quoteGemma4BareKeys(text)
-
-	for i, value := range quotedStrings {
-		escaped, _ := json.Marshal(value)
-		text = strings.ReplaceAll(text, "\x00"+string(rune(i))+"\x00", string(escaped))
-	}
-
-	return text
-}
-
-func quoteGemma4BareKeys(s string) string {
 	var sb strings.Builder
 	sb.Grow(len(s) + 16)
 
 	for i := 0; i < len(s); {
-		if s[i] == '"' {
-			if end := gemma4JSONQuotedStringEnd(s, i); end != -1 {
+		if end := gemma4StringEnd(s, i); end != -1 {
+			if s[i] == '"' {
 				sb.WriteString(s[i:end])
-				i = end
-				continue
+			} else {
+				quoted, _ := json.Marshal(s[i+len(gemma4StringDelimiter) : end-len(gemma4StringDelimiter)])
+				sb.Write(quoted)
 			}
+			i = end
+			continue
 		}
 
 		if s[i] != '{' && s[i] != ',' {
@@ -496,15 +515,20 @@ func quoteGemma4BareKeys(s string) string {
 }
 
 func gemma4BareKeyEnd(s string, start int) int {
-	i := start
-	for i < len(s) {
+	end := start
+	for i := start; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+		if r == ' ' && i > start {
+			i += size
+			continue
+		}
+		if r <= ' ' || strings.ContainsRune(",:{}<>[]\"\\", r) {
 			break
 		}
 		i += size
+		end = i
 	}
-	return i
+	return end
 }
 
 // repairGemma4ToolCallArgs is a best-effort repair after strict parsing fails.
@@ -813,14 +837,7 @@ func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) 
 		}
 
 		keyStart := gemma4SkipSpace(s, i+1)
-		keyEnd := keyStart
-		for keyEnd < len(s) {
-			r, size := utf8.DecodeRuneInString(s[keyEnd:])
-			if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
-				break
-			}
-			keyEnd += size
-		}
+		keyEnd := gemma4BareKeyEnd(s, keyStart)
 		if keyEnd == keyStart {
 			continue
 		}
