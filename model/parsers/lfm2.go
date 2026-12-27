@@ -904,50 +904,34 @@ func parsePythonLiteral(token string) (any, error) {
 	return token, nil
 }
 
+// pythonLiteralToJSON converts a Python literal (lists, dicts and the strings
+// inside them) into JSON so parsePythonLiteral can decode it. Each quoted
+// string is read with parsePythonArgValue, which decodes Python escapes such
+// as \' and \n, and re-encoded as a JSON string, because escapes like \' are
+// not valid inside a JSON string. Identifiers outside strings are mapped to
+// their JSON equivalents.
 func pythonLiteralToJSON(s string) (string, error) {
 	var out strings.Builder
 	out.Grow(len(s) + len(s)/8)
 
-	inString := false
-	var quote byte
-	escaped := false
-
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
 
-		if inString {
-			if escaped {
-				out.WriteByte(ch)
-				escaped = false
-				continue
-			}
-
-			if ch == '\\' {
-				out.WriteByte(ch)
-				escaped = true
-				continue
-			}
-
-			if ch == quote {
-				out.WriteByte('"')
-				inString = false
-				continue
-			}
-
-			if quote == '\'' && ch == '"' {
-				out.WriteString(`\"`)
-				continue
-			}
-
-			out.WriteByte(ch)
-			continue
-		}
-
 		if ch == '\'' || ch == '"' {
-			inString = true
-			quote = ch
-			escaped = false
-			out.WriteByte('"')
+			value, next, err := parsePythonArgValue(s, i)
+			if err != nil {
+				return "", err
+			}
+			str, ok := value.(string)
+			if !ok {
+				return "", errors.New("expected string literal")
+			}
+			encoded, err := json.Marshal(str)
+			if err != nil {
+				return "", err
+			}
+			out.Write(encoded)
+			i = next - 1
 			continue
 		}
 
@@ -975,10 +959,6 @@ func pythonLiteralToJSON(s string) (string, error) {
 		}
 
 		out.WriteByte(ch)
-	}
-
-	if inString {
-		return "", errors.New("unterminated string")
 	}
 
 	return out.String(), nil
