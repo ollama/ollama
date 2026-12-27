@@ -723,6 +723,8 @@ func NewCreateRequest(name string, opts runOptions) *api.CreateRequest {
 
 	if opts.System != "" {
 		req.System = opts.System
+	} else if parentModel != "" && opts.LoadedSystem != "" {
+		req.System = opts.LoadedSystem
 	}
 
 	if len(opts.Options) > 0 {

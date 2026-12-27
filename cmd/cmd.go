@@ -1910,6 +1910,7 @@ type runOptions struct {
 	Model            string
 	Runner           string
 	ParentModel      string
+	LoadedSystem     string
 	LoadedMessages   []api.Message
 	Prompt           string
 	Messages         []api.Message
@@ -1966,6 +1967,7 @@ func (r runOptions) Copy() runOptions {
 		Model:            r.Model,
 		Runner:           r.Runner,
 		ParentModel:      r.ParentModel,
+		LoadedSystem:     r.LoadedSystem,
 		LoadedMessages:   loadedMessages,
 		Prompt:           r.Prompt,
 		Messages:         messages,
@@ -1988,6 +1990,7 @@ func (r runOptions) Copy() runOptions {
 
 func applyShowResponseToRunOptions(opts *runOptions, info *api.ShowResponse) {
 	opts.ParentModel = info.Details.ParentModel
+	opts.LoadedSystem = info.System
 	opts.LoadedMessages = slices.Clone(info.Messages)
 	opts.ThinkingControls = nil
 	if info.Thinking.Valid() {
