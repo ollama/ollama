@@ -50,6 +50,16 @@ func (r registryChallenge) URL() (*url.URL, error) {
 	return redirectURL, nil
 }
 
+func isAllowedRealmHost(realmURL *url.URL, originalHost string) bool {
+	if realmURL.Host == originalHost {
+		return true
+	}
+	// hf.co is Hugging Face's short alias; auth challenges redirect to huggingface.co.
+	return realmURL.Scheme == "https" &&
+		strings.EqualFold(originalHost, "hf.co") &&
+		strings.EqualFold(realmURL.Host, "huggingface.co")
+}
+
 func getAuthorizationToken(ctx context.Context, challenge registryChallenge, originalHost string) (string, error) {
 	redirectURL, err := challenge.URL()
 	if err != nil {
@@ -57,7 +67,7 @@ func getAuthorizationToken(ctx context.Context, challenge registryChallenge, ori
 	}
 
 	// Validate that the realm host matches the original request host to prevent sending tokens cross-origin.
-	if redirectURL.Host != originalHost {
+	if !isAllowedRealmHost(redirectURL, originalHost) {
 		return "", fmt.Errorf("realm host %q does not match original host %q", redirectURL.Host, originalHost)
 	}
 
