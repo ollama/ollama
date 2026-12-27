@@ -53,10 +53,16 @@ func NormalizePath(fp string) string {
 // extensions. Hoisted to package scope so the per-keystroke slash-completion
 // path (chat.slashInputIsMultimodalFile -> ExtractNames) doesn't recompile it
 // on every call.
-var fileExtractRe = regexp.MustCompile(`(?:file://\S+?\.(?i:jpg|jpeg|png|webp|wav)\b)|(?:(?:[a-zA-Z]:)?(?:\./|\.\\|/|\\)[\S\\ ]+?\.(?i:jpg|jpeg|png|webp|wav)\b)`)
+// Require a boundary before the prefix so inline slashes like "and/or" do not swallow a later path.
+var fileExtractRe = regexp.MustCompile(`(?:^|[\s"'(\[{=,;])((?:file://\S+?\.(?i:jpg|jpeg|png|webp|wav)\b)|(?:(?:[a-zA-Z]:)?(?:\./|\.\\|/|\\)[\S\\ ]+?\.(?i:jpg|jpeg|png|webp|wav)\b))`)
 
 func ExtractNames(input string) []string {
-	return fileExtractRe.FindAllString(input, -1)
+	matches := fileExtractRe.FindAllStringSubmatch(input, -1)
+	paths := make([]string, 0, len(matches))
+	for _, match := range matches {
+		paths = append(paths, match[1])
+	}
+	return paths
 }
 
 func Extract(input string) (string, []api.ImageData, error) {
