@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -102,6 +103,10 @@ func (s *Server) audioTextHandler(c *gin.Context, task renderers.AudioTask) {
 
 	out := audioTextWriter{c: c, req: form.request, format: form.responseFormat, stream: form.stream}
 	for i, clip := range clips {
+		if clip.silent() {
+			out.elapsed += clip.duration
+			continue
+		}
 		req := form.request
 		req.Audio = clip.wav()
 		prompt, err := prompter.AudioPrompt(req)
@@ -232,6 +237,11 @@ type audioClip struct {
 	duration time.Duration
 }
 
+// Unsplit uploads have no decoded samples.
+func (c audioClip) silent() bool {
+	return c.samples != nil && !slices.ContainsFunc(c.samples, func(v float32) bool { return audio.PCM16(v) != 0 })
+}
+
 func (c audioClip) wav() []byte {
 	if c.data != nil {
 		return c.data
@@ -255,10 +265,50 @@ func splitAudio(data []byte, limit time.Duration) ([]audioClip, error) {
 		return []audioClip{{data: data, duration: duration(len(samples))}}, nil
 	}
 	var clips []audioClip
-	for _, piece := range audio.Split(samples, rate, int(limit/time.Second)) {
+	for _, piece := range splitTranscriptionSamples(samples, rate, max(1, int(limit/time.Second))) {
 		clips = append(clips, audioClip{samples: piece, rate: rate, duration: duration(len(piece))})
 	}
 	return clips, nil
+}
+
+// Split at long pauses so the model is less likely to skip repeated speech.
+func splitTranscriptionSamples(samples []float32, rate, seconds int) [][]float32 {
+	limit := rate * seconds
+	var pieces [][]float32
+	start, speechStart := 0, 0
+	appendSpan := func(speechEnd, end int) {
+		if end-start <= limit {
+			pieces = append(pieces, samples[start:end])
+			return
+		}
+
+		// Avoid cutting through speech just to fit the surrounding silence.
+		if start < speechStart {
+			pieces = append(pieces, samples[start:speechStart])
+		}
+		pieces = append(pieces, audio.Split(samples[speechStart:speechEnd], rate, seconds)...)
+		if speechEnd < end {
+			pieces = append(pieces, samples[speechEnd:end])
+		}
+	}
+
+	// A full clip of silence already forces a cut.
+	minPause := max(1, limit/2)
+	pause := 0
+	for i, v := range samples {
+		if v == 0 {
+			pause++
+			continue
+		}
+		if i > pause && pause >= minPause && pause < limit {
+			cut := i - pause/2
+			appendSpan(i-pause, cut)
+			start, speechStart = cut, i
+		}
+		pause = 0
+	}
+	appendSpan(len(samples), len(samples))
+	return pieces
 }
 
 // maxAudioTextTokens bounds a generation over d of audio. Speech runs a few
@@ -391,6 +441,12 @@ func (s *Server) chat(ctx context.Context, req api.ChatRequest, fn func(api.Chat
 	}
 	c.Request.Header.Set("Content-Type", "application/json")
 	s.ChatHandler(c)
+	if err := c.GetError(chatErrorKey); err != nil {
+		return err
+	}
+	if err := c.GetError(cloudProxyCopyErrorKey); err != nil {
+		return err
+	}
 	return w.result()
 }
 

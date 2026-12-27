@@ -2,6 +2,7 @@ package inkling2
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -165,7 +166,7 @@ func controllerGraph(input, message, down, gates *mlx.Array, inputs, i int) (com
 func TestFusedLoopControllers(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
-		if loopControllerDownConfig(mlx.KernelArchitecture()) == 0 {
+		if c, _ := loopControllerDownConfig(mlx.KernelArchitecture(), 1); c == 0 {
 			t.Skip("the controller down kernel does not run on this device")
 		}
 		const width, rank, count = 2304, 64, 3
@@ -219,12 +220,52 @@ func TestFusedLoopControllers(t *testing.T) {
 	})
 }
 
+// Each row of a controller launch matches its one-row launch bit for bit,
+// whether the launch spreads its rows (see spreadControllers; 13 rows end in
+// a partial tile) or groups them.
+func TestLoopControllerRowsMatchAlone(t *testing.T) {
+	withMLXThread(t, func(t *mlxtest.T) {
+		requireMetal(t)
+		const width, rank, count = 2304, 64, 3
+		down := patternArray(mlx.DTypeBFloat16, []int{count, rank, 2 * width}, 0, 0.002, 7, 211)
+		gates := patternArray(mlx.DTypeFloat32, []int{count, rank, 2 * width}, 0, 0.003, 11, 223)
+		norms := patternArray(mlx.DTypeFloat32, []int{count, width}, 1, 0.01, 17, 61)
+		rng := rand.New(rand.NewPCG(3, 5))
+		for _, rows := range []int{13, 37} {
+			input := draftTestValues(rng, 0.05, rows, 1, width).AsType(mlx.DTypeFloat32)
+			message := draftTestValues(rng, 0.04, rows, 4, width).AsType(mlx.DTypeFloat32)
+			compressed := draftTestValues(rng, 0.2, count, rows, rank).AsType(mlx.DTypeFloat32)
+			plain := loopControllerGate(input, 1, message, 1, compressed, gates)
+			scaled, squares := loopControllerGateNorm(input, 1, message, 1, compressed, gates, norms)
+			if plain == nil || scaled == nil {
+				t.Fatal("gate kernel did not run")
+			}
+			// The down kernel does not run on every device.
+			all := loopControllerDown(input, 1, message, 0, count, down, 1e-6)
+			for r := range rows {
+				row := mlx.Slice(r, r+1)
+				in := input.Slice(row, mlx.Slice(), mlx.Slice())
+				msg := message.Slice(row, mlx.Slice(), mlx.Slice())
+				c := compressed.Slice(mlx.Slice(), row, mlx.Slice())
+				label := fmt.Sprintf("rows %d row %d", rows, r)
+				requireIdentical(t, label+" gate", plain.Slice(mlx.Slice(), row, mlx.Slice()), loopControllerGate(in, 1, msg, 1, c, gates))
+				wantScaled, wantSquares := loopControllerGateNorm(in, 1, msg, 1, c, gates, norms)
+				requireIdentical(t, label+" scaled gate", scaled.Slice(mlx.Slice(), row, mlx.Slice()), wantScaled)
+				requireIdentical(t, label+" squares", squares.Slice(mlx.Slice(), row, mlx.Slice()), wantSquares)
+				if all != nil {
+					requireIdentical(t, label+" down", all.Slice(mlx.Slice(), row, mlx.Slice()), loopControllerDown(in, 1, msg, 0, count, down, 1e-6))
+				}
+			}
+		}
+	})
+}
+
 // The residual mixer returns its queries as a transposed view; the controllers
 // read such views in place and match their contiguous copies bit for bit.
 func TestFusedLoopControllersReadViews(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
-		if loopControllerDownConfig(mlx.KernelArchitecture()) == 0 {
+		if c, _ := loopControllerDownConfig(mlx.KernelArchitecture(), 1); c == 0 {
 			t.Skip("the controller down kernel does not run on this device")
 		}
 		const width, rank = 2304, 64
@@ -280,7 +321,7 @@ func TestFusedLoopControllersReadViews(t *testing.T) {
 func TestFusedLoopControllersReadAnyLayout(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
-		if loopControllerDownConfig(mlx.KernelArchitecture()) == 0 {
+		if c, _ := loopControllerDownConfig(mlx.KernelArchitecture(), 1); c == 0 {
 			t.Skip("the controller down kernel does not run on this device")
 		}
 		const width, rank, rows, count = 2304, 64, 6, 2

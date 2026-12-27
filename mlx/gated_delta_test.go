@@ -332,3 +332,23 @@ func testGatedDeltaRaggedRows(t *mlxthreadtest.T) {
 		t.Fatal(err)
 	}
 }
+
+// The recurrence kernel launches up to four value rows per threadgroup with
+// no tail guard, so other value widths must take the graph path.
+func TestGatedDeltaRecurrenceValueWidths(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		const B, T, H, Dk = 1, 2, 2, 32
+		for _, c := range []struct {
+			dv int
+			ok bool
+		}{{3, true}, {4, true}, {6, false}, {10, false}, {64, true}} {
+			q := Zeros(DTypeBFloat16, B, T, H, Dk)
+			v := Zeros(DTypeBFloat16, B, T, H, c.dv)
+			g := Zeros(DTypeBFloat16, B, T, H)
+			state := Zeros(DTypeFloat32, B, H, c.dv, Dk)
+			if _, ok := resolveGatedDeltaRecurrenceDims(q, q, v, g, g, state); ok != c.ok {
+				t.Errorf("Dv=%d: kernel path %v, want %v", c.dv, ok, c.ok)
+			}
+		}
+	})
+}

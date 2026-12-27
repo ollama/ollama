@@ -235,6 +235,34 @@ func TestSeededSamplingIsReproducible(t *testing.T) {
 	})
 }
 
+// Draws given back with SetRandomPosition are drawn again the same way.
+func TestSeededDrawsGivenBack(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		s := New(128)
+		defer s.Free()
+		s.Add(0, Options{Temperature: 1, TopK: 4, Seed: 1234, UseSeed: true}, nil)
+		logits := slotLogits([]float32{0, 0, 0, 0})
+		draw := func(n int) []int32 {
+			out := make([]int32, n)
+			for i := range out {
+				token := s.Sample([]int{0}, logits).Token
+				mlx.Eval(token)
+				out[i] = token.Int()
+			}
+			return out
+		}
+		from := s.RandomPosition(0)
+		first := draw(16)
+		if s.RandomPosition(0) != from+16 {
+			t.Fatalf("position %d after 16 draws from %d", s.RandomPosition(0), from)
+		}
+		s.SetRandomPosition(0, from)
+		if again := draw(16); !slices.Equal(first, again) {
+			t.Fatalf("draws given back changed:\n%v\n%v", first, again)
+		}
+	})
+}
+
 func TestSeededBatchSamplingPreservesSlotStreams(t *testing.T) {
 	for _, history := range []bool{false, true} {
 		mlxtest.RunSubtest(t, map[bool]string{false: "without-history", true: "with-history"}[history], func(t *mlxtest.T) {

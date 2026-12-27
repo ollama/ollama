@@ -67,7 +67,11 @@ func draftKeeps(cands []*draftCandidates) []int {
 				keeps[i] = c.tokens.Dim(1)
 				continue
 			}
-			chosen = append(chosen, chosenProbsGraph(c))
+			if c.chosen != nil {
+				chosen = append(chosen, c.chosen)
+			} else {
+				chosen = append(chosen, chosenProbsGraph(c))
+			}
 			owners = append(owners, i)
 		}
 		mlx.Eval(chosen...)

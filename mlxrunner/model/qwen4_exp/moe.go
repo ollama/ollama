@@ -24,7 +24,7 @@ type denseMLP struct {
 }
 
 func (m *denseMLP) Forward(x *mlx.Array) *mlx.Array {
-	return m.DownProj.Forward(mlx.SwiGLU(m.GateProj.Forward(x), m.UpProj.Forward(x)))
+	return mxfp8Project(m.DownProj, mlx.SwiGLU(mxfp8Project(m.GateProj, x), mxfp8Project(m.UpProj, x)))
 }
 
 // expertProjection keeps a packed expert bank and its quantization companions
@@ -39,12 +39,42 @@ type expertProjection struct {
 	Mode        string
 }
 
+// MLX's Metal GatherQMM runs its sorted kernel only for at least
+// sortedKernelMinRoutes routes averaging sortedKernelRoutes an expert
+// (GatherQMM::eval_gpu in mlx/backend/metal/quantized.cpp).
+// TestSortedKernelThreshold fails when MLX moves them.
+const (
+	sortedKernelMinRoutes = 16
+	sortedKernelRoutes    = 4
+)
+
+func sortedKernelThreshold(experts int) int {
+	return max(sortedKernelMinRoutes, sortedKernelRoutes*experts)
+}
+
 func (p *expertProjection) Forward(x, indices *mlx.Array, sorted bool) *mlx.Array {
-	if p.Scales != nil {
-		return mlx.GatherQMM(x, p.Weight, p.Scales, p.Biases,
-			nil, indices, true, p.GroupSize, p.Bits, p.Mode, p.GlobalScale, sorted)
+	if p.Scales == nil {
+		return mlx.GatherMM(x, p.Weight, nil, indices, sorted)
 	}
-	return mlx.GatherMM(x, p.Weight, nil, indices, sorted)
+	// A sorted batch under Metal's threshold runs the slower per-route
+	// kernel. Repeating the last expert keeps the order and lifts the batch
+	// over the threshold; the padded products are dropped. Batches under
+	// half the threshold, and CUDA, are unmeasured and left alone.
+	routes, pad := indices.Dim(0), 0
+	if threshold := sortedKernelThreshold(p.Weight.Dim(0)); sorted && 2*routes >= threshold && mlx.MetalIsAvailable() {
+		pad = max(threshold-routes, 0)
+	}
+	if pad > 0 {
+		x = mlx.PadConstant(x, []int{0}, []int{0}, []int{pad})
+		// "edge" repeats the last row; the pad value is unused.
+		indices = mlx.Pad(indices, []int{0}, []int{0}, []int{pad}, mlx.NewScalarArray(0), "edge")
+	}
+	out := mlx.GatherQMM(x, p.Weight, p.Scales, p.Biases,
+		nil, indices, true, p.GroupSize, p.Bits, p.Mode, p.GlobalScale, sorted)
+	if pad > 0 {
+		out = out.Slice(mlx.Slice(0, routes), mlx.Slice(), mlx.Slice(), mlx.Slice())
+	}
+	return out
 }
 
 func (m *Model) loadExpertProjection(tensors map[string]*mlx.Array, base string) (*expertProjection, error) {
@@ -122,6 +152,20 @@ func loadExpertGlobalScale(tensors map[string]*mlx.Array, base string, experts i
 	return model.PrepareGatherQMMGlobalScale(scale, experts), nil
 }
 
+// sharedExpert computes the shared expert's down projection and its gate
+// logit on the caller's shape (here [B, L, hidden] and [B, L, 1]) for a short
+// forward: the fused gate/up/SwiGLU launch with the gate folded in when the
+// weights allow it, the stock dense MLP otherwise.
+func (m *sparseMoE) sharedExpert(x *mlx.Array) (shared, sharedGate *mlx.Array) {
+	if mid, logit := mxfp8SharedExpert(x, m.Shared.GateProj, m.Shared.UpProj, m.SharedGate); mid != nil {
+		if logit == nil {
+			logit = mxfp8Project(m.SharedGate, x)
+		}
+		return mxfp8Project(m.Shared.DownProj, mid), logit
+	}
+	return m.Shared.Forward(x), mxfp8Project(m.SharedGate, x)
+}
+
 func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
@@ -141,9 +185,8 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 		scores = mlx.Div(scores, mlx.Sum(scores, -1, true))
 	}
 
+	shared, sharedGate := m.sharedExpert(x)
 	if B*L < 64 {
-		shared := m.Shared.Forward(x)
-		sharedGate := m.SharedGate.Forward(x)
 		if out := m.fusedExperts(x, indices, scores, shared, sharedGate, int(topK)); out != nil {
 			return out
 		}
@@ -175,8 +218,6 @@ func (m *sparseMoE) Forward(x *mlx.Array, cfg *Config) *mlx.Array {
 	up := gateUp.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(mid, mlx.End))
 	hidden := mlx.SwiGLU(gate, up)
 	down := m.Down.Forward(hidden, indexFlat, doSort)
-	shared := m.Shared.Forward(x)
-	sharedGate := m.SharedGate.Forward(x)
 	if doSort {
 		// The routed GEMM's outputs sit in the expert-sorted order; the
 		// combine gathers each row's routes through the inverse itself,

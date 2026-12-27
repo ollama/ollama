@@ -16,7 +16,11 @@ type DeepSeekV41Renderer struct{}
 func (*DeepSeekV41Renderer) LeadingBOS() string { return "<｜begin▁of▁sentence｜>" }
 
 func (*DeepSeekV41Renderer) Thinking() *model.Thinking {
-	return &model.Thinking{Values: []any{false, true, "low", "medium", "high", "max"}, Default: true}
+	return &model.Thinking{
+		Values:   []any{false, true, "none", "minimal", "low", "medium", "high", "xhigh", "max"},
+		Default:  true,
+		Disabled: []string{"none"},
+	}
 }
 
 type deepseek41Block struct {
@@ -101,12 +105,12 @@ func deepseek41Thinking(think *api.ThinkValue) (bool, int, error) {
 	switch think.Value {
 	case true, "high":
 		return true, 75, nil
-	case false:
+	case false, "none":
 		return false, 75, nil
-	case "low":
+	case "minimal", "low":
 		return true, 50, nil
-	case "medium":
-		return true, 62, nil
+	case "medium", "xhigh":
+		return true, 75, nil
 	case "max":
 		return true, 100, nil
 	default:

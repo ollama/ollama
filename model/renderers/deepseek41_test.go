@@ -100,14 +100,31 @@ func TestDeepSeekV41DeveloperWithTools(t *testing.T) {
 	}
 }
 
-func TestDeepSeekV41DefaultThinkingPrompt(t *testing.T) {
-	got, err := RenderWithRenderer("deepseek-v41", []api.Message{{Role: "user", Content: "hello"}}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hello<｜Assistant｜><think>"
-	if got != want {
-		t.Fatalf("prompt = %q, want %q", got, want)
+func TestDeepSeekV41ThinkingPrompts(t *testing.T) {
+	const want75 = "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hello<｜Assistant｜><think>"
+	const want50 = "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>hello<｜Assistant｜><think>"
+	const wantOff = "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜></think>"
+	for _, tc := range []struct {
+		name  string
+		think *api.ThinkValue
+		want  string
+	}{
+		{name: "default", want: want75},
+		{name: "medium", think: &api.ThinkValue{Value: "medium"}, want: want75},
+		{name: "minimal", think: &api.ThinkValue{Value: "minimal"}, want: want50},
+		{name: "none", think: &api.ThinkValue{Value: "none"}, want: wantOff},
+		{name: "xhigh", think: &api.ThinkValue{Value: "xhigh"}, want: want75},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			think := ResolveThinking(tc.think, ThinkingForRenderer("deepseek-v41"))
+			got, err := RenderWithRenderer("deepseek-v41", []api.Message{{Role: "user", Content: "hello"}}, nil, think)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("prompt = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

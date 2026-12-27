@@ -15,7 +15,9 @@ import (
 )
 
 func init() {
-	model.Register("Inkling2LoopForConditionalGeneration", newModel)
+	// Mini and Small share one implementation; loop_config sets the layer order.
+	model.Register(loopArchitecture, newModel)
+	model.Register(smallArchitecture, newModel)
 }
 
 type targetModel struct {
@@ -63,13 +65,17 @@ func newModel(root *model.Root) (model.Model, error) {
 		return nil, err
 	}
 	var cfg struct {
-		Text   textConfig    `json:"text_config"`
-		Vision *visionConfig `json:"vision_config"`
+		Architectures []string      `json:"architectures"`
+		Text          textConfig    `json:"text_config"`
+		Vision        *visionConfig `json:"vision_config"`
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("parse Inkling2 config: %w", err)
 	}
 	if err := cfg.Text.validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Text.checkArchitecture(cfg.Architectures); err != nil {
 		return nil, err
 	}
 	plan, err := cfg.Text.executionPlan()
@@ -234,7 +240,7 @@ func (m *targetModel) shortVocabularyProjection(hidden *mlx.Array) *mlx.Array {
 
 // shortVocabularyLogits is Unembed for short forwards in launches that read
 // the BF16 rows and apply the FP32 softcap to their sums, one per
-// shortTargetRows flattened rows. It returns nil where they cannot run.
+// vocabularyRows flattened rows. It returns nil where they cannot run.
 func (m *targetModel) shortVocabularyLogits(hidden *mlx.Array) *mlx.Array {
 	if m.ShortOutput == nil || hidden.NumDims() != 3 || hidden.Dim(1) > shortTargetRows {
 		return nil
@@ -243,10 +249,10 @@ func (m *targetModel) shortVocabularyLogits(hidden *mlx.Array) *mlx.Array {
 	total := rows * tokens
 	flat := hidden.Reshape(total, hidden.Dim(2))
 	var tiles []*mlx.Array
-	for begin := 0; begin < total; begin += shortTargetRows {
+	for begin := 0; begin < total; begin += vocabularyRows {
 		tile := flat
-		if total > shortTargetRows {
-			tile = flat.Slice(mlx.Slice(begin, min(total, begin+shortTargetRows)), mlx.Slice())
+		if total > vocabularyRows {
+			tile = flat.Slice(mlx.Slice(begin, min(total, begin+vocabularyRows)), mlx.Slice())
 		}
 		logits := shortMatmulSoftcap(tile, m.ShortOutput.Weight, m.config.LogitCap)
 		if logits == nil {

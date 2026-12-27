@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/mod/semver"
 
+	"github.com/ollama/ollama/mlxrunner/model/glm5"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -41,6 +42,11 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 	inv, err := ReadInventory(modelDir)
 	if err != nil {
 		return fmt.Errorf("read model: %w", err)
+	}
+	if inv.Config.Architecture() == "GlmMoeDsaForCausalLM" {
+		if err := glm5.ValidateConfig(inv.RawConfig); err != nil {
+			return fmt.Errorf("unsupported GLM 5.3 source config: %w", err)
+		}
 	}
 	if inv.Config.Architecture() == gradiumPhononArchitecture {
 		inv, err = prepareGradiumPhononInventory(inv)
@@ -102,7 +108,13 @@ func Create(ctx context.Context, modelName, modelDir string, opts PipelineOption
 	if err != nil {
 		return err
 	}
-	if inv.Config.Architecture() == inkling2Architecture {
+	if inv.Config.Architecture() == "NemotronForDecision" {
+		inv.RawConfig, err = nemotronDecisionConfig(inv)
+		if err != nil {
+			return err
+		}
+	}
+	if isInkling2Architecture(inv.Config.Architecture()) {
 		inv.RawConfig, err = inkling2ContextConfig(inv.RawConfig)
 		if err != nil {
 			return err
@@ -209,7 +221,16 @@ func importConfigBlobs(ctx context.Context, modelDir, namePrefix string, configO
 		if err := checkContext(ctx); err != nil {
 			return nil, LayerInfo{}, err
 		}
-		if !strings.HasSuffix(name, ".json") || name == "model.safetensors.index.json" {
+		if name == qwen4NativeTokenizer {
+			fn(fmt.Sprintf("importing tokenizer %s", name))
+			layer, err := importQwen4NativeTokenizer(ctx, modelDir, namePrefix, store)
+			if err != nil {
+				return nil, LayerInfo{}, fmt.Errorf("import %s: %w", name, err)
+			}
+			layers = append(layers, layer)
+			continue
+		}
+		if !strings.HasSuffix(name, ".json") || name == "model.safetensors.index.json" || name == "consolidated.safetensors.index.json" {
 			continue
 		}
 		fn(fmt.Sprintf("importing config %s", name))

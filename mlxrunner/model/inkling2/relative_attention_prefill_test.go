@@ -79,7 +79,7 @@ func TestRelativeAttentionPrefill(t *testing.T) {
 		// without the split kernels, such as Intel or virtual Macs, decline it
 		// so the caller keeps the stock graph.
 		q, k, v, table, sink = relativeAttentionTestInputs(8, 32, 24, 8, 128, 1024)
-		kernel, parts := relativeSplit(8, 32)
+		kernel, parts := relativeSplit(8, 32, 3)
 		got := relativePositionAttention(q, k, v, table, sink, 0, scale)
 		if kernel == nil {
 			if got != nil {

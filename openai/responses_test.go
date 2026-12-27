@@ -622,6 +622,43 @@ func TestFromResponsesRequest_Tools(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequest_ToolSchemaNumbers(t *testing.T) {
+	const input = `{
+		"model": "test", "input": "lookup",
+		"tools": [
+			{"type": "function", "name": "lookup", "parameters": {
+				"type": "object", "properties": {
+					"id": {"type": "integer", "default": 9007199254740993, "maximum": 9223372036854775807}
+				}
+			}},
+			{"type": "namespace", "name": "shop", "tools": [
+				{"type": "function", "name": "quote", "parameters": {
+					"type": "object", "properties": {
+						"price": {"type": "number", "multipleOf": 0.1234567890123456789}
+					}
+				}}
+			]}
+		]
+	}`
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(input), &req); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, err := json.Marshal(chat.Tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"default":9007199254740993`, `"maximum":9223372036854775807`, `"multipleOf":0.1234567890123456789`} {
+		if !strings.Contains(string(tools), want) {
+			t.Errorf("missing %s in %s", want, tools)
+		}
+	}
+}
+
 func TestFromResponsesRequest_WebSearchTool(t *testing.T) {
 	var req ResponsesRequest
 	if err := json.Unmarshal([]byte(`{
@@ -2786,6 +2823,34 @@ func TestFromResponsesRequest_TextFormatText(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequest_TextFormatJsonObject(t *testing.T) {
+	// The older JSON mode maps to the "json" format, as it does for
+	// response_format in chat completions
+	reqJSON := `{
+		"model": "gpt-oss:20b",
+		"input": "List three colors as JSON",
+		"text": {
+			"format": {
+				"type": "json_object"
+			}
+		}
+	}`
+
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		t.Fatalf("failed to unmarshal request: %v", err)
+	}
+
+	chatReq, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatalf("failed to convert request: %v", err)
+	}
+
+	if string(chatReq.Format) != `"json"` {
+		t.Errorf("Format = %q, want %q", string(chatReq.Format), `"json"`)
+	}
+}
+
 func TestResponsesInputMessage_ShorthandFormats(t *testing.T) {
 	t.Run("string content shorthand", func(t *testing.T) {
 		// Content can be a plain string instead of an array of content items
@@ -3552,5 +3617,73 @@ func TestToResponse_TextWithToolCalls(t *testing.T) {
 	want := []string{"reasoning", "message:Let me check.", "function_call:call_1"}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("output mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestResponsesStreamConverter_MultichunkItems(t *testing.T) {
+	c := NewResponsesStreamConverter("resp_test", "msg_test", "test", ResponsesRequest{})
+	var events []ResponsesStreamEvent
+	for _, message := range []api.Message{
+		{Thinking: "look "},
+		{Thinking: "up", Content: "first "},
+		{Content: "answer"},
+		{ToolCalls: []api.ToolCall{{ID: "call_1", Function: api.ToolCallFunction{Name: "search"}}}},
+		{Thinking: "check "},
+		{Thinking: "again", Content: "café "},
+		{Content: "🦙"},
+	} {
+		events = append(events, c.Process(api.ChatResponse{Message: message})...)
+	}
+	events = append(events, c.Process(api.ChatResponse{Done: true})...)
+
+	// Inspect the earlier events after both buffers have been reused.
+	var done []string
+	for _, event := range events {
+		switch event.Event {
+		case "response.output_text.done", "response.reasoning_summary_text.done":
+			done = append(done, event.Data.(map[string]any)["text"].(string))
+		}
+	}
+	want := []string{"look up", "first answer", "check again", "café 🦙"}
+	if diff := cmp.Diff(want, done); diff != "" {
+		t.Fatalf("completed text (-want +got):\n%s", diff)
+	}
+	output := events[len(events)-1].Data.(map[string]any)["response"].(map[string]any)["output"].([]any)
+	if len(output) != 5 {
+		t.Fatalf("output count = %d, want 5", len(output))
+	}
+	var final []string
+	for _, raw := range output {
+		item := raw.(map[string]any)
+		switch item["type"] {
+		case "reasoning":
+			final = append(final, item["encrypted_content"].(string))
+		case "message":
+			final = append(final, item["content"].([]map[string]any)[0]["text"].(string))
+		}
+	}
+	if diff := cmp.Diff(want, final); diff != "" {
+		t.Fatalf("terminal text (-want +got):\n%s", diff)
+	}
+}
+
+func BenchmarkResponsesStreamConverter(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		message api.Message
+	}{
+		{"text", api.Message{Content: "abcd"}},
+		{"reasoning", api.Message{Thinking: "abcd"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				c := NewResponsesStreamConverter("resp_test", "msg_test", "test", ResponsesRequest{})
+				for range 16384 {
+					c.Process(api.ChatResponse{Message: tc.message})
+				}
+				c.Process(api.ChatResponse{Done: true})
+			}
+		})
 	}
 }

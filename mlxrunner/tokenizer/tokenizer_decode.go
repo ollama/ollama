@@ -7,6 +7,9 @@ import (
 
 // Decode converts token IDs back to text
 func (t *Tokenizer) Decode(ids []int32) string {
+	if t.nativeRankCount > 0 {
+		return t.decodeTiktoken(ids)
+	}
 	var sb strings.Builder
 
 	for _, id := range ids {

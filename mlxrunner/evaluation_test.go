@@ -166,6 +166,54 @@ func (m *cachedRowTestModel) Forward(b *batch.Batch, layers []cache.Layer) (*mlx
 	return conv.Add(delta), nil
 }
 
+type alignedScoreTestModel struct{ cachedRowTestModel }
+
+func (*alignedScoreTestModel) AlignPrefillToSnapshots() {}
+
+func (m *alignedScoreTestModel) Forward(b *batch.Batch, layers []cache.Layer) (*mlx.Array, *mlx.Array) {
+	hidden, _ := m.cachedRowTestModel.Forward(b, layers)
+	return mlx.AddScalar(hidden, float32(b.InputIDs.Dim(1))), nil
+}
+
+func TestScoreUsesExistingAlignedPrefillPlan(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		m := &alignedScoreTestModel{}
+		r := newScoreTestRunner(m)
+		defer func() { r.scoreCache.close() }()
+		chunk := prefillChunkSize()
+		original := slices.Repeat([]int32{2}, chunk+5)
+		edited := slices.Clone(original)
+		edited[chunk] = 9
+		for _, tc := range []struct {
+			tokens []int32
+			cached int
+		}{
+			{original, 0},
+			{original, chunk + 1},
+			{edited, chunk},
+		} {
+			input := &model.PreparedRequest{Tokens: tc.tokens}
+			cold := newScoreTestRunner(&alignedScoreTestModel{})
+			want, _, err := cold.scoreHiddenRow(context.Background(), input, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			values := want.Floats()
+			cold.scoreCache.close()
+			got, reused, err := r.scoreHiddenRow(context.Background(), input, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reused != tc.cached {
+				t.Fatalf("reused %d tokens, want %d", reused, tc.cached)
+			}
+			if !slices.Equal(got.Floats(), values) {
+				t.Fatal("cached and cold hidden rows differ")
+			}
+		}
+	})
+}
+
 func TestCachedForwardBatchesAndRestores(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		m := &cachedRowTestModel{}

@@ -32,7 +32,7 @@ func TestShortMatmul(t *testing.T) {
 						if alone[n] != got[m*columns+n] {
 							t.Fatalf("row %d column %d depends on the other rows: %g vs %g", m, n, alone[n], got[m*columns+n])
 						}
-						if math.Abs(float64(alone[n]-want[n])) > 1e-2*math.Abs(float64(want[n]))+1e-4 {
+						if diff := math.Abs(float64(alone[n] - want[n])); !(diff <= 1e-2*math.Abs(float64(want[n]))+1e-4) {
 							t.Fatalf("row %d column %d = %g, want %g", m, n, alone[n], want[n])
 						}
 					}

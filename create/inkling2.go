@@ -12,7 +12,15 @@ import (
 	"github.com/ollama/ollama/mlx/quant"
 )
 
-const inkling2Architecture = "Inkling2LoopForConditionalGeneration"
+// Mini loops its middle layers and Small doesn't; both share one tensor layout.
+const (
+	inkling2MiniArchitecture  = "Inkling2LoopForConditionalGeneration"
+	inkling2SmallArchitecture = "Inkling2ForConditionalGeneration"
+)
+
+func isInkling2Architecture(arch string) bool {
+	return arch == inkling2MiniArchitecture || arch == inkling2SmallArchitecture
+}
 
 // Expose Inkling's model_max_length as max_position_embeddings for ollama show.
 func inkling2ContextConfig(raw []byte) ([]byte, error) {
