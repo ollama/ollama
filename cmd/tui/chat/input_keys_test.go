@@ -120,6 +120,27 @@ func TestKittyKeyboardLifecycle(t *testing.T) {
 	}
 }
 
+func TestShorterViewKeepsItsLastRow(t *testing.T) {
+	out, err := os.CreateTemp(t.TempDir(), "terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	o := inlineOutput{File: out}
+	// What Bubble Tea sends when three rows become two and neither changed.
+	if _, err := o.Write([]byte("\n" + ansi.EraseScreenBelow + "\r")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	below := "\n\n" + ansi.EraseScreenBelow + ansi.CursorUp(1)
+	if got := string(data); !strings.Contains(got, below) || !strings.HasSuffix(got, ansi.CursorUp(1)) || o.rewind != ansi.CursorUp(1) {
+		t.Fatalf("wrote %q, rewinds %q", got, o.rewind)
+	}
+}
+
 func TestColorAnswersAreNotTyped(t *testing.T) {
 	const text, back = "\x1b]10;rgb:ffff/ffff/ffff\x1b\\", "\x1b]11;rgb:1e1e/1e1e/1e1e\x07"
 	input := "ab" + text + back + "c\x1b[Ad"
