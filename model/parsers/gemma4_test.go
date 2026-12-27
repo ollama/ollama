@@ -567,6 +567,18 @@ func TestGemma4ParserToolSyntaxWithoutTools(t *testing.T) {
 	}
 }
 
+func TestGemma4Parser_StreamsPartialToolTagWithoutTools(t *testing.T) {
+	p := &Gemma4Parser{}
+	p.Init(nil, nil, nil)
+
+	// Once the prefix cannot be a channel tag, it can be emitted immediately.
+	const text = "Example: <|tool_ca"
+	content, _, calls, err := p.Add(text, false)
+	if err != nil || len(calls) != 0 || content != text {
+		t.Fatalf("got content %q, calls %v, error %v, want %q and no calls", content, calls, err, text)
+	}
+}
+
 func TestGemma4Parser_StreamingToolCall(t *testing.T) {
 	parser := &Gemma4Parser{hasThinkingSupport: false}
 	parser.Init([]api.Tool{gemma4TestStringTool("get_weather", "location")}, nil, nil)
