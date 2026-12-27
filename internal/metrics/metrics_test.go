@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ollama/ollama/version"
 )
 
 func scrape(t *testing.T, m *Metrics) string {
@@ -40,6 +42,7 @@ func TestWrite(t *testing.T) {
 		`ollama_model_loads_total{outcome="success"} 1`,
 		`ollama_memory_bytes{device="gpu"} 70`,
 		`ollama_memory_bytes{device="cpu"} 30`,
+		`ollama_build_info{version="` + version.Version + `"} `,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in\n%s", want, got)

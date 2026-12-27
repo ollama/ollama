@@ -86,7 +86,7 @@ func TestMetricsRevealNothing(t *testing.T) {
 	}})
 	srv := newMetricsServer(t, s)
 	before, _ := scrapeMetrics(t, srv)
-	require.Len(t, before, 83)
+	require.Len(t, before, 84)
 
 	post(t, t.Context(), srv.URL+"/api/generate", `{"model":"secret-model","prompt":"secret-prompt"}`)
 	for i := range 1000 {

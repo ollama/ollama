@@ -32,6 +32,7 @@ scrape_configs:
 | `ollama_completion_tokens_total` | counter | Generated tokens |
 | `ollama_model_loads_total` | counter | Model loads by `outcome`: `success` or `error` |
 | `ollama_memory_bytes` | gauge | Memory used by loaded models by `device`: `gpu` or `cpu` |
+| `ollama_build_info` | gauge | Start time of the server in Unix seconds, by `version` |
 
 These have a `model` label, with the name used in the request, and a `reason` label, which is `stop` or `length`, or empty for embeddings:
 

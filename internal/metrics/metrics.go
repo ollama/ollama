@@ -9,7 +9,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ollama/ollama/version"
 )
+
+// started is close enough to the start of the server, as it is set at startup.
+var started = time.Now()
 
 const ContentType = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -126,6 +131,9 @@ func (m *Metrics) Write(w io.Writer) error {
 	header("memory_bytes", "gauge", "Memory used by loaded models.")
 	fmt.Fprintf(&b, "ollama_memory_bytes{device=\"gpu\"} %d\n", gpu)
 	fmt.Fprintf(&b, "ollama_memory_bytes{device=\"cpu\"} %d\n", cpu)
+
+	header("build_info", "gauge", "Start time of the server in Unix seconds, by version.")
+	fmt.Fprintf(&b, "ollama_build_info{version=%q} %d\n", version.Version, started.Unix())
 
 	m.writeModelUsage(&b)
 	m.writeHTTP(&b)
