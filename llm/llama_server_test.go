@@ -4155,6 +4155,29 @@ func TestGetDeviceInfosMinOfTwo(t *testing.T) {
 	}
 }
 
+func TestGetDeviceInfosAfterEarlierRunnerExits(t *testing.T) {
+	const mib = 1024 * 1024
+	id := ml.DeviceID{ID: "0", Library: "CUDA"}
+	runner := &llamaServerRunner{
+		vramByDevice:     map[string]uint64{"CUDA0": 600 * mib},
+		systemFreeAtLoad: map[string]uint64{"CUDA0": 3000 * mib}, // 8000 - 4000 (earlier runner) - 1000 (another program)
+		gpus:             []ml.DeviceInfo{{DeviceID: id, Name: "CUDA0", TotalMemory: 8000 * mib}},
+	}
+	free := func() uint64 { return runner.GetDeviceInfos(context.Background())[0].FreeMemory / mib }
+
+	if got := free(); got != 2400 {
+		t.Fatalf("before: FreeMemory = %d MiB, want 2400", got)
+	}
+	runner.VRAMReleased(ml.DeviceID{ID: "1", Library: "CUDA"}, 4000*mib)
+	if got := free(); got != 2400 {
+		t.Errorf("released on another device: FreeMemory = %d MiB, want 2400", got)
+	}
+	runner.VRAMReleased(id, 4000*mib)
+	if got := free(); got != 6400 { // the other program's 1000 MiB is still taken off
+		t.Errorf("after: FreeMemory = %d MiB, want 6400", got)
+	}
+}
+
 func TestGetDeviceInfosSystemOptimistic(t *testing.T) {
 	// Platform where system over-reports free (e.g., Metal shared memory)
 	runner := &llamaServerRunner{

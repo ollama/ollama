@@ -447,6 +447,9 @@ func (c *Client) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo {
 	return nil
 }
 
+// VRAMReleased implements llm.LlamaServer. GetDeviceInfos reports nothing to adjust.
+func (c *Client) VRAMReleased(id ml.DeviceID, size uint64) {}
+
 // GetPort implements llm.LlamaServer.
 func (c *Client) GetPort() int {
 	return c.port

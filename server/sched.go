@@ -74,6 +74,7 @@ type Scheduler struct {
 	// happen in parallel
 	activeLoading llm.LlamaServer
 	loaded        map[string]*runnerRef
+	loadCount     uint64 // runners loaded so far, for runnerRef.loadOrder
 
 	loadFn          func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool
 	newServerFn     func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error)
@@ -514,11 +515,16 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 			} else {
 				slog.Debug("starting background wait for VRAM recovery", "runner", runner)
 				runnersSnapshot := make([]ml.FilteredRunnerDiscovery, 0, len(s.loaded))
+				var laterRunners []*runnerRef
 				for _, r := range s.loaded {
 					runnersSnapshot = append(runnersSnapshot, r)
+					if r.loadOrder > runner.loadOrder {
+						laterRunners = append(laterRunners, r)
+					}
 				}
 				s.loadedMu.Unlock()
 				finished := s.waitForVRAMRecovery(runner, runnersSnapshot)
+				releaseVRAM := vramRelease(runner, laterRunners)
 				// Keep the runner accounted for until Close finishes, without
 				// blocking requests for other loaded models during shutdown.
 				runner.unload()
@@ -529,6 +535,7 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 				s.loadedMu.Unlock()
 				slog.Debug("runner terminated and removed from list, blocking for VRAM recovery", "runner", runner)
 				<-finished
+				releaseVRAM()
 				runner.refMu.Unlock()
 				slog.Debug("sending an unloaded event", "runner", runner)
 				s.pruneCache()
@@ -800,6 +807,8 @@ iGPUScan:
 	}
 	s.loadedMu.Lock()
 	s.activeLoading = nil
+	s.loadCount++
+	runner.loadOrder = s.loadCount
 	s.loaded[runner.modelKey] = runner
 	slog.Info("loaded runners", "count", len(s.loaded))
 	s.loadedMu.Unlock()
@@ -1435,6 +1444,7 @@ type runnerRef struct {
 	useMMapAuto  bool
 	contextShift bool
 	trainContext int
+	loadOrder    uint64 // position among all loads; loads never overlap
 	*api.Options
 }
 
@@ -1515,6 +1525,30 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	}
 
 	return ""
+}
+
+// vramRelease returns a function that tells laterRunners the VRAM of runner is
+// free again. They report free memory as it was when they loaded, with runner
+// still holding its share, so without this the memory would stay unavailable
+// until they unload too. Runners loaded earlier never counted it as used.
+// It must be called before runner unloads, and the result after VRAM recovers.
+func vramRelease(runner *runnerRef, laterRunners []*runnerRef) func() {
+	released := make(map[ml.DeviceID]uint64, len(runner.gpus))
+	if runner.llama != nil {
+		for _, id := range runner.gpus {
+			released[id] = runner.llama.VRAMByGPU(id)
+		}
+	}
+	return func() {
+		for _, r := range laterRunners {
+			if r.llama == nil {
+				continue
+			}
+			for id, size := range released {
+				r.llama.VRAMReleased(id, size)
+			}
+		}
+	}
 }
 
 // Free memory reporting on GPUs can lag for a while even after the runner

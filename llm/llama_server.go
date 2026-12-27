@@ -3048,6 +3048,23 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 	return infos
 }
 
+// VRAMReleased adds memory freed by an earlier runner to the free VRAM recorded
+// at load time, which was reported while that runner still held it.
+func (s *llamaServerRunner) VRAMReleased(id ml.DeviceID, size uint64) {
+	s.memoryMu.Lock()
+	defer s.memoryMu.Unlock()
+
+	for i, gpu := range s.gpus {
+		if gpu.DeviceID == id {
+			name := s.logDeviceName(i)
+			if reported, ok := s.systemFreeAtLoad[name]; ok {
+				s.systemFreeAtLoad[name] = reported + size
+			}
+			return
+		}
+	}
+}
+
 // MemorySize returns total and GPU memory usage parsed from llama-server's
 // post-load log output. The draft and projector can run on CPU even with all text layers on GPU.
 func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
