@@ -41,6 +41,7 @@ import (
 	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/internal/proxy"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
@@ -817,6 +818,9 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.Response = content
 				res.Thinking = thinking
 				if cr.Done && len(toolCalls) > 0 {
+					for i := range toolCalls {
+						toolargs.KeepNumbers(&toolCalls[i].Function.Arguments)
+					}
 					res.ToolCalls = toolCalls
 				}
 			} else if thinkTagParser != nil {
@@ -3526,6 +3530,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				res.Message.Thinking = thinking
 				for i := range toolCalls {
 					toolCalls[i].ID = toolCallId()
+					toolargs.KeepNumbers(&toolCalls[i].Function.Arguments)
 				}
 				res.Message.ToolCalls = toolCalls
 

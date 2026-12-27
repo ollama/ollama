@@ -677,6 +677,40 @@ func TestChatHandlerTemplateEnvUsesRenderedRoute(t *testing.T) {
 	}
 }
 
+func TestLocalToolCallNumbers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	const args = `{"id":9007199254740993,"items":[{"price":1.234567890123456789,"id":18446744073709551615}]}`
+	mock := mockRunner{CompletionResponse: llm.CompletionResponse{
+		Content:    `<tool_call>{"name":"lookup","arguments":` + args + `}</tool_call>`,
+		Done:       true,
+		DoneReason: llm.DoneReasonStop,
+	}}
+	s := newServerWithMockRunner(t, &mock)
+	createParserModel(t, s, "tool-numbers", "qwen3")
+
+	for _, stream := range []bool{false, true} {
+		chat := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model:    "tool-numbers",
+			Messages: []api.Message{{Role: "user", Content: "Look up these items."}},
+			Tools:    api.Tools{{Function: api.ToolFunction{Name: "lookup"}}},
+			Stream:   &stream,
+		})
+		generate := createRequest(t, s.GenerateHandler, api.GenerateRequest{
+			Model:  "tool-numbers",
+			Prompt: "Look up these items.",
+			Stream: &stream,
+		})
+		// Check the wire bytes before decoding the numbers back into float64.
+		for name, w := range map[string]*httptest.ResponseRecorder{"chat": chat, "generate": generate} {
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"arguments":`+args) {
+				t.Errorf("%s stream=%t: got %d %s, want arguments %s", name, stream, w.Code, w.Body, args)
+			}
+		}
+	}
+}
+
 func TestChatHandlerFallbackParserKeepsTextAndToolCalls(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
