@@ -88,11 +88,14 @@ func (m *chatModel) replaceSent() tea.Cmd {
 }
 
 // loadSent finds the messages of a loaded conversation. They are numbered from
-// one, as the session numbers them.
+// one, as the session numbers them. Their size is a guess until the model replies.
 func (m *chatModel) loadSent(messages []api.Message, starts []sent) {
 	m.sent, m.back = nil, goingBack{}
 	typing := m.composer.draft
-	for _, msg := range messages {
+	tokens, estimate := 0, agent.NewPromptBudget(0, 0, "", nil, "").Estimate
+	for i, msg := range messages {
+		before := tokens
+		tokens += estimate(messages[i : i+1])
 		if !SentByUser(msg) || len(m.sent) == len(starts) {
 			continue
 		}
@@ -101,11 +104,12 @@ func (m *chatModel) loadSent(messages []api.Message, starts []sent) {
 		for _, image := range msg.Images {
 			m.composer.attach("image", image)
 		}
-		s.id, s.draft = len(m.sent)+1, m.composer.draft
+		s.id, s.draft, s.tokens = len(m.sent)+1, m.composer.draft, before
 		m.sent = append(m.sent, s)
 	}
 	m.composer.draft = typing
 	m.sentID = len(m.sent)
+	m.transcript.tokens, m.transcript.estimated = tokens, tokens > 0
 }
 
 // paint grays the rows of a block that is leaving the conversation.
