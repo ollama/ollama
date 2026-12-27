@@ -47,7 +47,7 @@ Please refer to the [GPU docs](./gpu.mdx).
 
 ## How can I specify the context window size?
 
-By default, Ollama uses a context window size of 4096 tokens.
+By default, Ollama chooses the context window size based on available VRAM: 4096 tokens when under 23 GiB VRAM, 32768 tokens (32K) at 23 GiB or more VRAM, and 262144 tokens (256K) at 47 GiB or more VRAM.
 
 This can be overridden with the `OLLAMA_CONTEXT_LENGTH` environment variable. For example, to set the default context window to 8K, use:
 
