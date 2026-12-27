@@ -1238,6 +1238,39 @@ func TestCodexAppInstalledUsesMacBundleIDFallback(t *testing.T) {
 	}
 }
 
+// ChatGPT keeps codex in a folder of its own since 26.12, and before that kept
+// it with the app's other files.
+func TestCodexAppCodexExecutable(t *testing.T) {
+	withCodexAppPlatform(t, "darwin")
+	oldStat := codexAppStat
+	t.Cleanup(func() { codexAppStat = oldStat })
+	t.Setenv("PATH", "")
+	app := "/Applications/ChatGPT.app"
+	file, err := os.Stat(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"codex-cli/bin/codex", "codex"} {
+		want = filepath.Join(app, "Contents", "Resources", filepath.FromSlash(want))
+		codexAppStat = func(name string) (os.FileInfo, error) {
+			switch name {
+			case app:
+				return dir, nil
+			case want:
+				return file, nil
+			}
+			return nil, os.ErrNotExist
+		}
+		if got, err := defaultCodexAppCodexExecutable(); err != nil || got != want {
+			t.Errorf("executable = %q, %v, want %q", got, err, want)
+		}
+	}
+}
+
 func TestChatGPTMissingAppGivesDownloadRecovery(t *testing.T) {
 	withCodexAppPlatform(t, "darwin")
 

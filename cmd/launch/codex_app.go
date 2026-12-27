@@ -1671,7 +1671,10 @@ func defaultCodexAppCodexExecutable() (string, error) {
 	if appPath != "" {
 		switch codexAppGOOS {
 		case "darwin":
-			candidates = append(candidates, filepath.Join(appPath, "Contents", "Resources", "codex"))
+			candidates = append(candidates,
+				filepath.Join(appPath, "Contents", "Resources", "codex-cli", "bin", "codex"),
+				filepath.Join(appPath, "Contents", "Resources", "codex"),
+			)
 		case "windows":
 			appDir := filepath.Dir(appPath)
 			candidates = append(candidates,
