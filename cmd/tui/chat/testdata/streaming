@@ -1,0 +1,1267 @@
+#!/usr/bin/env python3
+"""Run cmd/tui/chat/testdata/streaming ./ollama /tmp/chat-screens.
+
+Append --compaction to run just the summary checks.
+Requires tmux. Captures the real terminal grid (including ANSI colors) at
+each checkpoint. The loopback server cannot finish a turn until the test
+has observed the corresponding in-flight screen.
+"""
+
+import argparse
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+THINK_OMITTED = object()
+MODEL = "writer:cloud"
+PROMPT = ("Summarize the changes in this release and walk me through the checks. "
+          "Include an example in Go and tell me when the results are ready.")
+ROWS = [f"Change {n:03d}   Confirmed the expected output." for n in range(240)]
+BURST = "\n".join(ROWS) + "\n\n```go\npackage main\n"
+start_burst, close_fence, finish, stop = (threading.Event() for _ in range(4))
+tags_requested, release_tags = threading.Event(), threading.Event()
+busy_suggestion, busy_released = threading.Event(), threading.Event()
+local_suggestion, release_suggestion, cloud_suggestions = (threading.Event() for _ in range(3))
+reviewer_lookup, release_reviewer = threading.Event(), threading.Event()
+local_review, finish_local_review = threading.Event(), threading.Event()
+finish_warmup = threading.Event()
+account_started, finish_account = threading.Event(), threading.Event()
+allocation_started, finish_allocation = threading.Event(), threading.Event()
+idle_allocation_started, finish_idle_allocation = threading.Event(), threading.Event()
+reload_started, finish_reload = threading.Event(), threading.Event()
+finish_hello, finish_copy = threading.Event(), threading.Event()
+finish_verify, cancel_verify = threading.Event(), threading.Event()
+COPY_PROSE = "The agent uses its current working directory for files and project-level skill discovery."
+COPY_CODE = 'func example() {\n    println("a long line of code that extends well past the right edge of the terminal")\n}'
+COPY_COMMAND = "go test -count=1 -run TestTaskToolsAndWorkspacePromptAreOptIn -v ./cmd"
+SHELL_COMMAND = 'go test -run "TestChat" ./cmd/tui/chat && echo "passed"'
+LONG_COMMAND = "printf '%s\\n' " + " ".join(f"row-{i:02d}" for i in range(40)) + " LAST-ARG"
+finish_viewport, viewer_burst, viewer_approval, check_finished = (threading.Event() for _ in range(4))
+request_tool, finish_preview, preview_done = (threading.Event() for _ in range(3))
+MANUAL_SUMMARY = "Checked the parser.\nNext, test empty input."
+AUTO_SUMMARY = "Empty input is handled.\nOnly the timeout test remains."
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson" if self.path == "/api/chat" else "application/json")
+        self.end_headers()
+
+        def send(value):
+            self.wfile.write(json.dumps(value).encode() + b"\n")
+
+        if self.path == "/api/show":
+            if body.get("model") == "fixture-local-review":
+                send({"capabilities": ["completion", "tools", "thinking"],
+                      "thinking": {"values": [False, "none", "low", "high", "max"], "default": "high"},
+                      "model_info": {"fixture.context_length": 1048576}})
+                return
+            if body.get("model") == "fixture-embedding":
+                send({"capabilities": ["embedding"]})
+                return
+            if body.get("model", "").startswith("suggest-local"):
+                show = {"capabilities": ["completion", "tools", "thinking"],
+                        "thinking": {"values": ["high", "low"], "default": "high"},
+                        "model_info": {"writer.context_length": 8192}}
+                if body["model"].startswith("suggest-local-busy"):
+                    show["thinking"] = {"values": [False, True], "default": True}
+                if body["model"].startswith("suggest-local-saved"):
+                    show["messages"] = [{"role": "user", "content": "Restored user message"}]
+                send(show)
+                return
+            if body.get("model") == "slow-reviewer:cloud":
+                reviewer_lookup.set()
+                if not release_reviewer.wait(20):
+                    return
+            send({"remote_model": "writer", "remote_host": "https://ollama.com",
+                  "capabilities": ["completion", "tools", "thinking"],
+                  "thinking": {"values": ["low", "high"], "default": "low"},
+                  "model_info": {"writer.context_length": 1048576}})
+        elif self.path == "/api/embed":
+            send({"model": "fixture-embedding", "embeddings": [[0.25, 0.5]]})
+        elif self.path == "/api/create":
+            self.server.creates.append(body)
+            send({"status": "success"})
+        elif self.path == "/api/me":
+            if self.server.hold_startup:
+                account_started.set()
+                if not finish_account.wait(10):
+                    return
+            send({"name": "tester"})
+        elif self.path == "/api/tags":
+            self.server.tags_requests += 1
+            tags_requested.set()
+            if release_tags.wait(10):
+                send({"models": [{"name": "editor:latest"}, {"name": MODEL}]})
+        elif self.path == "/api/experimental/model-recommendations":
+            send({"recommendations": [{"model": "reader:cloud"}]})
+        elif self.path == "/api/ps":
+            if self.server.local_context == 65536:
+                reload_started.set()
+                if not finish_reload.wait(10):
+                    return
+            if self.server.hold_startup:
+                allocation_started.set()
+                if not finish_allocation.wait(10):
+                    return
+            if self.server.hold_idle_allocation:
+                idle_allocation_started.set()
+                if not finish_idle_allocation.wait(10):
+                    return
+            send({"models": [{"name": "fixture-local-review:latest", "context_length": self.server.local_context}]})
+        elif self.path == "/api/generate":
+            prompt = body["prompt"]
+            self.server.efforts[prompt] = body.get("think", THINK_OMITTED)
+            send({"model": body["model"], "response": "Finished " + prompt, "done": True})
+        elif self.path == "/api/chat":
+            messages = body["messages"]
+            prompt = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+            if messages[0]["role"] == "system" and "Summarize the archived part" in messages[0]["content"]:
+                summary = AUTO_SUMMARY if "Test empty input" in prompt else MANUAL_SUMMARY
+                send({"done": True, "done_reason": "stop", "message": {"role": "assistant", "content": summary}})
+                return
+            if messages[0]["role"] == "system" and "next task in the current folder" in messages[0]["content"]:
+                self.server.suggestions.append(body)
+                text = ""
+                if body["model"] == "fixture-local-review":
+                    if not finish_warmup.wait(10):
+                        return
+                    self.server.local_context = 262144
+                    assert body["options"] == {"num_predict": 64} and body["think"] is False and "tools" not in body
+                    if not body.get("format"):
+                        send({"done": True, "done_reason": "length", "eval_count": 64})
+                        return
+                    for chunk in ('{"suggestion":', '"Run the local fixture."}'):
+                        send({"message": {"role": "assistant", "content": chunk}})
+                    send({"done": True, "done_reason": "stop", "eval_count": 12})
+                    return
+                if body["model"] == "suggest-local-busy":
+                    busy_suggestion.set()
+                    self.connection.settimeout(8)
+                    if not self.connection.recv(1):
+                        busy_released.set()
+                    return
+                if body["model"].startswith("suggest-local"):
+                    local_suggestion.set()
+                    if not release_suggestion.wait(8):
+                        return
+                    text = json.dumps({"suggestion": "Explain how to test this Go module."})
+                elif cloud_suggestions.is_set():
+                    text = "Explain this project."
+                send({"model": body["model"], "done": True, "message": {"role": "assistant", "content": text}})
+                return
+            if any(tool["function"]["name"] == "submit_decision" for tool in body.get("tools", [])):
+                assert body["model"] == "fixture-local-review" and body["think"] == "low", body
+                assert self.server.local_context == 262144, body
+                if "Check failed review" in prompt:
+                    send({"error": "fixture reviewer unavailable"})
+                    return
+                local_review.set()
+                if finish_local_review.wait(10):
+                    decision = {"risk_level": "low", "user_authorization": "high", "outcome": "allow", "rationale": "Explicitly requested test."}
+                    send({"done": True, "message": {"role": "assistant", "tool_calls": [
+                        {"function": {"name": "submit_decision", "arguments": decision}}
+                    ]}})
+                return
+            self.server.efforts[prompt] = body.get("think", THINK_OMITTED)
+            if prompt in ("Continue restored chat", "Continue plain export"):
+                self.server.restored[prompt] = body
+
+            def delta(**fields):
+                return json.dumps({"model": MODEL, "message": {"role": "assistant", **fields}}).encode() + b"\n"
+
+            if prompt in ("Inspect five files", "Inspect them again"):
+                assert not any("<harness-reminder>" in m.get("content", "") for m in messages)
+                if messages[-1]["role"] == "tool":
+                    self.wfile.write(delta(content="All five files inspected."))
+                else:
+                    self.wfile.write(delta(tool_calls=[
+                        {"function": {"name": "read", "arguments": {"path": f"item{i}.txt"}}} for i in range(5)
+                    ]))
+            elif prompt.startswith("<harness-reminder>"):
+                assert messages[-2]["content"] == "All five files inspected."
+                self.wfile.write(delta(thinking="PRIVATE-VERIFY"))
+                if any(m.get("content") == "Inspect them again" for m in messages):
+                    cancel_verify.wait(15)
+                    return
+                if not finish_verify.wait(15):
+                    return
+                self.wfile.write(delta(content="Verification ") + delta(content="complete."))
+            elif prompt in ("Check the parser", "Test empty input", "What remains?"):
+                summaries = [m["content"] for m in messages if m.get("tool_name") == "summary"]
+                if prompt == "Check the parser":
+                    self.wfile.write(delta(content="\n".join(ROWS[:10] + ["Parser checks complete."])))
+                elif prompt == "Test empty input":
+                    assert summaries == ["Conversation summary:\n" + MANUAL_SUMMARY], messages
+                    self.wfile.write(delta(content="\n".join(ROWS[10:20] + ["Input checks complete."])))
+                    send({"done": True, "done_reason": "stop", "prompt_eval_count": 7000, "eval_count": 240})
+                    return
+                else:
+                    assert len(summaries) == 1 and summaries[0].startswith("Conversation summary:\n" + AUTO_SUMMARY), messages
+                    assert "Context compacted" not in str(messages) and "Change 000" not in str(messages), messages
+                    self.wfile.write(delta(content="Run the timeout test."))
+            elif prompt in ("Shrink the window", "Grow the window"):
+                self.server.local_context = 65536 if prompt == "Shrink the window" else 131072
+                self.wfile.write(delta(content="Finished " + prompt))
+            elif prompt == PROMPT:
+                self.wfile.write(delta(thinking="Checking the changes " + "carefully " * 11 + "before replying"))
+                if not start_burst.wait(20):
+                    return
+                # One character per NDJSON frame, written in one unpaced burst.
+                self.wfile.write(b"".join(delta(content=c) for c in BURST))
+                if not close_fence.wait(20):
+                    return
+                self.wfile.write(delta(content="```\n\n**Ready for review**"))
+                if not finish.wait(20):
+                    return
+                self.wfile.write(delta(content="\n\nAll checks passed."))
+            elif prompt == "hello":
+                self.wfile.write(delta(content="Finished hello"))
+                if not finish_hello.wait(20):
+                    return
+            elif prompt == "Check copying":
+                answer = (f"{COPY_PROSE}\n\n```go\n{COPY_CODE}\n```\n\n"
+                          f"```\n{COPY_COMMAND}\n```\n\nCopy complete")
+                self.wfile.write(delta(content=answer))
+                if not finish_copy.wait(20):
+                    return
+            elif prompt == "Show the test command":
+                self.wfile.write(delta(content=f"Run `go test` from the repo root.\n\n```sh\n{SHELL_COMMAND}\n```\n\nDone."))
+            elif prompt == "Inspect the active request":
+                if messages[-1]["role"] == "tool":
+                    self.wfile.write(delta(content="Received the tool result."))
+                    if not finish_preview.wait(20):
+                        return
+                    self.wfile.write(delta(content=" Done inspecting."))
+                else:
+                    self.wfile.write(delta(thinking="PRIVATE-REASONING", content="Checking the project."))
+                    if not request_tool.wait(20):
+                        return
+                    self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": "printf preview-ok"}}}]))
+            elif prompt == "Inspect long call" and messages[-1]["role"] != "tool":
+                self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": LONG_COMMAND}}}]))
+            elif prompt == "Wait here":
+                self.wfile.write(delta(content="Still working\n" * 30 + "Waiting for more data"))
+                stop.wait(20)
+                return
+            elif prompt == "Count":
+                self.wfile.write(b"".join(delta(content=f"Counted {n:03d}\n") for n in range(400)))
+            elif prompt == "Check the viewport":
+                self.wfile.write(delta(thinking="REASONING-0 paused on server"))
+                self.wfile.write(delta(content="\n".join(f"answer row {n:03d}" for n in range(70))))
+                if not finish_viewport.wait(20):
+                    return
+            elif prompt == "Exercise viewer":
+                if messages[-1]["role"] == "tool":
+                    self.wfile.write(delta(content="\n".join(f"Viewer answer {n:03d}" for n in range(70))))
+                    viewer_burst.set()
+                    if not viewer_approval.wait(20):
+                        return
+                    command = "echo second action"
+                else:
+                    command = "echo begin && while [ ! -e viewer-ready ]; do sleep 0.05; done && echo end"
+                self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": command}}}]))
+            elif prompt.startswith("Run the check") and messages[-1]["role"] != "tool":
+                command = "echo checking && while [ ! -e ready ]; do sleep 0.05; done && echo passed"
+                if prompt.endswith("changed"):
+                    command = "echo changed > refused.txt"
+                self.wfile.write(delta(content="Running the check.\n"))
+                self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": command}}}]))
+            elif prompt in ("Run the local fixture", "Check quiet review", "Check without allocation", "Check failed review") and messages[-1]["role"] != "tool":
+                self.server.local_context = 8192 if prompt == "Check without allocation" else 262144
+                self.wfile.write(delta(tool_calls=[{"function": {"name": "bash", "arguments": {"command": "printf fixture-ok"}}}]))
+            else:
+                self.wfile.write(delta(content="Finished " + prompt))
+            send({"model": MODEL, "done": True, "done_reason": "stop", "message": {"role": "assistant"},
+                  "prompt_eval_count": 100, "eval_count": 30, "prompt_eval_cached_count": 40,
+                  "total_duration": 1_370_024_834, "load_duration": 20_000_000,
+                  "prompt_eval_duration": 600_000_000, "eval_duration": 300_000_000})
+            if prompt == "Run the check" and messages[-1]["role"] == "tool":
+                check_finished.set()
+            if prompt == "Inspect the active request" and messages[-1]["role"] == "tool":
+                preview_done.set()
+        else:
+            send({})
+
+    do_GET = do_HEAD = do_POST
+
+
+def run(server, root, binary, screens, compaction_only):
+    server.tags_requests = 0
+    server.creates = []
+    server.efforts = {}
+    server.restored = {}
+    server.suggestions = []
+    server.local_context = 0
+    server.hold_startup = False
+    server.hold_idle_allocation = False
+    home, project = root / "home", root / "project"
+    home.mkdir()
+    project.mkdir()
+    host = f"http://127.0.0.1:{server.server_port}"
+    env = {"PATH": "/usr/bin:/bin", "SHELL": "/bin/sh", "LANG": "en_US.UTF-8", "HOME": str(home),
+           "TERM": "xterm-256color", "COLORTERM": "truecolor", "OLLAMA_HOST": host, "OLLAMA_API_KEY": "fixture-key",
+           "HTTP_PROXY": host, "HTTPS_PROXY": host, "NO_PROXY": "127.0.0.1"}
+    agent_run = [str(binary), "run", "-x"]
+    tmux = [shutil.which("tmux"), "-S", str(root / "tmux.sock"), "-f", "/dev/null"]
+
+    def tm(*args, check=True):
+        return subprocess.run(tmux + list(args), cwd=project, env=env, text=True,
+                              stdout=subprocess.PIPE, check=check).stdout
+
+    def send(text):
+        tm("send-keys", "-l", text)
+        tm("send-keys", "Enter")
+
+    def screen(name, *expected, editor=True, absent=(), mouse=None):
+        start = time.monotonic()
+        while True:
+            capture = tm("capture-pane", "-ep")
+            plain = re.sub(r"\x1b\[[0-9;:]*m", "", capture)
+            if name in ("01-picker", "01-filter", "01-reopen"):
+                assert "Working…" not in plain and "(no matches)" not in plain, plain
+            elapsed = time.monotonic() - start
+            if (all(part in plain for part in expected) and all(part not in plain for part in absent)) or elapsed > 5:
+                break
+            time.sleep(.025)
+        (screens / (name + ".ansi")).write_text(capture)
+        for part in expected:
+            assert part in plain, f"{name}: missing {part!r}\n{plain}"
+        for part in absent:
+            assert part not in plain, f"{name}: unexpected {part!r}\n{plain}"
+        if editor:
+            assert plain.count("╭─") == plain.count("╰─") == 1, plain
+            assert "│" not in plain.split("╭─")[0], f"{name}: stale input border\n{plain}"
+        assert "Cloud receives" not in plain and "1024K" not in plain
+        assert ":local" not in plain, (name, plain)
+        if name != "49-privacy":
+            assert "Cloud review sends" not in plain
+        if mouse is not None:
+            tracking = tm("display-message", "-p", "#{mouse_any_flag}").strip()
+            assert tracking == str(int(mouse)), f"{name}: mouse capture = {tracking}, expected {mouse}"
+        print(f"PASS {name} ({elapsed:.3f}s)", flush=True)
+        return plain
+
+    def resized(name, width, *expected):
+        # One spare column for auto-wrap and two corners.
+        line = "─" * (width - 3)
+        return screen(name, *expected, "╭" + line + "╮", "╰" + line + "╯")
+
+    def check_compaction():
+        command = shlex.join([*agent_run, "suggest-local-saved"])
+        if compaction_only:
+            release_tags.set()
+            tm("new-session", "-d", "-x", "110", "-y", "42", "-c", str(project), command)
+        else:
+            tm("new-window", "-c", str(project), command)
+            tm("resize-window", "-x", "110", "-y", "42")
+        resized("55-ready", 110, "Message Ollama", "of 8K")
+        send("Check the parser")
+        screen("55-answer", "Parser checks complete.", "shift+tab permissions")
+        send("/compact")
+        manual = screen("55-manual", "• Context compacted", "tokens  ctrl+o to expand", "Checked the parser.",
+                        "shift+tab permissions", absent=("Next, test empty input.",))
+        assert re.search(r"~[\d.,K]+ → ~[\d.,K]+ tokens", manual) and re.search(r"~[1-9]\d*% of 8K", manual), manual
+        tm("send-keys", "-l", "Test empty input")
+        tm("send-keys", "C-o")
+        hidden = ("Conversation summary:", "continue the task in progress", "Change 000")
+        screen("55-manual-detail", "Tool output", "Manual · /compact", *MANUAL_SUMMARY.splitlines(), editor=False, absent=hidden)
+        tm("send-keys", "Escape")
+        screen("55-draft", "│ Test empty input", "Checked the parser.", absent=("Next, test empty input.",))
+        tm("send-keys", "Enter")
+        auto = screen("55-auto", "Input checks complete.", "Empty input is handled.", "shift+tab permissions",
+                      absent=("Only the timeout test remains.",))
+        assert auto.count("• Context compacted") == 2 and auto.index("Input checks complete.") < auto.rindex("• Context compacted"), auto
+        assert re.search(r"~[1-9]\d*% of 8K", auto), auto
+        tm("send-keys", "PageUp")
+        screen("55-history", "Checked the parser.", "Empty input is handled.", "ctrl+o tools", absent=hidden[:2])
+        tm("send-keys", "C-o")
+        screen("55-both", "Manual · /compact", *MANUAL_SUMMARY.splitlines(), "Automatic", *AUTO_SUMMARY.splitlines(),
+               editor=False, absent=hidden)
+        tm("resize-window", "-x", "50", "-y", "8")
+        tm("send-keys", "Home")
+        screen("55-top", "Manual · /compact", "Next, test empty input.", editor=False, absent=("Automatic",))
+        tm("send-keys", "End")
+        screen("55-end", "Automatic", "Only the timeout test remains.", editor=False, absent=("Manual · /compact",))
+        tm("resize-window", "-x", "110", "-y", "42")
+        screen("55-resized", "Manual · /compact", "Only the timeout test remains.", editor=False, absent=hidden)
+        tm("send-keys", "C-o")
+        screen("55-return", "Message Ollama", "Empty input is handled.", absent=("Only the timeout test remains.",))
+        send("What remains?")
+        screen("55-measured", "Run the timeout test.", "1% of 8K", "shift+tab permissions", absent=("~1% of 8K",))
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("• Context compacted") == 2 and history.count("Input checks complete.") == 1, history
+
+    try:
+        if compaction_only:
+            return check_compaction()
+        tm("new-session", "-d", "-x", "202", "-y", "30", "-c", str(project),
+           shlex.join([*agent_run, "writer"]))
+        resized("01-start", 202, "Message Ollama", "1M", "shift+tab permissions")
+        assert tags_requested.wait(2), "picker inventory was not prefetched"
+        tm("send-keys", "-l", "/")
+        screen("01-commands", "› /help", "/model", "/reviewer", absent=("/?", "/cloud", "/local"))
+        tm("send-keys", "-l", "?")
+        screen("01-help-alias", "› /?", "Show commands")
+        tm("send-keys", "C-u")
+        send("/reviewer ask")
+        screen("01-idle-ask", "·  ask", "Message Ollama")
+        send("/reviewer full extra")
+        screen("01-invalid-mode", "/reviewer ask | auto | full", "·  ask", absent=("·  full",))
+        send("/set verbose extra")
+        screen("01-invalid-setting", "use /set verbose without arguments", "Message Ollama")
+        send("/think impossible")
+        screen("01-invalid-effort", "Unsupported thinking effort", "Message Ollama")
+        send("/reviewer auto")
+        screen("01-idle-auto", "·  auto", "Message Ollama")
+        send("hello")
+        screen("01-answer", "› hello", "Finished hello", "Message Ollama", "esc stop", mouse=False)
+        # Reflow the wide composer while the first answer is being committed.
+        finish_hello.set()
+        side = tm("split-window", "-dhP", "-F", "#{pane_id}", "-l", "101").strip()
+        pane = resized("01-split", 100, "Finished hello", "Message Ollama", "shift+tab permissions")
+        assert tm("display-message", "-p", "#{alternate_on}").strip() == "0"
+        assert pane.count("Message Ollama") == 1 and pane.rstrip().endswith("shift+tab permissions"), pane
+        tm("send-keys", "-l", "keep this draft")
+        screen("01-split-draft", "│ keep this draft", "shift+tab permissions")
+        tm("kill-pane", "-t", side)
+        resized("01-joined", 202, "│ keep this draft", "100 in · 30 out · 40% cached · 100 tok/s")
+        tm("send-keys", "C-u")
+        send("/prompt")
+        screen("01-preview", "Request preview", editor=False)
+        tm("resize-window", "-x", "100", "-y", "20")
+        tm("send-keys", "Escape")
+        resized("01-preview-back", 100, "Message Ollama", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("› hello") == history.count("Finished hello") == history.count("Message Ollama") == 1, history
+        assert history.count("╭─") == history.count("╰─") == 1, history
+        send("/model")
+        screen("01-picker", "Select a model", "Type to filter", editor=False)
+        tm("send-keys", "-l", "edit")
+        screen("01-filter", "Select a model", "edit", editor=False)
+        release_tags.set()
+        screen("01-ready", "editor", "esc cancel", editor=False)
+        tm("send-keys", "Escape")
+        screen("01-dismissed", "Message Ollama", "shift+tab permissions")
+        tm("send-keys", "C-r")
+        screen("01-reopen", "editor", "reader:cloud", "writer:cloud", editor=False)
+        tm("send-keys", "Escape")
+        screen("01-closed", "Message Ollama", "shift+tab permissions")
+        assert server.tags_requests == 1, "reopening the picker refetched the inventory"
+        tm("send-keys", "-l", PROMPT)
+        screen("01-typed", "results are ready.")
+        before = tm("capture-pane", "-p", "-S", "-").split("╭─")[0]
+        for mode in ("full", "ask", "auto"):
+            tm("send-keys", "BTab")
+            screen("01-" + mode, "·  " + mode, "results are ready.", "shift+tab permissions")
+        tm("send-keys", *(["BTab"] * 10))
+        screen("01-burst-full", "·  full", "results are ready.")
+        tm("send-keys", "BTab", "BTab")
+        screen("01-burst-auto", "·  auto", "results are ready.")
+        after = tm("capture-pane", "-p", "-S", "-").split("╭─")[0]
+        assert before == after, f"Shift+Tab changed the transcript:\n{after}"
+        tm("send-keys", "Enter")
+        screen("02-thinking-default", "Checking the changes", "carefully\ncarefully", "before replying", "Thinking…", "esc stop")
+        assert server.efforts[PROMPT] is THINK_OMITTED, "showing reasoning overrode model effort"
+        send("/think")
+        screen("02-thinking-default-menu", "Show thinking · on", "Model effort · high", editor=False)
+        tm("send-keys", "Enter")
+        paused = screen("02-thinking", "Thinking…", "~37 tokens", "esc stop", absent=("Checking the changes",))
+        spinner = re.search(r"[\u2800-\u28ff] Thinking…", paused)
+        assert spinner, paused
+        screen("02-thinking-motion", "Thinking…", "~37 tokens", "esc stop", absent=(spinner[0], "Checking the changes"))
+        screen("02-thinking-elapsed", "Thinking…", "~37 tokens", "esc stop", absent=("<1s", "Checking the changes"))
+        tm("resize-window", "-x", "48")
+        resized("02-thinking-narrow", 48, "Thinking", "esc stop")
+        tm("resize-window", "-x", "100")
+        resized("02-thinking-wide", 100, "Thinking", "esc stop")
+        tm("send-keys", "BTab")
+        screen("02-live-full", "·  full", "Thinking", "esc stop")
+        tm("send-keys", "BTab")
+        screen("02-live-ask", "·  ask", "Thinking", "esc stop")
+        tm("send-keys", "BTab")
+        screen("02-live-auto", "·  auto", "Thinking", "esc stop")
+        tm("send-keys", "-l", "/rev")
+        screen("02-command", "Thinking", "› /reviewer", "esc stop")
+        tm("send-keys", "Tab", "Space", "Down")
+        screen("02-argument", "› /reviewer ask", "esc stop")
+        tm("send-keys", "Enter", "Enter")
+        screen("02-ask", "·  ask", "Thinking", "Message Ollama", "esc stop")
+        send("/reviewer full extra")
+        screen("02-invalid-mode", "/reviewer ask | auto | full", "·  ask", "esc stop")
+        send("/reviewer model")
+        screen("02-reviewer-blocked", "│ /reviewer model", "after this response", "esc stop")
+        tm("send-keys", "C-u")
+        send("/set format json")
+        screen("02-format-blocked", "│ /set format json", "after this response", "esc stop")
+        tm("send-keys", "C-u")
+        send("/? shortcuts")
+        screen("02-shortcuts-now", "Shift+Enter", "Ctrl+J", "Tool output and approvals", "Thinking", "esc stop")
+        send("/reviewer auto")
+        screen("02-auto", "·  auto", "Thinking", "Message Ollama", "esc stop")
+        tm("send-keys", "C-o")
+        screen("02-no-tools", "No tool output yet", "esc stop", absent=("Checking the changes",))
+        send("/think")
+        screen("02-think-menu", "Show thinking · off", "Model effort · high", editor=False)
+        tm("send-keys", "Enter")
+        screen("02-think-toggle", "Checking the changes", "Thinking shown")
+        tm("send-keys", "C-o")
+        screen("02-think-still-shown", "No tool output yet", "Checking the changes", "esc stop")
+        send("/think show")
+        screen("02-think-show", "Checking the changes", "Thinking shown")
+        send("/think hide")
+        screen("02-think-hide", "Thinking hidden", "esc stop", absent=("Checking the changes",))
+        send("/think high")
+        screen("02-think-effort", "Model effort high for the next request", absent=("Checking the changes",))
+        send("/think show")
+        screen("02-think-expand", "Checking the changes", "before replying")
+        start_burst.set()
+        screen("03-open-fence", "```go\npackage main", "Message Ollama", "esc stop", absent=("Ready for review", "Thinking…", "package main\n```"))
+        assert "package main" in (screens / "03-open-fence.ansi").read_text(), "syntax colors inside open fence"
+        close_fence.set()
+        screen("03-burst", "```go\npackage main\n```", "Ready for review", "esc stop")
+        assert "package main" not in (screens / "03-burst.ansi").read_text(), "missing syntax colors after closing fence"
+        send("/set nowordwrap")
+        screen("03-plain", "**Ready for review**", "Message Ollama", "esc stop")
+        send("/set wordwrap")
+        screen("03-markdown", "\nReady for review\n", "Message Ollama", "esc stop")
+        send("/clear")
+        screen("03-blocked", "Ready for review", "│ /clear", "after this response", "esc stop")
+        tm("send-keys", "C-u")
+        tm("send-keys", "PageUp")
+        screen("03-paged", "Change 215", "esc stop")
+        tm("send-keys", "PageDown")
+        tm("send-keys", "C-Home")
+        screen("03-top", "before replying\n\nChange 000", "esc stop")
+        styled = (screens / "03-top.ansi").read_text()
+        assert re.search(r"before replying(?:\x1b\[0m\n|\n\x1b\[0m)\nChange 000", styled), styled
+        tm("send-keys", "C-End")
+        screen("03-tail", "Ready for review", "esc stop")
+        tm("send-keys", "C-o")
+        screen("03-tail-no-tools", "Ready for review", "No tool output yet", "esc stop")
+        send("/think hide")
+        send("/set verbose")
+        screen("03-verbose", "Updated verbose", "Ready for review", "esc stop")
+        send("my next prompt")
+        screen("04-draft", "│ my next prompt", "Ready for review", "esc stop")
+        tm("resize-window", "-x", "42", "-y", "10")
+        resized("05-narrow", 42, "│ my next prompt", "Ready for review", "1M", "esc stop")
+        tm("resize-window", "-x", "100", "-y", "20")
+        resized("06-wide", 100, "Change 239", "│ my next prompt")
+        finish.set()
+        screen("07-complete", "All checks passed.", "│ my next prompt", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert re.findall(r"Change \d{3}[^\n]+", history) == ROWS, "lost, reordered or duplicated rows in scrollback"
+        assert history.count("Ready for review") == 1, history[-1200:]
+        assert "~37 tokens" not in history and "Thinking…" not in history, history[-1200:]
+        tm("send-keys", "Enter")
+        screen("08-instant", "Finished my next prompt", "total duration:       1.370024834s",
+               "load duration:        20ms", "prompt eval count:    100 token(s)",
+               "prompt eval cached:   40 token(s)", "prompt eval duration: 600ms",
+               "prompt eval rate:     100.00 tokens/s", "eval count:           30 token(s)",
+               "eval duration:        300ms", "eval rate:            100.00 tokens/s",
+               "Message Ollama", "shift+tab permissions")
+        assert server.efforts["my next prompt"] == "high", server.efforts
+        send("/set quiet")
+        send("Wait here")
+        screen("09-wait", "Waiting for more data", "esc stop")
+        tm("send-keys", "-l", "keep me")
+        tm("send-keys", "Escape")
+        screen("10-stopped", "Interrupted", "│ keep me", "shift+tab permissions")
+        stop.set()
+        tm("send-keys", "C-u")
+        send("/reviewer ask")
+        screen("11-ask", "·  ask", "shift+tab permissions")
+        send("Run the check")
+        screen("12-approval", "Allow this action?", "$ echo checking", "› 1. Approve once", "2. Always allow this command", "3. Deny")
+        tm("resize-window", "-x", "48")
+        resized("12-narrow", 48, "Allow this action?", "› 1. Approve once")
+        tm("resize-window", "-x", "100")
+        resized("12-wide", 100, "Allow this action?", "› 1. Approve once")
+        tm("send-keys", "Enter")
+        screen("13-tool", "Running…", "  • Bash(", "\n    checking\n", "esc stop")
+        tm("send-keys", "C-o")
+        frozen = screen("13-tool-snapshot", "Tool output", "Approved by you · once", "\nchecking\n", "esc close", editor=False)
+        (project / "ready").touch()
+        assert check_finished.wait(5), "tool viewer blocked the next model step"
+        assert screen("13-tool-finished-behind-view", "Tool output", "esc close", editor=False) == frozen
+        tm("send-keys", "Escape")
+        screen("14-result", "Finished Run the check", "passed", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("Finished Run the check") == 1 and len(re.findall(r"(?m)^\s*passed$", history)) == 1, history[-1500:]
+        send("Count")
+        screen("15-immediate", "Counted 399", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert re.findall(r"Counted (\d+)", history) == [f"{n:03d}" for n in range(400)]
+        assert history.count("Waiting for more data") == 1
+        assert history.count("Running the check.") == 1
+        send("Still there?")
+        screen("16-recovered", "Finished Still there?", "shift+tab permissions")
+        send("Run the check again")
+        screen("17-repeat", "› 1. Approve once")
+        tm("send-keys", "Down")
+        screen("18-remember", "› 2. Always allow this command")
+        tm("send-keys", "Enter")
+        screen("19-granted", "Finished Run the check again", "shift+tab permissions")
+        send("Run the check remembered")
+        screen("20-scope", "Finished Run the check remembered", "shift+tab permissions")
+        send("Run the check changed")
+        screen("21-changed", "echo changed > refused.txt", "› 1. Approve once")
+        tm("send-keys", "Up")
+        screen("22-deny", "› 3. Deny")
+        tm("send-keys", "Enter")
+        screen("23-denied", "Finished Run the check changed", "denied", "shift+tab permissions")
+        assert not (project / "refused.txt").exists()
+        tm("send-keys", "C-o")
+        screen("24-expanded", "Tool output", "Approved by you · session", "refused.txt", "Denied by you", "esc close",
+               editor=False, absent=("Do not retry this call",))
+        tm("send-keys", "C-o")
+        screen("25-collapsed", "shift+tab permissions")
+        send("/prompt")
+        screen("26-request", "Request preview", "messages", "tools", editor=False)
+        tm("send-keys", "Escape")
+        # The terminal briefly restores the old main screen before redrawing.
+        screen("27-back", "Message Ollama", "shift+tab permissions")
+        send("/think")
+        screen("28-thinking", "Thinking mode", "auto", editor=False)
+        tm("send-keys", "Escape")
+        screen("29-back", "Message Ollama", "shift+tab permissions")
+        (project / "example.go").touch()
+        tm("send-keys", "-l", "Read @ex")
+        screen("30-files", "@example.go", "│ Read @ex")
+        tm("send-keys", "Tab")
+        screen("31-completed", "│ Read @example.go")
+        tm("send-keys", "Escape")
+        screen("31-keep", "press esc again to clear input", "│ Read @example.go")
+        tm("send-keys", "Escape")
+        screen("31-clear", "Message Ollama", "shift+tab permissions")
+        tm("send-keys", "C-d")
+        screen("31-quit", "press ctrl+d again to quit")
+        send("/clear")
+        screen("32-reset", "Message Ollama", "shift+tab permissions")
+        send("Run the check")
+        screen("33-reset", "› 1. Approve once")
+        tm("send-keys", "Escape")
+        screen("34-cancel", "Tool execution skipped because the run was canceled.", "Interrupted", "shift+tab permissions")
+        send("Run the check from selector")
+        screen("35-start", "› 1. Approve once", "·  ask")
+        tm("send-keys", "BTab")
+        screen("36-auto", "› 1. Approve once", "·  auto")
+        tm("send-keys", "BTab")
+        screen("37-full", "Finished Run the check from selector", "·  full", "shift+tab permissions")
+        tm("send-keys", "BTab")
+        screen("38-ask", "·  ask", "shift+tab permissions")
+        send("Run the check after full")
+        screen("39-again", "› 1. Approve once", "·  ask")
+        tm("send-keys", "3")
+        screen("40-declined", "Finished Run the check after full", "denied", "shift+tab permissions")
+        # A single prompt in a TTY uses the same chooser on stderr.
+        tm("new-window", "-c", str(project), shlex.join(
+            [*agent_run, "writer", "--permission-mode", "ask", "Run the check once"]) + "; read hold")
+        screen("41-single", "› 1. Approve once", "3. Deny", editor=False)
+        tm("send-keys", "1")
+        screen("42-single-result", "Finished Run the check once", editor=False)
+        assert server.tags_requests == 1, "single-prompt run fetched the picker inventory"
+        # An explicit cloud name already fetched the installed list at startup.
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL]))
+        screen("43-cloud", "Message Ollama", "shift+tab permissions")
+        tm("send-keys", "C-r")
+        screen("44-cloud-picker", "reader:cloud", "editor", editor=False)
+        assert server.tags_requests == 2, "cloud launch fetched the same model list twice"
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--think=high"]))
+        tm("resize-window", "-x", "96", "-y", "19")
+        resized("45-viewport", 96, "Message Ollama")
+        send("Check the viewport")
+        screen("45-tail", "answer row 069", "esc stop", absent=("REASONING-0",))
+        # Put ESC at the end of Bubble Tea's 256-byte read during a paused turn.
+        tm("send-keys", "-l", "x" * 255 + "\x1b[27;2;13~second line")
+        screen("45-split-enter", "answer row 069", "│ second line", "esc stop", absent=("[27;2;13~", "Interrupted"))
+        tm("send-keys", "C-u")
+        send("/?")
+        screen("45-live-help", "Command output", "/help /?", "Show commands", editor=False, mouse=False)
+        tm("send-keys", "C-End")
+        screen("45-live-help-end", "Exit Ollama", "enter/esc close", editor=False)
+        tm("send-keys", "Escape")
+        screen("45-live-help-close", "answer row 069", "Message Ollama", "esc stop", mouse=True)
+        tm("send-keys", "-l", "keep my draft")
+        tm("send-keys", "C-o")
+        screen("45-no-tools", "No tool output yet", "│ keep my draft", absent=("REASONING-0",))
+        tm("send-keys", "C-Home")
+        transition = "REASONING-0 paused on server\n\nanswer row 000"
+        screen("45-head", transition, "No tool output yet", "│ keep my draft")
+        tm("send-keys", "C-End")
+        screen("45-return", "answer row 069", "│ keep my draft", absent=("REASONING-0",))
+        finish_viewport.set()
+        screen("45-idle", "shift+tab permissions", "│ keep my draft")
+        tm("send-keys", "C-j", "second line", "C-j", "last line", "C-Home")
+        screen("45-multiline-top", "Check the viewport", "Show commands", "│ second line", "│ last line", absent=("REASONING-0",))
+        tm("resize-window", "-x", "68", "-y", "14")
+        resized("45-multiline-resize", 68, "Check the viewport", "│ last line")
+        tm("send-keys", "PageDown")
+        screen("45-multiline-scroll", "│ last line", "Show thinking or set model effort", absent=("Check the viewport",))
+        tm("send-keys", "C-Home")
+        screen("45-multiline-return", "Check the viewport", "│ keep my draft", "│ last line")
+        tm("send-keys", "Escape")
+        tm("resize-window", "-x", "96", "-y", "19")
+        resized("45-multiline-exit", 96, "shift+tab permissions", "│ last line")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("Set permissions or choose a reviewer") == 1, history[-4000:]
+        assert history.count(transition) == 1, history[-4000:]
+        assert re.findall(r"answer row (\d{3})", history) == [f"{n:03d}" for n in range(70)]
+        tm("send-keys", "C-u")
+        send("/reviewer ask")
+        screen("46-ask", "·  ask", "Message Ollama")
+        send("Exercise viewer")
+        screen("46-first-approval", "Allow this action?", "echo begin")
+        tm("send-keys", "Enter")
+        screen("46-running", "Running…", "\n    begin\n", "esc stop")
+        tm("send-keys", "-l", "keep draft again")
+        tm("send-keys", "C-o")
+        frozen = screen("46-view", "Tool output", "\nbegin\n", "esc close", editor=False, mouse=False)
+        (project / "viewer-ready").touch()
+        assert viewer_burst.wait(5), "model stalled behind tool viewer"
+        assert screen("46-stable", "Tool output", "esc close", editor=False, mouse=False) == frozen
+        tm("send-keys", "Escape")
+        screen("46-overflow", "Viewer answer 069", "│ keep draft again", "esc stop", mouse=True)
+        tm("send-keys", "C-o")
+        screen("46-result-view", "Tool output", "\nend\n", "esc close", editor=False, mouse=False)
+        viewer_approval.set()
+        screen("46-interrupted", "Allow this action?", "echo second action", absent=("esc close",))
+        tm("send-keys", "Escape")
+        screen("46-stopped", "Interrupted", "│ keep draft again", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert re.findall(r"Viewer answer (\d{3})", history) == [f"{n:03d}" for n in range(70)], history[-3500:]
+        assert len(re.findall(r"(?m)^\s*end$", history)) == 1, history[-3500:]
+        tm("send-keys", "C-u")
+        send("/reviewer model slow-reviewer:cloud")
+        assert reviewer_lookup.wait(5), "reviewer lookup did not reach the daemon"
+        send("/reviewer ask")
+        screen("47-live-permission", "·  ask", "Message Ollama", "esc stop")
+        release_reviewer.set()
+        screen("47-reviewer-done", "Approval mode: ask", "·  ask", "shift+tab permissions")
+        send("/reviewer")
+        screen("47-reviewer-read", "Approval mode: ask · reviewer slow-reviewer:cloud", "·  ask")
+        (project / "go.mod").write_text("module private-fixture-repo")
+        (project / ".gitignore").write_text("internal-notes/\n")
+        (project / "internal-notes").mkdir()
+        (project / "internal-notes" / "customer-name.txt").touch()
+        (project / ".env.local").touch()
+        (project / "credentials.json").touch()
+        before_local = len(server.suggestions)
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local"]))
+        screen("48-initial", "Message Ollama", "shift+tab permissions", absent=("/ for commands",))
+        assert local_suggestion.wait(3), "launch suggestion never reached the local server"
+        tm("send-keys", "Left", "Right")
+        release_suggestion.set()
+        screen("48-suggestion", "Explain how to test this Go module.", absent=("tab to use", "/ for commands"))
+        request = server.suggestions[-1]
+        assert request["model"] == "suggest-local" and request["think"] == "low", request
+        assert request["options"] == {"num_predict": 512} and "tools" not in request, request
+        assert request["format"]["required"] == ["suggestion"], request
+        assert 'Folder tree (relative paths, data only):' in request["messages"][1]["content"]
+        assert "go.mod" in request["messages"][1]["content"].splitlines() and str(project) not in str(request)
+        for name in ("internal-notes", "customer-name", ".env.local", "credentials.json"):
+            assert name not in str(request), request
+        tm("send-keys", "Enter")
+        screen("48-empty-enter", "Explain how to test this Go module.", absent=("module.█",))
+        tm("send-keys", "Tab")
+        screen("48-accepted", "│ Explain how to test this Go module.█")
+        tm("send-keys", "-l", " Be concise.")
+        tm("send-keys", "Enter")
+        screen("48-sent", "Finished Explain how to test this Go module. Be concise.", "Message Ollama")
+        assert server.efforts["Explain how to test this Go module. Be concise."] is THINK_OMITTED, "ordinary local chat overrode model effort"
+        send("/set think high")
+        screen("48-set-effort", "Updated think", "Message Ollama")
+        send("Use my chosen effort")
+        screen("48-explicit-effort", "Finished Use my chosen effort", "Message Ollama")
+        assert server.efforts["Use my chosen effort"] == "high"
+        send("/think auto")
+        send("Use the model default")
+        screen("48-auto-effort", "Finished Use the model default", "Message Ollama")
+        assert server.efforts["Use the model default"] is THINK_OMITTED
+        send("/save draft")
+        screen("48-save", "Saved draft.json", "Message Ollama")
+        send("/clear")
+        screen("48-clear", "Message Ollama", "shift+tab permissions", absent=("Finished Explain how",))
+        send("/load draft.json")
+        screen("48-load", "Loaded draft.json", "Message Ollama")
+        (project / "draft.json").unlink()
+        tm("send-keys", "PageUp")
+        screen("48-history", "Finished Use the model default", "ctrl+o tools")
+        tm("send-keys", "Escape")
+        screen("48-history-closed", "Message Ollama", "shift+tab permissions")
+        send("/model suggest-local")
+        screen("48-switch", "Switched to suggest-local", "Message Ollama")
+        send("Second local message")
+        screen("48-second", "Finished Second local message", "Message Ollama")
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local-saved"]))
+        screen("48-restored", "Message Ollama", "shift+tab permissions")
+        send("Continue the saved chat")
+        screen("48-restored-turn", "Finished Continue the saved chat", "Message Ollama")
+        assert len(server.suggestions) == before_local + 1, server.suggestions[before_local:]
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local-busy"]))
+        screen("48-busy-start", "Message Ollama", "shift+tab permissions")
+        assert busy_suggestion.wait(3), "speculative local request did not start"
+        tm("send-keys", "-l", "Use the foreground request")
+        assert busy_released.wait(3), "typing left the speculative request occupying the model"
+        tm("send-keys", "Enter")
+        screen("48-foreground", "Finished Use the foreground request", "Message Ollama")
+        assert server.suggestions[-1]["think"] is False and server.efforts["Use the foreground request"] is THINK_OMITTED
+        cloud_suggestions.set()
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--review-model", "reader:cloud"]))
+        screen("49-first", "Explain this project.", absent=("tab to use", "/ for commands"))
+        cloud_startup = server.suggestions[-1]
+        assert cloud_startup["model"] == "deepseek-v4.1-flash:cloud" and cloud_startup["think"] is False, cloud_startup
+        assert cloud_startup["options"] == {"num_predict": 64} and len(cloud_startup["messages"]) == 2
+        assert "format" not in cloud_startup and "tools" not in cloud_startup, cloud_startup
+        assert cloud_startup["messages"][1] == request["messages"][1], cloud_startup
+        assert str(project) not in str(cloud_startup) and "private-fixture-repo" not in str(cloud_startup), cloud_startup
+        tm("send-keys", "Up")
+        screen("49-history", "│ Use the foreground request", absent=("Explain this project.",))
+        tm("send-keys", "Down")
+        screen("49-restored", "│ Explain this project.")
+        send("Find a good starting point")
+        screen("49-no-followup", "Finished Find a good starting point", "Message Ollama", absent=("Explain this project.",))
+        assert server.efforts["Find a good starting point"] is THINK_OMITTED
+        tm("send-keys", "Tab", "Enter")
+        send("What should I read next?")
+        screen("49-next-turn", "Finished What should I read next?", "Message Ollama", absent=("Explain this project.",))
+        assert server.efforts["What should I read next?"] is THINK_OMITTED
+        tm("send-keys", "-l", "/")
+        screen("49-slash", "› /help")
+        tm("send-keys", "C-u")
+        send("/show privacy")
+        screen("49-privacy", "Cloud chat sends the conversation, attachments and tool results to Ollama Cloud.",
+               "The system prompt can include project instructions and skill descriptions.",
+               "Cloud review sends your request and proposed actions, including tool arguments, to Ollama Cloud.",
+               "Web tools send queries and URLs to Ollama Cloud when used.", "Message Ollama",
+               absent=("Prompt suggestions use", "relative file and folder names"))
+        for args, stdin, expected in [
+                (["run", MODEL, "One shot"], "", "Finished One shot"),
+                (["run", MODEL], "Piped text", "Finished Piped text"),
+                (["run", "fixture-embedding", "Embed this"], "", "0.25")]:
+            result = subprocess.run([str(binary), *args], input=stdin, text=True, capture_output=True,
+                                    check=True, cwd=project, env=env, timeout=8)
+            assert expected in result.stdout, result
+        assert server.efforts["One shot"] is True and server.efforts["Piped text"] is True
+        assert server.efforts["Check the viewport"] == "high"
+        assert len(server.suggestions) == before_local + 3, server.suggestions[before_local:]
+        server.hold_startup = True
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "fixture-local-review", "--verbose", "--think=none"]))
+        tm("resize-window", "-x", "110", "-y", "38")
+        assert account_started.wait(5), "account discovery did not start"
+        screen("50-cold-auto", "·  auto  ·", "Message Ollama", absent=("auto unavailable", "auto ("))
+        finish_warmup.set()
+        assert allocation_started.wait(2), "allocation lookup did not start after warmup"
+        screen("50-suggestion-before-services", "Run the local fixture.", "·  auto  ·", absent=("auto (",))
+        server.hold_startup = False
+        finish_account.set()
+        finish_allocation.set()
+        screen("50-warm-auto", "auto (fixture-local-review)", "of 256K", "Run the local fixture.")
+        tm("resize-window", "-x", "32")
+        resized("50-narrow-suggestion", 32, "│ Run the local fixture.")
+        tm("resize-window", "-x", "110")
+        tm("send-keys", "Tab")
+        resized("50-accept-suggestion", 110, "│ Run the local fixture.█")
+        tm("send-keys", "C-u")
+        send("/reviewer")
+        screen("50-warm-reviewer", "Approval mode: auto · reviewer fixture-local-review", "Message Ollama")
+        server.local_context = 0
+        send("Run the local fixture")
+        assert local_review.wait(5), "eligible local reviewer was not called"
+        screen("50-reviewing", "auto (fixture-local-review)", "of 256K", "Checking permissions…",
+               absent=("Allow this action?", "fixture-ok"))
+        finish_local_review.set()
+        screen("50-reviewed", "Finished Run the local fixture", "fixture-ok", "auto (fixture-local-review)")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert server.efforts["Run the local fixture"] == "none"
+        assert history.count("prompt eval cached:") == 2, history
+        assert history.index("prompt eval cached:") < history.index("fixture-ok") < history.rindex("prompt eval cached:"), history
+        tm("send-keys", "PageUp")
+        screen("50-verbose-history", "prompt eval rate:     100.00 tokens/s",
+               "eval rate:            100.00 tokens/s", "auto review allow (low risk", absent=("graded by",), mouse=True)
+        tm("send-keys", "C-o")
+        screen("50-tool-review", "Tool output", "Bash · done", "$ printf fixture-ok",
+               "Auto review allowed (low risk) · fixture-local-review", "Explicitly requested test.",
+               "\nfixture-ok\n", editor=False, mouse=False)
+        tm("send-keys", "Escape")
+        screen("50-review-closed", "Finished Run the local fixture", "shift+tab permissions")
+        send("/set quiet")
+        server.local_context = 8192
+        send("/reviewer")
+        screen("50-reviewer-shrank", "Auto resumes when a reviewer is available", "·  ask  ·", "of 8K", absent=("auto unavailable",))
+        server.local_context = 262144
+        send("/reviewer auto")
+        screen("50-reviewer-resumed", "auto (fixture-local-review)", "of 256K", "shift+tab permissions")
+        send("Check quiet review")
+        screen("50-quiet-review", "Finished Check quiet review", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert "Explicitly requested test." not in history.split("› Check quiet review", 1)[1], history
+        tm("send-keys", "C-o")
+        reviews = screen("50-quiet-details", "Tool output", "Bash · done", "Explicitly requested test.", editor=False)
+        assert reviews.count("Explicitly requested test.") == 2, reviews
+        tm("send-keys", "Escape")
+        screen("50-quiet-closed", "Finished Check quiet review", "shift+tab permissions")
+        send("/think max")
+        screen("50-official-max", "Model effort max for the next request")
+        send("Check failed review")
+        screen("50-review-error", "Allow this action?", "fixture reviewer unavailable")
+        assert server.efforts["Check failed review"] == "max"
+        tm("send-keys", "3")
+        screen("50-review-error-denied", "denied", "shift+tab permissions")
+        tm("send-keys", "C-o")
+        screen("50-tool-review-error", "Bash · denied", "Review failed: fixture reviewer unavailable",
+               "Denied by you", editor=False)
+        tm("send-keys", "Escape")
+        screen("50-error-closed", "Finished Check failed review", "shift+tab permissions")
+        send("Check without allocation")
+        screen("50-local-fallback", "Allow this action?", "·  ask  ·", "of 8K", absent=("auto unavailable",))
+        tm("send-keys", "3")
+        screen("50-local-denied", "denied", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("prompt eval cached:") == 2, history
+        server.local_context = 262144
+        send("/reviewer")
+        screen("50-reviewer-before-race", "auto (fixture-local-review)", "of 256K", "shift+tab permissions")
+        send("/reviewer ask")
+        screen("50-reviewer-ask", "·  ask  ·", "shift+tab permissions")
+        server.hold_idle_allocation = True
+        send("/reviewer auto")
+        assert idle_allocation_started.wait(3), "reviewer refresh did not start"
+        screen("50-reviewer-auto-immediate", "auto (fixture-local-review)", "esc stop")
+        tm("send-keys", "BTab")
+        screen("50-reviewer-newer-mode", "·  full", "esc stop")
+        finish_idle_allocation.set()
+        screen("50-reviewer-refresh-done", "Approval mode: full", "·  full", "shift+tab permissions")
+
+        server.hold_idle_allocation = False
+        server.local_context = 131072
+        send("/reviewer auto")
+        screen("50-before-reload", "auto (fixture-local-review)", "of 128K", "shift+tab permissions")
+        send("Shrink the window")
+        assert reload_started.wait(5), "ordinary local turn did not refresh its allocation"
+        tm("send-keys", "-l", "keep my draft")
+        screen("50-reload-pending", "Finished Shrink the window", "│ keep my draft", "shift+tab permissions")
+        finish_reload.set()
+        screen("50-reload-small", "│ keep my draft", "·  ask  ·", "of 64K", absent=("auto (fixture-local-review)",))
+        tm("send-keys", "C-u")
+        server.local_context = 4096
+        send("/model fixture-local-review")
+        screen("50-loaded-small", "Switched to fixture-local-review", "·  ask  ·", "of 4K")
+        send("Grow the window")
+        screen("50-reload-large", "Finished Grow the window", "auto (fixture-local-review)", "of 128K")
+
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]))
+        tm("resize-window", "-x", "64", "-y", "26")
+        resized("51-copy-ready", 64, "1M")
+        send("Check copying")
+        wrapped = COPY_PROSE.replace(" and project-level", " and\nproject-level")
+        screen("51-copy-streaming", wrapped, "Copy complete", "esc stop")
+        tm("send-keys", "-l", "keep this draft\x1b[27;2;13~second line")
+        screen("51-copy-draft", "│ keep this draft", "│ second line", "esc stop")
+        finish_copy.set()
+        screen("51-copy-done", wrapped, "Copy complete", "│ keep this draft", "│ second line", "shift+tab permissions")
+        # -J joins terminal soft wraps but preserves application-inserted newlines.
+        joined = tm("capture-pane", "-pJ", "-S", "-")
+        expected = f"{wrapped}\n\n```go\n{COPY_CODE}\n```\n\n```\n{COPY_COMMAND}\n```\n\nCopy complete"
+        assert joined.count(expected) == 1, joined
+        tm("resize-window", "-x", "96", "-y", "26")
+        resized("51-copy-resized", 96, "Copy complete", "│ keep this draft")
+        assert tm("capture-pane", "-pJ", "-S", "-").count(expected) == 1
+
+        tm("send-keys", "C-u")
+        tm("resize-window", "-x", "48", "-y", "14")
+        resized("52-ready", 48, "Message Ollama")
+        send("Inspect long call")
+        screen("52-approval", "Allow this action?", "$ printf", "pgup/pgdn", "› 1. Approve once")
+        tm("send-keys", "PageDown")
+        screen("52-approval-end", "LAST-ARG", "› 1. Approve once")
+        tm("send-keys", "Enter")
+        screen("52-preview", "  • Bash(", "ctrl+o to expand\n    LAST-ARG\n\nFinished Inspect long call", absent=("row-39",))
+        tm("send-keys", "C-o")
+        call = screen("52-expanded", "Bash · done", "$ printf", "LAST-ARG", editor=False, mouse=False)
+        assert "$ " + LONG_COMMAND in call.replace("\n", "") and call.count("printf") == 1, call
+        tm("send-keys", "C-End")
+        screen("52-output-end", "row-39\nLAST-ARG", editor=False)
+        tm("send-keys", "Escape")
+        screen("52-back", "Finished Inspect long call", "Message Ollama")
+
+        skill = project / ".ollama" / "skills" / "release-notes"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "---\nname: release-notes\ndescription: |\n  Draft release notes from commits and\n"
+            "  pull requests for this release. Include migration steps.\n---\nRead the changes.")
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--permission-mode", "ask"]))
+        tm("resize-window", "-x", "120", "-y", "18")
+        resized("53-ready", 120, "writer:cloud")
+        send("Check this release")
+        screen("53-footer", "Finished Check this release", "100 in · 30 out · 40% cached · 100 tok/s", "shift+tab permissions")
+        tm("resize-window", "-x", "76")
+        resized("53-narrow-footer", 76, "100 tok/s", "shift+tab permissions")
+        tm("resize-window", "-x", "48")
+        tm("send-keys", "-l", "/rel")
+        screen("53-skill-completion", "› /release-notes", "Draft release notes", "…", absent=("migration steps",))
+        tm("send-keys", "C-u")
+        send("/skills")
+        screen("53-skills-narrow", "/release-notes  Draft release notes", "…", "Message Ollama", absent=("pull requests",))
+        tm("resize-window", "-x", "100")
+        resized("53-skills-ready", 100, "Message Ollama")
+        send("/skills")
+        screen("53-skills", "/release-notes  Draft release notes from commits and pull requests", "…", absent=("migration steps",))
+        send("/system")
+        screen("53-system", "System prompt", "Current system instructions", "You are Ollama", "enter/esc close", editor=False, mouse=False)
+        assert tm("display-message", "-p", "#{alternate_on}").strip() == "1"
+        tm("resize-window", "-x", "58", "-y", "12")
+        screen("53-system-narrow", "You are Ollama", "enter/esc close", editor=False, absent=("migration steps",))
+        tm("send-keys", "End")
+        screen("53-system-end", "Include migration steps.", "enter/esc close", editor=False, absent=("You are Ollama",))
+        tm("send-keys", "Home")
+        screen("53-system-home", "You are Ollama", editor=False, absent=("migration steps",))
+        tm("send-keys", "Escape")
+        resized("53-system-back", 58, "Message Ollama")
+        tm("resize-window", "-x", "100", "-y", "20")
+        send("/prompt")
+        screen("53-request", "Request preview", "model: writer:cloud", "Messages", "You are Ollama", editor=False, mouse=False)
+        assert tm("display-message", "-p", "#{alternate_on}").strip() == "1"
+        tm("send-keys", "End")
+        screen("53-request-end", ". write", "Full text to write.", "enter/esc close", editor=False, absent=("You are Ollama",))
+        tm("send-keys", "Enter")
+        resized("53-request-back", 100, "Message Ollama", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert "You are Ollama" not in history and "migration steps" not in history, history
+        assert history.count("Finished Check this release") == 1, history
+
+        (project / "AGENTS.md").write_text("Use the instructions from launch.")
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--hidethinking", "--permission-mode", "ask"]))
+        tm("resize-window", "-x", "124", "-y", "54")
+        resized("54-ready", 124, "writer:cloud")
+        send("Inspect the active request")
+        screen("54-live", "Checking the project.", "esc stop")
+        send("/think show")
+        screen("54-thinking-locked", "Thinking hidden by --hidethinking", "esc stop", absent=("PRIVATE-REASONING",))
+        (project / "AGENTS.md").write_text("Updated after the request started.")
+        send("/system off")
+        screen("54-toggle-blocked", "│ /system off", "after this response", "esc stop")
+        tm("send-keys", "C-u")
+        send("/save trace")
+        screen("54-save-blocked", "│ /save trace", "after this response", "esc stop")
+        assert not (project / "trace.json").exists()
+        tm("send-keys", "C-u")
+        send("/load trace")
+        screen("54-load-blocked", "│ /load trace", "after this response", "esc stop")
+        tm("send-keys", "C-u")
+        send("/system")
+        screen("54-system", "System prompt", "Use the instructions from launch.", "enter/esc close", editor=False,
+               absent=("Updated after", "PRIVATE-REASONING"))
+        tm("send-keys", "Escape")
+        screen("54-system-back", "Checking the project.", "esc stop", "Message Ollama")
+        send("/prompt")
+        screen("54-prompt", "Request preview", "Inspect the active request", "Use the instructions from launch.", "Tools",
+               editor=False, absent=("Updated after", "Checking the project.", "PRIVATE-REASONING"), mouse=False)
+        request_tool.set()
+        screen("54-approval", "Allow this action?", "printf preview-ok", absent=("Request preview", "PRIVATE-REASONING"))
+        tm("send-keys", "Enter")
+        screen("54-next-round", "Received the tool result.", "esc stop")
+        send("/prompt")
+        screen("54-next-request", "Request preview", "Inspect the active request", "Checking the project.", "tool result:", "preview-ok",
+               editor=False, absent=("Received the tool result.", "PRIVATE-REASONING"))
+        finish_preview.set()
+        assert preview_done.wait(5), "server did not finish behind the preview"
+        tm("resize-window", "-x", "82", "-y", "18")
+        tm("send-keys", "End")
+        screen("54-finished", "Request preview", "Full text to write.", "enter/esc close", editor=False)
+        tm("send-keys", "Enter")
+        resized("54-return", 82, "Received the tool result. Done inspecting.", "shift+tab permissions")
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("Checking the project.") == history.count("Done inspecting.") == 1, history
+        assert "PRIVATE-REASONING" not in history and "Request preview" not in history, history
+        assert tm("display-message", "-p", "#{alternate_on}").strip() == "0"
+        send("/system")
+        screen("54-idle", "System prompt", "Updated after the request started.", editor=False, absent=("instructions from launch",))
+        tm("send-keys", "Escape")
+        screen("54-idle-closed", "Done inspecting.", "shift+tab permissions")
+        send("/save trace")
+        screen("54-saved", "Saved trace.json", "shift+tab permissions")
+        raw = (project / "trace.json").read_text()
+        saved = json.loads(raw)
+        assert saved["model"] == MODEL and saved["tools"] and "PRIVATE-REASONING" not in raw
+        system, user, call, result, answer = saved["messages"]
+        assert "Updated after the request started." in system["content"]
+        assert user["content"] == "Inspect the active request"
+        assert result["tool_call_id"] == call["tool_calls"][0]["id"] and "preview-ok" in result["content"]
+        assert answer["content"] == "Received the tool result. Done inspecting."
+        send("/clear")
+        screen("54-clear", "Message Ollama", absent=("Done inspecting.",))
+        send("/load trace")
+        screen("54-loaded", "Loaded trace.json", "·  ask", "shift+tab permissions")
+        tm("send-keys", "C-o")
+        screen("54-loaded-tools", "Tool output", "$ printf preview-ok", editor=False, absent=("PRIVATE-REASONING",))
+        tm("send-keys", "Escape")
+        screen("54-loaded-closed", "Loaded trace.json", "shift+tab permissions")
+        send("Continue restored chat")
+        screen("54-continued", "Finished Continue restored chat", "shift+tab permissions")
+        restored = server.restored["Continue restored chat"]
+        assert restored["model"] == MODEL and restored["messages"][1:-1] == saved["messages"][1:]
+
+        check_compaction()
+        for i in range(5):
+            (project / f"item{i}.txt").write_text(f"sample {i}")
+        tm("new-window", "-c", str(project), shlex.join([
+            *agent_run, "writer", "--permission-mode", "ask", "--x-auto-verify", "--hidethinking"
+        ]))
+        tm("resize-window", "-x", "115", "-y", "40")
+        screen("56-ready", "writer:cloud", "·  ask", "shift+tab permissions")
+        send("Inspect five files")
+        hidden = ("<harness-reminder>", "PRIVATE-VERIFY")
+        screen("56-verifying", "All five files inspected.", "Verifying…", "~4 tokens", "esc stop", absent=hidden)
+        send("/prompt")
+        screen("56-prompt", "Request preview", "Inspect five files", editor=False, absent=hidden)
+        tm("send-keys", "Escape")
+        screen("56-prompt-closed", "Verifying…", "Message Ollama", "esc stop", absent=hidden)
+        tm("send-keys", "-l", "keep my draft")
+        screen("56-draft", "Verifying…", "│ keep my draft", absent=hidden)
+        finish_verify.set()
+        done = screen("56-complete", "✓ Verification complete", "│ keep my draft", "shift+tab permissions",
+                      absent=(*hidden, "Verifying…"))
+        assert done.count("All five files inspected.") == 1, done
+        tm("send-keys", "C-u")
+        send("Inspect them again")
+        screen("56-again", "Verifying…", "esc stop", absent=hidden)
+        tm("send-keys", "Escape")
+        screen("56-canceled", "Interrupted", "shift+tab permissions", absent=(*hidden, "Verifying…"))
+        history = tm("capture-pane", "-p", "-S", "-")
+        assert history.count("✓ Verification complete") == 1, history
+
+        before = len(server.suggestions)
+        tm("new-window", "-c", str(project), shlex.join([str(binary), "run", "suggest-local"]))
+        screen("57-default-ready", "Send a message", editor=False, absent=("shift+tab permissions",))
+        send("Check default chat")
+        screen("57-default-answer", "Finished Check default chat", "Send a message", editor=False)
+        send("/save")
+        screen("57-default-usage", "/save <modelname>", "/save <file>.json", editor=False)
+        assert not (project / "chat.json").exists()
+        send("/save example")
+        screen("57-default-model", "Created new model 'example'", editor=False)
+        created, = server.creates
+        assert created["model"] == "example" and created["from"] == "suggest-local"
+        assert [m["content"] for m in created["messages"]] == ["Check default chat", "Finished Check default chat"]
+        assert not (project / "example.json").exists()
+        send("/save example.json")
+        screen("57-default-export", "Saved example.json", editor=False)
+        assert json.loads((project / "example.json").read_text())["messages"] == created["messages"]
+        send("/load suggest-local-saved")
+        screen("57-default-load", "Loading model 'suggest-local-saved'", editor=False)
+        assert len(server.suggestions) == before
+        assert server.efforts["Check default chat"] is True
+
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "suggest-local-saved", "--keepalive", "5m"]))
+        screen("57-plain-ready", "Restored user message", "Send a message", editor=False)
+        send("Check a plain chat")
+        screen("57-plain-answer", "Finished Check a plain chat", "Send a message", editor=False)
+        send("/save")
+        screen("57-plain-default", "Saved chat.json", editor=False)
+        send("/save plain.json.json")
+        screen("57-plain-saved", "Saved plain.json", editor=False)
+        plain = json.loads((project / "plain.json").read_text())
+        assert json.loads((project / "chat.json").read_text()) == plain
+        assert len(server.creates) == 1
+        assert plain["model"] == "suggest-local-saved" and plain["keep_alive"]
+        assert [m["content"] for m in plain["messages"]] == [
+            "Restored user message", "Check a plain chat", "Finished Check a plain chat"
+        ]
+        send("/clear")
+        screen("57-plain-clear", "Cleared session context", editor=False)
+        send("/save empty.json")
+        screen("57-plain-empty", "no conversation to save", editor=False)
+        assert not (project / "empty.json").exists()
+        send("/load")
+        screen("57-plain-load", "Loaded chat.json", editor=False)
+        send("/load example")
+        screen("57-plain-named", "Loaded example.json", editor=False)
+        send("Continue plain export")
+        screen("57-plain-continued", "Finished Continue plain export", editor=False)
+        restored = server.restored["Continue plain export"]
+        assert restored["model"] == "suggest-local-saved" and restored["messages"][:-1] == created["messages"]
+
+        tm("new-window", "-c", str(project), shlex.join(agent_run))
+        screen("58-picker", "Select model to run", "editor", editor=False)
+        send("editor")
+        screen("58-selected", "editor", "shift+tab permissions")
+
+        # Recent tmux can exercise the terminal mode negotiation as well as the key decoder.
+        extended_keys = tm("show-options", "-sqv", "extended-keys-format").strip()
+        if extended_keys:
+            tm("set-option", "-s", "extended-keys", "on")
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--yolo"]))
+        screen("59-full", "·  full", "shift+tab permissions")
+        for name in ("01-ask", "01-auto", "01-full", "02-live-full", "59-full"):
+            footer = next(line for line in (screens / (name + ".ansi")).read_text().splitlines() if "writer:cloud  ·  " in line)
+            assert footer.startswith("\x1b[2mwriter:cloud"), f"{name}: expected a dim footer, got {footer!r}"
+        tm("send-keys", "-l", "First line")
+        if extended_keys:
+            tm("send-keys", "S-Enter")
+        else:
+            tm("send-keys", "-l", "\x1b[13;2u")
+        tm("send-keys", "-l", "Second line")
+        screen("59-newline", "│ First line", "│ Second line", "shift+tab permissions", absent=("Finished First",))
+        tm("send-keys", "Enter")
+        screen("59-submit", "Finished First line\nSecond line", "Message Ollama", "shift+tab permissions")
+        assert "First line" not in server.efforts and server.efforts["First line\nSecond line"] is THINK_OMITTED
+
+        for theme, colors in (("light", "0;15"), ("dark", "15;0")):
+            name = "60-" + theme
+            tm("new-window", "-c", str(project), shlex.join(["env", "COLORFGBG=" + colors, *agent_run, MODEL]))
+            tm("resize-window", "-x", "116", "-y", "22")
+            resized(name + "-ready", 116, "shift+tab permissions")
+            send("Show the test command")
+            screen(name, "Run go test from the repo root.", f"```sh\n{SHELL_COMMAND}\n```", "Done.", "shift+tab permissions")
+            tm("send-keys", "PageUp")
+            screen(name + "-history", "Run go test", "```sh", SHELL_COMMAND, "ctrl+o tools", editor=False)
+            for view in (name, name + "-history"):
+                capture = (screens / (view + ".ansi")).read_text()
+                foregrounds = {word: tuple(map(int, (r, g, b))) for r, g, b, word in
+                               re.findall(r"\x1b\[38;2;(\d+);(\d+);(\d+)m([^\x1b\n]+)", capture)}
+                accents = {foregrounds[key] for key in ("go test", "go", '"TestChat"')}
+                assert len(accents) == 3, (view, foregrounds)
+                assert all((sum(rgb) > 3 * 128) == (theme == "dark") for rgb in accents), (view, accents)
+    finally:
+        finish_verify.set()
+        cancel_verify.set()
+        request_tool.set()
+        finish_preview.set()
+        finish_hello.set()
+        finish_copy.set()
+        (project / "ready").touch()
+        (project / "viewer-ready").touch()
+        for event in (start_burst, close_fence, finish, stop, release_tags, finish_viewport, viewer_approval, release_reviewer, release_suggestion,
+                      finish_local_review, finish_warmup, finish_idle_allocation, finish_reload, finish_account, finish_allocation):
+            event.set()
+        tm("kill-server", check=False)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("screens", type=Path)
+    parser.add_argument("--compaction", action="store_true", help="Run only the compaction checkpoints")
+    args = parser.parse_args()
+    binary, screens = args.binary.resolve(), args.screens.resolve()
+    screens.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory() as root, ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            run(server, Path(root), binary, screens, args.compaction)
+        finally:
+            server.shutdown()

@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/manifest"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 	modeltypes "github.com/ollama/ollama/types/model"
 )
 
@@ -31,7 +31,11 @@ func Open(modelName string) (*Root, error) {
 	if err != nil {
 		return nil, err
 	}
+	return OpenManifest(m)
+}
 
+// OpenManifest scans a parsed manifest for per-tensor quantization metadata.
+func OpenManifest(m *manifest.Manifest) (*Root, error) {
 	root := &Root{
 		Manifest:    m,
 		tensorQuant: make(map[string]*TensorQuantInfo),

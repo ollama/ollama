@@ -14,7 +14,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/nn"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 func init() {
@@ -101,8 +101,6 @@ type Model struct {
 
 	tok *tokenizer.Tokenizer
 	*Config
-
-	weightPrefix string
 }
 
 type MTPHead struct {
@@ -1104,7 +1102,6 @@ func (m *Model) loadMTPHead(linears model.LinearFactory, tensors map[string]*mlx
 
 func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	layout := resolveTensorPathLayout(tensors)
-	m.weightPrefix = layout.containerPrefix
 	backbonePrefix := layout.containerPrefix + layout.backbonePrefix
 	cfg := m.Config
 

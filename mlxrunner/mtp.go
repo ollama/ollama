@@ -178,10 +178,14 @@ func (d *mtpDraftSession) settle(next *mlx.Array) {
 	if len(d.drafter.spec.draftKV) == 0 {
 		return
 	}
+	d.queueFrontier(next)
+	d.flush()
+}
+
+func (d *mtpDraftSession) queueFrontier(next *mlx.Array) {
 	if d.frontierHidden != nil && d.frontier-1 == d.committedDraftOffset+d.pendingCount {
 		d.queueCacheWrites(next.ExpandDims(-1), d.frontierHidden.Clone())
 	}
-	d.flush()
 }
 
 func (d *mtpDraftSession) close() {
@@ -210,12 +214,12 @@ func (d *mtpDraftSession) queueCacheWrites(tokens, hiddens *mlx.Array) {
 }
 
 // flush writes the pending pairs to the draft caches in one head forward,
-// dropping speculative entries past the committed range first and holding
-// the last row's logits and aux hidden for the next proposal chain.
+// holding the last row's logits and aux hidden for the next proposal chain.
+// The speculative entries a proposal writes past the committed range are
+// dropped first, with or without a pending pair: a request can end with a
+// proposal whose round never verified, and its draft caches must still end
+// level with the target's.
 func (d *mtpDraftSession) flush() {
-	if len(d.pendingTokens) == 0 {
-		return
-	}
 	spec := d.drafter.spec
 	for _, c := range spec.draftKV {
 		if c.Offset() > d.committedDraftOffset {
@@ -223,6 +227,9 @@ func (d *mtpDraftSession) flush() {
 				panic(fmt.Sprintf("mtp: draft cache rewind to %d failed", d.committedDraftOffset))
 			}
 		}
+	}
+	if len(d.pendingTokens) == 0 {
+		return
 	}
 
 	// Evaluating the state forces the draft writes: a session that never
@@ -249,6 +256,99 @@ func (d *mtpDraftSession) flush() {
 	})
 	d.setHeld(out[0], out[1])
 	d.committedDraftOffset += n
+}
+
+// flushMTPBatch coalesces equal-length pending runs without padding their caches.
+// Unequal runs and the pending-token cap keep the ordinary one-row flush.
+func flushMTPBatch(sessions []*mtpDraftSession) {
+	if len(sessions) == 1 {
+		sessions[0].flush()
+		return
+	}
+	n := sessions[0].pendingCount
+	for _, d := range sessions {
+		if d.pendingCount != n {
+			panic("mtp: flush rows have different lengths")
+		}
+	}
+	targets, drafts := mtpBatchLayers(sessions)
+	for _, d := range sessions {
+		for _, c := range d.drafter.spec.draftKV {
+			if c.Offset() > d.committedDraftOffset && !c.Restore(nil, d.committedDraftOffset) {
+				panic(fmt.Sprintf("mtp: draft cache rewind to %d failed", d.committedDraftOffset))
+			}
+		}
+	}
+	out := mlx.ScopedAsyncEval(func() []*mlx.Array {
+		rows := make([]*batch.Batch, len(sessions))
+		for i, d := range sessions {
+			ids, hidden := d.takePending()
+			rows[i] = &batch.Batch{
+				InputIDs: ids, Hidden: hidden,
+				SeqOffsets: []int32{int32(d.committedDraftOffset)}, SeqQueryLens: []int32{int32(n)},
+				Media: d.flushMedia(d.committedDraftOffset + n + 1), Layout: d.layout,
+			}
+		}
+		hidden, aux := forwardMTPBatch(sessions, rows, targets, drafts)
+		hidden, aux = lastHiddenRow(hidden), lastHiddenRow(aux)
+		var out []*mlx.Array
+		for i := range sessions {
+			index := mlx.FromValues([]int32{int32(i)}, 1)
+			out = append(out, hidden.TakeAxis(index, 0), aux.TakeAxis(index, 0))
+		}
+		for _, d := range sessions {
+			for _, c := range d.drafter.spec.draftKV {
+				out = append(out, c.State()...)
+			}
+		}
+		return out
+	})
+	for i, d := range sessions {
+		d.setHeld(out[2*i], out[2*i+1])
+		d.committedDraftOffset += n
+	}
+}
+
+// mtpBatchLayers validates both bundles before pending state or owners change.
+// The views borrow the owners and remain valid while the cohort stays the same.
+func mtpBatchLayers(sessions []*mtpDraftSession) ([]cache.Layer, []cache.Layer) {
+	targets, drafts := make([][]cache.Cache, len(sessions)), make([][]cache.Cache, len(sessions))
+	for i, d := range sessions {
+		targets[i], drafts[i] = d.drafter.spec.targets, d.drafter.spec.draftKV
+	}
+	targetLayers, err := cache.Batch(targets)
+	if err != nil {
+		panic(err)
+	}
+	draftLayers, err := cache.Batch(drafts)
+	if err != nil {
+		panic(err)
+	}
+	return targetLayers, draftLayers
+}
+
+// forwardMTPBatch uses prevalidated cache views for equal-length input rows.
+// Target caches remain read-only; the draft writes only its own cache bundle.
+func forwardMTPBatch(sessions []*mtpDraftSession, rows []*batch.Batch, targets, drafts []cache.Layer) (*mlx.Array, *mlx.Array) {
+	b := &batch.Batch{}
+	ids, hidden := make([]*mlx.Array, len(rows)), make([]*mlx.Array, len(rows))
+	for i, row := range rows {
+		ids[i], hidden[i] = row.InputIDs, row.Hidden
+		b.SeqOffsets = append(b.SeqOffsets, row.SeqOffsets[0])
+		b.SeqQueryLens = append(b.SeqQueryLens, row.SeqQueryLens[0])
+		if len(row.Layout) > 0 {
+			if b.Layout == nil {
+				b.Layout = make([]any, len(rows))
+			}
+			b.Layout[i] = row.Layout[0]
+		}
+		for _, item := range row.Media {
+			item.Seq = i
+			b.Media = append(b.Media, item)
+		}
+	}
+	b.InputIDs, b.Hidden = mlx.Concatenate(ids, 0), mlx.Concatenate(hidden, 0)
+	return sessions[0].drafter.spec.draft.Forward(b, targets, drafts)
 }
 
 // takePending returns the buffered pairs as one batch, advancing past them.
@@ -349,4 +449,77 @@ func (d *mtpDraftSession) propose(current *mlx.Array, maxTokens int) *draftCandi
 
 func lastHiddenRow(hidden *mlx.Array) *mlx.Array {
 	return hidden.Slice(mlx.Slice(), mlx.Slice(hidden.Dim(1)-1), mlx.Slice())
+}
+
+// proposeMTPBatch advances every row one draft position at a time. Sampling
+// history, RNG and the speculative cache frontier still belong to each session.
+func proposeMTPBatch(sessions []*mtpDraftSession, current []*mlx.Array, n int) []*draftCandidates {
+	targets, drafts := mtpBatchLayers(sessions)
+	cached := len(sessions[0].drafter.spec.draftKV) > 0
+	if cached {
+		for i, d := range sessions {
+			d.queueFrontier(current[i])
+		}
+		for i, d := range sessions {
+			if d.pendingCount == 0 {
+				continue
+			}
+			group := []*mtpDraftSession{d}
+			for _, peer := range sessions[i+1:] {
+				if peer.pendingCount == d.pendingCount {
+					group = append(group, peer)
+				}
+			}
+			flushMTPBatch(group)
+		}
+	}
+	candidates := make([]*draftCandidates, len(sessions))
+	mlx.ScopedAsyncEval(func() []*mlx.Array {
+		rows := make([]*batch.Batch, len(sessions))
+		prefix := make([]*mlx.Array, len(sessions))
+		dists := make([][]sampler.Distribution, len(sessions))
+		for i, d := range sessions {
+			rows[i] = &batch.Batch{
+				InputIDs: current[i].ExpandDims(-1), Hidden: d.frontierHidden,
+				SeqOffsets: []int32{int32(d.frontier - 1)}, SeqQueryLens: []int32{1}, Layout: d.layout,
+			}
+		}
+		for step := range n {
+			var hidden, aux *mlx.Array
+			if step == 0 && cached {
+				h, a := make([]*mlx.Array, len(sessions)), make([]*mlx.Array, len(sessions))
+				for i, d := range sessions {
+					h[i], a[i] = d.heldHidden, d.heldAuxHidden
+				}
+				hidden, aux = mlx.Concatenate(h, 0), mlx.Concatenate(a, 0)
+			} else {
+				hidden, aux = forwardMTPBatch(sessions, rows, targets, drafts)
+			}
+			logits := sessions[0].drafter.spec.draft.Unembed(hidden)
+			for i, d := range sessions {
+				spec := d.drafter.spec
+				rowLogits := logits.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice()).Squeeze(1)
+				dist := spec.r.Sampler.Distribution(spec.slotID, rowLogits, prefix[i])
+				token := spec.r.Sampler.SampleDistribution(spec.slotID, dist).ExpandDims(-1)
+				dists[i] = append(dists[i], dist)
+				if prefix[i] == nil {
+					prefix[i] = token
+				} else {
+					prefix[i] = prefix[i].Concatenate(1, token)
+				}
+				rows[i].InputIDs = token
+				rows[i].Hidden = aux.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())
+				if cached {
+					rows[i].SeqOffsets[0] = int32(d.frontier + step)
+				}
+			}
+		}
+		var arrays []*mlx.Array
+		for i := range sessions {
+			candidates[i] = &draftCandidates{tokens: prefix[i], dist: sampler.ConcatenateDistributions(dists[i])}
+			arrays = append(arrays, candidates[i].Arrays()...)
+		}
+		return arrays
+	})
+	return candidates
 }

@@ -153,16 +153,22 @@ const (
 	missingModelFail
 )
 
+// ShouldOpenBrowser reports whether to open a browser automatically.
+// On headless Linux, browser helpers may start a text browser in the terminal.
+func ShouldOpenBrowser() bool {
+	return runtime.GOOS != "linux" || os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
+}
+
 // OpenBrowser opens the URL in the user's browser.
 func OpenBrowser(url string) {
+	if !ShouldOpenBrowser() {
+		return
+	}
+
 	switch runtime.GOOS {
 	case "darwin":
 		_ = exec.Command("open", url).Start()
 	case "linux":
-		// Skip on headless systems where no display server is available
-		if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
-			return
-		}
 		_ = exec.Command("xdg-open", url).Start()
 	case "windows":
 		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()

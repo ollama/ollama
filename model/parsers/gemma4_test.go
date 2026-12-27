@@ -1535,3 +1535,37 @@ func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
 		t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
+	const args = `{questions:[{id:"source",options:[{label:Metrics (e.g., CPU, memory),description:"Metrics"},{label:Docs (e.g., guides)"}]]}`
+
+	tests := []struct {
+		name   string
+		chunks []string
+	}{
+		{name: "closed_call", chunks: []string{"Let me ask.<|tool_call>call:request_user_input" + args + "<tool_call|>"}},
+		{name: "unclosed_call_at_done", chunks: []string{"<|tool_call>call:request_user_input" + args}},
+		{name: "streamed_call", chunks: []string{"<|tool_call>call:request_user_input{questions:[", args[len("{questions:["):], "<tool_call|>"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := &Gemma4Parser{hasThinkingSupport: true}
+			parser.Init(nil, nil, &api.ThinkValue{Value: false})
+
+			var err error
+			for i, chunk := range tt.chunks {
+				_, _, _, err = parser.Add(chunk, i == len(tt.chunks)-1)
+				if err != nil {
+					break
+				}
+			}
+			if err == nil {
+				t.Fatal("Add() error = nil, want an invalid tool call error")
+			}
+			if !strings.Contains(err.Error(), `invalid arguments in call to tool "request_user_input"`) {
+				t.Errorf("error = %q, want it to name the tool", err)
+			}
+		})
+	}
+}

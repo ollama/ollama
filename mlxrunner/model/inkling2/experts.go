@@ -1,7 +1,12 @@
 package inkling2
 
 import (
+	"math"
+	"slices"
+
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlxrunner/batch"
+	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
 
@@ -37,7 +42,7 @@ func (e expertBank) gather(values, indices *mlx.Array, sorted bool) *mlx.Array {
 	}
 	// Rows of a short forward often share experts; read each one once.
 	if !sorted {
-		if out := mlx.ShortGatherQMM(values, e.Weight, e.BlockScales, indices, mode); out != nil {
+		if out := shortGatherQMM(values, e.Weight, e.BlockScales, indices, mode); out != nil {
 			return out
 		}
 	}
@@ -71,7 +76,7 @@ func mxfp8ExpertInput(x *mlx.Array) *mlx.Array {
 }
 
 func routeExperts(logits, bias *mlx.Array, topK int, scale float32) (indices, weights *mlx.Array) {
-	if indices, weights := mlx.RouteSigmoidTopK(logits, bias, topK, scale); indices != nil {
+	if indices, weights := routeSigmoidTopK(logits, bias, topK, scale); indices != nil {
 		return indices, weights
 	}
 	selection := logits.Sigmoid()
@@ -117,6 +122,7 @@ func (e routedExperts) routerLogits(x *mlx.Array) *mlx.Array {
 	input := x
 	if tokens > shortTargetRows {
 		input = x.Reshape(batch*tokens, width).AsType(mlx.DTypeFloat32)
+		return router.Forward(input).Reshape(batch*tokens, e.Router.Dim(0))
 	} else if !mlx.MetalIsAvailable() {
 		input = x.AsType(mlx.DTypeFloat32)
 	}
@@ -148,7 +154,7 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch
 	// Grouped products use BF16 tiles. Quantized activations are exact in BF16.
 	dtype := mlx.DTypeFloat32
 	if grouped {
-		dtype = mlx.DTypeBFloat16
+		dtype = groupedDType()
 	}
 	x := flat.ExpandDims(1).ExpandDims(1)
 	var values, xmax *mlx.Array
@@ -173,18 +179,32 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch
 		}
 		xmaxStride = 1
 	}
-	var plan *mlx.InklingNVFP4ExpertPlan
+	// The grouped NVFP4 kernel (M2-class prefill) shares one tile table between
+	// the gate/up and down products.
+	var tiles *mlx.Array
+	if grouped && nvfp4 && groupedKernel() {
+		tiles = groupedTiles(indices, e.GateUp.Weight.Dim(0))
+	}
+	product := func(bank expertBank, v *mlx.Array) *mlx.Array {
+		if tiles != nil {
+			if out := groupedGEMM(v.Reshape(routes, -1), bank.Weight, bank.BlockScales, tiles, dtype); out != nil {
+				return out
+			}
+		}
+		return bank.gather(v, indices, grouped)
+	}
+	var plan *nvfp4ExpertPlan
 	var down, downMax *mlx.Array
 	if nvfp4 && !grouped {
 		if batch >= 4 && rows <= batch*shortTargetRows {
-			plan = mlx.NewInklingNVFP4ExpertPlan(indices)
+			plan = newNVFP4ExpertPlan(indices)
 		}
 		// The short gate/up gather finishes the SwiGLU in its epilogue, so
 		// only the down quantizer remains.
 		activated := plan.GateUp(values, e.GateUp.Weight, e.GateUp.BlockScales, xmax, e.GateUp.Maxima,
 			e.GateUp.Denominator, weights, e.gateCap, e.upCap, nvfp4ActivationDenominator)
 		if activated == nil {
-			activated = mlx.ShortGatherNVFP4SwiGLU(values, e.GateUp.Weight, e.GateUp.BlockScales, indices, xmax,
+			activated = shortGatherNVFP4SwiGLU(values, e.GateUp.Weight, e.GateUp.BlockScales, indices, xmax,
 				e.GateUp.Maxima, e.GateUp.Denominator, weights, xmaxStride, e.gateCap, e.upCap,
 				nvfp4ActivationDenominator)
 		}
@@ -193,12 +213,12 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch
 		}
 	}
 	if down == nil {
-		inner := e.GateUp.gather(values, indices, grouped).Reshape(routes, -1)
+		inner := product(e.GateUp, values).Reshape(routes, -1)
 		if nvfp4 {
-			down, downMax = mlx.NVFP4SwiGLUQuantize(inner, xmax, e.GateUp.Maxima, e.GateUp.Denominator,
+			down, downMax = nvfp4SwiGLUQuantize(inner, xmax, e.GateUp.Maxima, e.GateUp.Denominator,
 				indices, weights, xmaxStride, e.gateCap, e.upCap, nvfp4ActivationDenominator, dtype)
 		} else {
-			down = mlx.MXFP8SwiGLUQuantize(inner, weights, e.gateCap, e.upCap, dtype)
+			down = mxfp8SwiGLUQuantize(inner, weights, e.gateCap, e.upCap, dtype)
 		}
 		if down == nil {
 			return nil
@@ -211,10 +231,45 @@ func (e routedExperts) combineQuantized(flat, indices, weights *mlx.Array, batch
 	}
 	dots := plan.Down(down, e.Down.Weight, e.Down.BlockScales)
 	if dots == nil {
-		dots = e.Down.gather(down, indices, grouped)
+		dots = product(e.Down, down)
 	}
-	return mlx.ExpertSum(dots.Reshape(routes, width), downMax, e.Down.Maxima, e.Down.Denominator,
+	return expertSum(dots.Reshape(routes, width), downMax, e.Down.Maxima, e.Down.Denominator,
 		indices, inverse, e.topK, nvfp4ActivationDenominator)
+}
+
+// expertTail is routedExperts.forward followed by conv.forwardAdd, with the
+// down products, expert sum and convolution in one launch. It returns nil
+// where that launch cannot run, before building anything.
+func (e routedExperts) expertTail(x, residual *mlx.Array, dtype mlx.DType, conv shortConv, b *batch.Batch, layerCache cache.Layer) *mlx.Array {
+	batchSize, tokens, width := x.Dim(0), x.Dim(1), x.Dim(2)
+	recurrent, ok := layerCache.(cache.Recurrent)
+	if !ok || batchSize != 1 || tokens > 8 || e.GateUp.Maxima == nil || e.Down.Maxima == nil ||
+		x.DType() != mlx.DTypeBFloat16 || !mlx.MetalIsAvailable() ||
+		slices.ContainsFunc(b.SeqQueryLens, func(n int32) bool { return int(n) != tokens }) {
+		return nil
+	}
+	rows := batchSize * tokens
+	flat := x.Reshape(rows, width)
+	indices, weights := routeExperts(e.routerLogits(x), e.Bias, e.topK, e.routeScale)
+	values, xmax := mlx.QuantizeNVFP4Activation4Over6(flat.ExpandDims(1).ExpandDims(1), nvfp4ActivationDenominator)
+	values = values.AsType(mlx.DTypeFloat32)
+	activated := shortGatherNVFP4SwiGLU(values, e.GateUp.Weight, e.GateUp.BlockScales, indices, xmax,
+		e.GateUp.Maxima, e.GateUp.Denominator, weights, e.topK, e.gateCap, e.upCap, nvfp4ActivationDenominator)
+	if activated == nil {
+		return nil
+	}
+	down, downMax := mlx.QuantizeNVFP4Activation4Over6(activated, nvfp4ActivationDenominator)
+	history := recurrent.Get(b, mlx.DTypeBFloat16)
+	scale := float32(1 / math.Sqrt(float64(conv.Weight.Dim(0)+1)))
+	// Stock down gather, then the expert sum and convolution in one launch.
+	inner := e.Down.gather(down.Reshape(rows, e.topK, 1, -1), indices, false).Reshape(rows*e.topK, width)
+	out, sum, next := expertSumConv(inner, downMax, e.Down.Maxima, e.Down.Denominator, indices,
+		history.ConvState(), conv.Weight, residual, e.topK, nvfp4ActivationDenominator, scale, dtype)
+	if out == nil {
+		return nil
+	}
+	putConvStates(recurrent, b, history, sum, next)
+	return out
 }
 
 func (e routedExperts) gateUpInput(flat, indices, scores *mlx.Array) *mlx.Array {
