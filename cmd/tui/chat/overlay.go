@@ -3,6 +3,7 @@ package chat
 import (
 	"slices"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -14,6 +15,7 @@ import (
 
 type overlay struct {
 	approval *approvalPrompt
+	asked    time.Time
 	picker   *tui.SelectorModel
 	command  string
 }
@@ -53,37 +55,19 @@ func (m *chatModel) openPage(title, subtitle string, lines func(int) []string) t
 		return nil
 	}
 	m.transcript.page = &textPage{title: title, subtitle: subtitle, lines: lines}
-	return m.transcript.enterReader()
+	return tea.EnterAltScreen // Without the mouse, so text can be selected.
 }
 
 func (t *transcript) reading() bool {
-	return t.toolView != nil || t.page != nil
-}
-
-// Mouse reporting also captures drags. Leave selection to the terminal
-// while a static page or tool snapshot covers the chat.
-func (t *transcript) enterReader() tea.Cmd {
-	switch t.live.screen {
-	case liveReader:
-		return tea.DisableMouse
-	case livePreview:
-		return nil
-	}
-	return tea.EnterAltScreen
+	return t.page != nil
 }
 
 func (t *transcript) closeReader() tea.Cmd {
 	if !t.reading() {
 		return nil
 	}
-	t.toolView, t.page = nil, nil
-	switch t.live.screen {
-	case liveReader:
-		return tea.EnableMouseCellMotion
-	case livePreview:
-		return nil
-	}
-	return tea.Sequence(tea.ExitAltScreen, t.printCommitted())
+	t.page = nil
+	return tea.Sequence(tea.ExitAltScreen, t.print())
 }
 
 type Picker struct {
@@ -165,13 +149,6 @@ type textPage struct {
 	title, subtitle string
 	lines           func(width int) []string
 	scroll          int
-}
-
-func (m *chatModel) openCommandPage(name, text string) tea.Cmd {
-	text = tui.TerminalText(text)
-	return m.openPage(name, "Command output", func(width int) []string {
-		return strings.Split(ansi.Hardwrap(text, width, true), "\n")
-	})
 }
 
 func (m *textPage) move(delta int, l layout) {
