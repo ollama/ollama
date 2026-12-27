@@ -104,7 +104,8 @@ type DisplayChange struct {
 
 func (d DisplayChange) apply(m *chatModel) tea.Cmd {
 	before := m.state.Preferences
-	m.state.Preferences, m.notice = d.Preferences, d.Notice
+	m.state.Preferences = d.Preferences
+	m.confirm(d.Notice)
 	m.transcript.show.thinking, m.transcript.stale = !d.HideThinking, before.HideThinking != d.HideThinking
 	if before.WordWrap != d.WordWrap || before.HideThinking != d.HideThinking {
 		return tea.Sequence(m.transcript.print(), m.transcript.reflow(m.state, m.layout))

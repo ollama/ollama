@@ -510,6 +510,30 @@ func TestToggleThinkingAfterLoad(t *testing.T) {
 	}
 }
 
+func TestConfirmationsGoAway(t *testing.T) {
+	m := chatModel{layout: newLayout(80, 24)}
+	press := func(key tea.KeyType) noticeOver {
+		if _, cmd := m.Update(tea.KeyMsg{Type: key}); cmd == nil || m.notice == "" {
+			t.Fatalf("no timer for %q", m.notice)
+		}
+		return noticeOver{m.passed, m.notice}
+	}
+	first := press(tea.KeyCtrlT)
+	press(tea.KeyCtrlT)
+	last := press(tea.KeyCtrlT)
+	if m.Update(first); m.notice != first.text {
+		t.Fatal("an earlier timer cleared a newer notice")
+	}
+	if m.Update(last); m.notice != "" {
+		t.Fatalf("%q stayed", m.notice)
+	}
+	last = press(tea.KeyCtrlO)
+	m.notice = "Stopping…"
+	if m.Update(last); m.notice != "Stopping…" {
+		t.Fatal("a timer cleared a notice that has to stay")
+	}
+}
+
 func TestHiddenThinkingStaysPrivateWhenExpanded(t *testing.T) {
 	state := State{SessionState: SessionState{SuppressThinking: true}}
 	msgs := []api.Message{{Role: "assistant", Thinking: "private", Content: "previous answer"}}
