@@ -33,6 +33,17 @@ scrape_configs:
 | `ollama_model_loads_total` | counter | Model loads by `outcome`: `success` or `error` |
 | `ollama_memory_bytes` | gauge | Memory used by loaded models by `device`: `gpu` or `cpu` |
 
+These have a `model` label, with the name used in the request, and a `reason` label, which is `stop` or `length`, or empty for embeddings:
+
+| Metric | Type | Description |
+| :- | :- | :- |
+| `ollama_prompt_eval_total` | counter | Prompt tokens, including cached ones |
+| `ollama_prompt_eval_duration_seconds_total` | counter | Time spent evaluating prompts |
+| `ollama_eval_total` | counter | Generated tokens |
+| `ollama_eval_duration_seconds_total` | counter | Time spent generating tokens |
+| `ollama_load_duration_seconds_total` | counter | Time requests spent waiting for the model to load |
+| `ollama_total_duration_seconds_total` | counter | Total time of complete responses |
+
 `status` is one of these:
 
 | Status | Meaning |
@@ -66,6 +77,12 @@ Prompt tokens served from the cache:
 rate(ollama_cached_tokens_total[5m]) / rate(ollama_prompt_tokens_total[5m])
 ```
 
+Generated tokens per second, for each model:
+
+```
+sum by (model) (rate(ollama_eval_total[5m])) / sum by (model) (rate(ollama_eval_duration_seconds_total[5m]))
+```
+
 ## Privacy
 
-Metrics never include prompts, responses, model names, API keys or addresses. They do show how busy the server is, to anyone who can reach it.
+Metrics never include prompts, responses, API keys or addresses. They do show how busy the server is, and the names of the models it has used, to anyone who can reach it.

@@ -267,3 +267,55 @@ func TestMetricsLoads(t *testing.T) {
 	got, _ = scrapeMetrics(t, srv)
 	require.EqualValues(t, 1, got[`ollama_model_loads_total{outcome="error"}`])
 }
+
+type embedRunner struct{ llm.LlamaServer }
+
+func (embedRunner) Embedding(context.Context, string, [][]byte) ([]float32, int, error) {
+	return []float32{1}, 7, nil
+}
+
+func TestMetricsByModel(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	createParserModel(t, &Server{}, "native", "")
+	createParserModel(t, &Server{}, "rendered", "qwen3")
+
+	srv := newMetricsServer(t, newServerWithMockRunner(t, &mockRunner{
+		LlamaServer: embedRunner{},
+		CompletionFn: func(_ context.Context, _ llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
+			fn(llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonLength, PromptEvalCount: 10, PromptEvalDuration: 2 * time.Second, EvalCount: 5, EvalDuration: time.Second})
+			return nil
+		},
+		ChatFn: func(_ context.Context, _ llm.ChatRequest, fn func(llm.ChatResponse)) error {
+			fn(llm.ChatResponse{Done: true, PromptEvalCount: 20, PromptEvalDuration: 4 * time.Second, EvalCount: 6, EvalDuration: 3 * time.Second})
+			return nil
+		},
+	}))
+	for _, r := range []struct{ path, body string }{
+		{"/api/generate", `{"model":"rendered","prompt":"hi","raw":true}`},
+		{"/api/chat", `{"model":"rendered","messages":[{"role":"user","content":"hi"}]}`},
+		{"/api/chat", `{"model":"native","messages":[{"role":"user","content":"hi"}]}`},
+		{"/api/embed", `{"model":"native","input":"hi"}`},
+	} {
+		status, body := post(t, t.Context(), srv.URL+r.path, r.body)
+		require.Equal(t, http.StatusOK, status, body)
+	}
+
+	got, _ := scrapeMetrics(t, srv)
+	for name, want := range map[string]float64{
+		`ollama_prompt_eval_total{model="rendered",reason="length"}`:                  20,
+		`ollama_prompt_eval_duration_seconds_total{model="rendered",reason="length"}`: 4,
+		`ollama_eval_total{model="rendered",reason="length"}`:                         10,
+		`ollama_eval_duration_seconds_total{model="rendered",reason="length"}`:        2,
+		`ollama_prompt_eval_total{model="native",reason="stop"}`:                      20,
+		`ollama_prompt_eval_duration_seconds_total{model="native",reason="stop"}`:     4,
+		`ollama_eval_total{model="native",reason="stop"}`:                             6,
+		`ollama_eval_duration_seconds_total{model="native",reason="stop"}`:            3,
+		`ollama_prompt_eval_total{model="native",reason=""}`:                          7,
+	} {
+		require.Equal(t, want, got[name], name)
+	}
+	for _, series := range []string{`model="rendered",reason="length"`, `model="native",reason="stop"`, `model="native",reason=""`} {
+		require.Positive(t, got["ollama_total_duration_seconds_total{"+series+"}"], series)
+		require.Positive(t, got["ollama_load_duration_seconds_total{"+series+"}"], series)
+	}
+}

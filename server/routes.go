@@ -833,6 +833,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.DoneReason = cr.DoneReason.String()
 				res.TotalDuration = time.Since(checkpointStart)
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
+				s.measureModel(req.Model, res.DoneReason, res.Metrics)
 
 				if !req.Raw {
 					var tokens []int
@@ -1441,6 +1442,12 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		LoadDuration:    checkpointLoaded.Sub(checkpointStart),
 		PromptEvalCount: int(totalTokens),
 	}
+	s.measureModel(req.Model, "", api.Metrics{
+		TotalDuration:      resp.TotalDuration,
+		LoadDuration:       resp.LoadDuration,
+		PromptEvalCount:    resp.PromptEvalCount,
+		PromptEvalDuration: resp.TotalDuration - resp.LoadDuration,
+	})
 	c.JSON(http.StatusOK, resp)
 }
 
@@ -3507,6 +3514,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				res.DoneReason = r.DoneReason.String()
 				res.TotalDuration = time.Since(checkpointStart)
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
+				s.measureModel(req.Model, res.DoneReason, res.Metrics)
 			}
 
 			if builtinParser != nil {
@@ -3673,6 +3681,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 				res.DoneReason = r.DoneReason.String()
 				res.TotalDuration = time.Since(checkpointStart)
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
+				s.measureModel(req.Model, res.DoneReason, res.Metrics)
 			}
 
 			ch <- res

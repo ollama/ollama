@@ -55,6 +55,19 @@ func measureResponse(ctx context.Context, done bool, m api.Metrics) {
 	req.Done(m.PromptEvalCount, cached, m.EvalCount, m.EvalDuration)
 }
 
+// measureModel records a complete response under the name the client used for
+// the model. Embeddings have no reason.
+func (s *Server) measureModel(model, reason string, m api.Metrics) {
+	s.metrics.AddModelUsage(model, reason, metrics.ModelUsage{
+		PromptTokens:     m.PromptEvalCount,
+		CompletionTokens: m.EvalCount,
+		Total:            m.TotalDuration,
+		Load:             m.LoadDuration,
+		Prompt:           m.PromptEvalDuration,
+		Completion:       m.EvalDuration,
+	})
+}
+
 // lastMemorySize returns a function that never waits for the runner.
 func lastMemorySize(runner llm.LlamaServer) func() (total, vram uint64) {
 	if r, ok := runner.(interface{ LastMemorySize() (total, vram uint64) }); ok {

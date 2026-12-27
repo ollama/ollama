@@ -22,7 +22,8 @@ var (
 )
 
 // Metrics holds the counts served at /metrics. The zero value is ready to use.
-// Label values are fixed here so that a client can never add a series.
+// Label values are fixed here so that a client can never add a series, except
+// for usage, which only grows when an installed model completes a response.
 type Metrics struct {
 	running, waiting atomic.Int64
 	requests         [len(statuses)]atomic.Uint64
@@ -35,6 +36,7 @@ type Metrics struct {
 
 	mu     sync.Mutex
 	models map[uint64]func() (total, vram uint64)
+	usage  map[modelKey]ModelUsage
 }
 
 type histogram struct {
@@ -123,6 +125,8 @@ func (m *Metrics) Write(w io.Writer) error {
 	header("memory_bytes", "gauge", "Memory used by loaded models.")
 	fmt.Fprintf(&b, "ollama_memory_bytes{device=\"gpu\"} %d\n", gpu)
 	fmt.Fprintf(&b, "ollama_memory_bytes{device=\"cpu\"} %d\n", cpu)
+
+	m.writeModelUsage(&b)
 
 	_, err := w.Write(b.Bytes())
 	return err
