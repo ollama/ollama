@@ -359,6 +359,227 @@ install_cuda_driver_yum() {
     $SUDO $PACKAGE_MANAGER -y install cuda-drivers
 }
 
+# Enable Debian's contrib component only for active deb sources that provide
+# main without already enabling contrib, avoiding duplicate apt warnings.
+enable_debian_contrib() {
+    local apt_sources_list="${1:-/etc/apt/sources.list}"
+    local apt_sources_dir="${2:-/etc/apt/sources.list.d}"
+    local debian_sources="$apt_sources_dir/debian.sources"
+    local contrib_list="$apt_sources_dir/contrib.list"
+    local contrib_sources="$apt_sources_dir/contrib.sources"
+    local contrib_tmp
+    local existing_contrib
+    local tmp_contrib_list
+    local tmp_contrib_sources
+    local f
+    local wrote=false
+    local list_awk
+    local sources_awk
+
+    contrib_tmp=$(mktemp -d "${TEMP_DIR:-/tmp}/ollama-contrib.XXXXXX")
+    existing_contrib="$contrib_tmp/existing_contrib"
+    tmp_contrib_list="$contrib_tmp/contrib.list"
+    tmp_contrib_sources="$contrib_tmp/contrib.sources"
+    : > "$existing_contrib"
+    : > "$tmp_contrib_list"
+    : > "$tmp_contrib_sources"
+
+    # POSIX awk parsers reused for both pass 1 (collect) and pass 2 (emit).
+    list_awk='
+    BEGIN {
+        if (existing_file != "") {
+            while ((getline line < existing_file) > 0) existing[line] = 1
+            close(existing_file)
+        }
+    }
+    function norm_uri(u) {
+        sub(/\/+$/, "", u)
+        return u
+    }
+    {
+        line = $0
+        sub(/^[[:space:]]+/, "", line)
+        if (line == "" || substr(line, 1, 1) == "#") next
+        if (line !~ /^deb[[:space:]]/) next
+        sub(/^deb[[:space:]]+/, "", line)
+        opt = ""
+        if (substr(line, 1, 1) == "[") {
+            end = index(line, "]")
+            if (end == 0) next
+            opt = substr(line, 1, end) " "
+            line = substr(line, end + 1)
+            sub(/^[[:space:]]+/, "", line)
+        }
+        n = split(line, toks, /[[:space:]]+/)
+        ntoks = 0
+        for (i = 1; i <= n; i++) {
+            if (substr(toks[i], 1, 1) == "#") break
+            ntoks++
+        }
+        if (ntoks < 3) next
+        has_main = 0
+        has_contrib = 0
+        for (i = 3; i <= ntoks; i++) {
+            if (toks[i] == "main") has_main = 1
+            if (toks[i] == "contrib") has_contrib = 1
+        }
+        key = norm_uri(toks[1]) "\t" toks[2]
+        if (mode == "collect") {
+            if (has_contrib) print key
+        } else if (has_main && !has_contrib && !(key in existing)) {
+            existing[key] = 1
+            print "deb " opt toks[1] " " toks[2] " contrib"
+        }
+    }'
+
+    sources_awk='
+    BEGIN {
+        if (existing_file != "") {
+            while ((getline line < existing_file) > 0) existing[line] = 1
+            close(existing_file)
+        }
+        emitted = 0
+    }
+    function trim(s) {
+        sub(/^[[:space:]]+/, "", s)
+        sub(/[[:space:]]+$/, "", s)
+        return s
+    }
+    function norm_uri(u) {
+        sub(/\/+$/, "", u)
+        return u
+    }
+    function reset_stanza() {
+        types_val = ""
+        uris_val = ""
+        suites_val = ""
+        comps_val = ""
+        enabled_val = ""
+        other_count = 0
+        cur_key = ""
+    }
+    function flush_stanza(    en, nt, nu, ns, nc, i, j, k, has_deb, has_main, has_contrib, t, u, s, c, missing, key) {
+        en = tolower(trim(enabled_val))
+        if (en == "no" || en == "false" || en == "0") { reset_stanza(); return }
+        has_deb = 0
+        nt = split(trim(types_val), t, /[[:space:]]+/)
+        for (i = 1; i <= nt; i++) {
+            if (t[i] == "deb") has_deb = 1
+        }
+        has_main = 0
+        has_contrib = 0
+        nc = split(trim(comps_val), c, /[[:space:]]+/)
+        for (i = 1; i <= nc; i++) {
+            if (c[i] == "main") has_main = 1
+            if (c[i] == "contrib") has_contrib = 1
+        }
+        nu = split(trim(uris_val), u, /[[:space:]]+/)
+        ns = split(trim(suites_val), s, /[[:space:]]+/)
+        if (mode == "collect") {
+            if (has_deb && has_contrib) {
+                for (i = 1; i <= nu; i++) {
+                    for (j = 1; j <= ns; j++) print norm_uri(u[i]) "\t" s[j]
+                }
+            }
+        } else if (has_deb && has_main && !has_contrib) {
+            for (i = 1; i <= nu; i++) {
+                missing = ""
+                for (j = 1; j <= ns; j++) {
+                    key = norm_uri(u[i]) "\t" s[j]
+                    if (!(key in existing)) {
+                        existing[key] = 1
+                        missing = (missing == "" ? s[j] : missing " " s[j])
+                    }
+                }
+                if (missing != "") {
+                    if (emitted) print ""
+                    emitted = 1
+                    print "Types: deb"
+                    print "URIs: " u[i]
+                    print "Suites: " missing
+                    print "Components: contrib"
+                    for (k = 1; k <= other_count; k++) print other_lines[k]
+                }
+            }
+        }
+        reset_stanza()
+    }
+    FNR == 1 { flush_stanza() }
+    /^[[:space:]]*$/ { flush_stanza(); next }
+    /^#/ { next }
+    /^[[:space:]]+[^[:space:]]/ {
+        val = trim($0)
+        if (cur_key == "types") types_val = types_val " " val
+        else if (cur_key == "uris") uris_val = uris_val " " val
+        else if (cur_key == "suites") suites_val = suites_val " " val
+        else if (cur_key == "components") comps_val = comps_val " " val
+        else if (cur_key == "enabled") enabled_val = enabled_val " " val
+        else if (mode == "emit" && other_count > 0) other_lines[other_count] = other_lines[other_count] "\n" $0
+        next
+    }
+    {
+        colon = index($0, ":")
+        if (colon == 0) next
+        cur_key = tolower(substr($0, 1, colon - 1))
+        val = trim(substr($0, colon + 1))
+        if (cur_key == "types") types_val = val
+        else if (cur_key == "uris") uris_val = val
+        else if (cur_key == "suites") suites_val = val
+        else if (cur_key == "components") comps_val = val
+        else if (cur_key == "enabled") enabled_val = val
+        else if (mode == "emit") other_lines[++other_count] = $0
+    }
+    END { flush_stanza() }'
+
+    # Pass 1: collect active (uri, suite) pairs that already enable contrib,
+    # excluding the generated contrib.list/contrib.sources so re-runs stay clean.
+    set --
+    [ -f "$apt_sources_list" ] && set -- "$@" "$apt_sources_list"
+    for f in "$apt_sources_dir"/*.list; do
+        [ -f "$f" ] || continue
+        [ "${f##*/}" = "contrib.list" ] && continue
+        set -- "$@" "$f"
+    done
+    if [ "$#" -gt 0 ]; then
+        awk -v mode=collect -v existing_file="" "$list_awk" "$@" >> "$existing_contrib"
+    fi
+
+    set --
+    for f in "$apt_sources_dir"/*.sources; do
+        [ -f "$f" ] || continue
+        [ "${f##*/}" = "contrib.sources" ] && continue
+        set -- "$@" "$f"
+    done
+    if [ "$#" -gt 0 ]; then
+        awk -v mode=collect -v existing_file="" "$sources_awk" "$@" >> "$existing_contrib"
+    fi
+
+    # Pass 2: emit only missing contrib entries for active deb main sources.
+    if [ -f "$apt_sources_list" ]; then
+        awk -v mode=emit -v existing_file="$existing_contrib" "$list_awk" "$apt_sources_list" > "$tmp_contrib_list"
+    fi
+    if [ -f "$debian_sources" ]; then
+        awk -v mode=emit -v existing_file="$existing_contrib" "$sources_awk" "$debian_sources" > "$tmp_contrib_sources"
+    fi
+
+    if [ -s "$tmp_contrib_list" ]; then
+        if [ "$wrote" = false ]; then
+            status 'Enabling contrib sources...'
+            wrote=true
+        fi
+        ${SUDO:-} tee "$contrib_list" < "$tmp_contrib_list" > /dev/null
+    fi
+    if [ -s "$tmp_contrib_sources" ]; then
+        if [ "$wrote" = false ]; then
+            status 'Enabling contrib sources...'
+            wrote=true
+        fi
+        ${SUDO:-} tee "$contrib_sources" < "$tmp_contrib_sources" > /dev/null
+    fi
+
+    rm -rf "$contrib_tmp"
+}
+
 # ref: https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#ubuntu
 # ref: https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#debian
 install_cuda_driver_apt() {
@@ -371,11 +592,7 @@ install_cuda_driver_apt() {
 
     case $1 in
         debian)
-            status 'Enabling contrib sources...'
-            $SUDO sed 's/main/contrib/' < /etc/apt/sources.list | $SUDO tee /etc/apt/sources.list.d/contrib.list > /dev/null
-            if [ -f "/etc/apt/sources.list.d/debian.sources" ]; then
-                $SUDO sed 's/main/contrib/' < /etc/apt/sources.list.d/debian.sources | $SUDO tee /etc/apt/sources.list.d/contrib.sources > /dev/null
-            fi
+            enable_debian_contrib
             ;;
     esac
 
