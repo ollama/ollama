@@ -50,10 +50,17 @@ func (o *inlineOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// keepLast saves the last row of a view that got shorter. When that row is the
+// same as before, Bubble Tea leaves it, then erases from its start instead of
+// from the row below.
+func keepLast(frame []byte) []byte {
+	return bytes.ReplaceAll(frame, []byte("\n"+ansi.EraseScreenBelow), []byte("\n\n"+ansi.EraseScreenBelow+ansi.CursorUp(1)))
+}
+
 func (o *inlineOutput) write(p []byte) (int, error) {
 	// Only inline frames end in CR. Alternate-screen frames use absolute positioning.
 	if len(p) < 2 || p[len(p)-1] != '\r' {
-		return o.File.Write(p)
+		return o.File.Write(keepLast(p))
 	}
 	frame := bytes.TrimPrefix(p, []byte(o.rewind))
 	prefix, view, found := bytes.Cut(frame, []byte(inlineStart))
@@ -74,7 +81,7 @@ func (o *inlineOutput) write(p []byte) (int, error) {
 	out = append(out, prefix...)
 	// A frame prepared before SIGWINCH can reach an already narrower pane.
 	out = append(out, ansi.ResetAutoWrapMode...)
-	out = append(out, view...)
+	out = append(out, keepLast(view)...)
 	out = append(out, ansi.SetAutoWrapMode...)
 	out = append(out, o.rewind...)
 	if _, err := o.File.Write(out); err != nil {
