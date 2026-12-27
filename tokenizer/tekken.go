@@ -1,10 +1,8 @@
 package tokenizer
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"strings"
 )
 
 // maxTekkenSpecialTokens bounds default_num_special_tokens; Mistral's
@@ -22,16 +20,16 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 			DefaultVocabSize int    `json:"default_vocab_size"`
 			NumSpecialTokens int    `json:"default_num_special_tokens"`
 		} `json:"config"`
-		Vocab []struct {
-			Rank       int    `json:"rank"`
-			TokenBytes string `json:"token_bytes"`
-		} `json:"vocab"`
 		SpecialTokens []struct {
 			Rank     int    `json:"rank"`
 			TokenStr string `json:"token_str"`
 		} `json:"special_tokens"`
 	}
-	if err := json.Unmarshal(data, &src); err != nil {
+	rest, vocab, err := scanTekken(data)
+	if err == nil {
+		err = json.Unmarshal(rest, &src)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("parse tekken.json: %w", err)
 	}
 	cfg := src.Config
@@ -43,8 +41,8 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 	numRanks := size - numSpecial
 	// The vocabulary list bounds the ranks; this bounds the special IDs, so a
 	// config field cannot size the tables on its own.
-	if numSpecial < len(src.SpecialTokens) || numSpecial > maxTekkenSpecialTokens || numRanks <= 0 || numRanks > len(src.Vocab) {
-		return nil, fmt.Errorf("tekken.json: invalid vocabulary size %d with %d special tokens and %d ranks", size, numSpecial, len(src.Vocab))
+	if numSpecial < len(src.SpecialTokens) || numSpecial > maxTekkenSpecialTokens || numRanks <= 0 || numRanks > len(vocab) {
+		return nil, fmt.Errorf("tekken.json: invalid vocabulary size %d with %d special tokens and %d ranks", size, numSpecial, len(vocab))
 	}
 
 	split, err := compileSplit(cfg.Pattern, "Isolated", false)
@@ -55,44 +53,27 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 		vocab: &Vocabulary{
 			Values:  make([]string, size),
 			Reverse: make(map[string]int32, numRanks),
-			Merges:  make(map[string]int, numRanks),
 			BOS:     -1,
 			PAD:     -1,
 		},
-		pretokenizer:     []pretokenizer{split},
-		ignoreMerges:     true,
-		nativeRankCount:  numRanks,
-		nativeRankOffset: numSpecial,
-		specialTokens:    make(map[string]int32, numSpecial),
+		pretokenizer:  []pretokenizer{split},
+		ignoreMerges:  true,
+		specialTokens: make(map[string]int32, numSpecial),
 	}
 
-	for _, entry := range src.Vocab {
-		if entry.Rank >= numRanks {
+	for _, entry := range vocab {
+		if entry.rank >= numRanks {
 			continue // Ranks past the model's vocabulary are never produced.
 		}
-		raw, err := base64.StdEncoding.DecodeString(entry.TokenBytes)
-		if err != nil || entry.Rank < 0 {
-			return nil, fmt.Errorf("tekken.json: invalid vocabulary entry %d", entry.Rank)
+		if entry.rank < 0 {
+			return nil, fmt.Errorf("tekken.json: invalid rank %d", entry.rank)
 		}
-		var encoded strings.Builder
-		for _, b := range raw {
-			encoded.WriteRune(byteToRune[b])
+		if err := t.addRank(numSpecial+entry.rank, entry.token); err != nil {
+			return nil, fmt.Errorf("tekken.json: invalid vocabulary entry %d: %w", entry.rank, err)
 		}
-		value := encoded.String()
-		id := int32(numSpecial + entry.Rank)
-		if t.vocab.Values[id] != "" {
-			return nil, fmt.Errorf("tekken.json: duplicate rank %d", entry.Rank)
-		}
-		if _, exists := t.vocab.Reverse[value]; exists {
-			return nil, fmt.Errorf("tekken.json: duplicate token at rank %d", entry.Rank)
-		}
-		t.vocab.Values[id] = value
-		t.vocab.Reverse[value] = id
 	}
-	for b, r := range byteToRune {
-		if _, ok := t.vocab.Reverse[string(r)]; !ok {
-			return nil, fmt.Errorf("tekken.json: vocabulary is missing byte 0x%02x", b)
-		}
+	if err := t.compileRanks(); err != nil {
+		return nil, fmt.Errorf("tekken.json: %w", err)
 	}
 
 	for _, special := range src.SpecialTokens {
@@ -108,26 +89,9 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 			t.vocab.Values[id] = value
 		}
 		t.specialTokens[value] = int32(id)
-		t.specialTokenMatcher.add(value, value)
+		t.specialTokenMatcher.add(value, value, addedTokenOptions{})
 	}
 
-	// Every valid split of a rank merges at that rank, as in LoadTiktoken.
-	for id := numSpecial; id < size; id++ {
-		value := t.vocab.Values[id]
-		for split := range value {
-			if split == 0 {
-				continue
-			}
-			left, right := value[:split], value[split:]
-			if _, ok := t.vocab.Reverse[left]; !ok {
-				continue
-			}
-			if _, ok := t.vocab.Reverse[right]; ok {
-				t.vocab.Merges[left+" "+right] = id
-			}
-		}
-	}
-	initByteTokens(t)
 	bos, okBOS := t.specialTokens["<s>"]
 	eos, okEOS := t.specialTokens["</s>"]
 	if !okBOS || !okEOS {
@@ -138,5 +102,6 @@ func LoadTekken(data []byte) (*Tokenizer, error) {
 	if pad, ok := t.specialTokens["<pad>"]; ok {
 		t.vocab.PAD = pad
 	}
+	t.prepare()
 	return t, nil
 }

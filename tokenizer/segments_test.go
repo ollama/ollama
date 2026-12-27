@@ -85,3 +85,113 @@ func TestEncodeSegmentsMatchesEncode(t *testing.T) {
 		})
 	}
 }
+
+func segmentOptionsTokenizer(t testing.TB) *Tokenizer {
+	t.Helper()
+	return loadTestTokenizer(t, []byte(`{
+		"model":{"type":"BPE","vocab":{"a":0,"b":1,"Ġ":2},"merges":[]},
+		"normalizer":{"type":"NFC"},
+		"added_tokens":[
+			{"id":3,"content":"ab","single_word":true},
+			{"id":4,"content":"<x>","lstrip":true,"rstrip":true},
+			{"id":5,"content":"[é]","normalized":true,"lstrip":true,"rstrip":true},
+			{"id":6,"content":"ba","normalized":true,"single_word":true}
+		]
+	}`))
+}
+
+func TestEncodeSegmentsAddedTokenOptions(t *testing.T) {
+	tok := segmentOptionsTokenizer(t)
+	for _, tc := range []struct {
+		name     string
+		segments []Segment
+		want     []int32
+	}{
+		{"strip markup", []Segment{{Text: "a  "}, {Text: "<x>"}, {Text: "  b"}}, []int32{0, 4, 1}},
+		{"strip across literal", []Segment{{Text: "a "}, {Text: " ", Literal: true}, {Text: "<x>"}, {Text: "\u2003", Literal: true}, {Text: " b"}}, []int32{0, 4, 1}},
+		{"normalized strip", []Segment{{Text: "a  ", Literal: true}, {Text: "[e"}, {Text: "\u0301] "}, {Text: " b", Literal: true}}, []int32{0, 5, 1}},
+		{"literal on left", []Segment{{Text: "a", Literal: true}, {Text: "ab"}}, []int32{0, 0, 1}},
+		{"literal on right", []Segment{{Text: "ba"}, {Text: "b", Literal: true}}, []int32{1, 0, 1}},
+		{"literal inside token", []Segment{{Text: "a"}, {Text: "b", Literal: true}}, []int32{0, 1}},
+		{"literal inside normalized token", []Segment{{Text: "b"}, {Text: "a", Literal: true}}, []int32{1, 0}},
+		{"literal spelling", []Segment{{Text: " "}, {Text: "ab", Literal: true}, {Text: " "}}, []int32{2, 0, 1, 2}},
+		{"empty literal", []Segment{{Text: "a"}, {Literal: true}, {Text: "b"}}, []int32{3}},
+		{"given tokens", []Segment{{Text: "a "}, {Tokens: []int32{7}}, {Text: "<x>"}}, []int32{0, 2, 7, 4}},
+		{"empty token list", []Segment{{Text: "a"}, {Tokens: []int32{}}, {Text: "b"}}, []int32{0, 1}},
+		{"parallel", slices.Repeat([]Segment{{Text: "a "}, {Text: "<"}, {Text: "x>"}, {Text: " b", Literal: true}}, 1024), slices.Repeat([]int32{0, 4, 1}, 1024)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tok.EncodeSegments(tc.segments, false); !slices.Equal(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func FuzzEncodeSegments(f *testing.F) {
+	models := []*Tokenizer{segmentOptionsTokenizer(f), loadTestTokenizer(f, miniLlamaBytes(f))}
+	f.Add("a", "ab")
+	f.Add("a  <x", ">  b")
+	f.Add("a  [e", "\u0301] b")
+	f.Add("ba", "\u200db")
+	f.Add("hello <|end_of_", "text|>世界")
+	f.Add("\xc3", "\xa9")
+	f.Fuzz(func(t *testing.T, left, right string) {
+		if len(left)+len(right) > 8192 {
+			return
+		}
+		for _, tok := range models {
+			// None of these separators can be part of a marker. They can
+			// still affect word boundaries, stripping and ordinary merges.
+			for _, sep := range []string{"", "c", "\u2003", "\u200d"} {
+				segs := []Segment{{Text: left}, {Text: sep, Literal: true}, {Text: right}}
+				want := tok.Encode(left+sep+right, false)
+				if got := tok.EncodeSegments(segs, false); !slices.Equal(got, want) {
+					t.Fatalf("encoding %q | %q | %q changed token IDs", left, sep, right)
+				}
+			}
+
+			// Literal text should encode as if neither matcher existed.
+			plain := *tok
+			plain.specialTokenMatcher = addedTokenMatcher{}
+			plain.normalizedTokenMatcher = addedTokenMatcher{}
+			literal := []Segment{{Text: left, Literal: true}, {Text: right, Literal: true}}
+			if !slices.Equal(tok.EncodeSegments(literal, false), plain.Encode(left+right, false)) {
+				t.Fatalf("literal segments %q and %q changed token IDs", left, right)
+			}
+
+			// Provided IDs end both matching and merging across the join.
+			ids := []int32{1, 2}
+			segs := []Segment{{Text: left}, {Text: "<x>", Tokens: ids}, {Text: right}}
+			want := slices.Concat(tok.Encode(left, false), ids, tok.Encode(right, false))
+			if got := tok.EncodeSegments(segs, false); !slices.Equal(got, want) {
+				t.Fatalf("given tokens between %q and %q changed token IDs", left, right)
+			}
+		}
+	})
+}
+
+func TestEncodeSegmentsNFC(t *testing.T) {
+	tok := loadTestTokenizer(t, miniLlamaBytes(t))
+	tok.normalizeNFC = true
+	for _, tc := range []struct{ left, right, composed string }{
+		{"e", "\u0301", "é"},
+		{"ᄀ", "ᅡᆨ", "각"},
+		{"a\u0315", "\u0300", "à\u0315"},
+		{strings.Repeat("prefix ", 640) + "e", "\u0301", strings.Repeat("prefix ", 640) + "é"},
+	} {
+		want := tok.Encode(tc.composed, false)
+		for _, literal := range []bool{true, false} {
+			segs := []Segment{{Text: tc.left, Literal: literal}, {Text: tc.right, Literal: !literal}}
+			if got := tok.EncodeSegments(segs, false); !slices.Equal(got, want) {
+				t.Errorf("NFC across segment boundary before %q changed IDs (literal first %v)", tc.right, literal)
+			}
+		}
+	}
+	// An explicit marker must still break composition.
+	segs := []Segment{{Text: "e"}, {Text: "<|end_of_text|>"}, {Text: "\u0301", Literal: true}}
+	want := tok.Encode("e<|end_of_text|>\u0301", false)
+	if got := tok.EncodeSegments(segs, false); !slices.Equal(got, want) {
+		t.Errorf("composed across a marker: got %v, want %v", got, want)
+	}
+}

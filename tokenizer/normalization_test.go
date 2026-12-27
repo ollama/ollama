@@ -4,10 +4,56 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/text/unicode/norm"
 )
 
-// These synthetic vocabularies isolate added-token normalization from prefix
-// insertion.
+func TestLongNFCSequences(t *testing.T) {
+	tok := &Tokenizer{normalizeNFC: true}
+	acute := strings.Repeat("\u0301", 31)
+	for _, tc := range []struct{ name, input, want string }{
+		{"compose", "a" + acute, "á" + strings.Repeat("\u0301", 30)},
+		{"decompose", strings.Repeat("\u0344", 60), strings.Repeat("\u0308\u0301", 60)},
+		{"reorder", "a" + strings.Repeat("\u0315\u0300", 20), "à" + strings.Repeat("\u0300", 19) + strings.Repeat("\u0315", 20)},
+		{"compose past boundary", "a" + strings.Repeat("\u0316", 31) + "\u0301", "á" + strings.Repeat("\u0316", 31)},
+		{"literal joiner", "e\u0301\u034f" + acute + "각", "é\u034f" + acute + "각"},
+		{"multiple runs", acute + "x" + acute, acute + "x" + acute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tok.normalize(tc.input); got != tc.want {
+				t.Errorf("normalized text = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNFCStable(t *testing.T) {
+	for r := range rune(0x20000) {
+		if r >= 0xd800 && r < 0xe000 || !nfcStable(r) && !nfcBytes[string(r)[0]] {
+			continue
+		}
+		if s := string(r); !norm.NFC.PropertiesString(s).BoundaryBefore() || norm.NFC.String(s) != s {
+			t.Fatalf("NFC can change %U", r)
+		}
+	}
+}
+
+func TestNFCBlocks(t *testing.T) {
+	// Move text that composes, or that looks like it, across a whole block.
+	for _, s := range []string{"é", "e\u0301", "ê\u0301", "\u0301", "\u212b", "\u1112\u1161\u11ab", "\uac00\u11a8", "か\u3099", "ห\u0e49", "\u05d1\u05bc\u05b0", "\u05d1\u05b0\u05bc", "❤\ufe0f", "\xff\u0301"} {
+		for i := range 130 {
+			text := strings.Repeat("a", i) + s + strings.Repeat("中 b", 40) + s
+			want := norm.NFC.String(text)
+			if got := normalizeNFC(text); got != want {
+				t.Fatalf("normalizeNFC(%q) = %q, want %q", text, got, want)
+			}
+			if isNFC(text) != (want == text) {
+				t.Fatalf("isNFC(%q) = %t", text, !(want == text))
+			}
+		}
+	}
+}
+
 func TestAddedTokenNormalization(t *testing.T) {
 	const mixed = "  ▁▁  "
 	const repeats = encodeParallelMinInputBytes/len(mixed) + 1
