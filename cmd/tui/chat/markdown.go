@@ -33,7 +33,7 @@ func (r markdownRenderer) render(markdown string) string {
 	inCodeBlock := false
 	codeLanguage := ""
 	var codeLines []string
-	afterBlock := false
+	afterBlock, afterRule, afterHeading := false, false, false
 	for i := 0; i < len(source); i++ {
 		line := strings.TrimRight(source[i], "\r")
 		trimmed := strings.TrimSpace(line)
@@ -41,10 +41,17 @@ func (r markdownRenderer) render(markdown string) string {
 			rendered = markdownGap(rendered)
 		}
 		afterBlock = false
+		if trimmed != "" && !inCodeBlock && !markdownThematicBreak(trimmed) {
+			_, heading := markdownHeading(trimmed)
+			if afterRule || heading && !afterHeading {
+				rendered = markdownSection(rendered)
+			}
+			afterRule, afterHeading = false, heading
+		}
 
 		if strings.HasPrefix(trimmed, "```") {
 			if inCodeBlock {
-				rendered = append(rendered, r.codeBlock(codeLines, codeLanguage)...)
+				rendered = append(rendered, hang(r.narrow().codeBlock(codeLines, codeLanguage))...)
 				codeLines = nil
 				inCodeBlock = false
 				codeLanguage = ""
@@ -69,7 +76,7 @@ func (r markdownRenderer) render(markdown string) string {
 		}
 
 		if markdownThematicBreak(trimmed) {
-			rendered = append(rendered, chatMetaStyle.Render(strings.Repeat("─", r.width)))
+			afterRule = true
 			continue
 		}
 		if markdownBlockquoteStart(line) {
@@ -91,8 +98,11 @@ func (r markdownRenderer) render(markdown string) string {
 		}
 
 		if heading, ok := markdownHeading(trimmed); ok {
-			head := wrapInlineRunes(parseMarkdownInline(heading, markdownStrong), r.width, r.scrollback)
-			rendered = append(markdownGap(rendered), head...)
+			head := parseMarkdownInline(heading, markdownStrong)
+			for i := range head {
+				head[i].style &^= markdownCode // A heading is one color.
+			}
+			rendered = append(markdownGap(rendered), wrapInlineRunes(head, r.width, r.scrollback)...)
 			continue
 		}
 
@@ -107,7 +117,7 @@ func (r markdownRenderer) render(markdown string) string {
 		rendered = append(rendered, r.wrap(line, r.width)...)
 	}
 	if inCodeBlock {
-		rendered = append(rendered, r.openBlock(codeLines, codeLanguage)...)
+		rendered = append(rendered, hang(r.narrow().openBlock(codeLines, codeLanguage))...)
 	}
 	return strings.Join(rendered, "\n")
 }
@@ -117,6 +127,25 @@ func markdownGap(rows []string) []string {
 		return append(rows, "")
 	}
 	return rows
+}
+
+// markdownSection leaves two blank rows before a heading, or where the model
+// drew a line. The space says it without one.
+func markdownSection(rows []string) []string {
+	for len(rows) > 0 && strings.TrimSpace(rows[len(rows)-1]) == "" {
+		rows = rows[:len(rows)-1]
+	}
+	if len(rows) == 0 {
+		return rows
+	}
+	return append(rows, "", "")
+}
+
+// startsSection reports whether text opens with a heading or a line.
+func startsSection(text string) bool {
+	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	_, heading := markdownHeading(line)
+	return heading || markdownThematicBreak(line)
 }
 
 func markdownHeading(line string) (string, bool) {
@@ -703,6 +732,12 @@ func indentOf(line string) int {
 }
 
 const wholeLines = 1 << 20
+
+// narrow leaves room to set a block of code apart from the text around it.
+func (r markdownRenderer) narrow() markdownRenderer {
+	r.width = max(1, r.width-gutter)
+	return r
+}
 
 func (r markdownRenderer) codeBlock(source []string, language string) []string {
 	code := strings.ReplaceAll(strings.Join(source, "\n"), "\t", "    ")

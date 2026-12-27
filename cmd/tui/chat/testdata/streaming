@@ -930,13 +930,13 @@ def run(server, root, binary, screens, compaction_only):
         screen("51-copy-draft", "  keep this draft", "  second line")
         finish_copy.set()
         # -J joins terminal soft wraps but preserves application-inserted newlines.
-        code = "\n".join("  " + line for line in COPY_CODE.split("\n"))
+        code = "\n".join("    " + line for line in COPY_CODE.split("\n"))
         for width in (64, 96):
             tm("resize-window", "-x", str(width), "-y", "26")
             resized(f"51-copy-{width}", width, "Copy complete", "  keep this draft", "  second line")
             time.sleep(.3)
             joined = tm("capture-pane", "-pJ", "-S", "-")
-            for part in (code, "\n  " + COPY_COMMAND + "\n", "  Copy complete"):
+            for part in (code, "\n    " + COPY_COMMAND + "\n", "  Copy complete"):
                 assert joined.count(part) == 1, (part, joined)
 
         tm("send-keys", "C-u")
@@ -1190,7 +1190,7 @@ def run(server, root, binary, screens, compaction_only):
             tm("resize-window", "-x", "116", "-y", "22")
             resized(name + "-ready", 116, "Send a message")
             send("Show the test command")
-            screen(name, "Run go test from the repo root.", "\n  " + SHELL_COMMAND + "\n", "Done.")
+            screen(name, "Run go test from the repo root.", "\n    " + SHELL_COMMAND + "\n", "Done.")
             capture = (screens / (name + ".ansi")).read_text()
             foregrounds = {word.strip(): tuple(map(int, (r, g, b))) for r, g, b, word in
                            re.findall(r"\x1b\[38;2;(\d+);(\d+);(\d+)m([^\x1b\n]+)", capture)}

@@ -24,6 +24,7 @@ type block struct {
 
 	edge    bool    // starts at the left edge, not in the text column
 	joins   bool    // sits right under the block before it, or the shell
+	section bool    // starts a new part of an answer, two rows down
 	past    bool    // above what the shell has written since
 	gone    bool    // leaves the conversation when an earlier message is sent again
 	shown   showing // the settings that produced printed
@@ -40,13 +41,24 @@ func (b *block) render(width int, show showing) []string {
 func (b *block) rows(width int, show showing) []string {
 	switch {
 	case b.make != nil:
-		return strings.Split(strings.Trim(b.make(width), "\n"), "\n")
+		if text := strings.Trim(b.make(width), "\n"); text != "" {
+			return strings.Split(text, "\n")
+		}
+		return nil
 	case b.step != nil:
 		return stepRows(*b.step, width, show.output)
 	case b.steps != nil:
 		return groupRows(b.steps, width, show, false)
 	}
 	return b.text
+}
+
+// above is the space between the block and the one before it.
+func (b *block) above() []string {
+	if b.section {
+		return []string{"", ""}
+	}
+	return []string{""}
 }
 
 // has reports whether the block contains output (ctrl+o) or thinking (ctrl+t).
@@ -90,7 +102,7 @@ func (m *transcript) layOut(i int) []string {
 		}
 	}
 	if gap {
-		rows = append([]string{""}, rows...)
+		rows = append(b.above(), rows...)
 	}
 	b.printed = rows
 	return b.paint(rows)
@@ -286,7 +298,7 @@ func (m *transcript) all(width int) []string {
 			continue
 		}
 		if len(rows) > 0 && !b.joins {
-			rows = append(rows, "")
+			rows = append(rows, b.above()...)
 		}
 		rows = append(rows, lines...)
 	}

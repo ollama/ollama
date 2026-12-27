@@ -157,7 +157,11 @@ func (m *transcript) reflow(s State, l layout) tea.Cmd {
 	if m.live.answer != "" {
 		text := tui.TerminalText(m.live.answer[m.live.printed:])
 		if s.WordWrap {
-			text = renderAnswer(closeMarks(text), l.width, false, &m.live.code)
+			text = closeMarks(text)
+			section := m.live.printed > 0 && startsSection(text)
+			if text = renderAnswer(text, l.width, false, &m.live.code); section {
+				text = "\n" + strings.TrimLeft(text, "\n")
+			}
 		}
 		if m.live.speaking = strings.TrimSpace(ansi.Strip(text)) != ""; m.live.speaking {
 			lines = append(lines, strings.Split(ansi.Hardwrap(text, l.width, true), "\n")...)
@@ -175,8 +179,9 @@ func (m *transcript) commit(s State) tea.Cmd {
 		return nil
 	}
 	text := m.live.answer[m.live.printed : m.live.printed+end]
+	print := m.addAnswer(text, s)
 	m.live.printed += end
-	return m.addAnswer(text, s)
+	return print
 }
 
 func (m *transcript) addAnswer(text string, s State) tea.Cmd {
@@ -184,7 +189,9 @@ func (m *transcript) addAnswer(text string, s State) tea.Cmd {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	return m.add(answerBlock(text, s.WordWrap))
+	b := answerBlock(text, s.WordWrap)
+	b.section = s.WordWrap && m.live.printed > 0 && startsSection(text)
+	return m.add(b)
 }
 
 func answerBlock(text string, wordWrap bool) block {
@@ -199,9 +206,10 @@ func answerBlock(text string, wordWrap bool) block {
 var listItem = regexp.MustCompile(`^\s*([-*+]|\d+[.)])\s`)
 
 // finishedParagraphs is the length of what later words can't change: everything
-// before the last blank line, unless that is inside a code block or a list.
+// before the last blank line, unless that is inside a code block or a list. A
+// heading or a line stays with what comes after it.
 func finishedParagraphs(text string) (end int) {
-	var code, list, blank bool
+	var code, list, blank, opens bool
 	for at := 0; at < len(text); {
 		line, _, whole := strings.Cut(text[at:], "\n")
 		words := strings.TrimSpace(line)
@@ -209,7 +217,7 @@ func finishedParagraphs(text string) (end int) {
 			blank = true
 		} else if whole || len(words) >= 4 { // Fewer could still become a list item.
 			item := listItem.MatchString(line)
-			if blank && !code && line[0] != ' ' && line[0] != '\t' && !(list && item) {
+			if blank && !code && !opens && line[0] != ' ' && line[0] != '\t' && !(list && item) {
 				end, list = at, false
 			}
 			blank = false
@@ -217,6 +225,7 @@ func finishedParagraphs(text string) (end int) {
 				code = !code
 			}
 			list = list || item && !code
+			opens = !code && startsSection(line)
 		}
 		if !whole {
 			break
