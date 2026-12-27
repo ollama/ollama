@@ -21,16 +21,16 @@ var (
 	codeCache = make(map[[2]string][]string)
 )
 
+// Names stay plain. Blue is for code in a sentence.
 func codeStyle(dark bool, name string) *chroma.Style {
-	c := []string{"#6532e0", "#077f3a", "#ad5200", "#1a5ce0", "#626262", "#d11f2a"}
+	c := []string{"#6532e0", "#077f3a", "#ad5200", "#626262", "#d11f2a"}
 	if dark {
-		c = []string{"#b39dff", "#4fdd8f", "#ffb565", "#7aa9ff", "#989898", "#ff8085"}
+		c = []string{"#b39dff", "#4fdd8f", "#ffb565", "#989898", "#ff8085"}
 	}
 	return chroma.MustNewStyle(name, chroma.StyleEntries{
 		chroma.Keyword: c[0], chroma.LiteralString: c[1], chroma.LiteralNumber: c[2],
-		chroma.NameFunction: c[3], chroma.NameBuiltin: c[3], chroma.NameTag: c[3],
-		chroma.Comment: "italic " + c[4], chroma.Punctuation: "",
-		chroma.GenericInserted: c[1], chroma.GenericDeleted: c[5],
+		chroma.Comment: "italic " + c[3], chroma.Punctuation: "",
+		chroma.GenericInserted: c[1], chroma.GenericDeleted: c[4],
 	})
 }
 
@@ -47,12 +47,6 @@ func colorCode(language, source string) (string, bool) {
 	tokens, err := chroma.Tokenise(chroma.Coalesce(lexer), nil, source)
 	if err != nil {
 		return source, false
-	}
-	for i := range tokens[:max(0, len(tokens)-1)] {
-		// Many languages don't tell a call from any other name.
-		if t := &tokens[i]; (t.Type == chroma.Name || t.Type == chroma.NameOther) && strings.HasPrefix(tokens[i+1].Value, "(") {
-			t.Type = chroma.NameFunction
-		}
 	}
 	style := lightCode
 	if lipgloss.HasDarkBackground() {

@@ -58,7 +58,7 @@ func TestChatCompletedCodeBlockSurvivesLaterStreamingRender(t *testing.T) {
 	state := State{Preferences: Preferences{WordWrap: true}}
 	m.live.answer = "```go\npackage main\n"
 	m.reflow(state, l)
-	if got := strings.Join(m.live.lines, "\n"); stripChatANSI(got) != "package main" || got == "package main" {
+	if got := strings.Join(m.live.lines, "\n"); stripChatANSI(got) != "  package main" || got == "  package main" {
 		t.Fatalf("expected colored code while streaming, got %q", got)
 	}
 	m.live.answer += "```\n"
@@ -106,10 +106,41 @@ func TestFinishedParagraphs(t *testing.T) {
 		{"First.\n\n```go\na\n\nb", "First.\n\n"},
 		{"- one\n\n- two\n\n- three", ""},
 		{"- one\n\nAfter the list.\n\nMore", "- one\n\nAfter the list.\n\n"},
+		{"First.\n\n---\n\n## Next\n\nMore", "First.\n\n"},
 	} {
 		if got := tc.text[:finishedParagraphs(tc.text)]; got != tc.want {
 			t.Errorf("%q is finished up to %q, want %q", tc.text, got, tc.want)
 		}
+	}
+}
+
+// An answer looks the same as it's written, in the scrollback and when loaded.
+func TestSectionsStandApart(t *testing.T) {
+	const answer = "Two bugs:\n\n## `push` panics\n\nIt stops a spinner:\n\n```go\nspinner.Stop()\n\nreturn\n```\n\n---\n\n## Lost settings\n### Cause\n\nNo lock.\n\n---\n\nThat's all.\n\n---\n"
+	const want = "Two bugs:\n\n\npush panics\n\nIt stops a spinner:\n\n  spinner.Stop()\n\n  return\n\n\nLost settings\n\nCause\n\nNo lock.\n\n\nThat's all."
+	state := State{Preferences: Preferences{WordWrap: true}}
+	rows := func(m *transcript) string {
+		all := m.all(m.size.width)
+		if len(m.live.lines) > 0 {
+			all = append(append(all, ""), hang(m.live.lines)...)
+		}
+		return strings.TrimSpace(strings.ReplaceAll("\n"+stripChatANSI(strings.Join(all, "\n")), "\n  ", "\n"))
+	}
+	m := transcript{size: newLayout(60, 40)}
+	for i := range answer {
+		m.event(agent.Event{Payload: &agent.MessageDelta{Content: answer[i : i+1]}}, state, m.size)
+		// Marks can still be missing from the end, but every row is where it will be.
+		if got := rows(&m); !strings.HasPrefix(want, got) {
+			t.Fatalf("after %q: %q", answer[:i+1], got)
+		}
+	}
+	m.flush(state, m.size)
+	if got := rows(&m); got != want {
+		t.Fatalf("scrollback = %q, want %q", got, want)
+	}
+	m.load([]api.Message{{Role: "assistant", Content: answer}}, true)
+	if got := rows(&m); got != want {
+		t.Fatalf("loaded = %q, want %q", got, want)
 	}
 }
 

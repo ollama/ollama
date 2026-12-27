@@ -22,7 +22,7 @@ func TestMarkdownCodeColors(t *testing.T) {
 		for _, dark := range []bool{false, true} {
 			lipgloss.SetHasDarkBackground(dark)
 			got := renderMarkdownForView(source, 80)
-			if text := stripChatANSI(got); text != "Run go test here.\n\ngo test -run \"TestChat\" ./cmd && echo 'done'\n\nNext" {
+			if text := stripChatANSI(got); text != "Run go test here.\n\n  go test -run \"TestChat\" ./cmd && echo 'done'\n\nNext" {
 				t.Errorf("%v dark=%v changed the text: %q", profile, dark, text)
 			}
 			if colored := got != stripChatANSI(got); colored == (profile == termenv.Ascii) || colored && seen[got] {
@@ -38,7 +38,7 @@ func TestShellScrollbackPreservesWhitespace(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.TrueColor)
 	const source = "```bash\n\tprintf 'first line\nx'\t# keep\ttabs\n\n```"
 	got := (markdownRenderer{width: 15, scrollback: true}).render(source)
-	if stripChatANSI(got) != "    printf 'first line\nx'    # keep    tabs" {
+	if stripChatANSI(got) != "      printf 'first line\n  x'    # keep    tabs" {
 		t.Fatalf("shell highlighting changed the copied command: %q", got)
 	}
 }
@@ -265,20 +265,8 @@ func TestRenderMarkdownThematicBreak(t *testing.T) {
 	for _, hr := range []string{"---", "***", "___", "- - -", "* * *"} {
 		markdown := "above\n" + hr + "\nbelow"
 		plain := stripChatANSI(renderMarkdownForView(markdown, 40))
-		if !strings.Contains(plain, "above") || !strings.Contains(plain, "below") {
-			t.Fatalf("thematic break %q lost surrounding text:\n%s", hr, plain)
-		}
-		if strings.Contains(plain, hr) {
-			t.Fatalf("thematic break %q should not render literally:\n%s", hr, plain)
-		}
-	}
-	rendered := renderMarkdownForView("---", 40)
-	if !strings.Contains(rendered, "─") {
-		t.Fatalf("thematic break should render a rule: %q", rendered)
-	}
-	for _, line := range strings.Split(rendered, "\n") {
-		if got := lipgloss.Width(line); got > 40 {
-			t.Fatalf("hr line width = %d, want <= 40: %q", got, stripChatANSI(line))
+		if plain != "above\n\n\nbelow" {
+			t.Fatalf("thematic break %q isn't two blank rows: %q", hr, plain)
 		}
 	}
 }

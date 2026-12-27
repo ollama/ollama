@@ -48,11 +48,14 @@ func shortPath(path string) string {
 // A table shows whole rows, so its columns don't move at every word.
 func closeMarks(text string) string {
 	last := text[strings.LastIndexByte(text, '\n')+1:]
+	if last != "" && strings.Trim(last, "`") == "" { // A fence, once it's whole.
+		return strings.TrimSuffix(text[:len(text)-len(last)], "\n")
+	}
 	if strings.Count(text, "```")%2 == 1 || strings.HasPrefix(strings.TrimSpace(last), "``") {
 		return text
 	}
 	isRow := func(line string) bool { return strings.HasPrefix(strings.TrimSpace(line), "|") }
-	if strings.TrimSpace(last) == "" || isRow(last) {
+	if strings.Trim(last, "#-*` \t") == "" || isRow(last) { // Marks alone aren't a heading or a list yet.
 		done := strings.TrimSuffix(text[:len(text)-len(last)], "\n")
 		before, header := "", done
 		if i := strings.LastIndexByte(done, '\n'); i >= 0 {
