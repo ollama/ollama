@@ -35,7 +35,7 @@ idle_allocation_started, finish_idle_allocation = threading.Event(), threading.E
 reload_started, finish_reload = threading.Event(), threading.Event()
 finish_hello, finish_copy = threading.Event(), threading.Event()
 finish_verify, cancel_verify = threading.Event(), threading.Event()
-FOOTER = re.compile(r"  (ask|auto|full)\b")
+FOOTER = re.compile(r"  .*?(?:⏸ (?=ask)|▸ (?=auto)|▸▸ (?=full))(ask|auto|full)(?:   \S.*)?$")
 COPY_PROSE = "The agent uses its current working directory for files and project-level skill discovery."
 COPY_CODE = 'func example() {\n    println("a long line of code that extends well past the right edge of the terminal")\n}'
 COPY_COMMAND = "go test -count=1 -run TestTaskToolsAndWorkspacePromptAreOptIn -v ./cmd"
@@ -328,8 +328,8 @@ def run(server, root, binary, screens, compaction_only):
             if name in ("01-picker", "01-filter", "01-reopen"):
                 assert "Working" not in plain and "(no matches)" not in plain, plain
             elapsed = time.monotonic() - start
-            # The model sits against the right edge, one column in.
-            ready = not editor or len(footers) == 1 and (width is None or len(footers[0]) == width - 1)
+            # The model sits against the right edge, one column in. A resize wraps the old row until the next draw.
+            ready = not editor or len(footers) == 1 and plain.rstrip().endswith(footers[0]) and (width is None or len(footers[0]) == width - 1)
             if mode:
                 ready = ready and FOOTER.match(footers[0])[1] == mode
             if (ready and all(part in plain for part in expected) and all(part not in plain for part in absent)) or elapsed > 5:
@@ -342,7 +342,6 @@ def run(server, root, binary, screens, compaction_only):
             assert part not in plain, f"{name}: unexpected {part!r}\n{plain}"
         if editor:
             assert ready, f"{name}: footer {footers}, expected mode {mode} and width {width}\n{plain}"
-            assert plain.rstrip().endswith(footers[0]), f"{name}: rows under the footer\n{plain}"
         assert "Cloud receives" not in plain and "1024K" not in plain
         assert ":local" not in plain, (name, plain)
         if name != "49-privacy":
@@ -1170,7 +1169,7 @@ def run(server, root, binary, screens, compaction_only):
             tm("set-option", "-s", "extended-keys", "on")
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--yolo"]))
         screen("59-full", "Send a message", mode="full")
-        assert "\x1b[31mfull" in (screens / "59-full.ansi").read_text(), "full access should stand out"
+        assert "\x1b[31m▸▸ full" in (screens / "59-full.ansi").read_text(), "full access should stand out"
         tm("send-keys", "-l", "First line")
         if extended_keys:
             tm("send-keys", "S-Enter")
