@@ -16,6 +16,7 @@ type pretokenizer struct {
 	re              *regexp.Regexp
 	whitespaceGroup int
 	rightDigits     bool
+	rightNumbers    bool // split matched number runs into groups of three from the right
 	behavior        string
 	invert          bool
 	prefixSpace     bool
@@ -106,6 +107,13 @@ func compileSplit(pattern, behavior string, invert bool) (pretokenizer, error) {
 		pattern = `\p{Nd}+`
 	case `(?:\r?\n)+(?!\r?\n)`:
 		pattern = `(?:\r?\n)+`
+	}
+	// Tekken splits each number run into groups of three from the right. The
+	// run is matched whole and split in matches.
+	const numberGroups = `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}`
+	if strings.Contains(pattern, numberGroups) {
+		pt.rightNumbers = true
+		pattern = strings.Replace(pattern, numberGroups, `\p{N}+`, 1)
 	}
 	// Only the matched trailing-whitespace alternative may backtrack. Other
 	// alternatives that consume whitespace keep their original boundaries.
@@ -212,9 +220,14 @@ func (p pretokenizer) matches(text string) iter.Seq2[int, int] {
 				break
 			}
 			start, end := offset+loc[0], offset+loc[1]
-			if p.rightDigits {
+			numberRun := false
+			if p.rightNumbers {
+				first, _ := utf8.DecodeRuneInString(text[start:end])
+				numberRun = unicode.IsNumber(first)
+			}
+			if p.rightDigits || numberRun {
 				r, _ := utf8.DecodeRuneInString(text[end:])
-				if end == len(text) || !(unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) || unicode.Is(unicode.Pc, r)) {
+				if numberRun || end == len(text) || !(unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) || unicode.Is(unicode.Pc, r)) {
 					count := utf8.RuneCountInString(text[start:end])
 					size := count % 3
 					if size == 0 {

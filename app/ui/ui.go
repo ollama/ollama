@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
@@ -629,20 +630,27 @@ func (s *Server) getError(err error) responses.ErrorEvent {
 		}
 	}
 
+	var statusErr api.StatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusPaymentRequired && strings.HasPrefix(statusErr.ErrorMessage, "this model is not included in your free usage") {
+		return responses.ErrorEvent{
+			EventName: "error",
+			Error:     "This model is not included in your free usage. Upgrade your plan: https://ollama.com/upgrade or add usage credits to pay as you go: https://ollama.com/settings",
+		}
+	}
+
 	errStr := err.Error()
 
 	switch {
-	case strings.Contains(errStr, "402"):
-		return responses.ErrorEvent{
-			EventName: "error",
-			Error:     "You've reached your usage limit, please upgrade to continue",
-			Code:      "usage_limit_upgrade",
-		}
 	case strings.HasPrefix(errStr, "pull model manifest") && isNetworkError(errStr):
 		return responses.ErrorEvent{
 			EventName: "error",
 			Error:     "Unable to download model. Please check your internet connection to download the model for offline use.",
 			Code:      "offline_download_error",
+		}
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return responses.ErrorEvent{
+			EventName: "error",
+			Error:     "The request was interrupted.",
 		}
 	case errors.Is(err, ErrNetworkOffline) || strings.Contains(errStr, "operation timed out"):
 		return responses.ErrorEvent{
@@ -1896,7 +1904,7 @@ func (s *Server) buildChatRequest(chat *store.Chat, model string, think any, ava
 				for _, tc := range m.ToolCalls {
 					var args api.ToolCallFunctionArguments
 					if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
-						s.log().Error("failed to parse tool call arguments", "error", err, "function_name", tc.Function.Name, "arguments", tc.Function.Arguments)
+						s.log().Error("failed to parse tool call arguments", "error", err, "function_name", tc.Function.Name)
 						continue
 					}
 

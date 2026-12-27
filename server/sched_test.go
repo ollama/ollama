@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,12 +24,22 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// Mock runners still trigger real cache cleanup through the scheduler.
+	cacheDir, err := os.MkdirTemp("", "ollama-server-kv-")
+	if err != nil {
+		panic(err)
+	}
+	if err := os.Setenv("OLLAMA_KV_CACHE_DIR", cacheDir); err != nil {
+		_ = os.RemoveAll(cacheDir)
+		panic(err)
+	}
 	os.Setenv("OLLAMA_DEBUG", "1")
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	slog.SetDefault(logger)
 	restoreMigrators := compatmigrate.SetMigratorsForTesting(nil)
 	code := m.Run()
 	restoreMigrators()
+	_ = os.RemoveAll(cacheDir)
 	os.Exit(code)
 }
 
@@ -56,6 +67,22 @@ func TestModelFileSize(t *testing.T) {
 	second := writeFile("three")
 	require.Equal(t, uint64(8), modelFileSize(first, second))
 	require.Zero(t, modelFileSize(first, second+"-missing"))
+}
+
+func TestLoadedMmapModelSize(t *testing.T) {
+	loaded := func(m *Model, total, vram uint64, useMmap *bool) *runnerRef {
+		r := &runnerRef{totalSize: total, vramSize: vram, Options: &api.Options{Runner: api.Runner{UseMMap: useMmap}}}
+		r.model.Store(m)
+		return r
+	}
+	noMmap := false
+	s := &Scheduler{loaded: map[string]*runnerRef{
+		"mlx":       loaded(&Model{Config: model.ConfigV2{ModelFormat: "safetensors"}}, 300, 200, nil),
+		"gguf":      loaded(&Model{}, 150, 125, nil),
+		"disabled":  loaded(&Model{}, 900, 0, &noMmap),
+		"unloading": loaded(nil, 500, 400, nil),
+	}}
+	require.Equal(t, uint64(150), s.loadedMmapModelSizeLocked())
 }
 
 func TestSchedLoad(t *testing.T) {
@@ -281,6 +308,11 @@ func newScenarioRequestWithContext(t *testing.T, ctx context.Context, modelName 
 	return b
 }
 
+func withModel(r *runnerRef, m *Model) *runnerRef {
+	r.model.Store(m)
+	return r
+}
+
 func getGpuFn(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
 	slog.Info("test getGpuFn called", "runners", runners)
 	g := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "Metal"}}
@@ -312,7 +344,8 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	slog.Info("a")
 	s.pendingReqCh <- a.req
 	require.Len(t, s.pendingReqCh, 1)
-	s.Run(ctx)
+	// Leave cleanup events queued so model loads can be distinguished from reuse.
+	go s.processPending(ctx)
 	select {
 	case resp := <-a.req.successCh:
 		require.Equal(t, resp.llama, a.srv)
@@ -323,6 +356,9 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timeout")
 	}
+
+	require.Len(t, s.cachePruneCh, 1)
+	<-s.cachePruneCh
 
 	// Same runner as first request due to not needing a reload
 	s.newServerFn = b.newServer
@@ -338,6 +374,7 @@ func TestSchedRequestsSameModelSameRequest(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timeout")
 	}
+	require.Empty(t, s.cachePruneCh, "reusing a loaded runner must not trigger disk cleanup")
 }
 
 func TestSchedRequestsSimpleReloadSameModel(t *testing.T) {
@@ -521,7 +558,7 @@ closeWait:
 		case <-ctx.Done():
 			t.Fatal("timeout")
 		default:
-			if b.srv.closeCalled {
+			if b.srv.closeCalled.Load() {
 				break closeWait
 			}
 			time.Sleep(1 * time.Millisecond)
@@ -596,12 +633,12 @@ func TestSchedGetRunnerUsesDigestKeyWhenModelPathEmpty(t *testing.T) {
 
 	loadedModel := &Model{Name: "safetensors-a", Digest: "sha-a"}
 	loadedRunner := &runnerRef{
-		model:       loadedModel,
 		modelKey:    schedulerModelKey(loadedModel),
 		llama:       &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}},
 		Options:     &opts,
 		numParallel: 1,
 	}
+	loadedRunner.model.Store(loadedModel)
 
 	s.loadedMu.Lock()
 	s.loaded[loadedRunner.modelKey] = loadedRunner
@@ -633,12 +670,12 @@ func TestSchedGetRunnerUsesManifestDigestKeyWhenModelPathEmpty(t *testing.T) {
 
 	loadedModel := &Model{Name: "list", Digest: "parent", ManifestDigest: "child-a"}
 	loadedRunner := &runnerRef{
-		model:       loadedModel,
 		modelKey:    schedulerModelKey(loadedModel),
 		llama:       &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}},
 		Options:     &opts,
 		numParallel: 1,
 	}
+	loadedRunner.model.Store(loadedModel)
 
 	s.loadedMu.Lock()
 	s.loaded[loadedRunner.modelKey] = loadedRunner
@@ -662,12 +699,12 @@ func TestSchedGetRunnerReusesSameDigestWhenModelPathEmpty(t *testing.T) {
 
 	loadedModel := &Model{Name: "safetensors-a", Digest: "sha-a"}
 	loadedRunner := &runnerRef{
-		model:       loadedModel,
 		modelKey:    schedulerModelKey(loadedModel),
 		llama:       &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}},
 		Options:     &opts,
 		numParallel: 1,
 	}
+	loadedRunner.model.Store(loadedModel)
 
 	s.loadedMu.Lock()
 	s.loaded[loadedRunner.modelKey] = loadedRunner
@@ -917,14 +954,14 @@ func TestSchedNeedsReload(t *testing.T) {
 	llm := &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}}
 	do := api.DefaultOptions()
 	runner := &runnerRef{
-		model: &Model{
-			AdapterPaths:   []string{"adapter1"},
-			ProjectorPaths: []string{"projector1"},
-		},
 		Options:     &do,
 		llama:       llm,
 		numParallel: 1,
 	}
+	runner.model.Store(&Model{
+		AdapterPaths:   []string{"adapter1"},
+		ProjectorPaths: []string{"projector1"},
+	})
 	req := &LlmRequest{
 		model: &Model{
 			AdapterPaths:   []string{"adapter2"},
@@ -934,10 +971,10 @@ func TestSchedNeedsReload(t *testing.T) {
 	}
 	resp := runner.needsReload(ctx, req)
 	require.True(t, resp)
-	req.model.AdapterPaths = runner.model.AdapterPaths
+	req.model.AdapterPaths = runner.model.Load().AdapterPaths
 	resp = runner.needsReload(ctx, req)
 	require.True(t, resp)
-	req.model.ProjectorPaths = runner.model.ProjectorPaths
+	req.model.ProjectorPaths = runner.model.Load().ProjectorPaths
 	runner.loading = true
 	req.opts.NumBatch = 1234
 	resp = runner.needsReload(ctx, req)
@@ -955,7 +992,9 @@ func TestSchedNeedsReload(t *testing.T) {
 	req.opts.NumGPU = -1
 	resp = runner.needsReload(ctx, req)
 	require.False(t, resp)
-	req.contextShift = true
+	runner.model.Load().ProjectorPaths = nil
+	req.model.ProjectorPaths = nil
+	req.model.ModelPath = "model.gguf"
 	resp = runner.needsReload(ctx, req)
 	require.True(t, resp)
 }
@@ -977,11 +1016,91 @@ func TestResolveContextShift(t *testing.T) {
 		{name: "explicit false disables shift for deepseek2", shift: &falseValue, model: &Model{Config: model.ConfigV2{ModelFamily: "deepseek2"}}, want: false},
 		{name: "explicit true enables shift", shift: &trueValue, want: true},
 		{name: "explicit true enables shift for deepseek2", shift: &trueValue, model: &Model{Config: model.ConfigV2{ModelFamily: "deepseek2"}}, want: true},
+		{name: "unset projector model disables shift", model: &Model{ProjectorPaths: []string{"mmproj"}}, want: false},
+		{name: "explicit true projector model disables shift", shift: &trueValue, model: &Model{ProjectorPaths: []string{"mmproj"}}, want: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, resolveContextShift(tt.shift, tt.model))
+		})
+	}
+}
+
+func TestLaunchContextShift(t *testing.T) {
+	trueValue := true
+	falseValue := false
+	deepseek2 := &Model{Config: model.ConfigV2{ModelFamily: "deepseek2"}}
+	vision := &Model{ProjectorPaths: []string{"mmproj"}}
+
+	tests := []struct {
+		name  string
+		shift *bool
+		model *Model
+		want  bool
+	}{
+		{name: "unset projector model launches without shift", model: vision, want: false},
+		{name: "explicit true projector model launches without shift", shift: &trueValue, model: vision, want: false},
+		{name: "unset launches with shift", want: true},
+		{name: "explicit false still launches with shift", shift: &falseValue, want: true},
+		{name: "explicit true launches with shift", shift: &trueValue, want: true},
+		{name: "unset deepseek2 launches without shift", model: deepseek2, want: false},
+		{name: "explicit false deepseek2 launches without shift", shift: &falseValue, model: deepseek2, want: false},
+		{name: "explicit true deepseek2 launches with shift", shift: &trueValue, model: deepseek2, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, launchContextShift(tt.shift, tt.model))
+		})
+	}
+}
+
+func TestSchedNeedsReloadShiftSettings(t *testing.T) {
+	ctx, done := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer done()
+
+	trueValue := true
+	falseValue := false
+	deepseek2 := model.ConfigV2{ModelFamily: "deepseek2"}
+
+	tests := []struct {
+		name        string
+		runnerShift bool
+		config      model.ConfigV2
+		projectors  []string
+		shift       *bool
+		want        bool
+	}{
+		{name: "shift runner serves shift false", runnerShift: true, shift: &falseValue, want: false},
+		{name: "shift runner serves unset shift", runnerShift: true, want: false},
+		{name: "shift runner serves shift true", runnerShift: true, shift: &trueValue, want: false},
+		{name: "no-shift runner serves shift false", runnerShift: false, shift: &falseValue, want: false},
+		{name: "no-shift runner reloads for shift true", runnerShift: false, shift: &trueValue, want: true},
+		{name: "no-shift runner reloads for unset shift", runnerShift: false, want: true},
+		{name: "no-shift deepseek2 runner serves unset shift", runnerShift: false, config: deepseek2, want: false},
+		{name: "no-shift projector runner serves unset shift", runnerShift: false, projectors: []string{"mmproj"}, want: false},
+		{name: "no-shift projector runner serves shift true", runnerShift: false, projectors: []string{"mmproj"}, shift: &trueValue, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &Model{ModelPath: "model.gguf", Config: tt.config, ProjectorPaths: tt.projectors}
+			opts := api.DefaultOptions()
+			runner := &runnerRef{
+				Options:      &opts,
+				llama:        &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}},
+				numParallel:  1,
+				contextShift: tt.runnerShift,
+			}
+			runner.model.Store(m)
+			req := &LlmRequest{
+				model: m,
+				opts:  api.DefaultOptions(),
+				shift: tt.shift,
+			}
+
+			require.Equal(t, tt.want, runner.needsReload(ctx, req))
 		})
 	}
 }
@@ -995,12 +1114,12 @@ func TestSchedNeedsReloadIgnoresAutomaticNumCtxClamp(t *testing.T) {
 	opts.NumCtx = 131072
 	model := &Model{}
 	runner := &runnerRef{
-		model:       model,
 		Options:     &opts,
 		llama:       llm,
 		numParallel: 1,
 		numCtxAuto:  true,
 	}
+	runner.model.Store(model)
 	req := &LlmRequest{
 		model:      model,
 		opts:       api.DefaultOptions(),
@@ -1023,13 +1142,13 @@ func TestSchedNeedsReloadUsesEffectiveAutomaticContextShift(t *testing.T) {
 	opts.NumCtx = 128
 	model := &Model{ModelPath: "model.gguf"}
 	runner := &runnerRef{
-		model:        model,
 		Options:      &opts,
 		llama:        llm,
 		numParallel:  1,
 		numCtxAuto:   true,
 		contextShift: true,
 	}
+	runner.model.Store(model)
 	req := &LlmRequest{
 		model:      model,
 		opts:       api.DefaultOptions(),
@@ -1052,13 +1171,13 @@ func TestSchedNeedsReloadUsesEffectiveExplicitContext(t *testing.T) {
 	opts.NumCtx = 2048
 	model := &Model{ModelPath: "model.gguf"}
 	runner := &runnerRef{
-		model:        model,
 		Options:      &opts,
 		llama:        llm,
 		numParallel:  1,
 		contextShift: true,
 		trainContext: 2048,
 	}
+	runner.model.Store(model)
 	req := &LlmRequest{
 		model: model,
 		opts:  api.DefaultOptions(),
@@ -1080,12 +1199,12 @@ func TestSchedNeedsReloadIgnoresAutomaticNumBatchDerivation(t *testing.T) {
 	opts.NumBatch = 1024
 	model := &Model{}
 	runner := &runnerRef{
-		model:        model,
 		Options:      &opts,
 		llama:        llm,
 		numParallel:  1,
 		numBatchAuto: true,
 	}
+	runner.model.Store(model)
 	req := &LlmRequest{
 		model:        model,
 		opts:         api.DefaultOptions(),
@@ -1109,12 +1228,12 @@ func TestSchedNeedsReloadIgnoresAutomaticUseMMapDefault(t *testing.T) {
 	opts.UseMMap = &useMmap
 	model := &Model{}
 	runner := &runnerRef{
-		model:       model,
 		Options:     &opts,
 		llama:       llm,
 		numParallel: 1,
 		useMMapAuto: true,
 	}
+	runner.model.Store(model)
 	req := &LlmRequest{
 		model: model,
 		opts:  api.DefaultOptions(),
@@ -1215,6 +1334,104 @@ func TestAutomaticGenerationBatch(t *testing.T) {
 	}
 }
 
+func TestSchedUnloadDoesNotHoldLoadedLock(t *testing.T) {
+	for _, mode := range []string{"expired", "orphan", "replaced"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			s := InitScheduler(ctx)
+			started, release := make(chan struct{}, 1), make(chan struct{})
+			llama := &mockLlm{closeStarted: started, closeRelease: release}
+			runner := &runnerRef{modelKey: "model", pid: 1, llama: llama}
+			replacement := &runnerRef{modelKey: "model", pid: 2}
+			s.loaded["model"] = runner
+			if mode == "orphan" {
+				s.loaded["model"] = replacement
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				s.processCompleted(ctx)
+			}()
+			defer func() { close(release); cancel(); <-done }()
+			s.expiredCh <- runner
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("runner close did not start")
+			}
+			if !s.loadedMu.TryLock() {
+				t.Fatal("runner close holds the global loaded lock")
+			}
+			got := s.loaded["model"]
+			if mode == "replaced" {
+				s.loaded["model"] = replacement
+			}
+			s.loadedMu.Unlock()
+			want := runner
+			if mode == "orphan" {
+				want = replacement
+			}
+			if got != want {
+				t.Fatal("runner disappeared before its process closed")
+			}
+			release <- struct{}{}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("unload did not finish")
+			}
+			if mode == "expired" {
+				if s.loaded["model"] != nil {
+					t.Fatal("expired runner remains loaded")
+				}
+			} else if s.loaded["model"] != replacement {
+				t.Fatal("unload removed the replacement runner")
+			}
+		})
+	}
+}
+
+func TestSchedUnloadAllClosesConcurrently(t *testing.T) {
+	s := InitScheduler(t.Context())
+	started, release := make(chan struct{}, 3), make(chan struct{})
+	s.activeLoading = &mockLlm{closeStarted: started, closeRelease: release}
+	for _, key := range []string{"a", "b"} {
+		s.loaded[key] = &runnerRef{llama: &mockLlm{closeStarted: started, closeRelease: release}}
+	}
+	done := make(chan struct{})
+	go func() { s.unloadAllRunners(); close(done) }()
+	defer func() { close(release); <-done }()
+	for range 3 {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("waiting for one close blocked another")
+		}
+	}
+	if !s.loadedMu.TryLock() {
+		t.Fatal("shutdown holds the global loaded lock")
+	}
+	loading := s.activeLoading
+	s.loadedMu.Unlock()
+	if loading != nil {
+		t.Fatal("shutdown did not claim the loading runner")
+	}
+	select {
+	case <-done:
+		t.Fatal("shutdown returned before runners closed")
+	default:
+	}
+	for range 3 {
+		release <- struct{}{}
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+}
+
 func TestSchedUnloadAllRunners(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer done()
@@ -1234,18 +1451,18 @@ func TestSchedUnloadAllRunners(t *testing.T) {
 	s.loadedMu.Unlock()
 	s.unloadAllRunners()
 
-	require.True(t, llm1.closeCalled)
-	require.True(t, llm2.closeCalled)
+	require.True(t, llm1.closeCalled.Load())
+	require.True(t, llm2.closeCalled.Load())
 }
 
 func TestSchedUnload(t *testing.T) {
 	llm1 := &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}}
 	r1 := &runnerRef{llama: llm1, numParallel: 1}
-	r2 := &runnerRef{model: &Model{AdapterPaths: []string{"A"}}, numParallel: 1}
+	r2 := withModel(&runnerRef{numParallel: 1}, &Model{AdapterPaths: []string{"A"}})
 	r1.unload()
-	require.True(t, llm1.closeCalled)
+	require.True(t, llm1.closeCalled.Load())
 	r2.unload()
-	require.Nil(t, r2.model)
+	require.Nil(t, r2.model.Load())
 }
 
 func TestSchedAlreadyCanceled(t *testing.T) {
@@ -2081,18 +2298,18 @@ func TestSchedRuntimeOOMExpiresLoadedRunners(t *testing.T) {
 
 	currentModel := &Model{ModelPath: "/tmp/current.gguf"}
 	current := &runnerRef{
-		model:           currentModel,
 		modelKey:        schedulerModelKey(currentModel),
 		sessionDuration: time.Hour,
 		llama:           &mockLlm{modelPath: "/tmp/current.gguf"},
 	}
+	current.model.Store(currentModel)
 	otherModel := &Model{ModelPath: "/tmp/other.gguf"}
 	other := &runnerRef{
-		model:           otherModel,
 		modelKey:        schedulerModelKey(otherModel),
 		sessionDuration: time.Hour,
 		llama:           &mockLlm{modelPath: "/tmp/other.gguf"},
 	}
+	other.model.Store(otherModel)
 
 	s.loadedMu.Lock()
 	s.loaded[current.modelKey] = current
@@ -2140,7 +2357,9 @@ type mockLlm struct {
 	detokenizeResp    string
 	detonekizeRespErr error
 	closeResp         error
-	closeCalled       bool
+	closeStarted      chan<- struct{}
+	closeRelease      <-chan struct{}
+	closeCalled       atomic.Bool
 	vramSize          uint64
 	totalSize         uint64
 	contextLength     int
@@ -2192,7 +2411,7 @@ func (s *mockLlm) ApplyChatTemplate(ctx context.Context, req llm.ChatRequest) (s
 	return "", errors.New("not implemented")
 }
 
-func (s *mockLlm) Embedding(ctx context.Context, input string) ([]float32, int, error) {
+func (s *mockLlm) Embedding(ctx context.Context, input string, media [][]byte) ([]float32, int, error) {
 	return s.embeddingResp, 0, s.embeddingRespErr
 }
 
@@ -2205,7 +2424,13 @@ func (s *mockLlm) Detokenize(ctx context.Context, tokens []int) (string, error) 
 }
 
 func (s *mockLlm) Close() error {
-	s.closeCalled = true
+	if s.closeStarted != nil {
+		s.closeStarted <- struct{}{}
+	}
+	if s.closeRelease != nil {
+		<-s.closeRelease
+	}
+	s.closeCalled.Store(true)
 	return s.closeResp
 }
 
@@ -2227,12 +2452,12 @@ func TestRunnerCanBeEvicted(t *testing.T) {
 	s.getSystemInfoFn = getSystemInfoFn
 
 	loadedRunner := &runnerRef{
-		model:           &Model{Name: "test", ModelPath: "/fake/model"},
 		modelPath:       "/fake/model",
 		llama:           &mockLlm{vramSize: 21 * format.GigaByte, vramByGPU: map[ml.DeviceID]uint64{}},
 		sessionDuration: 5 * time.Millisecond,
 		refCount:        0, // idle
 	}
+	loadedRunner.model.Store(&Model{Name: "test", ModelPath: "/fake/model"})
 
 	s.loadedMu.Lock()
 	s.loaded["/fake/model"] = loadedRunner
@@ -2256,22 +2481,22 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 	s.getSystemInfoFn = getSystemInfoFn
 
 	firstRunner := &runnerRef{
-		model:           &Model{Name: "first", ModelPath: "/fake/first/model"},
 		modelPath:       "/fake/first/model",
 		llama:           &mockLlm{vramSize: 8 * format.GigaByte, vramByGPU: map[ml.DeviceID]uint64{{Library: "Metal"}: 8 * format.GigaByte}},
 		sessionDuration: 10 * time.Millisecond,
 		numParallel:     1,
 		refCount:        0,
 	}
+	firstRunner.model.Store(&Model{Name: "first", ModelPath: "/fake/first/model"})
 
 	secondRunner := &runnerRef{
-		model:           &Model{Name: "second", ModelPath: "/fake/second/model"},
 		modelPath:       "/fake/second/model",
 		llama:           &mockLlm{vramSize: 4 * format.GigaByte, vramByGPU: map[ml.DeviceID]uint64{{Library: "Metal"}: 4 * format.GigaByte}},
 		sessionDuration: 10 * time.Millisecond,
 		numParallel:     1,
 		refCount:        0,
 	}
+	secondRunner.model.Store(&Model{Name: "second", ModelPath: "/fake/second/model"})
 
 	s.loadedMu.Lock()
 	s.loaded["/fake/first/model"] = firstRunner

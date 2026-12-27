@@ -1,16 +1,21 @@
 package mlxrunner
 
 import (
+	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
+	"github.com/ollama/ollama/mlxrunner/sample"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
@@ -19,16 +24,37 @@ type textOnlyModel struct{}
 
 func (textOnlyModel) LoadWeights(map[string]*mlx.Array) error { return nil }
 func (textOnlyModel) NewCaches() []cache.Cache                { return nil }
-func (textOnlyModel) Forward(*batch.Batch, []cache.Cache) (*mlx.Array, *mlx.Array) {
+func (textOnlyModel) Forward(*batch.Batch, []cache.Layer) (*mlx.Array, *mlx.Array) {
 	return nil, nil
 }
 func (textOnlyModel) Unembed(x *mlx.Array) *mlx.Array { return x }
 func (textOnlyModel) Tokenizer() *tokenizer.Tokenizer { return nil }
 func (textOnlyModel) MaxContextLength() int           { return 0 }
 
+type guardedTextOnlyModel struct{ textOnlyModel }
+
+func (guardedTextOnlyModel) ValidatePromptToken(token int32) error {
+	if token == 1 {
+		return fmt.Errorf("unsupported prompt token")
+	}
+	return nil
+}
+
+func TestPrepareRejectsUnsupportedPromptToken(t *testing.T) {
+	tok, err := tokenizer.LoadFromBytes([]byte(`{"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{Model: guardedTextOnlyModel{}, Tokenizer: tok, contextLength: 4096}
+	req := &request{CompletionRequest: CompletionRequest{Prompt: "b"}}
+	if err := r.Prepare(req); err == nil || !strings.Contains(err.Error(), "unsupported prompt token") {
+		t.Fatalf("Prepare error = %v, want unsupported prompt token", err)
+	}
+}
+
 func TestPrepareRejectsMediaWithoutSupport(t *testing.T) {
 	r := &Runner{Model: textOnlyModel{}}
-	req := &Request{
+	req := &request{
 		CompletionRequest: CompletionRequest{
 			Prompt: "[img-0] what is this?",
 			Media:  []llm.MediaData{{ID: 0, Kind: llm.MediaKindImage, Data: []byte{1}}},
@@ -90,9 +116,85 @@ func mediaTestRunner(t *testing.T) *Runner {
 	}
 }
 
+func TestPrepareMediaTagTransport(t *testing.T) {
+	r := mediaTestRunner(t)
+	tok, err := tokenizer.LoadFromBytes([]byte(`{
+		"model":{"type":"BPE","vocab":{"a":0,"Ā":1,"[":2,"i":3,"m":4,"g":5,"-":6,"9":7,"]":8,"b":9},"merges":[]}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Tokenizer = tok
+	attachment := []llm.MediaData{{ID: 0, Kind: llm.MediaKindImage, Data: []byte("img")}}
+	literal := "a\x00\x00[\x00img-9][img-9]"
+	literalIDs := []int32{0, 1, 1, 2, 1, 3, 4, 5, 6, 7, 8, 2, 3, 4, 5, 6, 7, 8}
+	rawPrefix := "a\x00\x00[\x00img-9]"
+	for _, tc := range []struct {
+		name string
+		req  CompletionRequest
+		want []int32
+	}{
+		{
+			name: "raw text",
+			req:  CompletionRequest{Prompt: literal},
+			want: literalIDs,
+		},
+		{
+			name: "raw with attachment",
+			req:  CompletionRequest{Prompt: rawPrefix + "[img-0]b", Media: attachment},
+			want: append(slices.Clone(literalIDs[:11]), 70, 500, 500, 71, 9),
+		},
+		{
+			name: "rendered with attachment",
+			req:  CompletionRequest{Prompt: literal + "[img-9]b", Media: []llm.MediaData{{ID: 9, Kind: llm.MediaKindImage, Data: []byte("img"), TagOffsets: []int{len(literal)}}}},
+			want: append(slices.Clone(literalIDs), 70, 500, 500, 71, 9),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &request{CompletionRequest: tc.req}
+			if err := r.Prepare(req); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(req.Tokens, tc.want) {
+				t.Errorf("got tokens %v, want %v", req.Tokens, tc.want)
+			}
+			if len(req.MediaItems) != len(tc.req.Media) {
+				t.Errorf("got %d media items, want %d", len(req.MediaItems), len(tc.req.Media))
+			}
+		})
+	}
+}
+
+func TestPreparePositionedMediaOrder(t *testing.T) {
+	r := mediaTestRunner(t)
+	const prefix = "0[img-0]"
+	const tag0, tag1 = "[img-0]", "[img-1]"
+	prompt := prefix + tag1 + tag0 + tag1
+	media := []llm.MediaData{
+		{ID: 0, Kind: llm.MediaKindImage, Data: []byte{1}, TagOffsets: []int{len(prefix + tag1)}},
+		{ID: 1, Kind: llm.MediaKindImage, Data: []byte{2, 3}, TagOffsets: []int{len(prefix), len(prefix + tag1 + tag0)}},
+	}
+	req := &request{CompletionRequest: CompletionRequest{Prompt: prompt, Media: media}}
+	if err := r.Prepare(req); err != nil {
+		t.Fatal(err)
+	}
+	var sizes []int
+	for _, item := range req.MediaItems {
+		sizes = append(sizes, item.item.Opaque.(int))
+	}
+	if !slices.Equal(sizes, []int{2, 1, 2}) {
+		t.Fatalf("media payload sizes in prompt order = %v, want [2 1 2]", sizes)
+	}
+
+	req.Media[0].TagOffsets[0]++
+	if err := r.Prepare(req); err == nil {
+		t.Fatal("accepted an offset pointing inside a tag")
+	}
+}
+
 func TestPrepareExpandsMediaTags(t *testing.T) {
 	r := mediaTestRunner(t)
-	req := &Request{
+	req := &request{
 		CompletionRequest: CompletionRequest{
 			Prompt: "01[img-0]23",
 			Media:  []llm.MediaData{{ID: 0, Kind: llm.MediaKindImage, Data: []byte("img")}},
@@ -157,7 +259,7 @@ func TestPrepareValidatesAuthoredItems(t *testing.T) {
 	for _, c := range cases {
 		r := mediaTestRunner(t)
 		r.Model = rawMediaModel{prepared: model.PreparedRequest{Tokens: []int32{0, 5, 5, 5, 1}, Items: c.items}}
-		err := r.Prepare(&Request{CompletionRequest: CompletionRequest{Prompt: "0[img-0]1", Media: media}})
+		err := r.Prepare(&request{CompletionRequest: CompletionRequest{Prompt: "0[img-0]1", Media: media}})
 		if c.want == "" {
 			if err != nil {
 				t.Fatalf("%s: unexpected error %v", c.name, err)
@@ -174,13 +276,13 @@ func TestPrepareMediaErrors(t *testing.T) {
 	media := []llm.MediaData{{ID: 0, Kind: llm.MediaKindImage, Data: []byte("img")}}
 
 	r := mediaTestRunner(t)
-	err := r.Prepare(&Request{CompletionRequest: CompletionRequest{Prompt: "0[img-3]1", Media: media}})
+	err := r.Prepare(&request{CompletionRequest: CompletionRequest{Prompt: "0[img-3]1", Media: media}})
 	if err == nil || !strings.Contains(err.Error(), "invalid image index: 3") {
 		t.Fatalf("missing-ID error = %v", err)
 	}
 
 	// Unreferenced media is ignored with a warning; the prompt still works.
-	req := &Request{CompletionRequest: CompletionRequest{Prompt: "01", Media: media}}
+	req := &request{CompletionRequest: CompletionRequest{Prompt: "01", Media: media}}
 	if err := r.Prepare(req); err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +292,7 @@ func TestPrepareMediaErrors(t *testing.T) {
 
 	// Duplicate references are allowed; each occurrence is its own item with
 	// the same fold.
-	req = &Request{CompletionRequest: CompletionRequest{Prompt: "[img-0]0[img-0]", Media: media}}
+	req = &request{CompletionRequest: CompletionRequest{Prompt: "[img-0]0[img-0]", Media: media}}
 	if err := r.Prepare(req); err != nil {
 		t.Fatal(err)
 	}
@@ -200,8 +302,107 @@ func TestPrepareMediaErrors(t *testing.T) {
 
 	// A zero-length expansion cannot carry identity into the trie keys.
 	r.Model = stubMediaModel{}
-	err = r.Prepare(&Request{CompletionRequest: CompletionRequest{Prompt: "[img-0]", Media: media}})
+	err = r.Prepare(&request{CompletionRequest: CompletionRequest{Prompt: "[img-0]", Media: media}})
 	if err == nil || !strings.Contains(err.Error(), "no tokens") {
 		t.Fatalf("zero-expansion error = %v", err)
 	}
+}
+
+// driveTestDecoder starts at the post-prefill boundary so decoder fixtures use
+// the production scheduler for emission, cancellation and completion.
+func driveTestDecoder(ctx context.Context, r *Runner, request request, session *cacheSession, d decoder, promptEval time.Duration) error {
+	// The package test timeout catches hangs. A per-request deadline would
+	// turn slow shader compilation on CI into a decoding failure.
+	request.Ctx = ctx
+	if session.cache == nil {
+		// Decoder fixtures own their caches directly; prefix retention has
+		// separate lifecycle tests that supply a complete prefixCache.
+		session.cache = &prefixCache{}
+	}
+	req := &batchRequest{
+		request: request, session: session, decoder: d,
+		output: newGenerationOutput(r, request, session, promptEval),
+	}
+	if spec, ok := d.(*speculativeDecoder); ok {
+		req.spec = spec.s
+	}
+	slot := &batchSlot{request: req, cache: session.cache}
+	s := &batchScheduler{r: r, slots: []*batchSlot{slot}}
+	var err error
+	for slot.request != nil {
+		var progressed bool
+		mlx.Scoped(func() { progressed = s.step() })
+		for _, response := range req.responses {
+			if response.Error != nil {
+				err = *response.Error
+			}
+		}
+		if !progressed {
+			runtime.Gosched()
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+type stateTrackingCache struct {
+	*cache.KVCache
+	stateCalls int
+}
+
+func (c *stateTrackingCache) State() []*mlx.Array {
+	c.stateCalls++
+	return c.KVCache.State()
+}
+
+func TestPipelinedDecoderEvaluatesCacheState(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		tok := newTestTokenizer(t, []int32{7})
+		m := &schedulingModel{fakeMTPModel: fakeMTPModel{tok: tok}}
+		r := &Runner{
+			Model:     m,
+			Tokenizer: tok,
+			Sampler:   sample.New(4096),
+		}
+		defer r.Sampler.Free()
+
+		c := &stateTrackingCache{KVCache: cache.NewKVCache()}
+		defer c.Free()
+
+		r.Sampler.Add(0, sample.Options{Temperature: 0}, nil)
+
+		var d *pipelinedDecoder
+		mlx.Scoped(func() {
+			d = r.pipelinedDecoder(
+				0, nil, []cache.Cache{c},
+				mlx.FromValues([]int32{1}, 1, 1),
+				0, nil, nil,
+			)
+		})
+		defer d.close()
+
+		if c.stateCalls == 0 {
+			t.Fatal("initial decode did not collect persistent cache state")
+		}
+
+		for range 8 {
+			before := c.stateCalls
+			mlx.Scoped(func() {
+				results, err := d.next(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(results) != 1 || results[0].Token.Int() != 1 {
+					t.Fatal("unexpected sampled token")
+				}
+			})
+			if c.stateCalls <= before {
+				t.Fatal("decode step did not collect persistent cache state")
+			}
+		}
+
+		mlx.DefaultStream().Synchronize()
+	})
 }

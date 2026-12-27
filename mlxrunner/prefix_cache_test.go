@@ -6,9 +6,47 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/mlx/mlxtest"
+	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 )
+
+func TestSessionCloseCompactsRestoredRecurrentStateWithoutNewFrontier(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		recurrent := cache.NewRecurrentCache(3, 12, 4, 8, 8)
+		defer recurrent.Free()
+		b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, 1), SeqQueryLens: []int32{1}}
+		recurrent.Get(b, mlx.DTypeFloat16)
+		recurrent.PrepareSnapshots([]int{0, 1, 2})
+		forward := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, 3), SeqQueryLens: []int32{3}}
+		conv := mlx.Zeros(mlx.DTypeFloat16, 1, 3, 12)
+		delta := mlx.Zeros(mlx.DTypeFloat32, 1, 4, 8, 8)
+		recurrent.Put(forward, []*mlx.Array{conv, conv, conv}, []*mlx.Array{delta, delta, delta})
+		snaps := recurrent.TakeSnapshots()
+		if !recurrent.Restore(snaps[1], 1) {
+			t.Fatal("interior restore failed")
+		}
+		for _, snap := range snaps {
+			if snap != nil {
+				snap.Close()
+			}
+		}
+		if state := recurrent.PrepareCompaction(); state == nil {
+			t.Fatal("restored interior state should need compaction before close")
+		}
+
+		pc := newPrefixCache([]cache.Cache{recurrent})
+		pc.ensureRoot()
+		frontier := pc.root.appendChild([]trieKey{7}, 1)
+		pc.activePath = []*trieNode{pc.root, frontier}
+		session := &cacheSession{cache: pc, caches: pc.caches, effInputs: []uint32{7}}
+		session.close()
+		if state := recurrent.PrepareCompaction(); state != nil {
+			t.Fatal("restored state was not compacted when the frontier did not advance")
+		}
+	})
+}
 
 // snapshotTracker records every fakeSnapshot created and every Close() call
 // so tests can detect leaked (created but never closed) or double-closed snapshots.
@@ -249,6 +287,8 @@ func (c *fakeRewindableCache) TakeSnapshots() []cache.Snapshot { return c.pendin
 type fakeSlidingWindowCache struct {
 	tokens  []int32
 	maxSize int
+	spare   int // how many tokens an ordered window keeps past maxSize
+	held    int // how many it has now
 	tracker *snapshotTracker
 	pending fakePending
 }
@@ -257,6 +297,7 @@ func (c *fakeSlidingWindowCache) feed(tokens []int32) {
 	c.pending.feedCapturing(len(c.tokens), tokens,
 		func(from, reached int) cache.Snapshot { return c.Snapshot(0) },
 		func(seg []int32) { c.tokens = append(c.tokens, seg...) })
+	c.held = min(c.held+len(tokens), c.maxSize+c.spare)
 }
 
 func (c *fakeSlidingWindowCache) Update(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
@@ -266,7 +307,7 @@ func (c *fakeSlidingWindowCache) State() []*mlx.Array { return nil }
 func (c *fakeSlidingWindowCache) Offset() int         { return len(c.tokens) }
 
 func (c *fakeSlidingWindowCache) Free() {
-	c.tokens = nil
+	c.tokens, c.held = nil, 0
 }
 
 func (c *fakeSlidingWindowCache) Snapshot(fromOffset int) cache.Snapshot {
@@ -292,11 +333,13 @@ func (c *fakeSlidingWindowCache) Restore(snapshot cache.Snapshot, target int) bo
 		if target >= len(c.tokens) {
 			return target == len(c.tokens)
 		}
-		// Live rewind only works when buffer hasn't filled (offset <= maxSize).
-		if len(c.tokens) > c.maxSize {
+		// Live rewind only works while the buffer has the window that ends at
+		// target.
+		held := c.held - (len(c.tokens) - target)
+		if len(c.tokens) > c.maxSize && held < min(target, c.maxSize) {
 			return false
 		}
-		c.tokens = c.tokens[:target]
+		c.tokens, c.held = c.tokens[:target], held
 		return true
 	}
 	s := snapshot.(*fakeSnapshot)
@@ -312,6 +355,7 @@ func (c *fakeSlidingWindowCache) Restore(snapshot cache.Snapshot, target int) bo
 	if target < len(c.tokens) {
 		c.tokens = c.tokens[:target]
 	}
+	c.held = min(target, c.maxSize)
 	return true
 }
 
