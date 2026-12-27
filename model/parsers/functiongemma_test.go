@@ -442,3 +442,40 @@ func TestFunctionGemmaParser_HasSupport(t *testing.T) {
 	assert.True(t, parser.HasToolSupport())
 	assert.False(t, parser.HasThinkingSupport())
 }
+
+func TestFunctionGemmaParser_MultilineArguments(t *testing.T) {
+	tools := []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "echo"}}}
+	tests := []struct {
+		name  string
+		input string
+		want  map[string]any
+	}{
+		{
+			name:  "closing_brace_before_newline",
+			input: "<start_function_call>call:echo{text:<escape>}\n<escape>}<end_function_call>",
+			want:  map[string]any{"text": "}\n"},
+		},
+		{
+			name:  "multiline_string",
+			input: "<start_function_call>call:echo{text:<escape>line1\nline2<escape>}<end_function_call>",
+			want:  map[string]any{"text": "line1\nline2"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parser := &FunctionGemmaParser{}
+			parser.Init(tools, nil, nil)
+
+			content, thinking, calls, err := parser.Add(tt.input, true)
+			assert.NoError(t, err)
+			assert.Empty(t, content)
+			assert.Empty(t, thinking)
+
+			want := []api.ToolCall{{Function: api.ToolCallFunction{Name: "echo", Arguments: testArgs(tt.want)}}}
+			if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+				t.Errorf("calls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
