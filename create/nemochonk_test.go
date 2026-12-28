@@ -67,6 +67,39 @@ func writeNemoChonkSource(t *testing.T, experts int) string {
 	return dir
 }
 
+func TestNemoChonkImportVisionCapability(t *testing.T) {
+	dir := t.TempDir()
+	params := `{"dim":8,"hybrid_layer_pattern":"M","gdp":{"n_qk_heads":2},"vision_encoder":{"patch_size":14}}`
+	if err := os.WriteFile(filepath.Join(dir, "params.json"), []byte(params), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tekken.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	createTestSafetensors(t, filepath.Join(dir, "consolidated.safetensors"), []*st.TensorData{
+		st.NewTensorDataFromBytes("norm.weight", "BF16", []int32{8}, make([]byte, 16)),
+	})
+	checkVision := func(want bool) {
+		t.Helper()
+		var manifest ManifestInfo
+		write := func(_ context.Context, _ string, info ManifestInfo) error {
+			manifest = info
+			return nil
+		}
+		if err := Create(t.Context(), "nemo", dir, testPipelineOptions(), newCaptureStore(), write, func(string) {}); err != nil {
+			t.Fatal(err)
+		}
+		if caps := manifest.ModelConfig.Capabilities; slices.Contains(caps, "vision") != want {
+			t.Errorf("capabilities = %v, want vision = %v", caps, want)
+		}
+	}
+	checkVision(false)
+	createTestSafetensors(t, filepath.Join(dir, "consolidated-vision.safetensors"), []*st.TensorData{
+		st.NewTensorDataFromBytes("vision_encoder.patch_conv.weight", "BF16", []int32{8, 3, 14, 14}, make([]byte, 2*8*3*14*14)),
+	})
+	checkVision(true)
+}
+
 func TestNemoChonkImportPlan(t *testing.T) {
 	dir := writeNemoChonkSource(t, 2)
 	inv, err := ReadInventory(dir)

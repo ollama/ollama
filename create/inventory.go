@@ -111,7 +111,13 @@ func ReadInventory(dir string) (Inventory, error) {
 		return Inventory{}, fmt.Errorf("no model weights found in %s", dir)
 	}
 
-	return Inventory{Dir: dir, Config: cfg, RawConfig: rawConfig, Tensors: tensors}, nil
+	inv := Inventory{Dir: dir, Config: cfg, RawConfig: rawConfig, Tensors: tensors}
+	if cfg.Architecture() == nemoChonkArchitecture {
+		// Text-only exports can retain vision_encoder in params.json. Match
+		// the runner's check for the patch projection before advertising vision.
+		inv.Config.HasVision = cfg.HasVision && inv.Has("vision_encoder.patch_conv.weight")
+	}
+	return inv, nil
 }
 
 // SafetensorsWeightFiles returns the source shards and supported sidecars for
