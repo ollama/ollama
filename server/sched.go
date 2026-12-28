@@ -414,20 +414,27 @@ func (s *Scheduler) processPending(ctx context.Context) {
 
 				if makingRoom {
 					// In the make-room path, any currently loaded runner finishing
-					// its unload frees a slot. Wait on the barriers of all loaded
-					// runners so a faster-finishing busy runner unblocks this loop
-					// immediately while still ignoring stale unloadedCh events.
-					barriers := []<-chan struct{}{waitUnload}
+					// its unload frees a slot. Snapshot loaded runner pointers under
+					// loadedMu first, then release loadedMu before acquiring any
+					// runner's refMu (preserving refMu -> loadedMu lock order with
+					// processCompleted and avoiding AB-BA deadlock).
 					s.loadedMu.Lock()
+					loadedSnapshot := make([]*runnerRef, 0, len(s.loaded))
 					for _, r := range s.loaded {
 						if r == runnerToExpire {
 							continue
 						}
+						loadedSnapshot = append(loadedSnapshot, r)
+					}
+					s.loadedMu.Unlock()
+
+					barriers := make([]<-chan struct{}, 0, len(loadedSnapshot)+1)
+					barriers = append(barriers, waitUnload)
+					for _, r := range loadedSnapshot {
 						r.refMu.Lock()
 						barriers = append(barriers, r.unloadDoneChLocked())
 						r.refMu.Unlock()
 					}
-					s.loadedMu.Unlock()
 					slog.Debug("waiting for any loaded runner to unload to make room", "picked", runnerToExpire, "barriers", len(barriers))
 					if !waitAnyUnload(ctx, barriers) {
 						slog.Debug("shutting down scheduler pending loop")
