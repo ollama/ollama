@@ -88,6 +88,12 @@ foreach(_cudnn_var CUDNN_INCLUDE_PATH CUDNN_LIBRARY_PATH)
 endforeach()
 add_subdirectory(${OLLAMA_SOURCE_DIR}/mlx ${CMAKE_BINARY_DIR}/mlx)
 
+if(TARGET mlxc)
+    target_compile_options(mlxc PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/FIformat>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:SHELL:-include format>)
+endif()
+
 if(UNIX AND NOT APPLE)
     foreach(_mlx_target mlx mlxc)
         if(TARGET ${_mlx_target})

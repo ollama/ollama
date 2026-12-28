@@ -8,15 +8,8 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
-type DeepSeek3Variant int
-
-const (
-	Deepseek31 DeepSeek3Variant = iota
-)
-
 type DeepSeek3Renderer struct {
 	IsThinking bool
-	Variant    DeepSeek3Variant
 }
 
 func (r *DeepSeek3Renderer) LeadingBOS() string {

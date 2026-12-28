@@ -17,8 +17,8 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/mlx"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 const (
