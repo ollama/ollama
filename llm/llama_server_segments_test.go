@@ -200,7 +200,9 @@ func TestLlamaServerMediaPreservesGenerateContext(t *testing.T) {
 		Prompt: prior + next + "[img-0]describe[/INST]", LeadingBOS: "<s>", Options: &opts,
 		Segments: []PromptSegment{
 			{Text: prior, Tokens: []int{1, 125172, 213975, 1093}},
-			{Text: next + "[img-0]"}, {Text: "describe", Content: true}, {Text: "[/INST]"},
+			{Text: next + "[img-0]"},
+			{Text: "describe", Content: true},
+			{Text: "[/INST]"},
 		},
 		Media: []MediaData{{ID: 0, Data: []byte("x"), TagOffsets: []int{len(prior + next)}}},
 	}
@@ -210,7 +212,8 @@ func TestLlamaServerMediaPreservesGenerateContext(t *testing.T) {
 	want := map[string]any{
 		"prefix_tokens": []any{1.0, 125172.0, 213975.0, 1093.0},
 		"prompt_segments": []any{
-			map[string]any{"text": next}, nil,
+			map[string]any{"text": next},
+			nil,
 			map[string]any{"text": "describe", "content": true},
 			map[string]any{"text": "[/INST]"},
 		},
