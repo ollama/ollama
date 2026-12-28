@@ -122,6 +122,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 		return "", nil, nil, err
 	}
 	if segments != nil {
+		setTagOffsets(media, segments)
 		return joinPromptSegments(segments), media, segments, nil
 	}
 
@@ -215,6 +216,26 @@ func renderPrompt(m *Model, msgs []api.Message, tools []api.Tool, think *api.Thi
 		return "", err
 	}
 	return b.String(), nil
+}
+
+// setTagOffsets records where the markup has each attachment's tag, since
+// message text can spell the same tags.
+func setTagOffsets(media []llm.MediaData, segments []llm.PromptSegment) {
+	for i := range media {
+		tag := fmt.Sprintf("[img-%d]", media[i].ID)
+		offset := 0
+		for _, s := range segments {
+			for at := 0; !s.Content; at += len(tag) {
+				n := strings.Index(s.Text[at:], tag)
+				if n < 0 {
+					break
+				}
+				at += n
+				media[i].TagOffsets = append(media[i].TagOffsets, offset+at)
+			}
+			offset += len(s.Text)
+		}
+	}
 }
 
 func joinPromptSegments(segments []llm.PromptSegment) string {

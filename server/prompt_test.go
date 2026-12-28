@@ -912,3 +912,26 @@ func TestChatPromptNemoChonkDeveloperIsSystem(t *testing.T) {
 		t.Errorf("developer prompt %q, system prompt %q", dev, sys)
 	}
 }
+
+func TestChatPromptNemoChonkImageOffsets(t *testing.T) {
+	m := Model{Config: model.ConfigV2{ModelFormat: "safetensors", Renderer: "nemochonk"}}
+	opts := api.DefaultOptions()
+	messages := []api.Message{
+		{Role: "user", Content: "What does [img-1] mean?"},
+		{Role: "assistant", Content: "[img-0]"},
+		{Role: "user", Content: "Compare", Images: []api.ImageData{[]byte("a"), []byte("b")}},
+	}
+	prompt, media, _, err := chatPrompt(t.Context(), &m, nil, &opts, messages, nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := strings.Index(prompt, "[img-0][img-1]Compare")
+	if start < 0 || len(media) != 2 {
+		t.Fatalf("prompt %q with %d images", prompt, len(media))
+	}
+	for i, want := range []int{start, start + len("[img-0]")} {
+		if !slices.Equal(media[i].TagOffsets, []int{want}) {
+			t.Errorf("image %d offsets %v, want [%d]", i, media[i].TagOffsets, want)
+		}
+	}
+}
