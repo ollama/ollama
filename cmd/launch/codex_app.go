@@ -60,6 +60,7 @@ var (
 	codexAppStartID         = defaultCodexAppStartAppID
 	codexAppCanOpenID       = defaultCodexAppCanOpenBundleID
 	codexAppSleep           = time.Sleep
+	codexAppWithTimeout     = context.WithTimeout
 	codexAppNativeCatalog   = defaultCodexAppNativeModelCatalog
 	codexAppCodexExecutable = defaultCodexAppCodexExecutable
 	codexAppRunDebugModels  = defaultCodexAppRunDebugModels
@@ -1962,7 +1963,7 @@ func codexAppExitContext(timeout time.Duration, cancelled <-chan struct{}) (cont
 	if timeout < 0 {
 		ctx, stop = context.WithCancel(context.Background())
 	} else {
-		ctx, stop = context.WithTimeout(context.Background(), timeout)
+		ctx, stop = codexAppWithTimeout(context.Background(), timeout)
 	}
 	if cancelled != nil {
 		ctx = codexAppInterruptContext{Context: ctx, interrupted: cancelled, stop: stop}
