@@ -54,7 +54,7 @@ func NormalizePath(fp string) string {
 // path (chat.slashInputIsMultimodalFile -> ExtractNames) doesn't recompile it
 // on every call.
 // Require a boundary before the prefix so inline slashes like "and/or" do not swallow a later path.
-var fileExtractRe = regexp.MustCompile(`(?:^|[\s"'(\[{=,;])((?:file://\S+?\.(?i:jpg|jpeg|png|webp|wav)\b)|(?:(?:[a-zA-Z]:)?(?:\./|\.\\|/|\\)[\S\\ ]+?\.(?i:jpg|jpeg|png|webp|wav)\b))`)
+var fileExtractRe = regexp.MustCompile(`(?:^|[\s"'(\[{=,;\x60<*])((?:file://\S+?\.(?i:jpg|jpeg|png|webp|wav)\b)|(?:(?:[a-zA-Z]:)?(?:\./|\.\\|/|\\)[\S\\ ]+?\.(?i:jpg|jpeg|png|webp|wav)\b))`)
 
 func ExtractNames(input string) []string {
 	matches := fileExtractRe.FindAllStringSubmatch(input, -1)

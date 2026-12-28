@@ -108,9 +108,9 @@ func TestExtractNamesDragDropPaths(t *testing.T) {
 }
 
 func TestExtractNamesIgnoresInlineSlashes(t *testing.T) {
-	input := "ingredients and/or description at https://example.com/page (/tmp/menu_card.jpg), '/tmp/b.png' file:///tmp/c.webp"
+	input := "ingredients and/or description at https://example.com/page (/tmp/menu_card.jpg), '/tmp/b.png' file:///tmp/c.webp `/tmp/cat.png` </tmp/a.png> */tmp/x.png*"
 	res := ExtractNames(input)
-	want := []string{"/tmp/menu_card.jpg", "/tmp/b.png", "file:///tmp/c.webp"}
+	want := []string{"/tmp/menu_card.jpg", "/tmp/b.png", "file:///tmp/c.webp", "/tmp/cat.png", "/tmp/a.png", "/tmp/x.png"}
 	if len(res) != len(want) {
 		t.Fatalf("got %q, want %q", res, want)
 	}

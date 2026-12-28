@@ -88,6 +88,11 @@ func TestExtractFilenamesIgnoresInlineSlashes(t *testing.T) {
 			input: "Answer yes/no (/tmp/a.png), '/tmp/b.jpg' --image=/tmp/c.webp",
 			want:  []string{"/tmp/a.png", "/tmp/b.jpg", "/tmp/c.webp"},
 		},
+		{
+			name:  "backtick angle bracket and emphasis",
+			input: "What's in `/tmp/cat.png`? See </tmp/a.png> and */tmp/x.png*",
+			want:  []string{"/tmp/cat.png", "/tmp/a.png", "/tmp/x.png"},
+		},
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {

@@ -763,7 +763,7 @@ func extractFileNames(input string) []string {
 	// and followed by more characters and a file extension.
 	// Require a boundary before the path prefix so inline slashes like "and/or" do not swallow a later image path.
 	// This will capture non filename strings, but we'll check for file existence to remove mismatches.
-	regexPattern := `(?:^|[\s"'(\[{=,;])((?:[a-zA-Z]:)?(?:\./|\.\\|/|\\)[\S\\ ]+?\.(?i:jpg|jpeg|png|webp|wav)\b)`
+	regexPattern := `(?:^|[\s"'(\[{=,;\x60<*])((?:[a-zA-Z]:)?(?:\./|\.\\|/|\\)[\S\\ ]+?\.(?i:jpg|jpeg|png|webp|wav)\b)`
 	re := regexp.MustCompile(regexPattern)
 
 	matches := re.FindAllStringSubmatch(input, -1)
