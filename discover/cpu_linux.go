@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -16,7 +17,7 @@ func GetCPUMem() (memInfo, error) {
 	if err != nil {
 		return memInfo{}, err
 	}
-	return getCPUMemByCgroups(mem), nil
+	return limitToCgroup(mem, "/sys/fs/cgroup"), nil
 }
 
 func getCPUMem() (memInfo, error) {
@@ -60,16 +61,35 @@ func getCPUMem() (memInfo, error) {
 	return mem, nil
 }
 
-func getCPUMemByCgroups(mem memInfo) memInfo {
-	total, err := getUint64ValueFromFile("/sys/fs/cgroup/memory.max")
-	if err == nil {
-		mem.TotalMemory = total
+// limitToCgroup lowers the machine's memory to what a container can use of it.
+func limitToCgroup(mem memInfo, root string) memInfo {
+	limit, err := getUint64ValueFromFile(filepath.Join(root, "memory.max"))
+	if err != nil || limit >= mem.TotalMemory {
+		return mem // no limit
 	}
-	used, err := getUint64ValueFromFile("/sys/fs/cgroup/memory.current")
-	if err == nil {
-		mem.FreeMemory = mem.TotalMemory - used
+	mem.PhysicalMemory, mem.TotalMemory = mem.TotalMemory, limit
+	mem.FreeMemory = min(mem.FreeMemory, limit)
+	if used, err := getUint64ValueFromFile(filepath.Join(root, "memory.current")); err == nil {
+		// Files that were read count as used, but make room when memory is needed.
+		used -= min(used, cgroupFileCache(filepath.Join(root, "memory.stat")))
+		mem.FreeMemory = min(mem.FreeMemory, limit-min(limit, used))
 	}
 	return mem
+}
+
+func cgroupFileCache(path string) (bytes uint64) {
+	stat, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	for line := range strings.Lines(string(stat)) {
+		name, value, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if name == "active_file" || name == "inactive_file" {
+			n, _ := strconv.ParseUint(value, 10, 64)
+			bytes += n
+		}
+	}
+	return bytes
 }
 
 func getUint64ValueFromFile(path string) (uint64, error) {
