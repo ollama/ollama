@@ -579,6 +579,22 @@ func TestCodexAppLateLegacyStartRequiresConsent(t *testing.T) {
 	}
 }
 
+// deadlineOnClose is a context whose deadline passes when the channel closes.
+type deadlineOnClose <-chan struct{}
+
+func (c deadlineOnClose) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c deadlineOnClose) Done() <-chan struct{}       { return c }
+func (c deadlineOnClose) Value(any) any               { return nil }
+
+func (c deadlineOnClose) Err() error {
+	select {
+	case <-c:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
 func codexAppBlockingCommand(t *testing.T, mode string) (string, chan struct{}, time.Duration) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -597,11 +613,6 @@ func codexAppBlockingCommand(t *testing.T, mode string) (string, chan struct{}, 
 exec "$OLLAMA_TEST_CODEX_COMMAND_EXE" -test.run='^TestCodexAppBlockedCommandHelper$'
 `
 	t.Cleanup(func() {
-		if mode == "timeout" {
-			if _, err := os.Stat(started); err != nil {
-				t.Errorf("timeout did not reach the blocked command: %v", err)
-			}
-		}
 		switch _, err := os.Stat(finished); {
 		case err == nil:
 			t.Error("blocked command ran to completion instead of being interrupted")
@@ -609,23 +620,30 @@ exec "$OLLAMA_TEST_CODEX_COMMAND_EXE" -test.run='^TestCodexAppBlockedCommandHelp
 			t.Errorf("check command completion: %v", err)
 		}
 	})
-	if mode == "timeout" {
-		// Leave room for earlier probes and the shell to start on a busy runner.
-		return script, nil, 2 * time.Second
-	}
-	cancel := make(chan struct{})
+	running := make(chan struct{})
 	go func() {
-		defer close(cancel)
-		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		defer close(running)
+		watchdog, stop := context.WithTimeout(t.Context(), time.Minute)
+		defer stop()
+		for watchdog.Err() == nil {
 			if _, err := os.Stat(started); err == nil {
 				return
 			}
 			time.Sleep(time.Millisecond)
 		}
-		t.Error("command did not start before the cancellation watchdog expired")
+		t.Error("command did not start")
 	}()
-	t.Cleanup(func() { <-cancel })
-	return script, cancel, -1
+	t.Cleanup(func() { <-running })
+	if mode == "cancel" {
+		return script, running, -1
+	}
+	// The deadline passes once the command runs, however long it takes to start.
+	oldWithTimeout := codexAppWithTimeout
+	codexAppWithTimeout = func(context.Context, time.Duration) (context.Context, context.CancelFunc) {
+		return deadlineOnClose(running), func() {}
+	}
+	t.Cleanup(func() { codexAppWithTimeout = oldWithTimeout })
+	return script, nil, codexAppExitTimeout
 }
 
 func TestCodexAppBlockedCommandHelper(t *testing.T) {
