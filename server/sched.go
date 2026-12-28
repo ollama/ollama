@@ -307,14 +307,16 @@ func (s *Scheduler) processPending(ctx context.Context) {
 		case pending := <-s.pendingReqCh:
 			// Block other requests until we get this pending request running
 			pending.schedAttempts++
-
-			if pending.ctx.Err() != nil {
-				slog.Debug("pending request cancelled or timed out, skipping scheduling")
-				continue
-			}
 			logutil.Trace("processing incoming request", "model", pending.model.ModelPath)
 
+			var makingRoom []*runnerRef
 			for {
+				if pending.ctx.Err() != nil {
+					slog.Debug("pending request cancelled or timed out, skipping scheduling")
+					s.stopLoading() // an MLX runner may be waiting for room
+					break
+				}
+
 				var runnerToExpire *runnerRef
 				pendingKey := schedulerModelKey(pending.model)
 				s.loadedMu.Lock()
@@ -403,7 +405,8 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					runnerToExpire.expireTimer.Stop()
 					runnerToExpire.expireTimer = nil
 				}
-				runnerToExpire.sessionDuration = 0
+				runnerToExpire.unloading = true
+				makingRoom = append(makingRoom, runnerToExpire)
 				if runnerToExpire.refCount <= 0 {
 					s.expiredCh <- runnerToExpire
 				}
@@ -414,10 +417,19 @@ func (s *Scheduler) processPending(ctx context.Context) {
 				case <-ctx.Done():
 					slog.Debug("shutting down scheduler pending loop")
 					return
+				case <-pending.ctx.Done():
+					continue
 				case <-s.unloadedCh:
 					slog.Debug("unload completed", "runner", runnerToExpire)
 					continue
 				}
+			}
+
+			// The ones that are still loaded didn't have to make room after all.
+			for _, runner := range makingRoom {
+				runner.refMu.Lock()
+				runner.unloading = false
+				runner.refMu.Unlock()
 			}
 		case <-s.unloadedCh:
 			// An unload request when there are no pending request can be ignored
@@ -445,8 +457,8 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 			runner.refMu.Lock()
 			runner.refCount--
 			if runner.refCount <= 0 {
-				if runner.sessionDuration <= 0 {
-					slog.Debug("runner with zero duration has gone idle, expiring to unload", "runner", runner)
+				if runner.unloading || runner.sessionDuration <= 0 {
+					slog.Debug("runner has gone idle, expiring to unload", "runner", runner)
 					if runner.expireTimer != nil {
 						runner.expireTimer.Stop()
 						runner.expireTimer = nil
@@ -695,33 +707,27 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, mustFit || canSpread)
 	if err != nil {
-		stop := func() {
-			llama.Close()
-			s.loadedMu.Lock()
-			s.activeLoading = nil
-			s.loadedMu.Unlock()
-		}
 		if canSpread && (errors.Is(err, llm.ErrLoadRequiredFull) || llm.IsOutOfMemory(err)) {
-			stop()
+			s.stopLoading()
 			return s.loadOn(req, systemInfo, gpus, requireFull, false)
 		}
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
 			if !mustFit {
 				// No other models loaded, yet we still don't fit, so report an error
 				slog.Info("model is too large for system memory", "requireFull", mustFit)
-				stop()
+				s.stopLoading()
 				req.errCh <- err
 				return false
 			}
 			if !req.model.IsMLX() {
 				// llama-server has already exited. Start it again once there is room.
-				stop()
+				s.stopLoading()
 			}
 			return true
 		}
 
 		slog.Warn("Load failed", "model", req.model.ModelPath, "error", err)
-		stop()
+		s.stopLoading()
 
 		if llm.IsOutOfMemory(err) {
 			if s.findRunnerToUnload() != nil {
@@ -841,6 +847,20 @@ iGPUScan:
 	}()
 
 	return false
+}
+
+// stopLoading stops the model that is loading, if there is one.
+func (s *Scheduler) stopLoading() {
+	s.loadedMu.Lock()
+	llama := s.activeLoading
+	s.loadedMu.Unlock()
+	if llama == nil {
+		return
+	}
+	llama.Close()
+	s.loadedMu.Lock()
+	s.activeLoading = nil
+	s.loadedMu.Unlock()
 }
 
 // The least context to load automatically, without and with tools. llama-server
@@ -1314,6 +1334,7 @@ type runnerRef struct {
 	unloaded     func()
 	pid          int
 	loading      bool          // True only during initial load, then false forever
+	unloading    bool          // Has to make room, so new requests wait for their turn
 	gpus         []ml.DeviceID // Recorded at time of provisioning
 	discreteGPUs bool          // True if all devices are discrete GPUs - used to skip VRAM recovery check for iGPUs
 	runner       string
@@ -1375,6 +1396,9 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 
 	if runner.Options == nil {
 		return "runner has no options"
+	}
+	if runner.unloading {
+		return "it has to make room for an earlier request"
 	}
 
 	// Don't reload runner if num_gpu=-1 was provided
