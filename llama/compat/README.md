@@ -37,7 +37,9 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
 - `004-multimodal-prompt-segments.patch` - lets `/completion` use the native
   chat tokenizer for rendered prompts with images. In `prompt_segments`,
   `content: true` treats text literally and each `null` consumes the next
-  item in `multimodal_data`. Remove it once upstream supports this directly.
+  item in `multimodal_data`. Optional `prefix_tokens` preserve a saved
+  generate context, including its BOS. Remove this patch once upstream
+  supports these inputs directly.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under

@@ -1,9 +1,13 @@
 package llm
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -181,6 +185,77 @@ func TestLlamaServerCompletionSegmentsMedia(t *testing.T) {
 	}
 	if !reflect.DeepEqual(f.prompt, want) {
 		t.Fatalf("prompt = %#v\nwant %#v", f.prompt, want)
+	}
+}
+
+func TestLlamaServerMediaPreservesGenerateContext(t *testing.T) {
+	f := &segmentTestServer{}
+	runner := f.start(t)
+	runner.metadata = loadTestGGUF(t, gguftest.KV{"general.architecture": "nemochonk", "tokenizer.ggml.add_bos_token": true})
+	opts := api.DefaultOptions()
+	// These saved IDs contain a BOS and literal text spelling a control token.
+	const prior = "<s>[/INST]"
+	const next = "<s>[INST]"
+	req := CompletionRequest{
+		Prompt: prior + next + "[img-0]describe[/INST]", LeadingBOS: "<s>", Options: &opts,
+		Segments: []PromptSegment{
+			{Text: prior, Tokens: []int{1, 125172, 213975, 1093}},
+			{Text: next + "[img-0]"}, {Text: "describe", Content: true}, {Text: "[/INST]"},
+		},
+		Media: []MediaData{{ID: 0, Data: []byte("x"), TagOffsets: []int{len(prior + next)}}},
+	}
+	if err := runner.Completion(t.Context(), req, func(CompletionResponse) {}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"prefix_tokens": []any{1.0, 125172.0, 213975.0, 1093.0},
+		"prompt_segments": []any{
+			map[string]any{"text": next}, nil,
+			map[string]any{"text": "describe", "content": true},
+			map[string]any{"text": "[/INST]"},
+		},
+		"multimodal_data": []any{"eA=="},
+	}
+	if !reflect.DeepEqual(f.prompt, want) {
+		t.Fatalf("prompt = %#v\nwant %#v", f.prompt, want)
+	}
+}
+
+func TestLlamaServerNemoChonkTransparentImage(t *testing.T) {
+	runner := &llamaServerRunner{metadata: loadTestGGUF(t, gguftest.KV{"general.architecture": "nemochonk"})}
+	src := image.NewNRGBA(image.Rect(0, 0, 3, 1))
+	src.SetNRGBA(1, 0, color.NRGBA{A: 128})
+	src.SetNRGBA(2, 0, color.NRGBA{R: 10, G: 20, B: 30, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, src); err != nil {
+		t.Fatal(err)
+	}
+	req := CompletionRequest{Prompt: "[img-0]", Media: []MediaData{NewMediaData(0, buf.Bytes())}}
+	prompt, err := runner.multimodalPrompt(req, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := base64.StdEncoding.DecodeString(prompt.MultimodalData[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for x, want := range []color.NRGBA{{255, 255, 255, 255}, {127, 127, 127, 255}, {10, 20, 30, 255}} {
+		if got := color.NRGBAModel.Convert(img.At(x, 0)); got != want {
+			t.Errorf("pixel %d = %v, want %v", x, got, want)
+		}
+	}
+
+	runner.metadata = loadTestGGUF(t, gguftest.KV{"general.architecture": "gemma4"})
+	prompt, err = runner.multimodalPrompt(req, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prompt.MultimodalData[0] != base64.StdEncoding.EncodeToString(buf.Bytes()) {
+		t.Error("changed transparent PNG for a different model")
 	}
 }
 

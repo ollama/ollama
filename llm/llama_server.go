@@ -25,6 +25,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
 	"image/png"
 	"io"
 	"log/slog"
@@ -43,13 +45,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/image/webp"
+	_ "golang.org/x/image/webp"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/internal/metrics"
+	"github.com/ollama/ollama/internal/nemochonk"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/errtypes"
 )
@@ -1722,6 +1725,7 @@ func leadingSpecialTokenCandidate(tag string) string {
 // llama-server's /completion endpoint accepts this as the "prompt" field.
 type llamaServerMultimodalPrompt struct {
 	PromptString   string                      `json:"prompt_string,omitempty"`
+	PrefixTokens   []int                       `json:"prefix_tokens,omitempty"`
 	PromptSegments []*llamaServerPromptSegment `json:"prompt_segments,omitempty"`
 	MultimodalData []string                    `json:"multimodal_data"`
 }
@@ -2618,6 +2622,7 @@ func (s *llamaServerRunner) multimodalPrompt(req CompletionRequest, skip int) (l
 		tag, data string
 	}
 	var refs []reference
+	whiteBackground := s.metadata != nil && s.metadata.KV().Architecture() == "nemochonk"
 	positioned := slices.ContainsFunc(req.Media, func(m MediaData) bool { return len(m.TagOffsets) > 0 })
 	for _, m := range req.Media {
 		tag := fmt.Sprintf("[img-%d]", m.ID)
@@ -2626,7 +2631,7 @@ func (s *llamaServerRunner) multimodalPrompt(req CompletionRequest, skip int) (l
 			// Legacy templates use the first occurrence of each tag.
 			offsets = []int{strings.Index(req.Prompt, tag)}
 		}
-		data, err := llamaServerMediaBytes(m.Data)
+		data, err := llamaServerImageBytes(m.Data, whiteBackground)
 		if err != nil {
 			return out, err
 		}
@@ -2660,12 +2665,22 @@ func (s *llamaServerRunner) multimodalPrompt(req CompletionRequest, skip int) (l
 			return out, errors.New("media prompt segments do not match the prompt")
 		}
 		end += len(seg.Text)
+		// A saved /generate context can contain literal control-token text.
+		// Keep its IDs, including the BOS, instead of reparsing that text.
+		if seg.Tokens != nil {
+			if len(out.PromptSegments) > 0 {
+				return out, errors.New("media prompt token IDs must precede text and images")
+			}
+			out.PrefixTokens = append(out.PrefixTokens, seg.Tokens...)
+			start = max(start, end)
+			continue
+		}
 		if end <= start {
 			continue
 		}
 		for len(refs) > 0 && refs[0].at < end {
 			r := refs[0]
-			if r.at < start || seg.Content || seg.Tokens != nil || !strings.HasPrefix(req.Prompt[r.at:end], r.tag) {
+			if r.at < start || seg.Content || !strings.HasPrefix(req.Prompt[r.at:end], r.tag) {
 				return out, fmt.Errorf("invalid prompt offset %d for %s", r.at, r.tag)
 			}
 			write(req.Prompt[start:r.at], false)
@@ -2689,18 +2704,31 @@ func (s *llamaServerRunner) multimodalPrompt(req CompletionRequest, skip int) (l
 }
 
 func llamaServerMediaBytes(data []byte) ([]byte, error) {
-	if http.DetectContentType(data) != "image/webp" {
+	return llamaServerImageBytes(data, false)
+}
+
+func llamaServerImageBytes(data []byte, whiteBackground bool) ([]byte, error) {
+	mime := http.DetectContentType(data)
+	if mime != "image/webp" && !(whiteBackground && (mime == "image/png" || mime == "image/gif")) {
 		return data, nil
 	}
 
-	img, err := webp.Decode(bytes.NewReader(data))
+	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("decode WebP image: %w", err)
+		return nil, fmt.Errorf("decode %s: %w", mime, err)
+	}
+	// llama.cpp drops alpha. NemoChonk expects RGB composited over white.
+	if whiteBackground {
+		if opaque, ok := img.(interface{ Opaque() bool }); !ok || !opaque.Opaque() {
+			img = nemochonk.OnWhite(img)
+		} else if mime != "image/webp" {
+			return data, nil
+		}
 	}
 
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
-		return nil, fmt.Errorf("encode WebP image as PNG: %w", err)
+		return nil, fmt.Errorf("encode %s as PNG: %w", mime, err)
 	}
 	return buf.Bytes(), nil
 }
