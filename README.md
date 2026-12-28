@@ -227,6 +227,7 @@ console.log(response.message.content);
 - [AI Toolkit for VS Code](https://aka.ms/ai-tooklit/ollama-docs) - Microsoft-official VS Code extension
 - [Open Interpreter](https://docs.openinterpreter.com/language-model-setup/local-models/ollama) - Natural language interface for computers
 - [oxi](https://github.com/maziluiosif/oxi) - Native Rust desktop coding agent with editor, Git panel and terminal
+- [MinniCode](https://github.com/MinniAI-com/minnicode-cli) - Open source terminal coding agent that can set up Ollama and a model for you
 
 ### Libraries & SDKs
 
