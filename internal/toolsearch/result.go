@@ -90,7 +90,8 @@ func ParserTools(initial []api.Tool, messages []api.Message) []api.Tool {
 // Parsers with a history hook can decide which schemas their dialect accepts.
 func InitParser(p interface {
 	Init([]api.Tool, *api.Message, *api.ThinkValue) []api.Tool
-}, initial []api.Tool, messages []api.Message, think *api.ThinkValue) []api.Tool {
+}, initial []api.Tool, messages []api.Message, think *api.ThinkValue,
+) []api.Tool {
 	var last *api.Message
 	if len(messages) > 0 {
 		last = &messages[len(messages)-1]

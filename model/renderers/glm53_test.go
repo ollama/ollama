@@ -643,7 +643,6 @@ func TestAnthropicToolSearchReplay(t *testing.T) {
 					t.Errorf("missing %q in %s", want, tail)
 				}
 			}
-
 		})
 	}
 
