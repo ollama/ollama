@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +52,22 @@ func TestBashBoundsOutputWhileRunning(t *testing.T) {
 	}
 	if len(result.Content) > maxBashOutputBytes+200 {
 		t.Fatalf("content length = %d, want bounded output", len(result.Content))
+	}
+}
+
+func TestBoundedOutputStreamsCompleteRunes(t *testing.T) {
+	var chunks []string
+	out := boundedOutput{
+		Limit: len("a界b") + 1,
+		emit:  func(s string) { chunks = append(chunks, s) },
+	}
+
+	// The write boundary splits the first 界 and the byte limit splits the second.
+	p := []byte("a界b界")
+	out.Write(p[:2])
+	out.Write(p[2:])
+	if want := []string{"a", "界b"}; !slices.Equal(chunks, want) {
+		t.Fatalf("live output = %q, want %q", chunks, want)
 	}
 }
 
