@@ -1,4 +1,9 @@
-import { createHighlighter } from "shiki";
+import {
+  bundledLanguages,
+  createHighlighter,
+  type BundledLanguage,
+  type BundledTheme,
+} from "shiki";
 import type { ThemeRegistration } from "shiki";
 
 const oneLightTheme: ThemeRegistration = {
@@ -125,33 +130,33 @@ const oneDarkTheme: ThemeRegistration = {
   ],
 };
 
-export let highlighter: Awaited<ReturnType<typeof createHighlighter>> | null =
-  null;
+let instance: ReturnType<typeof createHighlighter> | undefined;
+const grammars = new Map<string, Promise<void>>();
 
-export const highlighterPromise = createHighlighter({
-  themes: [oneLightTheme, oneDarkTheme],
-  langs: [
-    "javascript",
-    "typescript",
-    "python",
-    "bash",
-    "shell",
-    "json",
-    "html",
-    "css",
-    "tsx",
-    "jsx",
-    "go",
-    "rust",
-    "java",
-    "c",
-    "cpp",
-    "sql",
-    "swift",
-    "yaml",
-    "markdown",
-  ],
-}).then((h) => {
-  highlighter = h;
-  return h;
-});
+export async function loadSyntax(name: string) {
+  const language = name.toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(bundledLanguages, language))
+    return null;
+  const lang = language as BundledLanguage;
+  const highlighter = await (instance ??= createHighlighter({
+    themes: [oneLightTheme, oneDarkTheme],
+    langs: [],
+  }).catch((error) => {
+    instance = undefined;
+    throw error;
+  }));
+  let grammar = grammars.get(lang);
+  if (!grammar) {
+    grammar = highlighter.loadLanguage(lang).catch((error) => {
+      grammars.delete(lang);
+      throw error;
+    });
+    grammars.set(lang, grammar);
+  }
+  await grammar;
+  return (code: string, dark: boolean) =>
+    highlighter.codeToTokensBase(code, {
+      lang,
+      theme: (dark ? oneDarkTheme.name : oneLightTheme.name) as BundledTheme,
+    });
+}

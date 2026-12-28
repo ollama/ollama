@@ -1,6 +1,12 @@
 import { visit } from "unist-util-visit";
 import type { Root, RootContent } from "mdast";
 
+function citationCursor(node: { type: string; data?: unknown }) {
+  if (node.type !== "custom-citation") return;
+  const data = node.data as { hProperties?: { cursor?: string } } | undefined;
+  return data?.hProperties?.cursor;
+}
+
 export default function remarkMyDelimiter() {
   return (tree: Root) => {
     // First pass: convert citations to nodes
@@ -83,15 +89,10 @@ export default function remarkMyDelimiter() {
         index !== undefined &&
         index > 0
       ) {
-        const currentNode = node as any;
-        const prevNode = parent.children[index - 1] as any;
-
-        // Check if both nodes are citations with the same cursor
+        const current = citationCursor(node);
         if (
-          currentNode.type === "custom-citation" &&
-          prevNode.type === "custom-citation" &&
-          currentNode.data?.hProperties?.cursor ===
-            prevNode.data?.hProperties?.cursor
+          current !== undefined &&
+          current === citationCursor(parent.children[index - 1])
         ) {
           // Remove the current duplicate citation
           parent.children.splice(index, 1);
