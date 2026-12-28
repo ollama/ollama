@@ -119,10 +119,24 @@ func editAmbiguousError(path string, editIndex, totalEdits, occurrences int) err
 	return fmt.Errorf("edits[%d].old_text matched %d times in %s; each edit must match exactly once, so provide more surrounding context", editIndex, occurrences, path)
 }
 
+// lineEndings ends the lines of edits as the file does, if it's all \r\n, as on
+// Windows. Models write \n either way.
+func lineEndings(content string, edits []Replacement) []Replacement {
+	if n := strings.Count(content, "\r\n"); n == 0 || n != strings.Count(content, "\n") {
+		return edits
+	}
+	crlf := strings.NewReplacer("\r\n", "\r\n", "\n", "\r\n")
+	fixed := make([]Replacement, len(edits))
+	for i, e := range edits {
+		fixed[i] = Replacement{OldText: crlf.Replace(e.OldText), NewText: crlf.Replace(e.NewText)}
+	}
+	return fixed
+}
+
 // Apply matches each edit against the original file and returns the proposed
 // contents and replacement count without touching the filesystem.
 func (p Plan) Apply(path, content string, limit int) (string, int, error) {
-	edits := p.Edits
+	edits := lineEndings(content, p.Edits)
 	var updated string
 	size := len(content)
 	replacements := len(edits)
