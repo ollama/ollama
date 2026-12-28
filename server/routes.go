@@ -2454,7 +2454,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.Use(
 		// Abort after Logger finishes and outside Recovery so net/http sees ErrAbortHandler.
 		abortInterruptedCloudResponse,
-		gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/metrics"}}),
+		gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/metrics"}, SkipQueryString: true}),
 		gin.Recovery(),
 		cors.New(corsConfig),
 		allowedHostsMiddleware(s.addr),
