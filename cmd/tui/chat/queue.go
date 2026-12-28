@@ -17,10 +17,10 @@ type queuedInput struct {
 
 // sendQueued starts what's waiting, in order. A command runs on its own.
 func (m *chatModel) sendQueued() tea.Cmd {
-	var cmds []tea.Cmd
+	var cmd tea.Cmd
 	for m.turn == nil && len(m.queued) > 0 {
 		if m.queued[0].input.Command == nil {
-			cmds = append(cmds, m.begin(m.takeQueued()))
+			cmd = tea.Batch(cmd, m.begin(m.takeQueued()))
 			continue
 		}
 		q := m.dequeue()
@@ -32,9 +32,9 @@ func (m *chatModel) sendQueued() tea.Cmd {
 			m.giveBack(true)
 			break
 		}
-		cmds = append(cmds, m.begin(q.input, q.draft))
+		cmd = tea.Batch(cmd, m.begin(q.input, q.draft))
 	}
-	return tea.Sequence(cmds...)
+	return cmd
 }
 
 // giveBack restores unsent prompts. Interrupting a generation still lets a

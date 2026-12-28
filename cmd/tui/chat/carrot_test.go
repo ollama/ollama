@@ -25,7 +25,7 @@ func TestCarrotNeedsColorAndRoom(t *testing.T) {
 	} {
 		lipgloss.SetColorProfile(tc.profile)
 		header := m.header()
-		rows := header.render(tc.width, showing{})
+		rows := rowTexts(header.render(tc.width, showing{}))
 		if len(rows) != tc.rows || !strings.Contains(ansi.Strip(strings.Join(rows, "\n")), "/project") {
 			t.Errorf("profile %v, width %d:\n%s", tc.profile, tc.width, strings.Join(rows, "\n"))
 		}

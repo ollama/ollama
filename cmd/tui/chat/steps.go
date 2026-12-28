@@ -86,39 +86,37 @@ func stepText(verb, target string, bright bool) string {
 }
 
 // groupRows draws steps in a row, with the thinking between them if it's shown.
-func groupRows(steps []chatEntry, width int, show showing, live bool) []string {
-	var rows []string
-	var group []chatEntry
-	add := func(lines []string) {
-		if len(rows) > 0 && len(lines) > 0 {
-			rows = append(rows, "")
+func groupRows(steps []chatEntry, width int, show showing, live bool) []rowAt {
+	var rows []rowAt
+	var group []int
+	add := func(apart bool, at int, lines ...string) {
+		if apart && len(rows) > 0 && len(lines) > 0 {
+			rows = append(rows, emptyRow)
 		}
-		rows = append(rows, lines...)
+		for _, line := range lines {
+			rows = append(rows, rowAt{text: line, end: at + 1})
+		}
 	}
 	flush := func(live bool) {
-		var lines []string
-		switch {
-		case show.output:
-			for _, step := range group {
-				add(stepRows(step, width, true))
-			}
-		case len(group) == 1 && !live:
-			lines = stepRows(group[0], width, false)
-		default:
-			for _, step := range group {
-				lines = append(lines, stepLine(step, width, live))
+		for n, i := range group {
+			switch {
+			case show.output:
+				add(true, i, stepRows(steps[i], width, true)...)
+			case len(group) == 1 && !live:
+				add(true, i, stepRows(steps[i], width, false)...)
+			default:
+				add(n == 0, i, stepLine(steps[i], width, live))
 			}
 		}
-		add(lines)
 		group = nil
 	}
-	for _, step := range steps {
+	for i, step := range steps {
 		switch {
 		case step.role != "thinking":
-			group = append(group, step)
+			group = append(group, i)
 		case show.thinking:
 			flush(false)
-			add(thoughtRows(step.content, width))
+			add(true, i, thoughtRows(step.content, width)...)
 		}
 	}
 	flush(live)

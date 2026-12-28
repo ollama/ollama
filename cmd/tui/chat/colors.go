@@ -2,7 +2,9 @@ package chat
 
 import (
 	"bytes"
+	"context"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -15,10 +17,13 @@ import (
 )
 
 // A terminal can turn dark or light while a conversation is open. Its colors are
-// asked for again while it has focus, and when the Mac changes. Asking all the
-// time would mark a tab in the background as busy.
+// asked for again when it gets focus, when it says it changed, and when the Mac
+// did. Asking all the time would mark a tab in the background as busy.
 const (
 	askColors   = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
+	themeDark   = "\x1b[?997;1n" // what a terminal reports, if it can
+	themeLight  = "\x1b[?997;2n"
+	lookEvery   = 2 * time.Second // at the Mac's setting
 	colorsEvery = 500 * time.Millisecond
 	themeTakes  = 3 * time.Second // for the terminal to follow the Mac
 	answerTakes = 500 * time.Millisecond
@@ -79,41 +84,52 @@ func readColors() (c terminalColors) {
 
 // watching is what decides when to ask for the colors.
 type watching struct {
-	away    bool // the terminal is not in focus
 	leaving bool // something else is about to read the terminal
-	dark    bool
 	changed time.Time
 }
 
-type colorTick struct{}
+// themeMsg comes when the Mac or the terminal turned dark or light.
+type (
+	themeMsg  struct{}
+	colorTick struct{}
+)
 
-func (m *chatModel) watchColors() tea.Cmd {
-	if m.input == nil {
+// watchTheme looks at the Mac's own setting, which costs the terminal nothing.
+func watchTheme(ctx context.Context, changed func()) {
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	for dark := systemDark(); ctx.Err() == nil; time.Sleep(lookEvery) {
+		if now := systemDark(); now != dark {
+			dark = now
+			changed()
+		}
+	}
+}
+
+// followTheme asks again for a while, because the terminal can follow the Mac a
+// little later.
+func (m *chatModel) followTheme() tea.Cmd {
+	m.askForColors()
+	if time.Since(m.watching.changed) > themeTakes {
 		return nil
 	}
 	return tea.Tick(colorsEvery, func(time.Time) tea.Msg { return colorTick{} })
 }
 
-func (m *chatModel) checkColors() tea.Cmd {
-	w := &m.watching
-	if dark := systemDark(); dark != w.dark {
-		w.dark, w.changed = dark, time.Now()
-	}
-	if m.input == nil || w.leaving || w.away && time.Since(w.changed) > themeTakes || m.input.asked.Load() != 0 {
-		return nil
+func (m *chatModel) askForColors() {
+	if m.input == nil || !m.screen.focus || m.watching.leaving || m.input.colorAnswers.waiting() {
+		return
 	}
 	m.input.asked.Store(time.Now().UnixNano())
-	return func() tea.Msg {
-		_, _ = m.output.WriteString(askColors)
-		return nil
-	}
+	m.transcript.steps = append(m.transcript.steps, step{mode: askColors})
 }
 
 // leave lets the last answer arrive first, or it would be typed into whatever
 // reads the terminal next.
 func (m *chatModel) leave(next tea.Cmd) tea.Cmd {
 	m.watching.leaving = true
-	if m.input == nil || !m.input.waiting() {
+	if !m.input.waiting() {
 		return next
 	}
 	return tea.Sequence(func() tea.Msg {
@@ -124,13 +140,12 @@ func (m *chatModel) leave(next tea.Cmd) tea.Cmd {
 	}, next)
 }
 
-func (m *chatModel) recolor(c terminalColors) tea.Cmd {
-	if c == m.colors {
-		return nil
+func (m *chatModel) recolor(c terminalColors) {
+	if c != m.colors {
+		m.colors = c
+		c.use()
+		m.transcript.recolor()
 	}
-	m.colors = c
-	c.use()
-	return tea.Sequence(m.transcript.repaint(), m.transcript.reflow(m.state, m.layout))
 }
 
 // colorAnswers takes the terminal's answers about its colors out of what is typed.
@@ -142,8 +157,12 @@ type colorAnswers struct {
 }
 
 func (t *colorAnswers) waiting() bool {
-	at := t.asked.Load()
-	return at != 0 && time.Since(time.Unix(0, at)) < answerTakes
+	return recent(t.asked.Load())
+}
+
+// recent reports whether an answer asked for then can still come.
+func recent(asked int64) bool {
+	return asked != 0 && time.Since(time.Unix(0, asked)) < answerTakes
 }
 
 // take reads an answer from the start of buf. More of it can still be on its way.

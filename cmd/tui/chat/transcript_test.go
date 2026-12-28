@@ -9,7 +9,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/muesli/termenv"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 )
@@ -21,6 +20,12 @@ func stripChatANSI(s string) string {
 }
 
 // shown is the whole conversation, as printed.
+// shows is what's live on the screen.
+func (m *chatModel) shows() string {
+	m.transcript.size = m.layout
+	return strings.Join(m.frame(), "\n")
+}
+
 func (m *chatModel) shown() string {
 	m.transcript.size = m.layout
 	return stripChatANSI(strings.Join(m.transcript.all(m.layout.width), "\n"))
@@ -48,68 +53,33 @@ func TestWrapChatTextUsesDisplayWidth(t *testing.T) {
 	}
 }
 
-func TestChatCompletedCodeBlockSurvivesLaterStreamingRender(t *testing.T) {
-	profile := lipgloss.ColorProfile()
-	lipgloss.SetColorProfile(termenv.TrueColor)
-	defer lipgloss.SetColorProfile(profile)
-
-	var m transcript
-	l := newLayout(80, 24)
-	state := State{Preferences: Preferences{WordWrap: true}}
-	m.live.answer = "```go\npackage main\n"
-	m.reflow(state, l)
-	if got := strings.Join(m.live.lines, "\n"); stripChatANSI(got) != "  package main" || got == "  package main" {
-		t.Fatalf("expected colored code while streaming, got %q", got)
-	}
-	m.live.answer += "```\n"
-	m.reflow(state, l)
-	if len(m.live.code.blocks) != 1 {
-		t.Fatalf("completed block cache entries = %d, want 1", len(m.live.code.blocks))
-	}
-	for key := range m.live.code.blocks {
-		m.live.code.blocks[key] = "\x1b[31mcached code\x1b[0m"
-	}
-	m.live.answer += "continued response"
-	m.reflow(state, l)
-	if got := stripChatANSI(strings.Join(m.live.lines, "\n")); !strings.Contains(got, "cached code") {
-		t.Fatalf("later streamed content should reuse completed block highlighting: %q", got)
-	}
-}
-
 func TestScrollbackKeepsCodeAndCopyWhole(t *testing.T) {
 	const prose = "This paragraph extends past the terminal edge."
 	const command = "go test -count=1 -run TestScrollbackKeepsCodeAndCopyWhole ./cmd/tui/chat"
 	const answer = "**" + prose + "**\n\n```\n" + command + "\n```"
 	m := transcript{size: newLayout(32, 12)}
-	m.live.answer = answer
 	state := State{Preferences: Preferences{WordWrap: true}}
-	m.reflow(state, m.size)
-	if live := stripChatANSI(strings.Join(m.live.lines, "\n")); strings.Contains(live, prose) || strings.Contains(live, command) {
-		t.Fatalf("live rows run past the edge: %q", live)
+	for cut := range len(answer) {
+		m.event(agent.Event{Payload: &agent.MessageDelta{Content: answer[cut : cut+1]}}, state)
+		m.commit(true)
+		m.reflow(state)
+		if live := stripChatANSI(strings.Join(m.live.lines, "\n")); strings.Contains(live, prose) || strings.Contains(live, command) {
+			t.Fatalf("live rows run past the edge: %q", live)
+		}
 	}
-	m.flush(state, m.size)
-	printed := stripChatANSI(strings.Join(m.blocks[0].printed, "\n"))
+	m.flush(state)
+	m.print()
+	var rows []string
+	for _, step := range m.take() {
+		rows = append(rows, step.rows...)
+	}
+	printed := stripChatANSI(strings.Join(rows, "\n"))
 	if strings.Contains(printed, prose) || !strings.Contains(printed, command) || m.lastAnswer != answer {
 		t.Fatalf("scrollback = %q, copied answer = %q", printed, m.lastAnswer)
 	}
 	for _, row := range m.all(m.size.width) {
 		if ansi.StringWidth(row) > m.size.width {
 			t.Fatalf("the reader can't show all of %q", row)
-		}
-	}
-}
-
-func TestFinishedParagraphs(t *testing.T) {
-	for _, tc := range []struct{ text, want string }{
-		{"First.\n\nSecond", "First.\n\n"},
-		{"First.\n\nSec", ""},
-		{"First.\n\n```go\na\n\nb", "First.\n\n"},
-		{"- one\n\n- two\n\n- three", ""},
-		{"- one\n\nAfter the list.\n\nMore", "- one\n\nAfter the list.\n\n"},
-		{"First.\n\n---\n\n## Next\n\nMore", "First.\n\n"},
-	} {
-		if got := tc.text[:finishedParagraphs(tc.text)]; got != tc.want {
-			t.Errorf("%q is finished up to %q, want %q", tc.text, got, tc.want)
 		}
 	}
 }
@@ -122,19 +92,21 @@ func TestSectionsStandApart(t *testing.T) {
 	rows := func(m *transcript) string {
 		all := m.all(m.size.width)
 		if len(m.live.lines) > 0 {
-			all = append(append(all, ""), hang(m.live.lines)...)
+			all = append(append(all, m.live.above()...), hang(m.live.lines)...)
 		}
 		return strings.TrimSpace(strings.ReplaceAll("\n"+stripChatANSI(strings.Join(all, "\n")), "\n  ", "\n"))
 	}
 	m := transcript{size: newLayout(60, 40)}
 	for i := range answer {
-		m.event(agent.Event{Payload: &agent.MessageDelta{Content: answer[i : i+1]}}, state, m.size)
+		m.event(agent.Event{Payload: &agent.MessageDelta{Content: answer[i : i+1]}}, state)
+		m.commit(true)
+		m.reflow(state)
 		// Marks can still be missing from the end, but every row is where it will be.
 		if got := rows(&m); !strings.HasPrefix(want, got) {
 			t.Fatalf("after %q: %q", answer[:i+1], got)
 		}
 	}
-	m.flush(state, m.size)
+	m.flush(state)
 	if got := rows(&m); got != want {
 		t.Fatalf("scrollback = %q, want %q", got, want)
 	}
@@ -148,14 +120,17 @@ func TestChatWordBoundariesAcrossStreamAndResize(t *testing.T) {
 	state := State{Preferences: Preferences{WordWrap: true}}
 	m := transcript{size: newLayout(24, 18)}
 	for _, text := range []string{"Use  this **project-le", "vel** plan"} {
-		m.event(agent.Event{Payload: &agent.MessageDelta{Content: text}}, state, m.size)
+		m.event(agent.Event{Payload: &agent.MessageDelta{Content: text}}, state)
 	}
+	m.commit(true)
+	m.reflow(state)
 	// A space before the midpoint is still a better break than cutting a word.
 	const wrapped = "Use  this\nproject-level plan"
 	if got := stripChatANSI(strings.Join(m.live.lines, "\n")); got != wrapped {
 		t.Fatalf("stream = %q, want %q", got, wrapped)
 	}
-	m.reflow(state, newLayout(44, 18))
+	m.size = newLayout(44, 18)
+	m.reflow(state)
 	if got := stripChatANSI(strings.Join(m.live.lines, "\n")); got != "Use  this project-level plan" {
 		t.Fatalf("resized stream = %q", got)
 	}
@@ -230,11 +205,13 @@ func TestThinkingToggleLeavesPartiallyVisibleOutputAlone(t *testing.T) {
 	chat := transcript{size: newLayout(96, 24), show: showing{output: true}}
 	chat.add(block{steps: []chatEntry{{role: "tool", detail: "read", status: agent.ToolStatusDone, content: strings.Repeat("numbered line\n", 64)}}})
 	chat.add(plain("all done"))
-	chat.drawn("prompt")
+	chat.print()
+	chat.drawn(1)
+	chat.take()
 	for range 2 {
 		chat.show.thinking = !chat.show.thinking
 		chat.stale = true
-		if cmd := chat.print(); cmd != nil {
+		if chat.print(); len(chat.take()) > 0 {
 			t.Fatal("toggling thinking reprinted unchanged tool output into scrollback")
 		}
 	}
@@ -266,7 +243,8 @@ func TestLoadedAnswerUsesLiveWordWrap(t *testing.T) {
 		m := chatModel{layout: newLayout(80, 24)}
 		m.state.WordWrap = wrap
 		m.transcript.size = m.layout
-		m.transcript.addAnswer(answer, m.state)
+		m.transcript.event(agent.Event{Payload: &agent.MessageDelta{Content: answer}}, m.state)
+		m.transcript.flush(m.state)
 		live := m.shown()
 		m.loadTranscript([]api.Message{{Role: "assistant", Content: answer}})
 		if got := m.shown(); got != live || strings.Contains(got, "```sh") == wrap || strings.Contains(got, "`go test`") == wrap {

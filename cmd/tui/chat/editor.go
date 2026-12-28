@@ -32,9 +32,8 @@ func (m *chatModel) editPrompt() (tea.Cmd, error) {
 		os.Remove(path)
 		return nil, err
 	}
-	// Bubble Tea would hand the editor our wrapped output, which isn't a terminal.
 	command.Stdin, command.Stdout, command.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return m.leave(tea.ExecProcess(command, func(err error) tea.Msg {
+	return m.leave(m.handOff(command.Run, func(err error) tea.Msg {
 		defer os.Remove(path)
 		if err != nil {
 			return editedMsg{err: err}

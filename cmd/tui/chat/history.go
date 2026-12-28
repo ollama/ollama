@@ -47,10 +47,10 @@ func (m *transcript) historyKey(k tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	m.history = nil
-	return tea.Sequence(leaveReader(), m.print())
+	m.steps = append(m.steps, step{page: -1})
+	return nil
 }
 
-// Only capture the wheel on the alternate screen. Normal scrollback and
-// selection stay with the terminal while chatting.
-func enterReader() tea.Cmd { return tea.Sequence(tea.EnterAltScreen, tea.EnableMouseCellMotion) }
-func leaveReader() tea.Cmd { return tea.Sequence(tea.DisableMouse, tea.ExitAltScreen) }
+// Only capture the wheel on the full screen. Normal scrollback and selection
+// stay with the terminal while chatting.
+func (m *transcript) enterReader() { m.steps = append(m.steps, step{page: 1, wheel: true}) }

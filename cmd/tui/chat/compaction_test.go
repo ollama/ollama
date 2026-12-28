@@ -15,19 +15,19 @@ func TestCompactionDuringTurn(t *testing.T) {
 	m.composer.insertInputRunes([]rune("draft"))
 	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: "Previous answer"}})
 	m.Update(agent.Event{Payload: &agent.CompactionStarted{}})
-	if !strings.Contains(m.View(), "Compacting") {
-		t.Fatal(m.View())
+	if !strings.Contains(m.shows(), "Compacting") {
+		t.Fatal(m.shows())
 	}
 	m.Update(agent.Event{Payload: &agent.Compacted{
 		Content:         "Found the cause.\nRun the tests next.",
 		CompactionStats: agent.CompactionStats{BeforeTokens: 106 << 10, AfterTokens: 12 << 10, KeptTurns: 3},
 	}})
 	folded := m.shown()
-	if !strings.Contains(folded, "Summarized the conversation, 106K to 12K tokens") || strings.Contains(folded, "Found the cause") || strings.Contains(m.View(), "Compacting") {
+	if !strings.Contains(folded, "Summarized the conversation, 106K to 12K tokens") || strings.Contains(folded, "Found the cause") || strings.Contains(m.shows(), "Compacting") {
 		t.Fatal(folded)
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
-	if open := m.shown(); !strings.Contains(open, "Found the cause.") || !strings.Contains(open, "Run the tests next.") || !strings.Contains(m.View(), "draft") {
+	if open := m.shown(); !strings.Contains(open, "Found the cause.") || !strings.Contains(open, "Run the tests next.") || !strings.Contains(m.shows(), "draft") {
 		t.Fatal(open)
 	}
 }
