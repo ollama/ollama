@@ -137,7 +137,9 @@ declare global {
       enabled: boolean,
       restartConfirmed: boolean,
     ) => Promise<ClaudeDesktopActionResult>;
-    prepareClaudeDesktopConnection?: () => Promise<ClaudeDesktopActionResult>;
+    prepareClaudeDesktopConnection?: (
+      restartConfirmed?: boolean,
+    ) => Promise<ClaudeDesktopActionResult>;
     openClaudeDesktop?: () => Promise<string>;
     markCodexDesktopIntegrationUsed?: () => Promise<string>;
     getCodexDesktopStatus?: () => Promise<CodexDesktopStatus>;

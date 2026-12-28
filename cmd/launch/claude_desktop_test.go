@@ -9,19 +9,29 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ollama/ollama/cmd/config"
+	"github.com/ollama/ollama/cmd/internal/fileutil"
 	"github.com/ollama/ollama/internal/proxy"
 )
 
 func withClaudeDesktopPlatform(t *testing.T, goos string) {
 	t.Helper()
 	oldGOOS := claudeDesktopGOOS
+	oldStat := claudeDesktopStat
+	claudeDesktopStat = func(path string) (os.FileInfo, error) {
+		if strings.HasPrefix(path, "/Applications/") {
+			return nil, os.ErrNotExist
+		}
+		return os.Stat(path)
+	}
 	oldProbe := claudeDesktopProbeGateway
 	oldCatalog := claudeDesktopFetchCatalog
 	claudeDesktopGOOS = goos
@@ -32,6 +42,7 @@ func withClaudeDesktopPlatform(t *testing.T, goos string) {
 	}
 	t.Cleanup(func() {
 		claudeDesktopGOOS = oldGOOS
+		claudeDesktopStat = oldStat
 		claudeDesktopProbeGateway = oldProbe
 		claudeDesktopFetchCatalog = oldCatalog
 	})
@@ -56,6 +67,25 @@ func withClaudeDesktopProcessHooks(t *testing.T, running func() bool, quit func(
 		claudeDesktopOpenAppPath = oldOpenPath
 		claudeDesktopRunningAppPath = oldRunningPath
 	})
+}
+
+// Exercise os/exec's actual output and exit errors without inspecting or
+// controlling applications on the test host.
+func stubClaudeDesktopDarwinCommands(t *testing.T, run func(string, []string) (stdout, stderr string)) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("test commands require a POSIX shell")
+	}
+	withClaudeDesktopPlatform(t, "darwin")
+	old := claudeDesktopDarwinCommand
+	t.Cleanup(func() { claudeDesktopDarwinCommand = old })
+	claudeDesktopDarwinCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		stdout, stderr := run(name, args)
+		return exec.CommandContext(ctx, "/bin/sh", "-c", `
+			printf '%s' "$1"
+			if [ -n "$2" ]; then printf '%s\n' "$2" >&2; exit 1; fi
+		`, "stub", stdout, stderr)
+	}
 }
 
 func claudeDesktopReadJSON(t *testing.T, path string) map[string]any {
@@ -577,20 +607,22 @@ func TestClaudeDesktopInstalledOnDarwinRequiresApp(t *testing.T) {
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
 	withClaudeDesktopPlatform(t, "darwin")
-	previousStat := claudeDesktopStat
-	claudeDesktopStat = func(path string) (os.FileInfo, error) {
-		if strings.HasPrefix(path, "/Applications/") {
-			return nil, os.ErrNotExist
-		}
-		return os.Stat(path)
-	}
-	t.Cleanup(func() { claudeDesktopStat = previousStat })
 	if err := os.MkdirAll(filepath.Join(tmpDir, "Library", "Application Support", "Claude"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	if ClaudeDesktopInstalled() {
 		t.Fatal("profile files alone should not make Claude Desktop appear installed on macOS")
+	}
+	dir := filepath.Join(tmpDir, "Applications")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Claude.app"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ClaudeDesktopInstalled() {
+		t.Fatal("a regular file is not an application bundle")
 	}
 }
 
@@ -655,6 +687,201 @@ func TestClaudeDesktopDarwinOpenTargetsDesktopApp(t *testing.T) {
 	path := "/Applications/Claude.app"
 	if got := claudeDesktopDarwinOpenArgs(path); len(got) != 1 || got[0] != path {
 		t.Fatalf("claudeDesktopDarwinOpenArgs(%q) = %q, want explicit app path", path, got)
+	}
+}
+
+func TestClaudeDesktopDarwinRejectsRelativeHome(t *testing.T) {
+	withClaudeDesktopPlatform(t, "darwin")
+	old := claudeDesktopUserHome
+	claudeDesktopUserHome = func() (string, error) { return "relative", nil }
+	t.Cleanup(func() { claudeDesktopUserHome = old })
+	if got := claudeDesktopDarwinAppCandidates(); !slices.Equal(got, []string{"/Applications/Claude.app"}) {
+		t.Fatalf("unexpected application paths: %q", got)
+	}
+	if _, err := claudeDesktopTargetPaths(); err == nil {
+		t.Fatal("relative home directory allowed profile writes in the working directory")
+	}
+}
+
+func TestClaudeDesktopDarwinWaitUsesMainBundleOnly(t *testing.T) {
+	output := "2\n"
+	stubClaudeDesktopDarwinCommands(t, func(name string, args []string) (string, string) {
+		if name != "/usr/bin/osascript" || len(args) != 2 || args[0] != "-e" ||
+			!strings.Contains(args[1], `NSRunningApplication's runningApplicationsWithBundleIdentifier:"com.anthropic.claudefordesktop"`) ||
+			!strings.Contains(args[1], "|count|()") || strings.Contains(args[1], "terminate") {
+			t.Fatalf("unexpected process query: %s %q", name, args)
+		}
+		return output, ""
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if running, err := defaultClaudeDesktopRunning(ctx); err != nil || !running {
+		t.Fatalf("running = %v, err = %v, want Claude Desktop", running, err)
+	}
+	output = "0\n"
+	if err := waitForClaudeDesktopExit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClaudeDesktopDarwinProcessQueryFailurePreventsProfileChange(t *testing.T) {
+	var output, diagnostic string
+	stubClaudeDesktopDarwinCommands(t, func(name string, args []string) (string, string) {
+		if name != "/usr/bin/osascript" || len(args) != 2 || !strings.Contains(args[1], "|count|()") {
+			t.Fatalf("unexpected command: %s %q", name, args)
+		}
+		return output, diagnostic
+	})
+	for _, tt := range []struct{ stdout, stderr, want string }{
+		{"", "", "invalid Claude Desktop application count"},
+		{"-1", "", "invalid Claude Desktop application count"},
+		{"/fake/Claude.app/Contents/MacOS/Claude", "", "invalid Claude Desktop application count"},
+		{"0", "process query denied", "process query denied"},
+	} {
+		output, diagnostic = tt.stdout, tt.stderr
+		err := (&ClaudeDesktop{}).ApplyProfileChange(func() error {
+			t.Fatal("profile changed after an inconclusive process query")
+			return nil
+		}, true)
+		if err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Fatalf("query %q: error = %v, want process query failure", output, err)
+		}
+	}
+}
+
+func TestClaudeDesktopDarwinRestart(t *testing.T) {
+	const denied = "Not authorized to send Apple events (-1743)"
+	const refused = "Could not request Claude Desktop quit"
+	for _, tt := range []struct {
+		name        string
+		quitErr     string
+		fallbackErr string
+		exited      bool
+	}{
+		{name: "quit by bundle ID"},
+		{name: "Automation denied", quitErr: denied},
+		{name: "already exited", quitErr: denied, fallbackErr: refused, exited: true},
+		{name: "both quit requests failed", quitErr: denied, fallbackErr: refused},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			setTestHome(t, home)
+			app := filepath.Join(home, "Applications", "Claude.app")
+			if err := os.MkdirAll(app, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			running := true
+			var quits, opens int
+			c := &ClaudeDesktop{}
+			stubClaudeDesktopDarwinCommands(t, func(name string, args []string) (string, string) {
+				switch name {
+				case "/usr/bin/osascript":
+					if len(args) != 2 || args[0] != "-e" || !strings.Contains(args[1], "com.anthropic.claudefordesktop") {
+						t.Fatalf("unexpected script: %q", args)
+					}
+					if strings.Contains(args[1], "return apps's |count|()") {
+						if running {
+							return "1", ""
+						}
+						return "0", ""
+					}
+					quits++
+					if quits == 1 {
+						if !strings.Contains(args[1], "is running") || !strings.Contains(args[1], "to quit") {
+							t.Fatalf("unguarded quit request: %q", args)
+						}
+						running = tt.quitErr != ""
+						return "", tt.quitErr
+					}
+					if !strings.Contains(args[1], "NSRunningApplication") || !strings.Contains(args[1], "terminate()") || strings.Contains(args[1], "forceTerminate") {
+						t.Fatalf("unexpected fallback: %q", args)
+					}
+					running = tt.fallbackErr != "" && !tt.exited
+					return "", tt.fallbackErr
+				case "/usr/bin/open":
+					opens++
+					if !slices.Equal(args, []string{app}) || running || !c.UsesOllamaGateway() {
+						t.Fatalf("open %q before exit or profile activation", args)
+					}
+					return "", ""
+				default:
+					t.Fatalf("unexpected command: %s %q", name, args)
+					return "", ""
+				}
+			})
+			paths, err := claudeDesktopConfigPaths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(paths.normalConfig), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			const original = `{"deploymentMode":"1p","userSetting":"keep"}`
+			if err := os.WriteFile(paths.normalConfig, []byte(original), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			err = c.SetInstalledFromDesktop(true, true)
+			if tt.fallbackErr != "" && !tt.exited {
+				if err == nil || !strings.Contains(err.Error(), denied) || !strings.Contains(err.Error(), refused) {
+					t.Fatalf("quit error = %v, want both diagnostics", err)
+				}
+				if got, readErr := os.ReadFile(paths.normalConfig); readErr != nil || string(got) != original {
+					t.Fatalf("normal config after quit failure = %q, %v", got, readErr)
+				}
+				if _, statErr := os.Stat(filepath.Dir(paths.desktopConfig)); !os.IsNotExist(statErr) || opens != 0 {
+					t.Fatalf("third-party directory stat = %v, opens = %d", statErr, opens)
+				}
+				return
+			}
+			if err != nil || opens != 1 || !c.AutodiscoveryConfigured() {
+				t.Fatalf("restart error = %v, opens = %d, want one configured launch", err, opens)
+			}
+			if (tt.quitErr == "" && quits != 1) || (tt.quitErr != "" && quits != 2) {
+				t.Fatalf("unexpected quit attempts: %d", quits)
+			}
+			if got := claudeDesktopReadJSON(t, paths.normalConfig)["userSetting"]; got != "keep" {
+				t.Fatalf("user setting = %v, want keep", got)
+			}
+		})
+	}
+}
+
+func TestClaudeDesktopDarwinOpenErrorIncludesStderr(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+	path := filepath.Join(home, `应用 with "quotes" & spaces`, "Claude.app")
+	stubClaudeDesktopDarwinCommands(t, func(name string, args []string) (string, string) {
+		if name != "/usr/bin/open" || !slices.Equal(args, []string{path}) {
+			t.Fatalf("unexpected launch: %s %q", name, args)
+		}
+		return "unrelated output", path + ": LaunchServices could not open the app (-10810)"
+	})
+	err := openClaudeDesktopDarwin(path)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || strings.Contains(err.Error(), home) || !strings.HasSuffix(err.Error(), "LaunchServices could not open the app (-10810)") {
+		t.Fatalf("open error = %v, want exit error with trimmed stderr", err)
+	}
+}
+
+func TestClaudeDesktopDarwinCommandFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test commands require a POSIX shell")
+	}
+	old := claudeDesktopDarwinCommand
+	t.Cleanup(func() { claudeDesktopDarwinCommand = old })
+	for _, detail := range []string{"LaunchServices failed (-10810)", ""} {
+		claudeDesktopDarwinCommand = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			if _, ok := ctx.Deadline(); !ok {
+				t.Errorf("%s has no timeout", name)
+			}
+			return exec.CommandContext(ctx, "/bin/sh", "-c", `printf '%s' "$1"; exit 1`, "stub", detail)
+		}
+		err := openClaudeDesktopDarwin(filepath.Join(t.TempDir(), "Claude.app"))
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || !strings.Contains(err.Error(), "exit status 1") || !strings.Contains(err.Error(), detail) {
+			t.Errorf("open error = %v, want exit status and stdout %q", err, detail)
+		}
 	}
 }
 
@@ -1245,16 +1472,64 @@ func TestClaudeDesktopApplyProfileChangeRestartsRunningClaude(t *testing.T) {
 	running := true
 	quitCalls, openCalls := 0, 0
 	withClaudeDesktopProcessHooks(t,
-		func() bool { return running },
-		func() error { quitCalls++; running = false; return nil },
+		func() bool {
+			// Exit is observed on the next poll, after the quit request returns.
+			running = quitCalls == 0
+			return running
+		},
+		func() error { quitCalls++; return nil },
 		func() error { openCalls++; return nil },
 	)
 
-	if err := (&ClaudeDesktop{}).ApplyProfileChange(func() error { return nil }, true); err != nil {
+	if err := (&ClaudeDesktop{}).ApplyProfileChange(func() error {
+		if running || openCalls != 0 {
+			t.Fatal("profile change must run between exit and reopen")
+		}
+		return nil
+	}, true); err != nil {
 		t.Fatal(err)
 	}
 	if quitCalls != 1 || openCalls != 1 {
 		t.Fatalf("quit/open calls = %d/%d, want 1/1", quitCalls, openCalls)
+	}
+}
+
+func TestClaudeDesktopRestartPreservesProfileOnWriteFailure(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	withClaudeDesktopPlatform(t, "darwin")
+	c := &ClaudeDesktop{}
+	if err := c.ConfigureAutodiscoveryWithAutoMode(false); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := claudeDesktopConfigPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(paths.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Block the backup required before overwriting an existing profile.
+	if err := os.MkdirAll(filepath.Dir(fileutil.BackupDir()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileutil.BackupDir(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	running := true
+	openErr := errors.New("reopen failed")
+	withClaudeDesktopProcessHooks(t,
+		func() bool { return running },
+		func() error { running = false; return nil },
+		func() error { return openErr },
+	)
+	err = c.SetInstalledFromDesktopWithAutoMode(true, true, true)
+	if !errors.Is(err, openErr) || !strings.Contains(err.Error(), "backup failed") {
+		t.Fatalf("restart error = %v, want both write and reopen errors", err)
+	}
+	after, err := os.ReadFile(paths.profile)
+	if err != nil || !slices.Equal(before, after) || !c.AutodiscoveryConfiguredWithAutoMode(false) {
+		t.Fatalf("profile changed after failed write: %s, %v", after, err)
 	}
 }
 
@@ -1526,7 +1801,12 @@ func TestClaudeDesktopRestoreForShutdownBoundsHungQuit(t *testing.T) {
 }
 
 func TestClaudeDesktopRestoreForShutdownBoundsExitWait(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	withClaudeDesktopPlatform(t, "darwin")
+	c := &ClaudeDesktop{}
+	if err := c.ConfigureAutodiscovery(); err != nil {
+		t.Fatal(err)
+	}
 	oldRunning := claudeDesktopIsRunning
 	oldQuit := claudeDesktopQuitApp
 	claudeDesktopIsRunning = func(context.Context) (bool, error) { return true, nil }
@@ -1538,9 +1818,12 @@ func TestClaudeDesktopRestoreForShutdownBoundsExitWait(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	err := (&ClaudeDesktop{}).RestoreForShutdown(ctx)
+	err := c.RestoreForShutdown(ctx)
 	if err == nil || !strings.Contains(err.Error(), "did not quit") {
 		t.Fatalf("RestoreForShutdown error = %v, want bounded exit error", err)
+	}
+	if !c.AutodiscoveryConfigured() {
+		t.Fatal("profile changed while Claude was still running")
 	}
 }
 

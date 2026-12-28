@@ -210,11 +210,23 @@ func (p *ClaudeDesktop) Start() error {
 	}
 	go func() {
 		if err := p.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			p.shutdownOnce.Do(func() { close(p.shutdown) })
 			p.logger.Warn("Claude gateway stopped", "error", err)
 		}
 	}()
 	p.logger.Info("Claude gateway started", "address", listener.Addr().String())
 	return nil
+}
+
+// Running reports whether this gateway owns a live listener. Addr alone
+// remains available after shutdown and its port may have been reused.
+func (p *ClaudeDesktop) Running() bool {
+	select {
+	case <-p.shutdown:
+		return false
+	default:
+		return p.Addr() != ""
+	}
 }
 
 func (p *ClaudeDesktop) Close(ctx context.Context) error {

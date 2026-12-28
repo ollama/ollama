@@ -36,6 +36,8 @@
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Ollama needs permission to restart Claude Desktop when you change its connection to Ollama.</string>
     <key>CFBundleURLTypes</key>
     <array>
       <dict>

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 
 const (
 	claudeDesktopIntegrationName = "claude-desktop"
+	claudeDesktopBundleID        = "com.anthropic.claudefordesktop"
+	claudeDesktopCommandTimeout  = 5 * time.Second
 	claudeDesktopProfileName     = "Ollama"
 	claudeDesktopProfileID       = "00000000-0000-4000-8000-000000000114"
 	claudeDesktopGatewayBaseURL  = "http://" + proxy.DefaultClaudeDesktopListenAddr
@@ -39,6 +42,7 @@ var (
 	claudeDesktopGOOS           = runtime.GOOS
 	claudeDesktopUserHome       = os.UserHomeDir
 	claudeDesktopStat           = os.Stat
+	claudeDesktopDarwinCommand  = exec.CommandContext
 	claudeDesktopOpenApp        = defaultClaudeDesktopOpenApp
 	claudeDesktopOpenAppPath    = defaultClaudeDesktopOpenAppPath
 	claudeDesktopQuitApp        = defaultClaudeDesktopQuitApp
@@ -486,7 +490,7 @@ func claudeDesktopAppPath() string {
 		return ""
 	}
 	for _, path := range claudeDesktopAppCandidates() {
-		if _, err := claudeDesktopStat(path); err == nil {
+		if info, err := claudeDesktopStat(path); err == nil && (claudeDesktopGOOS != "darwin" || info.IsDir()) {
 			return path
 		}
 	}
@@ -506,7 +510,7 @@ func claudeDesktopAppCandidates() []string {
 
 func claudeDesktopDarwinAppCandidates() []string {
 	candidates := []string{"/Applications/Claude.app"}
-	if home, err := claudeDesktopUserHome(); err == nil {
+	if home, err := claudeDesktopUserHome(); err == nil && filepath.IsAbs(home) {
 		candidates = append(candidates, filepath.Join(home, "Applications", "Claude.app"))
 	}
 	return candidates
@@ -646,6 +650,9 @@ func claudeDesktopDarwinProfileRoots() ([]string, []string, error) {
 	home, err := claudeDesktopUserHome()
 	if err != nil {
 		return nil, nil, err
+	}
+	if !filepath.IsAbs(home) {
+		return nil, nil, errors.New("Claude Desktop requires an absolute home directory")
 	}
 	base := filepath.Join(home, "Library", "Application Support")
 	return []string{filepath.Join(base, "Claude")}, []string{filepath.Join(base, "Claude-3p")}, nil
@@ -1112,6 +1119,12 @@ func (c *ClaudeDesktop) Open() error {
 	return OpenClaudeDesktop()
 }
 
+// Query the same applications we can ask to quit. A process's argv[0] can
+// be relative or set by the caller, and arguments can mention other apps.
+const claudeDesktopDarwinApps = `use framework "AppKit"
+set apps to current application's NSRunningApplication's runningApplicationsWithBundleIdentifier:"` + claudeDesktopBundleID + `"
+`
+
 func defaultClaudeDesktopRunning(ctx context.Context) (bool, error) {
 	var (
 		out []byte
@@ -1119,10 +1132,17 @@ func defaultClaudeDesktopRunning(ctx context.Context) (bool, error) {
 	)
 	switch claudeDesktopGOOS {
 	case "darwin":
-		out, err = exec.CommandContext(ctx, "pgrep", "-f", "Claude.app/Contents/MacOS/Claude").Output()
-		if exitErr := (*exec.ExitError)(nil); errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && ctx.Err() == nil {
-			return false, nil
+		ctx, cancel := context.WithTimeout(ctx, claudeDesktopCommandTimeout)
+		defer cancel()
+		out, err = claudeDesktopDarwinOutput(ctx, "/usr/bin/osascript", "-e", claudeDesktopDarwinApps+`return apps's |count|()`)
+		if err != nil {
+			return false, err
 		}
+		count, err := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err != nil || count < 0 {
+			return false, errors.New("invalid Claude Desktop application count")
+		}
+		return count > 0, nil
 	case "windows":
 		out, err = exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", `(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1).Id`).Output()
 	default:
@@ -1135,6 +1155,29 @@ func defaultClaudeDesktopRunning(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return strings.TrimSpace(string(out)) != "", nil
+}
+
+func claudeDesktopDarwinOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := claudeDesktopDarwinCommand(ctx, name, args...)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		detail := strings.TrimSpace(string(exitErr.Stderr))
+		if detail == "" {
+			detail = strings.TrimSpace(string(out))
+		}
+		if detail != "" {
+			if home, homeErr := claudeDesktopUserHome(); homeErr == nil && home != "" {
+				detail = strings.ReplaceAll(detail, home+"/", "~/")
+			}
+			return nil, fmt.Errorf("%w: %s", err, detail)
+		}
+	}
+	return out, err
 }
 
 func defaultClaudeDesktopOpenApp() error {
@@ -1174,10 +1217,12 @@ func claudeDesktopDarwinOpenArgs(path string) []string {
 }
 
 func openClaudeDesktopDarwin(path string) error {
-	cmd := exec.Command("/usr/bin/open", claudeDesktopDarwinOpenArgs(path)...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	ctx, cancel := context.WithTimeout(context.Background(), claudeDesktopCommandTimeout)
+	defer cancel()
+	if _, err := claudeDesktopDarwinOutput(ctx, "/usr/bin/open", claudeDesktopDarwinOpenArgs(path)...); err != nil {
+		return fmt.Errorf("open Claude Desktop: %w", err)
+	}
+	return nil
 }
 
 func defaultClaudeDesktopRunningAppPath() string {
@@ -1197,7 +1242,29 @@ func defaultClaudeDesktopQuitApp(ctx context.Context) error {
 		script := `Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { [void]$_.CloseMainWindow() }`
 		return exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", script).Run()
 	}
-	return exec.CommandContext(ctx, "osascript", "-e", `tell application "Claude" to quit`).Run()
+
+	const quit = `if application id "` + claudeDesktopBundleID + `" is running then tell application id "` + claudeDesktopBundleID + `" to quit`
+	_, err := claudeDesktopDarwinOutput(ctx, "/usr/bin/osascript", "-e", quit)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+
+	// Automation permission can be denied. Ask only running instances of
+	// Claude Desktop to terminate normally, without launching or force quitting.
+	const terminate = claudeDesktopDarwinApps + `if (apps's |count|()) is 0 then return
+set requested to false
+repeat with targetApp in apps
+    if targetApp's terminate() then set requested to true
+end repeat
+if not requested then error "Could not request Claude Desktop quit"`
+	if _, fallbackErr := claudeDesktopDarwinOutput(ctx, "/usr/bin/osascript", "-e", terminate); fallbackErr != nil {
+		// Claude may have exited while the quit requests were in flight.
+		if running, checkErr := claudeDesktopIsRunning(ctx); checkErr == nil && !running {
+			return nil
+		}
+		return errors.Join(err, fmt.Errorf("request termination: %w", fallbackErr))
+	}
+	return nil
 }
 
 func quotePowerShellString(s string) string {

@@ -61,7 +61,9 @@ function setClaudeConnection(
   restartConfirmed = false,
 ) {
   if (enabled && deferLaunch && window.prepareClaudeDesktopConnection) {
-    return window.prepareClaudeDesktopConnection();
+    return isWindowsPlatform()
+      ? window.prepareClaudeDesktopConnection()
+      : window.prepareClaudeDesktopConnection(restartConfirmed);
   }
   if (!window.setClaudeDesktopConnected) {
     throw new Error("Claude Desktop connection is unavailable");
@@ -460,6 +462,8 @@ export function ConnectAppsScreen({
   const [initialClaudeStatusSettled, setInitialClaudeStatusSettled] = useState(
     Boolean(initialClaudeStatus),
   );
+  // A focus refresh can resolve a status read while an action still needs a retry.
+  const [claudeStatusFailed, setClaudeStatusFailed] = useState(false);
   const [claudeError, setClaudeError] = useState<string | null>(null);
   const [claudeStatus, setClaudeStatus] = useState<ClaudeDesktopStatus | null>(
     initialClaudeStatus ?? null,
@@ -468,7 +472,11 @@ export function ConnectAppsScreen({
   const [showClaudeConnectedIntro, setShowClaudeConnectedIntro] =
     useState(false);
   const claudeConnectedIntroPending = useRef(false);
-  const claudeRestartConfirmed = useRef(false);
+  const claudeAction = useRef({
+    enabled: true,
+    status: initialClaudeStatus ?? null,
+  });
+  const claudeStatusRequest = useRef(0);
   const screenMounted = useRef(true);
   const [integrationStatuses, setIntegrationStatuses] =
     useState<IntegrationStatuses | null>(initialIntegrations ?? null);
@@ -511,20 +519,37 @@ export function ConnectAppsScreen({
     };
   }, [copyNotice?.copied, copyNotice?.visible]);
 
+  const beginClaudeAction = (enabled: boolean) => {
+    // Invalidate older focus reads and late completions, including retries
+    // of the same action.
+    ++claudeStatusRequest.current;
+    claudeAction.current = { enabled, status: claudeStatus };
+    setClaudeError(null);
+    setClaudeStatusFailed(false);
+  };
+
   const refreshClaudeStatus = useCallback(async () => {
     if (isWindows) return null;
     if (!window.getClaudeDesktopConnectionSummary) {
       return null;
     }
+    const request = ++claudeStatusRequest.current;
     try {
-      const status = await getClaudeConnectionSummary();
-      if (!status || !screenMounted.current) return null;
+      const status = await withClaudeConnectionTimeout(
+        getClaudeConnectionSummary(),
+      );
+      if (!screenMounted.current || request !== claudeStatusRequest.current)
+        return null;
+      if (!status) {
+        setClaudeStatusFailed(true);
+        return null;
+      }
       setClaudeStatus(status);
-      setClaudeError(null);
+      setClaudeStatusFailed(false);
       return status;
     } catch {
-      if (screenMounted.current) {
-        setClaudeError("Ollama could not read the Claude connection status.");
+      if (screenMounted.current && request === claudeStatusRequest.current) {
+        setClaudeStatusFailed(true);
       }
       return null;
     }
@@ -556,17 +581,18 @@ export function ConnectAppsScreen({
     let active = true;
     const claude = initialClaudeStatus
       ? Promise.resolve(initialClaudeStatus)
-      : getClaudeConnectionSummary();
+      : withClaudeConnectionTimeout(getClaudeConnectionSummary());
 
     void claude.then(
       (status) => {
         if (!active) return;
         setClaudeStatus(status);
+        setClaudeStatusFailed(false);
         setInitialClaudeStatusSettled(true);
       },
       () => {
         if (!active) return;
-        setClaudeError("Ollama could not read the Claude connection status.");
+        setClaudeStatusFailed(true);
         setInitialClaudeStatusSettled(true);
       },
     );
@@ -582,7 +608,10 @@ export function ConnectAppsScreen({
         return null;
       }
       try {
-        return (await window.openClaudeDesktop()) || null;
+        return (
+          (await withClaudeConnectionTimeout(window.openClaudeDesktop())) ||
+          null
+        );
       } catch {
         return "Ollama connected Claude, but could not open the app.";
       }
@@ -605,82 +634,74 @@ export function ConnectAppsScreen({
     [openConnectedClaude],
   );
 
-  const reconcileLateClaudeAction = useCallback(
-    (enabled: boolean) =>
-      (settled: PromiseSettledResult<ClaudeDesktopActionResult>) => {
-        if (!screenMounted.current) return;
-
-        if (settled.status === "fulfilled") {
-          const result = settled.value;
-          setClaudeStatus(result.status);
-          setClaudeError(result.error || null);
-          if (result.error || !enabled) return;
-
-          void finishClaudeConnection(result.status).then(
-            (completionError) => {
-              if (completionError && screenMounted.current) {
-                setClaudeError(completionError);
-              }
-            },
-            () => {
-              if (screenMounted.current) {
-                setClaudeError(
-                  "Ollama connected Claude, but could not open the app.",
-                );
-              }
-            },
-          );
-          return;
+  const applyClaudeConnection = useCallback(
+    async (deferLaunch: boolean, needsRestart = false) => {
+      const action = claudeAction.current;
+      const { enabled } = action;
+      const current = () =>
+        screenMounted.current && action === claudeAction.current;
+      const confirmRestart = () =>
+        window.confirm(
+          enabled
+            ? "Restart Claude Desktop to use Ollama? Any running task will stop."
+            : "Restart Claude Desktop to remove Ollama? Any running task will stop.",
+        ) && current();
+      const failure = enabled
+        ? "Ollama could not connect to Claude."
+        : "Ollama could not disconnect from Claude.";
+      const finish = async (result: ClaudeDesktopActionResult) => {
+        if (!current()) return;
+        ++claudeStatusRequest.current;
+        action.status = result.status;
+        setClaudeStatus(result.status);
+        setClaudeStatusFailed(false);
+        let error = result.error || null;
+        if (!error && !isClaudeConnectionComplete(enabled, result.status)) {
+          error = failure;
+        } else if (!error && enabled && deferLaunch) {
+          error = await finishClaudeConnection(result.status);
         }
+        if (current()) setClaudeError(error);
+      };
+      const run = (confirmed: boolean) =>
+        withClaudeConnectionTimeout(
+          setClaudeConnection(enabled, deferLaunch, confirmed),
+          CLAUDE_CONNECTION_TIMEOUT_MS,
+          (settled) => {
+            if (!current()) return;
+            if (settled.status === "fulfilled") {
+              void finish(settled.value);
+            } else {
+              setClaudeError(failure);
+              void refreshClaudeStatus();
+            }
+          },
+        );
 
-        void refreshClaudeStatus().then(() => {
-          if (screenMounted.current) {
-            setClaudeError(
-              enabled
-                ? "Ollama could not connect to Claude."
-                : "Ollama could not disconnect from Claude.",
-            );
-          }
-        });
-      },
+      if (needsRestart && !confirmRestart()) return;
+      let result = await run(needsRestart);
+      // Claude may have started since the status read. Ask once and retry
+      // the same native operation, including first-use preparation.
+      if (current() && result.restartConfirmationRequired && !needsRestart) {
+        setClaudeStatus(result.status);
+        if (!confirmRestart()) return;
+        result = await run(true);
+      }
+      await finish(result);
+    },
     [finishClaudeConnection, refreshClaudeStatus],
   );
 
   const dismissClaudeConnectedIntro = async () => {
     if (!window.setClaudeDesktopConnected || claudePhase !== "idle") return;
+    beginClaudeAction(true);
     setClaudePhase("launching");
+    claudeConnectedIntroPending.current = false;
+    setShowClaudeConnectedIntro(false);
     try {
-      const liveStatus = await withClaudeConnectionTimeout(
-        getClaudeConnectionSummary(),
-      );
-      if (!screenMounted.current) return;
-      if (!liveStatus) {
-        throw new Error("Claude Desktop connection status is unavailable");
-      }
-      setClaudeStatus(liveStatus);
-
-      let restartConfirmed = claudeRestartConfirmed.current;
-      if (liveStatus.running && !restartConfirmed) {
-        restartConfirmed = window.confirm(
-          "Restart Claude Desktop to use Ollama? Any running task will stop.",
-        );
-        if (!screenMounted.current) return;
-        if (!restartConfirmed) {
-          setClaudePhase("idle");
-          return;
-        }
-      }
-
-      claudeConnectedIntroPending.current = false;
-      claudeRestartConfirmed.current = false;
-      setShowClaudeConnectedIntro(false);
-      const result = await withClaudeConnectionTimeout(
-        window.setClaudeDesktopConnected(true, restartConfirmed),
-        CLAUDE_CONNECTION_TIMEOUT_MS,
-        reconcileLateClaudeAction(true),
-      );
-      setClaudeStatus(result.status);
-      setClaudeError(result.error || null);
+      // Preparation may already have restarted Claude. Let native code
+      // request fresh consent only if another profile change is needed.
+      await applyClaudeConnection(false);
     } catch (error) {
       setClaudeError(
         error instanceof ClaudeConnectionTimeoutError
@@ -693,10 +714,24 @@ export function ConnectAppsScreen({
   };
 
   useEffect(() => {
-    const handleFocus = () => void refreshClaudeStatus();
+    if (claudePhase !== "idle" || !initialClaudeStatusSettled) return;
+    const handleFocus = async () => {
+      const { enabled, status: previous } = claudeAction.current;
+      const status = await refreshClaudeStatus();
+      if (!status || !previous || status.error || status.startFailed) return;
+      // Compare with the action result. An intervening gateway failure
+      // says nothing about whether a failed quit or launch recovered.
+      if (
+        isClaudeConnectionComplete(enabled, status) &&
+        (!isClaudeConnectionComplete(enabled, previous) ||
+          (!previous.running && status.running))
+      ) {
+        setClaudeError(null);
+      }
+    };
     window.addEventListener("focus", handleFocus);
     return () => window.removeEventListener("focus", handleFocus);
-  }, [refreshClaudeStatus]);
+  }, [claudePhase, initialClaudeStatusSettled, refreshClaudeStatus]);
 
   useEffect(() => {
     if (!claudeStatus?.connected || !window.getClaudeDesktopRequestCount) {
@@ -766,24 +801,10 @@ export function ConnectAppsScreen({
         }
 
         setClaudePhase("connecting");
-        claudeRestartConfirmed.current = false;
-        const result = await withClaudeConnectionTimeout(
-          setClaudeConnection(true, !status.used, false),
-          CLAUDE_CONNECTION_TIMEOUT_MS,
-          reconcileLateClaudeAction(true),
-        );
-        if (!screenMounted.current) return;
-        setClaudeStatus(result.status);
-        let actionError = result.error || null;
-        if (!actionError && result.status.connected) {
-          actionError = await finishClaudeConnection(result.status);
-        } else if (!actionError) {
-          actionError = "Ollama could not connect to Claude.";
-        }
-        setClaudeError(actionError);
+        await applyClaudeConnection(!status.used);
         setClaudePhase("idle");
       } catch (error) {
-        if (!screenMounted.current) return;
+        if (!screenMounted.current || (!active && !completing)) return;
         setClaudePhase("idle");
         setClaudeError(
           error instanceof ClaudeConnectionTimeoutError
@@ -807,7 +828,7 @@ export function ConnectAppsScreen({
       window.clearInterval(interval);
       window.clearTimeout(timeout);
     };
-  }, [claudePhase, finishClaudeConnection, reconcileLateClaudeAction]);
+  }, [claudePhase, applyClaudeConnection]);
 
   const copyLaunchCommand = async (item: IntegrationStatus) => {
     if (!item.command || copyInFlight.current) return;
@@ -842,34 +863,30 @@ export function ConnectAppsScreen({
     }
 
     setCopyNotice((current) => current && { ...current, visible: false });
-    setClaudeError(null);
     const enabling = claudeStatus ? !isClaudeConfigured(claudeStatus) : true;
+    beginClaudeAction(enabling);
     setClaudePhase(enabling ? "connecting" : "disconnecting");
 
     let status: ClaudeDesktopStatus | null;
     try {
       status = await withClaudeConnectionTimeout(getClaudeConnectionSummary());
-    } catch (error) {
+    } catch {
       setClaudePhase("idle");
-      setClaudeError(
-        error instanceof ClaudeConnectionTimeoutError
-          ? `Claude is taking too long to ${enabling ? "connect" : "disconnect"}. Try again.`
-          : "Ollama could not read the Claude connection status.",
-      );
+      setClaudeStatusFailed(true);
       return;
     }
     if (!screenMounted.current) return;
     if (!status) {
       setClaudePhase("idle");
-      setClaudeError("Ollama could not read the Claude connection status.");
+      setClaudeStatusFailed(true);
       return;
     }
+    claudeAction.current.status = status;
     setClaudeStatus(status);
 
     // Claude's profile can change between refreshes. If it already matches
     // the requested state, finish the UI flow without restarting Claude.
     if (isClaudeConnectionComplete(enabling, status)) {
-      claudeRestartConfirmed.current = false;
       const completionError = enabling
         ? await finishClaudeConnection(status)
         : null;
@@ -904,45 +921,8 @@ export function ConnectAppsScreen({
       return;
     }
 
-    let restartConfirmed = false;
-    if (status.running) {
-      restartConfirmed = window.confirm(
-        enabling
-          ? "Restart Claude Desktop to use Ollama? Any running task will stop."
-          : "Restart Claude Desktop to remove Ollama? Any running task will stop.",
-      );
-      if (!screenMounted.current) return;
-      if (!restartConfirmed) {
-        setClaudePhase("idle");
-        return;
-      }
-    }
-
-    claudeRestartConfirmed.current = restartConfirmed;
     try {
-      const result = await withClaudeConnectionTimeout(
-        setClaudeConnection(
-          enabling,
-          enabling && !status.used,
-          restartConfirmed,
-        ),
-        CLAUDE_CONNECTION_TIMEOUT_MS,
-        reconcileLateClaudeAction(enabling),
-      );
-      setClaudeStatus(result.status);
-      let actionError = result.error || null;
-      if (!actionError && enabling && result.status.connected) {
-        const openError = await finishClaudeConnection(result.status);
-        actionError = openError;
-      } else if (
-        !actionError &&
-        (enabling ? !result.status.connected : result.status.configured)
-      ) {
-        actionError = enabling
-          ? "Ollama could not connect to Claude."
-          : "Ollama could not disconnect from Claude.";
-      }
-      setClaudeError(actionError);
+      await applyClaudeConnection(enabling && !status.used, status.running);
     } catch (error) {
       setClaudeError(
         error instanceof ClaudeConnectionTimeoutError
@@ -952,9 +932,6 @@ export function ConnectAppsScreen({
             : "Ollama could not disconnect from Claude.",
       );
     } finally {
-      if (!claudeConnectedIntroPending.current) {
-        claudeRestartConfirmed.current = false;
-      }
       setClaudePhase("idle");
     }
   };
@@ -1007,10 +984,11 @@ export function ConnectAppsScreen({
             : claudePhase === "disconnecting"
               ? "Disconnecting…"
               : null;
-  const claudeGuidance = claudeDesktopRecoveryMessage(
-    claudeStatus?.error,
-    claudeError,
-  );
+  const claudeGuidance =
+    claudeDesktopRecoveryMessage(claudeStatus?.error, claudeError) ??
+    (claudeStatusFailed
+      ? "Ollama could not read the Claude connection status."
+      : null);
   const launchIntegrationCard = (item: IntegrationStatus) => {
     const copied =
       copyNotice?.id === item.id && copyNotice.copied && copyNotice.visible;

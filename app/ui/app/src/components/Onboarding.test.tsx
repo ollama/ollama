@@ -786,6 +786,374 @@ describe("ConnectAppsScreen interactions", () => {
     });
   }
 
+  describe("Claude Desktop connection", () => {
+    let renderer: ReactTestRenderer;
+    const button = () => claudeConnectionButton(renderer);
+    const click = () =>
+      act(async () => {
+        await button().props.onClick();
+      });
+    const alerts = () =>
+      renderer.root
+        .findAllByProps({ role: "alert" })
+        .map((node) => node.children.join(""));
+    const intro = () => renderer.root.findAllByType(ClaudeConnectedIntro);
+    const proceed = () =>
+      act(async () => {
+        intro()[0].props.onDone();
+        await settle();
+      });
+
+    async function mount(
+      initial: typeof DISCONNECTED_CLAUDE,
+      overrides: Record<string, unknown>,
+    ) {
+      const events = new EventTarget();
+      stubAppsWindow({
+        addEventListener: events.addEventListener.bind(events),
+        removeEventListener: events.removeEventListener.bind(events),
+        getClaudeDesktopConnectionSummary: vi.fn().mockResolvedValue(initial),
+        setClaudeDesktopConnected: vi.fn(),
+        ...overrides,
+      });
+      await act(async () => {
+        renderer = create(
+          <ConnectAppsScreen
+            initialClaudeStatus={initial}
+            initialIntegrations={appsIntegrations(true)}
+          />,
+        );
+      });
+      return () =>
+        act(async () => {
+          events.dispatchEvent(new Event("focus"));
+          await settle();
+        });
+    }
+
+    afterEach(() => {
+      act(() => renderer.unmount());
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    it.each([false, true])(
+      "passes restart consent to preparation and never reuses it on Continue (running=%s)",
+      async (running) => {
+        const initial = { ...DISCONNECTED_CLAUDE, running };
+        const prepared = { ...initial, configured: true, connected: true };
+        const confirm = vi.fn(() => true);
+        const prepare = vi.fn().mockResolvedValue({ status: prepared });
+        const connect = vi.fn().mockResolvedValue({
+          status: { ...prepared, used: true, running: true },
+        });
+        await mount(initial, {
+          getClaudeDesktopConnectionSummary: vi
+            .fn()
+            .mockResolvedValueOnce(initial)
+            .mockResolvedValue(prepared),
+          prepareClaudeDesktopConnection: prepare,
+          setClaudeDesktopConnected: connect,
+          confirm,
+        });
+        await click();
+        expect(prepare).toHaveBeenCalledExactlyOnceWith(running);
+        expect(connect).not.toHaveBeenCalled();
+        await proceed();
+        expect(confirm).toHaveBeenCalledTimes(running ? 1 : 0);
+        expect(connect).toHaveBeenCalledExactlyOnceWith(true, false);
+        expect(intro()).toHaveLength(0);
+      },
+    );
+
+    it.each([true, false])(
+      "asks once if Claude starts during first use (confirmed=%s)",
+      async (confirmed) => {
+        const running = { ...DISCONNECTED_CLAUDE, running: true };
+        const confirm = vi.fn(() => confirmed);
+        const prepare = vi
+          .fn()
+          .mockResolvedValueOnce({
+            status: running,
+            restartConfirmationRequired: true,
+            error: "restart required",
+          })
+          .mockResolvedValue({
+            status: { ...running, connected: true, configured: true },
+          });
+        await mount(DISCONNECTED_CLAUDE, {
+          prepareClaudeDesktopConnection: prepare,
+          confirm,
+        });
+        await click();
+        expect(confirm).toHaveBeenCalledOnce();
+        expect(prepare.mock.calls).toEqual(
+          confirmed ? [[false], [true]] : [[false]],
+        );
+        expect(intro()).toHaveLength(confirmed ? 1 : 0);
+        expect(alerts()).toEqual([]);
+        expect(button().props.disabled).toBe(false);
+      },
+    );
+
+    it("requests new consent when Continue needs another profile change", async () => {
+      const prepared = {
+        ...DISCONNECTED_CLAUDE,
+        running: true,
+        configured: true,
+        connected: true,
+      };
+      const confirm = vi.fn(() => true);
+      const connect = vi
+        .fn()
+        .mockResolvedValueOnce({
+          status: prepared,
+          restartConfirmationRequired: true,
+          error: "restart required",
+        })
+        .mockResolvedValue({ status: { ...prepared, used: true } });
+      await mount(DISCONNECTED_CLAUDE, {
+        getClaudeDesktopConnectionSummary: vi
+          .fn()
+          .mockResolvedValueOnce(DISCONNECTED_CLAUDE)
+          .mockResolvedValue(prepared),
+        prepareClaudeDesktopConnection: vi
+          .fn()
+          .mockResolvedValue({ status: prepared }),
+        setClaudeDesktopConnected: connect,
+        confirm,
+      });
+      await click();
+      await proceed();
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(connect.mock.calls).toEqual([
+        [true, false],
+        [true, true],
+      ]);
+      expect(alerts()).toEqual([]);
+    });
+
+    it.each([
+      { used: false, connected: false },
+      { used: true, connected: false },
+      { used: true, connected: true },
+    ])(
+      "keeps toggle errors across focus until a successful retry (used=$used, connected=$connected)",
+      async ({ used, connected }) => {
+        const initial = {
+          ...DISCONNECTED_CLAUDE,
+          used,
+          running: true,
+          configured: connected,
+          connected,
+        };
+        const error = "quit Claude Desktop: Not authorized (-1743)";
+        const summary = vi.fn().mockResolvedValue(initial);
+        const toggle = vi
+          .fn()
+          .mockResolvedValueOnce({ status: initial, error })
+          .mockResolvedValue({
+            status: {
+              ...initial,
+              configured: !connected,
+              connected: !connected,
+            },
+          });
+        const focus = await mount(initial, {
+          getClaudeDesktopConnectionSummary: summary,
+          prepareClaudeDesktopConnection: toggle,
+          setClaudeDesktopConnected: toggle,
+          confirm: () => true,
+        });
+        await click();
+        expect(alerts()).toEqual([error]);
+        expect(button().props["aria-pressed"]).toBe(connected);
+        await focus();
+        expect(summary).toHaveBeenCalledTimes(2);
+        expect(alerts()).toEqual([error]);
+        summary.mockRejectedValueOnce(new Error("unavailable"));
+        await focus();
+        expect(alerts()).toEqual([error]);
+        summary.mockResolvedValueOnce({
+          ...initial,
+          error: "Gateway unavailable",
+        });
+        await focus();
+        expect(alerts()).toEqual(["Gateway unavailable"]);
+        await focus();
+        expect(alerts()).toEqual([error]);
+        await click();
+        expect(button().props["aria-pressed"]).toBe(!connected);
+        expect(alerts()).toEqual([]);
+      },
+    );
+
+    it.each([true, false])(
+      "clears a stale action error after external recovery (enabled=%s)",
+      async (enabled) => {
+        const initial = {
+          ...DISCONNECTED_CLAUDE,
+          used: true,
+          configured: !enabled,
+          connected: !enabled,
+        };
+        const summary = vi.fn().mockResolvedValue(initial);
+        const focus = await mount(initial, {
+          getClaudeDesktopConnectionSummary: summary,
+          setClaudeDesktopConnected: vi
+            .fn()
+            .mockResolvedValue({ status: initial, error: "write failed" }),
+        });
+        await click();
+        expect(alerts()).toEqual(["write failed"]);
+        summary.mockResolvedValueOnce({
+          ...initial,
+          configured: enabled,
+          connected: false,
+          startFailed: true,
+          error: "Gateway unavailable",
+        });
+        await focus();
+        expect(alerts()).toEqual(["Gateway unavailable"]);
+        summary.mockResolvedValue({
+          ...initial,
+          configured: enabled,
+          connected: enabled,
+        });
+        await focus();
+        expect(button().props["aria-pressed"]).toBe(enabled);
+        expect(alerts()).toEqual([]);
+      },
+    );
+
+    it("keeps a reopen error until the connected app is actually running", async () => {
+      const initial = { ...DISCONNECTED_CLAUDE, used: true };
+      const stopped = { ...initial, configured: true, connected: true };
+      const summary = vi
+        .fn()
+        .mockResolvedValueOnce(initial)
+        .mockResolvedValue(stopped);
+      const focus = await mount(initial, {
+        getClaudeDesktopConnectionSummary: summary,
+        setClaudeDesktopConnected: vi
+          .fn()
+          .mockResolvedValue({ status: stopped, error: "reopen failed" }),
+      });
+      await click();
+      summary.mockResolvedValueOnce({
+        ...stopped,
+        connected: false,
+        startFailed: true,
+        error: "Gateway unavailable",
+      });
+      await focus();
+      expect(alerts()).toEqual(["Gateway unavailable"]);
+      await focus();
+      expect(alerts()).toEqual(["reopen failed"]);
+      summary.mockResolvedValue({ ...stopped, running: true });
+      await focus();
+      expect(alerts()).toEqual([]);
+    });
+
+    it("clears a timed-out status read on the next successful focus read", async () => {
+      vi.useFakeTimers();
+      const focus = await mount(DISCONNECTED_CLAUDE, {
+        getClaudeDesktopConnectionSummary: vi
+          .fn()
+          .mockReturnValueOnce(new Promise(() => {}))
+          .mockResolvedValue(DISCONNECTED_CLAUDE),
+      });
+      await act(async () => {
+        const pending = button().props.onClick();
+        await vi.advanceTimersByTimeAsync(CLAUDE_CONNECTION_TIMEOUT_MS);
+        await pending;
+      });
+      expect(alerts()[0]).toContain("could not read");
+      await focus();
+      expect(alerts()).toEqual([]);
+    });
+
+    it("ignores a focus read that resolves after a newer action", async () => {
+      const initial = { ...DISCONNECTED_CLAUDE, used: true };
+      let resolveFocus!: (status: typeof initial) => void;
+      const stale = new Promise<typeof initial>((resolve) => {
+        resolveFocus = resolve;
+      });
+      const focus = await mount(initial, {
+        getClaudeDesktopConnectionSummary: vi
+          .fn()
+          .mockReturnValueOnce(stale)
+          .mockResolvedValue(initial),
+        setClaudeDesktopConnected: vi.fn().mockResolvedValue({
+          status: { ...initial, configured: true, connected: true },
+        }),
+      });
+      await focus();
+      await click();
+      await act(async () => resolveFocus(initial));
+      expect(button().props["aria-pressed"]).toBe(true);
+      expect(alerts()).toEqual([]);
+    });
+
+    it("ignores a late native failure after a successful retry", async () => {
+      vi.useFakeTimers();
+      const initial = { ...DISCONNECTED_CLAUDE, used: true };
+      let fail!: () => void;
+      const stale = new Promise((resolve) => {
+        fail = () => resolve({ status: initial, error: "old failure" });
+      });
+      await mount(initial, {
+        setClaudeDesktopConnected: vi
+          .fn()
+          .mockReturnValueOnce(stale)
+          .mockResolvedValue({
+            status: { ...initial, configured: true, connected: true },
+          }),
+      });
+      await act(async () => {
+        const pending = button().props.onClick();
+        await settle();
+        await vi.advanceTimersByTimeAsync(CLAUDE_CONNECTION_TIMEOUT_MS);
+        await pending;
+      });
+      expect(alerts()[0]).toContain("taking too long");
+      await click();
+      await act(async () => fail());
+      expect(button().props["aria-pressed"]).toBe(true);
+      expect(alerts()).toEqual([]);
+    });
+
+    it("ignores an expired installer check after a successful retry", async () => {
+      vi.useFakeTimers();
+      const initial = { ...DISCONNECTED_CLAUDE, installed: false };
+      const installed = { ...DISCONNECTED_CLAUDE, used: true };
+      const summary = vi.fn().mockResolvedValue(initial);
+      let reject!: (error: Error) => void;
+      const promise = new Promise<never>((_, fail) => {
+        reject = fail;
+      });
+      await mount(initial, {
+        getClaudeDesktopConnectionSummary: summary,
+        installClaudeDesktop: vi.fn().mockResolvedValue("opened"),
+        setClaudeDesktopConnected: vi.fn().mockResolvedValue({
+          status: { ...installed, configured: true, connected: true },
+        }),
+      });
+      await click();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CLAUDE_INSTALL_TIMEOUT_MS - 2000);
+        summary.mockReturnValueOnce(promise);
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(alerts()[0]).toContain("installation");
+      summary.mockResolvedValue(installed);
+      await click();
+      await act(async () => reject(new Error("old installer check")));
+      expect(button().props["aria-pressed"]).toBe(true);
+      expect(alerts()).toEqual([]);
+    });
+  });
+
   it.each([false, true])(
     "honors the native Claude disconnect confirmation: %s",
     async (confirmed) => {
@@ -1142,8 +1510,14 @@ describe("ConnectAppsScreen interactions", () => {
         .spyOn(clipboard, "copyTextToClipboard")
         .mockResolvedValue(true);
       const connect = vi.fn();
+      const events = new EventTarget();
       stubAppsWindow({
-        getClaudeDesktopConnectionSummary: vi.fn().mockReturnValue(claude),
+        addEventListener: events.addEventListener.bind(events),
+        removeEventListener: events.removeEventListener.bind(events),
+        getClaudeDesktopConnectionSummary: vi
+          .fn()
+          .mockReturnValueOnce(claude)
+          .mockResolvedValue(DISCONNECTED_CLAUDE),
         setClaudeDesktopConnected: connect,
       });
       vi.stubGlobal(
@@ -1193,6 +1567,13 @@ describe("ConnectAppsScreen interactions", () => {
         );
         if (outcome === "failed") {
           expect(renderer!.root.findByProps({ role: "alert" })).toBeTruthy();
+          await act(async () => {
+            events.dispatchEvent(new Event("focus"));
+            await settle();
+          });
+          expect(renderer!.root.findAllByProps({ role: "alert" })).toHaveLength(
+            0,
+          );
         }
         expect(connect).not.toHaveBeenCalled();
       } finally {

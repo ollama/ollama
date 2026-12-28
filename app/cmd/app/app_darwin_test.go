@@ -20,6 +20,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/store"
+	"github.com/ollama/ollama/app/webview"
 	"github.com/ollama/ollama/cmd/launch"
 	"github.com/ollama/ollama/internal/proxy"
 )
@@ -979,7 +980,9 @@ type fakeClaudeDesktopController struct {
 	configured     bool
 	profileCurrent bool
 	configureCalls int
+	onConfigure    func()
 	configureErr   error
+	applyErr       error
 	running        bool
 	opened         bool
 	installed      bool
@@ -993,15 +996,27 @@ type fakeClaudeDesktopController struct {
 	restoreCalls   int
 }
 
+func stubInstalledClaudeDesktop(t *testing.T) *fakeClaudeDesktopController {
+	t.Helper()
+	previousInstalled, previousDesktop := claudeDesktopInstalled, claudeDesktop
+	fake := &fakeClaudeDesktopController{}
+	claudeDesktopInstalled = func() bool { return true }
+	claudeDesktop = fake
+	t.Cleanup(func() {
+		claudeDesktopInstalled, claudeDesktop = previousInstalled, previousDesktop
+	})
+	return fake
+}
+
 func (f *fakeClaudeDesktopController) UsesOllamaGateway() bool { return f.configured }
 func (f *fakeClaudeDesktopController) Running() bool           { return f.running }
 func (f *fakeClaudeDesktopController) Open() error {
 	f.opened = true
-	f.running = true
 	if f.openErr != nil {
 		return f.openErr
 	}
-	return f.setErr
+	f.running = true
+	return nil
 }
 
 func (f *fakeClaudeDesktopController) AutodiscoveryConfiguredWithAutoMode(autoMode bool) bool {
@@ -1010,6 +1025,9 @@ func (f *fakeClaudeDesktopController) AutodiscoveryConfiguredWithAutoMode(autoMo
 
 func (f *fakeClaudeDesktopController) ConfigureAutodiscoveryWithAutoMode(autoMode bool) error {
 	f.configureCalls++
+	if f.onConfigure != nil {
+		f.onConfigure()
+	}
 	if f.configureErr != nil {
 		f.profileCurrent = false
 		return f.configureErr
@@ -1022,7 +1040,7 @@ func (f *fakeClaudeDesktopController) ConfigureAutodiscoveryWithAutoMode(autoMod
 
 func (f *fakeClaudeDesktopController) SetInstalledFromDesktopWithAutoMode(installed, restart, autoMode bool) error {
 	if f.requireRestart && !restart {
-		return errors.New("Claude Desktop restart confirmation is required before changing its profile")
+		return launch.ErrClaudeDesktopRestartConfirmationRequired
 	}
 	f.installed = installed
 	f.restart = restart
@@ -1057,14 +1075,20 @@ func TestSetClaudeDesktopConnectionForwardsRestartConfirmation(t *testing.T) {
 }
 
 func (f *fakeClaudeDesktopController) ApplyProfileChange(change func() error, restartConfirmed bool) error {
+	if f.applyErr != nil {
+		return f.applyErr
+	}
 	if f.running && !restartConfirmed {
 		return launch.ErrClaudeDesktopRestartConfirmationRequired
 	}
+	running := f.running
+	f.running = false
+	defer func() { f.running = running }()
 	if err := change(); err != nil {
 		return err
 	}
 	f.installed = true
-	f.restart = f.running
+	f.restart = running
 	f.modelsAtSet = launch.ClaudeDesktopModels()
 	return f.setErr
 }
@@ -1078,15 +1102,9 @@ func (f *fakeClaudeDesktopController) RestoreForShutdown(context.Context) error 
 }
 
 func TestUpdateClaudeDesktopProfileRepairsExistingConnectionOnce(t *testing.T) {
-	previousDesktop := claudeDesktop
-	previousRunning := claudeDesktopRunning
-	fake := &fakeClaudeDesktopController{configured: true}
-	claudeDesktop = fake
-	claudeDesktopRunning = func() bool { return false }
-	t.Cleanup(func() {
-		claudeDesktop = previousDesktop
-		claudeDesktopRunning = previousRunning
-	})
+	t.Setenv("HOME", t.TempDir())
+	fake := stubInstalledClaudeDesktop(t)
+	fake.configured = true
 
 	if err := updateClaudeDesktopProfile(); err != nil {
 		t.Fatal(err)
@@ -1104,15 +1122,9 @@ func TestUpdateClaudeDesktopProfileRepairsExistingConnectionOnce(t *testing.T) {
 }
 
 func TestUpdateClaudeDesktopProfileDefersRepairWhileClaudeRuns(t *testing.T) {
-	previousDesktop := claudeDesktop
-	previousRunning := claudeDesktopRunning
-	fake := &fakeClaudeDesktopController{configured: true}
-	claudeDesktop = fake
-	claudeDesktopRunning = func() bool { return true }
-	t.Cleanup(func() {
-		claudeDesktop = previousDesktop
-		claudeDesktopRunning = previousRunning
-	})
+	t.Setenv("HOME", t.TempDir())
+	fake := stubInstalledClaudeDesktop(t)
+	fake.configured, fake.running = true, true
 
 	if err := updateClaudeDesktopProfile(); err != nil {
 		t.Fatal(err)
@@ -1120,22 +1132,16 @@ func TestUpdateClaudeDesktopProfileDefersRepairWhileClaudeRuns(t *testing.T) {
 	if fake.configureCalls != 0 || fake.profileCurrent {
 		t.Fatalf("startup reconciliation changed a live Claude profile: %+v", fake)
 	}
+	fake.applyErr = errors.New("could not query running apps")
+	if err := updateClaudeDesktopProfile(); !errors.Is(err, fake.applyErr) || fake.configureCalls != 0 {
+		t.Fatalf("inconclusive process check = %v, writes = %d", err, fake.configureCalls)
+	}
 }
 
 func TestSetClaudeDesktopAutoModePersistsUntilConnection(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	previousDesktop := claudeDesktop
-	previousRunning := claudeDesktopRunning
-	fake := &fakeClaudeDesktopController{}
-	claudeDesktop = fake
-	claudeDesktopRunning = func() bool {
-		t.Fatal("disconnected preference change should not inspect the Claude process")
-		return false
-	}
-	t.Cleanup(func() {
-		claudeDesktop = previousDesktop
-		claudeDesktopRunning = previousRunning
-	})
+	fake := stubInstalledClaudeDesktop(t)
+	fake.applyErr = errors.New("disconnected preference change should not inspect the Claude process")
 
 	if err := setClaudeDesktopAutoMode(false, true); err != nil {
 		t.Fatal(err)
@@ -1159,19 +1165,10 @@ func TestSetClaudeDesktopAutoModeAvoidsUnnecessaryRestart(t *testing.T) {
 		proxy.ClaudeDesktopModelsFromRecommendations([]api.ModelRecommendation{{Model: "glm-5.2:cloud"}}),
 		proxy.ClaudeDesktopModelsFromCloudInventory([]string{"glm-5.2:cloud"}),
 	)
-	previousDesktop := claudeDesktop
-	previousRunning := claudeDesktopRunning
-	fake := &fakeClaudeDesktopController{configured: true, profileCurrent: true, autoMode: true}
-	claudeDesktop = fake
-	claudeDesktopRunning = func() bool {
-		t.Fatal("unchanged current preference should not inspect the Claude process")
-		return false
-	}
-	t.Cleanup(func() {
-		claudeAvailableModels = previousAvailable
-		claudeDesktop = previousDesktop
-		claudeDesktopRunning = previousRunning
-	})
+	t.Cleanup(func() { claudeAvailableModels = previousAvailable })
+	fake := stubInstalledClaudeDesktop(t)
+	fake.configured, fake.profileCurrent, fake.autoMode = true, true, true
+	fake.applyErr = errors.New("unchanged current preference should not inspect the Claude process")
 
 	if err := setClaudeDesktopAutoMode(true, true); err != nil {
 		t.Fatal(err)
@@ -1183,15 +1180,8 @@ func TestSetClaudeDesktopAutoModeAvoidsUnnecessaryRestart(t *testing.T) {
 
 func TestSetClaudeDesktopAutoModeRewritesProfileBeforeRestart(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	previousDesktop := claudeDesktop
-	previousRunning := claudeDesktopRunning
-	fake := &fakeClaudeDesktopController{configured: true, profileCurrent: true, running: true}
-	claudeDesktop = fake
-	claudeDesktopRunning = func() bool { return true }
-	t.Cleanup(func() {
-		claudeDesktop = previousDesktop
-		claudeDesktopRunning = previousRunning
-	})
+	fake := stubInstalledClaudeDesktop(t)
+	fake.configured, fake.profileCurrent, fake.running = true, true, true
 
 	if err := setClaudeDesktopAutoMode(false, true); err != nil {
 		t.Fatal(err)
@@ -1228,15 +1218,9 @@ func TestSetClaudeDesktopAutoModeCancelDoesNotSavePreference(t *testing.T) {
 
 func TestSetClaudeDesktopAutoModeKeepsDesiredPreferenceAfterProfileFailure(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	previousDesktop := claudeDesktop
-	previousRunning := claudeDesktopRunning
-	fake := &fakeClaudeDesktopController{configured: true, profileCurrent: true, configureErr: errors.New("profile write failed")}
-	claudeDesktop = fake
-	claudeDesktopRunning = func() bool { return false }
-	t.Cleanup(func() {
-		claudeDesktop = previousDesktop
-		claudeDesktopRunning = previousRunning
-	})
+	fake := stubInstalledClaudeDesktop(t)
+	fake.configured, fake.profileCurrent = true, true
+	fake.configureErr = errors.New("profile write failed")
 
 	err := setClaudeDesktopAutoMode(false, true)
 	if err == nil || !strings.Contains(err.Error(), "profile write failed") {
@@ -1914,7 +1898,24 @@ func TestClaudeDesktopIntegrationHistoryPersists(t *testing.T) {
 	}
 }
 
-func TestPrepareClaudeDesktopConnectionPreservesFirstUseIntro(t *testing.T) {
+type claudeDesktopTestWebView struct {
+	webview.WebView
+	prepare func(...bool) claudeDesktopActionResult
+	connect func(bool, bool) claudeDesktopActionResult
+}
+
+func (w *claudeDesktopTestWebView) Bind(name string, f any) error {
+	switch name {
+	case "prepareClaudeDesktopConnection":
+		w.prepare = f.(func(...bool) claudeDesktopActionResult)
+	case "setClaudeDesktopConnected":
+		w.connect = f.(func(bool, bool) claudeDesktopActionResult)
+	}
+	return nil
+}
+
+func setupClaudeDesktopConnection(t *testing.T) (*fakeClaudeDesktopController, *claudeDesktopTestWebView) {
+	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("OLLAMA_HOST", "127.0.0.1:11434")
 	if err := launch.SaveClaudeDesktopModels([]string{"qwen3:8b"}); err != nil {
@@ -1922,23 +1923,22 @@ func TestPrepareClaudeDesktopConnectionPreservesFirstUseIntro(t *testing.T) {
 	}
 
 	previousStore := appStore
-	previousInstalled := claudeDesktopInstalled
-	previousDesktop := claudeDesktop
+	fake := stubInstalledClaudeDesktop(t)
 	previousAddr := claudeProxyListenAddr
 	previousLoader := claudeModelsLoader
 	previousAccess := claudeAccessStateResolver
 	previousLocal := claudeLocalModelsResolver
 	claudeProxyMu.Lock()
 	previousGateway := claudeAppProxy
+	previousErr, previousFailure := claudeProxyErr, claudeProxyFail
 	previousAvailable := claudeAvailableModels
 	previousSource := claudeModelSource
 	previousUpdated := claudeCatalogUpdated
 	claudeAppProxy = nil
+	clearClaudeProxyFailure()
 	claudeProxyMu.Unlock()
 
 	appStore = &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
-	claudeDesktopInstalled = func() bool { return true }
-	claudeDesktop = &fakeClaudeDesktopController{}
 	claudeProxyListenAddr = "127.0.0.1:0"
 	claudeModelsLoader = func(context.Context) ([]proxy.ClaudeDesktopModel, string) {
 		t.Fatal("first-use preparation loaded model recommendations")
@@ -1948,17 +1948,13 @@ func TestPrepareClaudeDesktopConnectionPreservesFirstUseIntro(t *testing.T) {
 		t.Fatal("first-use preparation resolved cloud access")
 		return proxy.ClaudeDesktopAccessState{}, nil
 	}
-	localCalls := 0
 	claudeLocalModelsResolver = func(context.Context) ([]string, error) {
-		localCalls++
 		return []string{"qwen3:8b"}, nil
 	}
 	t.Cleanup(func() {
 		stopClaudeAppProxy()
 		_ = appStore.Close()
 		appStore = previousStore
-		claudeDesktopInstalled = previousInstalled
-		claudeDesktop = previousDesktop
 		claudeProxyListenAddr = previousAddr
 		claudeModelsLoader = previousLoader
 		claudeAccessStateResolver = previousAccess
@@ -1968,12 +1964,179 @@ func TestPrepareClaudeDesktopConnectionPreservesFirstUseIntro(t *testing.T) {
 		claudeAvailableModels = previousAvailable
 		claudeModelSource = previousSource
 		claudeCatalogUpdated = previousUpdated
-		clearClaudeProxyFailure()
+		claudeProxyErr, claudeProxyFail = previousErr, previousFailure
 		claudeProxyMu.Unlock()
 	})
 
-	if err := prepareClaudeDesktopConnection(); err != nil {
+	w := &claudeDesktopTestWebView{}
+	bindClaudeDesktop(w)
+	return fake, w
+}
+
+func TestPrepareClaudeDesktopConnectionRestartsOnce(t *testing.T) {
+	fake, w := setupClaudeDesktopConnection(t)
+	fake.running = true
+	fake.onConfigure = func() {
+		if claudeLifecycleMu.TryLock() {
+			claudeLifecycleMu.Unlock()
+			t.Fatal("profile written outside the Claude lifecycle lock")
+		}
+		if fake.running {
+			t.Fatal("profile written while Claude was still running")
+		}
+	}
+	result := w.prepare(true)
+	if result.Error != "" || !result.Status.Connected || !result.Status.Running || result.Status.Used {
+		t.Fatalf("preparation = %+v, want connected with first-use intro still eligible", result)
+	}
+	if fake.configureCalls != 1 || !fake.restart {
+		t.Fatalf("preparation = %+v, want one write and restart", fake)
+	}
+
+	// Continue has no fresh restart consent.
+	fake.requireRestart = true
+	result = w.connect(true, false)
+	if result.Error != "" || !result.Status.Used || fake.configureCalls != 1 || fake.opened {
+		t.Fatalf("Continue = %+v, controller = %+v", result, fake)
+	}
+}
+
+func TestPrepareClaudeDesktopConnectionRequiresLiveRestartConsent(t *testing.T) {
+	fake, w := setupClaudeDesktopConnection(t)
+	fake.running = true
+	// Missing, stale or ambiguous consent must never authorize a restart.
+	for _, result := range []claudeDesktopActionResult{w.prepare(), w.prepare(false), w.prepare(true, true)} {
+		if !result.RestartConfirmationRequired || result.Error == "" || result.Status.StartFailed {
+			t.Fatalf("unconfirmed preparation = %+v, want restart confirmation", result)
+		}
+	}
+	if fake.configureCalls != 0 || fake.restart || fake.opened || claudeAppProxy != nil {
+		t.Fatalf("unconfirmed preparation changed Claude or left the gateway running: %+v", fake)
+	}
+}
+
+func TestClaudeDesktopConnectionReplacesStoppedGateway(t *testing.T) {
+	fake, w := setupClaudeDesktopConnection(t)
+	fake.configured, fake.profileCurrent, fake.running = true, true, true
+	if getClaudeDesktopConnectionSummary().Connected {
+		t.Error("profile alone reported a connection without a gateway")
+	}
+	if result := w.prepare(false); result.Error != "" || claudeAppProxy == nil {
+		t.Fatalf("preparation = %+v, want a running gateway", result)
+	}
+	stopped := claudeAppProxy
+	if err := stopped.Close(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if getClaudeDesktopConnectionSummary().Connected {
+		t.Error("closed gateway reported as connected")
+	}
+	result := w.connect(true, false)
+	if result.Error != "" || !result.Status.Connected || claudeAppProxy == nil || claudeAppProxy == stopped || fake.opened || fake.configureCalls != 0 {
+		t.Fatalf("Continue = %+v, want gateway repair without changing Claude", result)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := proxy.ProbeClaudeDesktop(ctx, "http://"+claudeAppProxy.Addr()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClaudeDesktopConnectionAutoModeReadFailure(t *testing.T) {
+	for _, configured := range []bool{false, true} {
+		t.Run(fmt.Sprintf("configured=%v", configured), func(t *testing.T) {
+			fake, w := setupClaudeDesktopConnection(t)
+			fake.configured = configured
+			if err := startClaudeAppProxy(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".ollama", "config.json"), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			result := w.connect(true, false)
+			if !strings.Contains(result.Error, "auto mode preference") || result.Status.StartFailed || fake.opened || fake.configureCalls != 0 {
+				t.Fatalf("preference failure = %+v, controller = %+v", result, fake)
+			}
+			if (claudeAppProxy != nil) != configured {
+				t.Fatalf("gateway active = %v, want %v", claudeAppProxy != nil, configured)
+			}
+		})
+	}
+}
+
+func TestPrepareClaudeDesktopConnectionAlreadyConfigured(t *testing.T) {
+	fake, w := setupClaudeDesktopConnection(t)
+	fake.configured, fake.profileCurrent, fake.running = true, true, true
+	if result := w.prepare(true); result.Error != "" {
+		t.Fatal(result.Error)
+	}
+	if fake.configureCalls != 0 || fake.restart || fake.opened || claudeAppProxy == nil {
+		t.Fatalf("current profile should keep serving without a restart: %+v", fake)
+	}
+	fake.running = false
+	fake.openErr = errors.New("open failed")
+	if result := w.connect(true, false); result.Error != fake.openErr.Error() || result.Status.Running || !result.Status.Connected || result.Status.StartFailed {
+		t.Fatalf("open failure should preserve the connection: %+v", result)
+	}
+	fake.openErr = nil
+	if result := w.connect(true, false); result.Error != "" || !fake.opened || fake.configureCalls != 0 {
+		t.Fatalf("Continue should only open the stopped app: %+v, %+v", result, fake)
+	}
+}
+
+func TestPrepareClaudeDesktopConnectionWriteFailure(t *testing.T) {
+	fake, w := setupClaudeDesktopConnection(t)
+	fake.running = true
+	fake.configureErr = errors.New("profile write failed")
+	for _, configured := range []bool{false, true} {
+		fake.configured = configured
+		result := w.prepare(true)
+		if result.Error != fake.configureErr.Error() || result.Status.StartFailed || !result.Status.Running || result.Status.Connected != configured || (claudeAppProxy != nil) != configured {
+			t.Fatalf("failed preparation = %+v, want Claude running with previous routing %v", result, configured)
+		}
+	}
+}
+
+func TestClaudeDesktopConnectionReportsProfileFailureSeparatelyFromStartup(t *testing.T) {
+	fake, w := setupClaudeDesktopConnection(t)
+	fake.running = true
+	fake.setErr = errors.New("quit Claude Desktop: not authorized (-1743)")
+	result := w.connect(true, true)
+	if result.Error != fake.setErr.Error() || result.Status.StartFailed || result.Status.PortConflict || result.Status.Connected {
+		t.Fatalf("failed connection = %+v, want a quit error without a gateway failure", result)
+	}
+	if claudeAppProxy != nil {
+		t.Fatal("failed connection left an unused gateway running")
+	}
+
+	fake.setErr = nil
+	fake.configureOnSet = true
+	result = w.connect(true, true)
+	if result.Error != "" || result.Status.Error != "" || !result.Status.Connected || claudeAppProxy == nil {
+		t.Fatalf("connection retry = %+v, want a healthy gateway", result)
+	}
+
+	gateway := claudeAppProxy
+	fake.configureOnSet = false
+	fake.setErr = errors.New("Claude Desktop did not quit")
+	result = w.connect(false, true)
+	if result.Error != fake.setErr.Error() || result.Status.StartFailed || !result.Status.Connected || claudeAppProxy != gateway {
+		t.Fatalf("failed disconnect = %+v, want the existing gateway to keep serving", result)
+	}
+}
+
+func TestPrepareClaudeDesktopConnectionPreservesFirstUseIntro(t *testing.T) {
+	fake, _ := setupClaudeDesktopConnection(t)
+	localCalls := 0
+	claudeLocalModelsResolver = func(context.Context) ([]string, error) {
+		localCalls++
+		return []string{"qwen3:8b"}, nil
+	}
+	if err := prepareClaudeDesktopConnection(false); err != nil {
+		t.Fatal(err)
+	}
+	if fake.configureCalls != 1 || fake.restart || fake.opened {
+		t.Fatalf("preparation = %+v, want one write and no launch", fake)
 	}
 	preparationLocalCalls := localCalls
 	prepared := getClaudeDesktopConnectionSummary()
@@ -2439,7 +2602,7 @@ func TestClaudeGatewayStartupWithLocalSelectionSkipsCloudLookupsButSettingsLoads
 	if err := launch.SaveClaudeDesktopModels([]string{"qwen3:8b"}); err != nil {
 		t.Fatal(err)
 	}
-	previousInstalled := claudeDesktopInstalled
+	stubInstalledClaudeDesktop(t)
 	previousStore := appStore
 	appStore = &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
 	if err := markClaudeDesktopIntegrationUsed(); err != nil {
@@ -2456,7 +2619,6 @@ func TestClaudeGatewayStartupWithLocalSelectionSkipsCloudLookupsButSettingsLoads
 	previousUpdated := claudeCatalogUpdated
 	claudeAppProxy = nil
 	claudeProxyMu.Unlock()
-	claudeDesktopInstalled = func() bool { return true }
 	claudeProxyListenAddr = "127.0.0.1:0"
 	loaderCalls := 0
 	accessCalls := 0
@@ -2479,7 +2641,6 @@ func TestClaudeGatewayStartupWithLocalSelectionSkipsCloudLookupsButSettingsLoads
 		stopClaudeAppProxy()
 		_ = appStore.Close()
 		appStore = previousStore
-		claudeDesktopInstalled = previousInstalled
 		claudeProxyListenAddr = previousAddr
 		claudeModelsLoader = previousLoader
 		claudeAccessStateResolver = previousAccess
@@ -2531,6 +2692,7 @@ func TestClaudeGatewayStartupWithLocalSelectionSkipsCloudLookupsButSettingsLoads
 }
 
 func TestClaudeDesktopConnectionStatusPrefersActiveGatewayMappings(t *testing.T) {
+	stubInstalledClaudeDesktop(t)
 	t.Setenv("HOME", t.TempDir())
 	previousStore := appStore
 	appStore = &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
@@ -2658,7 +2820,7 @@ func TestClaudeGatewayLocalSelectionCatalogPolicy(t *testing.T) {
 			if err := launch.SaveClaudeDesktopModels([]string{"qwen3:8b"}); err != nil {
 				t.Fatal(err)
 			}
-			previousInstalled := claudeDesktopInstalled
+			stubInstalledClaudeDesktop(t)
 			previousStore := appStore
 			appStore = &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
 			if err := markClaudeDesktopIntegrationUsed(); err != nil {
@@ -2678,7 +2840,6 @@ func TestClaudeGatewayLocalSelectionCatalogPolicy(t *testing.T) {
 			claudeModelSource = ""
 			claudeCatalogUpdated = time.Time{}
 			claudeProxyMu.Unlock()
-			claudeDesktopInstalled = func() bool { return true }
 			claudeProxyListenAddr = "127.0.0.1:0"
 			loaderCalls := 0
 			accessCalls := 0
@@ -2697,7 +2858,6 @@ func TestClaudeGatewayLocalSelectionCatalogPolicy(t *testing.T) {
 				stopClaudeAppProxy()
 				_ = appStore.Close()
 				appStore = previousStore
-				claudeDesktopInstalled = previousInstalled
 				claudeProxyListenAddr = previousAddr
 				claudeModelsLoader = previousLoader
 				claudeAccessStateResolver = previousAccess
@@ -3038,7 +3198,7 @@ func TestClaudeDesktopConnectionStatusReportsMissingApp(t *testing.T) {
 	if err := setClaudeDesktopConnection(true, false); err == nil || !strings.Contains(err.Error(), "not installed") {
 		t.Fatalf("setClaudeDesktopConnection error = %v, want missing Claude error", err)
 	}
-	if err := prepareClaudeDesktopConnection(); err == nil || !strings.Contains(err.Error(), "not installed") {
+	if err := prepareClaudeDesktopConnection(false); err == nil || !strings.Contains(err.Error(), "not installed") {
 		t.Fatalf("prepareClaudeDesktopConnection error = %v, want missing Claude error", err)
 	}
 }
@@ -3104,13 +3264,11 @@ func TestCodexDesktopInstallResultFromCode(t *testing.T) {
 func TestClaudeGatewayRejectsOllamaHostPortConflict(t *testing.T) {
 	t.Setenv("OLLAMA_HOST", "0.0.0.0:11435")
 
-	previousInstalled := claudeDesktopInstalled
+	stubInstalledClaudeDesktop(t)
 	previousAddr := claudeProxyListenAddr
-	claudeDesktopInstalled = func() bool { return true }
 	claudeProxyListenAddr = proxy.DefaultClaudeDesktopListenAddr
 	t.Cleanup(func() {
 		stopClaudeAppProxy()
-		claudeDesktopInstalled = previousInstalled
 		claudeProxyListenAddr = previousAddr
 	})
 
@@ -3128,6 +3286,7 @@ func TestClaudeGatewayRejectsOllamaHostPortConflict(t *testing.T) {
 }
 
 func TestClaudeGatewayPortTracksListenAddress(t *testing.T) {
+	stubInstalledClaudeDesktop(t)
 	previousAddr := claudeProxyListenAddr
 	claudeProxyListenAddr = "127.0.0.1:23001"
 	t.Cleanup(func() {
@@ -3174,13 +3333,11 @@ func TestClaudeGatewayRecoversAfterPortConflict(t *testing.T) {
 	t.Cleanup(conflict.Close)
 	addr := conflict.Listener.Addr().String()
 
-	previousInstalled := claudeDesktopInstalled
+	stubInstalledClaudeDesktop(t)
 	previousAddr := claudeProxyListenAddr
-	claudeDesktopInstalled = func() bool { return true }
 	claudeProxyListenAddr = addr
 	t.Cleanup(func() {
 		stopClaudeAppProxy()
-		claudeDesktopInstalled = previousInstalled
 		claudeProxyListenAddr = previousAddr
 	})
 
@@ -3215,13 +3372,11 @@ func TestClaudeGatewayRejectsSpoofedExistingGateway(t *testing.T) {
 	}))
 	defer spoof.Close()
 
-	previousInstalled := claudeDesktopInstalled
+	stubInstalledClaudeDesktop(t)
 	previousAddr := claudeProxyListenAddr
-	claudeDesktopInstalled = func() bool { return true }
 	claudeProxyListenAddr = spoof.Listener.Addr().String()
 	t.Cleanup(func() {
 		stopClaudeAppProxy()
-		claudeDesktopInstalled = previousInstalled
 		claudeProxyListenAddr = previousAddr
 	})
 
@@ -3241,14 +3396,12 @@ func TestClaudeGatewayWaitsForPreviousListenerToExit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	previousInstalled := claudeDesktopInstalled
+	stubInstalledClaudeDesktop(t)
 	previousAddr := claudeProxyListenAddr
-	claudeDesktopInstalled = func() bool { return true }
 	claudeProxyListenAddr = listener.Addr().String()
 	t.Cleanup(func() {
 		_ = listener.Close()
 		stopClaudeAppProxy()
-		claudeDesktopInstalled = previousInstalled
 		claudeProxyListenAddr = previousAddr
 	})
 

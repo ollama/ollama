@@ -9,6 +9,15 @@ import (
 	"github.com/ollama/ollama/cmd/launch"
 )
 
+func claudeDesktopConnectionResult(err error) claudeDesktopActionResult {
+	result := claudeDesktopActionResult{Status: getClaudeDesktopConnectionSummary()}
+	if err != nil {
+		result.Error = err.Error()
+		result.RestartConfirmationRequired = errors.Is(err, launch.ErrClaudeDesktopRestartConfirmationRequired)
+	}
+	return result
+}
+
 func bindClaudeDesktop(wv webview.WebView) {
 	wv.Bind("getClaudeDesktopConnectionSummary", func() claudeDesktopStatus {
 		return getClaudeDesktopConnectionSummary()
@@ -18,25 +27,13 @@ func bindClaudeDesktop(wv webview.WebView) {
 	})
 
 	wv.Bind("setClaudeDesktopConnected", func(enabled, restartConfirmed bool) claudeDesktopActionResult {
-		err := setClaudeDesktopConnection(enabled, restartConfirmed)
-		result := claudeDesktopActionResult{
-			Status: getClaudeDesktopConnectionSummary(),
-		}
-		if err != nil {
-			result.Error = err.Error()
-		}
-		return result
+		return claudeDesktopConnectionResult(setClaudeDesktopConnection(enabled, restartConfirmed))
 	})
 
-	wv.Bind("prepareClaudeDesktopConnection", func() claudeDesktopActionResult {
-		err := prepareClaudeDesktopConnection()
-		result := claudeDesktopActionResult{
-			Status: getClaudeDesktopConnectionSummary(),
-		}
-		if err != nil {
-			result.Error = err.Error()
-		}
-		return result
+	wv.Bind("prepareClaudeDesktopConnection", func(restartConfirmed ...bool) claudeDesktopActionResult {
+		// Legacy webviews omit the argument. Only an explicit true grants consent.
+		confirmed := len(restartConfirmed) == 1 && restartConfirmed[0]
+		return claudeDesktopConnectionResult(prepareClaudeDesktopConnection(confirmed))
 	})
 
 	wv.Bind("openClaudeDesktop", func() string {

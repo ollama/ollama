@@ -1734,6 +1734,25 @@ func TestGatewayWaitsForColdUpstream(t *testing.T) {
 	}
 }
 
+func TestGatewayReportsUnexpectedListenerExit(t *testing.T) {
+	p := startTestGateway(t, "http://127.0.0.1:1")
+	if !p.Running() {
+		t.Fatal("gateway not running after Start")
+	}
+	// Simulate Serve failing without an explicit Close from the app.
+	if err := p.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.shutdown:
+		if p.Running() {
+			t.Fatal("gateway still reported running after Serve failed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("gateway did not observe listener failure")
+	}
+}
+
 func TestProbeIdentifiesOllamaGateway(t *testing.T) {
 	upstream := httptest.NewServer(http.NotFoundHandler())
 	defer upstream.Close()

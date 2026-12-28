@@ -82,7 +82,7 @@ var (
 	launchAgentPath    = filepath.Join(os.Getenv("HOME"), "Library", "LaunchAgents", "com.ollama.ollama.plist")
 	claudeAppProxy     *proxy.ClaudeDesktop
 	claudeProxyStartMu sync.Mutex
-	// Serialize default resets with connect, disconnect, and shutdown decisions.
+	// Serialize profile changes and launches with shutdown decisions.
 	claudeLifecycleMu sync.Mutex
 	claudeProxyMu     sync.Mutex
 	claudeCatalogMu   sync.Mutex
@@ -91,7 +91,6 @@ var (
 	claudeDesktop     claudeDesktopController = &launch.ClaudeDesktop{}
 
 	claudeDesktopInstalled        = launch.ClaudeDesktopInstalled
-	claudeDesktopRunning          = launch.ClaudeDesktopRunning
 	claudeProxyListenAddr         = proxy.DefaultClaudeDesktopListenAddr
 	claudeProxyRetryWait          = 750 * time.Millisecond
 	claudeProxyRetryPoll          = 50 * time.Millisecond
@@ -544,6 +543,9 @@ func osRun(_ func(), hasCompletedFirstRun, startHidden, showOnboarding bool, _ s
 }
 
 func reconcileClaudeAppProxy() error {
+	claudeLifecycleMu.Lock()
+	defer claudeLifecycleMu.Unlock()
+
 	configured := claudeDesktop.UsesOllamaGateway()
 	if configured || len(launch.ClaudeDesktopModels()) > 0 {
 		if err := markClaudeDesktopIntegrationUsed(); err != nil {
@@ -561,19 +563,13 @@ func reconcileClaudeAppProxy() error {
 }
 
 func updateClaudeDesktopProfile() error {
-	autoMode, err := effectiveClaudeDesktopAutoMode(activeClaudeDesktopModels())
+	// Startup cannot request consent. Defer repairs while Claude is running,
+	// and never treat a failed running-state query as permission to write.
+	err := configureClaudeDesktopProfile(false)
+	if errors.Is(err, launch.ErrClaudeDesktopRestartConfirmationRequired) {
+		return nil
+	}
 	if err != nil {
-		return err
-	}
-	if claudeDesktop.AutodiscoveryConfiguredWithAutoMode(autoMode) {
-		return nil
-	}
-	// Claude writes settings during shutdown. Do not race that write during
-	// startup reconciliation; explicit settings changes use the restart path.
-	if claudeDesktopRunning() {
-		return nil
-	}
-	if err := claudeDesktop.ConfigureAutodiscoveryWithAutoMode(autoMode); err != nil {
 		return fmt.Errorf("update Claude Desktop profile: %w", err)
 	}
 	return nil
@@ -583,12 +579,23 @@ func startClaudeAppProxy() error {
 	claudeProxyStartMu.Lock()
 	defer claudeProxyStartMu.Unlock()
 	claudeProxyMu.Lock()
-	if claudeAppProxy != nil {
+	current := claudeAppProxy
+	claudeProxyMu.Unlock()
+	if current != nil && current.Running() {
+		// A current profile skips ConfigureAutodiscovery and its health check.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := proxy.ProbeClaudeDesktop(ctx, "http://"+current.Addr()); err != nil {
+			return recordClaudeProxyFailure(err, claudeProxyFailureNone)
+		}
+		claudeProxyMu.Lock()
 		clearClaudeProxyFailure()
 		claudeProxyMu.Unlock()
 		return nil
 	}
-	claudeProxyMu.Unlock()
+	if current != nil {
+		stopClaudeAppProxyLocked()
+	}
 	if !claudeDesktopInstalled() {
 		slog.Debug("Claude Desktop is not installed; skipping gateway")
 		claudeProxyMu.Lock()
@@ -1196,6 +1203,7 @@ func setClaudeGatewayInstalled(installed, restart bool) error {
 			return err
 		}
 	}
+	defer stopUnusedClaudeAppProxy()
 	autoMode := false
 	if installed {
 		var err error
@@ -1203,15 +1211,16 @@ func setClaudeGatewayInstalled(installed, restart bool) error {
 		if err != nil {
 			return err
 		}
+		// First-use preparation may have already restarted Claude. Continue
+		// only needs to launch it if it was stopped.
+		if claudeDesktop.AutodiscoveryConfiguredWithAutoMode(autoMode) {
+			if claudeDesktop.Running() {
+				return nil
+			}
+			return claudeDesktop.Open()
+		}
 	}
-	err := claudeDesktop.SetInstalledFromDesktopWithAutoMode(installed, restart, autoMode)
-	if !claudeDesktop.UsesOllamaGateway() {
-		stopClaudeAppProxy()
-	}
-	if err != nil {
-		return err
-	}
-	return nil
+	return claudeDesktop.SetInstalledFromDesktopWithAutoMode(installed, restart, autoMode)
 }
 
 //export IsClaudeDesktopRunning
@@ -1240,6 +1249,7 @@ func claudeDesktopRequestCount() uint64 {
 
 func claudeDesktopConnectionSummary(used bool) claudeDesktopStatus {
 	claudeProxyMu.Lock()
+	gateway := claudeAppProxy
 	proxyErr := claudeProxyErr
 	proxyFailure := claudeProxyFail
 	claudeProxyMu.Unlock()
@@ -1254,8 +1264,8 @@ func claudeDesktopConnectionSummary(used bool) claudeDesktopStatus {
 		Used:           used,
 		Installed:      installed,
 		Configured:     configured,
-		Connected:      configured && proxyErr == nil,
-		Running:        launch.ClaudeDesktopRunning(),
+		Connected:      configured && proxyErr == nil && gateway != nil && gateway.Running(),
+		Running:        installed && claudeDesktop.Running(),
 		StartFailed:    proxyErr != nil,
 		PortConflict:   proxyFailure == claudeProxyFailurePortConflict,
 		GatewayPort:    port,
@@ -1386,28 +1396,40 @@ func setClaudeDesktopConnection(enabled, restartConfirmed bool) error {
 	return setClaudeGatewayInstalled(enabled, restartConfirmed)
 }
 
-func prepareClaudeDesktopConnection() error {
+func prepareClaudeDesktopConnection(restartConfirmed bool) error {
+	claudeLifecycleMu.Lock()
+	defer claudeLifecycleMu.Unlock()
+
 	if !claudeDesktopInstalled() {
 		return errors.New("Claude Desktop is not installed")
 	}
 	if err := startClaudeAppProxy(); err != nil {
 		return err
 	}
+	defer stopUnusedClaudeAppProxy()
+	return configureClaudeDesktopProfile(restartConfirmed)
+}
+
+func configureClaudeDesktopProfile(restartConfirmed bool) error {
 	autoMode, err := effectiveClaudeDesktopAutoMode(activeClaudeDesktopModels())
-	if err == nil {
-		err = claudeDesktop.ConfigureAutodiscoveryWithAutoMode(autoMode)
+	if err != nil || claudeDesktop.AutodiscoveryConfiguredWithAutoMode(autoMode) {
+		return err
 	}
-	if !claudeDesktop.UsesOllamaGateway() {
-		stopClaudeAppProxy()
-	}
-	return err
+	return claudeDesktop.ApplyProfileChange(func() error {
+		return claudeDesktop.ConfigureAutodiscoveryWithAutoMode(autoMode)
+	}, restartConfirmed)
 }
 
 func openClaudeDesktopApplication() error {
-	return launch.OpenClaudeDesktop()
+	claudeLifecycleMu.Lock()
+	defer claudeLifecycleMu.Unlock()
+	return claudeDesktop.Open()
 }
 
 func setClaudeDesktopAutoMode(enabled, restartConfirmed bool) error {
+	claudeLifecycleMu.Lock()
+	defer claudeLifecycleMu.Unlock()
+
 	models := activeClaudeDesktopModels()
 	if enabled && !claudeDesktopModelsSupportAutoMode(models) {
 		return errors.New("select at least one cloud model available to your Ollama.com account")
@@ -1437,6 +1459,8 @@ func setClaudeDesktopAutoMode(enabled, restartConfirmed bool) error {
 }
 
 func applyClaudeDesktopMappings(mappings map[string]string, restartConfirmed bool) (bool, error) {
+	claudeLifecycleMu.Lock()
+	defer claudeLifecycleMu.Unlock()
 	return applyClaudeDesktopMappingsWithOpen(mappings, restartConfirmed, true)
 }
 
@@ -1777,9 +1801,20 @@ func claudeDesktopInstallResultFromCode(code int) claudeDesktopInstallResult {
 	}
 }
 
+func stopUnusedClaudeAppProxy() {
+	if !claudeDesktop.UsesOllamaGateway() {
+		stopClaudeAppProxy()
+	}
+}
+
 func stopClaudeAppProxy() {
 	claudeProxyStartMu.Lock()
 	defer claudeProxyStartMu.Unlock()
+	stopClaudeAppProxyLocked()
+}
+
+// Caller holds claudeProxyStartMu.
+func stopClaudeAppProxyLocked() {
 	claudeProxyMu.Lock()
 	proxy := claudeAppProxy
 	claudeAppProxy = nil
