@@ -454,3 +454,33 @@ func TestValuesHideProxyCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyModels(t *testing.T) {
+	cases := []struct {
+		value string
+		want  bool
+	}{
+		{"", false},
+		{"0", false},
+		{"false", false},
+		{"1", true},
+		{"true", true},
+		{"yes", true},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.value, func(t *testing.T) {
+			t.Setenv("OLLAMA_VERIFY_MODELS", tt.value)
+			if got := VerifyModels(); got != tt.want {
+				t.Errorf("OLLAMA_VERIFY_MODELS=%q: VerifyModels() = %v, want %v", tt.value, got, tt.want)
+			}
+			entry, ok := AsMap()["OLLAMA_VERIFY_MODELS"]
+			if !ok {
+				t.Fatal("OLLAMA_VERIFY_MODELS missing from AsMap()")
+			}
+			if got, ok := entry.Value.(bool); !ok || got != tt.want {
+				t.Errorf("AsMap()[OLLAMA_VERIFY_MODELS] = %#v, want %v", entry.Value, tt.want)
+			}
+		})
+	}
+}

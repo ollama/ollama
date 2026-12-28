@@ -246,6 +246,8 @@ var (
 	NoCloudEnv = Bool("OLLAMA_NO_CLOUD")
 	// CreateRemote forces model creation through the server API even when the server is local.
 	CreateRemote = Bool("OLLAMA_CREATE_REMOTE")
+	// VerifyModels verifies SHA-256 digests of model blobs before loading them into a runner.
+	VerifyModels = Bool("OLLAMA_VERIFY_MODELS")
 )
 
 func String(s string) func() string {
@@ -349,6 +351,7 @@ func AsMap() map[string]EnvVar {
 		"OLLAMA_SCHED_SPREAD":         {"OLLAMA_SCHED_SPREAD", SchedSpread(), "Always schedule model across all GPUs"},
 		"OLLAMA_CONTEXT_LENGTH":       {"OLLAMA_CONTEXT_LENGTH", ContextLength(), "Context length to use unless otherwise specified (default: 4k/32k/256k based on VRAM)"},
 		"OLLAMA_CREATE_REMOTE":        {"OLLAMA_CREATE_REMOTE", CreateRemote(), "Force model creation through the server API even when the server is local"},
+		"OLLAMA_VERIFY_MODELS":        {"OLLAMA_VERIFY_MODELS", VerifyModels(), "Verify SHA-256 digests of model blobs before loading"},
 		"OLLAMA_EDITOR":               {"OLLAMA_EDITOR", Editor(), "Path to editor for interactive prompt editing (Ctrl+G)"},
 		"OLLAMA_REMOTES":              {"OLLAMA_REMOTES", Remotes(), "Allowed hosts for remote models (default \"ollama.com\")"},
 
