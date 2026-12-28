@@ -209,6 +209,50 @@ func TestLFM2Renderer_ChatTemplateParity(t *testing.T) {
 			expected:   "<|startoftext|><|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>Let me check the weather.</think><|tool_call_start|>[get_weather(location=\"Paris\")]<|tool_call_end|><|im_end|>\n<|im_start|>tool\n<|tool_response_start|>22C<|tool_response_end|><|im_end|>\n<|im_start|>assistant\n",
 		},
 		{
+			name:     "past_tool_calls_survive_thinking_in_content",
+			renderer: &LFM2Renderer{IsThinking: false},
+			messages: []api.Message{
+				{Role: "user", Content: "Weather?"},
+				{
+					Role:    "assistant",
+					Content: "<think>Paris first.</think>Checking Paris.",
+					ToolCalls: []api.ToolCall{
+						{
+							Function: api.ToolCallFunction{
+								Name:      "get_weather",
+								Arguments: testArgs(map[string]any{"location": "Paris"}),
+							},
+						},
+					},
+				},
+				{Role: "tool", Content: "22C"},
+				{
+					Role:    "assistant",
+					Content: "<think>Now Rome.</think>",
+					ToolCalls: []api.ToolCall{
+						{
+							Function: api.ToolCallFunction{
+								Name:      "get_weather",
+								Arguments: testArgs(map[string]any{"location": "Rome"}),
+							},
+						},
+					},
+				},
+				{Role: "tool", Content: "25C"},
+			},
+			thinkValue: &api.ThinkValue{Value: false},
+			expected: "<|startoftext|><|im_start|>user\nWeather?<|im_end|>\n" +
+				"<|im_start|>assistant\n" +
+				"<|tool_call_start|>[get_weather(location=\"Paris\")]<|tool_call_end|>\nChecking Paris." +
+				"<|im_end|>\n" +
+				"<|im_start|>tool\n<|tool_response_start|>22C<|tool_response_end|><|im_end|>\n" +
+				"<|im_start|>assistant\n<think>Now Rome.</think>" +
+				"<|tool_call_start|>[get_weather(location=\"Rome\")]<|tool_call_end|>" +
+				"<|im_end|>\n" +
+				"<|im_start|>tool\n<|tool_response_start|>25C<|tool_response_end|><|im_end|>\n" +
+				"<|im_start|>assistant\n",
+		},
+		{
 			name:     "direct_answer_history_has_no_think_tags",
 			renderer: &LFM2Renderer{IsThinking: true},
 			messages: []api.Message{

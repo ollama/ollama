@@ -283,11 +283,18 @@ func (r *LFM2Renderer) Render(messages []api.Message, tools []api.Tool, thinkVal
 		content := r.renderMessageContent(message, imageOffset)
 		imageOffset += len(message.Images)
 		if message.Role == "assistant" && len(message.ToolCalls) > 0 && !strings.Contains(content, lfm2ToolCallStartTag) {
+			// Thinking can arrive inside the content. Keep it before the tool calls, or dropping it below would drop them too.
+			var thinking string
+			if idx := strings.LastIndex(content, lfm2ThinkingCloseTag); idx >= 0 {
+				thinking = content[:idx+len(lfm2ThinkingCloseTag)]
+				content = strings.TrimSpace(content[idx+len(lfm2ThinkingCloseTag):])
+			}
 			if strings.TrimSpace(content) == "" {
 				content = lfm2RenderToolCalls(message.ToolCalls) + content
 			} else {
 				content = lfm2RenderToolCalls(message.ToolCalls) + "\n" + content
 			}
+			content = thinking + content
 		}
 		// Reconstruct the inline <think>...</think> block from the separate
 		// Thinking field so reasoning turns round-trip in the model's own format:
