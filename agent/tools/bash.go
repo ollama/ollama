@@ -364,16 +364,25 @@ type boundedOutput struct {
 	emit    func(string)
 	Limit   int
 	buf     []byte
+	emitted int
 	omitted int
 }
 
 func (b *boundedOutput) Write(p []byte) (int, error) {
 	n := len(p)
 	if keep := min(n, b.Limit-len(b.buf)); keep > 0 {
-		if b.emit != nil {
-			b.emit(string(p[:keep]))
-		}
 		b.buf = append(b.buf, p[:keep]...)
+		if b.emit != nil {
+			// A pipe read or the byte limit can split a UTF-8 rune.
+			start := b.emitted
+			for utf8.FullRune(b.buf[b.emitted:]) {
+				_, size := utf8.DecodeRune(b.buf[b.emitted:])
+				b.emitted += size
+			}
+			if b.emitted > start {
+				b.emit(string(b.buf[start:b.emitted]))
+			}
+		}
 		p = p[keep:]
 	}
 	// Once full, the last quarter is a ring of the most recent bytes.
