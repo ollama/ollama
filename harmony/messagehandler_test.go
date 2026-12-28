@@ -205,3 +205,22 @@ func TestHarmonyBuiltinPythonStreamsThinking(t *testing.T) {
 		}
 	}
 }
+
+func TestHarmonyToolCallEmptyArguments(t *testing.T) {
+	for _, raw := range []string{"", " \n\t"} {
+		h := NewHarmonyMessageHandler()
+		h.Init([]api.Tool{{Type: "function", Function: api.ToolFunction{Name: "ping"}}}, nil, nil)
+		_, _, calls, err := h.Add("<|channel|>commentary to=functions.ping<|message|>"+raw, true)
+		if err != nil {
+			t.Fatalf("raw %q: %v", raw, err)
+		}
+		if len(calls) != 1 || calls[0].Function.Name != "ping" || calls[0].Function.Arguments.String() != "{}" {
+			t.Fatalf("raw %q: got calls %v, want ping({})", raw, calls)
+		}
+		// A second done must not re-emit the drained call.
+		_, _, calls, err = h.Add("", true)
+		if err != nil || len(calls) != 0 {
+			t.Fatalf("raw %q: second done got calls %v err %v, want none", raw, calls, err)
+		}
+	}
+}

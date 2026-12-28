@@ -362,7 +362,9 @@ func (a *HarmonyToolCallAccumulator) Add(content string) {
 func (a *HarmonyToolCallAccumulator) Drain() (*string, string) {
 	str := a.acc.String()
 	a.acc.Reset()
-	return a.currentToolName, str
+	name := a.currentToolName
+	a.currentToolName = nil
+	return name, str
 }
 
 func (a *HarmonyToolCallAccumulator) Content() string {
@@ -439,7 +441,10 @@ func (h *HarmonyMessageHandler) Add(s string, done bool) (content string, thinki
 			name := strings.TrimPrefix(*toolName, "functions.")
 			name = h.FunctionNameMap.OriginalFromConverted(name)
 			var args api.ToolCallFunctionArguments
-			if err := json.Unmarshal([]byte(raw), &args); err != nil {
+			if strings.TrimSpace(raw) == "" {
+				// A no-argument call may emit nothing before the stop token.
+				args = api.NewToolCallFunctionArguments()
+			} else if err := json.Unmarshal([]byte(raw), &args); err != nil {
 				logutil.Trace("harmony parser: error parsing tool call", "raw", raw)
 				return "", "", nil, fmt.Errorf("error parsing tool call: %w", err)
 			}
