@@ -257,7 +257,7 @@ func (db *database) migrate() error {
 			}
 			version = 13
 		case 13:
-			// change default context_length from 4096 to 0 (VRAM-based tiered defaults)
+			// change default context_length from 4096 to 0 (automatic)
 			if err := db.migrateV13ToV14(); err != nil {
 				return fmt.Errorf("migrate v13 to v14: %w", err)
 			}
@@ -515,7 +515,7 @@ func (db *database) migrateV12ToV13() error {
 }
 
 // migrateV13ToV14 changes the default context_length from 4096 to 0.
-// When context_length is 0, the ollama server uses VRAM-based tiered defaults.
+// When context_length is 0, the ollama server picks the context length.
 func (db *database) migrateV13ToV14() error {
 	_, err := db.conn.Exec(`UPDATE settings SET context_length = 0 WHERE context_length = 4096`)
 	if err != nil {
