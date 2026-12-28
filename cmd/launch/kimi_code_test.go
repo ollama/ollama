@@ -660,6 +660,72 @@ max_context_size = 1048576
 	}
 }
 
+func TestWriteKimiCodeConfig_PreservesCommentsAfterOllamaSections(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	kimiHome := t.TempDir()
+	t.Setenv("KIMI_CODE_HOME", kimiHome)
+	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+	configPath := filepath.Join(kimiHome, "config.toml")
+
+	oldConfirm := DefaultConfirmPrompt
+	DefaultConfirmPrompt = func(prompt string, options ConfirmOptions) (bool, error) {
+		return true, nil
+	}
+	t.Cleanup(func() { DefaultConfirmPrompt = oldConfirm })
+
+	launch := func(model string) string {
+		t.Helper()
+		if err := writeKimiCodeConfig(model, []LaunchModel{{Name: model, ContextLength: 200000}}); err != nil {
+			t.Fatalf("writeKimiCodeConfig() error = %v", err)
+		}
+		raw, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	section := `# work account, ask Sam for a new key
+# expires in March
+[providers.work]
+type = "openai"
+base_url = "https://example.com/v1"
+`
+	disabled := `# [models."work/big"]
+# provider = "work"
+`
+	for _, tt := range []struct {
+		name  string
+		added string
+	}{
+		{"above the next section", section},
+		{"at the end of the file", disabled},
+		{"both", section + "\n" + disabled},
+		{"windows line endings", strings.ReplaceAll(section, "\n", "\r\n")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := os.RemoveAll(configPath); err != nil {
+				t.Fatal(err)
+			}
+			config := launch("glm-5.3:cloud") + "\n" + tt.added
+			if err := os.WriteFile(configPath, []byte(config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			got := launch("glm-5.3:cloud")
+			if !strings.Contains(got, tt.added) {
+				t.Fatalf("config lost part of:\n%s\ngot:\n%s", tt.added, got)
+			}
+			if n := strings.Count(got, `["providers"."ollama"]`); n != 1 {
+				t.Fatalf("got %d ollama provider sections, want 1:\n%s", n, got)
+			}
+			if again := launch("glm-5.3:cloud"); again != got {
+				t.Fatalf("second launch changed the config:\n%s", cmp.Diff(got, again))
+			}
+		})
+	}
+}
+
 func TestWriteKimiCodeConfig_PreservesMultilineHook(t *testing.T) {
 	const command = `cat <<'CONFIG'
 providers.ollama.api_key = "literal hook text"
