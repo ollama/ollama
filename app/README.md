@@ -63,9 +63,10 @@ Press ⌘K on macOS or Ctrl+K on Windows to search titles, first messages,
 categories and statuses across all chats. **Search all messages** also
 finds matches inside older messages. Select a match to jump to it.
 
-Long chats render a page at a time. **Show earlier messages** reveals
-older turns without changing what the model can use. Reading positions
-and text drafts are kept in memory while the desktop session is open.
+Long chats render a page at a time. Use **Show earlier messages** and
+**Show later messages** to read around a search result, or jump straight
+to the latest reply. Paging does not change what the model can use.
+Reading positions and text drafts stay in memory during the session.
 
 Drag the right edge of the sidebar to resize it. Double-click to reset. With
 the separator focused, use the arrow keys to resize or Enter to reset. The

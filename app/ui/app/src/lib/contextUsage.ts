@@ -9,14 +9,14 @@ type Attachment = {
 };
 export type Draft = { content: string; attachments: Attachment[] };
 
-export function estimateContext(
+// Count saved turns once per history change, independently of keystrokes.
+export function createContextEstimator(
   history: Message[],
-  draft: Draft,
   vision: boolean,
   architecture?: string,
   editIndex?: number,
 ) {
-  const counts = {
+  const saved = {
     messages: 0,
     reasoning: 0,
     tools: 0,
@@ -30,7 +30,7 @@ export function estimateContext(
   const tokens = (text?: string) => Math.ceil((text?.length ?? 0) / 4);
   // Match the server's fallback media budget. Actual image expansion depends on the processor.
   const imageTokens = /^qwen(2|25|3)vl/.test(architecture ?? "") ? 1024 : 768;
-  function addFile(file: Attachment) {
+  function addFile(counts: typeof saved, file: Attachment) {
     if (isAudioFile(file.filename)) {
       counts.audioCount++;
       return;
@@ -50,38 +50,41 @@ export function estimateContext(
         : (file.data?.length ?? 0));
     counts.files += Math.ceil(bytes / 4) + tokens(file.filename) + 8;
   }
-  for (let i = 0; i < (editIndex ?? history.length); i++) {
+  const stop = Math.min(editIndex ?? history.length, history.length);
+  for (let i = 0; i < stop; i++) {
     const m = history[i];
-    if (m.role === "tool") counts.tools += tokens(m.content);
-    else counts.messages += tokens(m.content) + 4;
-    counts.reasoning += tokens(m.thinking);
+    if (m.role === "tool") saved.tools += tokens(m.content);
+    else saved.messages += tokens(m.content) + 4;
+    saved.reasoning += tokens(m.thinking);
     for (const call of m.tool_calls ?? [])
-      counts.tools +=
+      saved.tools +=
         tokens(call.function.arguments) + tokens(call.function.name);
-    for (const file of m.attachments ?? []) addFile(file);
+    for (const file of m.attachments ?? []) addFile(saved, file);
   }
-  counts.draft = tokens(draft.content);
-  const previous = counts.images + counts.files;
-  for (const file of draft.attachments) {
-    const original =
-      editIndex === undefined
-        ? undefined
-        : history[editIndex]?.attachments?.find(
-            (a) => a.filename === file.filename,
-          );
-    addFile(file.data || file.size !== undefined ? file : (original ?? file));
-  }
-  const pending = counts.draft + counts.images + counts.files - previous;
-  return {
-    ...counts,
-    pending,
-    total:
-      counts.messages +
-      counts.reasoning +
-      counts.tools +
-      counts.images +
-      counts.files +
-      counts.draft,
+  return (draft: Draft) => {
+    const counts = { ...saved, draft: tokens(draft.content) };
+    const previous = counts.images + counts.files;
+    for (const file of draft.attachments) {
+      const original =
+        editIndex === undefined || file.data || file.size !== undefined
+          ? undefined
+          : history[editIndex]?.attachments?.find(
+              (a) => a.filename === file.filename,
+            );
+      addFile(counts, original ?? file);
+    }
+    const pending = counts.draft + counts.images + counts.files - previous;
+    return {
+      ...counts,
+      pending,
+      total:
+        counts.messages +
+        counts.reasoning +
+        counts.tools +
+        counts.images +
+        counts.files +
+        counts.draft,
+    };
   };
 }
 
@@ -120,7 +123,7 @@ export function contextLimit(
 }
 
 export function contextSummary(
-  usage: Pick<ReturnType<typeof estimateContext>, "total" | "pending">,
+  usage: { total: number; pending: number },
   listing: number,
   skill: number,
   lastRequest?: number,

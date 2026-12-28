@@ -90,8 +90,15 @@ export default function Chat({
   const isDisabled = !isHealthy;
 
   const sendMessageMutation = useSendMessage(chatId);
-  const { containerRef, showLatest, scrollToLatest, first, showEarlier } =
-    useMessageAutoscroll(chatId, messages);
+  const {
+    containerRef,
+    showLatest,
+    scrollToLatest,
+    first,
+    end,
+    showEarlier,
+    showLater,
+  } = useMessageAutoscroll(chatId, messages);
 
   // Simplified submit handler - ChatForm handles all the attachment logic
   const handleChatFormSubmit = (
@@ -192,7 +199,9 @@ export default function Chat({
           >
             <MessageList
               first={first}
+              end={end}
               showEarlier={showEarlier}
+              showLater={showLater}
               messages={messages}
               chatId={chatId}
               isStreaming={isStreaming}

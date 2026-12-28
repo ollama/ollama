@@ -14,10 +14,30 @@ import { studioChoices } from "@/lib/studio";
 
 const SpeechDialog = React.lazy(() => import("./studio/SpeechDialog"));
 
+function PageButton({
+  earlier,
+  onClick,
+}: {
+  earlier?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`${earlier ? "mb-5" : "mb-14"} self-center rounded-lg px-3 py-1.5 text-sm text-neutral-500 hover:bg-neutral-500/10 dark:text-neutral-400`}
+      onClick={onClick}
+    >
+      {earlier ? "Show earlier messages" : "Show later messages"}
+    </button>
+  );
+}
+
 export default function MessageList({
   messages,
   first,
+  end,
   showEarlier,
+  showLater,
   chatId,
   isStreaming,
   downloadProgress,
@@ -28,7 +48,9 @@ export default function MessageList({
 }: {
   messages: MessageType[];
   first: number;
+  end?: number;
   showEarlier: () => void;
+  showLater: () => void;
   chatId: string;
   isStreaming: boolean;
   downloadProgress?: DownloadEvent;
@@ -75,14 +97,17 @@ export default function MessageList({
   }, [isStreaming, run, isDownloadingModel, messages]);
 
   const lastIdx = messages.length - 1;
-  const steps = React.useMemo(() => projectSteps(messages), [messages]);
+  const visible = React.useMemo(
+    () => messages.slice(first, end),
+    [messages, first, end],
+  );
+  const steps = React.useMemo(() => projectSteps(visible), [visible]);
 
   // Memoize the last tool query (web_search query or web_fetch url) at each message index
   const lastToolQueries = React.useMemo(() => {
     const queries: (string | undefined)[] = [];
     let lastQuery: string | undefined = undefined;
-    for (let i = 0; i < messages.length; i++) {
-      const m = messages[i];
+    for (const m of visible) {
       const toolCalls = Array.isArray(m.tool_calls)
         ? m.tool_calls
         : m?.tool_call
@@ -110,27 +135,19 @@ export default function MessageList({
       queries.push(lastQuery);
     }
     return queries;
-  }, [messages]);
+  }, [visible]);
 
   return (
     <div
       className="mx-auto flex max-w-[768px] flex-1 flex-col px-6 pb-2 select-text"
       data-role="message-list"
     >
-      {first > 0 && (
-        <button
-          type="button"
-          className="mb-5 self-center rounded-lg px-3 py-1.5 text-sm text-neutral-500 hover:bg-neutral-500/10 dark:text-neutral-400"
-          onClick={showEarlier}
-        >
-          Show earlier messages
-        </button>
-      )}
-      {messages.slice(first).map((message, offset) => {
+      {first > 0 && <PageButton earlier onClick={showEarlier} />}
+      {visible.map((message, offset) => {
         const idx = first + offset;
-        if (steps.merged.has(idx)) return null;
-        const call = steps.calls.get(idx);
-        const lastToolQuery = lastToolQueries[idx];
+        if (steps.merged.has(offset)) return null;
+        const call = steps.calls.get(offset);
+        const lastToolQuery = lastToolQueries[offset];
         const faded =
           editingMessageIndex !== undefined && idx >= editingMessageIndex;
         return (
@@ -166,6 +183,7 @@ export default function MessageList({
         );
       })}
 
+      {end !== undefined && <PageButton onClick={showLater} />}
       {speech && (
         <React.Suspense fallback={null}>
           <SpeechDialog

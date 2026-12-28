@@ -11,6 +11,7 @@ import {
   useState,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useCallback,
 } from "react";
 import { useIsStreaming, useCancelMessage } from "@/hooks/useChats";
@@ -164,11 +165,15 @@ function ChatForm({
       ? message.content.slice(0, skill.name.length + 2)
       : "";
   const editorContent = message.content.slice(skillPrefix.length);
-  const projectHistory = history.some(
-    (m) =>
-      m.projectName ||
-      m.skillName ||
-      m.tool_calls?.some((call) => projectTool(call.function.name)),
+  const projectHistory = useMemo(
+    () =>
+      history.some(
+        (m) =>
+          m.projectName ||
+          m.skillName ||
+          m.tool_calls?.some((call) => projectTool(call.function.name)),
+      ),
+    [history],
   );
   const listingOnly = !!project && !!details?.capabilities?.length && !hasTools;
   const needsSharing = remote && !!(project || projectHistory || skill);

@@ -15,7 +15,7 @@ import { useChatRun } from "@/hooks/useChats";
 import { useRunningModel } from "@/hooks/useRunningModel";
 import { useComposerMenu } from "@/hooks/useComposerMenu";
 import {
-  estimateContext,
+  createContextEstimator,
   contextLimit,
   contextOptions,
   contextSummary,
@@ -111,11 +111,12 @@ export function ContextMeter({
     preferences.update({
       [field]: remote && next === maximum ? undefined : next,
     });
-  const usage = useMemo(
+  const estimate = useMemo(
     () =>
-      estimateContext(history, draft, vision, details?.architecture, editIndex),
-    [history, draft, vision, details?.architecture, editIndex],
+      createContextEstimator(history, vision, details?.architecture, editIndex),
+    [history, vision, details?.architecture, editIndex],
   );
+  const usage = estimate(draft);
   if (!model) return null;
   const last = history[history.length - 1];
   const metrics = last?.role === "assistant" && last.promptTokens ? last : run;

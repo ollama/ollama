@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useLocation } from "@tanstack/react-router";
 import { readingPositions } from "@/lib/chatSession";
-import { messageStart, pageStart } from "@/lib/messageWindow";
+import { messagePage, pageStart, pageEnd } from "@/lib/messageWindow";
 import type { Message } from "@/gotypes";
 
 // A missing position means follow the latest reply. Observe the list once,
@@ -9,42 +9,58 @@ import type { Message } from "@/gotypes";
 export function useMessageAutoscroll(chatId: string, messages: Message[]) {
   const containerRef = useRef<HTMLElement>(null);
   const [showLatest, setShowLatest] = useState(false);
-  const hash = useLocation({ select: (location) => location.hash });
+  const { hash, state } = useLocation();
+  const locationKey = hash ? hash + (state.key ?? "") : "";
   const followLatest = useRef(!readingPositions.has(chatId));
+  const openPage = () => ({
+    ...messagePage(messages, hash, readingPositions.get(chatId)),
+    locationKey,
+  });
+  const [page, setPage] = useState(openPage);
+  // A second search can target this same chat. Reset the page without
+  // remounting its composer or dropping pending attachments.
+  if (page.locationKey !== locationKey) setPage(openPage());
 
-  const [start, setStart] = useState(
-    () => readingPositions.get(chatId)?.first ?? pageStart(messages),
-  );
-  const first = messageStart(messages, start, hash);
-  const currentFirst = useRef(first);
+  const first = Math.min(page.first, pageStart(messages));
+  const end =
+    page.end !== undefined && page.end < messages.length ? page.end : undefined;
+  const currentPage = useRef({ first, end });
   const anchor = useRef<{ height: number; top: number } | null>(null);
   const showEarlier = () => {
     const view = containerRef.current;
     if (!view || !first || anchor.current) return;
     anchor.current = { height: view.scrollHeight, top: view.scrollTop };
     followLatest.current = false;
-    setStart(pageStart(messages, first));
+    setPage({ locationKey, first: pageStart(messages, first), end });
+  };
+
+  const showLater = () => {
+    if (end === undefined) return;
+    setPage({ locationKey, first, end: pageEnd(messages, end) });
   };
 
   useLayoutEffect(() => {
-    currentFirst.current = first;
+    currentPage.current = { first, end };
     const view = containerRef.current;
     if (view && anchor.current) {
       // Preserve the viewport when the previous page is inserted above it.
       view.scrollTop =
         anchor.current.top + view.scrollHeight - anchor.current.height;
-      readingPositions.set(chatId, { first, top: view.scrollTop });
+      readingPositions.set(chatId, { first, end, top: view.scrollTop });
       anchor.current = null;
+    } else if (view && followLatest.current) {
+      view.scrollTop = view.scrollHeight;
     }
-  }, [chatId, first]);
+  }, [chatId, first, end]);
 
   const scrollToLatest = useCallback(() => {
     const view = containerRef.current;
     followLatest.current = true;
     readingPositions.delete(chatId);
     setShowLatest(false);
+    setPage({ locationKey, first: pageStart(messages) });
     if (view) view.scrollTop = view.scrollHeight;
-  }, [chatId]);
+  }, [chatId, locationKey, messages]);
 
   useLayoutEffect(() => {
     const view = containerRef.current;
@@ -52,12 +68,13 @@ export function useMessageAutoscroll(chatId: string, messages: Message[]) {
     if (!view || !list) return;
     const savePosition = () =>
       readingPositions.set(chatId, {
-        first: currentFirst.current,
+        ...currentPage.current,
         top: view.scrollTop,
       });
     const remember = () => {
       const remaining = view.scrollHeight - view.clientHeight - view.scrollTop;
-      followLatest.current = remaining < 36;
+      followLatest.current =
+        currentPage.current.end === undefined && remaining < 36;
       if (followLatest.current) readingPositions.delete(chatId);
       else savePosition();
       setShowLatest(!followLatest.current);
@@ -83,7 +100,7 @@ export function useMessageAutoscroll(chatId: string, messages: Message[]) {
       else {
         const remaining =
           view.scrollHeight - view.clientHeight - view.scrollTop;
-        if (remaining > 36) {
+        if (currentPage.current.end !== undefined || remaining > 36) {
           savePosition();
           setShowLatest(true);
         } else if (remaining <= 1) {
@@ -100,7 +117,15 @@ export function useMessageAutoscroll(chatId: string, messages: Message[]) {
       view.removeEventListener("click", holdPosition, true);
       view.removeEventListener("scroll", remember);
     };
-  }, [chatId, hash]);
+  }, [chatId, hash, locationKey]);
 
-  return { containerRef, scrollToLatest, showLatest, first, showEarlier };
+  return {
+    containerRef,
+    scrollToLatest,
+    showLatest,
+    first,
+    end,
+    showEarlier,
+    showLater,
+  };
 }

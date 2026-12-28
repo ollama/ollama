@@ -3,7 +3,7 @@ import { Message } from "@/gotypes";
 import {
   contextOptions,
   contextLimit,
-  estimateContext,
+  createContextEstimator,
   contextSummary,
 } from "./contextUsage";
 import { reasoningChoices, reasoningValue } from "./reasoning";
@@ -23,13 +23,23 @@ it("accounts for files, image budgets and draft separately", () => {
       { filename: "photo.jpg" },
     ],
   };
-  const used = estimateContext(history, draft, true);
+  const estimate = createContextEstimator(history, true);
+  const used = estimate(draft);
+  expect(estimate({ content: "", attachments: [] })).toMatchObject({
+    pending: 0,
+    images: 768,
+    fileCount: 0,
+    tools: 1,
+  });
+  expect(estimate(draft)).toEqual(used);
   expect(used.images).toBe(1536);
   expect(used.tools).toBe(1);
   expect(used.fileCount).toBe(1);
   expect(used.pending).toBe(used.files + 1 + 768);
-  expect(estimateContext(history, draft, false).images).toBe(0);
-  expect(estimateContext(history, draft, true, "qwen3vl", 0).images).toBe(1024);
+  expect(createContextEstimator(history, false)(draft).images).toBe(0);
+  expect(
+    createContextEstimator(history, true, "qwen3vl", 0)(draft).images,
+  ).toBe(1024);
 });
 it("uses the active context, then the configured window up to the model maximum", () => {
   expect(contextLimit(8192, 32768, 65536)).toBe(8192);
@@ -51,14 +61,13 @@ it("follows advertised reasoning choices, including false and custom levels", ()
 });
 
 it("keeps WAV audio separate from text estimates", () => {
-  const used = estimateContext(
+  const used = createContextEstimator(
     [],
-    {
-      content: "",
-      attachments: [{ filename: "recording.WAV", data: new Uint8Array(12000) }],
-    },
     true,
-  );
+  )({
+    content: "",
+    attachments: [{ filename: "recording.WAV", data: new Uint8Array(12000) }],
+  });
   expect(used.audioCount).toBe(1);
   expect(used.files).toBe(0);
 });
@@ -124,10 +133,11 @@ it("counts stored bytes without keeping the contents of an edited document in me
   const messages = [
     new Message({ role: "user", attachments: [{ ...file, size: 8 }, file] }),
   ];
-  const edited = estimateContext(messages, draft, false, undefined, 0);
+  const edited = createContextEstimator(messages, false, undefined, 0)(draft);
   expect(edited.files).toBe(1011);
   expect(edited.pending).toBe(edited.files);
   expect(
-    estimateContext(messages, { content: "", attachments: [] }, false).files,
+    createContextEstimator(messages, false)({ content: "", attachments: [] })
+      .files,
   ).toBe(1024);
 });

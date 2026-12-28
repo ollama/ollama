@@ -1,8 +1,10 @@
+import type { MessagePage } from "./messageWindow";
+
 // Unsent text stays in this webview session. Never store file data or edits.
 const drafts = new Map<string, string>();
 export const readingPositions = new Map<
   string,
-  { first: number; top: number }
+  MessagePage & { top: number }
 >();
 
 export function readDraft(id: string) {
