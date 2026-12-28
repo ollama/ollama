@@ -83,12 +83,18 @@ func (*NemoChonkRenderer) RenderSegments(messages []api.Message, tools []api.Too
 	// Like mistral_common's v15 normalizer, consecutive messages of one role
 	// form one turn, and a turn's tool results follow its calls' order.
 	var callIDs []string
+	firstImage := make([]int, len(messages))
+	images := 0
+	for i, m := range messages {
+		if len(m.Images) > 0 && m.Role != "user" && m.Role != "tool" {
+			return nil, fmt.Errorf("nemochonk: %s messages cannot have images", m.Role)
+		}
+		firstImage[i] = images
+		images += len(m.Images)
+	}
 	for i := 0; i < len(messages); {
 		j := i
 		for j < len(messages) && messages[j].Role == messages[i].Role {
-			if len(messages[j].Images) > 0 {
-				return nil, fmt.Errorf("nemochonk: image input is not supported yet")
-			}
 			j++
 		}
 		turn := messages[i:j]
@@ -101,14 +107,11 @@ func (*NemoChonkRenderer) RenderSegments(messages []api.Message, tools []api.Too
 			}
 		case "user":
 			writeHeader(&b)
-			var texts []string
-			for _, m := range turn {
-				if m.Content != "" {
-					texts = append(texts, m.Content)
-				}
-			}
 			b.control("[INST]")
-			b.content(strings.Join(texts, "\n\n"))
+			text := false
+			for k, m := range turn {
+				text = writeNemoChonkContent(&b, m, firstImage[i+k], text)
+			}
 			b.control("[/INST]")
 		case "assistant":
 			var out segmentBuilder
@@ -175,11 +178,14 @@ func (*NemoChonkRenderer) RenderSegments(messages []api.Message, tools []api.Too
 				}
 				return len(callIDs)
 			}
-			results := slices.Clone(turn)
-			slices.SortStableFunc(results, func(x, y api.Message) int { return rank(x) - rank(y) })
-			for _, m := range results {
+			results := make([]int, len(turn))
+			for k := range results {
+				results[k] = k
+			}
+			slices.SortStableFunc(results, func(x, y int) int { return rank(turn[x]) - rank(turn[y]) })
+			for _, k := range results {
 				b.control("[TOOL_RESULTS]")
-				b.content(m.Content)
+				writeNemoChonkContent(&b, turn[k], firstImage[i+k], false)
 				b.control("[/TOOL_RESULTS]")
 			}
 			callIDs = nil
@@ -189,6 +195,47 @@ func (*NemoChonkRenderer) RenderSegments(messages []api.Message, tools []api.Too
 		i = j
 	}
 	return b.Segments(), nil
+}
+
+// writeNemoChonkContent writes a message's text and image tags. An image goes
+// where the text has its [img-N] or an [img], or else before the text. Text
+// that directly follows the turn's earlier text starts a new paragraph.
+func writeNemoChonkContent(b *segmentBuilder, m api.Message, firstImage int, text bool) bool {
+	content := m.Content
+	tags := make(map[string]bool, len(m.Images))
+	for i := range m.Images {
+		tag := fmt.Sprintf("[img-%d]", firstImage+i)
+		tags[tag] = true
+		if strings.Contains(content, tag) {
+			continue
+		}
+		if before, after, ok := strings.Cut(content, "[img]"); ok {
+			content = before + tag + after
+			continue
+		}
+		b.control(tag)
+		text = false
+	}
+	write := func(s string) {
+		if s == "" {
+			return
+		}
+		if text {
+			b.content("\n\n")
+		}
+		b.content(s)
+		text = true
+	}
+	start := 0
+	for _, span := range indexedImageTag.FindAllStringIndex(content, -1) {
+		if tag := content[span[0]:span[1]]; tags[tag] {
+			write(content[start:span[0]])
+			b.control(tag)
+			start, text = span[1], false
+		}
+	}
+	write(content[start:])
+	return text
 }
 
 // nemoChonkTools encodes the tool list as mistral_common does: the tool type

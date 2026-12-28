@@ -231,8 +231,43 @@ func TestNemoChonkRendererEffort(t *testing.T) {
 			t.Errorf("effort %v rendered", bad)
 		}
 	}
-	if _, err := r.Render([]api.Message{{Role: "user", Content: "Hi", Images: []api.ImageData{{1}}}}, nil, nil); err == nil {
-		t.Error("image rendered")
+}
+
+func TestNemoChonkRendererImages(t *testing.T) {
+	image := func(n int) []api.ImageData { return make([]api.ImageData, n) }
+	call := nemoChonkCall("screenshot")
+	call.ID = "a"
+	messages := []api.Message{
+		{Role: "user", Content: "Compare [img-0]", Images: image(2)},
+		{Role: "user", Content: "these"},
+		{Role: "user", Content: "[img] then [img-9]", Images: image(1)},
+		{Role: "assistant", ToolCalls: []api.ToolCall{call}},
+		{Role: "tool", Images: image(1), ToolCallID: "a"},
+	}
+	got, err := (&NemoChonkRenderer{}).RenderSegments(messages, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Segment{
+		{Text: `<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST][img-1]`},
+		{Text: "Compare ", Content: true},
+		{Text: "[img-0]"},
+		{Text: "these", Content: true},
+		{Text: "[img-2]"},
+		{Text: " then [img-9]", Content: true},
+		{Text: "[/INST][TOOL_CALLS]"},
+		{Text: "screenshot", Content: true},
+		{Text: "[ARGS]"},
+		{Text: "{}", Content: true},
+		{Text: "</s>[TOOL_RESULTS][img-3][/TOOL_RESULTS]"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("segments:\n%+v\nwant\n%+v", got, want)
+	}
+	for _, role := range []string{"system", "assistant"} {
+		if _, err := (&NemoChonkRenderer{}).Render([]api.Message{{Role: role, Images: image(1)}}, nil, nil); err == nil {
+			t.Errorf("%s image rendered", role)
+		}
 	}
 }
 
