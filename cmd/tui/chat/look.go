@@ -563,9 +563,9 @@ func (m *chatModel) footer(width int) string {
 		icon, style := "⏸", gray
 		switch word {
 		case "auto":
-			icon = "▸"
+			icon = "▶"
 		case "full":
-			icon, style = "▸▸", bad
+			icon, style = "▶▶", bad
 		}
 		mode = style.Render(icon + " " + word)
 	}

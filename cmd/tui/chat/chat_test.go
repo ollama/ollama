@@ -909,11 +909,11 @@ func TestFooter(t *testing.T) {
 		left, right string
 	}{
 		{SessionState{Model: "qwen4"}, agent.ApprovalModeReview, 0, "", "", "⏸ ask   qwen4"},
-		{SessionState{Model: "kimi:cloud", DefaultEffort: "max", Reviewer: "r"}, agent.ApprovalModeAuto, 0, "", "", "▸ auto   kimi cloud max"},
-		{SessionState{Model: "kimi:cloud", DefaultEffort: "max", ThinkingEffort: "low", Reviewer: "r"}, agent.ApprovalModeAuto, 0, "Stopping…", "Stopping…", "▸ auto   kimi cloud low"},
-		{SessionState{Model: "qwen4", ReviewerPending: true}, agent.ApprovalModeAuto, 0, "", "", "▸ auto   qwen4"},
+		{SessionState{Model: "kimi:cloud", DefaultEffort: "max", Reviewer: "r"}, agent.ApprovalModeAuto, 0, "", "", "▶ auto   kimi cloud max"},
+		{SessionState{Model: "kimi:cloud", DefaultEffort: "max", ThinkingEffort: "low", Reviewer: "r"}, agent.ApprovalModeAuto, 0, "Stopping…", "Stopping…", "▶ auto   kimi cloud low"},
+		{SessionState{Model: "qwen4", ReviewerPending: true}, agent.ApprovalModeAuto, 0, "", "", "▶ auto   qwen4"},
 		{SessionState{Model: "qwen4"}, agent.ApprovalModeAuto, 0, "", "", "⏸ ask   qwen4"},
-		{SessionState{Model: "qwen4", Context: 1000}, agent.ApprovalModeFull, 750, "", "", "▸▸ full   qwen4  75%"},
+		{SessionState{Model: "qwen4", Context: 1000}, agent.ApprovalModeFull, 750, "", "", "▶▶ full   qwen4  75%"},
 		{SessionState{Model: "qwen4", Context: 1000}, agent.ApprovalModeReview, 0, "", "", "⏸ ask   qwen4   0%"},
 		{SessionState{Model: "qwen4", Context: 1000}, agent.ApprovalModeReview, 4000, "", "", "⏸ ask   qwen4 100%"},
 		{SessionState{Model: strings.Repeat("q", 60), Context: 1000}, agent.ApprovalModeReview, 0, "", "", "⏸ ask   " + strings.Repeat("q", 44) + "…   0%"},
