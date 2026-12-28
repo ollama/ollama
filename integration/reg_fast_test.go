@@ -33,6 +33,13 @@ func init() {
 		integrationTestCase("embed-api-truncate", "all-minilm", runAllMiniLMEmbedTruncate),
 		integrationTestCase("context-long-input", smol, runLongInputContext),
 		integrationTestCase("context-exhaustion", smol, runContextExhaustion),
+		integrationModelTestCase("auto-context", smol, runAutoContext),
+		integrationModelTestCase("auto-context-tools", defaultTestModel("llama3.2"), runAutoContextTools),
+		integrationModelTestCase("auto-context-sharing", smol, runAutoContextSharing),
+		integrationTestCase("auto-context-embed", "", runAutoContextEmbed),
+		integrationTestCase("auto-context-busy", "", runAutoContextBusy),
+		integrationModelTestCase("auto-context-cancel", smol, runAutoContextCancel),
+		integrationModelTestCase("explicit-context", smol, runExplicitContext),
 		integrationTestCase("generate-history", smol, runGenerateWithHistory),
 		integrationModelTestCase("concurrent-chat", smol, runConcurrentChat),
 	)
