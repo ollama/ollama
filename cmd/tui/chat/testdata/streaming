@@ -35,7 +35,7 @@ idle_allocation_started, finish_idle_allocation = threading.Event(), threading.E
 reload_started, finish_reload = threading.Event(), threading.Event()
 finish_hello, finish_copy = threading.Event(), threading.Event()
 finish_verify, cancel_verify = threading.Event(), threading.Event()
-FOOTER = re.compile(r"  .*?(?:⏸ (?=ask)|▸ (?=auto)|▸▸ (?=full))(ask|auto|full)(?:   \S.*)?$")
+FOOTER = re.compile(r"  .*?(?:⏸ (?=ask)|▶ (?=auto)|▶▶ (?=full))(ask|auto|full)(?:   \S.*)?$")
 COPY_PROSE = "The agent uses its current working directory for files and project-level skill discovery."
 COPY_CODE = 'func example() {\n    println("a long line of code that extends well past the right edge of the terminal")\n}'
 COPY_COMMAND = "go test -count=1 -run TestTaskToolsAndWorkspacePromptAreOptIn -v ./cmd"
@@ -1169,7 +1169,7 @@ def run(server, root, binary, screens, compaction_only):
             tm("set-option", "-s", "extended-keys", "on")
         tm("new-window", "-c", str(project), shlex.join([*agent_run, MODEL, "--yolo"]))
         screen("59-full", "Send a message", mode="full")
-        assert "\x1b[31m▸▸ full" in (screens / "59-full.ansi").read_text(), "full access should stand out"
+        assert "\x1b[31m▶▶ full" in (screens / "59-full.ansi").read_text(), "full access should stand out"
         tm("send-keys", "-l", "First line")
         if extended_keys:
             tm("send-keys", "S-Enter")
