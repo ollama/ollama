@@ -1678,6 +1678,9 @@ components:
         context_length:
           type: integer
           description: Context length for the running model
+        runner:
+          type: string
+          description: Runner reported for the loaded model, when available (for example, mlx)
     PsResponse:
       type: object
       properties:
