@@ -33,6 +33,7 @@ void StartUI(const char *path);
 void ShowUI();
 bool IsOnboardingActive(void);
 void StopUI();
+void WindowClosed(void);
 void StartUpdate();
 void darwinStartHiddenTasks();
 void launchApp(const char *appPath);

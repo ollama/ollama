@@ -158,6 +158,11 @@ func openAppsUI() {
 	C.uiRequest(p)
 }
 
+//export WindowClosed
+func WindowClosed() {
+	wv.windowClosed()
+}
+
 //export StopUI
 func StopUI() {
 	wv.Terminate()

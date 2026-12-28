@@ -827,12 +827,14 @@ didCompleteWithError:(NSError *)error {
 }
 
 - (IBAction)terminate:(id)sender {
+    WindowClosed();
     [NSApp hide:nil];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 }
 
 - (BOOL)windowShouldClose:(id)sender {
-    // Keep the webview alive without restoring the window on app activation.
+    // The WebView survives a close, but folder access belongs to the window session.
+    WindowClosed();
     [sender orderOut:nil];
     return NO;
 }
