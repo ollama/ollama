@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/tokenizer"
 )
 
@@ -218,6 +219,71 @@ func TestNemoChonkRendererResultsWithoutIDs(t *testing.T) {
 	}
 	if want := "[TOOL_RESULTS]Sun[/TOOL_RESULTS][TOOL_RESULTS]Rain[/TOOL_RESULTS]"; !strings.HasSuffix(got, want) {
 		t.Errorf("Render = %q, want suffix %q", got, want)
+	}
+}
+
+func TestNemoChonkRendererMultipartToolResults(t *testing.T) {
+	// OpenAI splits each result into messages. The images retain their
+	// input indices even when the renderer restores the call order.
+	var req openai.ChatCompletionRequest
+	if err := json.Unmarshal([]byte(`{
+		"model":"mistral-5-nano",
+		"messages":[
+			{"role":"user","content":"Compare"},
+			{"role":"assistant","tool_calls":[
+				{"id":"a","type":"function","function":{"name":"screenshot","arguments":"{}"}},
+				{"id":"b","type":"function","function":{"name":"lookup","arguments":"{}"}}
+			]},
+			{"role":"tool","tool_call_id":"b","content":[
+				{"type":"text","text":"B"},
+				{"type":"image_url","image_url":{"url":"data:image/png;base64,Yg=="}}
+			]},
+			{"role":"tool","tool_call_id":"a","content":[
+				{"type":"text","text":"A"},
+				{"type":"text","text":" before "},
+				{"type":"image_url","image_url":{"url":"data:image/png;base64,YQ=="}},
+				{"type":"text","text":" after"}
+			]}
+		]
+	}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := openai.FromChatRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := (&NemoChonkRenderer{}).Render(chat.Messages, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "[TOOL_RESULTS]A before [img-1] after[/TOOL_RESULTS][TOOL_RESULTS][img-0]B[/TOOL_RESULTS]"
+	if !strings.HasSuffix(got, want) {
+		t.Errorf("Render = %q, want suffix %q", got, want)
+	}
+}
+
+func TestNemoChonkRendererImageOrder(t *testing.T) {
+	text := api.Message{Role: "user", Content: "Describe"}
+	image := api.Message{Role: "user", Images: []api.ImageData{{1}}}
+	for _, tc := range []struct {
+		name  string
+		parts []api.Message
+		want  string
+	}{
+		{"trailing image", []api.Message{text, image}, "[img-0]Describe"},
+		{"leading image", []api.Message{image, text}, "[img-0]Describe"},
+		{"interleaved", []api.Message{text, image, text}, "Describe[img-0]Describe"},
+		{"two images", []api.Message{text, image, image}, "Describe[img-0][img-1]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := (&NemoChonkRenderer{}).Render(tc.parts, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "[INST]" + tc.want + "[/INST]"; !strings.HasSuffix(got, want) {
+				t.Errorf("Render = %q, want suffix %q", got, want)
+			}
+		})
 	}
 }
 

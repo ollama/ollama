@@ -108,10 +108,7 @@ func (*NemoChonkRenderer) RenderSegments(messages []api.Message, tools []api.Too
 		case "user":
 			writeHeader(&b)
 			b.control("[INST]")
-			text := false
-			for k, m := range turn {
-				text = writeNemoChonkContent(&b, m, firstImage[i+k], text)
-			}
+			writeNemoChonkContent(&b, turn, firstImage[i])
 			b.control("[/INST]")
 		case "assistant":
 			var out segmentBuilder
@@ -172,20 +169,31 @@ func (*NemoChonkRenderer) RenderSegments(messages []api.Message, tools []api.Too
 					order[id] = k
 				}
 			}
-			rank := func(m api.Message) int {
-				if k, ok := order[m.ToolCallID]; ok && m.ToolCallID != "" {
-					return k
+			// The OpenAI adapter splits multipart results into consecutive
+			// messages with the same call ID. Keep each result together.
+			type result struct {
+				parts      []api.Message
+				firstImage int
+				rank       int
+			}
+			var results []result
+			for start := 0; start < len(turn); {
+				id := turn[start].ToolCallID
+				end := start + 1
+				for id != "" && end < len(turn) && turn[end].ToolCallID == id {
+					end++
 				}
-				return len(callIDs)
+				rank, ok := order[id]
+				if !ok {
+					rank = len(callIDs)
+				}
+				results = append(results, result{turn[start:end], firstImage[i+start], rank})
+				start = end
 			}
-			results := make([]int, len(turn))
-			for k := range results {
-				results[k] = k
-			}
-			slices.SortStableFunc(results, func(x, y int) int { return rank(turn[x]) - rank(turn[y]) })
-			for _, k := range results {
+			slices.SortStableFunc(results, func(x, y result) int { return x.rank - y.rank })
+			for _, r := range results {
 				b.control("[TOOL_RESULTS]")
-				writeNemoChonkContent(&b, turn[k], firstImage[i+k], false)
+				writeNemoChonkContent(&b, r.parts, r.firstImage)
 				b.control("[/TOOL_RESULTS]")
 			}
 			callIDs = nil
@@ -197,10 +205,26 @@ func (*NemoChonkRenderer) RenderSegments(messages []api.Message, tools []api.Too
 	return b.Segments(), nil
 }
 
-// writeNemoChonkContent writes a message's text and image tags. An image goes
+// v15 puts a single trailing image chunk before the text in a user turn
+// or tool result. Leave interleaved images and explicit inline tags in place.
+func writeNemoChonkContent(b *segmentBuilder, parts []api.Message, firstImage int) {
+	last := parts[len(parts)-1]
+	if len(parts) > 1 && len(last.Images) == 1 && last.Content == "" &&
+		!slices.ContainsFunc(parts[:len(parts)-1], func(m api.Message) bool { return len(m.Images) > 0 }) {
+		b.control(fmt.Sprintf("[img-%d]", firstImage))
+		parts = parts[:len(parts)-1]
+	}
+	text := false
+	for _, m := range parts {
+		text = writeNemoChonkMessage(b, m, firstImage, text && m.Role == "user")
+		firstImage += len(m.Images)
+	}
+}
+
+// writeNemoChonkMessage writes a message's text and image tags. An image goes
 // where the text has its [img-N] or an [img], or else before the text. Text
-// that directly follows the turn's earlier text starts a new paragraph.
-func writeNemoChonkContent(b *segmentBuilder, m api.Message, firstImage int, text bool) bool {
+// that directly follows an earlier user message starts a new paragraph.
+func writeNemoChonkMessage(b *segmentBuilder, m api.Message, firstImage int, text bool) bool {
 	content := m.Content
 	tags := make(map[string]bool, len(m.Images))
 	for i := range m.Images {
