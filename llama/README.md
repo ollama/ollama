@@ -51,6 +51,8 @@ For build prerequisites, platform notes, and backend selection, see the
   memory/offload log lines, `system_info:`, flash-attention logging,
   `--main-gpu`, split-mode behavior, and scheduler-sensitive flags consumed by
   `llm/llama_server.go` or `server/sched.go`.
+- What `--fit` counts (`common/fit.cpp`). See
+  [Fitting the context to memory](#fitting-the-context-to-memory).
 - Streaming: any new SSE frame shape, heartbeat, keepalive ping, completion
   marker, or response cadence on paths Ollama parses directly.
 - Model and conversion surfaces: new architectures, tensor names, GGUF
@@ -96,3 +98,69 @@ being validated. Use them to exercise real Ollama requests and inspect logs for
 device discovery, offload, memory accounting, flash attention, and
 request/response behavior. macOS, Windows, and Linux behavior must be validated
 on those platforms.
+
+## Fitting the context to memory
+
+Unless a context length is set, llama-server picks it. With `--fit` it loads the
+largest context that fits in free GPU memory, and moves layers to the CPU only
+if the smallest one doesn't fit. Ollama passes:
+
+- `--fit-ctx`: the smallest context to accept, 4096, or 16384 when a request has
+  tools. A context length set by the user is passed as `-c` instead, which fit
+  doesn't change.
+- `-ub 1024`: how many tokens of a prompt to read at once, unless `num_batch` or
+  `LLAMA_ARG_UBATCH` is set. Newer GPUs read prompts up to 30% faster than with
+  llama-server's default of 512, and fit counts the extra memory. Embedding and
+  decision models have their own sizes.
+- `LLAMA_ARG_FIT_TARGET` (`--fit-target`): how much memory to leave free on each
+  GPU. The default is 1024 MiB. Ollama adds `OLLAMA_GPU_OVERHEAD` and what fit
+  doesn't count:
+
+| Fit doesn't count | Ollama adds |
+| --- | --- |
+| Other loaded models, on Macs, Windows and WSL | what they use |
+| Other apps, on Windows GPUs that share RAM | the RAM in use |
+| A container's memory limit, on Linux GPUs that share RAM | the free memory it can't use |
+| What else llama-server keeps in RAM | see below |
+
+Setting `LLAMA_ARG_FIT_TARGET` for `ollama serve` replaces all of this. With
+`LLAMA_ARG_FIT=off`, nothing measures what fits, so models get the smallest context.
+
+llama-server counts draft models and the image or audio projector itself. It adds
+the projector to the target of the device with the same position in the list of all
+devices, so the GPUs have to come before the CPU in that list. That's why Ollama
+starts llama-server in the folder of the GPU library, instead of passing the
+library in `GGML_BACKEND_PATH`, which is loaded last.
+
+Fit [assumes system memory is unlimited](https://github.com/ggml-org/llama.cpp/blob/b13665/common/fit.h#L29).
+That's fine while the context is in GPU memory. Without a GPU, or on Linux GPUs
+that share RAM such as DGX Spark and Jetson, running out can hang the whole
+machine ([#19927](https://github.com/ollama/ollama/issues/19927)). There, Ollama
+makes room for:
+
+- **Past prompts** (`--cache-ram`), so that going back to an earlier conversation
+  doesn't read it again. The limit is llama-server's own 8 GiB, or an eighth of the
+  RAM on machines with less than 64 GiB. Other GPUs have the same limit, but don't
+  need room for it. Conversations larger than the limit aren't kept, so a lower one
+  costs time: with 3 GiB instead of 8, going back to a chat of 25,000 tokens took 72
+  seconds instead of 2 on a Jetson with 64 GB.
+- **CPU buffers and CUDA's own memory**, on GPUs that share RAM: a twentieth of the
+  RAM. They took up to 7 GB more than fit left for them on a DGX Spark.
+- **Rearranged weights**, without a GPU. The model and its context can use half of
+  the RAM, but fit doesn't count the weights it rearranges for the CPU
+  (`CPU_REPACK`), about two thirds of a Q4_K_M model. Ollama adds the size of the
+  whole model, so the context is a little smaller than it could be.
+
+Macs and Windows kept enough free in testing.
+[llama.cpp#34080](https://github.com/ggml-org/llama.cpp/pull/34080) would count
+the CPU buffers but not CUDA's memory. If it lands, measure again on a DGX Spark
+and lower the reserve.
+
+These numbers only save a failed load. If a model still runs out of memory, the
+scheduler unloads another model. With nothing left to unload, it has fit measure again
+and leave twice as much memory free: 2 GiB, then 4 GiB, and so on.
+
+The log line `cannot meet free memory target` tells Ollama that the full context
+doesn't fit. CI checks that it's still in `common/fit.cpp`. The context comes from
+`/props`, which gives it for one request. The logs give the total for all parallel
+requests.

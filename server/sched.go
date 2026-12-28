@@ -62,6 +62,7 @@ type LlmRequest struct {
 	shift *bool
 }
 
+// Scheduler loads and unloads models. See scheduler.md for how it decides.
 type Scheduler struct {
 	pendingReqCh  chan *LlmRequest
 	finishedReqCh chan *LlmRequest
