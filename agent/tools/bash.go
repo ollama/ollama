@@ -401,9 +401,12 @@ func (b *boundedOutput) Len() int {
 }
 
 func (b *boundedOutput) String(label string) string {
+	if b.omitted == 0 {
+		return validText(b.buf)
+	}
 	head := b.buf
 	var tail []byte
-	if b.omitted > 0 && len(head) >= 4 {
+	if len(head) >= 4 {
 		head = head[:len(head)-len(head)/4]
 		ring := b.buf[len(head):]
 		start := b.omitted % len(ring)
@@ -412,26 +415,26 @@ func (b *boundedOutput) String(label string) string {
 		for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
 			tail = tail[1:]
 		}
-		tail = tail[:utf8SafePrefixLen(tail)]
 	}
-	head = head[:utf8SafePrefixLen(head)]
+	head = trimPartialRune(head)
 	omitted := b.Len() - len(head) - len(tail)
-	if omitted == 0 {
-		return string(head)
-	}
-	return string(head) + agent.TruncMarker(label, len(head), len(tail), omitted, len(tail) > 0, "") + string(tail)
+	return validText(head) + agent.TruncMarker(label, len(head), len(tail), omitted, len(tail) > 0, "") + validText(tail)
 }
 
-func utf8SafePrefixLen(p []byte) int {
-	if len(p) == 0 {
-		return 0
-	}
-	for i := 0; i < len(p); {
-		r, size := utf8.DecodeRune(p[i:])
-		if r == utf8.RuneError && size == 1 {
-			return i
+// validText keeps the output around bytes that are not UTF-8.
+func validText(p []byte) string {
+	return strings.ToValidUTF8(string(p), string(utf8.RuneError))
+}
+
+// trimPartialRune drops a rune cut off at the end of p.
+func trimPartialRune(p []byte) []byte {
+	for i := len(p) - 1; i >= max(0, len(p)-utf8.UTFMax); i-- {
+		if utf8.RuneStart(p[i]) {
+			if !utf8.FullRune(p[i:]) {
+				return p[:i]
+			}
+			break
 		}
-		i += size
 	}
-	return len(p)
+	return p
 }
