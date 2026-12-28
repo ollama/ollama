@@ -22,3 +22,24 @@ export function preventPageSelectAll(event: KeyboardEvent) {
     event.preventDefault();
   }
 }
+
+// A restored textarea initially has its caret at zero. Page-level typing and
+// paste resume at the end, while editing inside the field keeps the selection.
+export function focusComposerFromPage(
+  field: HTMLTextAreaElement | null,
+  source: HTMLElement,
+) {
+  if (
+    !field ||
+    field.disabled ||
+    field.readOnly ||
+    field === field.ownerDocument.activeElement ||
+    source.isContentEditable ||
+    source.closest(
+      'input, textarea, select, [role="combobox"], [role="dialog"], [role="menu"], [role="textbox"]',
+    )
+  )
+    return;
+  field.focus({ preventScroll: true });
+  field.setSelectionRange(field.value.length, field.value.length);
+}
