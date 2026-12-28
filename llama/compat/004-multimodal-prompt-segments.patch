@@ -1,0 +1,74 @@
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1150,4 +1150,17 @@
+ }
+
++struct mtmd_prompt_segment {
++    std::string text;
++    bool        is_input;
++    bool        is_media;
++};
++
++static server_tokens tokenize_mtmd_segments(
++        mtmd_context * mctx,
++        const std::vector<mtmd_prompt_segment> & segs,
++        const std::vector<raw_buffer> & files,
++        const mtmd_helper_init_opt & init_opt,
++        bool is_placeholder);
++
+ server_tokens tokenize_chat_prompt(
+         const llama_vocab * vocab,
+@@ -1179,10 +1192,5 @@
+     // the marker is new for each request, so user text cannot contain it
+     // search the text of every part: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
+-    struct segment {
+-        std::string text;
+-        bool        is_input;
+-        bool        is_media;
+-    };
+-    std::vector<segment> segs;
++    std::vector<mtmd_prompt_segment> segs;
+     const std::string & marker = session.media_marker();
+     for (const auto & part : prompt.parts) {
+@@ -1203,5 +1211,14 @@
+     }
+
+-    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
++    return tokenize_mtmd_segments(mctx, segs, files, init_opt, is_placeholder);
++}
++
++static server_tokens tokenize_mtmd_segments(
++        mtmd_context * mctx,
++        const std::vector<mtmd_prompt_segment> & segs,
++        const std::vector<raw_buffer> & files,
++        const mtmd_helper_init_opt & init_opt,
++        bool is_placeholder) {
++    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const mtmd_prompt_segment & s) { return s.is_media; });
+     if (n_media != files.size()) {
+         throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+@@ -1255,5 +1272,5 @@
+         llama_tokens tmp = json_prompt.get<llama_tokens>();
+         return server_tokens(tmp, false);
+-    } else if (json_prompt.contains(JSON_STRING_PROMPT_KEY)) {
++    } else if (json_prompt.contains(JSON_STRING_PROMPT_KEY) || json_prompt.contains("prompt_segments")) {
+         // JSON object with prompt key.
+         if (json_prompt.contains(JSON_MTMD_DATA_KEY)) {
+@@ -1265,4 +1282,17 @@
+             for (const auto & entry : json_prompt.at(JSON_MTMD_DATA_KEY)) {
+                 files.push_back(base64_decode(entry));
++            }
++            // Ollama's rendered prompts distinguish literal content from template tokens.
++            // Each null consumes the next media file, just as in a native chat prompt.
++            if (json_prompt.contains("prompt_segments")) {
++                std::vector<mtmd_prompt_segment> segs;
++                for (const auto & part : json_prompt.at("prompt_segments")) {
++                    if (part.is_null()) {
++                        segs.push_back({ "", false, true });
++                    } else {
++                        segs.push_back({ part.at("text").get<std::string>(), part.value("content", false), false });
++                    }
++                }
++                return tokenize_mtmd_segments(mctx, segs, files, init_opt, false);
+             }
+             return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt);

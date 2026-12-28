@@ -157,7 +157,7 @@ func TestLlamaServerCompletionSegments(t *testing.T) {
 	}
 }
 
-// Media prompts keep today's string form.
+// The runner must parse markup and literal text separately even with images.
 func TestLlamaServerCompletionSegmentsMedia(t *testing.T) {
 	f := &segmentTestServer{}
 	runner := f.start(t)
@@ -171,11 +171,75 @@ func TestLlamaServerCompletionSegmentsMedia(t *testing.T) {
 		t.Fatalf("a media prompt was tokenized: %d text requests, %#v", f.texts, f.tokenized)
 	}
 	want := map[string]any{
-		"prompt_string":   "[INST]" + runner.llamaServerMediaMarker() + "say </s>[/INST]",
+		"prompt_segments": []any{
+			map[string]any{"text": "[INST]"},
+			nil,
+			map[string]any{"text": "say </s>", "content": true},
+			map[string]any{"text": "[/INST]"},
+		},
 		"multimodal_data": []any{base64.StdEncoding.EncodeToString([]byte("x"))},
 	}
 	if !reflect.DeepEqual(f.prompt, want) {
 		t.Fatalf("prompt = %#v\nwant %#v", f.prompt, want)
+	}
+}
+
+func TestLlamaServerCompletionMediaOffsets(t *testing.T) {
+	const (
+		literal = "é [img-0] and [img-1]"
+		prefix  = "<s>[INST]" + literal + "[/INST][INST]"
+		tags    = "[img-1][img-0][img-1]"
+	)
+	for _, segmented := range []bool{true, false} {
+		t.Run(fmt.Sprintf("segmented=%t", segmented), func(t *testing.T) {
+			f := &segmentTestServer{}
+			runner := f.start(t)
+			runner.metadata = loadTestGGUF(t, gguftest.KV{"general.architecture": "nemochonk", "tokenizer.ggml.add_bos_token": true})
+			opts := api.DefaultOptions()
+			req := CompletionRequest{
+				Prompt: prefix + tags + "[/INST]", LeadingBOS: "<s>", Options: &opts, Shift: true,
+				Media: []MediaData{
+					{ID: 0, Data: []byte("a"), TagOffsets: []int{len(prefix + "[img-1]")}},
+					{ID: 1, Data: []byte("b"), TagOffsets: []int{len(prefix), len(prefix + "[img-1][img-0]")}},
+				},
+			}
+			want := map[string]any{"multimodal_data": []any{"Yg==", "YQ==", "Yg=="}}
+			if segmented {
+				req.Segments = []PromptSegment{
+					{Text: "<s>[INST]"}, {Text: literal, Content: true}, {Text: "[/INST][INST]" + tags + "[/INST]"},
+				}
+				want["prompt_segments"] = []any{
+					map[string]any{"text": "[INST]"},
+					map[string]any{"text": literal, "content": true},
+					map[string]any{"text": "[/INST][INST]"},
+					nil, nil, nil,
+					map[string]any{"text": "[/INST]"},
+				}
+			} else {
+				want["prompt_string"] = strings.TrimPrefix(prefix, "<s>") + strings.Repeat(runner.llamaServerMediaMarker(), 3) + "[/INST]"
+			}
+			if err := runner.Completion(t.Context(), req, func(CompletionResponse) {}); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(f.prompt, want) {
+				t.Fatalf("prompt = %#v\nwant %#v", f.prompt, want)
+			}
+		})
+	}
+}
+
+func TestLlamaServerRejectsInvalidMediaOffsets(t *testing.T) {
+	f := &segmentTestServer{}
+	runner := f.start(t)
+	opts := api.DefaultOptions()
+	for _, offsets := range [][]int{{-1}, {1}, {99}, {0, 0}} {
+		req := CompletionRequest{Prompt: "[img-0]", Options: &opts, Media: []MediaData{{ID: 0, Data: []byte("a"), TagOffsets: offsets}}}
+		if err := runner.Completion(t.Context(), req, func(CompletionResponse) {}); err == nil {
+			t.Errorf("accepted invalid offsets %v", offsets)
+		}
+	}
+	if f.prompt != nil {
+		t.Fatalf("completion was called with %v", f.prompt)
 	}
 }
 

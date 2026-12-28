@@ -17,6 +17,7 @@ package llm
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"container/list"
 	"context"
 	crand "crypto/rand"
@@ -1720,8 +1721,16 @@ func leadingSpecialTokenCandidate(tag string) string {
 // llamaServerMultimodalPrompt is used when images are present.
 // llama-server's /completion endpoint accepts this as the "prompt" field.
 type llamaServerMultimodalPrompt struct {
-	PromptString   string   `json:"prompt_string"`
-	MultimodalData []string `json:"multimodal_data"`
+	PromptString   string                      `json:"prompt_string,omitempty"`
+	PromptSegments []*llamaServerPromptSegment `json:"prompt_segments,omitempty"`
+	MultimodalData []string                    `json:"multimodal_data"`
+}
+
+// A nil segment consumes the next entry in multimodal_data. Only markup
+// segments are allowed to contain special tokens.
+type llamaServerPromptSegment struct {
+	Text    string `json:"text"`
+	Content bool   `json:"content,omitempty"`
 }
 
 // llamaServerCompletionResponse is the response format from llama-server's /completion endpoint.
@@ -1888,33 +1897,14 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		lsReq.Grammar = thinkingGrammar(req.ThinkingClose, lsReq.Grammar)
 	}
 
-	// Convert media: replace Ollama's stable [img-N] markers with the per-process
-	// llama-server media marker and package the matching payloads as base64.
 	if len(req.Media) > 0 {
 		promptStr, ok := lsReq.Prompt.(string)
 		if !ok {
 			return api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "model does not support media in tokenized prompts"}
 		}
-		// llama-server matches them by order, but a renderer can move messages.
-		at := make(map[int]int)
-		for _, media := range req.Media {
-			at[media.ID] = strings.Index(promptStr, fmt.Sprintf("[img-%d]", media.ID))
-		}
-		ordered := slices.Clone(req.Media)
-		slices.SortStableFunc(ordered, func(a, b MediaData) int { return at[a.ID] - at[b.ID] })
-		var mediaData []string
-		for _, media := range ordered {
-			marker := fmt.Sprintf("[img-%d]", media.ID)
-			promptStr = strings.Replace(promptStr, marker, s.llamaServerMediaMarker(), 1)
-			data, err := llamaServerMediaBytes(media.Data)
-			if err != nil {
-				return err
-			}
-			mediaData = append(mediaData, base64.StdEncoding.EncodeToString(data))
-		}
-		lsReq.Prompt = llamaServerMultimodalPrompt{
-			PromptString:   promptStr,
-			MultimodalData: mediaData,
+		lsReq.Prompt, err = s.multimodalPrompt(req, len(req.Prompt)-len(promptStr))
+		if err != nil {
+			return err
 		}
 	}
 
@@ -2617,6 +2607,85 @@ func llamaServerChatMediaPart(media MediaData) (map[string]any, error) {
 			"url": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
 		},
 	}, nil
+}
+
+// multimodalPrompt sends attachments in render order. TagOffsets are byte
+// positions in the original prompt, before completionPrompt removes the BOS.
+func (s *llamaServerRunner) multimodalPrompt(req CompletionRequest, skip int) (llamaServerMultimodalPrompt, error) {
+	var out llamaServerMultimodalPrompt
+	type reference struct {
+		at        int
+		tag, data string
+	}
+	var refs []reference
+	positioned := slices.ContainsFunc(req.Media, func(m MediaData) bool { return len(m.TagOffsets) > 0 })
+	for _, m := range req.Media {
+		tag := fmt.Sprintf("[img-%d]", m.ID)
+		offsets := m.TagOffsets
+		if !positioned {
+			// Legacy templates use the first occurrence of each tag.
+			offsets = []int{strings.Index(req.Prompt, tag)}
+		}
+		data, err := llamaServerMediaBytes(m.Data)
+		if err != nil {
+			return out, err
+		}
+		encoded := base64.StdEncoding.EncodeToString(data)
+		for _, at := range offsets {
+			refs = append(refs, reference{at, tag, encoded})
+		}
+	}
+	slices.SortFunc(refs, func(a, b reference) int { return cmp.Compare(a.at, b.at) })
+
+	// Plain templates use llama-server's marker. Segmented prompts keep
+	// content separate so the server can disable special tokens there.
+	var flat strings.Builder
+	segments := req.Segments
+	if len(segments) == 0 {
+		segments = []PromptSegment{{Text: req.Prompt}}
+	}
+	write := func(text string, content bool) {
+		if text == "" {
+			return
+		}
+		if len(req.Segments) == 0 {
+			flat.WriteString(text)
+		} else {
+			out.PromptSegments = append(out.PromptSegments, &llamaServerPromptSegment{Text: text, Content: content})
+		}
+	}
+	start, end := skip, 0
+	for _, seg := range segments {
+		if !strings.HasPrefix(req.Prompt[end:], seg.Text) {
+			return out, errors.New("media prompt segments do not match the prompt")
+		}
+		end += len(seg.Text)
+		if end <= start {
+			continue
+		}
+		for len(refs) > 0 && refs[0].at < end {
+			r := refs[0]
+			if r.at < start || seg.Content || seg.Tokens != nil || !strings.HasPrefix(req.Prompt[r.at:end], r.tag) {
+				return out, fmt.Errorf("invalid prompt offset %d for %s", r.at, r.tag)
+			}
+			write(req.Prompt[start:r.at], false)
+			if len(req.Segments) == 0 {
+				flat.WriteString(s.llamaServerMediaMarker())
+			} else {
+				out.PromptSegments = append(out.PromptSegments, nil)
+			}
+			out.MultimodalData = append(out.MultimodalData, r.data)
+			start = r.at + len(r.tag)
+			refs = refs[1:]
+		}
+		write(req.Prompt[start:end], seg.Content)
+		start = end
+	}
+	if end != len(req.Prompt) || len(refs) > 0 {
+		return out, errors.New("media prompt segments or offsets do not match the prompt")
+	}
+	out.PromptString = flat.String()
+	return out, nil
 }
 
 func llamaServerMediaBytes(data []byte) ([]byte, error) {
