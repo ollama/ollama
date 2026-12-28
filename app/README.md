@@ -14,6 +14,28 @@ go generate ./... &&
 go run ./cmd/app
 ```
 
+### macOS preview
+
+Build the current Mac architecture with the runtime from an installed copy of
+Ollama. From the repository root, with Go, Xcode command line tools and Bun
+available, run
+
+```sh
+(cd app/ui/app && bun install --no-save)
+sh scripts/build_desktop_preview.sh
+```
+
+Open `dist/preview/Ollama.app` in Finder. The build refuses to replace an
+existing app. Pass another output directory for subsequent builds. Set
+`OLLAMA_RUNTIME_APP` if Ollama is installed outside `/Applications`.
+
+The preview uses a separate bundle identifier, skips updates and leaves the
+installed CLI and login item alone. It uses a running Ollama server when one
+is available. A separately started `ollama serve` keeps running after the
+preview closes. The default local chat database and settings are shared.
+For an isolated chat database, launch the executable with
+`OLLAMA_APP_DB_PATH` set to a different file.
+
 ### UI Development
 
 #### Setup

@@ -165,6 +165,9 @@ func StopUI() {
 
 //export StartUpdate
 func StartUpdate() {
+	if localPreview {
+		return
+	}
 	if err := updater.DoUpgrade(true); err != nil {
 		slog.Error("upgrade failed", "error", err)
 		return
@@ -508,6 +511,9 @@ func installSymlink() {
 }
 
 func UpdateAvailable(ver string) error {
+	if localPreview {
+		return nil
+	}
 	slog.Debug("update detected, adjusting menu")
 	// TODO (jmorganca): find a better check for development mode than checking the bundle path
 	if updater.BundlePath != "" {
@@ -531,16 +537,18 @@ func osRun(_ func(), hasCompletedFirstRun, startHidden, showOnboarding bool, _ s
 		}
 	}()
 
-	registerLaunchAgent(hasCompletedFirstRun)
-	if err := reconcileClaudeAppProxy(); err != nil {
-		slog.Warn("failed to start Claude gateway", "error", err)
+	if !localPreview {
+		registerLaunchAgent(hasCompletedFirstRun)
+		if err := reconcileClaudeAppProxy(); err != nil {
+			slog.Warn("failed to start Claude gateway", "error", err)
+		}
 	}
 	defer stopClaudeAppProxy()
 
 	// Run the native macOS app
 	// Note: this will block until the app is closed
 	slog.Debug("starting native darwin event loop")
-	C.run(C._Bool(showOnboarding), C._Bool(startHidden))
+	C.run(C._Bool(showOnboarding), C._Bool(startHidden), C._Bool(localPreview))
 }
 
 func reconcileClaudeAppProxy() error {
@@ -1820,6 +1828,14 @@ func restoreClaudeAppForTermination(ctx context.Context, handoff bool) error {
 	claudeLifecycleMu.Lock()
 	defer claudeLifecycleMu.Unlock()
 
+	if localPreview {
+		claudeProxyMu.Lock()
+		managingGateway := claudeAppProxy != nil
+		claudeProxyMu.Unlock()
+		if !managingGateway {
+			return nil
+		}
+	}
 	if handoff {
 		stopClaudeAppProxy()
 		return nil

@@ -311,7 +311,7 @@ static NSImage *ollamaApplicationIcon(void) {
         } else if (showOnboarding) {
             StartUI("/");
         } else {
-            StartUI("/connect");
+            StartUI("/c/new");
         }
     });
 }
@@ -1214,11 +1214,14 @@ decidePolicyForNavigationAction:(WKNavigationAction *)action
 @end
 
 AppDelegate *appDelegate;
-void run(bool so, bool sh) {
+static BOOL initialPreviewWindow;
+void run(bool so, bool sh, bool preview) {
     // Retain update notifications that arrive while AppKit initializes.
     appDelegate = [[AppDelegate alloc] init];
     [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    initialPreviewWindow = preview && !sh;
+    [NSApp setActivationPolicy:initialPreviewWindow ? NSApplicationActivationPolicyRegular
+                                                   : NSApplicationActivationPolicyAccessory];
     [NSApp setDelegate:appDelegate];
     showOnboarding = so;
     startHidden = sh;
@@ -1723,10 +1726,18 @@ void hideWindow(uintptr_t wndPtr) {
 
 void showWindow(uintptr_t wndPtr) {
     NSWindow *w = (__bridge NSWindow *)wndPtr;
-        
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        // Launch Services activates a regular app opened from Finder. Respect
+        // background launches and focus changes while the webview is loading.
+        if (initialPreviewWindow) {
+            initialPreviewWindow = NO;
+            if (![NSApp isActive]) {
+                [w orderBack:nil];
+                return;
+            }
+        }
         [NSApp unhide:nil];
         [NSApp activateIgnoringOtherApps:YES];
         [w makeKeyAndOrderFront:nil];

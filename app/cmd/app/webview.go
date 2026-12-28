@@ -154,8 +154,9 @@ func (w *Webview) Run(path string) unsafe.Pointer {
 
 		init += fmt.Sprintf(`
 			window.OLLAMA_PLATFORM = %q;
+			window.OLLAMA_PREVIEW = %t;
 			window.OLLAMA_WEBSEARCH = true;
-		`, runtime.GOOS)
+		`, runtime.GOOS, localPreview)
 
 		wv.Init(init)
 

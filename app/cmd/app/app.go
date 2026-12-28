@@ -36,6 +36,9 @@ var (
 	wv           = &Webview{}
 	uiServerPort int
 	appStore     *store.Store
+	// Set with -X main.channel=preview for a side-by-side macOS build.
+	channel      = "release"
+	localPreview = runtime.GOOS == "darwin" && channel == "preview"
 )
 
 var debug = strings.EqualFold(os.Getenv("OLLAMA_DEBUG"), "true") || os.Getenv("OLLAMA_DEBUG") == "1"
@@ -106,6 +109,9 @@ func main() {
 		level = slog.LevelDebug
 	}
 
+	if localPreview {
+		appLogPath = filepath.Join(filepath.Dir(appLogPath), "preview.log")
+	}
 	logrotate.Rotate(appLogPath)
 	if _, err := os.Stat(filepath.Dir(appLogPath)); errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(filepath.Dir(appLogPath), 0o755); err != nil {
@@ -155,7 +161,7 @@ func main() {
 	// Detect if this is a first start after an upgrade, in
 	// which case we need to do some cleanup
 	var skipMove bool
-	if _, err := os.Stat(updater.UpgradeMarkerFile); err == nil {
+	if _, err := os.Stat(updater.UpgradeMarkerFile); !localPreview && err == nil {
 		slog.Debug("first start after upgrade")
 		err = updater.DoPostUpgradeCleanup()
 		if err != nil {
@@ -167,7 +173,7 @@ func main() {
 		startHidden = true
 	}
 
-	if !skipMove && !fastStartup {
+	if !localPreview && !skipMove && !fastStartup {
 		if maybeMoveAndRestart() == MoveCompleted {
 			return
 		}
@@ -175,13 +181,15 @@ func main() {
 
 	// Check if another instance is already running
 	// On Windows, focus the existing instance; on other platforms, kill it
-	if !handleExistingInstance(startHidden) {
+	if !localPreview && !handleExistingInstance(startHidden) {
 		return
 	}
 
 	// on macOS, offer the user to create a symlink
 	// from /usr/local/bin/ollama to the app bundle
-	installSymlink()
+	if !localPreview {
+		installSymlink()
+	}
 
 	var ln net.Listener
 	if devMode {
@@ -202,7 +210,7 @@ func main() {
 	uiServerPort = port
 
 	st := &store.Store{}
-	if devMode {
+	if devMode || localPreview {
 		if dbPath := strings.TrimSpace(os.Getenv("OLLAMA_APP_DB_PATH")); dbPath != "" {
 			st.DBPath = dbPath
 			slog.Debug("using development app database", "path", dbPath)
@@ -249,12 +257,16 @@ func main() {
 	wv.Store = st
 	done := make(chan error, 1)
 	osrv := server.New(st, devMode)
+	osrv.ReuseExisting = localPreview
 	go func() {
 		slog.Info("starting ollama server")
 		done <- osrv.Run(octx)
 	}()
 
-	upd := &updater.Updater{Store: st}
+	var upd *updater.Updater
+	if !localPreview {
+		upd = &updater.Updater{Store: st}
+	}
 
 	uiServer := ui.Server{
 		Token: token,
@@ -292,10 +304,12 @@ func main() {
 		slog.Debug("background desktop server done")
 	}()
 
-	upd.StartBackgroundUpdaterChecker(ctx, UpdateAvailable)
+	if upd != nil {
+		upd.StartBackgroundUpdaterChecker(ctx, UpdateAvailable)
+	}
 
 	// Check for pending updates on startup (show tray notification if update is ready)
-	if updater.IsUpdatePending() {
+	if !localPreview && updater.IsUpdatePending() {
 		// On Windows, the tray is initialized in osRun(). Calling UpdateAvailable
 		// before that would dereference a nil tray callback.
 		// TODO: refactor so the update check runs after platform init on all platforms.
@@ -396,7 +410,7 @@ func startHiddenTasks() {
 	// If an upgrade is ready and we're in hidden mode, perform it at startup.
 	// If we're not in hidden mode, we want to start as fast as possible and not
 	// slow the user down with an upgrade.
-	if updater.IsUpdatePending() {
+	if !localPreview && updater.IsUpdatePending() {
 		if fastStartup {
 			// CLI triggered app startup use-case
 			slog.Info("deferring pending update for fast startup")

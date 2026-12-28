@@ -4,6 +4,9 @@ package server
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +16,40 @@ import (
 
 	"github.com/ollama/ollama/app/store"
 )
+
+func TestReuseExistingServer(t *testing.T) {
+	seen := make(chan struct{}, 1)
+	external := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer external.Close()
+	t.Setenv("OLLAMA_HOST", external.URL)
+	s := &Server{ReuseExisting: true, bin: "should-not-be-started"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.Run(ctx) }()
+	select {
+	case <-seen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server was not probed")
+	}
+	cancel()
+	select {
+	case err := <-stopped:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("unexpected shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("preview was not stopped")
+	}
+	resp, err := http.Get(external.URL)
+	if err != nil {
+		t.Fatalf("external server was stopped: %v", err)
+	}
+	resp.Body.Close()
+}
 
 func TestNew(t *testing.T) {
 	tmpDir := t.TempDir()
