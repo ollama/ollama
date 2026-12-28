@@ -25,3 +25,53 @@ func TestPlanAppliesTheSameEditsWithinLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanKeepsLineEndings(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		content string
+		args    map[string]any
+		want    string
+	}{
+		{
+			name:    "several lines",
+			content: "a\r\nb\r\nc\r\n",
+			args:    map[string]any{"old_text": "a\nb\n", "new_text": "a\nx\ny\n"},
+			want:    "a\r\nx\r\ny\r\nc\r\n",
+		},
+		{
+			name:    "added lines",
+			content: "a\r\nb\r\n",
+			args:    map[string]any{"old_text": "b", "new_text": "x\ny"},
+			want:    "a\r\nx\r\ny\r\n",
+		},
+		{
+			name:    "every match",
+			content: "a\r\nb\r\na\r\nb\r\n",
+			args:    map[string]any{"old_text": "a\nb", "new_text": "c\nd", "replace_all": true},
+			want:    "c\r\nd\r\nc\r\nd\r\n",
+		},
+		{
+			name:    "chosen by the edit",
+			content: "a\r\nb\r\n",
+			args:    map[string]any{"old_text": "a\r\nb\r\n", "new_text": "a\nb\n"},
+			want:    "a\nb\n",
+		},
+		{
+			name:    "mixed file",
+			content: "a\r\nb\nc\n",
+			args:    map[string]any{"old_text": "b\nc", "new_text": "x\ny"},
+			want:    "a\r\nx\ny\n",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			plan, err := Parse(tt.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _, err := plan.Apply("notes", tt.content, len(tt.want)); err != nil || got != tt.want {
+				t.Fatalf("got %q, %v, want %q", got, err, tt.want)
+			}
+		})
+	}
+}

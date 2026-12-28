@@ -119,10 +119,27 @@ func editAmbiguousError(path string, editIndex, totalEdits, occurrences int) err
 	return fmt.Errorf("edits[%d].old_text matched %d times in %s; each edit must match exactly once, so provide more surrounding context", editIndex, occurrences, path)
 }
 
+// Models usually write \n, also after reading a file with Windows line endings. An
+// edit that contains \r chooses its own line endings.
+func matchLineEndings(edits []Replacement, content string) []Replacement {
+	lines := strings.Count(content, "\n")
+	if lines == 0 || strings.Count(content, "\r\n") != lines {
+		return edits
+	}
+	edits = slices.Clone(edits)
+	for i, edit := range edits {
+		if !strings.Contains(edit.OldText+edit.NewText, "\r") {
+			edits[i].OldText = strings.ReplaceAll(edit.OldText, "\n", "\r\n")
+			edits[i].NewText = strings.ReplaceAll(edit.NewText, "\n", "\r\n")
+		}
+	}
+	return edits
+}
+
 // Apply matches each edit against the original file and returns the proposed
 // contents and replacement count without touching the filesystem.
 func (p Plan) Apply(path, content string, limit int) (string, int, error) {
-	edits := p.Edits
+	edits := matchLineEndings(p.Edits, content)
 	var updated string
 	size := len(content)
 	replacements := len(edits)
