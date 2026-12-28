@@ -115,6 +115,200 @@ func TestNormalizePathFileURL(t *testing.T) {
 	}
 }
 
+func TestNormalizePathShellEscapes(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "shell quoted apostrophe",
+			input: `/home/rick/filename with '\''.jpg`,
+			want:  `/home/rick/filename with '.jpg`,
+		},
+		{
+			name:  "multiple shell quoted apostrophes",
+			input: `/home/rick/it'\''s ol'\'' jack'\''s.jpg`,
+			want:  `/home/rick/it's ol' jack's.jpg`,
+		},
+		{
+			name:  "double quoted apostrophe form",
+			input: `/home/rick/it'"'"'s.jpg`,
+			want:  `/home/rick/it's.jpg`,
+		},
+		{
+			name:  "backslash escaped apostrophe",
+			input: `/home/rick/bob\'s.jpg`,
+			want:  `/home/rick/bob's.jpg`,
+		},
+		{
+			name:  "bare apostrophe",
+			input: `/home/rick/bob's.jpg`,
+			want:  `/home/rick/bob's.jpg`,
+		},
+		{
+			name:  "escaped spaces and tildes",
+			input: `/Users/ollama/Library/Mobile\ Documents/com\~apple\~CloudDocs/screenshots/CleanShot\ 2025-04-17\ at\ 21.26.40@2x.png`,
+			want:  `/Users/ollama/Library/Mobile Documents/com~apple~CloudDocs/screenshots/CleanShot 2025-04-17 at 21.26.40@2x.png`,
+		},
+		{
+			name:  "escaped shell metacharacters",
+			input: `/tmp/a\ b\!c\"d\#e\$f\%g\&h\'i\(j\)k\*l\,m\;n\<o\=p\>q\?r\@s\[t\\u\]v\^w\` + "`" + `x\{y\|z\}~.jpg`,
+			want:  `/tmp/a b!c"d#e$f%g&h'i(j)k*l,m;n<o=p>q?r@s[t\u]v^w` + "`" + `x{y|z}~.jpg`,
+		},
+		{
+			name:  "windows path preserves separators",
+			input: `C:\Users\jdoe\Pictures\img.png`,
+			want:  `C:\Users\jdoe\Pictures\img.png`,
+		},
+		{
+			name:  "windows path with punctuation directory",
+			input: `C:\Users\jdoe\(test)\img.png`,
+			want:  `C:\Users\jdoe\(test)\img.png`,
+		},
+		{
+			name:  "windows UNC path",
+			input: `\\server\share\img.png`,
+			want:  `\\server\share\img.png`,
+		},
+		{
+			name:  "windows relative path",
+			input: `.\assets\_shots\one.png`,
+			want:  `.\assets\_shots\one.png`,
+		},
+		{
+			name:  "windows parent relative path",
+			input: `..\_x\a.png`,
+			want:  `..\_x\a.png`,
+		},
+		{
+			name:  "windows relative hidden directory",
+			input: `.\.cache\x.png`,
+			want:  `.\.cache\x.png`,
+		},
+		{
+			name:  "windows rooted path",
+			input: `\.\cache\x.png`,
+			want:  `\.\cache\x.png`,
+		},
+		{
+			name:  "windows relative path with punctuation directory",
+			input: `.\dir-1\@shots\(test)\img.png`,
+			want:  `.\dir-1\@shots\(test)\img.png`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NormalizePath(tt.input); got != tt.want {
+				t.Fatalf("NormalizePath(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNormalizePathTilde(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	tests := []struct {
+		input string
+		rel   []string
+	}{
+		{"~/Pictures/shot.png", []string{"Pictures", "shot.png"}},
+		{`~/Pictures/my\ photo.jpg`, []string{"Pictures", "my photo.jpg"}},
+	}
+	for _, tt := range tests {
+		want := filepath.Join(append([]string{home}, tt.rel...)...)
+		if got := NormalizePath(tt.input); got != want {
+			t.Fatalf("NormalizePath(%q) = %q, want %q", tt.input, got, want)
+		}
+	}
+}
+
+func TestExtractNamesTilde(t *testing.T) {
+	input := `look at ~/Pictures/one.png and ~/Pictures/two\ photos.jpg and '~/Pictures/three.webp'`
+	res := ExtractNames(input)
+	if len(res) != 3 {
+		t.Fatalf("len = %d, want 3: %q", len(res), res)
+	}
+	assertContains(t, res[0], "~/Pictures/one.png")
+	assertContains(t, res[1], `~/Pictures/two\ photos.jpg`)
+	assertContains(t, res[2], "~/Pictures/three.webp")
+}
+
+func writeTestJPEG(t *testing.T, path string) {
+	t.Helper()
+	data := make([]byte, 600)
+	copy(data, []byte{
+		0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F',
+		0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xd9,
+	})
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("failed to create test dir: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("failed to write test image: %v", err)
+	}
+}
+
+func TestExtractShellQuotedApostrophe(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "it's a photo.jpg")
+	writeTestJPEG(t, fp)
+
+	// Linux terminals wrap dragged paths in single quotes and escape
+	// embedded apostrophes as '\''.
+	quoted := "'" + strings.ReplaceAll(fp, "'", `'\''`) + "'"
+	input := "describe " + quoted + " please"
+
+	cleaned, imgs, err := Extract(input)
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if len(imgs) != 1 {
+		t.Fatalf("imgs = %d, want 1", len(imgs))
+	}
+	want, err := os.ReadFile(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(imgs[0]) != string(want) {
+		t.Fatalf("image data does not match %q", fp)
+	}
+	if cleaned != "describe  please" {
+		t.Fatalf("cleaned = %q, want %q", cleaned, "describe  please")
+	}
+}
+
+func TestExtractTildePath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	fp := filepath.Join(home, "Pictures", "shot.png")
+	data := make([]byte, 600)
+	copy(data, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	if err := os.MkdirAll(filepath.Dir(fp), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fp, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cleaned, imgs, err := Extract("what is in ~/Pictures/shot.png ?")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if len(imgs) != 1 {
+		t.Fatalf("imgs = %d, want 1", len(imgs))
+	}
+	if cleaned != "what is in  ?" {
+		t.Fatalf("cleaned = %q, want %q", cleaned, "what is in  ?")
+	}
+}
+
 func TestExtractRemovesQuotedFilepath(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "img.jpg")

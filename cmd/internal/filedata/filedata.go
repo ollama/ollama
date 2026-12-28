@@ -22,23 +22,15 @@ type File struct {
 
 func NormalizePath(fp string) string {
 	fp = strings.Trim(fp, "\"")
-	fp = strings.NewReplacer(
-		"\\ ", " ",
-		"\\(", "(",
-		"\\)", ")",
-		"\\[", "[",
-		"\\]", "]",
-		"\\{", "{",
-		"\\}", "}",
-		"\\$", "$",
-		"\\&", "&",
-		"\\;", ";",
-		"\\'", "'",
-		"\\\\", "\\",
-		"\\*", "*",
-		"\\?", "?",
-		"\\~", "~",
-	).Replace(fp)
+
+	// Terminals on Linux quote dragged paths with single quotes and spell a
+	// literal apostrophe as '\'' (close quote, escape, reopen). The extractor
+	// starts at the path itself, so the outer quotes are gone but the embedded
+	// sequence remains. Collapse it before handling individual backslash escapes.
+	fp = strings.ReplaceAll(fp, `'\''`, `'`)
+	fp = strings.ReplaceAll(fp, `'"'"'`, `'`)
+	fp = unescapePath(fp)
+	fp = expandTilde(fp)
 
 	if u, err := url.Parse(fp); err == nil && strings.EqualFold(u.Scheme, "file") {
 		return normalizeFileURL(u)
@@ -49,11 +41,60 @@ func NormalizePath(fp string) string {
 	return fp
 }
 
+// isWindowsPath reports whether fp uses Windows path syntax. Backslashes in
+// these paths are separators rather than shell escapes, so they must be kept.
+func isWindowsPath(fp string) bool {
+	if len(fp) >= 3 && isASCIIAlpha(fp[0]) && fp[1] == ':' && (fp[2] == '\\' || fp[2] == '/') {
+		return true
+	}
+	return strings.HasPrefix(fp, `\`) || strings.HasPrefix(fp, `.\`) || strings.HasPrefix(fp, `..\`)
+}
+
+// unescapePath decodes the backslash escapes a shell (or terminal drag-and-drop)
+// puts before special filename characters, such as the "\ " in
+// "Mobile\ Documents". Windows paths keep their separators unchanged.
+func unescapePath(fp string) string {
+	if isWindowsPath(fp) || !strings.ContainsRune(fp, '\\') {
+		return fp
+	}
+
+	var b strings.Builder
+	b.Grow(len(fp))
+	for i := 0; i < len(fp); i++ {
+		if fp[i] == '\\' && i+1 < len(fp) && isShellEscapable(fp[i+1]) {
+			i++
+			b.WriteByte(fp[i])
+			continue
+		}
+		b.WriteByte(fp[i])
+	}
+	return b.String()
+}
+
+func isShellEscapable(b byte) bool {
+	if b == ' ' || b == '\\' {
+		return true
+	}
+	return b >= '!' && b <= '~' && !(b >= '0' && b <= '9') && !(b >= 'A' && b <= 'Z') && !(b >= 'a' && b <= 'z')
+}
+
+// expandTilde resolves a leading "~/" to the current user's home directory.
+func expandTilde(fp string) string {
+	if fp != "~" && !strings.HasPrefix(fp, "~/") {
+		return fp
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fp
+	}
+	return filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(fp[1:], "/")))
+}
+
 // fileExtractRe matches file:// URLs and filesystem paths ending in image/audio
 // extensions. Hoisted to package scope so the per-keystroke slash-completion
 // path (chat.slashInputIsMultimodalFile -> ExtractNames) doesn't recompile it
 // on every call.
-var fileExtractRe = regexp.MustCompile(`(?:file://\S+?\.(?i:jpg|jpeg|png|webp|wav)\b)|(?:(?:[a-zA-Z]:)?(?:\./|\.\\|/|\\)[\S\\ ]+?\.(?i:jpg|jpeg|png|webp|wav)\b)`)
+var fileExtractRe = regexp.MustCompile(`(?:file://\S+?\.(?i:jpg|jpeg|png|webp|wav)\b)|(?:(?:[a-zA-Z]:)?(?:\./|\.\./|\.\\|~/|/|\\)[\S\\ ]+?\.(?i:jpg|jpeg|png|webp|wav)\b)`)
 
 func ExtractNames(input string) []string {
 	return fileExtractRe.FindAllString(input, -1)
