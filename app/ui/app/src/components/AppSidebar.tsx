@@ -8,7 +8,7 @@ import {
   RectangleGroupIcon,
   StarIcon,
 } from "@heroicons/react/24/outline";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ChatInfo } from "@/gotypes";
 import { setChatFavorite } from "@/api";
@@ -72,10 +72,13 @@ export function AppLayout({
       patchChatInfo(queryClient, id, { favorite });
     },
   });
-  const toggleFavorite = (chat: ChatInfo) => {
-    if (!favorite.isPending)
-      favorite.mutate({ id: chat.id, favorite: !chat.favorite });
-  };
+  const { mutate, isPending } = favorite;
+  const toggleFavorite = useCallback(
+    (chat: ChatInfo) => {
+      if (!isPending) mutate({ id: chat.id, favorite: !chat.favorite });
+    },
+    [mutate, isPending],
+  );
 
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {

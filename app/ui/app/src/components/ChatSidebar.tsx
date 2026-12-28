@@ -2,8 +2,8 @@ import { Confirmation } from "./ui/confirmation";
 import { useRenameChat } from "@/hooks/useRenameChat";
 import { useDeleteChat } from "@/hooks/useDeleteChat";
 import { getChat } from "@/api";
-import { Link } from "@/components/ui/link";
-import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { Link } from "@tanstack/react-router";
+import { memo, useState, useRef, useEffect, useCallback, useMemo } from "react";
 import type { ChatInfo } from "@/gotypes";
 import { chatTitle, editableChatTitle } from "@/lib/chatHistory";
 import {
@@ -23,7 +23,7 @@ import {
   TrashIcon,
 } from "@heroicons/react/24/outline";
 
-const CHAT_BATCH_SIZE = 50;
+const CHAT_BATCH_SIZE = 24;
 
 function openActions(row: HTMLElement) {
   const button = row.querySelector<HTMLButtonElement>("[data-actions]");
@@ -52,6 +52,50 @@ interface ChatSidebarProps {
   onEdit: (chat: ChatInfo) => void;
   onFavorite: (chat: ChatInfo) => void;
 }
+
+type ChatAction = { label: string; icon: typeof StarIcon; run: () => void };
+
+// Navigating changes the selected row. Keep the menu instances for the rest
+// of the history out of that render path.
+const ChatActions = memo(function ChatActions({
+  chat,
+  actionsFor,
+}: {
+  chat: ChatInfo;
+  actionsFor: (chat: ChatInfo) => ChatAction[];
+}) {
+  return (
+    <Menu>
+      <MenuButton
+        data-actions
+        aria-label={`Actions for ${chatTitle(chat)}`}
+        className="mr-1 rounded-md p-1.5 opacity-0 group-data-[active=true]:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-black/5 data-open:opacity-100 dark:hover:bg-white/10"
+      >
+        <EllipsisHorizontalIcon className="size-4" />
+      </MenuButton>
+      <MenuItems
+        transition
+        className="action-menu w-52 [--anchor-gap:4px]"
+        modal={false}
+        anchor="bottom start"
+      >
+        {actionsFor(chat).map(({ label, icon: Icon, run }) => (
+          <MenuItem key={label}>
+            <button
+              onClick={run}
+              className={
+                label === "Delete" ? "text-red-600 dark:text-red-400" : ""
+              }
+            >
+              <Icon />
+              {label}
+            </button>
+          </MenuItem>
+        ))}
+      </MenuItems>
+    </Menu>
+  );
+});
 
 export function ChatSidebar({
   currentChatId,
@@ -225,28 +269,31 @@ export function ChatSidebar({
     [shiftClicks],
   );
 
-  const actionsFor = (chat: ChatInfo) => [
-    {
-      label: chat.favorite ? "Remove from favorites" : "Add to favorites",
-      icon: StarIcon,
-      run: () => onFavorite(chat),
-    },
-    {
-      label: "Rename",
-      icon: PencilIcon,
-      run: () => startEditing(chat),
-    },
-    ...(history.ready
-      ? [
-          {
-            label: "Category & status…",
-            icon: FolderIcon,
-            run: () => onEdit(chat),
-          },
-        ]
-      : []),
-    { label: "Delete", icon: TrashIcon, run: () => setToDelete(chat) },
-  ];
+  const actionsFor = useCallback(
+    (chat: ChatInfo) => [
+      {
+        label: chat.favorite ? "Remove from favorites" : "Add to favorites",
+        icon: StarIcon,
+        run: () => onFavorite(chat),
+      },
+      {
+        label: "Rename",
+        icon: PencilIcon,
+        run: () => startEditing(chat),
+      },
+      ...(history.ready
+        ? [
+            {
+              label: "Category & status…",
+              icon: FolderIcon,
+              run: () => onEdit(chat),
+            },
+          ]
+        : []),
+      { label: "Delete", icon: TrashIcon, run: () => setToDelete(chat) },
+    ],
+    [history.ready, onEdit, onFavorite, startEditing],
+  );
 
   return (
     <div
@@ -323,7 +370,6 @@ export function ChatSidebar({
           </h2>
           {group.chats.map((chat) => {
             const title = chatTitle(chat);
-            const actions = actionsFor(chat);
             const assignment = organization.assignments[chat.id];
             const details =
               assignment &&
@@ -350,6 +396,7 @@ export function ChatSidebar({
                     openActions(event.currentTarget);
                     return;
                   }
+                  const actions = actionsFor(chat);
                   const action = await window.menu(
                     actions.map(({ label }) => ({ label, enabled: true })),
                   );
@@ -411,37 +458,7 @@ export function ChatSidebar({
                         </span>
                       )}
                     </Link>
-                    <Menu>
-                      <MenuButton
-                        data-actions
-                        aria-label={`Actions for ${title}`}
-                        className="mr-1 rounded-md p-1.5 opacity-0 group-data-[active=true]:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-black/5 data-open:opacity-100 dark:hover:bg-white/10"
-                      >
-                        <EllipsisHorizontalIcon className="size-4" />
-                      </MenuButton>
-                      <MenuItems
-                        transition
-                        className="action-menu w-52 [--anchor-gap:4px]"
-                        modal={false}
-                        anchor="bottom start"
-                      >
-                        {actions.map(({ label, icon: Icon, run }) => (
-                          <MenuItem key={label}>
-                            <button
-                              onClick={run}
-                              className={
-                                label === "Delete"
-                                  ? "text-red-600 dark:text-red-400"
-                                  : ""
-                              }
-                            >
-                              <Icon />
-                              {label}
-                            </button>
-                          </MenuItem>
-                        ))}
-                      </MenuItems>
-                    </Menu>
+                    <ChatActions chat={chat} actionsFor={actionsFor} />
                   </>
                 )}
               </div>

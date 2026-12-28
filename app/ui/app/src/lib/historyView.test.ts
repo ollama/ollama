@@ -108,6 +108,25 @@ describe("chat organization", () => {
     ]);
     expect(historyPage(groups, hidden, 3).hasMore).toBe(false);
   });
+  it("extends a full page of favorites without duplicating or losing later chats", () => {
+    const many = Array.from(
+      { length: 200 },
+      (_, i) =>
+        new ChatInfo({
+          id: String(i),
+          updatedAt: new Date(),
+          favorite: i < 24,
+        }),
+    );
+    const groups = organizeHistory(many, defaultHistory, {});
+    for (const limit of [24, 48, 96, 192, 216]) {
+      const { page, hasMore } = historyPage(groups, new Set(), limit);
+      expect(page.flatMap((group) => group.chats)).toEqual(
+        many.slice(0, limit),
+      );
+      expect(hasMore).toBe(limit < many.length);
+    }
+  });
   it("does not mutate the source order when sorting alphabetically", () => {
     const sorted = organizeHistory(chats, { ...history, groupBy: "title" }, {});
     expect(sorted[0].chats.map((c) => c.id)).toEqual(["c", "d", "b", "a"]);
