@@ -17,7 +17,7 @@ type LFM3Parser struct {
 
 func (p *LFM3Parser) Init(tools []api.Tool, lastMessage *api.Message, think *api.ThinkValue) []api.Tool {
 	tools = p.Qwen35Parser.Init(tools, lastMessage, think)
-	p.filter = lfm3ThinkFilter{}
+	p.filter = lfm3ThinkFilter{hasTools: len(tools) > 0}
 	p.suppress = think != nil && !think.Bool() && p.state == qwen35ParserStateCollectingContent
 	return tools
 }
@@ -40,6 +40,8 @@ func (p *LFM3Parser) Add(s string, done bool) (string, string, []api.ToolCall, e
 // reasoning then answer, or a repeated answer) are not run together.
 type lfm3ThinkFilter struct {
 	inThinking  bool
+	hasTools    bool
+	inTool      bool
 	trimLeading bool
 	wrote       bool
 	sep         bool
@@ -79,6 +81,24 @@ func (f *lfm3ThinkFilter) add(s string, done bool) string {
 			f.trimLeading = true
 			continue
 		}
+		// Leave tool arguments intact for the Qwen tool parser. They can
+		// contain literal thinking tags, even across chunk boundaries.
+		if f.inTool {
+			if end := strings.Index(acc, toolCloseTag); end >= 0 {
+				end += len(toolCloseTag)
+				f.emit(&out, acc[:end])
+				acc = acc[end:]
+				f.inTool = false
+				continue
+			}
+			keep := 0
+			if !done {
+				keep = overlap(acc, toolCloseTag)
+			}
+			f.emit(&out, acc[:len(acc)-keep])
+			f.pending.WriteString(acc[len(acc)-keep:])
+			return out.String()
+		}
 		if f.trimLeading {
 			acc = strings.TrimLeftFunc(acc, unicode.IsSpace)
 			if acc == "" {
@@ -88,7 +108,15 @@ func (f *lfm3ThinkFilter) add(s string, done bool) string {
 		}
 		open := strings.Index(acc, qwen35ThinkingOpenTag)
 		closing := strings.Index(acc, qwen35ThinkingCloseTag)
+		tool := -1
+		if f.hasTools {
+			tool = strings.Index(acc, toolOpenTag)
+		}
 		switch {
+		case tool >= 0 && (open < 0 || tool < open) && (closing < 0 || tool < closing):
+			f.emit(&out, acc[:tool+len(toolOpenTag)])
+			acc = acc[tool+len(toolOpenTag):]
+			f.inTool = true
 		case closing >= 0 && (open < 0 || closing < open):
 			f.emit(&out, acc[:closing])
 			acc = acc[closing+len(qwen35ThinkingCloseTag):]
@@ -102,6 +130,9 @@ func (f *lfm3ThinkFilter) add(s string, done bool) string {
 			keep := 0
 			if !done {
 				keep = max(overlap(acc, qwen35ThinkingOpenTag), overlap(acc, qwen35ThinkingCloseTag))
+				if f.hasTools {
+					keep = max(keep, overlap(acc, toolOpenTag))
+				}
 			}
 			f.emit(&out, acc[:len(acc)-keep])
 			f.pending.WriteString(acc[len(acc)-keep:])
