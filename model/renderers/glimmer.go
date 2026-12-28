@@ -436,7 +436,10 @@ func (p *glimmerPrompt) system(m glimmerMessage, tools []api.Tool, think *api.Th
 
 func (p *glimmerPrompt) system15(m glimmerMessage, tools []api.Tool, think *api.ThinkValue) error {
 	p.start("system")
-	p.WriteString("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: " + p.date() + ".")
+	p.WriteString("You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.")
+	if !strings.Contains(strings.ToLower(m.Content), "current date:") {
+		p.WriteString("\n\nCurrent date: " + p.date() + ".")
+	}
 	m.Content = glimmerReasoning.Replace(m.Content)
 	if m.Content != "" || len(m.Images) > 0 {
 		p.WriteString("\n\n")
