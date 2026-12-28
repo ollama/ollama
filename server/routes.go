@@ -41,6 +41,7 @@ import (
 	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/internal/proxy"
+	"github.com/ollama/ollama/internal/toolsearch"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
@@ -3404,13 +3405,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	if parserName != "" {
 		builtinParser = parsers.ParserForName(parserName)
 		if builtinParser != nil {
-			// Determine last message for chat prefill
-			var lastMessage *api.Message
-			if len(msgs) > 0 {
-				lastMessage = &msgs[len(msgs)-1]
-			}
-			// Initialize parser and get processed tools
-			processedTools = builtinParser.Init(req.Tools, lastMessage, req.Think)
+			processedTools = toolsearch.InitParser(builtinParser, req.Tools, msgs, req.Think)
 		}
 	}
 
@@ -3453,8 +3448,10 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	var toolParser *tools.Parser
-	if len(req.Tools) > 0 && (builtinParser == nil || !builtinParser.HasToolSupport()) {
-		toolParser = tools.NewParser(m.Template.Template, req.Tools)
+	if builtinParser == nil || !builtinParser.HasToolSupport() {
+		if known := toolsearch.ParserTools(req.Tools, msgs); len(known) > 0 {
+			toolParser = tools.NewParser(m.Template.Template, known)
+		}
 	}
 
 	ch := make(chan any)
@@ -3548,7 +3545,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				res.Message.Content = remainingContent
 			}
 
-			if len(req.Tools) > 0 {
+			if toolParser != nil {
 				toolCalls, content := toolParser.Add(res.Message.Content)
 				if len(content) > 0 || len(toolCalls) > 0 {
 					res.Message.Content = content

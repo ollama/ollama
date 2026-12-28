@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ollama/ollama/anthropic"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolsearch"
 	"github.com/ollama/ollama/model/parsers"
 	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/tokenizer"
@@ -502,5 +504,155 @@ func TestGLM53FlashOrderedToolImagesKeepRequestIDs(t *testing.T) {
 	got, err := renderer.Render(messages, nil, nil)
 	if err != nil || got != want {
 		t.Fatalf("renderer = %q, %v, want %q", got, err, want)
+	}
+}
+
+// A search result and an unrelated synthetic call can share a turn. Discovery
+// must leave the already-rendered prefix and the other result intact.
+func TestToolSearchReplay(t *testing.T) {
+	const definitions = `[{"type":"function","name":"workspace.edit","parameters":{"type":"object","properties":{"updates":{"type":"array"}}}}]`
+	tools := []api.Tool{{Type: "function", Function: api.ToolFunction{Name: "tool_search"}}}
+	messages := []api.Message{
+		{Role: "user", Content: "edit it"},
+		{Role: "assistant", Thinking: "finding editor", ToolCalls: []api.ToolCall{
+			{ID: "note", Function: api.ToolCallFunction{Name: "synthetic_note"}},
+			{ID: "find", Function: api.ToolCallFunction{Name: "tool_search"}},
+		}},
+		{Role: "tool", ToolCallID: "find", ToolName: "tool_search", Content: definitions},
+		{Role: "tool", ToolCallID: "note", ToolName: "synthetic_note", Content: "keep this note"},
+	}
+	for _, tc := range []struct {
+		name     string
+		renderer Renderer
+		marker   string
+	}{
+		{"glm", &glm53Renderer{}, "<tool_response><tools>\n"},
+		{"glm-flash", &glm53Renderer{vision: true}, "<tool_response><tools>\n"},
+		{"deepseek", &DeepSeekV41Renderer{}, "<｜System｜>\n\n## Tools"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			render := func(messages []api.Message, tools []api.Tool) string {
+				t.Helper()
+				out, err := tc.renderer.Render(messages, tools, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			before := render(messages[:1], tools)
+			prompt := render(messages, tools)
+			if !strings.HasPrefix(prompt, before) {
+				t.Fatal("discovery changed the prompt prefix")
+			}
+			tail := prompt[len(before):]
+			if !strings.Contains(tail, "synthetic_note") || !strings.Contains(tail, "keep this note") ||
+				strings.Count(prompt, "workspace.edit") != 1 || !strings.Contains(tail, tc.marker) ||
+				strings.Index(tail, tc.marker) < strings.Index(tail, "keep this note") {
+				t.Fatalf("want synthetic call and result followed by one native declaration, got %s", tail)
+			}
+
+			followup := append(messages, api.Message{Role: "user", Content: "continue now"})
+			next := render(followup, tools)
+			if pos := strings.Index(next, "workspace.edit"); pos < 0 || pos > strings.Index(next, "continue now") {
+				t.Fatalf("discovery moved past the next user message: %s", next)
+			}
+
+			// The first declaration can arrive after a synthetic search.
+			if got := render(followup, nil); !strings.Contains(got, "finding editor") || !strings.Contains(got, tc.marker) {
+				t.Fatalf("lost history with only late declarations: %s", got)
+			}
+
+			// The whole output must survive if just one member is unsupported.
+			mixed := append([]api.Message(nil), messages...)
+			mixed[2].Content = strings.TrimSuffix(definitions, "]") + `,{"type":"other","data":"keep me"}]`
+			if got := render(mixed, tools); !strings.Contains(got, mixed[2].Content) {
+				t.Fatalf("lost mixed result: %s", got)
+			}
+
+			// Even schema-shaped JSON is just data when a synthetic tool returns it.
+			synthetic := []api.Message{messages[0], {Role: "assistant", ToolCalls: messages[1].ToolCalls[:1]}, messages[3]}
+			synthetic[1].Thinking = "same turn"
+			synthetic[2].Content = definitions
+			for _, initial := range [][]api.Tool{nil, tools} {
+				got := render(synthetic, initial)
+				if !strings.Contains(got, "synthetic_note") || !strings.Contains(got, definitions) || !strings.Contains(got, "same turn") {
+					t.Fatalf("synthetic replay changed: %s", got)
+				}
+			}
+		})
+	}
+}
+
+func TestAnthropicToolSearchReplay(t *testing.T) {
+	const body = `{
+		"tools":[
+			{"name":"ToolSearch","input_schema":{"type":"object"}},
+			{"name":"Monitor","description":"watch a build","defer_loading":true,"input_schema":{"type":"object","properties":{"duration":{"type":"integer"}}}}
+		],
+		"messages":[
+			{"role":"user","content":"watch this"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"s","name":"ToolSearch","input":{"query":"Monitor"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"s","content":[{"type":"text","text":"Found a tool."},{"type":"tool_reference","tool_name":"Monitor"}]}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"m","name":"Monitor","input":{"duration":4}},{"type":"tool_use","id":"n","name":"synthetic_note","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"m","content":"done"},{"type":"tool_result","tool_use_id":"n","content":"kept note"}]}
+		]
+	}`
+	var req anthropic.MessagesRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	convert := func(req anthropic.MessagesRequest) *api.ChatRequest {
+		t.Helper()
+		chat, err := anthropic.FromMessagesRequest(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return chat
+	}
+	chat := convert(req)
+	req.Messages = req.Messages[:1]
+	start := convert(req)
+	if len(chat.Tools) != 1 || chat.Tools[0].Function.Name != "ToolSearch" {
+		t.Fatalf("initial tools: %v", chat.Tools)
+	}
+	for _, tc := range []struct {
+		name     string
+		renderer Renderer
+		marker   string
+	}{
+		{"glm", &glm53Renderer{}, "Found a tool.</tool_response><tool_response><tools>"},
+		{"glm-flash", &glm53Renderer{vision: true}, "Found a tool.</tool_response><tool_response><tools>"},
+		{"deepseek", &DeepSeekV41Renderer{}, "<｜System｜>\n\n## Tools"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, err := tc.renderer.Render(start.Messages, start.Tools, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := tc.renderer.Render(chat.Messages, chat.Tools, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(after, before) || strings.Count(after, "watch a build") != 1 {
+				t.Fatalf("want stable prefix and exactly one declaration: %s", after)
+			}
+			tail := after[len(before):]
+			for _, want := range []string{"Found a tool.", tc.marker, "synthetic_note", "kept note"} {
+				if !strings.Contains(tail, want) {
+					t.Errorf("missing %q in %s", want, tail)
+				}
+			}
+
+		})
+	}
+
+	p := parsers.ParserForName("glm-5.3")
+	if tools := toolsearch.InitParser(p, chat.Tools, chat.Messages, nil); len(tools) != 1 {
+		t.Fatalf("parser changed initial declarations: %v", tools)
+	}
+	_, _, calls, err := p.Add(`</think><tool_call>Monitor<arg_key>duration</arg_key><arg_value>4</arg_value></tool_call>`, true)
+	if err != nil || len(calls) != 1 || calls[0].Function.Arguments.String() != `{"duration":4}` {
+		t.Fatalf("lost discovered argument type: calls=%v err=%v", calls, err)
 	}
 }

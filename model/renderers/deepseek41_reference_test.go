@@ -120,6 +120,7 @@ func testDeepSeekV41PublisherJinjaParity(t *testing.T, template string) {
 		{name: "tool schema escaping", messages: []api.Message{user}, tools: []api.Tool{escapedTool}},
 		{name: "old assistant reasoning kept with tools", messages: []api.Message{user, {Role: "assistant", Content: "First", Thinking: "Old"}, {Role: "user", Content: "Again"}}, tools: []api.Tool{tool}},
 		{name: "tool call without registry", messages: []api.Message{user, assistantCall}},
+		{name: "tool result without registry continues the turn", messages: []api.Message{user, assistantCall, resultA}},
 		{name: "empty tool arguments", messages: []api.Message{user, {Role: "assistant", ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: "clock"}}}}}, tools: []api.Tool{secondTool}},
 		{name: "assistant tool calls", messages: []api.Message{user, assistantCall}, tools: []api.Tool{tool}},
 		{name: "assistant tool calls in chat", messages: []api.Message{user, assistantCall}, tools: []api.Tool{tool}, think: &api.ThinkValue{Value: false}},

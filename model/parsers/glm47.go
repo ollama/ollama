@@ -1,6 +1,9 @@
 package parsers
 
-import "github.com/ollama/ollama/api"
+import (
+	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolsearch"
+)
 
 // GLM47Parser extends GLM46Parser with thinking-aware initialization.
 // GLM-4.7's prompt ends with <think> when thinking is enabled, so the parser
@@ -26,4 +29,9 @@ type glm53Parser struct{ GLM47Parser }
 func (p *glm53Parser) Init(tools []api.Tool, lastMessage *api.Message, _ *api.ThinkValue) []api.Tool {
 	p.preserveHistory = true
 	return p.GLM47Parser.Init(tools, lastMessage, nil)
+}
+
+// InitMessages leaves the declarations returned by Init unchanged for rendering.
+func (p *glm53Parser) InitMessages(messages []api.Message) {
+	p.tools = toolsearch.ParserTools(p.tools, messages)
 }

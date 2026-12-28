@@ -81,7 +81,7 @@ func TestFromMessagesRequest_ToolReferenceExpandsDefinition(t *testing.T) {
 		t.Fatalf("expected 4 messages, got %d: %+v", len(result.Messages), result.Messages)
 	}
 	tool := result.Messages[2]
-	if tool.Role != "tool" || tool.ToolCallID != "call_1" {
+	if tool.Role != "tool" || tool.ToolCallID != "call_1" || tool.ToolName != "tool_search" {
 		t.Fatalf("expected the ToolSearch result as message 2, got %+v", tool)
 	}
 	if tool.Content != ccMonitorDefinition {
@@ -92,13 +92,32 @@ func TestFromMessagesRequest_ToolReferenceExpandsDefinition(t *testing.T) {
 	}
 }
 
-func TestFromMessagesRequest_ReferencedDeferredToolDeclaredByDefault(t *testing.T) {
+func TestFromMessagesRequest_ReferencedDeferredToolStaysOutOfPrefix(t *testing.T) {
 	result, err := FromMessagesRequest(ccPostLoad(t))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if diff := cmp.Diff([]string{"Bash", "Monitor", "ToolSearch"}, toolNames(result.Tools)); diff != "" {
+	if diff := cmp.Diff([]string{"Bash", "ToolSearch"}, toolNames(result.Tools)); diff != "" {
 		t.Errorf("declared tools mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestFromMessagesRequest_ReplayAfterDiscovery(t *testing.T) {
+	req := ccPostLoad(t)
+	req.Messages = append(req.Messages, ccRequest(t, "",
+		`{"role":"assistant","content":[{"type":"tool_use","id":"c2","name":"Monitor","input":{"timeout_ms":1}},{"type":"tool_use","id":"c3","name":"synthetic_note","input":{}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"c2","content":"done"},{"type":"tool_result","tool_use_id":"c3","content":"keep note"}]}`).Messages...)
+	result, err := FromMessagesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([]string{"Bash", "ToolSearch"}, toolNames(result.Tools)); diff != "" {
+		t.Fatalf("replay changed initial tools (-want +got):\n%s", diff)
+	}
+	calls := result.Messages[4].ToolCalls
+	if len(calls) != 2 || calls[0].Function.Name != "Monitor" || calls[1].Function.Name != "synthetic_note" ||
+		result.Messages[6].ToolCallID != "c3" || result.Messages[6].Content != "keep note" {
+		t.Fatalf("lost replayed calls or results: %+v", result.Messages)
 	}
 }
 
@@ -143,7 +162,7 @@ func TestFromMessagesRequest_ToolReferenceMixedWithText(t *testing.T) {
 	if want := "Found 1 tool.\n\n" + ccMonitorDefinition; tool.Content != want {
 		t.Errorf("content mismatch\nwant %q\ngot  %q", want, tool.Content)
 	}
-	if diff := cmp.Diff([]string{"ToolSearch", "Monitor"}, toolNames(result.Tools)); diff != "" {
+	if diff := cmp.Diff([]string{"ToolSearch"}, toolNames(result.Tools)); diff != "" {
 		t.Errorf("declared tools mismatch (-want +got):\n%s", diff)
 	}
 }

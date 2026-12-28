@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolsearch"
+	"github.com/ollama/ollama/openai"
 )
 
 // Both Full and Flash select the glm-5.3 parser. Their templates open <think>
@@ -212,6 +214,113 @@ func TestGLM53PublisherToolReplayAtEndOfStream(t *testing.T) {
 			}
 			if content != tc.wantContent || calls[0].Function.Arguments.String() != `{"label":"ok"}` {
 				t.Fatalf("content = %q, arguments = %s", content, calls[0].Function.Arguments.String())
+			}
+		})
+	}
+}
+
+func TestGLM53DiscoveredToolArguments(t *testing.T) {
+	var request openai.ResponsesRequest
+	if err := json.Unmarshal([]byte(`{
+		"tools":[
+			{"type":"tool_search","execution":"client"},
+			{"type":"namespace","name":"workspace","defer_loading":true,"tools":[
+				{"type":"function","name":"_edit"},{"type":"function","name":"hidden"},
+				{"type":"function","name":"visible","defer_loading":false}]}
+		],
+		"input":[
+			{"type":"tool_search_call","call_id":"find","execution":"client","arguments":{"query":"edit"}},
+			{"type":"tool_search_output","call_id":"find","tools":[{"type":"namespace","name":"workspace","tools":[
+				{"type":"function","name":"_edit","parameters":{"type":"object","properties":{
+					"updates":{"type":"array"},"enabled":{"type":"boolean"},"count":{"type":"integer"},"literal":{"type":"string"}
+				}}}]}]},
+			{"role":"user","content":"go ahead"}
+		]
+	}`), &request); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := openai.FromResponsesRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.Tools) != 2 || chat.Tools[0].Function.Name != "tool_search" || chat.Tools[1].Function.Name != "workspace.visible" {
+		t.Fatalf("initial tools = %v", chat.Tools)
+	}
+	const call = `</think><tool_call>workspace_edit<arg_key>updates</arg_key><arg_value>[{"ok":true}]</arg_value><arg_key>enabled</arg_key><arg_value>false</arg_value><arg_key>count</arg_key><arg_value>42</arg_value><arg_key>literal</arg_key><arg_value>[1]</arg_value></tool_call>`
+	for split := 0; split <= len(call); split++ {
+		var p glm53Parser
+		initial := p.Init(chat.Tools, &chat.Messages[len(chat.Messages)-1], nil)
+		p.InitMessages(chat.Messages)
+		var calls []api.ToolCall
+		for i, chunk := range []string{call[:split], call[split:]} {
+			_, _, parsed, err := p.Add(chunk, i == 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls = append(calls, parsed...)
+		}
+		if len(initial) != 2 || len(calls) != 1 || calls[0].Function.Name != "workspace_edit" {
+			t.Fatalf("split %d: initial=%v calls=%v", split, initial, calls)
+		}
+		if got := calls[0].Function.Arguments.String(); got != `{"updates":[{"ok":true}],"enabled":false,"count":42,"literal":"[1]"}` {
+			t.Fatalf("split %d: %s", split, got)
+		}
+	}
+}
+
+func TestGLM53SearchHistoryDoesNotFilterSyntheticCalls(t *testing.T) {
+	var initial api.Tools
+	if err := json.Unmarshal([]byte(`[{"type":"function","function":{"name":"current","parameters":{"properties":{"v":{"type":"string"}}}}}]`), &initial); err != nil {
+		t.Fatal(err)
+	}
+	const first = `[
+		{"type":"function","name":"current","parameters":{"properties":{"v":{"type":"integer"}}}},
+		{"type":"function","name":"found","parameters":{"properties":{"v":{"type":"string"}}}}
+	]`
+	const latest = `[{"type":"function","name":"found","parameters":{"properties":{"v":{"type":"integer"}}}}]`
+	const fake = `[{"type":"function","name":"synthetic","parameters":{"properties":{"v":{"type":"integer"}}}}]`
+	var p glm53Parser
+	p.Init(initial, nil, nil)
+	p.InitMessages([]api.Message{
+		{Role: "tool", ToolName: "tool_search", Content: first},
+		{Role: "tool", ToolName: "tool_search", Content: latest},
+		{Role: "tool", ToolName: "tool_search", Content: "no results"},
+		{Role: "tool", ToolName: "synthetic", Content: fake},
+		{Role: "user", ToolName: "tool_search", Content: fake},
+	})
+	raw := "</think>"
+	for _, name := range []string{"current", "found", "synthetic"} {
+		raw += "<tool_call>" + name + "<arg_key>v</arg_key><arg_value>42</arg_value></tool_call>"
+	}
+	_, _, calls, err := p.Add(raw, true)
+	if err != nil || len(calls) != 3 {
+		t.Fatalf("calls=%v err=%v", calls, err)
+	}
+	for i, want := range []string{`{"v":"42"}`, `{"v":42}`, `{"v":"42"}`} {
+		if got := calls[i].Function.Arguments.String(); got != want {
+			t.Fatalf("%s: got %s, want %s", calls[i].Function.Name, got, want)
+		}
+	}
+}
+
+func TestSearchParserLookup(t *testing.T) {
+	const schema = `[{"type":"function","name":"Monitor","parameters":{"type":"object","properties":{"duration":{"type":"integer"}}}},{"type":"function","name":"Status","parameters":{"type":"object"}}]`
+	initial := []api.Tool{{Function: api.ToolFunction{Name: "ToolSearch"}}}
+	messages := []api.Message{{Role: "tool", ToolName: "tool_search", Content: schema}}
+	for _, tc := range []struct{ parser, name, raw, want string }{
+		{"ministral", "Monitor", `[TOOL_CALLS]Monitor[ARGS]{"duration":4}`, `{"duration":4}`},
+		{"ministral", "Status", `[TOOL_CALLS]Status[ARGS]{}`, `{}`},
+		{"qwen3-coder", "Monitor", `<tool_call><function=Monitor><parameter=duration>4</parameter></function></tool_call>`, `{"duration":4}`},
+	} {
+		t.Run(tc.parser+"/"+tc.name, func(t *testing.T) {
+			p := ParserForName(tc.parser)
+			tools := toolsearch.InitParser(p, initial, messages, nil)
+			if len(tools) != 1 || tools[0].Function.Name != "ToolSearch" {
+				t.Fatalf("initial tools: %v", tools)
+			}
+			_, _, calls, err := p.Add(tc.raw, true)
+			if err != nil || len(calls) != 1 || calls[0].Function.Name != tc.name || calls[0].Function.Arguments.String() != tc.want {
+				t.Fatalf("calls=%v err=%v", calls, err)
 			}
 		})
 	}

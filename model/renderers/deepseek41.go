@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolsearch"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -26,6 +27,7 @@ func (*DeepSeekV41Renderer) Thinking() *model.Thinking {
 type deepseek41Block struct {
 	text       string
 	images     int
+	tools      []api.Tool
 	toolResult bool
 	callID     string
 }
@@ -38,6 +40,7 @@ type deepseek41Turn struct {
 func deepseek41Turns(messages []api.Message) []deepseek41Turn {
 	turns := make([]deepseek41Turn, 0, len(messages))
 	var callIDs []string
+	var pendingDeclaration bool
 	for _, message := range messages {
 		// The publisher template has no developer role; render it as a system
 		// instruction so OpenAI-compatible requests retain their instructions.
@@ -48,14 +51,21 @@ func deepseek41Turns(messages []api.Message) []deepseek41Turn {
 		case "user", "tool":
 			block := deepseek41Block{text: message.Content, images: len(message.Images)}
 			if message.Role == "tool" {
-				block.text = "<tool_result>" + message.Content + "</tool_result>"
+				content, tools := toolsearch.Split(message)
+				block.tools = tools
+				block.text = "<tool_result>" + content + "</tool_result>"
 				block.toolResult, block.callID = true, message.ToolCallID
 			}
-			if len(turns) > 0 && turns[len(turns)-1].message.Role == "user" {
+			// Keep parallel results together, then declare their tools before
+			// merging any subsequent user text.
+			boundary := pendingDeclaration && message.Role == "user"
+			if !boundary && len(turns) > 0 && turns[len(turns)-1].message.Role == "user" {
 				turns[len(turns)-1].blocks = append(turns[len(turns)-1].blocks, block)
 			} else {
 				turns = append(turns, deepseek41Turn{message: api.Message{Role: "user"}, blocks: []deepseek41Block{block}})
+				pendingDeclaration = false
 			}
+			pendingDeclaration = pendingDeclaration || len(block.tools) > 0
 		default:
 			turns = append(turns, deepseek41Turn{message: message})
 		}
@@ -135,10 +145,21 @@ func (r *DeepSeekV41Renderer) Render(messages []api.Message, tools []api.Tool, t
 	if len(tools) > 0 && (len(turns) == 0 || turns[0].message.Role != "system") {
 		turns = append([]deepseek41Turn{{message: api.Message{Role: "system"}}}, turns...)
 	}
+	// Tool results continue the current turn. Any tool declaration, even
+	// one added later, keeps reasoning in the entire history.
 	lastUser := -1
+	hasTools := len(tools) > 0
 	for i, turn := range turns {
-		if turn.message.Role == "user" || turn.message.Role == "system" && i > 0 {
+		if turn.message.Role == "system" && i > 0 {
 			lastUser = i
+		}
+		for _, block := range turn.blocks {
+			if !block.toolResult {
+				lastUser = i
+			}
+			if len(block.tools) > 0 {
+				hasTools = true
+			}
 		}
 	}
 	var out strings.Builder
@@ -172,6 +193,7 @@ func (r *DeepSeekV41Renderer) Render(messages []api.Message, tools []api.Tool, t
 			}
 		case "user":
 			out.WriteString("<｜User｜>")
+			var loaded []api.Tool
 			for j, block := range turn.blocks {
 				if j > 0 {
 					out.WriteString("\n\n")
@@ -185,12 +207,20 @@ func (r *DeepSeekV41Renderer) Render(messages []api.Message, tools []api.Tool, t
 					imageOffset += block.images
 				}
 				out.WriteString(content)
+				loaded = append(loaded, block.tools...)
+			}
+			// A declaration is a later system turn, after all parallel results.
+			if len(loaded) > 0 {
+				out.WriteString("<｜System｜>\n\n")
+				if err := deepseek41WriteTools(&out, loaded); err != nil {
+					return "", err
+				}
 			}
 		case "assistant":
 			if len(message.Images) > 0 {
 				return "", fmt.Errorf("DeepSeek V4.1 images require a user turn")
 			}
-			if thinking && (len(tools) > 0 || i > lastUser) {
+			if thinking && (hasTools || i > lastUser) {
 				out.WriteString(message.Thinking)
 				out.WriteString("</think>")
 			}
@@ -207,7 +237,7 @@ func (r *DeepSeekV41Renderer) Render(messages []api.Message, tools []api.Tool, t
 		if i == len(turns)-1 || turns[i+1].message.Role == "assistant" {
 			if message.Role == "user" || message.Role == "system" && i > 0 {
 				out.WriteString("<｜Assistant｜>")
-				if thinking && (len(tools) > 0 || i >= lastUser) {
+				if thinking && (hasTools || i >= lastUser) {
 					out.WriteString("<think>")
 				} else {
 					out.WriteString("</think>")

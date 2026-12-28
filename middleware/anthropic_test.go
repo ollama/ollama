@@ -3214,14 +3214,14 @@ func TestAnthropicMessagesMiddleware_DeferredToolLoad(t *testing.T) {
 	for _, tool := range captured.Tools {
 		names = append(names, tool.Function.Name)
 	}
-	if diff := cmp.Diff([]string{"Bash", "Monitor", "ToolSearch"}, names); diff != "" {
+	if diff := cmp.Diff([]string{"Bash", "ToolSearch"}, names); diff != "" {
 		t.Errorf("declared tools mismatch (-want +got):\n%s", diff)
 	}
 
 	want := `[{"type":"function","name":"Monitor","description":"Watch a process","parameters":{"type":"object","properties":{"timeout_ms":{"type":"number"}}}}]`
 	var found bool
 	for _, m := range captured.Messages {
-		if m.Role == "tool" && m.ToolCallID == "call_1" {
+		if m.Role == "tool" && m.ToolCallID == "call_1" && m.ToolName == "tool_search" {
 			found = true
 			if m.Content != want {
 				t.Errorf("tool result content mismatch\nwant %s\ngot  %s", want, m.Content)
