@@ -1595,6 +1595,9 @@ components:
           items:
             type: string
           description: List of supported features
+        requires:
+          type: string
+          description: Minimum Ollama version required by the model, when specified
         model_info:
           type: object
           description: Additional model metadata
