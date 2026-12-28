@@ -8,12 +8,12 @@ import {
   type SetStateAction,
 } from "react";
 import { DownloadEvent } from "@/gotypes";
+import { getChat } from "@/api";
+import { useQueries } from "@tanstack/react-query";
 
 interface StreamingContextType {
   streamingChatIds: Set<string>;
   setStreamingChatIds: Dispatch<SetStateAction<Set<string>>>;
-  loadingChats: Set<string>;
-  setLoadingChats: Dispatch<SetStateAction<Set<string>>>;
   abortControllers: Map<string, AbortController>;
   setAbortControllers: Dispatch<SetStateAction<Map<string, AbortController>>>;
   downloadProgress: Map<string, DownloadEvent>;
@@ -28,7 +28,6 @@ export function StreamingProvider({ children }: { children: ReactNode }) {
   const [streamingChatIds, setStreamingChatIds] = useState<Set<string>>(
     new Set(),
   );
-  const [loadingChats, setLoadingChats] = useState<Set<string>>(new Set());
   const [abortControllers, setAbortControllers] = useState<
     Map<string, AbortController>
   >(new Map());
@@ -36,18 +35,29 @@ export function StreamingProvider({ children }: { children: ReactNode }) {
     Map<string, DownloadEvent>
   >(new Map());
 
+  // A background response can wait for the user to approve an edit for
+  // longer than the history cache lifetime. Keep it alive without fetching.
+  useQueries({
+    queries: Array.from(streamingChatIds)
+      .filter((id) => id !== "new")
+      .map((id) => ({
+        queryKey: ["chat", id],
+        queryFn: () => getChat(id),
+        enabled: false,
+        notifyOnChangeProps: [],
+      })),
+  });
+
   const contextValue = useMemo(
     () => ({
       streamingChatIds,
       setStreamingChatIds,
-      loadingChats,
-      setLoadingChats,
       abortControllers,
       setAbortControllers,
       downloadProgress,
       setDownloadProgress,
     }),
-    [streamingChatIds, loadingChats, abortControllers, downloadProgress],
+    [streamingChatIds, abortControllers, downloadProgress],
   );
 
   return (

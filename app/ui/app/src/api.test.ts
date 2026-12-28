@@ -5,7 +5,11 @@ vi.mock("./lib/ollama-client", () => ({
 }));
 
 import {
+  attachmentURL,
+  getChat,
   fetchConnectUrl,
+  getCloudCatalog,
+  getCloudBalance,
   getClaudeDesktopAvailableModels,
   getClaudeDesktopModelsSettings,
   getCodexDesktopModelsSettings,
@@ -13,6 +17,57 @@ import {
   sendMessage,
 } from "./api";
 import { Model } from "@/gotypes";
+
+describe("Ollama Cloud", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("uses the tagged cloud name without changing an explicit source", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          models: [
+            {
+              name: "gemma4:31b",
+              capabilities: ["completion", "vision", "tools"],
+            },
+            { name: "tagless" },
+            { name: "gemma4:12b:cloud" },
+          ],
+        }),
+      ),
+    );
+    const models = await getCloudCatalog();
+    expect(models.map((m) => m.model)).toEqual([
+      "gemma4:31b-cloud",
+      "tagless:cloud",
+      "gemma4:12b:cloud",
+    ]);
+    expect(models.every((m) => m.isCloud())).toBe(true);
+    expect(models[0].capabilities).toContain("vision");
+  });
+  it.each([
+    [0, 0],
+    [4.5, 4.5],
+    [undefined, null],
+    ["0", null],
+  ])(
+    "distinguishes included balance %s from purchased credits",
+    async (amount, expected) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          Response.json({
+            included: { balance_usd: amount },
+            purchased: { balance_usd: 10 },
+          }),
+        ),
+      );
+      expect(
+        (await getCloudBalance(new AbortController().signal)).included,
+      ).toBe(expected);
+    },
+  );
+});
 
 describe("sendMessage", () => {
   const partial = { eventName: "chat", content: "partial" };
@@ -49,6 +104,82 @@ describe("sendMessage", () => {
     return events;
   }
 
+  it("fetches metadata and keeps the selected attachment ID when editing", async () => {
+    const file = { filename: "same.txt", id: 8, size: 2048 };
+    const data = {
+      chat: { id: "c", messages: [{ role: "user", attachments: [file] }] },
+    };
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(data))
+      .mockResolvedValueOnce(Response.json(data))
+      .mockResolvedValueOnce(new Response(JSON.stringify(done) + "\n"));
+    vi.stubGlobal("fetch", fetch);
+    const result = await getChat("c");
+    expect(fetch.mock.calls[0][0]).toMatch(/\/chat\/c\?attachments=metadata$/);
+    expect(result.chat.messages[0].attachments?.[0]).toMatchObject(file);
+    await getChat("c", true);
+    expect(fetch.mock.calls[1][0]).toMatch(/\/chat\/c$/);
+    expect(attachmentURL("a/b", 8)).toMatch(/\/chat\/a%2Fb\/media\/8$/);
+    expect(attachmentURL("new", 8)).toBeUndefined();
+    expect(attachmentURL("c", -1)).toBeUndefined();
+    const events = [];
+    for await (const event of sendMessage(
+      "c",
+      "edited",
+      new Model({ model: "test" }),
+      [{ ...file, data: new Uint8Array() }],
+      undefined,
+      0,
+    ))
+      events.push(event);
+    expect(events).toHaveLength(1);
+    expect(JSON.parse(fetch.mock.calls[2][1].body).attachments).toEqual([
+      { id: 8, filename: file.filename, data: "" },
+    ]);
+  });
+
+  it("sends a cloud grant for the requested turn without copying the path or preview to the API", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(new Response(JSON.stringify(done) + "\n"));
+    vi.stubGlobal("fetch", fetch);
+    const project = {
+      id: "native-id",
+      name: "folder",
+      entries: ["private.txt"],
+      allowEdits: true,
+    };
+    const events = [];
+    for await (const event of sendMessage(
+      "abc",
+      "question",
+      new Model({ model: "example:cloud" }),
+      undefined,
+      undefined,
+      undefined,
+      false,
+      project,
+      false,
+      false,
+      "review",
+      true,
+    ))
+      events.push(event);
+    expect(events).toHaveLength(1);
+    const body = JSON.parse(fetch.mock.calls[0][1].body);
+    expect(body).toMatchObject({
+      model: "example:cloud",
+      file_tools: true,
+      projectId: "native-id",
+      shareContext: true,
+      skill: "review",
+      allowEdits: true,
+      think: false,
+    });
+    expect(JSON.stringify(body)).not.toContain("private.txt");
+  });
+
   it.each([
     {
       name: "partial text and no terminal event after a completed download",
@@ -76,6 +207,30 @@ describe("sendMessage", () => {
   ])("handles $name", async ({ sent, expected }) => {
     const body = sent.map((event) => JSON.stringify(event)).join("\n");
     expect(await collectEvents(body)).toMatchObject(expected);
+  });
+
+  it("reports a failure to open the stream and ignores an intentional stop", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockRejectedValue(new TypeError("disconnected")),
+    );
+    const controller = new AbortController();
+    const collect = async () => {
+      const events = [];
+      for await (const event of sendMessage(
+        "new",
+        "example",
+        new Model({ model: "test" }),
+        undefined,
+        controller.signal,
+      ))
+        events.push(event);
+      return events;
+    };
+    expect(await collect()).toMatchObject([interruption]);
+    controller.abort();
+    expect(await collect()).toHaveLength(0);
   });
 
   it("reports an interruption when the connection resets", async () => {
@@ -169,6 +324,12 @@ describe("getIntegrationStatuses", () => {
     vi.unstubAllGlobals();
   });
 
+  it("rejects malformed integration metadata before Apps renders", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}")));
+    await expect(getIntegrationStatuses()).rejects.toThrow(
+      "Invalid integration list",
+    );
+  });
   it("returns desktop and launcher integration metadata", async () => {
     const fetch = vi.fn().mockResolvedValue(
       new Response(

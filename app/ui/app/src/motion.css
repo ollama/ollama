@@ -1,0 +1,238 @@
+:root {
+  --motion-feedback: 110ms;
+  --motion-panel: 150ms;
+  --motion-sidebar: 200ms;
+  --ease-arrive: cubic-bezier(0.2, 0.75, 0.25, 1);
+  --ease-shift: cubic-bezier(0.22, 0.65, 0.3, 1);
+}
+
+@keyframes reveal {
+  from {
+    opacity: 0.62;
+  }
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+    translate: 0 3px;
+  }
+}
+@keyframes mark-turn {
+  0%,
+  32% {
+    background-color: rgb(89 155 255 / 13%);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+@keyframes typing {
+  0%,
+  60%,
+  100% {
+    opacity: 0.35;
+  }
+  30% {
+    opacity: 1;
+  }
+}
+@keyframes copy-confirmed {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  12%,
+  50% {
+    opacity: 1;
+  }
+}
+
+.typing-indicator > span {
+  @apply size-1.5 rounded-full bg-neutral-400 dark:bg-neutral-500;
+}
+
+.apps-copy-hint[data-closed],
+.action-menu[data-closed],
+.composer-menu[data-closed],
+.dialog-layer[data-closed] {
+  opacity: 0;
+}
+:is(.action-menu, .composer-menu, .dialog-layer)[data-leave] {
+  pointer-events: none;
+}
+
+.history-group[aria-expanded="true"] > svg:first-child,
+.message-details button[aria-expanded="true"] > svg {
+  transform: rotate(90deg);
+}
+.message-detail-panel {
+  grid-template-rows: 1fr;
+}
+.message-detail-panel[data-closed] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .message-details button > svg {
+    transition: transform var(--motion-panel) var(--ease-shift);
+  }
+  .message-detail-panel {
+    transition:
+      grid-template-rows 180ms var(--ease-shift),
+      opacity var(--motion-panel) ease-out;
+  }
+  .message-detail-panel[data-leave] {
+    transition-duration: 130ms, 90ms;
+  }
+  .desktop-shell:not([data-resizing]) {
+    transition: grid-template-columns var(--motion-sidebar) var(--ease-shift);
+  }
+  .desktop-shell:not([data-resizing]) .desktop-header {
+    transition: padding-left var(--motion-sidebar) var(--ease-shift);
+  }
+  .history-group > svg:first-child {
+    transition: transform var(--motion-feedback) ease-out;
+  }
+  .sidebar-resize::before {
+    transition: background-color var(--motion-feedback) ease-out;
+  }
+  .history-panel {
+    transition:
+      transform var(--motion-sidebar) var(--ease-shift),
+      visibility 0s;
+  }
+  .history-panel[inert] {
+    transition-delay: 0s, var(--motion-sidebar);
+  }
+  .history-shade,
+  .header-shortcuts {
+    transition:
+      opacity var(--motion-panel) ease-out,
+      visibility 0s;
+  }
+  .history-shade[inert],
+  .header-shortcuts[inert] {
+    transition-delay: 0s, var(--motion-panel);
+  }
+  .mode-switch::before {
+    transition:
+      transform var(--motion-sidebar) var(--ease-shift),
+      opacity var(--motion-feedback);
+  }
+  .desktop-shell
+    :is(
+      button,
+      .sidebar-item,
+      .history-row,
+      .composer,
+      .recent-chats a,
+      .project-controls label
+    ),
+  :is(.action-menu, .composer-menu, .search-panel) button {
+    transition-property: color, background-color, border-color, opacity;
+    transition-duration: var(--motion-feedback);
+    transition-timing-function: ease-out;
+  }
+  :is(.history-row, .action-menu, .composer-menu, .search-panel)
+    :is([role="option"], [aria-current]) {
+    transition-duration: 70ms;
+  }
+  .desktop-shell
+    :is(
+      .window-button,
+      .icon-button,
+      .mode-switch button,
+      .composer-row button
+    ):enabled:active {
+    background-color: rgb(128 128 128 / 19%);
+  }
+  .favorite-button svg {
+    transition:
+      color var(--motion-panel),
+      fill var(--motion-panel);
+  }
+  .favorite-button[aria-pressed="false"] svg {
+    fill: transparent;
+  }
+
+  .composer-menu,
+  .action-menu,
+  .apps-copy-hint,
+  .dialog-layer {
+    transition:
+      opacity var(--motion-feedback) ease-out,
+      translate var(--motion-panel) var(--ease-arrive);
+  }
+  :is(.composer-menu, .action-menu, .apps-copy-hint)[data-closed] {
+    translate: 0 -3px;
+  }
+  :is(
+      .composer-menu[data-side="top"],
+      .action-menu[data-anchor^="top"]
+    )[data-closed] {
+    translate: 0 3px;
+  }
+  :is(
+      .composer-menu,
+      .action-menu,
+      .apps-copy-hint,
+      .dialog-layer
+    )[data-leave] {
+    transition-duration: 90ms;
+    transition-timing-function: ease-in;
+  }
+  .dialog-layer .search-panel {
+    transition: translate var(--motion-panel) var(--ease-arrive);
+  }
+  .dialog-layer[data-closed] .search-panel {
+    translate: 0 4px;
+  }
+  .dialog-layer[data-leave] .search-panel {
+    transition-duration: 90ms;
+  }
+  .workspace-view:not([data-initial]),
+  .jump-latest,
+  .model-loading,
+  .claude-connected-backdrop,
+  .file-overlay {
+    animation: reveal var(--motion-panel) ease-out;
+  }
+  .project-controls,
+  .skill-tag,
+  .attachment-list > div,
+  .edit-request,
+  .settings-saved,
+  .chat-turn[data-arriving]:not(:target),
+  .claude-connected-dialog {
+    animation: appear var(--motion-panel) var(--ease-arrive);
+  }
+  .chat-turn:target {
+    animation: mark-turn 1.35s ease-out;
+  }
+  .apps-copy-card-feedback {
+    animation: copy-confirmed 850ms ease-out both;
+  }
+  .typing-indicator > span {
+    animation: typing 1.3s infinite;
+  }
+  .typing-indicator > span:nth-child(2) {
+    animation-delay: 130ms;
+  }
+  .typing-indicator > span:nth-child(3) {
+    animation-delay: 260ms;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+  .chat-turn:target {
+    box-shadow: inset 3px 0 var(--color-blue-500);
+  }
+}

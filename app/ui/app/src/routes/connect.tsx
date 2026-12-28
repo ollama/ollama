@@ -1,6 +1,5 @@
-import { AppSidebar } from "@/components/AppSidebar";
+import { AppLayout } from "@/components/AppSidebar";
 import { ConnectAppsScreen } from "@/components/Onboarding";
-import { SidebarLayout } from "@/components/layout/layout";
 import { createFileRoute } from "@tanstack/react-router";
 
 export const Route = createFileRoute("/connect")({
@@ -9,8 +8,8 @@ export const Route = createFileRoute("/connect")({
 
 function ConnectRoute() {
   return (
-    <SidebarLayout title="Apps" sidebar={<AppSidebar current="apps" />}>
+    <AppLayout current="apps">
       <ConnectAppsScreen />
-    </SidebarLayout>
+    </AppLayout>
   );
 }

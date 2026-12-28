@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Settings as SettingsType } from "@/gotypes";
 import { Badge } from "./ui/badge";
 import Settings from "./Settings";
+import { AccountMenu } from "./AccountMenu";
 
 const mocks = vi.hoisted(() => ({
   resetClaudeMappings: vi.fn(),
@@ -11,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   updateSettings: vi.fn(),
   updateCloudSetting: vi.fn(),
   refetchUser: vi.fn(),
+  plan: "pro",
   disconnectUser: vi.fn(),
   isWindows: false,
   queryClient: {
@@ -44,13 +46,30 @@ vi.mock("@/components/CodexDesktopModelsSettings", () => ({
   ),
 }));
 
+vi.mock("@headlessui/react", async (importOriginal) =>
+  Object.assign(
+    {},
+    await importOriginal<typeof import("@headlessui/react")>(),
+    {
+      Transition: "div",
+      Dialog: "div",
+      DialogPanel: "div",
+      DialogTitle: "h2",
+      Menu: "div",
+      MenuButton: "button",
+      MenuItems: "div",
+      MenuItem: "div",
+    },
+  ),
+);
+
 vi.mock("@/hooks/useUser", () => ({
   useUser: () => ({
     user: {
       id: "paid-user-id",
       name: "Paid user",
       email: "paid@example.com",
-      plan: "pro",
+      plan: mocks.plan,
     },
     isAuthenticated: true,
     refreshUser: vi.fn(),
@@ -158,10 +177,11 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-describe("Settings reset interactions", () => {
+describe("Settings interactions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.isWindows = false;
+    mocks.plan = "pro";
     mocks.settings = new SettingsType({ ContextLength: 65_536 });
     mocks.updateSettings.mockResolvedValue({ settings: mocks.settings });
     mocks.updateCloudSetting.mockResolvedValue({
@@ -182,6 +202,85 @@ describe("Settings reset interactions", () => {
       OLLAMA_TOOLS: false,
     });
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  });
+
+  it("lets the native thumb track a drag and saves only the final step", async () => {
+    const save = deferred<{ settings: SettingsType }>();
+    mocks.updateSettings.mockReturnValueOnce(save.promise);
+    let renderer;
+    try {
+      await act(async () => {
+        renderer = create(<Settings />);
+      });
+      const root = renderer!.root;
+      const range = root.findByProps({ type: "range" });
+      const target = {
+        valueAsNumber: 4,
+        setPointerCapture: vi.fn(),
+        focus: vi.fn(),
+      };
+      await act(async () => {
+        range.props.onPointerDown({
+          button: 0,
+          pointerId: 1,
+          currentTarget: target,
+        });
+      });
+      expect(target.setPointerCapture).not.toHaveBeenCalled();
+      for (const step of [3, 2, 1]) {
+        target.valueAsNumber = step;
+        await act(async () => {
+          range.props.onChange({ currentTarget: target });
+        });
+        expect(range.props.value).toBe(step);
+      }
+      expect(range.props["aria-valuetext"]).toBe("8k");
+      expect(mocks.updateSettings).not.toHaveBeenCalled();
+      await act(async () => {
+        range.props.onPointerUp({ currentTarget: target });
+      });
+      expect(mocks.updateSettings).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ ContextLength: 8192 }),
+      );
+      expect(root.findAllByType(Badge)).toHaveLength(0);
+      await act(async () => {
+        save.resolve({ settings: new SettingsType({ ContextLength: 8192 }) });
+        await save.promise;
+      });
+      expect(textContent(root.findByType(Badge))).toBe("Saved");
+    } finally {
+      await act(async () => renderer?.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("discards canceled drags and accepts a keyboard change afterwards", async () => {
+    let renderer;
+    try {
+      await act(async () => {
+        renderer = create(<Settings />);
+      });
+      const range = renderer!.root.findByProps({ type: "range" });
+      const currentTarget = { valueAsNumber: 0, focus: vi.fn() };
+      await act(async () => {
+        range.props.onPointerDown({ button: 0, currentTarget });
+      });
+      await act(async () => range.props.onChange({ currentTarget }));
+      expect(range.props["aria-valuetext"]).toBe("4k");
+      await act(async () => range.props.onPointerCancel());
+      expect(range.props["aria-valuetext"]).toBe("64k");
+      await act(async () => range.props.onPointerUp({ currentTarget }));
+      expect(mocks.updateSettings).not.toHaveBeenCalled();
+      await act(async () => {
+        range.props.onChange({ currentTarget: { valueAsNumber: 5 } });
+      });
+      expect(mocks.updateSettings).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ ContextLength: 131072 }),
+      );
+    } finally {
+      await act(async () => renderer?.unmount());
+      vi.unstubAllGlobals();
+    }
   });
 
   it("locks every control and shows Saved after reset succeeds", async () => {
@@ -270,23 +369,31 @@ describe("Settings reset interactions", () => {
     }
   });
 
-  it("reloads Settings after signing out", async () => {
+  it("signs out from the sidebar and hides upgrades on paid accounts", async () => {
     let renderer;
     try {
       await act(async () => {
-        renderer = create(<Settings />);
+        renderer = create(<AccountMenu />);
         await Promise.resolve();
       });
-
+      expect(textContent(renderer!.root)).toContain("paid@example.com");
+      expect(textContent(renderer!.root)).not.toContain("Upgrade");
+      expect(textContent(renderer!.root)).toContain("Manage account");
       const signOutButton = renderer!.root
         .findAllByType("button")
-        .find((button) => textContent(button) === "Sign out");
+        .find((button) => textContent(button) === "Sign out…");
       if (!signOutButton) throw new Error("Sign out button not found");
 
       await act(async () => {
         signOutButton.props.onClick();
-        await Promise.resolve();
-        await Promise.resolve();
+      });
+      expect(mocks.disconnectUser).not.toHaveBeenCalled();
+      const confirmation = renderer!.root
+        .findAllByType("button")
+        .find((button) => textContent(button) === "Sign out");
+      if (!confirmation) throw new Error("Missing sign-out confirmation");
+      await act(async () => {
+        await confirmation.props.onClick();
       });
 
       expect(mocks.disconnectUser).toHaveBeenCalledOnce();

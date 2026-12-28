@@ -1,20 +1,21 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { renameChat } from "@/api";
+import { patchChatInfo } from "@/lib/chatHistory";
+import { historyScope } from "./useHistoryView";
 
 export function useRenameChat() {
-  const queryClient = useQueryClient();
-
+  const client = useQueryClient();
   return useMutation({
+    scope: historyScope,
     mutationFn: ({ chatId, title }: { chatId: string; title: string }) =>
       renameChat(chatId, title),
-    onSuccess: (_, { chatId }) => {
-      // Invalidate and refetch chats list
-      queryClient.invalidateQueries({ queryKey: ["chats"] });
-      // Invalidate the specific chat to update its title
-      queryClient.invalidateQueries({ queryKey: ["chat", chatId] });
+    onMutate: ({ chatId, title }) => patchChatInfo(client, chatId, { title }),
+    onSuccess: (_, { chatId, title }) => {
+      patchChatInfo(client, chatId, { title });
     },
-    onError: (error) => {
-      console.error("Failed to rename chat:", error);
+    onError: (_, { chatId }, previous) => {
+      if (previous) patchChatInfo(client, chatId, { title: previous.title });
+      void client.invalidateQueries({ queryKey: ["chats"] });
     },
   });
 }

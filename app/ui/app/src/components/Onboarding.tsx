@@ -1024,7 +1024,7 @@ export function ConnectAppsScreen({
           copied ? `${item.name} command copied` : `Copy ${item.name} command`
         }
         title={item.description}
-        className="relative isolate flex min-w-0 items-center gap-3 rounded-2xl border border-neutral-200 bg-white px-4 py-3 text-left transition-colors duration-700 hover:bg-neutral-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-500 motion-reduce:transition-none dark:border-neutral-700 dark:bg-neutral-900 dark:hover:bg-neutral-800"
+        className="relative isolate flex min-w-0 items-center gap-3 rounded-2xl border border-neutral-200 bg-white px-4 py-3 text-left transition-colors duration-150 hover:bg-neutral-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-500 motion-reduce:transition-none dark:border-neutral-700 dark:bg-neutral-900 dark:hover:bg-neutral-800"
       >
         {copied && (
           <span
@@ -1043,13 +1043,13 @@ export function ConnectAppsScreen({
   const claudeRow = claudeIntegration ? (
     <div
       id={`integration-${claudeIntegration.id}`}
-      className="flex items-center gap-4 rounded-2xl border border-neutral-200 bg-neutral-50 px-5 py-3 transition-colors duration-700 motion-reduce:transition-none dark:border-neutral-700 dark:bg-neutral-800/50"
+      className="flex items-center gap-4 rounded-2xl border border-neutral-200 bg-neutral-50 px-5 py-3 transition-colors duration-150 motion-reduce:transition-none dark:border-neutral-700 dark:bg-neutral-800/50"
     >
       <div className="flex min-w-0 flex-1 items-center gap-4">
         <LaunchCommandIcon id={claudeIntegration.id} />
         <div className="min-w-0">
           <p className="text-base font-medium text-neutral-950 dark:text-neutral-100">
-            Claude Code
+            {claudeIntegration.name}
           </p>
           <p
             role={claudeGuidance ? "alert" : undefined}
@@ -1103,7 +1103,7 @@ export function ConnectAppsScreen({
                   <section aria-labelledby="recommended-heading">
                     <h2
                       id="recommended-heading"
-                      className="text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500"
+                      className="text-xs font-medium uppercase tracking-wider text-neutral-600 dark:text-neutral-400"
                     >
                       Recommended
                     </h2>
@@ -1123,7 +1123,7 @@ export function ConnectAppsScreen({
                   <section aria-labelledby="terminal-heading">
                     <h2
                       id="terminal-heading"
-                      className="text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500"
+                      className="text-xs font-medium uppercase tracking-wider text-neutral-600 dark:text-neutral-400"
                     >
                       {isWindows ? "Apps" : "Other apps"}
                     </h2>

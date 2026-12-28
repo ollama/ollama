@@ -5,7 +5,7 @@ import { useChat } from "./useChats";
 import { useSettings } from "./useSettings.ts";
 import { Model } from "@/gotypes";
 import { getTotalVRAM } from "@/utils/vram.ts";
-import { getInferenceCompute } from "@/api";
+import { getInferenceCompute, isCloudName } from "@/api";
 import { useCloudStatus } from "./useCloudStatus";
 
 export function recommendDefaultModel(totalVRAM: number): string {
@@ -19,9 +19,9 @@ export function recommendDefaultModel(totalVRAM: number): string {
   return "gpt-oss:20b";
 }
 
-export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
+export function useSelectedModel(currentChatId?: string) {
   const { settings, setSettings } = useSettings();
-  const { data: models = [], isLoading } = useModels(searchQuery || "");
+  const { data: models = [], isLoading } = useModels();
   const { cloudDisabled } = useCloudStatus();
   const { data: chatData, isLoading: isChatLoading } = useChat(
     currentChatId && currentChatId !== "new" ? currentChatId : "",
@@ -33,10 +33,10 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
     enabled: !settings.selectedModel, // Only fetch if no model is selected
   });
 
-  const inferenceComputes = inferenceComputeResponse?.inferenceComputes || [];
+  const inferenceComputes = inferenceComputeResponse?.inferenceComputes;
 
   const totalVRAM = useMemo(
-    () => getTotalVRAM(inferenceComputes),
+    () => getTotalVRAM(inferenceComputes ?? []),
     [inferenceComputes],
   );
 
@@ -50,7 +50,7 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
 
   const selectedModel: Model | null = useMemo(() => {
     // If cloud is disabled and selected model ends with cloud, switch to a local default.
-    if (cloudDisabled && settings.selectedModel?.endsWith("cloud")) {
+    if (cloudDisabled && isCloudName(settings.selectedModel ?? "")) {
       return (
         models.find((m) => m.model === recommendedModel) ||
         models.find((m) => !m.isCloud()) ||
@@ -75,7 +75,7 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
       baseModelsToMigrate.includes(settings.selectedModel);
 
     if (shouldMigrate) {
-      const cloudModel = `${settings.selectedModel}cloud`;
+      const cloudModel = `${settings.selectedModel}:cloud`;
       return (
         models.find((m) => m.model === cloudModel) ||
         new Model({
@@ -91,7 +91,7 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
       (settings.selectedModel &&
         new Model({
           model: settings.selectedModel,
-          cloud: settings.selectedModel.endsWith("cloud"),
+          cloud: isCloudName(settings.selectedModel),
           ollama_host: false,
         })) ||
       null
@@ -99,6 +99,7 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
   }, [
     models,
     settings.selectedModel,
+    settings.turboEnabled,
     cloudDisabled,
     recommendedModel,
   ]);
@@ -108,7 +109,7 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
 
     if (
       cloudDisabled &&
-      settings.selectedModel?.endsWith("cloud") &&
+      isCloudName(settings.selectedModel ?? "") &&
       selectedModel.model !== settings.selectedModel
     ) {
       setSettings({ SelectedModel: selectedModel.model });
@@ -125,6 +126,8 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
     selectedModel,
     cloudDisabled,
     settings.selectedModel,
+    settings.turboEnabled,
+    setSettings,
   ]);
 
   // Set model from chat history when chat data loads
@@ -169,7 +172,7 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
   useEffect(() => {
     if (
       isLoading ||
-      inferenceComputes.length === 0 ||
+      !inferenceComputes?.length ||
       models.length === 0 ||
       settings.selectedModel
     ) {
@@ -189,8 +192,10 @@ export function useSelectedModel(currentChatId?: string, searchQuery?: string) {
     }
   }, [
     isLoading,
-    inferenceComputes.length,
-    models.length,
+    inferenceComputes?.length,
+    models,
+    recommendedModel,
+    setSettings,
     settings.selectedModel,
     cloudDisabled,
   ]);

@@ -1,0 +1,195 @@
+@layer components {
+  .model-library {
+    @apply flex-1 min-h-0 overflow-y-auto overscroll-contain text-sm text-neutral-900 dark:text-neutral-100;
+    container-type: inline-size;
+  }
+  .library-body {
+    @apply mx-auto w-full max-w-[54rem] px-8 pt-3 pb-12;
+  }
+  .model-tabs {
+    @apply relative isolate inline-grid grid-cols-2 gap-0.5 rounded-[11px] bg-neutral-500/10 p-[3px] text-sm font-medium dark:bg-white/[.075];
+  }
+  .model-tabs::before {
+    @apply inset-y-[3px] left-[3px] rounded-[8px] shadow-sm;
+    width: calc(50% - 4px);
+  }
+  .model-tabs[data-installed="true"]::before {
+    transform: translateX(calc(100% + 2px));
+  }
+  .model-tabs button {
+    @apply rounded-[8px] px-3 py-1.5 text-neutral-600 aria-pressed:text-neutral-950 dark:text-neutral-400 dark:aria-pressed:text-white;
+  }
+  .model-button {
+    @apply inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-neutral-500/10 px-3 py-2 text-[13px] leading-4 font-medium hover:bg-neutral-500/20 disabled:opacity-50 dark:bg-white/10 dark:hover:bg-white/15;
+  }
+  .model-button[data-primary] {
+    @apply bg-neutral-900 text-white enabled:hover:bg-neutral-700 dark:bg-neutral-100 dark:text-neutral-900 dark:enabled:hover:bg-white;
+  }
+  .model-muted {
+    @apply text-neutral-500 dark:text-neutral-400;
+  }
+  .model-search {
+    @apply flex items-center gap-2.5 rounded-xl border border-neutral-200 bg-neutral-500/[.035] px-3.5 py-2.5 focus-within:border-neutral-400 dark:bg-white/5 dark:border-white/10 dark:focus-within:border-white/35;
+  }
+  .model-select {
+    @apply relative flex items-center gap-1 rounded-lg bg-neutral-500/[.075] hover:bg-neutral-500/[.13] text-[13px] font-medium dark:bg-white/[.075] dark:hover:bg-white/10;
+  }
+  .model-select select {
+    @apply appearance-none rounded-lg py-1.5 pl-2.5 pr-7 bg-transparent cursor-pointer focus-visible:outline-blue-500;
+  }
+  .model-select:has(select[data-chosen="true"]) {
+    @apply bg-neutral-900 text-white dark:bg-white dark:text-neutral-900;
+  }
+  .model-select option {
+    @apply bg-white text-neutral-900 dark:bg-neutral-800 dark:text-white;
+  }
+  .model-rows {
+    @apply divide-y divide-neutral-200 dark:divide-white/10;
+  }
+  .model-row {
+    @apply relative flex items-center gap-3 py-4 text-left w-full;
+  }
+  button.model-row {
+    @apply isolate;
+  }
+  button.model-row::before {
+    content: "";
+    @apply absolute -z-10 -inset-x-3 inset-y-0 rounded-xl;
+  }
+  button.model-row:is(:hover, :focus-visible)::before {
+    @apply bg-neutral-500/[.065];
+    @media (prefers-color-scheme: dark) {
+      background-color: rgb(255 255 255 / 4.5%);
+    }
+  }
+  .model-name {
+    @apply text-[15px] leading-5 font-semibold break-words;
+    overflow-wrap: anywhere;
+  }
+  .model-meta {
+    @apply mt-1 text-[13px] leading-5 text-neutral-500 dark:text-neutral-400;
+  }
+  .model-tag {
+    @apply inline-flex items-center gap-1 rounded-md bg-neutral-500/10 px-1.5 py-0.5 text-xs font-medium text-neutral-600 dark:text-neutral-300;
+  }
+  .model-tag[data-ready] {
+    @apply text-emerald-700 bg-emerald-500/10 dark:text-emerald-300;
+  }
+  .model-details {
+    @apply flex flex-wrap items-center gap-x-1.5 gap-y-1;
+  }
+  .model-details > span + span::before {
+    content: "·";
+    margin-right: 0.375rem;
+  }
+  .model-details > span {
+    @apply inline-flex items-center gap-1;
+  }
+  .variant-panel {
+    container-type: inline-size;
+  }
+  @container (max-width: 610px) {
+    .library-body {
+      @apply px-5;
+    }
+    .model-filters {
+      @apply gap-1.5;
+    }
+    .model-select select {
+      @apply pl-2 pr-6 text-xs;
+    }
+    .model-row {
+      @apply gap-2;
+    }
+  }
+  @container (max-width: 455px) {
+    .library-body {
+      @apply px-4;
+    }
+    .model-tabs button {
+      @apply px-2;
+    }
+    .model-extra {
+      @apply hidden;
+    }
+    .model-button {
+      @apply px-2.5;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .model-tabs::before {
+    transition: transform var(--motion-panel) var(--ease-arrive);
+  }
+  .model-search,
+  .model-select,
+  .model-button,
+  button.model-row::before {
+    transition:
+      background-color var(--motion-feedback),
+      border-color var(--motion-feedback),
+      color var(--motion-feedback);
+  }
+  .model-results,
+  .model-transfer {
+    animation: reveal var(--motion-panel) ease-out;
+  }
+}
+
+@layer components {
+  .library-body.studio-body {
+    @apply max-w-[48rem] pt-0;
+  }
+  .studio-tabs {
+    @apply sticky top-0 z-10 bg-white dark:bg-neutral-900 flex items-center gap-1 py-3 mb-5 overflow-x-auto border-b border-neutral-200 dark:border-white/10;
+  }
+  .studio-tabs button {
+    @apply shrink-0 inline-flex justify-center items-center gap-1.5 px-3 py-2 rounded-lg text-[13px] font-medium text-neutral-600 hover:bg-neutral-500/10 aria-pressed:bg-neutral-500/[.13] aria-pressed:text-neutral-950 dark:text-neutral-400 dark:aria-pressed:text-white dark:aria-pressed:bg-white/10;
+  }
+  .studio-drop,
+  .studio-empty {
+    @apply flex flex-col text-center items-center justify-center w-full rounded-2xl border border-dashed border-neutral-300 bg-neutral-500/[.035] py-8 px-4 dark:bg-white/[.025] dark:border-white/20;
+  }
+  .studio-empty {
+    @apply min-h-60;
+  }
+  .studio-drop:is([data-drag="true"], :enabled:hover) {
+    @apply bg-neutral-500/[.085] border-neutral-400;
+  }
+  .studio-drop[data-compact="true"] {
+    @apply flex-row gap-2 rounded-lg p-2 text-[13px];
+  }
+  .studio-label {
+    @apply block text-sm font-medium;
+  }
+  .studio-field {
+    @apply block w-full min-w-0 mt-2 rounded-xl border border-neutral-200 bg-neutral-500/[.025] py-3 px-3.5 text-[15px] leading-6 font-normal resize-y max-h-80 outline-none placeholder:text-neutral-500 focus:border-neutral-500 disabled:opacity-70 dark:border-white/15 dark:focus:border-white/45 dark:bg-white/5 dark:placeholder:text-neutral-400;
+  }
+  .studio-body .model-button[aria-pressed="true"] {
+    @apply bg-neutral-200 dark:bg-white/20;
+  }
+  @container (max-width: 610px) {
+    .studio-tabs {
+      @apply justify-between gap-0;
+    }
+    .studio-tabs button {
+      @apply px-2 text-xs;
+    }
+  }
+  @container (max-width: 510px) {
+    .studio-tabs button {
+      @apply flex-col;
+    }
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .studio-tabs button,
+  .studio-drop,
+  .studio-field {
+    transition:
+      background-color var(--motion-feedback),
+      border-color var(--motion-feedback),
+      color var(--motion-feedback);
+  }
+}

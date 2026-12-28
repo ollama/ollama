@@ -2,9 +2,8 @@ import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useChat } from "@/hooks/useChats";
 import Chat from "@/components/Chat";
 import { getChat } from "@/api";
-import { SidebarLayout } from "@/components/layout/layout";
-import { ChatSidebar } from "@/components/ChatSidebar";
-import { useEffect } from "react";
+import { AppLayout } from "@/components/AppSidebar";
+import { Suspense, useEffect } from "react";
 import { useSettings } from "@/hooks/useSettings";
 
 export const Route = createFileRoute("/c/$chatId")({
@@ -19,11 +18,13 @@ export const Route = createFileRoute("/c/$chatId")({
     }
   },
   loader: async ({ context, params }) => {
-    if (params.chatId !== "new") {
-      context.queryClient.ensureQueryData({
+    if (
+      params.chatId !== "new" &&
+      !context.queryClient.getQueryData(["chat", params.chatId])
+    ) {
+      void context.queryClient.prefetchQuery({
         queryKey: ["chat", params.chatId],
         queryFn: () => getChat(params.chatId),
-        staleTime: 1500,
       });
     }
   },
@@ -32,13 +33,6 @@ export const Route = createFileRoute("/c/$chatId")({
 function RouteComponent() {
   const { chatId } = Route.useParams();
   const { settingsData, setSettings } = useSettings();
-
-  // Always call hooks at the top level - use a flag to skip data when chatId is a special view
-  const {
-    data: chatData,
-    isLoading: chatLoading,
-    error: chatError,
-  } = useChat(chatId === "new" ? "" : chatId);
 
   useEffect(() => {
     if (!settingsData) {
@@ -54,43 +48,40 @@ function RouteComponent() {
     });
   }, [chatId, settingsData, setSettings]);
 
-  // Handle "new" chat case - just use Chat component which handles everything
-  if (chatId === "new") {
-    return (
-      <SidebarLayout sidebar={<ChatSidebar currentChatId={chatId} />}>
-        <Chat chatId={chatId} />
-      </SidebarLayout>
-    );
-  }
-
-  // Handle existing chat case
-  if (chatLoading) {
-    return (
-      <SidebarLayout sidebar={<ChatSidebar currentChatId={chatId} />}>
-        <div className="p-4">Loading chat...</div>
-      </SidebarLayout>
-    );
-  }
-
-  if (chatError) {
-    return (
-      <SidebarLayout sidebar={<ChatSidebar currentChatId={chatId} />}>
-        <div className="p-4 text-red-500">Error loading chat</div>
-      </SidebarLayout>
-    );
-  }
-
-  if (!chatData) {
-    return (
-      <SidebarLayout sidebar={<ChatSidebar currentChatId={chatId} />}>
-        <div className="p-4">Chat not found</div>
-      </SidebarLayout>
-    );
-  }
-
   return (
-    <SidebarLayout sidebar={<ChatSidebar currentChatId={chatId} />}>
-      <Chat chatId={chatId} />
-    </SidebarLayout>
+    <AppLayout current="chat" chatId={chatId}>
+      <ChatContent key={chatId} chatId={chatId} />
+    </AppLayout>
+  );
+}
+
+function ChatContent({ chatId }: { chatId: string }) {
+  const { data, isLoading, error, refetch } = useChat(
+    chatId === "new" ? "" : chatId,
+  );
+  if (chatId === "new" || data?.chat?.id)
+    return (
+      <Suspense
+        fallback={
+          <div className="m-auto text-sm text-neutral-500" role="status">
+            Loading chat…
+          </div>
+        }
+      >
+        <Chat chatId={chatId} chat={data?.chat} />
+      </Suspense>
+    );
+  return (
+    <div className="m-auto text-sm text-neutral-500" role="status">
+      {isLoading ? (
+        "Loading chat…"
+      ) : error ? (
+        <button onClick={() => void refetch()}>
+          Couldn’t load chat. Retry
+        </button>
+      ) : (
+        "Chat not found"
+      )}
+    </div>
   );
 }

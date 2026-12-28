@@ -11,13 +11,21 @@
 // Import Routes
 
 import { Route as rootRoute } from './routes/__root'
+import { Route as StudioImport } from './routes/studio'
 import { Route as SettingsImport } from './routes/settings'
 import { Route as OnboardingImport } from './routes/onboarding'
+import { Route as ModelsImport } from './routes/models'
 import { Route as ConnectImport } from './routes/connect'
 import { Route as IndexImport } from './routes/index'
 import { Route as CChatIdImport } from './routes/c.$chatId'
 
 // Create/Update Routes
+
+const StudioRoute = StudioImport.update({
+  id: '/studio',
+  path: '/studio',
+  getParentRoute: () => rootRoute,
+} as any)
 
 const SettingsRoute = SettingsImport.update({
   id: '/settings',
@@ -28,6 +36,12 @@ const SettingsRoute = SettingsImport.update({
 const OnboardingRoute = OnboardingImport.update({
   id: '/onboarding',
   path: '/onboarding',
+  getParentRoute: () => rootRoute,
+} as any)
+
+const ModelsRoute = ModelsImport.update({
+  id: '/models',
+  path: '/models',
   getParentRoute: () => rootRoute,
 } as any)
 
@@ -67,6 +81,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ConnectImport
       parentRoute: typeof rootRoute
     }
+    '/models': {
+      id: '/models'
+      path: '/models'
+      fullPath: '/models'
+      preLoaderRoute: typeof ModelsImport
+      parentRoute: typeof rootRoute
+    }
     '/onboarding': {
       id: '/onboarding'
       path: '/onboarding'
@@ -79,6 +100,13 @@ declare module '@tanstack/react-router' {
       path: '/settings'
       fullPath: '/settings'
       preLoaderRoute: typeof SettingsImport
+      parentRoute: typeof rootRoute
+    }
+    '/studio': {
+      id: '/studio'
+      path: '/studio'
+      fullPath: '/studio'
+      preLoaderRoute: typeof StudioImport
       parentRoute: typeof rootRoute
     }
     '/c/$chatId': {
@@ -96,16 +124,20 @@ declare module '@tanstack/react-router' {
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/connect': typeof ConnectRoute
+  '/models': typeof ModelsRoute
   '/onboarding': typeof OnboardingRoute
   '/settings': typeof SettingsRoute
+  '/studio': typeof StudioRoute
   '/c/$chatId': typeof CChatIdRoute
 }
 
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/connect': typeof ConnectRoute
+  '/models': typeof ModelsRoute
   '/onboarding': typeof OnboardingRoute
   '/settings': typeof SettingsRoute
+  '/studio': typeof StudioRoute
   '/c/$chatId': typeof CChatIdRoute
 }
 
@@ -113,33 +145,61 @@ export interface FileRoutesById {
   __root__: typeof rootRoute
   '/': typeof IndexRoute
   '/connect': typeof ConnectRoute
+  '/models': typeof ModelsRoute
   '/onboarding': typeof OnboardingRoute
   '/settings': typeof SettingsRoute
+  '/studio': typeof StudioRoute
   '/c/$chatId': typeof CChatIdRoute
 }
 
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/connect' | '/onboarding' | '/settings' | '/c/$chatId'
+  fullPaths:
+    | '/'
+    | '/connect'
+    | '/models'
+    | '/onboarding'
+    | '/settings'
+    | '/studio'
+    | '/c/$chatId'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/connect' | '/onboarding' | '/settings' | '/c/$chatId'
-  id: '__root__' | '/' | '/connect' | '/onboarding' | '/settings' | '/c/$chatId'
+  to:
+    | '/'
+    | '/connect'
+    | '/models'
+    | '/onboarding'
+    | '/settings'
+    | '/studio'
+    | '/c/$chatId'
+  id:
+    | '__root__'
+    | '/'
+    | '/connect'
+    | '/models'
+    | '/onboarding'
+    | '/settings'
+    | '/studio'
+    | '/c/$chatId'
   fileRoutesById: FileRoutesById
 }
 
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   ConnectRoute: typeof ConnectRoute
+  ModelsRoute: typeof ModelsRoute
   OnboardingRoute: typeof OnboardingRoute
   SettingsRoute: typeof SettingsRoute
+  StudioRoute: typeof StudioRoute
   CChatIdRoute: typeof CChatIdRoute
 }
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   ConnectRoute: ConnectRoute,
+  ModelsRoute: ModelsRoute,
   OnboardingRoute: OnboardingRoute,
   SettingsRoute: SettingsRoute,
+  StudioRoute: StudioRoute,
   CChatIdRoute: CChatIdRoute,
 }
 
@@ -155,8 +215,10 @@ export const routeTree = rootRoute
       "children": [
         "/",
         "/connect",
+        "/models",
         "/onboarding",
         "/settings",
+        "/studio",
         "/c/$chatId"
       ]
     },
@@ -166,11 +228,17 @@ export const routeTree = rootRoute
     "/connect": {
       "filePath": "connect.tsx"
     },
+    "/models": {
+      "filePath": "models.tsx"
+    },
     "/onboarding": {
       "filePath": "onboarding.tsx"
     },
     "/settings": {
       "filePath": "settings.tsx"
+    },
+    "/studio": {
+      "filePath": "studio.tsx"
     },
     "/c/$chatId": {
       "filePath": "c.$chatId.tsx"

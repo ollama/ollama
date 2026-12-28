@@ -1,5 +1,4 @@
-import { AppSidebar } from "@/components/AppSidebar";
-import { SidebarLayout } from "@/components/layout/layout";
+import { AppLayout } from "@/components/AppSidebar";
 import { createFileRoute } from "@tanstack/react-router";
 import Settings from "@/components/Settings";
 
@@ -9,8 +8,8 @@ export const Route = createFileRoute("/settings")({
 
 function SettingsRoute() {
   return (
-    <SidebarLayout title="Settings" sidebar={<AppSidebar current="settings" />}>
+    <AppLayout current="settings">
       <Settings />
-    </SidebarLayout>
+    </AppLayout>
   );
 }

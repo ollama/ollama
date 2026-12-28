@@ -1,9 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { getChats, getChat, sendMessage, type ChatEventUnion } from "../api";
+import {
+  getChats,
+  getChat,
+  sendMessage,
+  type ChatEventUnion,
+  type ChatAttachment,
+  type ProjectAccess,
+  type EditReview,
+} from "../api";
 import { Chat, ErrorEvent, Model } from "@/gotypes";
 import { Message } from "@/gotypes";
+import type { SessionProject } from "./useProject";
 import { useSelectedModel } from "./useSelectedModel";
-import { createQueryBatcher } from "./useQueryBatcher";
+import { saveDraft } from "@/lib/chatSession";
+import { createReplyBatcher } from "./useQueryBatcher";
 import { useRefetchModels } from "./useModels";
 import { useStreamingContext } from "@/contexts/StreamingContext";
 import { getModelCapabilities } from "@/api";
@@ -13,6 +23,7 @@ export const useChats = () => {
   return useQuery({
     queryKey: ["chats"],
     queryFn: getChats,
+    staleTime: 15_000,
   });
 };
 
@@ -42,29 +53,11 @@ export const useChat = (chatId: string) => {
           return existingData;
         }
       }
-      // Process messages to ensure tool calls are properly structured
-      if (response.chat && response.chat.messages) {
-        response.chat.messages = response.chat.messages.map((msg) => {
-          // If this is a tool message without tool_calls but has content about a tool call
-          if (
-            msg.role === "tool" &&
-            (!msg.tool_calls || msg.tool_calls.length === 0)
-          ) {
-            // Check if content indicates this is a tool call (not a tool result)
-            const toolCallMatch = msg.content.match(/Tool (\w+) called/);
-            if (toolCallMatch) {
-              // This is likely a tool call message that lost its structure
-              // For now, we'll leave it as-is but could enhance this later
-              // to parse the content and reconstruct the tool_calls array
-            }
-          }
-          return msg;
-        });
-      }
       return response;
     },
     enabled: !!chatId && chatId !== "new",
-    staleTime: 1500,
+    refetchOnWindowFocus: !streamingChatIds.has(chatId),
+    refetchOnMount: !streamingChatIds.has(chatId),
   });
 };
 
@@ -141,70 +134,29 @@ export const useDismissStaleModel = () => {
   };
 };
 
-// Helper hook to check if we should show loading bar (streaming but no first token yet)
-export const useIsWaitingForLoad = (chatId: string) => {
-  const { streamingChatIds, loadingChats } = useStreamingContext();
-  const { selectedModel } = useSelectedModel();
-  const { data: chatsData } = useChats();
-  const queryClient = useQueryClient();
+export interface ChatRun {
+  model: string;
+  startedAt?: number;
+  review?: EditReview;
+  loadDurationMs?: number;
+  promptTokens?: number;
+  outputTokens?: number;
+}
 
-  // Basic check: is this chat streaming but hasn't loaded yet?
-  const isWaitingForLoad =
-    streamingChatIds.has(chatId) && !loadingChats.has(chatId);
-
-  if (!isWaitingForLoad || !selectedModel || !chatsData?.chatInfos) {
-    return isWaitingForLoad;
-  }
-
-  // Find the most recent chat that isn't the current one
-  const sortedChats = [...chatsData.chatInfos].sort(
-    (a, b) => b.updatedAt.getTime() - a.updatedAt.getTime(),
-  );
-  const mostRecentOtherChat = sortedChats.find((chat) => chat.id !== chatId);
-  if (!mostRecentOtherChat) {
-    return isWaitingForLoad;
-  }
-
-  // Check if the most recent chat used the same model within 5 minutes
-  const fiveMinutesAgo = Date.now() - 5 * 60 * 1000;
-  const wasRecentlyActive =
-    mostRecentOtherChat.updatedAt.getTime() > fiveMinutesAgo;
-  if (!wasRecentlyActive) {
-    return isWaitingForLoad;
-  }
-  const recentChatData = queryClient.getQueryData<{ chat: Chat }>([
-    "chat",
-    mostRecentOtherChat.id,
-  ]);
-  if (
-    !recentChatData?.chat?.messages ||
-    recentChatData.chat.messages.length === 0
-  ) {
-    return isWaitingForLoad;
-  }
-  const lastAssistantMessage = [...recentChatData.chat.messages]
-    .reverse()
-    .find((msg) => msg.role === "assistant" && msg.model);
-  if (!lastAssistantMessage?.model) {
-    return isWaitingForLoad;
-  }
-
-  // If the same model was used recently, skip the loading bar
-  const isSameModel = lastAssistantMessage.model === selectedModel.model;
-  return isWaitingForLoad && !isSameModel;
-};
+export function useChatRun(chatId: string) {
+  return useQuery<ChatRun | null>({
+    queryKey: ["chatRun", chatId],
+    queryFn: () => null,
+    enabled: false,
+    initialData: null,
+  }).data;
+}
 
 export const useSendMessage = (chatId: string) => {
-  let updatableChatId = chatId;
   const queryClient = useQueryClient();
   const { selectedModel } = useSelectedModel();
-  const {
-    setStreamingChatIds,
-    loadingChats,
-    setLoadingChats,
-    setAbortControllers,
-    setDownloadProgress,
-  } = useStreamingContext();
+  const { setStreamingChatIds, setAbortControllers, setDownloadProgress } =
+    useStreamingContext();
 
   const cleanupStreaming = (id: string) => {
     setStreamingChatIds((prev: Set<string>) => {
@@ -226,39 +178,45 @@ export const useSendMessage = (chatId: string) => {
 
   return useMutation({
     mutationKey: ["sendMessage", chatId],
-    onSuccess: () => {
-      cleanupStreaming(updatableChatId);
-    },
+    gcTime: 10_000,
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["chats"] }),
     onError: (error) => {
       console.error("error mutating sendMessage", error);
-      cleanupStreaming(updatableChatId);
+      queryClient.setQueryData(
+        ["chatError", chatId],
+        new ErrorEvent({
+          eventName: "error",
+          error: error.message || "Couldn’t send this message.",
+        }),
+      );
     },
     mutationFn: async ({
       message,
       attachments,
       index,
       webSearch,
-      fileTools,
+      project,
+      skill,
+      shareContext,
       forceUpdate,
       think,
       onChatEvent,
     }: {
       message: string;
-      attachments?: Array<{ filename: string; data: Uint8Array }>;
+      attachments?: ChatAttachment[];
       index?: number;
       webSearch?: boolean;
-      fileTools?: boolean;
+      project?: ProjectAccess;
+      skill?: string;
+      shareContext?: boolean;
       forceUpdate?: boolean;
       think?: boolean | string;
       onChatEvent?: (event: ChatEventUnion) => void;
     }) => {
-      // For existing chats, set streaming state and add optimistic user message
+      queryClient.setQueryData(["chatRun", chatId], null);
+      if (!selectedModel) throw new Error("No model selected");
+      setStreamingChatIds((prev) => new Set(prev).add(chatId));
       if (chatId !== "new") {
-        setStreamingChatIds((prev: Set<string>) => {
-          const newSet = new Set(prev);
-          newSet.add(chatId);
-          return newSet;
-        });
         queryClient.cancelQueries({ queryKey: ["chat", chatId] });
 
         // Only add optimistic message for non-empty messages
@@ -272,6 +230,8 @@ export const useSendMessage = (chatId: string) => {
               const newMessage = new Message({
                 role: "user",
                 content: message,
+                projectName: project?.name,
+                skillName: skill,
                 attachments: attachments,
               });
 
@@ -298,10 +258,6 @@ export const useSendMessage = (chatId: string) => {
         }
       }
 
-      if (!selectedModel) {
-        throw new Error("No model selected");
-      }
-
       const effectiveModel = new Model({
         model: selectedModel.model,
         digest: selectedModel.digest,
@@ -311,7 +267,7 @@ export const useSendMessage = (chatId: string) => {
       const abortController = new AbortController();
       setAbortControllers((prev) => {
         const newMap = new Map(prev);
-        newMap.set(updatableChatId, abortController);
+        newMap.set(chatId, abortController);
         return newMap;
       });
 
@@ -323,409 +279,260 @@ export const useSendMessage = (chatId: string) => {
         abortController.signal,
         index,
         webSearch,
-        fileTools,
+        project,
         forceUpdate,
         think,
+        skill,
+        shareContext,
       );
       let currentChatId = chatId;
       let isCancelled = false;
+      let waiting = false;
+      const updateRun = (data: Partial<ChatRun> | null) => {
+        queryClient.setQueryData(
+          ["chatRun", currentChatId],
+          data && { model: effectiveModel.model, ...data },
+        );
+      };
 
       // Listen for abort signal to set cancelled flag
       abortController.signal.addEventListener("abort", () => {
         isCancelled = true;
       });
 
-      // Create batcher for streaming updates with smoother intervals, prevents state update depth being exceeded
-      // and allows for smoother updates at high frame rates
-      let batcher = createQueryBatcher<{ chat: Chat }>(
-        queryClient,
-        ["chat", currentChatId],
-        { batchInterval: 4, immediateFirst: true }, // ~250fps for smoother updates
-      );
+      const createBatch = (id: string) =>
+        createReplyBatcher(queryClient, id, effectiveModel.model);
+      let batcher = createBatch(currentChatId);
 
-      for await (const event of events) {
-        // If cancelled, continue draining the stream but don't update UI
-        if (isCancelled) {
-          continue;
+      try {
+        for await (const event of events) {
+          // If cancelled, continue draining the stream but don't update UI
+          if (isCancelled) {
+            continue;
+          }
+
+          if (waiting && event.eventName !== "loading") {
+            waiting = false;
+            updateRun(null);
+          }
+          // Commit buffered text before a tool or terminal event changes the cache.
+          if (
+            event.eventName !== "chat" &&
+            event.eventName !== "thinking" &&
+            event.eventName !== "assistant_with_tools"
+          ) {
+            batcher.flushBatch();
+          }
+          switch (event.eventName) {
+            case "loading":
+              waiting = true;
+              updateRun({ startedAt: Date.now() });
+              break;
+            case "edit_review":
+              waiting = true;
+              updateRun({ review: event.edit });
+              break;
+            case "chat":
+            case "thinking":
+            case "assistant_with_tools":
+              batcher.push(event);
+              break;
+            case "tool_call": {
+              // Handle tool call events - these are now mostly handled by assistant_with_tools
+              // but kept for backward compatibility, potentially still good for normal tool calling models
+              queryClient.setQueryData(
+                ["chat", currentChatId],
+                (old: { chat: Chat } | undefined) => {
+                  if (!old) return old;
+
+                  const existingMessages = old.chat.messages || [];
+                  const newMessages = [...existingMessages];
+
+                  // Add tool call message
+                  if (event.toolCall) {
+                    newMessages.push(
+                      new Message({
+                        role: "tool",
+                        content: `Tool ${event.toolCall.function.name} called`,
+                        tool_calls: [event.toolCall],
+                        thinkingTimeStart: event.thinkingTimeStart,
+                        thinkingTimeEnd: event.thinkingTimeEnd,
+                      }),
+                    );
+                  }
+
+                  return {
+                    ...old,
+                    chat: Object.assign(new Chat(), old.chat, {
+                      messages: newMessages,
+                    }),
+                  };
+                },
+              );
+              break;
+            }
+            case "tool_result": {
+              // Handle tool result events
+              queryClient.setQueryData(
+                ["chat", currentChatId],
+                (old: { chat: Chat } | undefined) => {
+                  if (!old) return old;
+
+                  const existingMessages = old.chat.messages || [];
+                  const newMessages = [...existingMessages];
+
+                  newMessages.push(
+                    Object.assign(
+                      new Message({
+                        role: "tool",
+                        content: event.content,
+                        thinkingTimeStart: event.thinkingTimeStart,
+                        thinkingTimeEnd: event.thinkingTimeEnd,
+                      }),
+                      {
+                        tool_result: event.toolResultData,
+                        ...(event.toolName
+                          ? { tool_name: event.toolName }
+                          : {}),
+                      },
+                    ),
+                  );
+
+                  return {
+                    ...old,
+                    chat: Object.assign(new Chat(), old.chat, {
+                      messages: newMessages,
+                      browser_state: event.toolState ?? old.chat.browser_state,
+                    }),
+                  };
+                },
+              );
+              break;
+            }
+            case "download": {
+              setDownloadProgress((prev) => {
+                const newMap = new Map(prev);
+                newMap.set(currentChatId, event);
+                return newMap;
+              });
+
+              if (event.done && selectedModel) {
+                const currentStaleModels =
+                  queryClient.getQueryData<Map<string, boolean>>([
+                    "staleModels",
+                  ]) || new Map();
+                const newStaleMap = new Map(currentStaleModels);
+                newStaleMap.delete(selectedModel.model);
+                queryClient.setQueryData(["staleModels"], newStaleMap);
+
+                queryClient.invalidateQueries({ queryKey: ["models"] });
+
+                // Fetch fresh capabilities for the downloaded model
+                getModelCapabilities(selectedModel.model)
+                  .then((capabilities) => {
+                    queryClient.setQueryData(
+                      ["modelCapabilities", selectedModel.model],
+                      capabilities,
+                    );
+                  })
+                  .catch((error) => {
+                    console.error(
+                      "Failed to fetch capabilities after download:",
+                      error,
+                    );
+                    queryClient.invalidateQueries({
+                      queryKey: ["modelCapabilities", selectedModel.model],
+                    });
+                  });
+              }
+              break;
+            }
+            case "error": {
+              // Set error using separate React Query cache
+              queryClient.setQueryData(
+                ["chatError", currentChatId],
+                event as ErrorEvent,
+              );
+              break;
+            }
+            case "done":
+              updateRun({
+                loadDurationMs: event.loadDurationMs,
+                promptTokens: event.promptTokens,
+                outputTokens: event.outputTokens,
+              });
+              break;
+            case "chat_created": {
+              if (!event.chatId) break;
+              const newId = event.chatId;
+              saveDraft(chatId, "");
+              if (project)
+                queryClient.setQueryData<SessionProject | null>(
+                  ["project"],
+                  (current) =>
+                    current?.chatId === chatId && current.id === project.id
+                      ? { ...project, chatId: newId }
+                      : current,
+                );
+              setStreamingChatIds((prev: Set<string>) => {
+                const newSet = new Set(prev);
+                newSet.delete(chatId);
+                newSet.add(newId);
+                return newSet;
+              });
+              setAbortControllers((prev) => {
+                const newMap = new Map(prev);
+                const controller = newMap.get(chatId);
+                if (controller) {
+                  newMap.delete(chatId);
+                  newMap.set(newId, controller);
+                }
+                return newMap;
+              });
+
+              // Flush current batcher and create new one for the new chat ID
+              batcher.flushBatch();
+              currentChatId = newId;
+              batcher = createBatch(newId);
+
+              // Create initial chat data for the new chat
+              queryClient.setQueryData(["chat", newId], {
+                chat: new Chat({
+                  id: newId,
+                  model: effectiveModel.model,
+                  messages: [
+                    new Message({
+                      role: "user",
+                      content: message,
+                      projectName: project?.name,
+                      skillName: skill,
+                      attachments: attachments,
+                    }),
+                  ],
+                }),
+              });
+
+              // Cancel the old "new" chat query if it exists
+              if (chatId === "new") {
+                queryClient.cancelQueries({ queryKey: ["chat", "new"] });
+              }
+
+              // Invalidate chats list to include the new chat
+              queryClient.invalidateQueries({ queryKey: ["chats"] });
+              break;
+            }
+          }
+          onChatEvent?.(event);
         }
-
-        // download events don't count as loaded
-        // TODO(jmorganca): loading should potentially be an event instead of
-        // reducing it this way
-        if (
-          event.eventName !== "download" &&
-          !loadingChats.has(currentChatId)
-        ) {
-          // If this is the first time loading this chat, mark it as loaded
-          setLoadingChats((prev: Set<string>) => {
-            const newSet = new Set(prev);
-            newSet.add(currentChatId);
-            return newSet;
+      } finally {
+        batcher.flushBatch();
+        if (!isCancelled) cleanupStreaming(currentChatId);
+        if (currentChatId !== "new") {
+          void queryClient.invalidateQueries({
+            queryKey: ["chat", currentChatId],
           });
         }
-
-        switch (event.eventName) {
-          case "chat": {
-            // Update the current chat data with streaming content
-            batcher.scheduleBatch((old: { chat: Chat } | undefined) => {
-              if (!old) return old;
-
-              const existingMessages = old.chat.messages || [];
-              const newMessages = [...existingMessages];
-
-              // Find or create the assistant message
-              let lastMessage = newMessages[newMessages.length - 1];
-              if (!lastMessage || lastMessage.role !== "assistant") {
-                newMessages.push(
-                  new Message({
-                    role: "assistant",
-                    content: "",
-                    thinking: "",
-                    model: effectiveModel.model,
-                  }),
-                );
-                lastMessage = newMessages[newMessages.length - 1];
-              }
-
-              // Update the last message with new content
-              if (lastMessage) {
-                const updatedContent =
-                  (lastMessage.content || "") + (event.content || "");
-                const updatedThinking =
-                  (lastMessage.thinking || "") + (event.thinking || "");
-                const updatedMessage = new Message({
-                  ...lastMessage,
-                  content: updatedContent,
-                  thinking: updatedThinking,
-                });
-                if (event.thinkingTimeStart) {
-                  updatedMessage.thinkingTimeStart = event.thinkingTimeStart;
-                }
-                if (event.thinkingTimeEnd) {
-                  updatedMessage.thinkingTimeEnd = event.thinkingTimeEnd;
-                }
-                newMessages[newMessages.length - 1] = updatedMessage;
-              }
-
-              return {
-                ...old,
-                chat: new Chat({
-                  ...old.chat,
-                  messages: newMessages,
-                }),
-              };
-            });
-            break;
-          }
-          case "thinking": {
-            // Handle thinking content
-            batcher.scheduleBatch((old: { chat: Chat } | undefined) => {
-              if (!old) return old;
-
-              const existingMessages = old.chat.messages || [];
-              const newMessages = [...existingMessages];
-
-              // Find or create the assistant message
-              let lastMessage = newMessages[newMessages.length - 1];
-              if (!lastMessage || lastMessage.role !== "assistant") {
-                newMessages.push(
-                  new Message({
-                    role: "assistant",
-                    content: "",
-                    thinking: "",
-                    model: effectiveModel.model,
-                  }),
-                );
-                lastMessage = newMessages[newMessages.length - 1];
-              }
-
-              // Update the last message with new thinking content
-              if (lastMessage) {
-                const updatedThinking =
-                  (lastMessage.thinking || "") + (event.thinking || "");
-                const updatedMessage = new Message({
-                  ...lastMessage,
-                  thinking: updatedThinking,
-                });
-                if (event.thinkingTimeStart) {
-                  updatedMessage.thinkingTimeStart = event.thinkingTimeStart;
-                }
-                newMessages[newMessages.length - 1] = updatedMessage;
-              }
-
-              return {
-                ...old,
-                chat: new Chat({
-                  ...old.chat,
-                  messages: newMessages,
-                }),
-              };
-            });
-            break;
-          }
-          case "tool_call": {
-            // Handle tool call events - these are now mostly handled by assistant_with_tools
-            // but kept for backward compatibility, potentially still good for normal tool calling models
-            queryClient.setQueryData(
-              ["chat", currentChatId],
-              (old: { chat: Chat } | undefined) => {
-                if (!old) return old;
-
-                const existingMessages = old.chat.messages || [];
-                const newMessages = [...existingMessages];
-
-                // Add tool call message
-                if (event.toolCall) {
-                  newMessages.push(
-                    new Message({
-                      role: "tool",
-                      content: `Tool ${event.toolCall.function.name} called`,
-                      tool_calls: [event.toolCall],
-                      thinkingTimeStart: event.thinkingTimeStart,
-                      thinkingTimeEnd: event.thinkingTimeEnd,
-                    }),
-                  );
-                }
-
-                return {
-                  ...old,
-                  chat: new Chat({
-                    ...old.chat,
-                    messages: newMessages,
-                  }),
-                };
-              },
-            );
-            break;
-          }
-          case "assistant_with_tools": {
-            // Handle assistant messages that include tool calls
-            queryClient.setQueryData(
-              ["chat", currentChatId],
-              (old: { chat: Chat } | undefined) => {
-                if (!old) return old;
-
-                const existingMessages = old.chat.messages || [];
-                const newMessages = [...existingMessages];
-
-                // Find the last assistant message and update it with tool calls
-                const lastMessage = newMessages[newMessages.length - 1];
-                if (lastMessage && lastMessage.role === "assistant") {
-                  // Update existing assistant message with tool calls
-                  const updatedMessage = new Message({
-                    ...lastMessage,
-                    content: lastMessage.content + (event.content || ""),
-                    thinking: lastMessage.thinking + (event.thinking || ""),
-                    tool_calls: event.toolCalls,
-                    thinkingTimeStart:
-                      lastMessage.thinkingTimeStart || event.thinkingTimeStart,
-                    thinkingTimeEnd: event.thinkingTimeEnd,
-                    model: selectedModel.model,
-                  });
-                  newMessages[newMessages.length - 1] = updatedMessage;
-                } else {
-                  // No existing assistant message, create new one
-                  newMessages.push(
-                    new Message({
-                      role: "assistant",
-                      content: event.content,
-                      thinking: event.thinking,
-                      tool_calls: event.toolCalls,
-                      thinkingTimeStart: event.thinkingTimeStart,
-                      thinkingTimeEnd: event.thinkingTimeEnd,
-                      model: selectedModel.model,
-                    }),
-                  );
-                }
-
-                return {
-                  ...old,
-                  chat: new Chat({
-                    ...old.chat,
-                    messages: newMessages,
-                  }),
-                };
-              },
-            );
-            break;
-          }
-          case "tool_result": {
-            // Handle tool result events
-            queryClient.setQueryData(
-              ["chat", currentChatId],
-              (old: { chat: Chat } | undefined) => {
-                if (!old) return old;
-
-                const existingMessages = old.chat.messages || [];
-                const newMessages = [...existingMessages];
-
-                newMessages.push(
-                  Object.assign(
-                    new Message({
-                      role: "tool",
-                      content: event.content,
-                      thinkingTimeStart: event.thinkingTimeStart,
-                      thinkingTimeEnd: event.thinkingTimeEnd,
-                    }),
-                    {
-                      tool_result: (event as any).toolResultData,
-                      ...((event as any).toolName
-                        ? { tool_name: (event as any).toolName }
-                        : {}),
-                    },
-                  ),
-                );
-
-                return {
-                  ...old,
-                  chat: new Chat({
-                    ...old.chat,
-                    messages: newMessages,
-                    browser_state: event.toolState ?? old.chat.browser_state,
-                  }),
-                };
-              },
-            );
-            break;
-          }
-          case "download": {
-            setDownloadProgress((prev) => {
-              const newMap = new Map(prev);
-              newMap.set(currentChatId, event);
-              return newMap;
-            });
-
-            if (event.done && selectedModel) {
-              const currentStaleModels =
-                queryClient.getQueryData<Map<string, boolean>>([
-                  "staleModels",
-                ]) || new Map();
-              const newStaleMap = new Map(currentStaleModels);
-              newStaleMap.delete(selectedModel.model);
-              queryClient.setQueryData(["staleModels"], newStaleMap);
-
-              queryClient.invalidateQueries({ queryKey: ["models"] });
-
-              // Fetch fresh capabilities for the downloaded model
-              getModelCapabilities(selectedModel.model)
-                .then((capabilities) => {
-                  queryClient.setQueryData(
-                    ["modelCapabilities", selectedModel.model],
-                    capabilities,
-                  );
-                })
-                .catch((error) => {
-                  console.error(
-                    "Failed to fetch capabilities after download:",
-                    error,
-                  );
-                  queryClient.invalidateQueries({
-                    queryKey: ["modelCapabilities", selectedModel.model],
-                  });
-                });
-            }
-            break;
-          }
-          case "error": {
-            // Clean up streaming state
-            setStreamingChatIds((prev: Set<string>) => {
-              const newSet = new Set(prev);
-              newSet.delete(currentChatId);
-              return newSet;
-            });
-            setDownloadProgress((prev) => {
-              const newMap = new Map(prev);
-              newMap.delete(currentChatId);
-              return newMap;
-            });
-
-            // Set error using separate React Query cache
-            queryClient.setQueryData(
-              ["chatError", currentChatId],
-              event as ErrorEvent,
-            );
-            break;
-          }
-          case "done":
-            // TODO(drifkin): update the chat with the thinking time for cases
-            // where there is thinking content, but no other content (which
-            // should be very rare)
-            setStreamingChatIds((prev: Set<string>) => {
-              const newSet = new Set(prev);
-              newSet.delete(currentChatId);
-              return newSet;
-            });
-            // Clear download progress when streaming is done
-            setDownloadProgress((prev) => {
-              const newMap = new Map(prev);
-              newMap.delete(currentChatId);
-              return newMap;
-            });
-            // Ensure chat is fresh for next fetch
-            queryClient.invalidateQueries({
-              queryKey: ["chat", currentChatId],
-            });
-            break;
-          case "chat_created": {
-            if (!event.chatId) break;
-            const newId = event.chatId;
-            updatableChatId = newId;
-            setStreamingChatIds((prev: Set<string>) => {
-              const newSet = new Set(prev);
-              newSet.add(newId);
-              return newSet;
-            });
-            setAbortControllers((prev) => {
-              const newMap = new Map(prev);
-              const controller = newMap.get(chatId);
-              if (controller) {
-                newMap.delete(chatId);
-                newMap.set(newId, controller);
-              }
-              return newMap;
-            });
-
-            // Flush current batcher and create new one for the new chat ID
-            batcher.flushBatch();
-            batcher.cleanup();
-            currentChatId = newId;
-            batcher = createQueryBatcher<{ chat: Chat }>(
-              queryClient,
-              ["chat", currentChatId],
-              { batchInterval: 4, immediateFirst: true },
-            );
-
-            // Create initial chat data for the new chat
-            queryClient.setQueryData(["chat", newId], {
-              chat: new Chat({
-                id: newId,
-                model: effectiveModel.model,
-                messages: [
-                  new Message({
-                    role: "user",
-                    content: message,
-                    attachments: attachments,
-                  }),
-                ],
-              }),
-            });
-
-            // Cancel the old "new" chat query if it exists
-            if (chatId === "new") {
-              queryClient.cancelQueries({ queryKey: ["chat", "new"] });
-            }
-
-            // Invalidate chats list to include the new chat
-            queryClient.invalidateQueries({ queryKey: ["chats"] });
-            break;
-          }
-        }
-        onChatEvent?.(event);
       }
-
-      // Flush any remaining batched updates and cleanup
-      batcher.flushBatch();
-      batcher.cleanup();
     },
   });
 };

@@ -1,17 +1,39 @@
+import { Link } from "@/components/ui/link";
+import { Transition } from "@headlessui/react";
+import { useComposerMenu } from "@/hooks/useComposerMenu";
 import {
   useState,
   useRef,
+  useMemo,
   useEffect,
   forwardRef,
   type JSX,
-  useImperativeHandle,
 } from "react";
 import { Model } from "@/gotypes";
 import { useSelectedModel } from "@/hooks/useSelectedModel";
 import { useCloudStatus } from "@/hooks/useCloudStatus";
-import { useQueryClient } from "@tanstack/react-query";
-import { getModelUpstreamInfo } from "@/api";
-import { ArrowDownTrayIcon } from "@heroicons/react/24/outline";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { getCloudCatalog, getModelUpstreamInfo, isCloudName } from "@/api";
+import { useModelCapabilities } from "@/hooks/useModelCapabilities";
+import { useRunningModels } from "@/hooks/useRunningModel";
+import { useFeaturedModels } from "@/hooks/useFeaturedModels";
+import { useUser } from "@/hooks/useUser";
+import {
+  catalogKey,
+  catalogRows,
+  features,
+  type ModelSource,
+} from "@/lib/modelCatalog";
+import {
+  ArrowDownTrayIcon,
+  CircleStackIcon,
+  ChevronRightIcon,
+  CheckIcon,
+  MagnifyingGlassIcon,
+  ChevronDownIcon,
+  CloudIcon,
+  ComputerDesktopIcon,
+} from "@heroicons/react/24/outline";
 
 const stalenessCheckCache = new Map<string, number>();
 
@@ -19,34 +41,25 @@ export const ModelPicker = forwardRef<
   HTMLButtonElement,
   {
     chatId?: string;
+    contextLength?: number;
     onModelSelect?: () => void;
     onEscape?: () => void;
-    onDropdownToggle?: (isOpen: boolean) => void;
     isDisabled?: boolean;
   }
 >(function ModelPicker(
-  { chatId, onModelSelect, onEscape, onDropdownToggle, isDisabled },
+  { chatId, onModelSelect, onEscape, isDisabled, contextLength },
   ref,
 ): JSX.Element {
-  const [isOpen, setIsOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const { selectedModel, setSettings, models, loading } = useSelectedModel(
-    chatId,
-    searchQuery,
-  );
-  const { cloudDisabled } = useCloudStatus();
-  const dropdownRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
+  const { dropdownRef, isOpen, setIsOpen, menuProps } =
+    useComposerMenu(onEscape);
+  const { selectedModel, setSettings, models, loading } =
+    useSelectedModel(chatId);
   const queryClient = useQueryClient();
-  const modelListRef = useRef<{
-    scrollToSelectedModel: () => void;
-    scrollToTop: () => void;
-  }>(null);
-
   const checkModelStaleness = async (model: Model) => {
     if (
       !model ||
       !model.model ||
+      model.isCloud() ||
       model.digest === undefined ||
       model.digest === ""
     )
@@ -75,63 +88,18 @@ export const ModelPicker = forwardRef<
   };
 
   useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (
-        dropdownRef.current &&
-        !dropdownRef.current.contains(event.target as Node)
-      ) {
-        setIsOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
-
-  useEffect(() => {
-    if (ref && typeof ref === "object" && ref.current) {
-      (ref.current as any).closeDropdown = () => setIsOpen(false);
-    }
-  }, [ref, setIsOpen]);
-
-  // Focus search when opened and refresh models
-  // Clear search when closed
-  useEffect(() => {
-    if (isOpen) {
-      searchInputRef.current?.focus();
-      modelListRef.current?.scrollToSelectedModel();
-    } else {
-      setSearchQuery("");
-    }
-  }, [isOpen]);
-
-  // When searching, scroll to top of list
-  useEffect(() => {
-    if (searchQuery && modelListRef.current) {
-      modelListRef.current.scrollToTop();
-    }
-  }, [searchQuery]);
-
-  useEffect(() => {
     if (selectedModel && !loading) {
       checkModelStaleness(selectedModel);
     }
   }, [selectedModel?.model, loading]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (!isOpen) return;
-
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setIsOpen(false);
-        onEscape?.();
-        return;
-      }
-    };
-
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onEscape]);
+    if (isOpen)
+      void queryClient.refetchQueries(
+        { queryKey: ["models", ""], stale: true },
+        { cancelRefetch: false },
+      );
+  }, [isOpen, queryClient]);
 
   const handleModelSelect = (model: Model) => {
     setSettings({ SelectedModel: model.model });
@@ -140,208 +108,349 @@ export const ModelPicker = forwardRef<
   };
 
   return (
-    <div className="relative" ref={dropdownRef}>
+    <div className="relative min-w-0 max-w-[min(44vw,17rem)]" ref={dropdownRef}>
       <button
         ref={ref}
         type="button"
-        title="Select model"
-        onClick={() => {
-          const newState = !isOpen;
-          setIsOpen(newState);
-          onDropdownToggle?.(newState);
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            const newState = !isOpen;
-            setIsOpen(newState);
-            onDropdownToggle?.(newState);
-          }
-        }}
+        title={
+          selectedModel
+            ? `${selectedModel.model} · ${selectedModel.isCloud() ? "Cloud" : selectedModel.digest ? "Local" : "Download on send"}`
+            : "Select model"
+        }
+        aria-label="Select model"
+        aria-expanded={isOpen}
+        disabled={isDisabled}
+        onClick={() => setIsOpen(!isOpen)}
         onMouseDown={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
-        className="flex items-center select-none gap-1.5 rounded-full px-3.5 py-1.5 bg-white dark:bg-neutral-700 text-neutral-800 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:text-neutral-100 cursor-pointer"
+        className="flex h-9 max-w-full items-center gap-2 rounded-lg px-2.5 text-sm font-medium hover:bg-neutral-100 dark:hover:bg-white/10"
       >
-        <div className="flex items-center gap-2">
-          <span>
-            {isDisabled
-              ? "Loading..."
-              : selectedModel?.model || "Select a model"}
-          </span>
-        </div>
-        <svg
-          className="h-3 w-3 opacity-70"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          viewBox="0 0 24 24"
-        >
-          <path
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            d="M19 9l-7 7-7-7"
-          />
-        </svg>
+        {selectedModel &&
+          (selectedModel.isCloud() ? (
+            <CloudIcon className="size-4 shrink-0" />
+          ) : selectedModel.digest ? (
+            <ComputerDesktopIcon className="size-4 shrink-0" />
+          ) : (
+            <ArrowDownTrayIcon className="size-4 shrink-0" />
+          ))}
+        <span className="truncate">
+          {selectedModel?.model || (isDisabled ? "Loading…" : "Select a model")}
+        </span>
+        <ChevronDownIcon className="size-3 shrink-0" />
       </button>
-      {isOpen && (
-        <div className="absolute right-0 text-[15px] bottom-full mb-2 z-50 w-64 rounded-2xl overflow-hidden bg-white border border-neutral-100 text-neutral-800 shadow-xl shadow-black/5 backdrop-blur-lg dark:border-neutral-600/40 dark:bg-neutral-800 dark:text-white dark:ring-black/20">
-          <div className="px-1 py-2 border-b border-neutral-100 dark:border-neutral-700">
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Find model..."
-              autoCorrect="off"
-              className="w-full px-2 py-0.5 bg-transparent border-none border-neutral-200 rounded-md outline-none focus:border-neutral-400 dark:border-neutral-600 dark:focus:border-neutral-400"
-            />
-          </div>
-
-          <ModelList
-            ref={modelListRef}
-            models={models}
-            selectedModel={selectedModel}
-            onModelSelect={handleModelSelect}
-            cloudDisabled={cloudDisabled}
-            isOpen={isOpen}
-          />
-        </div>
-      )}
+      <Transition
+        {...menuProps}
+        aria-label="Model catalog"
+        className="composer-menu flex flex-col absolute z-50 w-[23rem] rounded-2xl overflow-hidden bg-white border border-neutral-200 text-neutral-800 shadow-xl dark:border-white/10 dark:bg-neutral-800 dark:text-white"
+      >
+        <Catalog
+          models={models}
+          selected={selectedModel}
+          contextLength={contextLength}
+          choose={handleModelSelect}
+        />
+      </Transition>
     </div>
   );
 });
 
-export const ModelList = forwardRef(function ModelList(
-  {
-    models,
-    selectedModel,
-    onModelSelect,
-    cloudDisabled,
-    isOpen,
-  }: {
-    models: Model[];
-    selectedModel: Model | null;
-    onModelSelect: (model: Model) => void;
-    cloudDisabled: boolean;
-    isOpen: boolean;
-  },
-  ref,
-): JSX.Element {
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
-  const [highlightedIndex, setHighlightedIndex] = useState(-1);
-
-  useImperativeHandle(ref, () => ({
-    scrollToSelectedModel: () => {
-      if (!selectedModel || !scrollContainerRef.current) return;
-      const selectedIndex = models.findIndex(
-        (m) => m.model === selectedModel.model,
-      );
-      if (selectedIndex !== -1) scrollToItem(selectedIndex);
-    },
-    scrollToTop: () => {
-      if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
-    },
-  }));
-
-  // Handle keyboard navigation
+function Catalog({
+  models,
+  selected,
+  contextLength,
+  choose,
+}: {
+  models: Model[];
+  selected: Model | null;
+  contextLength?: number;
+  choose: (model: Model) => void;
+}) {
+  const { cloudDisabled } = useCloudStatus();
+  const { user, isAuthenticated } = useUser();
+  const { data: featured = [] } = useFeaturedModels();
+  const { data: running } = useRunningModels();
+  const { data: selectedDetails } = useModelCapabilities(selected?.model);
+  const [query, setQuery] = useState("");
+  const [source, setSource] = useState<ModelSource>("All");
+  const [feature, setFeature] = useState("");
+  const [highlight, setHighlight] = useState<string>();
+  const list = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const cloudEnabled = isAuthenticated && !cloudDisabled;
+  const cloud = useQuery({
+    queryKey: ["cloud-catalog", user?.name],
+    queryFn: getCloudCatalog,
+    enabled: cloudEnabled,
+    staleTime: 300000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const rows = useMemo(
+    () =>
+      catalogRows(
+        models,
+        cloudEnabled ? (cloud.data ?? []) : [],
+        featured,
+        query,
+        source,
+        feature,
+        running,
+        selected && selectedDetails
+          ? { name: selected.model, details: selectedDetails, contextLength }
+          : undefined,
+      ),
+    [
+      models,
+      cloudEnabled,
+      cloud.data,
+      featured,
+      query,
+      source,
+      feature,
+      running,
+      selected,
+      selectedDetails,
+      contextLength,
+    ],
+  );
+  const term = query.trim().toLowerCase();
+  const [lookup, setLookup] = useState("");
+  const explicitCloud = isCloudName(term);
+  const canLookUp =
+    (explicitCloud
+      ? cloudEnabled && source !== "Installed"
+      : source === "All" && !feature) &&
+    /^[a-z0-9][a-z0-9:_./-]*$/.test(term) &&
+    !term.includes("..") &&
+    !rows.some((r) => catalogKey(r.model.model) === catalogKey(term));
   useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (!isOpen || models.length === 0) return;
-
-      switch (event.key) {
-        case "ArrowDown":
-          event.preventDefault();
-          setHighlightedIndex((prev) => {
-            const next = prev < models.length - 1 ? prev + 1 : 0;
-            scrollToItem(next);
-            return next;
-          });
-          break;
-        case "ArrowUp":
-          event.preventDefault();
-          setHighlightedIndex((prev) => {
-            const next = prev > 0 ? prev - 1 : models.length - 1;
-            scrollToItem(next);
-            return next;
-          });
-          break;
-        case "Enter":
-          event.preventDefault();
-          if (highlightedIndex >= 0 && highlightedIndex < models.length) {
-            onModelSelect(models[highlightedIndex]);
-          }
-          break;
-      }
-    };
-
-    document.addEventListener("keydown", handleKeyDown);
-    return () => document.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, models, highlightedIndex, onModelSelect]);
-
-  // Scroll active item into view
-  const scrollToItem = (index: number) => {
-    if (scrollContainerRef.current && index >= 0) {
-      const container = scrollContainerRef.current;
-      const item = container.children[index] as HTMLElement;
-      if (item) {
-        // Calculate the exact scroll position to center the item
-        const containerHeight = container.clientHeight;
-        const itemTop = item.offsetTop;
-        const itemHeight = item.clientHeight;
-        // Position the item in the center of the container
-        container.scrollTop = itemTop - containerHeight / 2 + itemHeight / 2;
-      }
-    }
-  };
-
+    if (!canLookUp) return;
+    const timer = window.setTimeout(() => setLookup(term), 450);
+    return () => window.clearTimeout(timer);
+  }, [term, canLookUp]);
+  const library = useQuery({
+    queryKey: ["model-upstream", lookup],
+    queryFn: () => getModelUpstreamInfo(new Model({ model: lookup })),
+    enabled: canLookUp && !explicitCloud && term === lookup,
+    staleTime: 300000,
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+  // A full cloud tag may work even when the account catalog is incomplete.
+  const cloudTag =
+    canLookUp && explicitCloud && term === lookup ? term : undefined;
+  const details = useModelCapabilities(cloudTag);
+  const extra =
+    cloudTag && details.data?.capabilities?.includes("completion")
+      ? catalogRows(
+          [],
+          [
+            Object.assign(new Model({ model: cloudTag }), {
+              capabilities: details.data.capabilities,
+            }),
+          ],
+          featured,
+          term,
+          source,
+          feature,
+          undefined,
+          { name: cloudTag, details: details.data },
+        )
+      : [];
+  const available =
+    canLookUp && !explicitCloud && term === lookup && library.data?.exists
+      ? [
+          ...rows,
+          {
+            model: new Model({ model: term }),
+            hint: "Download on send",
+            remote: false,
+            installed: false,
+            description: undefined,
+          },
+        ]
+      : [...rows, ...extra];
+  const selectedIndex =
+    selected && !term && source === "All" && !feature
+      ? available.findIndex(
+          (r) => catalogKey(r.model.model) === catalogKey(selected.model),
+        )
+      : -1;
+  const choices =
+    selectedIndex > 0
+      ? [
+          available[selectedIndex],
+          ...available.slice(0, selectedIndex),
+          ...available.slice(selectedIndex + 1),
+        ]
+      : available;
+  const active = Math.max(
+    0,
+    choices.findIndex(
+      (r) => catalogKey(r.model.model) === catalogKey(highlight ?? ""),
+    ),
+  );
+  const sources: ModelSource[] = cloudDisabled
+    ? ["All", "Installed"]
+    : ["All", "Installed", "Cloud"];
+  useEffect(() => {
+    if (!active && list.current) list.current.scrollTop = 0;
+    else list.current?.children[active]?.scrollIntoView({ block: "nearest" });
+  }, [active, feature, source, term]);
+  function reset() {
+    setHighlight(undefined);
+    if (list.current) list.current.scrollTop = 0;
+  }
   return (
-    <div
-      ref={scrollContainerRef}
-      className="h-64 overflow-y-auto overflow-x-hidden"
-    >
-      {models.length === 0 ? (
-        <div className="px-3 py-2 text-neutral-500 dark:text-neutral-400">
-          No models found
-        </div>
-      ) : (
-        models.map((model, index) => {
+    <>
+      <div className="flex items-center px-3 py-2.5 gap-2">
+        <MagnifyingGlassIcon className="size-4 shrink-0 text-neutral-500 dark:text-neutral-400" />
+        <input
+          ref={input}
+          data-menu-search=""
+          type="text"
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            reset();
+          }}
+          aria-label="Find a model"
+          placeholder="Find a model"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          className="min-w-0 flex-1 text-sm bg-transparent outline-none"
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="model-results"
+          aria-activedescendant={
+            choices[active] ? "model-" + active : undefined
+          }
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || choices.length === 0) return;
+            if (e.key === "Enter") {
+              e.preventDefault();
+              choose(choices[active].model);
+            } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+              e.preventDefault();
+              const next =
+                (active + (e.key === "ArrowUp" ? -1 : 1) + choices.length) %
+                choices.length;
+              setHighlight(choices[next].model.model);
+            }
+          }}
+        />
+      </div>
+      <div className="flex gap-0.5 px-2 pb-2 border-b border-neutral-200 dark:border-white/10 text-xs font-medium">
+        {sources.map((value) => (
+          <button
+            type="button"
+            key={value}
+            aria-pressed={source === value}
+            className="px-2.5 py-1.5 rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-neutral-500/10 aria-pressed:bg-neutral-500/15 aria-pressed:text-neutral-950 dark:aria-pressed:text-white"
+            onClick={() => {
+              setSource(value);
+              reset();
+              input.current?.focus({ preventScroll: true });
+            }}
+          >
+            {value}
+          </button>
+        ))}
+        <label className="relative flex items-center ml-auto rounded-lg hover:bg-neutral-500/10">
+          <select
+            aria-label="Filter by capability"
+            value={feature}
+            onChange={(e) => {
+              setFeature(e.target.value);
+              reset();
+            }}
+            className="appearance-none py-1.5 pl-2 pr-6 cursor-pointer bg-transparent"
+          >
+            <option value="">All features</option>
+            {Object.entries(features).map(([v, name]) => (
+              <option key={v} value={v}>
+                {name}
+              </option>
+            ))}
+          </select>
+          <ChevronDownIcon className="absolute pointer-events-none right-1.5 size-3" />
+        </label>
+      </div>
+      <div
+        className="p-1.5 min-h-0 overflow-y-auto overscroll-contain text-sm"
+        role="listbox"
+        aria-label="Models"
+        id="model-results"
+        ref={list}
+      >
+        {choices.map(({ model, installed, remote, hint, description }, i) => {
+          const Icon = remote
+            ? CloudIcon
+            : installed
+              ? ComputerDesktopIcon
+              : ArrowDownTrayIcon;
+          const chosen =
+            catalogKey(model.model) === catalogKey(selected?.model ?? "");
           return (
-            <div key={`${model.model}-${model.digest || "no-digest"}-${index}`}>
-              <button
-                onClick={() => onModelSelect(model)}
-                onMouseEnter={() => setHighlightedIndex(index)}
-                className={`flex w-full items-center gap-2 px-3 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-700/60 focus:outline-none cursor-pointer ${
-                  highlightedIndex === index ||
-                  selectedModel?.model === model.model
-                    ? "bg-neutral-100 dark:bg-neutral-700/60"
-                    : ""
-                }`}
-              >
-                <span className="flex-1 text-left truncate min-w-0">
+            <button
+              key={model.model}
+              type="button"
+              role="option"
+              aria-selected={chosen}
+              id={"model-" + i}
+              title={[model.model, hint, description]
+                .filter(Boolean)
+                .join("\n")}
+              className={
+                "flex items-center w-full text-left gap-2.5 rounded-lg px-2.5 py-2 focus-visible:bg-neutral-500/10 " +
+                (i === active ? "bg-neutral-500/10" : "")
+              }
+              onPointerMove={() => {
+                if (i !== active) setHighlight(model.model);
+              }}
+              onClick={() => choose(model)}
+            >
+              <Icon className="size-[17px] shrink-0 text-neutral-600 dark:text-neutral-300" />
+              <span className="flex-1 min-w-0">
+                <span className="block truncate font-medium">
                   {model.model}
                 </span>
-                {model.isCloud() && (
-                  <svg
-                    className="h-3 fill-current text-neutral-500 dark:text-neutral-400"
-                    viewBox="0 0 20 15"
-                    strokeWidth={1}
-                    xmlns="http://www.w3.org/2000/svg"
-                  >
-                    <path d="M4.01511 14.5861H14.2304C16.9183 14.5861 19.0002 12.5509 19.0002 9.9403C19.0002 7.30491 16.8911 5.3046 14.0203 5.3046C12.9691 3.23016 11.0602 2 8.69505 2C5.62816 2 3.04822 4.32758 2.72935 7.47455C1.12954 7.95356 0.0766602 9.29431 0.0766602 10.9757C0.0766602 12.9913 1.55776 14.5861 4.01511 14.5861ZM4.02056 13.1261C2.46452 13.1261 1.53673 12.2938 1.53673 11.0161C1.53673 9.91553 2.24207 9.12934 3.51367 8.79302C3.95684 8.68258 4.11901 8.48427 4.16138 8.00729C4.39317 5.3613 6.29581 3.46007 8.69505 3.46007C10.5231 3.46007 11.955 4.48273 12.8385 6.26013C13.0338 6.65439 13.2626 6.7882 13.7488 6.7882C16.1671 6.7882 17.5337 8.19719 17.5337 9.97707C17.5337 11.7526 16.1242 13.1261 14.2852 13.1261H4.02056Z" />
-                  </svg>
-                )}
-                {model.digest === undefined &&
-                  (cloudDisabled || !model.isCloud()) && (
-                    <ArrowDownTrayIcon
-                      className="h-4 w-4 text-neutral-500 dark:text-neutral-400"
-                      strokeWidth={1.75}
-                    />
-                  )}
-              </button>
-            </div>
+                <span className="block text-xs leading-4 text-neutral-500 dark:text-neutral-400">
+                  {hint}
+                </span>
+              </span>
+              {chosen && <CheckIcon className="size-4 shrink-0 stroke-2" />}
+            </button>
           );
-        })
-      )}
-    </div>
+        })}
+        {!choices.length && (
+          <div
+            role="status"
+            className="px-2 py-4 text-center text-neutral-500 dark:text-neutral-400"
+          >
+            {cloud.isLoading ||
+            library.isFetching ||
+            details.isLoading ||
+            (canLookUp && term !== lookup)
+              ? "Searching…"
+              : cloud.isError && source === "Cloud"
+                ? "Couldn’t load your cloud models."
+                : feature
+                  ? "No models report this feature."
+                  : "No models found"}
+          </div>
+        )}
+      </div>
+      <Link
+        to="/models"
+        draggable={false}
+        className="flex items-center shrink-0 gap-2.5 px-4 py-2.5 text-sm font-medium border-t border-neutral-200 dark:border-white/10 hover:bg-neutral-500/10"
+      >
+        <CircleStackIcon className="size-4" />
+        Browse models
+        <ChevronRightIcon className="ml-auto size-3.5" />
+      </Link>
+    </>
   );
-});
+}

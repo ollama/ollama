@@ -1,14 +1,44 @@
-import { useChats } from "@/hooks/useChats";
+import { Confirmation } from "./ui/confirmation";
 import { useRenameChat } from "@/hooks/useRenameChat";
 import { useDeleteChat } from "@/hooks/useDeleteChat";
-import { useQueryClient } from "@tanstack/react-query";
 import { getChat } from "@/api";
 import { Link } from "@/components/ui/link";
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
-import { ChatsResponse } from "@/gotypes";
-import { AppNavigation } from "@/components/AppSidebar";
+import type { ChatInfo } from "@/gotypes";
+import { chatTitle, editableChatTitle } from "@/lib/chatHistory";
+import {
+  organizeHistory,
+  assignmentLabel,
+  historyPage,
+} from "@/lib/historyView";
+import type { HistoryController } from "@/hooks/useHistoryView";
+import { readDraft } from "@/lib/chatSession";
+import { Menu, MenuButton, MenuItem, MenuItems } from "@headlessui/react";
+import {
+  ChevronRightIcon,
+  EllipsisHorizontalIcon,
+  FolderIcon,
+  PencilIcon,
+  StarIcon,
+  TrashIcon,
+} from "@heroicons/react/24/outline";
 
 const CHAT_BATCH_SIZE = 50;
+
+function openActions(row: HTMLElement) {
+  const button = row.querySelector<HTMLButtonElement>("[data-actions]");
+  if (!button || button.getAttribute("aria-expanded") === "true") return;
+  // Headless UI opens via pointerdown or keyboard. Use the keyboard path so
+  // releasing a secondary click cannot select a menu item.
+  button.focus({ preventScroll: true });
+  button.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+}
 
 // there's a hidden debug feature to copy a chat's data to the clipboard by
 // holding shift and clicking this many times within this many seconds
@@ -16,11 +46,21 @@ const DEBUG_SHIFT_CLICKS_REQUIRED = 5;
 const DEBUG_SHIFT_CLICK_WINDOW_MS = 7000; // 7 seconds
 interface ChatSidebarProps {
   currentChatId?: string;
+  isLoading: boolean;
+  chats: ChatInfo[];
+  history: HistoryController;
+  onEdit: (chat: ChatInfo) => void;
+  onFavorite: (chat: ChatInfo) => void;
 }
 
-export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
-  const { data, isLoading, error } = useChats();
-  const queryClient = useQueryClient();
+export function ChatSidebar({
+  currentChatId,
+  chats,
+  history,
+  onEdit,
+  isLoading,
+  onFavorite,
+}: ChatSidebarProps) {
   const renameMutation = useRenameChat();
   const deleteMutation = useDeleteChat();
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
@@ -29,27 +69,26 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
   const [shiftClicks, setShiftClicks] = useState<Record<string, number[]>>({});
   const [copiedChatId, setCopiedChatId] = useState<string | null>(null);
   const [rowLimit, setRowLimit] = useState(CHAT_BATCH_SIZE);
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const scrollRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
-  const handleMouseEnter = useCallback(
-    (chatId: string) => {
-      queryClient.prefetchQuery({
-        queryKey: ["chat", chatId],
-        queryFn: () => getChat(chatId),
-        staleTime: 1500,
-      });
-    },
-    [queryClient],
-  );
-
-  const startEditing = useCallback((chatId: string, currentTitle: string) => {
-    setEditingChatId(chatId);
-    setEditValue(currentTitle);
+  const [error, setError] = useState<string>();
+  const originalTitle = useRef("");
+  const startEditing = useCallback((chat: ChatInfo) => {
+    originalTitle.current = editableChatTitle(chat);
+    setEditingChatId(chat.id);
+    setEditValue(originalTitle.current);
   }, []);
 
   const saveRename = useCallback(async () => {
-    if (!editingChatId || !editValue.trim()) {
+    if (
+      !editingChatId ||
+      !editValue.trim() ||
+      editValue === originalTitle.current
+    ) {
       setEditingChatId(null);
       return;
     }
@@ -61,31 +100,15 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
     setEditingChatId(null);
     setEditValue("");
 
-    // Optimistically update the cache
-    queryClient.setQueryData(
-      ["chats"],
-      (oldData: ChatsResponse | undefined) => {
-        if (!oldData?.chatInfos) return oldData;
-        return {
-          ...oldData,
-          chatInfos: oldData.chatInfos.map((chat) =>
-            chat.id === chatId ? { ...chat, title: newTitle } : chat,
-          ),
-        };
-      },
-    );
-
     try {
       await renameMutation.mutateAsync({
         chatId: chatId,
         title: newTitle,
       });
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    } catch (error: unknown) {
-      // Revert optimistic update on error
-      queryClient.invalidateQueries({ queryKey: ["chats"] });
+    } catch {
+      setError("Couldn’t rename chat.");
     }
-  }, [editingChatId, editValue, renameMutation, queryClient]);
+  }, [editingChatId, editValue, renameMutation]);
 
   useEffect(() => {
     if (editingChatId && inputRef.current) {
@@ -112,70 +135,23 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
     }
   }, [editingChatId, editValue, saveRename]);
 
-  const sortedChats = useMemo(() => {
-    if (!data?.chatInfos) return [];
-    return [...data.chatInfos].sort((a, b) => {
-      const comparison = b.updatedAt.getTime() - a.updatedAt.getTime();
-      if (comparison === 0) {
-        return b.id.localeCompare(a.id);
-      }
-      return comparison;
-    });
-  }, [data?.chatInfos]);
+  const { data: organization, filters, names } = history;
+  const chatGroups = useMemo(
+    () => organizeHistory(chats, organization, filters),
+    [chats, organization, filters],
+  );
+  useEffect(() => {
+    setRowLimit(CHAT_BATCH_SIZE);
+    setCollapsed(new Set());
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [filters, organization.groupBy]);
 
-  const isToday = (date: Date) => {
-    const today = new Date();
-    return (
-      date.getDate() === today.getDate() &&
-      date.getMonth() === today.getMonth() &&
-      date.getFullYear() === today.getFullYear()
-    );
-  };
-
-  const isThisWeek = (date: Date) => {
-    const now = new Date();
-    const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-    return date > weekAgo && !isToday(date);
-  };
-
-  // Group chats by time period
-  const groupedChats = useMemo(() => {
-    const groups = {
-      today: [] as typeof sortedChats,
-      thisWeek: [] as typeof sortedChats,
-      older: [] as typeof sortedChats,
-    };
-
-    sortedChats.forEach((chat) => {
-      if (isToday(chat.updatedAt)) {
-        groups.today.push(chat);
-      } else if (isThisWeek(chat.updatedAt)) {
-        groups.thisWeek.push(chat);
-      } else {
-        groups.older.push(chat);
-      }
-    });
-
-    return groups;
-  }, [sortedChats]);
-
-  const chatGroups = useMemo(() => {
-    return [
-      { name: "Today", chats: groupedChats.today },
-      { name: "This week", chats: groupedChats.thisWeek },
-      { name: "Older", chats: groupedChats.older },
-    ].filter((group) => group.chats.length > 0);
-  }, [groupedChats]);
-
-  const visibleGroups = useMemo(() => {
-    let remaining = rowLimit;
-    return chatGroups.flatMap((group) => {
-      const chats = group.chats.slice(0, remaining);
-      remaining -= chats.length;
-      return chats.length > 0 ? [{ name: group.name, chats }] : [];
-    });
-  }, [chatGroups, rowLimit]);
-  const hasMoreChats = rowLimit < sortedChats.length;
+  const { page: visibleGroups, hasMore: hasMoreChats } = useMemo(
+    () => historyPage(chatGroups, collapsed, rowLimit),
+    [chatGroups, collapsed, rowLimit],
+  );
+  const canCollapse =
+    organization.groupBy === "category" || organization.groupBy === "status";
 
   useEffect(() => {
     if (!hasMoreChats) return;
@@ -195,22 +171,16 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
     return () => observer.disconnect();
   }, [hasMoreChats, rowLimit]);
 
-  const handleDeleteChat = useCallback(
-    async (chatId: string) => {
-      const confirmed = window.confirm(
-        `Are you sure you want to remove this chat?`,
-      );
-
-      if (!confirmed) return;
-
-      try {
-        await deleteMutation.mutateAsync(chatId);
-      } catch (error) {
-        console.error("Failed to delete chat:", error);
-      }
-    },
-    [deleteMutation],
-  );
+  const [toDelete, setToDelete] = useState<ChatInfo>();
+  const confirmDeletion = async () => {
+    if (!toDelete) return;
+    setToDelete(undefined);
+    try {
+      await deleteMutation.mutateAsync(toDelete.id);
+    } catch {
+      setError("Couldn’t delete chat.");
+    }
+  };
 
   // implementation of the hidden debug feature to copy a chat's data to the clipboard
   const handleShiftClick = useCallback(
@@ -233,7 +203,7 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
 
       if (recentClicks.length >= DEBUG_SHIFT_CLICKS_REQUIRED) {
         try {
-          const chatData = await getChat(chatId);
+          const chatData = await getChat(chatId, true);
           const jsonString = JSON.stringify(chatData, null, 2);
           await navigator.clipboard.writeText(jsonString);
 
@@ -255,123 +225,233 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
     [shiftClicks],
   );
 
-  const handleContextMenu = useCallback(
-    async (_: React.MouseEvent, chatId: string, chatTitle: string) => {
-      const selectedAction = await window.menu?.([
-        { label: "Rename", enabled: true },
-        { label: "Delete", enabled: true },
-      ]);
-
-      if (selectedAction === "Rename") {
-        startEditing(chatId, chatTitle);
-      } else if (selectedAction === "Delete") {
-        handleDeleteChat(chatId);
-      }
+  const actionsFor = (chat: ChatInfo) => [
+    {
+      label: chat.favorite ? "Remove from favorites" : "Add to favorites",
+      icon: StarIcon,
+      run: () => onFavorite(chat),
     },
-    [startEditing, handleDeleteChat],
-  );
+    {
+      label: "Rename",
+      icon: PencilIcon,
+      run: () => startEditing(chat),
+    },
+    ...(history.ready
+      ? [
+          {
+            label: "Category & status…",
+            icon: FolderIcon,
+            run: () => onEdit(chat),
+          },
+        ]
+      : []),
+    { label: "Delete", icon: TrashIcon, run: () => setToDelete(chat) },
+  ];
 
   return (
-    <nav
+    <div
+      ref={scrollRef}
       aria-busy={isLoading || undefined}
-      className="flex flex-1 flex-col min-h-0 select-none"
+      className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-3 pb-2"
     >
-      <header className="flex flex-col gap-0.5 px-4 pb-2">
-        <AppNavigation current="chat" />
-      </header>
-      <div
-        ref={scrollRef}
-        className="flex flex-1 flex-col px-4 py-1 overflow-y-auto overscroll-auto scrollbar-gutter"
-      >
-        {error && sortedChats.length === 0 ? (
-          <div className="px-2 pt-4 text-sm text-red-500">
-            Error loading chats
-          </div>
-        ) : (
-          <div className="flex flex-col gap-3 pt-4">
-            {visibleGroups.map((group) => (
-              <div key={group.name} className="flex flex-col gap-0.5">
-                <h3 className="text-xs font-medium text-neutral-400 dark:text-neutral-500 px-2 py-1 select-none">
+      {toDelete && (
+        <Confirmation
+          title="Delete chat?"
+          accept="Delete"
+          destructive
+          onCancel={() => setToDelete(undefined)}
+          onConfirm={confirmDeletion}
+        >
+          <p className="mt-2 text-sm text-neutral-600 dark:text-neutral-300 [overflow-wrap:anywhere]">
+            “{chatTitle(toDelete)}” and its messages will be removed from this
+            device. This can’t be undone.
+          </p>
+        </Confirmation>
+      )}
+      {error && (
+        <button
+          className="px-2 text-sm text-red-500"
+          onClick={() => setError(undefined)}
+        >
+          {error} Dismiss
+        </button>
+      )}
+      {!isLoading && !chats.length && (
+        <p className="px-2.5 py-3 text-[13px] leading-5 text-neutral-500 dark:text-neutral-400">
+          Your chats will appear here.
+        </p>
+      )}
+      {!isLoading && !!chats.length && !chatGroups.length && (
+        <div className="px-2.5 py-3 text-[13px] text-neutral-500 dark:text-neutral-400">
+          No matching chats.{" "}
+          <button className="underline" onClick={() => history.setFilters({})}>
+            Clear filters
+          </button>
+        </div>
+      )}
+      {visibleGroups.map((group) => (
+        <section key={group.key}>
+          <h2 className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
+            {canCollapse ? (
+              <button
+                type="button"
+                className="history-group flex h-7 w-full items-center gap-1.5 rounded-md px-2.5 hover:bg-neutral-500/10"
+                aria-expanded={!group.closed}
+                onClick={() =>
+                  setCollapsed((previous) => {
+                    const next = new Set(previous);
+                    if (next.has(group.key)) next.delete(group.key);
+                    else next.add(group.key);
+                    return next;
+                  })
+                }
+              >
+                <ChevronRightIcon className="size-3 shrink-0" />
+                {organization.groupBy === "category" && (
+                  <FolderIcon className="size-3.5 shrink-0" />
+                )}
+                <span className="truncate" title={group.name}>
                   {group.name}
-                </h3>
-                {group.chats.map((chat) => (
-                  <div
-                    key={chat.id}
-                    className={`allow-context-menu flex items-center relative text-sm text-neutral-800 dark:text-neutral-400 rounded-lg hover:bg-neutral-100 dark:hover:bg-neutral-800 ${
-                      chat.id === currentChatId
-                        ? "bg-neutral-100 text-black dark:bg-neutral-800"
-                        : ""
-                    }`}
-                    onMouseEnter={() => handleMouseEnter(chat.id)}
-                    onContextMenu={(e) =>
-                      handleContextMenu(
-                        e,
-                        chat.id,
-                        chat.title ||
-                          chat.userExcerpt ||
-                          chat.createdAt.toLocaleString(),
-                      )
-                    }
-                  >
-                    {editingChatId === chat.id ? (
-                      <div className="flex-1 flex items-center min-w-0 px-2 py-2 bg-neutral-100 text-black dark:bg-neutral-800 rounded-lg">
-                        <span className="truncate font-sans text-sm w-full">
-                          <input
-                            ref={inputRef}
-                            type="text"
-                            value={editValue}
-                            onChange={(e) => setEditValue(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") {
-                                e.preventDefault();
-                                saveRename();
-                              } else if (e.key === "Escape") {
-                                setEditingChatId(null);
-                                setEditValue("");
-                              }
-                            }}
-                            className="bg-transparent border-0 focus:outline-none w-full dark:text-white"
-                            style={{
-                              font: "inherit",
-                              lineHeight: "inherit",
-                              padding: 0,
-                              margin: 0,
-                            }}
-                          />
+                </span>
+                <span className="ml-auto tabular-nums">{group.count}</span>
+              </button>
+            ) : (
+              <span className="block truncate px-2.5 pt-1.5 pb-1">
+                {group.name}
+              </span>
+            )}
+          </h2>
+          {group.chats.map((chat) => {
+            const title = chatTitle(chat);
+            const actions = actionsFor(chat);
+            const assignment = organization.assignments[chat.id];
+            const details =
+              assignment &&
+              assignmentLabel(
+                {
+                  categoryId:
+                    organization.groupBy === "category"
+                      ? 0
+                      : assignment.categoryId,
+                  status:
+                    organization.groupBy === "status" ? "" : assignment.status,
+                },
+                names,
+              );
+            return (
+              <div
+                key={chat.id}
+                className="history-row allow-context-menu group flex items-center rounded-lg text-[13px] hover:bg-black/5 data-[active=true]:bg-black/[.07] dark:hover:bg-white/[.06] dark:data-[active=true]:bg-white/10"
+                data-active={chat.id === currentChatId}
+                onContextMenu={async (event) => {
+                  if (editingChatId === chat.id) return;
+                  if (!window.menu) {
+                    event.preventDefault();
+                    openActions(event.currentTarget);
+                    return;
+                  }
+                  const action = await window.menu(
+                    actions.map(({ label }) => ({ label, enabled: true })),
+                  );
+                  actions.find(({ label }) => label === action)?.run();
+                }}
+              >
+                {editingChatId === chat.id ? (
+                  <input
+                    ref={inputRef}
+                    aria-label="Chat title"
+                    autoCorrect="off"
+                    maxLength={256}
+                    autoCapitalize="off"
+                    value={editValue}
+                    onChange={(event) => setEditValue(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.nativeEvent.isComposing) return;
+                      if (event.key === "Enter" || event.key === "Tab")
+                        void saveRename();
+                      if (event.key === "Escape") setEditingChatId(null);
+                    }}
+                    className="h-9 w-full rounded-lg bg-white px-2.5 outline-blue-500 dark:bg-neutral-800"
+                  />
+                ) : (
+                  <>
+                    <Link
+                      to="/c/$chatId"
+                      params={{ chatId: chat.id }}
+                      title={details ? title + " · " + details : title}
+                      className="flex min-h-9 py-1 min-w-0 flex-1 items-center gap-2 pl-2.5 text-neutral-700 aria-[current=page]:font-medium dark:text-neutral-300"
+                      onKeyDown={(event) => {
+                        if (event.key === "F2") {
+                          event.preventDefault();
+                          startEditing(chat);
+                        }
+                      }}
+                      onClick={(event) => void handleShiftClick(event, chat.id)}
+                      draggable={false}
+                    >
+                      {chat.favorite && (
+                        <StarIcon className="size-3.5 shrink-0 fill-amber-400 text-amber-500" />
+                      )}
+                      {chat.id !== currentChatId && readDraft(chat.id) && (
+                        <span className="text-xs text-blue-600 dark:text-blue-400">
+                          Draft
                         </span>
-                      </div>
-                    ) : (
-                      <Link
-                        to="/c/$chatId"
-                        params={{ chatId: chat.id }}
-                        className="flex-1 flex items-center min-w-0 px-2 py-2 select-none"
-                        onClick={(e) => {
-                          handleShiftClick(e, chat.id);
-                        }}
-                        draggable={false}
-                      >
-                        <span className="truncate font-sans text-sm">
-                          {chat.title ||
-                            chat.userExcerpt ||
-                            chat.createdAt.toLocaleString()}
-                        </span>
-                        {copiedChatId === chat.id && (
-                          <span className="ml-2 text-xs text-green-600 dark:text-green-400">
-                            Copied!
+                      )}
+                      <span className="min-w-0">
+                        <span className="block truncate">{title}</span>
+                        {details && (
+                          <span className="block truncate text-xs font-normal text-neutral-500 dark:text-neutral-400">
+                            {details}
                           </span>
                         )}
-                      </Link>
-                    )}
-                  </div>
-                ))}
+                      </span>
+                      {copiedChatId === chat.id && (
+                        <span className="text-xs text-green-600 dark:text-green-400">
+                          Copied!
+                        </span>
+                      )}
+                    </Link>
+                    <Menu>
+                      <MenuButton
+                        data-actions
+                        aria-label={`Actions for ${title}`}
+                        className="mr-1 rounded-md p-1.5 opacity-0 group-data-[active=true]:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-black/5 data-open:opacity-100 dark:hover:bg-white/10"
+                      >
+                        <EllipsisHorizontalIcon className="size-4" />
+                      </MenuButton>
+                      <MenuItems
+                        transition
+                        className="action-menu w-52 [--anchor-gap:4px]"
+                        modal={false}
+                        anchor="bottom start"
+                      >
+                        {actions.map(({ label, icon: Icon, run }) => (
+                          <MenuItem key={label}>
+                            <button
+                              onClick={run}
+                              className={
+                                label === "Delete"
+                                  ? "text-red-600 dark:text-red-400"
+                                  : ""
+                              }
+                            >
+                              <Icon />
+                              {label}
+                            </button>
+                          </MenuItem>
+                        ))}
+                      </MenuItems>
+                    </Menu>
+                  </>
+                )}
               </div>
-            ))}
-            {hasMoreChats && (
-              <div ref={sentinelRef} aria-hidden="true" className="h-px" />
-            )}
-          </div>
-        )}
-      </div>
-    </nav>
+            );
+          })}
+        </section>
+      ))}
+      {hasMoreChats && (
+        <div ref={sentinelRef} aria-hidden="true" className="h-px" />
+      )}
+    </div>
   );
 }
