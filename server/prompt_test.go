@@ -1002,6 +1002,27 @@ func TestChatPromptNemoChonkImageBudget(t *testing.T) {
 	}
 }
 
+// "a" and "s" can merge into a single token in flat text. An inline image
+// separates them even after its token cost has been counted independently.
+func TestNemoChonkInlineImageTokenBoundary(t *testing.T) {
+	segments := []llm.PromptSegment{
+		{Text: "a", Content: true},
+		{Text: "[img-0]"},
+		{Text: "s", Content: true},
+	}
+	if got := countImageTags(segments, []int{6}); got != 6 {
+		t.Fatalf("image tokens = %d, want 6", got)
+	}
+	want := []llm.PromptSegment{
+		{Text: "a", Content: true},
+		{Tokens: []int{}},
+		{Text: "s", Content: true},
+	}
+	if diff := cmp.Diff(want, segments); diff != "" {
+		t.Fatalf("counting segments (-want +got):\n%s", diff)
+	}
+}
+
 func TestChatPromptNemoChonkImageOffsets(t *testing.T) {
 	m := Model{Config: model.ConfigV2{ModelFormat: "safetensors", Renderer: "nemochonk"}}
 	opts := api.DefaultOptions()

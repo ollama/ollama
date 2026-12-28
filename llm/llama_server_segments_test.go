@@ -29,6 +29,7 @@ import (
 type segmentTestServer struct {
 	mu        sync.Mutex
 	texts     int   // /tokenize requests without special tokens
+	literals  any   // content of the last request without special tokens
 	tokenized []any // content of each /tokenize request with special tokens
 	addBOS    []bool
 	prompt    any // the last /completion prompt
@@ -78,6 +79,7 @@ func (f *segmentTestServer) start(t testing.TB) *llamaServerRunner {
 			var tokens []int
 			if req.ParseSpecial != nil && !*req.ParseSpecial {
 				f.texts++
+				f.literals = req.Content
 				tokens = fakeTokenize(req.Content, 1000)
 			} else {
 				f.tokenized = append(f.tokenized, req.Content)
@@ -416,6 +418,28 @@ func TestTokenizeSegments(t *testing.T) {
 	// The prompt's own "<s>" is the BOS.
 	if len(f.addBOS) != 1 || f.addBOS[0] {
 		t.Fatalf("add BOS = %v, want [false]", f.addBOS)
+	}
+}
+
+// During image budgeting the flat text reads "as", but the two sides of
+// the image must reach the tokenizer as separate strings.
+func TestTokenizeSegmentsInlineImageBoundary(t *testing.T) {
+	f := &segmentTestServer{}
+	runner := f.start(t)
+	runner.special = newSpecialTokens([]string{"[INST]", "[/INST]"})
+	segments := []PromptSegment{
+		{Text: "[INST]"},
+		{Text: "a", Content: true},
+		{Tokens: []int{}},
+		{Text: "s", Content: true},
+		{Text: "[/INST]"},
+	}
+	if _, err := runner.TokenizeSegments(t.Context(), "[INST]as[/INST]", segments); err != nil {
+		t.Fatal(err)
+	}
+	want := []any{"a", float64(textSeparator), "s"}
+	if f.texts != 1 || !reflect.DeepEqual(f.literals, want) {
+		t.Fatalf("got %d text requests, last = %v, want one containing %v", f.texts, f.literals, want)
 	}
 }
 

@@ -184,6 +184,12 @@ func countImageTags(segments []llm.PromptSegment, imageTokens []int) int {
 			if n := strings.Count(seg.Text, tag); n > 0 {
 				total += tokens * n
 				segments[i].Text = strings.ReplaceAll(seg.Text, tag, "")
+				if segments[i].Text == "" {
+					// An image-only segment contributes zero text tokens.
+					// Keep that boundary explicit so the tokenizer cannot
+					// merge the text on either side of the image.
+					segments[i].Tokens = []int{}
+				}
 			}
 		}
 	}
