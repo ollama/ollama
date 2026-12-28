@@ -115,6 +115,75 @@ func captureStderr(t *testing.T, fn func()) string {
 	return captureOutput(t, &os.Stderr, fn)
 }
 
+func TestThinkingLengthLimitWithoutAnswer(t *testing.T) {
+	for _, endpoint := range []string{"/api/generate", "/api/chat"} {
+		t.Run(endpoint, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, thinking, answer, reason string
+				warn                           bool
+			}{
+				{"thinking only at limit", "unfinished thought", "", "length", true},
+				{"partial answer at limit", "thought", "partial answer", "length", false},
+				{"normal stop", "thought", "", "stop", false},
+				{"no thinking", "", "", "length", false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.URL.Path != endpoint {
+							t.Errorf("unexpected path: %s", r.URL.Path)
+							http.NotFound(w, r)
+							return
+						}
+						frames := []any{
+							api.GenerateResponse{Thinking: tc.thinking, Response: tc.answer},
+							api.GenerateResponse{Done: true, DoneReason: tc.reason},
+						}
+						if endpoint == "/api/chat" {
+							frames = []any{
+								api.ChatResponse{Message: api.Message{Role: "assistant", Thinking: tc.thinking, Content: tc.answer}},
+								api.ChatResponse{Done: true, DoneReason: tc.reason},
+							}
+						}
+						encoder := json.NewEncoder(w)
+						for _, frame := range frames {
+							if err := encoder.Encode(frame); err != nil {
+								t.Errorf("encode response: %v", err)
+								return
+							}
+						}
+					}))
+					defer server.Close()
+					t.Setenv("OLLAMA_HOST", server.URL)
+					cmd := &cobra.Command{}
+					cmd.SetContext(t.Context())
+					cmd.Flags().Bool("verbose", false, "")
+					var diagnostics bytes.Buffer
+					cmd.SetErr(&diagnostics)
+					opts := runOptions{Model: "test", Prompt: "hello", HideThinking: true}
+					var err error
+					out := captureStdout(t, func() {
+						if endpoint == "/api/chat" {
+							opts.Messages = []api.Message{{Role: "user", Content: opts.Prompt}}
+							_, err = chat(cmd, opts)
+						} else {
+							err = generate(cmd, opts)
+						}
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := strings.TrimSpace(out); got != tc.answer {
+						t.Errorf("answer = %q, want %q", got, tc.answer)
+					}
+					if got := strings.Contains(diagnostics.String(), "reached the length limit while thinking"); got != tc.warn {
+						t.Errorf("warning = %t, want %t (stderr: %q)", got, tc.warn, diagnostics.String())
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestShowInfo(t *testing.T) {
 	t.Run("bare details", func(t *testing.T) {
 		var b bytes.Buffer
