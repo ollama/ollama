@@ -5,7 +5,6 @@ package ui
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/server"
 	"github.com/ollama/ollama/app/store"
@@ -34,6 +34,7 @@ import (
 	ollamaAuth "github.com/ollama/ollama/auth"
 	"github.com/ollama/ollama/cmd/launch"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
 	_ "github.com/tkrajina/typescriptify-golang-structs/typescriptify"
@@ -107,6 +108,7 @@ type Server struct {
 	WebSearch    bool   // if true, the server will use single-turn browser tool to fulfill the user's request
 	Agent        bool   // if true, the server will use multi-turn tools to fulfill the user's request
 	WorkingDir   string // Working directory for all agent operations
+	Workspace    *tools.Workspace
 	modelActions sync.Map // normalized model name -> in-flight desktop operation
 
 	// Dev is true if the server is running in development mode
@@ -146,10 +148,15 @@ func (s *Server) ollamaProxy() http.Handler {
 				for i := range 2 {
 					if i > 0 {
 						s.log().Warn("ollama server not ready, retrying", "attempt", i+1)
-						time.Sleep(1 * time.Second)
+						select {
+						case <-r.Context().Done():
+							proxyMu.Unlock()
+							return
+						case <-time.After(time.Second):
+						}
 					}
 
-					err = WaitForServer(context.Background(), 10*time.Second)
+					err = WaitForServer(r.Context(), 10*time.Second)
 					if err == nil {
 						break
 					}
@@ -170,6 +177,8 @@ func (s *Server) ollamaProxy() http.Handler {
 				originalDirector := newProxy.Director
 				newProxy.Director = func(req *http.Request) {
 					originalDirector(req)
+					// Webview session cookies are only valid on the desktop UI server.
+					req.Header.Del("Cookie")
 					req.Host = target.Host
 					s.log().Debug("proxying request", "method", req.Method, "path", req.URL.Path, "target", target.Host)
 				}
@@ -199,7 +208,7 @@ func (s *Server) Handler() http.Handler {
 			// Add CORS headers for dev work
 			if CORS() {
 				w.Header().Set("Access-Control-Allow-Origin", "*")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, User-Agent, Accept, X-Requested-With")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 
@@ -286,11 +295,14 @@ func (s *Server) Handler() http.Handler {
 
 	// API routes - handle first to take precedence
 	mux.Handle("GET /api/v1/chats", handle(s.listChats))
+	mux.Handle("GET /api/v1/skills", handle(s.listSkills))
+	mux.Handle("POST /api/v1/chats/search", handle(s.searchMessages))
+	mux.Handle("PUT /api/v1/chat/{id}/favorite", handle(s.favoriteChat))
 	mux.Handle("GET /api/v1/chat/{id}", handle(s.getChat))
+	mux.Handle("GET /api/v1/chat/{id}/media/{attachment}", handle(s.chatMedia))
 	mux.Handle("POST /api/v1/chat/{id}", handle(s.chat))
 	mux.Handle("DELETE /api/v1/chat/{id}", handle(s.deleteChat))
 	mux.Handle("POST /api/v1/create-chat", handle(s.createChat))
-	mux.Handle("PUT /api/v1/chat/{id}/rename", handle(s.renameChat))
 
 	mux.Handle("GET /api/v1/inference-compute", handle(s.getInferenceCompute))
 	mux.Handle("POST /api/v1/model/upstream", handle(s.modelUpstream))
@@ -301,16 +313,19 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/models/cloud", handle(s.getCloudModels))
 	mux.Handle("GET /api/v1/models/catalog", handle(s.searchCatalog))
 	mux.Handle("GET /api/v1/models/variants", handle(s.modelVariants))
-	origin := http.NewCrossOriginProtection()
-	if s.Dev {
-		for _, address := range []string{"http://127.0.0.1:5173", "http://localhost:5173"} {
-			_ = origin.AddTrustedOrigin(address)
-		}
-	}
-	mux.Handle("POST /api/v1/studio", origin.Handler(handle(s.studio)))
-	mux.Handle("POST /api/v1/models/pull", origin.Handler(handle(s.modelAction)))
-	mux.Handle("POST /api/v1/models/unload", origin.Handler(handle(s.modelAction)))
-	mux.Handle("DELETE /api/v1/models/installed", origin.Handler(handle(s.modelAction)))
+	mux.Handle("GET /api/v1/history", handle(s.chatHistory))
+	mux.Handle("PATCH /api/v1/history", handle(s.chatHistory))
+	mux.Handle("POST /api/v1/categories", handle(s.chatCategory))
+	mux.Handle("PUT /api/v1/categories/{id}", handle(s.chatCategory))
+	mux.Handle("DELETE /api/v1/categories/{id}", handle(s.chatCategory))
+	mux.Handle("PUT /api/v1/chat/{id}/organization", handle(s.organizeChat))
+	mux.Handle("PUT /api/v1/chat/{id}/rename", handle(s.renameChat))
+	mux.Handle("GET /api/v1/models/preferences", handle(s.modelPreferences))
+	mux.Handle("PUT /api/v1/models/preferences", handle(s.modelPreferences))
+	mux.Handle("POST /api/v1/studio", handle(s.studio))
+	mux.Handle("POST /api/v1/models/pull", handle(s.modelAction))
+	mux.Handle("POST /api/v1/models/unload", handle(s.modelAction))
+	mux.Handle("DELETE /api/v1/models/installed", handle(s.modelAction))
 	mux.Handle("GET /api/v1/integrations", handle(s.getIntegrationStatuses))
 	if s.IntegrationModels != nil {
 		mux.Handle("GET /api/v1/integrations/{integration}/models", handle(func(w http.ResponseWriter, r *http.Request) error {
@@ -323,6 +338,29 @@ func (s *Server) Handler() http.Handler {
 	ollamaProxy := s.ollamaProxy()
 	mux.Handle("GET /api/tags", ollamaProxy)
 	mux.Handle("GET /api/ps", ollamaProxy)
+	accountReport := handle(func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("Cache-Control", "no-store")
+		disabled, err := s.Store.CloudDisabled()
+		if err != nil || disabled {
+			w.WriteHeader(http.StatusForbidden)
+			return nil
+		}
+		if r.URL.Path == "/api/usage" {
+			switch strings.TrimSuffix(r.URL.RawQuery, "&group_by=model") {
+			case "range=24h", "range=7d", "range=30d":
+			default:
+				return desktopError(w, http.StatusBadRequest, "Invalid usage period.")
+			}
+		} else if r.URL.RawQuery != "" {
+			return desktopError(w, http.StatusBadRequest, "Invalid balance request.")
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		ollamaProxy.ServeHTTP(w, r.WithContext(ctx))
+		return nil
+	})
+	mux.Handle("GET /api/balance", accountReport)
+	mux.Handle("GET /api/usage", accountReport)
 	mux.Handle("POST /api/show", ollamaProxy)
 	mux.Handle("GET /api/version", ollamaProxy)
 	mux.Handle("GET /api/status", ollamaProxy)
@@ -338,7 +376,15 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PATCH /", s.appHandler())
 	mux.Handle("DELETE /", s.appHandler())
 
-	return mux
+	// Apply the same origin check to all state changes, including chat
+	// submissions that can now use a selected folder or a local skill.
+	origin := http.NewCrossOriginProtection()
+	if s.Dev {
+		for _, address := range []string{"http://127.0.0.1:5173", "http://localhost:5173"} {
+			_ = origin.AddTrustedOrigin(address)
+		}
+	}
+	return origin.Handler(mux)
 }
 
 func (s *Server) getIntegrationStatuses(w http.ResponseWriter, _ *http.Request) error {
@@ -511,6 +557,9 @@ func (s *Server) UserData(ctx context.Context) (*api.UserResponse, error) {
 func WaitForServer(ctx context.Context, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		c, err := api.ClientFromEnvironment()
 		if err != nil {
 			return err
@@ -538,8 +587,29 @@ func (s *Server) createChat(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func (s *Server) listSkills(w http.ResponseWriter, r *http.Request) error {
+	catalog, err := agent.LoadDefaultSkills("")
+	if err != nil {
+		return err
+	}
+	type summary struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Bytes       int    `json:"bytes"`
+	}
+	items := []summary{}
+	for _, skill := range catalog.List() {
+		items = append(items, summary{skill.Name, skill.Description, len(skill.Instructions)})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(items)
+}
+
 func (s *Server) listChats(w http.ResponseWriter, r *http.Request) error {
-	chats, _ := s.Store.Chats()
+	chats, err := s.Store.Chats()
+	if err != nil {
+		return err
+	}
 
 	chatInfos := make([]responses.ChatInfo, len(chats))
 	for i, chat := range chats {
@@ -765,15 +835,6 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 		return fmt.Errorf("empty message")
 	}
 
-	if createdChat {
-		// send message to the client that the chat has been created
-		json.NewEncoder(w).Encode(responses.ChatEvent{
-			EventName: "chat_created",
-			ChatID:    &cid,
-		})
-		flusher.Flush()
-	}
-
 	// Check if this is from a specific message index (e.g. for editing)
 	idx := -1
 	if req.Index != nil {
@@ -782,6 +843,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 
 	// Load chat with attachments since we need them for processing
 	chat, err := s.Store.ChatWithOptions(cid, true)
+	stored := err == nil
 	if err != nil {
 		if !errors.Is(err, not.Found) {
 			return err
@@ -789,78 +851,93 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 		chat = store.NewChat(cid)
 	}
 
+	fail := func(message string) error {
+		err := json.NewEncoder(w).Encode(responses.ErrorEvent{EventName: "error", Error: message})
+		flusher.Flush()
+		return err
+	}
+	// Snapshot once so a change during generation only affects the next turn,
+	// including when this turn needs several calls to project tools.
+	prefs, err := s.Store.ModelPreferences(preferenceKey(req.Model))
+	if err != nil {
+		return fail("Couldn’t load the settings for this model.")
+	}
+	codeMode := req.FileTools != nil && *req.FileTools
+	cloudSource := modelref.HasExplicitCloudSource(req.Model)
+	private := !req.ForceUpdate && (codeMode || req.Skill != "" || hasPrivateContext(chat.Messages))
+	var desktop desktopContext
+	if private {
+		if err := s.checkContextAccess(cloudSource, req.ShareContext); err != nil {
+			return fail(err.Error())
+		}
+		desktop, err = s.loadDesktopContext(req)
+		if err != nil {
+			return fail(err.Error())
+		}
+	}
+
 	// Only add user message if not forceUpdate
 	if !req.ForceUpdate {
 		var messageOptions *store.MessageOptions
 		if len(req.Attachments) > 0 {
-			storeAttachments := make([]store.File, 0, len(req.Attachments))
-
-			for _, att := range req.Attachments {
-				if att.Data == "" {
-					// This is an existing file reference - keep it from the original message
-					if idx >= 0 && idx < len(chat.Messages) {
-						originalMessage := chat.Messages[idx]
-						// Find the file by filename in the original message
-						for _, originalFile := range originalMessage.Attachments {
-							if originalFile.Filename == att.Filename {
-								storeAttachments = append(storeAttachments, originalFile)
-								break
-							}
-						}
-					}
-				} else {
-					// This is a new file - decode base64 data
-					data, err := base64.StdEncoding.DecodeString(att.Data)
-					if err != nil {
-						s.log().Error("failed to decode attachment data", "error", err, "filename", att.Filename)
-						continue
-					}
-
-					storeAttachments = append(storeAttachments, store.File{
-						Filename: att.Filename,
-						Data:     data,
-					})
-				}
+			var original []store.File
+			if idx >= 0 && idx < len(chat.Messages) {
+				original = chat.Messages[idx].Attachments
 			}
-
-			messageOptions = &store.MessageOptions{
-				Attachments: storeAttachments,
+			files, err := resolveAttachments(req.Attachments, original)
+			if err != nil {
+				return fail(err.Error())
 			}
+			messageOptions = &store.MessageOptions{Attachments: files}
 		}
 		userMsg := store.NewMessage("user", req.Prompt, messageOptions)
+		userMsg.ProjectName, userMsg.SkillName = desktop.project.Name, req.Skill
 
-		if idx >= 0 && idx < len(chat.Messages) {
-			// Generate from specified message: truncate and replace
+		editing := idx >= 0 && idx < len(chat.Messages)
+		if editing {
 			chat.Messages = chat.Messages[:idx]
-			chat.Messages = append(chat.Messages, userMsg)
-		} else {
-			// Normal mode: append new message
-			chat.Messages = append(chat.Messages, userMsg)
 		}
-
-		if err := s.Store.SetChat(*chat); err != nil {
+		chat.Messages = append(chat.Messages, userMsg)
+		if !stored || editing {
+			err = s.Store.SetChat(*chat)
+		} else {
+			err = s.Store.AppendMessage(cid, userMsg)
+		}
+		if err != nil {
 			return err
 		}
+		stored = true
+	}
+
+	if createdChat {
+		// Let the composer keep its draft if validation or persistence fails.
+		json.NewEncoder(w).Encode(responses.ChatEvent{
+			EventName: "chat_created",
+			ChatID:    &cid,
+		})
+		flusher.Flush()
 	}
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-
-	_, cancelLoading := context.WithCancel(ctx)
-	loading := false
 
 	c := s.inferenceClient()
 
 	// Check if the model exists locally by trying to show it
 	// TODO (jmorganca): skip this round trip and instead just act
 	// on a 404 error on chat
-	_, err = c.Show(ctx, &api.ShowRequest{Model: req.Model})
-	if err != nil || req.ForceUpdate {
+	details, err := c.Show(ctx, &api.ShowRequest{Model: req.Model})
+	if err != nil && !cloudSource || req.ForceUpdate {
 		// Create an empty assistant message to store the model information
 		// This will be overwritten when the model responds
-		chat.Messages = append(chat.Messages, store.NewMessage("assistant", "", &store.MessageOptions{Model: req.Model}))
-		if err := s.Store.SetChat(*chat); err != nil {
-			cancelLoading()
+		placeholder := store.NewMessage("assistant", "", &store.MessageOptions{Model: req.Model})
+		chat.Messages = append(chat.Messages, placeholder)
+		if stored {
+			err = s.Store.AppendMessage(cid, placeholder)
+		} else {
+			err = s.Store.SetChat(*chat)
+		}
+		if err != nil {
 			return err
 		}
 		// Send download progress events while the model is being pulled
@@ -895,7 +972,6 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 			errorEvent := s.getError(err)
 			json.NewEncoder(w).Encode(errorEvent)
 			flusher.Flush()
-			cancelLoading()
 			return fmt.Errorf("failed to download model: %w", err)
 		}
 
@@ -905,7 +981,6 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 			Total:     largestTotal,
 			Done:      true,
 		}); err != nil {
-			cancelLoading()
 			return err
 		}
 		flusher.Flush()
@@ -914,33 +989,33 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 		if req.ForceUpdate {
 			json.NewEncoder(w).Encode(responses.ChatEvent{EventName: "done"})
 			flusher.Flush()
-			cancelLoading()
 			return nil
 		}
+		details, err = c.Show(ctx, &api.ShowRequest{Model: req.Model})
 	}
 
-	loading = true
-	defer cancelLoading()
-
-	// Check the model capabilities
-	details, err := c.Show(ctx, &api.ShowRequest{Model: req.Model})
-
-	if err != nil || details == nil {
+	if err != nil {
 		errorEvent := s.getError(err)
 		json.NewEncoder(w).Encode(errorEvent)
 		flusher.Flush()
 		s.log().Error("failed to show model details", "error", err, "model", req.Model)
 		return nil
 	}
-	think := slices.Contains(details.Capabilities, model.CapabilityThinking)
-
-	var thinkValue any
-
-	if req.Think != nil {
-		thinkValue = req.Think
-	} else {
-		thinkValue = think
+	if details == nil {
+		return fail("Could not load model information.")
 	}
+	local := details.RemoteHost == "" && details.RemoteModel == "" && !cloudSource
+	contextLength := chatContextLength(prefs.ContextLength, details, local)
+	if req.Think == nil && prefs.Think != nil && details.Thinking.Supports(prefs.Think.Value) {
+		req.Think = prefs.Think.Value
+	}
+	// A locally named model may actually point at a remote model.
+	if private && !local && !cloudSource {
+		if err := s.checkContextAccess(true, req.ShareContext); err != nil {
+			return fail(err.Error())
+		}
+	}
+	done := responses.ChatEvent{EventName: "done"}
 
 	// Check if the last user message has attachments
 	// TODO (parthsareen): this logic will change with directory drag and drop
@@ -958,9 +1033,22 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 	var browser *tools.Browser
 	ctx = tools.WithAllowedDirectURLs(ctx, userMessageText(chat.Messages))
 
-	if !hasAttachments {
+	hasToolsCapability := slices.Contains(details.Capabilities, model.CapabilityTools)
+	if codeMode && hasToolsCapability {
+		var review func(tools.Edit) error
+		if req.AllowEdits {
+			review = func(edit tools.Edit) error {
+				err := json.NewEncoder(w).Encode(map[string]any{"eventName": "edit_review", "edit": edit})
+				flusher.Flush()
+				return err
+			}
+		}
+		if err := s.Workspace.Register(registry, req.ProjectID, review); err != nil {
+			return fail(err.Error())
+		}
+	}
+	if !hasAttachments && !private {
 		WebSearchEnabled := req.WebSearch != nil && *req.WebSearch
-		hasToolsCapability := slices.Contains(details.Capabilities, model.CapabilityTools)
 
 		if WebSearchEnabled && hasToolsCapability {
 			if supportsBrowserTools(req.Model) {
@@ -981,53 +1069,45 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 
 	var thinkingTimeStart *time.Time = nil
 	var thinkingTimeEnd *time.Time = nil
-	// Request-only assistant tool_calls buffer
-	// if tool_calls arrive before any assistant text, we keep them here,
-	// inject them into the next request, and attach on first assistant content/thinking.
-	var pendingAssistantToolCalls []store.ToolCall
 
 	passNum := 1
+	projectCalls := 0
 
 	for {
+		if codeMode && passNum > 8 {
+			return fail("Paused after eight steps. Send another message to continue.")
+		}
 		var toolsExecuted bool
 
 		availableTools := registry.AvailableTools()
 
-		// If we have pending assistant tool_calls and no assistant yet,
-		// build the request against a temporary chat that includes a
-		// request-only assistant with tool_calls inserted BEFORE tool messages
-		reqChat := chat
-		if len(pendingAssistantToolCalls) > 0 {
-			if len(chat.Messages) == 0 || chat.Messages[len(chat.Messages)-1].Role != "assistant" {
-				temp := *chat
-				synth := store.NewMessage("assistant", "", &store.MessageOptions{Model: req.Model, ToolCalls: pendingAssistantToolCalls})
-				insertIdx := len(temp.Messages) - 1
-				for insertIdx >= 0 && temp.Messages[insertIdx].Role == "tool" {
-					insertIdx--
-				}
-				if insertIdx < 0 {
-					temp.Messages = append([]store.Message{synth}, temp.Messages...)
-				} else {
-					tmp := make([]store.Message, 0, len(temp.Messages)+1)
-					tmp = append(tmp, temp.Messages[:insertIdx+1]...)
-					tmp = append(tmp, synth)
-					tmp = append(tmp, temp.Messages[insertIdx+1:]...)
-					temp.Messages = tmp
-				}
-
-				reqChat = &temp
-			}
-		}
-		chatReq, err := s.buildChatRequest(reqChat, req.Model, thinkValue, availableTools)
+		chatReq, err := s.buildChatRequest(chat, req.Model, req.Think, availableTools)
 		if err != nil {
 			return err
 		}
+		desktop.apply(chatReq, req.AllowEdits)
+		if !local {
+			limitCloudHistory(chatReq, prefs.HistoryLimit)
+		} else if contextLength > 0 {
+			chatReq.Options = map[string]any{"num_ctx": contextLength}
+		}
 
+		if local && passNum == 1 {
+			if err := json.NewEncoder(w).Encode(responses.ChatEvent{EventName: string(EventLoading)}); err != nil {
+				return err
+			}
+			flusher.Flush()
+		}
+		reply := replyWriter{chat: chat, history: s.Store, model: req.Model}
 		err = c.Chat(ctx, chatReq, func(res api.ChatResponse) error {
-			if loading {
-				// Remove the loading indicator on first token
-				cancelLoading()
-				loading = false
+			if res.Done {
+				// Tool passes include the preceding conversation. Only the last
+				// pass describes the current context, while the first paid for loading.
+				done.PromptTokens = res.PromptEvalCount
+				done.OutputTokens = res.EvalCount
+				if local && passNum == 1 {
+					done.LoadDurationMs = float64(res.LoadDuration) / float64(time.Millisecond)
+				}
 			}
 
 			// Start thinking timer on first thinking content or after tool call when thinking again
@@ -1060,76 +1140,30 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 				thinkingTimeEnd = &now
 			}
 
-			json.NewEncoder(w).Encode(chatEventFromApiChatResponse(res, thinkingTimeStart, thinkingTimeEnd))
+			streamEvent := chatEventFromApiChatResponse(res, thinkingTimeStart, thinkingTimeEnd)
+			json.NewEncoder(w).Encode(streamEvent)
 			flusher.Flush()
 
 			switch event {
 			case EventToolCall:
-				if thinkingTimeEnd != nil {
-					if len(chat.Messages) > 0 && chat.Messages[len(chat.Messages)-1].Role == "assistant" {
-						lastMsg := &chat.Messages[len(chat.Messages)-1]
-						lastMsg.ThinkingTimeEnd = thinkingTimeEnd
-						lastMsg.UpdatedAt = time.Now()
-						s.Store.UpdateLastMessage(chat.ID, *lastMsg)
-					}
-					thinkingTimeStart = nil
-					thinkingTimeEnd = nil
-				}
-
-				// attach tool_calls to an existing assistant if present,
-				// otherwise (for standalone web_search/web_fetch) buffer for request-only injection.
-				if len(res.Message.ToolCalls) > 0 {
-					if len(chat.Messages) > 0 && chat.Messages[len(chat.Messages)-1].Role == "assistant" {
-						toolCalls := make([]store.ToolCall, len(res.Message.ToolCalls))
-						for i, tc := range res.Message.ToolCalls {
-							argsJSON, _ := json.Marshal(tc.Function.Arguments)
-							toolCalls[i] = store.ToolCall{
-								Type: "function",
-								Function: store.ToolFunction{
-									Name:      tc.Function.Name,
-									Arguments: string(argsJSON),
-								},
-							}
-						}
-						lastMsg := &chat.Messages[len(chat.Messages)-1]
-						lastMsg.ToolCalls = toolCalls
-						if err := s.Store.UpdateLastMessage(chat.ID, *lastMsg); err != nil {
-							return err
-						}
-					} else {
-						onlyStandalone := true
-						for _, tc := range res.Message.ToolCalls {
-							if !(tc.Function.Name == "web_search" || tc.Function.Name == "web_fetch") {
-								onlyStandalone = false
-								break
-							}
-						}
-						if onlyStandalone {
-							toolCalls := make([]store.ToolCall, len(res.Message.ToolCalls))
-							for i, tc := range res.Message.ToolCalls {
-								argsJSON, _ := json.Marshal(tc.Function.Arguments)
-								toolCalls[i] = store.ToolCall{
-									Type: "function",
-									Function: store.ToolFunction{
-										Name:      tc.Function.Name,
-										Arguments: string(argsJSON),
-									},
-								}
-							}
-
-							synth := store.NewMessage("assistant", "", &store.MessageOptions{Model: req.Model, ToolCalls: toolCalls})
-							chat.Messages = append(chat.Messages, synth)
-							if err := s.Store.AppendMessage(chat.ID, synth); err != nil {
-								return err
-							}
-
-							// clear buffer to avoid-injecting again
-							pendingAssistantToolCalls = nil
-						}
+				// Store the assistant call before executing tools, even without preceding text.
+				n := len(chat.Messages)
+				if codeMode || n > 0 && chat.Messages[n-1].Role == "assistant" || !slices.ContainsFunc(streamEvent.ToolCalls, func(tc store.ToolCall) bool {
+					return tc.Function.Name != "web_search" && tc.Function.Name != "web_fetch"
+				}) {
+					if err := reply.record(streamEvent, time.Now()); err != nil {
+						return err
 					}
 				}
+				thinkingTimeStart, thinkingTimeEnd = nil, nil
 
 				for _, toolCall := range res.Message.ToolCalls {
+					if codeMode {
+						projectCalls++
+						if projectCalls > 12 {
+							return errors.New("paused after twelve project operations")
+						}
+					}
 					// continues loop as tools were executed
 					toolsExecuted = true
 					result, content, err := registry.Execute(ctx, toolCall.Function.Name, toolCall.Function.Arguments.ToMap())
@@ -1201,7 +1235,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 					toolMsg.ToolName = toolCall.Function.Name
 					chat.Messages = append(chat.Messages, toolMsg)
 
-					s.Store.AppendMessage(chat.ID, toolMsg)
+					if err := s.Store.AppendMessage(chat.ID, toolMsg); err != nil {
+						return err
+					}
 
 					// Emit tool message event (matching agent pattern)
 					toolResult := true
@@ -1229,85 +1265,26 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 					flusher.Flush()
 				}
 
-			case EventChat:
-				// Append the new message to the chat history
-				if len(chat.Messages) == 0 || chat.Messages[len(chat.Messages)-1].Role != "assistant" {
-					newMsg := store.NewMessage("assistant", "", &store.MessageOptions{Model: req.Model})
-					chat.Messages = append(chat.Messages, newMsg)
-					// Append new message to database
-					if err := s.Store.AppendMessage(chat.ID, newMsg); err != nil {
-						return err
-					}
-					// Attach any buffered tool_calls (request-only) now that assistant has started
-					if len(pendingAssistantToolCalls) > 0 {
-						lastMsg := &chat.Messages[len(chat.Messages)-1]
-						lastMsg.ToolCalls = pendingAssistantToolCalls
-
-						pendingAssistantToolCalls = nil
-						if err := s.Store.UpdateLastMessage(chat.ID, *lastMsg); err != nil {
-							return err
-						}
-					}
-				}
-
-				// Append token to last assistant message & persist
-				lastMsg := &chat.Messages[len(chat.Messages)-1]
-				lastMsg.Content += res.Message.Content
-				lastMsg.UpdatedAt = time.Now()
-				// Update thinking time fields
-				if thinkingTimeStart != nil {
-					lastMsg.ThinkingTimeStart = thinkingTimeStart
-				}
-				if thinkingTimeEnd != nil {
-					lastMsg.ThinkingTimeEnd = thinkingTimeEnd
-				}
-				// Use optimized update for streaming
-				if err := s.Store.UpdateLastMessage(chat.ID, *lastMsg); err != nil {
-					return err
-				}
-			case EventThinking:
-				// Persist thinking content
-				if len(chat.Messages) == 0 || chat.Messages[len(chat.Messages)-1].Role != "assistant" {
-					newMsg := store.NewMessage("assistant", "", &store.MessageOptions{
-						Model:    req.Model,
-						Thinking: res.Message.Thinking,
-					})
-					chat.Messages = append(chat.Messages, newMsg)
-					// Append new message to database
-					if err := s.Store.AppendMessage(chat.ID, newMsg); err != nil {
-						return err
-					}
-					// Attach any buffered tool_calls now that assistant exists
-					if len(pendingAssistantToolCalls) > 0 {
-						lastMsg := &chat.Messages[len(chat.Messages)-1]
-						lastMsg.ToolCalls = pendingAssistantToolCalls
-
-						pendingAssistantToolCalls = nil
-						if err := s.Store.UpdateLastMessage(chat.ID, *lastMsg); err != nil {
-							return err
-						}
-					}
-				} else {
-					// Update thinking content of existing message
-					lastMsg := &chat.Messages[len(chat.Messages)-1]
-					lastMsg.Thinking += res.Message.Thinking
-					lastMsg.UpdatedAt = time.Now()
-					// Update thinking time fields
-					if thinkingTimeStart != nil {
-						lastMsg.ThinkingTimeStart = thinkingTimeStart
-					}
-					if thinkingTimeEnd != nil {
-						lastMsg.ThinkingTimeEnd = thinkingTimeEnd
-					}
-
-					// Use optimized update for streaming
-					if err := s.Store.UpdateLastMessage(chat.ID, *lastMsg); err != nil {
-						return err
-					}
-				}
+			case EventChat, EventThinking:
+				return reply.record(streamEvent, time.Now())
 			}
 			return nil
 		})
+		if err == nil && !toolsExecuted && !reply.lastSave.IsZero() {
+			// Persist only the final answer's context and the first pass's load
+			// time. Neither belongs to the tool messages between them.
+			last := &chat.Messages[len(chat.Messages)-1]
+			if last.Role == "assistant" {
+				last.LoadDurationMs = done.LoadDurationMs
+				last.PromptTokens = done.PromptTokens
+				last.OutputTokens = done.OutputTokens
+				reply.pending = true
+			}
+		}
+		// The request may have been stopped partway through a reply.
+		if saveErr := reply.flush(); saveErr != nil {
+			return saveErr
+		}
 		if err != nil {
 			s.log().Error("chat stream error", "error", err)
 			errorEvent := s.getError(err)
@@ -1334,17 +1311,24 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) error {
 			lastMsg := &chat.Messages[len(chat.Messages)-1]
 			lastMsg.ThinkingTimeEnd = thinkingTimeEnd
 			lastMsg.UpdatedAt = time.Now()
-			s.Store.UpdateLastMessage(chat.ID, *lastMsg)
+			if err := s.Store.UpdateLastMessage(chat.ID, *lastMsg); err != nil {
+				return err
+			}
 		}
 	}
 
-	json.NewEncoder(w).Encode(responses.ChatEvent{EventName: "done"})
-	flusher.Flush()
-
-	if len(chat.Messages) > 0 {
-		chat.Messages[len(chat.Messages)-1].Stream = false
+	if codeMode {
+		last := chat.Messages[len(chat.Messages)-1]
+		if last.Role != "assistant" || strings.TrimSpace(last.Content) == "" {
+			return fail("The model returned no final answer. Check the folder preview or try a model with tools.")
+		}
 	}
-	return s.Store.SetChat(*chat)
+
+	// Each turn is already saved as it arrives. Replacing the whole history
+	// here would also replace attachments and overwrite concurrent renames.
+	err = json.NewEncoder(w).Encode(done)
+	flusher.Flush()
+	return err
 }
 
 func (s *Server) getChat(w http.ResponseWriter, r *http.Request) error {
@@ -1354,32 +1338,25 @@ func (s *Server) getChat(w http.ResponseWriter, r *http.Request) error {
 		return fmt.Errorf("chat ID is required")
 	}
 
-	chat, err := s.Store.Chat(cid)
-	if err != nil {
+	w.Header().Set("Cache-Control", "private, no-store")
+	chat, err := s.Store.ChatWithOptions(cid, r.URL.Query().Get("attachments") != "metadata")
+	if err != nil && !errors.Is(err, not.Found) {
+		return err
+	}
+	if errors.Is(err, not.Found) {
 		// Return empty chat if not found
 		data := responses.ChatResponse{
 			Chat: store.Chat{},
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(data)
-		return nil //nolint:nilerr
+		return nil
 	}
 
-	// fill missing tool_name on tool messages (from previous tool_calls) so labels don’t flip after reload.
-	if chat != nil && len(chat.Messages) > 0 {
-		for i := range chat.Messages {
-			if chat.Messages[i].Role == "tool" && chat.Messages[i].ToolName == "" && chat.Messages[i].ToolResult != nil {
-				for j := i - 1; j >= 0; j-- {
-					if chat.Messages[j].Role == "assistant" && len(chat.Messages[j].ToolCalls) > 0 {
-						last := chat.Messages[j].ToolCalls[len(chat.Messages[j].ToolCalls)-1]
-						if last.Function.Name != "" {
-							chat.Messages[i].ToolName = last.Function.Name
-						}
-						break
-					}
-				}
-			}
-		}
+	var pending pendingToolCalls
+	for i := range chat.Messages {
+		m := &chat.Messages[i]
+		m.ToolName, _ = pending.observe(m)
 	}
 
 	browserState, ok := s.browserState(chat)
@@ -1406,6 +1383,41 @@ func (s *Server) getChat(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func (s *Server) searchMessages(w http.ResponseWriter, r *http.Request) error {
+	var req struct {
+		Query string `json:"query"`
+	}
+	if status := decodeDesktopJSON(w, r, &req, 16<<10); status != 0 {
+		return desktopError(w, status, "Invalid chat search.")
+	}
+	if strings.TrimSpace(req.Query) == "" {
+		return desktopError(w, http.StatusBadRequest, "Search text is required.")
+	}
+	matches, err := s.Store.SearchMessages(r.Context(), strings.TrimSpace(req.Query))
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(matches)
+}
+
+func (s *Server) favoriteChat(w http.ResponseWriter, r *http.Request) error {
+	var req struct {
+		Favorite *bool `json:"favorite"`
+	}
+	if status := decodeDesktopJSON(w, r, &req, 1024); status != 0 {
+		return desktopError(w, status, "Invalid favorite status.")
+	}
+	if req.Favorite == nil {
+		return desktopError(w, http.StatusBadRequest, "Favorite status is required.")
+	}
+	if err := s.Store.SetChatFavorite(r.PathValue("id"), *req.Favorite); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
 func (s *Server) renameChat(w http.ResponseWriter, r *http.Request) error {
 	cid := r.PathValue("id")
 	if cid == "" {
@@ -1415,26 +1427,21 @@ func (s *Server) renameChat(w http.ResponseWriter, r *http.Request) error {
 	var req struct {
 		Title string `json:"title"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		return fmt.Errorf("invalid request body: %w", err)
+	if status := decodeDesktopJSON(w, r, &req, 4096); status != 0 {
+		return desktopError(w, status, "Invalid chat title.")
+	}
+	req.Title = strings.TrimSpace(req.Title)
+
+	if err := s.Store.RenameChat(cid, req.Title); err != nil {
+		return historyResult(w, err)
 	}
 
-	// Get the chat without loading attachments (we only need to update the title)
-	chat, err := s.Store.ChatWithOptions(cid, false)
+	chat, err := s.Store.ChatSummary(cid)
 	if err != nil {
-		return fmt.Errorf("chat not found: %w", err)
+		return historyResult(w, err)
 	}
-
-	// Update the title
-	chat.Title = req.Title
-	if err := s.Store.SetChat(*chat); err != nil {
-		return fmt.Errorf("failed to update chat: %w", err)
-	}
-
-	// Return the updated chat info
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(chatInfoFromChat(*chat))
-	return nil
+	return json.NewEncoder(w).Encode(chatInfoFromChat(*chat))
 }
 
 func (s *Server) deleteChat(w http.ResponseWriter, r *http.Request) error {
@@ -1443,14 +1450,8 @@ func (s *Server) deleteChat(w http.ResponseWriter, r *http.Request) error {
 		return fmt.Errorf("chat ID is required")
 	}
 
-	// Check if the chat exists (no need to load attachments)
-	_, err := s.Store.ChatWithOptions(cid, false)
-	if err != nil {
-		if errors.Is(err, not.Found) {
-			w.WriteHeader(http.StatusNotFound)
-			return fmt.Errorf("chat not found")
-		}
-		return fmt.Errorf("failed to get chat: %w", err)
+	if _, err := s.Store.ChatSummary(cid); err != nil {
+		return historyResult(w, err)
 	}
 
 	// Delete the chat
@@ -1471,6 +1472,7 @@ func chatEventFromApiChatResponse(res api.ChatResponse, thinkingTimeStart *time.
 		for i, tc := range res.Message.ToolCalls {
 			argsJSON, _ := json.Marshal(tc.Function.Arguments)
 			storeToolCalls[i] = store.ToolCall{
+				ID:   tc.ID,
 				Type: "function",
 				Function: store.ToolFunction{
 					Name:      tc.Function.Name,
@@ -1536,6 +1538,7 @@ func chatInfoFromChat(chat store.Chat) responses.ChatInfo {
 		ID:          chat.ID,
 		Title:       chat.Title,
 		UserExcerpt: userExcerpt,
+		Favorite:    chat.Favorite,
 		CreatedAt:   chat.CreatedAt,
 		UpdatedAt:   updatedAt,
 	}
@@ -1867,10 +1870,10 @@ func getStringFromMap(m map[string]any, key, defaultValue string) string {
 	return defaultValue
 }
 
-// isImageAttachment checks if a filename is an image file
-func isImageAttachment(filename string) bool {
+// The chat API accepts both images and WAV audio in Message.Images.
+func isMediaAttachment(filename string) bool {
 	ext := strings.ToLower(filename)
-	return strings.HasSuffix(ext, ".png") || strings.HasSuffix(ext, ".jpg") || strings.HasSuffix(ext, ".jpeg") || strings.HasSuffix(ext, ".webp")
+	return strings.HasSuffix(ext, ".png") || strings.HasSuffix(ext, ".jpg") || strings.HasSuffix(ext, ".jpeg") || strings.HasSuffix(ext, ".webp") || strings.HasSuffix(ext, ".wav")
 }
 
 // ptr is a convenience function for &literal
@@ -1881,12 +1884,35 @@ func supportsBrowserTools(model string) bool {
 	return strings.HasPrefix(strings.ToLower(model), "gpt-oss")
 }
 
+// The desktop runs each batch of tool calls in order. Match replies in the
+// same order both when reopening a chat and when sending the next model turn.
+type pendingToolCalls []store.ToolCall
+
+func (pending *pendingToolCalls) observe(m *store.Message) (name, id string) {
+	switch m.Role {
+	case "assistant":
+		*pending = m.ToolCalls
+	case "tool":
+		if len(*pending) != 0 {
+			call := (*pending)[0]
+			*pending = (*pending)[1:]
+			return call.Function.Name, call.ID
+		}
+	default:
+		*pending = nil
+	}
+	return m.ToolName, ""
+}
+
 // buildChatRequest converts store.Chat to api.ChatRequest
 func (s *Server) buildChatRequest(chat *store.Chat, model string, think any, availableTools []map[string]any) (*api.ChatRequest, error) {
 	var msgs []api.Message
-	for _, m := range chat.Messages {
-		// Skip empty messages if present
-		if m.Content == "" && m.Thinking == "" && len(m.ToolCalls) == 0 && len(m.Attachments) == 0 {
+	var pending pendingToolCalls
+	for i := range chat.Messages {
+		m := &chat.Messages[i]
+		toolName, toolID := pending.observe(m)
+		// Even an empty file must have a response for its tool call.
+		if m.Role != "tool" && m.Content == "" && m.Thinking == "" && len(m.ToolCalls) == 0 && len(m.Attachments) == 0 {
 			continue
 		}
 
@@ -1898,7 +1924,7 @@ func (s *Server) buildChatRequest(chat *store.Chat, model string, think any, ava
 		var images []api.ImageData
 		if m.Role == "user" && len(m.Attachments) > 0 {
 			for _, a := range m.Attachments {
-				if isImageAttachment(a.Filename) {
+				if isMediaAttachment(a.Filename) {
 					images = append(images, api.ImageData(a.Data))
 				} else {
 					content := convertBytesToText(a.Data, a.Filename)
@@ -1923,6 +1949,7 @@ func (s *Server) buildChatRequest(chat *store.Chat, model string, think any, ava
 					}
 
 					toolCalls = append(toolCalls, api.ToolCall{
+						ID: tc.ID,
 						Function: api.ToolCallFunction{
 							Name:      tc.Function.Name,
 							Arguments: args,
@@ -1934,7 +1961,7 @@ func (s *Server) buildChatRequest(chat *store.Chat, model string, think any, ava
 		case "tool":
 			apiMsg.Role = "tool"
 			apiMsg.Content = m.Content
-			apiMsg.ToolName = m.ToolName
+			apiMsg.ToolName, apiMsg.ToolCallID = toolName, toolID
 		case "user", "system":
 			// User and system messages are handled normally
 		default:
@@ -1947,13 +1974,10 @@ func (s *Server) buildChatRequest(chat *store.Chat, model string, think any, ava
 
 	var thinkValue *api.ThinkValue
 	if think != nil {
-		// Only set Think if it's actually requesting thinking
 		if boolValue, ok := think.(bool); ok {
-			if boolValue {
-				thinkValue = &api.ThinkValue{Value: boolValue}
-			}
+			thinkValue = &api.ThinkValue{Value: boolValue}
 		} else if stringValue, ok := think.(string); ok {
-			if stringValue != "" && stringValue != "none" {
+			if stringValue != "" {
 				thinkValue = &api.ThinkValue{Value: stringValue}
 			}
 		}

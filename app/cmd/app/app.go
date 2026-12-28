@@ -281,6 +281,7 @@ func main() {
 		Store:             st,
 		IntegrationModels: desktopModelSettingsHandler(),
 		ToolRegistry:      toolRegistry,
+		Workspace:         &wv.Workspace,
 		Dev:               devMode,
 		Logger:            slog.Default(),
 		Updater:           upd,

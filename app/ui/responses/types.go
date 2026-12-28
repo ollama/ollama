@@ -12,6 +12,7 @@ import (
 type ChatInfo struct {
 	ID          string    `json:"id"`
 	Title       string    `json:"title"`
+	Favorite    bool      `json:"favorite"`
 	UserExcerpt string    `json:"userExcerpt"`
 	CreatedAt   time.Time `json:"createdAt" ts_type:"Date" ts_transform:"new Date(__VALUE__)"`
 	UpdatedAt   time.Time `json:"updatedAt" ts_type:"Date" ts_transform:"new Date(__VALUE__)"`
@@ -55,7 +56,11 @@ type ModelCapabilitiesResponse struct {
 
 // ChatEvent is for regular chat messages and assistant interactions
 type ChatEvent struct {
-	EventName string `json:"eventName" ts_type:"\"chat\" | \"thinking\" | \"assistant_with_tools\" | \"tool_call\" | \"tool\" | \"tool_result\" | \"done\" | \"chat_created\""`
+	EventName string `json:"eventName" ts_type:"\"chat\" | \"thinking\" | \"assistant_with_tools\" | \"tool_call\" | \"tool\" | \"tool_result\" | \"done\" | \"chat_created\" | \"loading\""`
+
+	LoadDurationMs float64 `json:"loadDurationMs,omitempty"`
+	PromptTokens   int     `json:"promptTokens,omitempty"`
+	OutputTokens   int     `json:"outputTokens,omitempty"`
 
 	// Chat/Assistant message fields
 	Content           *string    `json:"content,omitempty"`
@@ -113,19 +118,24 @@ type User struct {
 }
 
 type Attachment struct {
+	ID       int64  `json:"id,omitempty"`
 	Filename string `json:"filename"`
 	Data     string `json:"data,omitempty"` // omitempty = optional, no data = existing file reference
 }
 
 type ChatRequest struct {
-	Model       string       `json:"model"`
-	Prompt      string       `json:"prompt"`
-	Index       *int         `json:"index,omitempty"`
-	Attachments []Attachment `json:"attachments,omitempty"`
-	WebSearch   *bool        `json:"web_search,omitempty"`
-	FileTools   *bool        `json:"file_tools,omitempty"`
-	ForceUpdate bool         `json:"forceUpdate,omitempty"`
-	Think       any          `json:"think,omitempty"`
+	Model        string       `json:"model"`
+	Prompt       string       `json:"prompt"`
+	Index        *int         `json:"index,omitempty"`
+	Attachments  []Attachment `json:"attachments,omitempty"`
+	WebSearch    *bool        `json:"web_search,omitempty"`
+	FileTools    *bool        `json:"file_tools,omitempty"`
+	ProjectID    string       `json:"projectId,omitempty"`
+	Skill        string       `json:"skill,omitempty"`
+	AllowEdits   bool         `json:"allowEdits,omitempty"`
+	ShareContext bool         `json:"shareContext,omitempty"`
+	ForceUpdate  bool         `json:"forceUpdate,omitempty"`
+	Think        any          `json:"think,omitempty"`
 }
 
 type Error struct {

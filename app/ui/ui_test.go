@@ -23,6 +23,97 @@ import (
 	"github.com/ollama/ollama/cmd/launch"
 )
 
+func TestDesktopRequestOrigins(t *testing.T) {
+	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer st.Close()
+	for _, tc := range []struct {
+		dev    bool
+		origin string
+		want   int
+	}{
+		{false, "http://127.0.0.1:8000", http.StatusNoContent},
+		{false, "http://localhost:5173", http.StatusForbidden},
+		{true, "http://localhost:5173", http.StatusNoContent},
+		{true, "https://example.org", http.StatusForbidden},
+	} {
+		h := (&Server{Store: st, Dev: tc.dev, Token: "session"}).Handler()
+		req := httptest.NewRequest(http.MethodPatch, "http://127.0.0.1:8000/api/v1/history", strings.NewReader(`{"width":370}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", tc.origin)
+		req.AddCookie(&http.Cookie{Name: "token", Value: "session"})
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		if resp.Code != tc.want {
+			t.Errorf("origin %s dev=%v: got %d, want %d", tc.origin, tc.dev, resp.Code, tc.want)
+		}
+	}
+}
+
+func TestChatHistoryRoutes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer st.Close()
+	s := &Server{Store: st, Dev: true}
+	handler := s.Handler()
+	chat := store.NewChat("history")
+	chat.Messages = []store.Message{
+		store.NewMessage("user", "First question", nil),
+		store.NewMessage("assistant", "Second message", nil),
+	}
+	if err := st.SetChat(*chat); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/api/v1/"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		handler.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("%s %s: got status %d, want %d: %s", method, path, rec.Code, status, rec.Body)
+		}
+		return rec
+	}
+	request("PUT", "chat/history/favorite", `{}`, http.StatusBadRequest)
+	request("PUT", "chat/history/favorite", `{"favorite":true}`, http.StatusNoContent)
+	request("PUT", "chat/history/rename", `{"title":"  "}`, http.StatusBadRequest)
+	request("PUT", "chat/removed/rename", `{"title":"Renamed"}`, http.StatusNotFound)
+	renamed := request("PUT", "chat/history/rename", `{"title":"  Updated "}`, http.StatusOK)
+	var info responses.ChatInfo
+	if err := json.Unmarshal(renamed.Body.Bytes(), &info); err != nil || info.Title != "Updated" || info.UserExcerpt != "First question" || info.ID != chat.ID || !info.Favorite || info.UpdatedAt.IsZero() {
+		t.Fatalf("unexpected rename summary: %s (%v)", renamed.Body, err)
+	}
+	list := request("GET", "chats", "", http.StatusOK)
+	var result responses.ChatsResponse
+	if err := json.Unmarshal(list.Body.Bytes(), &result); err != nil || len(result.ChatInfos) != 1 || !result.ChatInfos[0].Favorite || result.ChatInfos[0].Title != "Updated" {
+		t.Fatalf("unexpected chat history: %s (%v)", list.Body, err)
+	}
+
+	request("POST", "categories", `{"name":"Plans"}`, http.StatusNoContent)
+	request("POST", "categories", `{"name":"plans"}`, http.StatusConflict)
+	request("PUT", "categories/1", `{"name":"Projects"}`, http.StatusNoContent)
+	request("PATCH", "history", `{"width":370,"groupBy":"status"}`, http.StatusNoContent)
+	request("PATCH", "history", `{"width":-1}`, http.StatusBadRequest)
+	request("PUT", "chat/history/organization", `{"status":"active","categoryId":1,"title":"Project A"}`, http.StatusNoContent)
+	request("PUT", "chat/history/organization", `{"status":"done"}`, http.StatusBadRequest)
+	request("PUT", "chat/history/organization", `{"status":"done","categoryId":99}`, http.StatusNotFound)
+	request("PUT", "chat/history/organization", `{"status":"bad","categoryId":0}`, http.StatusBadRequest)
+	record := request("GET", "history", "", http.StatusOK)
+	var h store.ChatHistory
+	if err := json.Unmarshal(record.Body.Bytes(), &h); err != nil || h.Width != 370 || h.GroupBy != "status" || len(h.Categories) != 1 || h.Categories[0].Name != "Projects" || h.Assignments["history"].Status != "active" {
+		t.Fatalf("history: %s (%v)", record.Body, err)
+	}
+	request("DELETE", "categories/1", "", http.StatusNoContent)
+	request("DELETE", "categories/1", "", http.StatusNotFound)
+	request("DELETE", "categories/0", "", http.StatusBadRequest)
+	request("POST", "chats/search", `{"query":" "}`, http.StatusBadRequest)
+	found := request("POST", "chats/search", `{"query":"second"}`, http.StatusOK)
+	var matches map[string]store.MessageMatch
+	if err := json.Unmarshal(found.Body.Bytes(), &matches); err != nil || matches[chat.ID].Index != 1 || matches[chat.ID].Excerpt != "Second message" {
+		t.Fatalf("unexpected search response: %s (%v)", found.Body, err)
+	}
+}
+
 func TestHandlePostApiSettings(t *testing.T) {
 	tests := []struct {
 		name      string
