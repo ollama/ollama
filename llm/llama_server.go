@@ -466,6 +466,19 @@ func (s *llamaServerRunner) ContextLength() int {
 	return s.options.NumCtx
 }
 
+// DefaultCacheRAM is how much RAM llama-server uses for past prompts unless told otherwise.
+const DefaultCacheRAM = 8 << 30
+
+// appendCacheArgs limits the RAM llama-server uses to remember past prompts,
+// unless the user did.
+func appendCacheArgs(params []string, config LlamaServerConfig) []string {
+	limit := config.MaxCacheRAM
+	if _, ok := os.LookupEnv("LLAMA_ARG_CACHE_RAM"); !ok && limit > 0 && limit < DefaultCacheRAM {
+		params = append(params, "--cache-ram", strconv.FormatUint(limit/bytesPerMiB, 10))
+	}
+	return params
+}
+
 // FindLlamaServer locates the llama-server binary in lib/ollama/.
 // There is a single binary that dynamically loads GPU backends at runtime.
 func FindLlamaServer() (string, error) {
@@ -518,6 +531,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		params = append(params, "-np", "16", "--kv-unified", "--cache-ram", "0")
 	} else {
 		params = append(params, "-np", strconv.Itoa(launch.numParallel))
+		params = appendCacheArgs(params, launch.config)
 	}
 	params = appendLlamaServerLogArgs(params)
 	params = appendJinjaArgs(params, launch.config)
@@ -548,8 +562,8 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	if launch.opts.NumGPU > 0 {
 		params = append(params, "-ngl", strconv.Itoa(launch.opts.NumGPU))
 	} else if launch.opts.NumGPU == 0 {
-		// Explicit 0 means CPU only
-		params = append(params, "-ngl", "0")
+		// Explicit 0 means CPU only. Without a device, fit counts the RAM instead.
+		params = append(params, "-ngl", "0", "--device", "none")
 	}
 	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
 
@@ -897,12 +911,15 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 // extraEnvsForStart has llama-server leave free what it can't see is needed, on
 // top of its default.
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
-	var reserved []uint64
-	for _, gpu := range launch.gpus {
-		reserved = append(reserved, gpu.ReservedMemory)
+	reserved := []uint64{launch.config.ReservedMemory}
+	if len(launch.gpus) > 0 {
+		reserved = reserved[:0]
+		for _, gpu := range launch.gpus {
+			reserved = append(reserved, gpu.ReservedMemory)
+		}
 	}
 	// Keep a target that the user set for ollama serve.
-	if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok || len(reserved) == 0 || slices.Max(reserved) == 0 {
+	if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok || slices.Max(reserved) == 0 {
 		return launch.extraEnvs
 	}
 

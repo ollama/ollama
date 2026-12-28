@@ -938,7 +938,7 @@ func TestSchedUpdateFreeSpace(t *testing.T) {
 	s.loaded["b"] = r2
 	s.loadedMu.Unlock()
 
-	s.updateFreeSpace(gpus)
+	s.updateFreeSpace(&ml.SystemInfo{}, gpus)
 	require.Equal(t, uint64(1000-50-125), gpus[0].FreeMemory)
 	require.Equal(t, uint64(2000-50-75), gpus[1].FreeMemory)
 }
@@ -2004,7 +2004,7 @@ func TestSchedFitsContextByModelType(t *testing.T) {
 		{"text", nil, -1, "", true},
 		{"embeddings", gguftest.KV{"llama.pooling_type": uint32(1)}, -1, "", true},
 		{"decisions", gguftest.KV{"llama.decision.type": "clef"}, -1, "", true},
-		{"num_gpu keeps it on the CPU", nil, 0, "", false},
+		{"num_gpu keeps it on the CPU", nil, 0, "", true},
 		{"num_gpu keeps part of it on the CPU", nil, 1, "", false},
 		{"fit turned off", nil, -1, "off", false},
 	} {
@@ -2085,6 +2085,46 @@ func TestSchedRefitsAfterPartialGPU(t *testing.T) {
 		req := &LlmRequest{model: m, opts: api.DefaultOptions(), numCtxAuto: true}
 		req.opts.NumCtx, req.opts.NumGPU = minAutoContext, numGPU
 		require.Equal(t, wantReload, runner.needsReload(t.Context(), req), "num_gpu %d", numGPU)
+	}
+}
+
+func TestSchedFitsContextToRAMWithoutGPU(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		loaded    uint64 // size of another loaded model
+		free      uint64
+		want      uint64 // RAM the model and its context can use
+		wantEvict bool
+	}{
+		{"half the RAM", 0, 7 << 30, 4 << 30, false},
+		{"other apps use most of it", 0, 3 << 30, 3<<30 - 1<<30 - (8<<30)/20, false},
+		{"unloads another model first", 2 << 30, 5 << 30, 5<<30 - 1<<30 - (8<<30)/20, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := InitScheduler(t.Context())
+			scenario := newScenarioRequestWithContext(t, t.Context(), "model", format.GigaByte, nil, nil, 131072)
+			if tt.loaded > 0 {
+				s.loaded["existing"] = &runnerRef{llama: &mockLlm{}, totalSize: tt.loaded}
+			}
+			if tt.wantEvict {
+				scenario.srv.loadErr = llm.ErrLoadRequiredFull
+			}
+			scenario.req.numCtxAuto = true
+			scenario.req.opts.NumGPU = -1
+			var got llm.LlamaServerConfig
+			s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
+				got = config
+				return scenario.srv, nil
+			}
+
+			// A container that can use 8 GB of a 64 GB machine.
+			info := ml.SystemInfo{PhysicalMemory: 64 << 30, TotalMemory: 8 << 30, FreeMemory: tt.free}
+			require.Equal(t, tt.wantEvict, s.load(scenario.req, info, nil, tt.loaded > 0))
+			require.True(t, got.FitContext)
+			// Fit starts from 64 GB and leaves 1 GB more than it's told to.
+			require.Equal(t, 64<<30-(tt.want+1<<30)+modelFileSize(scenario.req.model.ModelPath), got.ReservedMemory)
+			require.EqualValues(t, 1<<30, got.MaxCacheRAM)
+		})
 	}
 }
 
@@ -2313,10 +2353,67 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 			FreeMemory:  24 * format.GigaByte,
 		},
 	}
-	s.updateFreeSpace(gpus)
+	s.updateFreeSpace(&ml.SystemInfo{}, gpus)
 
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)
+}
+
+func TestReserveRAMSharedWithGPU(t *testing.T) {
+	const gib = format.GibiByte
+	cuda := ml.DeviceID{Library: "CUDA", ID: "0"}
+	machine := ml.SystemInfo{PhysicalMemory: 120 * gib, TotalMemory: 120 * gib, FreeMemory: 110 * gib}
+	// A container that can use 24 of the 80 GB that are free on the machine.
+	container := ml.SystemInfo{PhysicalMemory: 120 * gib, TotalMemory: 32 * gib, FreeMemory: 24 * gib}
+	for _, tt := range []struct {
+		name      string
+		system    ml.SystemInfo
+		gpu       ml.DeviceInfo
+		modelSize uint64
+		explicit  bool
+		want      uint64
+	}{
+		{"shares RAM", machine, ml.DeviceInfo{DeviceID: cuda, FreeMemory: 110 * gib, Integrated: true}, 20 * gib, false, 14 * gib},
+		{"shares RAM, context is set", machine, ml.DeviceInfo{DeviceID: cuda, FreeMemory: 110 * gib, Integrated: true}, 20 * gib, true, 0},
+		{"model barely fits", machine, ml.DeviceInfo{DeviceID: cuda, FreeMemory: 110 * gib, Integrated: true}, 100 * gib, false, 8 * gib},
+		{"model doesn't fit", machine, ml.DeviceInfo{DeviceID: cuda, FreeMemory: 110 * gib, Integrated: true}, 115 * gib, false, 0},
+		{"limited to half the RAM", machine, ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "ROCm"}, FreeMemory: 60 * gib, Integrated: true}, 20 * gib, false, 0},
+		{"container", container, ml.DeviceInfo{DeviceID: cuda, FreeMemory: 80 * gib, Integrated: true}, 5 * gib, false, 56*gib + 4*gib + 32*gib/20},
+		{"container, context is set", container, ml.DeviceInfo{DeviceID: cuda, FreeMemory: 80 * gib, Integrated: true}, 5 * gib, true, 56 * gib},
+		{"container, has its own memory", container, ml.DeviceInfo{DeviceID: cuda, FreeMemory: 80 * gib}, 5 * gib, false, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if runtime.GOOS != "linux" {
+				tt.want = 0
+			}
+			gpus := []ml.DeviceInfo{tt.gpu}
+			config := llm.LlamaServerConfig{FitContext: !tt.explicit, MaxCacheRAM: min(tt.system.TotalMemory/8, llm.DefaultCacheRAM)}
+			require.Equal(t, tt.want, reserveRAM(&config, tt.system, gpus, tt.modelSize)[0].ReservedMemory)
+			require.Zero(t, gpus[0].ReservedMemory)
+		})
+	}
+}
+
+func TestSchedKeepsModelsWithinContainer(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		physical uint64
+		loaded   uint64
+		want     uint64
+	}{
+		{"the limit doesn't count the GPU", 120 << 30, 10 << 30, 14 << 30},
+		{"the machine's free memory does", 32 << 30, 10 << 30, 24 << 30},
+		{"nothing left", 120 << 30, 30 << 30, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			gpus := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, Integrated: true, TotalMemory: 120 << 30, FreeMemory: 70 << 30}}
+			info := ml.SystemInfo{PhysicalMemory: tt.physical, TotalMemory: 32 << 30, FreeMemory: 24 << 30}
+			s := InitScheduler(t.Context())
+			s.loaded["other"] = &runnerRef{llama: &mockLlm{vramByGPU: map[ml.DeviceID]uint64{gpus[0].DeviceID: tt.loaded}}}
+			s.updateFreeSpace(&info, gpus)
+			require.EqualValues(t, tt.want, availableMemory(info, gpus...))
+		})
+	}
 }
 
 func TestSchedReservesMemoryFitCannotSee(t *testing.T) {
@@ -2324,19 +2421,24 @@ func TestSchedReservesMemoryFitCannotSee(t *testing.T) {
 	s := InitScheduler(t.Context())
 	metal := ml.DeviceID{Library: "Metal", ID: "0"}
 	vulkan := ml.DeviceID{Library: "Vulkan", ID: "1"}
-	s.loaded["existing"] = &runnerRef{llama: &mockLlm{vramByGPU: map[ml.DeviceID]uint64{metal: 4 << 30, vulkan: 2 << 30}}}
+	integrated := ml.DeviceID{Library: "Vulkan", ID: "2"}
+	s.loaded["existing"] = &runnerRef{llama: &mockLlm{vramByGPU: map[ml.DeviceID]uint64{metal: 4 << 30, vulkan: 2 << 30, integrated: 1 << 30}}}
 
 	gpus := []ml.DeviceInfo{
 		{DeviceID: metal, TotalMemory: 24 << 30, FreeMemory: 24 << 30, Integrated: true},
 		{DeviceID: vulkan, TotalMemory: 24 << 30, FreeMemory: 24 << 30},
+		{DeviceID: integrated, TotalMemory: 24 << 30, FreeMemory: 24 << 30, Integrated: true},
 	}
-	s.updateFreeSpace(gpus)
+	s.updateFreeSpace(&ml.SystemInfo{TotalMemory: 24 << 30, FreeMemory: 21 << 30}, gpus)
 
 	// Overhead, plus what a new llama-server can't see: the loaded model on a Mac
-	// or Windows.
-	want := []uint64{5 << 30, 1 << 30}
+	// or Windows, and other apps on a Windows GPU that uses the computer's RAM.
+	want := []uint64{5 << 30, 1 << 30, 1 << 30}
 	if runtime.GOOS == "windows" || isWSL() {
-		want = []uint64{5 << 30, 3 << 30}
+		want = []uint64{5 << 30, 3 << 30, 2 << 30}
+	}
+	if runtime.GOOS == "windows" {
+		want[2] = 4 << 30
 	}
 	for i, gpu := range gpus {
 		require.Equal(t, want[i], gpu.ReservedMemory, gpu.DeviceID)
