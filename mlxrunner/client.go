@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,9 +41,9 @@ import (
 type Client struct {
 	port                int
 	modelName           string
+	numCtx              int           // context the user asked for, or 0
+	gpus                []ml.DeviceID // the GPU it runs on, if known
 	contextLength       atomic.Int64
-	softContextLength   int // recommended limit to avoid poor performance
-	numCtxAuto          bool
 	memory              atomic.Uint64
 	embeddingDimensions atomic.Value // []int
 	done                chan struct{}
@@ -59,19 +60,19 @@ var runnerShutdownTimeout = 5 * time.Second
 
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
 
-// NewClient prepares a new MLX runner client for LLM models.
+// NewClient prepares a new MLX runner client for LLM models. With a numCtx of 0,
+// it reports the longest context that fits in memory.
 // The subprocess is not started until Load() is called.
-func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Client, error) {
+func NewClient(modelName string, numCtx int) (*Client, error) {
 	if err := CheckRuntime(); err != nil {
 		return nil, err
 	}
 
 	c := &Client{
-		modelName:         modelName,
-		softContextLength: softContextLength,
-		numCtxAuto:        numCtxAuto,
-		done:              make(chan struct{}),
-		client:            http.DefaultClient,
+		modelName: modelName,
+		numCtx:    numCtx,
+		done:      make(chan struct{}),
+		client:    http.DefaultClient,
 	}
 
 	modelManifest, err := manifest.ParseNamedManifest(model.ParseName(modelName))
@@ -350,22 +351,6 @@ func (c *Client) ContextLength() int {
 	return int(c.contextLength.Load())
 }
 
-func (c *Client) reportedContextLength(modelContextLength int) int {
-	if c.softContextLength > 0 && (modelContextLength == 0 || c.softContextLength < modelContextLength) {
-		return c.softContextLength
-	}
-	return modelContextLength
-}
-
-func (c *Client) parallelContextHint() int {
-	// The VRAM-tier default is a soft limit. Only an explicitly configured
-	// context should reduce the per-slot memory projection.
-	if c.numCtxAuto {
-		return 0
-	}
-	return c.softContextLength
-}
-
 // Detokenize implements llm.LlamaServer.
 func (c *Client) Detokenize(ctx context.Context, tokens []int) (string, error) {
 	ids32 := make([]int32, len(tokens))
@@ -462,16 +447,27 @@ func (c *Client) HasExited() bool {
 	}
 }
 
+// mlxGPU returns the GPU that MLX uses, which is the first one it supports.
+func mlxGPU(gpus []ml.DeviceInfo) ml.DeviceInfo {
+	for _, gpu := range gpus {
+		if gpu.Library == "CUDA" || gpu.Library == "Metal" {
+			return gpu
+		}
+	}
+	return gpus[0]
+}
+
 // Load checks whether the model fits in GPU memory and starts the subprocess.
 func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
 	if len(gpus) > 0 {
+		gpu := mlxGPU(gpus)
+		c.gpus = []ml.DeviceID{gpu.DeviceID}
 		modelSize := c.memory.Load()
-		// We currently only use the first GPU with MLX
-		available := gpus[0].FreeMemory
-		if requireFull && gpus[0].Integrated && systemInfo.FreeMemory > 0 && systemInfo.FreeMemory < available {
+		available := gpu.FreeMemory
+		if requireFull && gpu.Integrated && systemInfo.FreeMemory > 0 && systemInfo.FreeMemory < available {
 			available = systemInfo.FreeMemory
 		}
-		overhead := gpus[0].MinimumMemory() + envconfig.GpuOverhead()
+		overhead := gpu.MinimumMemory() + envconfig.GpuOverhead()
 		if available > overhead {
 			available -= overhead
 		} else {
@@ -509,7 +505,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	}
 
 	// Spawn subprocess: ollama runner --model <name> --port <port>
-	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()), "--parent-pipe")
+	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.numCtx), "--parent-pipe")
 	cmd.Env = os.Environ()
 	loadedLibraryPath, err := mlx.LoadedLibraryPath()
 	if err != nil {
@@ -611,7 +607,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 		close(c.done)
 	}()
 
-	return nil, nil
+	return c.gpus, nil
 }
 
 // ModelPath implements llm.LlamaServer.
@@ -671,7 +667,7 @@ func (c *Client) Ping(ctx context.Context) error {
 		return err
 	}
 
-	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength)))
+	c.contextLength.Store(int64(status.ContextLength))
 	c.memory.Store(status.Memory)
 	c.embeddingDimensions.Store(status.EmbeddingDimensions)
 
@@ -751,6 +747,9 @@ func (c *Client) LastMemorySize() (total, vram uint64) {
 
 // VRAMByGPU implements llm.LlamaServer.
 func (c *Client) VRAMByGPU(id ml.DeviceID) uint64 {
+	if len(c.gpus) > 0 && !slices.Contains(c.gpus, id) {
+		return 0
+	}
 	return c.currentMemory()
 }
 

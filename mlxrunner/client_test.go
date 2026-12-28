@@ -24,6 +24,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
 	"github.com/ollama/ollama/model/parsers"
@@ -53,6 +54,28 @@ func TestClientCompletionContextError(t *testing.T) {
 	var status api.StatusError
 	if !errors.As(err, &status) || status.StatusCode != 400 || status.ErrorMessage != "input length (4 tokens) exceeds the model's maximum context length (4 tokens)" {
 		t.Fatalf("lost native error: %v", err)
+	}
+}
+
+func TestClientUsesFirstSupportedGPU(t *testing.T) {
+	amd := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "ROCm", ID: "0"}, FreeMemory: 16 << 30}
+	nvidia := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, FreeMemory: 8 << 30}
+	second := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, FreeMemory: 16 << 30}
+	c := &Client{client: http.DefaultClient}
+	c.memory.Store(10 << 30)
+
+	gpus := []ml.DeviceInfo{amd, nvidia, second}
+	if _, err := c.Load(t.Context(), ml.SystemInfo{}, gpus, true); !errors.Is(err, llm.ErrLoadRequiredFull) {
+		t.Fatalf("only the first NVIDIA GPU is too small, but Load returned %v", err)
+	}
+	for _, gpu := range gpus {
+		var want uint64
+		if gpu.DeviceID == nvidia.DeviceID {
+			want = 10 << 30
+		}
+		if got := c.VRAMByGPU(gpu.DeviceID); got != want {
+			t.Errorf("uses %d bytes on %v, want %d", got, gpu.DeviceID, want)
+		}
 	}
 }
 

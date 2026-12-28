@@ -92,6 +92,11 @@ func MaxRecommendedWorkingSetSize() (int, error) {
 	return deviceInfoSize("max_recommended_working_set_size")
 }
 
+// FreeMemory returns how much memory is free on a CUDA device.
+func FreeMemory() (int, error) {
+	return deviceInfoSize("free_memory")
+}
+
 // ResourceLimit returns the maximum number of Metal buffers MLX can allocate
 // (iogpu.rsrc_limit).
 func ResourceLimit() (int, error) {

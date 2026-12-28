@@ -34,6 +34,10 @@ type Batch struct {
 	// Memo is per-forward memoization used to cache results, such as masks,
 	// which are often the same across layers.
 	Memo Memo
+
+	// Attention, if set, is called with the queries, keys and values of each
+	// attention over the whole context.
+	Attention func(q, k, v *mlx.Array)
 }
 
 // Packed reports whether this forward carries several requests' rows

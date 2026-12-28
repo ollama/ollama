@@ -1,28 +1,79 @@
 package mlxrunner
 
 import (
+	"strconv"
 	"testing"
 
+	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxtest"
 )
 
-func TestParallelContextUsesExplicitNumCtx(t *testing.T) {
-	const trained = 1 << 20
+func TestServingContextLength(t *testing.T) {
+	const gib = 1 << 30
 	for _, tc := range []struct {
-		name string
-		auto bool
-		want int
+		name          string
+		trained       int
+		bytesPerToken int64
+		available     int64
+		want          int
 	}{
-		{"VRAM tier", true, 256 << 10},
-		{"explicit", false, 4096},
+		{"most that fits", 256 << 10, 128 << 10, 9 * gib, 64 << 10},
+		{"full context", 128 << 10, 128 << 10, 32 * gib, 128 << 10},
+		{"little memory", 256 << 10, 128 << 10, 2 * gib, 16 << 10},
+		{"weights don't fit", 256 << 10, 128 << 10, -gib, 16 << 10},
+		{"short model", 8 << 10, 128 << 10, 2 * gib, 8 << 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := Client{softContextLength: 4096, numCtxAuto: tc.auto}
-			if got := parallelContextLength(trained, c.parallelContextHint()); got != tc.want {
-				t.Errorf("projected context = %d, want %d", got, tc.want)
+			if got := servingContextLength(tc.trained, tc.bytesPerToken, tc.available); got != tc.want {
+				t.Fatalf("got %d tokens, want %d", got, tc.want)
 			}
-			if got := c.reportedContextLength(trained); got != 4096 {
-				t.Errorf("reported context = %d, want 4096", got)
+		})
+	}
+}
+
+func TestAttentionScratch(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if got := (attentionShape{}).scratchPerToken(); got != 0 {
+			t.Fatalf("a model without attention needs %d bytes per token, want 0", got)
+		}
+		before := mlx.ActiveMemory()
+		const heads = 8
+		a := attentionShape{heads: heads, kvHeads: 2, keyDim: 256, valueDim: 256, dtype: mlx.DTypeFloat16}
+		// At most a few copies of a score for each pair of tokens.
+		if got, most := a.scratchPerToken(), int64(heads*prefillChunkSize()*4*4); got > most {
+			t.Fatalf("needs %d bytes per token, want at most %d", got, most)
+		}
+		if after := mlx.ActiveMemory(); after > before {
+			t.Fatalf("kept %d bytes", after-before)
+		}
+	})
+}
+
+func TestConfigureContextLeavesOverhead(t *testing.T) {
+	t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.Itoa(1<<50)) // more than any GPU has
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		r := Runner{contextLength: 2 * minServingContext, fullContextBytes: 32 << 20}
+		r.configureContext()
+		if r.servingContext != minServingContext {
+			t.Fatalf("got %d tokens, want %d", r.servingContext, minServingContext)
+		}
+	})
+}
+
+func TestConfigureContextWithoutEstimate(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		requested, want int
+	}{
+		{"decisions and embeddings", 0, 32768},
+		{"requested", 4096, 4096},
+		{"requested more than the model has", 65536, 32768},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Runner{contextLength: 32768, requestedContext: tc.requested}
+			r.configureContext()
+			if r.servingContext != tc.want {
+				t.Fatalf("got %d tokens, want %d", r.servingContext, tc.want)
 			}
 		})
 	}
@@ -83,7 +134,7 @@ func TestParallelismPreservesExplicitSetting(t *testing.T) {
 func TestModelShapesBudget(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		m := &scoringTestModel{}
-		width, bytes := modelShapes(m, nil, 1024)
+		width, bytes, _ := modelShapes(m, nil, 1024)
 		// One float32 K/V value per token, two float32 recurrent values,
 		// and eight hidden values retained while scoring.
 		const target = 2*1024*2*4 + 3*2*4
@@ -91,7 +142,7 @@ func TestModelShapesBudget(t *testing.T) {
 		if width != 8 || bytes != target+hidden {
 			t.Fatalf("width=%d bytes=%d, want 8 and %d", width, bytes, target+hidden)
 		}
-		width, bytes = modelShapes(m, nil, 0)
+		width, bytes, _ = modelShapes(m, nil, 0)
 		if width != 8 || bytes != 0 {
 			t.Fatalf("explicit capacity: width=%d bytes=%d, want 8 and 0", width, bytes)
 		}

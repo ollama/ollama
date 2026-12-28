@@ -698,6 +698,28 @@ func TestSDPARelaxMaskMaterializes(t *testing.T) {
 	})
 }
 
+func TestSDPAReportsAttentionOverWholeContext(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const L = 3
+		q, k, v := sdpaInputs(L, L)
+		for _, tc := range []struct {
+			name    string
+			applier MaskApplier
+			want    bool
+		}{
+			{"whole context", nil, true},
+			{"sliding window", recordingApplier{w: 2, l: L, K: L}, false},
+		} {
+			b, got := newBatch([]int32{0}, L, nil), false
+			b.Attention = func(_, _, _ *mlx.Array) { got = true }
+			ScaledDotProductAttention(b, q, 1.0, WithKVHistory(NewKVHistory(k, v, tc.applier)), WithMask(CausalMask()))
+			if got != tc.want {
+				t.Errorf("%s: reported %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+}
+
 func TestSDPAPanicsWithBothKVAndHistory(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		L := 3
