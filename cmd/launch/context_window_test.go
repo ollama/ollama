@@ -44,10 +44,10 @@ func TestLoadedContextLength(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
-				case "/api/generate":
-					var req api.GenerateRequest
-					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Model != "local" || req.Prompt != "" || len(req.Options) != 0 {
-						t.Errorf("expected load-only request without option overrides: %+v, %v", req, err)
+				case "/api/chat":
+					var req api.ChatRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Model != "local" || len(req.Messages) != 0 || len(req.Tools) != 1 || len(req.Options) != 0 {
+						t.Errorf("expected load-only request with a tool and no option overrides: %+v, %v", req, err)
 					}
 					if tt.loadError {
 						w.WriteHeader(http.StatusInternalServerError)
@@ -79,12 +79,31 @@ func TestLoadedContextLength(t *testing.T) {
 	}
 }
 
+func TestLoadedContextLengthWithoutTools(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/chat":
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprintln(w, `{"error":"local does not support tools"}`)
+		case "/api/generate":
+			fmt.Fprintln(w, `{"done":true,"done_reason":"load"}`)
+		case "/api/ps":
+			fmt.Fprint(w, `{"models":[{"name":"local:latest","context_length":8192}]}`)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("OLLAMA_HOST", srv.URL)
+	if length, err := loadedContextLength("local"); length != 8192 || err != nil {
+		t.Fatalf("got %d, %v", length, err)
+	}
+}
+
 func TestLoadedContextLengthBoundsMetadataWait(t *testing.T) {
 	t.Setenv("OLLAMA_HOST", "http://ollama.test")
 	synctest.Test(t, func(t *testing.T) {
 		transport := contextTestTransport(func(r *http.Request) (*http.Response, error) {
 			switch r.URL.Path {
-			case "/api/generate":
+			case "/api/chat":
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Body:       io.NopCloser(strings.NewReader(`{"done":true,"done_reason":"load"}`)),
