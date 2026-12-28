@@ -58,6 +58,8 @@ func filteredEnvLogValue(key, value string) string {
 
 type LlamaServer interface {
 	ModelPath() string
+	// Load starts the model. llama-server is ready to use once it returns, but
+	// for MLX, call WaitUntilRunning next.
 	Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error)
 	Ping(ctx context.Context) error
 	WaitUntilRunning(ctx context.Context) error
@@ -83,6 +85,9 @@ type LlamaServerConfig struct {
 	ContextShift bool
 	// FitContext loads the largest context that fits, with NumCtx as the minimum.
 	FitContext bool
+	// KeepProjectorOnGPU fails a load that runs out of memory, instead of moving the
+	// projector to the CPU, which makes images slow.
+	KeepProjectorOnGPU bool
 	// ReservedMemory is how much more RAM to leave free without a GPU.
 	ReservedMemory uint64
 	// MaxCacheRAM limits how much RAM llama-server uses to remember past prompts,

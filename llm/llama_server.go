@@ -1271,6 +1271,12 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 		}
 	}
 
+	// The warmup run can be the first to need all the memory, and its error can
+	// reach the logs after llama-server reports that it's ready.
+	if err := s.status.GPUError(); err != nil {
+		return nil, fmt.Errorf("llama-server reported out-of-memory during startup: %w", err)
+	}
+
 	// Verify that buffer size parsing captured GPU allocations.
 	// If parsing failed (e.g., llama-server log format changed), warn so the
 	// issue is visible in logs when users report problems.
@@ -1344,7 +1350,7 @@ func (s *llamaServerRunner) shouldRetryMMProjCPUOffload(err error) bool {
 	if err == nil || s.mmprojOffloadOOMRetried || !IsOutOfMemory(err) || len(s.launch.projectors) == 0 {
 		return false
 	}
-	if s.launch.requiresMMProjGPUOffload() {
+	if s.launch.requiresMMProjGPUOffload() || s.launch.config.KeepProjectorOnGPU {
 		return false
 	}
 	// llama-server --fit can select a text-layer placement that fits before
@@ -1368,6 +1374,9 @@ func (s *llamaServerRunner) newLoadWriter() *memoryParsingWriter {
 	s.vramByDevice = nil
 	s.systemFreeAtLoad = make(map[string]uint64)
 	s.status.SetLastError("")
+	if s.status != nil {
+		s.status.gpuFailed.Store(false)
+	}
 	return &memoryParsingWriter{inner: s.status, runner: s}
 }
 
@@ -1426,6 +1435,9 @@ func (s *llamaServerRunner) lastLoadActivity() time.Time {
 // getServerStatus checks llama-server's /health endpoint.
 // llama-server returns {"status":"ok"}, {"status":"loading model"}, or {"status":"error"}.
 func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, error) {
+	if err := s.status.GPUError(); err != nil {
+		return ServerStatusError, err
+	}
 	if s.cmd.ProcessState != nil {
 		msg := s.lastErrMsg()
 		if s.cmd.ProcessState.ExitCode() == -1 {
@@ -1597,9 +1609,7 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 
 		switch status {
 		case ServerStatusReady:
-			if s.status != nil {
-				s.status.SetLastError("")
-			}
+			s.status.SetLastError("")
 			slog.Info(fmt.Sprintf("llama-server started in %0.2f seconds", time.Since(s.loadStart).Seconds()))
 			return nil
 		case ServerStatusError:
@@ -1890,6 +1900,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	} else if status != ServerStatusReady {
 		return fmt.Errorf("unexpected server status: %s", status)
 	}
+	oomCount := s.status.OutOfMemoryCount()
 
 	prompt, err := s.completionPromptForRequest(ctx, req)
 	if err != nil {
@@ -2051,7 +2062,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 				return fmt.Errorf("error unmarshalling llama-server response: %v", err)
 			}
 			if lsResp.Error != nil {
-				return llamaServerStreamEventError("completion", evt)
+				return s.streamEventError("completion", evt, oomCount)
 			}
 
 			// Token repeat detection
@@ -2145,10 +2156,17 @@ func (s *llamaServerRunner) streamIncompleteError(ctx context.Context, label str
 	return errors.New("llama-server stream ended without a final response")
 }
 
-func llamaServerStreamEventError(operation string, event []byte) error {
+// streamEventError describes a failed request that started after oomCount
+// out-of-memory messages.
+func (s *llamaServerRunner) streamEventError(operation string, event []byte, oomCount int64) error {
 	msg := extractLlamaServerErrorMessage(event)
 	if msg == "" {
 		msg = string(event)
+	}
+	// llama-server only reports that the request failed. On a Mac, that can be
+	// because an earlier one ran out of memory.
+	if s.status.OutOfMemoryCount() > oomCount || s.status.GPUError() != nil {
+		msg = "out of memory: " + msg
 	}
 	return fmt.Errorf("llama-server %s error: %s", operation, msg)
 }
@@ -2309,6 +2327,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 	} else if status != ServerStatusReady {
 		return fmt.Errorf("unexpected server status: %s", status)
 	}
+	oomCount := s.status.OutOfMemoryCount()
 
 	if s.requestDisablesShift(req.Shift) {
 		prompt, err := s.ApplyChatTemplate(ctx, req)
@@ -2400,7 +2419,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 				return fmt.Errorf("error unmarshalling llama-server chat response: %v", err)
 			}
 			if lsResp.Error != nil {
-				return llamaServerStreamEventError("chat", evt)
+				return s.streamEventError("chat", evt, oomCount)
 			}
 			if len(lsResp.Choices) == 0 {
 				continue

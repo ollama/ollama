@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -13,7 +14,19 @@ type StatusWriter struct {
 	// Subprocess wrappers may wire both stdout and stderr to the same
 	// StatusWriter, and os/exec serializes Write calls in that case.
 	lastErrMsg atomic.Value
+
+	// outOfMemory counts the out-of-memory messages logged. A request compares
+	// it with the count when it started, so parallel requests can't hide each
+	// other's.
+	outOfMemory atomic.Int64
+
+	// gpuFailed is set when a GPU command runs out of memory on a Mac. Every
+	// later request to that process fails too, so it stays set.
+	gpuFailed atomic.Bool
 }
+
+// metalOutOfMemory is logged when a GPU command runs out of memory on a Mac.
+const metalOutOfMemory = "kIOGPUCommandBufferCallbackErrorOutOfMemory"
 
 const maxCapturedErrorBytes = 8 * 1024
 
@@ -31,6 +44,21 @@ func (w *StatusWriter) LastError() string {
 		return v.(string)
 	}
 	return ""
+}
+
+// GPUError returns an error once the GPU has failed for good.
+func (w *StatusWriter) GPUError() error {
+	if w == nil || !w.gpuFailed.Load() {
+		return nil
+	}
+	return errors.New("the GPU ran out of memory: " + metalOutOfMemory)
+}
+
+func (w *StatusWriter) OutOfMemoryCount() int64 {
+	if w == nil {
+		return 0
+	}
+	return w.outOfMemory.Load()
 }
 
 func (w *StatusWriter) SetLastError(msg string) {
@@ -93,6 +121,9 @@ var outOfMemorySubstrings = []string{
 	"insufficient memory",
 	"vk_error_out_of_device_memory",
 	"erroroutofmemory",
+	"erroroutofdevicememory",
+	// CUDA loads kernels on first use, which fails when Windows is out of memory
+	"shared object initialization failed",
 	// graph buffer reservation failures are memory exhaustion (llama.cpp
 	// ggml_backend_sched_alloc_splits and the llama_context probe checks);
 	// older llama.cpp surfaced these as "failed to allocate graph"
@@ -161,6 +192,12 @@ func (w *StatusWriter) Write(b []byte) (int, error) {
 
 		if errMsg := statusErrorLine(line); errMsg != "" {
 			w.AppendError(errMsg)
+		}
+		if IsOutOfMemoryMessage(line) {
+			w.outOfMemory.Add(1)
+		}
+		if strings.Contains(line, metalOutOfMemory) {
+			w.gpuFailed.Store(true)
 		}
 	}
 
