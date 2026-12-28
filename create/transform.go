@@ -28,6 +28,13 @@ func applyByteTransform(ts TensorSpec, sources []*safetensors.TensorData) (*safe
 			return nil, fmt.Errorf("transform %s expects 1 source, got %d", ts.Transform, len(sources))
 		}
 		td := sources[0].WithName(ts.Name)
+		// Packing four bytes into one U32 needs a last dimension divisible by
+		// 4, or the new shape no longer covers the unchanged bytes.
+		if ts.Transform != TransformRelabelU8 {
+			if n := len(td.Shape); n == 0 || td.Shape[n-1]%4 != 0 {
+				return nil, fmt.Errorf("transform %s: source %s has shape %v, last dimension must be divisible by 4", ts.Transform, sources[0].Name, td.Shape)
+			}
+		}
 		if ts.OutDtype != "" {
 			td.Dtype = ts.OutDtype
 		}
