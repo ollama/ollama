@@ -15,8 +15,8 @@ typedef struct
 // TODO (jmorganca): these need to be forward declared in the webview.h file
 // for now but ideally they should be in this header file on windows too
 #ifndef WIN32
-int menu_get_item_count();
-void *menu_get_items();
+void *menu_get_items(int *count);
+void menu_free_items(void *items, int count);
 void menu_handle_selection(char *item);
 #endif
 

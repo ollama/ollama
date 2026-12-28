@@ -1176,32 +1176,31 @@ decidePolicyForNavigationAction:(WKNavigationAction *)action
         [menu removeItem:item];
     }
 
-    int customItemCount = menu_get_item_count();
-    if (customItemCount > 0) {
-        menuItem* customItems = (menuItem*)menu_get_items();
-        if (customItems) {
-            NSInteger insertIndex = 0;
-            
-            for (int i = 0; i < customItemCount; i++) {
-                if (customItems[i].separator) {
-                    [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex++];
-                } else if (customItems[i].label) {
-                    NSString *label = [NSString stringWithUTF8String:customItems[i].label];
-                    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:label
-                                                                  action:@selector(handleCustomMenuItem:)
-                                                           keyEquivalent:@""];
-                    [item setTarget:self];
-                    [item setRepresentedObject:label];
-                    [item setEnabled:customItems[i].enabled];
-                    [menu insertItem:item atIndex:insertIndex++];
-                }
-            }
-            
-            // Add separator after custom items if there are remaining items
-            if (insertIndex > 0 && menu.itemArray.count > insertIndex) {
-                [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex];
+    int customItemCount = 0;
+    menuItem* customItems = (menuItem*)menu_get_items(&customItemCount);
+    if (customItems) {
+        NSInteger insertIndex = 0;
+
+        for (int i = 0; i < customItemCount; i++) {
+            if (customItems[i].separator) {
+                [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex++];
+            } else if (customItems[i].label) {
+                NSString *label = [NSString stringWithUTF8String:customItems[i].label];
+                NSMenuItem *item = [menu insertItemWithTitle:label
+                                                    action:@selector(handleCustomMenuItem:)
+                                             keyEquivalent:@""
+                                                   atIndex:insertIndex++];
+                [item setTarget:self];
+                [item setRepresentedObject:label];
+                [item setEnabled:customItems[i].enabled];
             }
         }
+
+        // Add separator after custom items if there are remaining items
+        if (insertIndex > 0 && menu.itemArray.count > insertIndex) {
+            [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex];
+        }
+        menu_free_items(customItems, customItemCount);
     }
 }
 

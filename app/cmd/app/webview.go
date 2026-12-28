@@ -2,6 +2,7 @@
 
 package main
 
+// #include <stdlib.h>
 // #include "menu.h"
 import "C"
 
@@ -411,33 +412,7 @@ func (w *Webview) Run(path string) unsafe.Pointer {
 			}()
 		})
 
-		wv.Bind("setContextMenuItems", func(items []map[string]interface{}) error {
-			menuMutex.Lock()
-			defer menuMutex.Unlock()
-
-			if len(menuItems) > 0 {
-				pinner.Unpin()
-			}
-
-			menuItems = nil
-			for _, item := range items {
-				menuItem := C.menuItem{
-					label:     C.CString(item["label"].(string)),
-					enabled:   0,
-					separator: 0,
-				}
-
-				if item["enabled"] != nil {
-					menuItem.enabled = 1
-				}
-
-				if item["separator"] != nil {
-					menuItem.separator = 1
-				}
-				menuItems = append(menuItems, menuItem)
-			}
-			return nil
-		})
+		wv.Bind("setContextMenuItems", setContextMenuItems)
 
 		// Debounce resize events
 		var resizeTimer *time.Timer
@@ -520,34 +495,72 @@ func (w *Webview) IsRunning() bool {
 	return w.webview != nil
 }
 
+type contextMenuItem struct {
+	Label     string `json:"label"`
+	Enabled   bool   `json:"enabled"`
+	Separator bool   `json:"separator"`
+}
+
 var (
-	menuItems []C.menuItem
-	menuMutex sync.RWMutex
-	pinner    runtime.Pinner
+	menuItems []contextMenuItem
+	menuMutex sync.Mutex
 )
 
-//export menu_get_item_count
-func menu_get_item_count() C.int {
-	menuMutex.RLock()
-	defer menuMutex.RUnlock()
-	return C.int(len(menuItems))
+func setContextMenuItems(items []contextMenuItem) {
+	menuMutex.Lock()
+	menuItems = items
+	menuMutex.Unlock()
+}
+
+// A new context menu can arrive while a native view is still reading the
+// last one. Hand each reader an independent snapshot and release it after
+// AppKit or WebView2 has copied the labels.
+func copyMenuItems() []C.menuItem {
+	menuMutex.Lock()
+	items := menuItems
+	menuMutex.Unlock()
+	if len(items) == 0 {
+		return nil
+	}
+	ptr := C.calloc(C.size_t(len(items)), C.sizeof_menuItem)
+	if ptr == nil {
+		return nil
+	}
+	snapshot := unsafe.Slice((*C.menuItem)(ptr), len(items))
+	for i, item := range items {
+		if item.Separator {
+			snapshot[i].separator = 1
+			continue
+		}
+		snapshot[i].label = C.CString(item.Label)
+		if item.Enabled {
+			snapshot[i].enabled = 1
+		}
+	}
+	return snapshot
 }
 
 //export menu_get_items
-func menu_get_items() unsafe.Pointer {
-	menuMutex.RLock()
-	defer menuMutex.RUnlock()
+func menu_get_items(count *C.int) unsafe.Pointer {
+	snapshot := copyMenuItems()
+	*count = C.int(len(snapshot))
+	return unsafe.Pointer(unsafe.SliceData(snapshot))
+}
 
-	if len(menuItems) == 0 {
-		return nil
+//export menu_free_items
+func menu_free_items(ptr unsafe.Pointer, count C.int) {
+	freeMenuItems(unsafe.Slice((*C.menuItem)(ptr), count))
+}
+
+func freeMenuItems(items []C.menuItem) {
+	for _, item := range items {
+		C.free(unsafe.Pointer(item.label))
 	}
-
-	// Return pointer to the slice data
-	pinner.Pin(&menuItems[0])
-	return unsafe.Pointer(&menuItems[0])
+	C.free(unsafe.Pointer(unsafe.SliceData(items)))
 }
 
 //export menu_handle_selection
 func menu_handle_selection(item *C.char) {
-	wv.webview.Eval(fmt.Sprintf("window.handleContextMenuResult('%s')", C.GoString(item)))
+	label, _ := json.Marshal(C.GoString(item))
+	wv.webview.Eval(fmt.Sprintf("window.handleContextMenuResult?.(%s)", label))
 }
