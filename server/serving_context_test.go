@@ -42,7 +42,7 @@ func TestLocalServingContextLength(t *testing.T) {
 			if tt.requestCtx != nil {
 				opts["num_ctx"] = tt.requestCtx
 			}
-			s := Server{defaultNumCtx: 262144}
+			s := Server{}
 			if got := s.localServingContextLength(m, opts); got != tt.want {
 				t.Fatalf("serving context = %d, want %d", got, tt.want)
 			}
@@ -57,7 +57,7 @@ func TestLocalServingContextLength(t *testing.T) {
 func TestShowServingContextIsFreshAndDoesNotLoad(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	createShowCacheModel(t, "serving-context", map[string]any{"test.context_length": uint32(262144)})
-	s := Server{defaultNumCtx: 262144}
+	s := Server{}
 	cacheLoads := 0
 	s.modelCaches = newModelCaches(func(req api.ShowRequest) (*api.ShowResponse, error) {
 		cacheLoads++

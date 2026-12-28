@@ -2086,18 +2086,12 @@ func TestLlamaServerBatch(t *testing.T) {
 		name                 string
 		headBlocks, trainCtx uint64
 		numCtx, numBatch     int
-		completion           bool
-		wantBatch            int
-		wantMemory           uint64
+		want                 int
 	}{
-		{"default generation", 0, 8192, 8192, 512, true, 512, 0},
-		{"medium generation", 0, 8192, 8192, 1024, true, 1024, 768 << 20},
-		{"large generation", 0, 8192, 8192, 2048, true, 2048, 2 << 30},
-		{"other non-completion models", 0, 8192, 8192, 2048, false, 2048, 0},
-		{"decision uses requested context", 4, 32768, 8192, 512, false, 8192, 2 << 30},
-		{"decision caps at trained context", 4, 1024, 8192, 512, false, 1024, 768 << 20},
-		{"decision without trained context", 4, 0, 8192, 512, false, 8192, 2 << 30},
-		{"decision with an already matching batch", 4, 8192, 8192, 8192, false, 8192, 2 << 30},
+		{"generation", 0, 8192, 8192, 1024, 1024},
+		{"automatic generation", 0, 8192, 8192, 0, 0},
+		{"decision holds any prompt", 4, 32768, 4096, 512, 32768},
+		{"decision without trained context", 4, 0, 8192, 512, 8192},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2107,9 +2101,8 @@ func TestLlamaServerBatch(t *testing.T) {
 				"clef.decision.block_count": tt.headBlocks,
 			})
 			opts := api.Options{Runner: api.Runner{NumCtx: tt.numCtx, NumBatch: tt.numBatch}}
-			batch, memory := LlamaServerBatch(f, opts, tt.completion)
-			if batch != tt.wantBatch || memory != tt.wantMemory {
-				t.Fatalf("batch=%d memory=%d, want batch=%d memory=%d", batch, memory, tt.wantBatch, tt.wantMemory)
+			if got := LlamaServerBatch(f, opts); got != tt.want {
+				t.Fatalf("batch = %d, want %d", got, tt.want)
 			}
 		})
 	}
@@ -2120,6 +2113,7 @@ func TestAppendBatchArgs(t *testing.T) {
 		name        string
 		opts        api.Options
 		embedding   bool
+		fitContext  bool
 		numParallel int
 		want        []string
 	}{
@@ -2130,10 +2124,10 @@ func TestAppendBatchArgs(t *testing.T) {
 			want:        []string{"-b", "1024", "-ub", "1024"},
 		},
 		{
-			name:        "generation omits unset batch",
+			name:        "automatic generation only sets physical batch",
 			opts:        api.Options{},
 			numParallel: 1,
-			want:        nil,
+			want:        []string{"-ub", "1024"},
 		},
 		{
 			name:        "embedding caps batch to parallel context",
@@ -2142,13 +2136,35 @@ func TestAppendBatchArgs(t *testing.T) {
 			numParallel: 2,
 			want:        []string{"--embedding", "-b", "1024", "-ub", "1024"},
 		},
+		{
+			name:        "automatic context does not cap embedding batch",
+			opts:        api.Options{Runner: api.Runner{NumCtx: 4096, NumBatch: 8192}},
+			embedding:   true,
+			fitContext:  true,
+			numParallel: 1,
+			want:        []string{"--embedding", "-b", "8192", "-ub", "8192"},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := appendBatchArgs(nil, tt.opts, tt.embedding, tt.numParallel)
+			got := appendBatchArgs(nil, llamaServerLaunchConfig{
+				opts:        tt.opts,
+				embedding:   tt.embedding,
+				numParallel: tt.numParallel,
+				config:      LlamaServerConfig{FitContext: tt.fitContext},
+			})
 			if !slices.Equal(got, tt.want) {
 				t.Fatalf("appendBatchArgs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	for _, env := range []string{"LLAMA_ARG_UBATCH", "LLAMA_ARG_MOE_CACHE_FIT"} {
+		t.Run(env, func(t *testing.T) {
+			t.Setenv(env, "1")
+			if got := appendBatchArgs(nil, llamaServerLaunchConfig{numParallel: 1}); got != nil {
+				t.Fatalf("appendBatchArgs = %v, want the user's setting", got)
 			}
 		})
 	}
@@ -4640,6 +4656,87 @@ func TestLlamaServerRejectsMediaWithTokenizedPrompt(t *testing.T) {
 	var status api.StatusError
 	if !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest || *generated {
 		t.Fatalf("generated %v, error %v", *generated, err)
+	}
+}
+
+func TestLoadStopsWhenContextDoesNotFit(t *testing.T) {
+	for _, line := range []string{
+		"common_params_fit_impl: cannot meet free memory target of 1024 MiB, need to reduce device memory by 3852 MiB\n",
+		"common_params_fit_impl: cannot meet free memory targets on all devices, need to use 3852 MiB less in total\n",
+	} {
+		s := &llamaServerRunner{cmd: fakeRunningCmd()}
+		fmt.Fprint(&memoryParsingWriter{inner: io.Discard, runner: s}, line)
+		if _, err := s.Load(t.Context(), ml.SystemInfo{}, nil, true); !errors.Is(err, ErrLoadRequiredFull) {
+			t.Errorf("%q: got %v, want ErrLoadRequiredFull", line, err)
+		}
+	}
+}
+
+// If llama.cpp rewords the lines above, a model that doesn't fit is still
+// caught, only later: after it has loaded with a smaller context.
+func TestLoadStopsWithoutFitLogs(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"ok","default_generation_settings":{"n_ctx":58368}}`)
+	}))
+	defer srv.Close()
+
+	for _, requireFull := range []bool{true, false} {
+		s := &llamaServerRunner{
+			port:     srv.Listener.Addr().(*net.TCPAddr).Port,
+			cmd:      fakeRunningCmd(),
+			metadata: loadTestGGUF(t, gguftest.KV{"general.architecture": "llama", "llama.context_length": uint32(131072)}),
+		}
+		s.launch.config.FitContext = true
+		_, err := s.Load(t.Context(), ml.SystemInfo{}, nil, requireFull)
+		if errors.Is(err, ErrLoadRequiredFull) != requireFull {
+			t.Errorf("requireFull=%t: got %v", requireFull, err)
+		}
+	}
+}
+
+func TestLoadReportsFittedContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"ok","default_generation_settings":{"n_ctx":58368}}`)
+	}))
+	defer srv.Close()
+
+	s := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: fakeRunningCmd()}
+	s.launch.config.FitContext = true
+	if _, err := s.Load(t.Context(), ml.SystemInfo{}, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ContextLength(); got != 58368 {
+		t.Errorf("context length = %d, want 58368", got)
+	}
+}
+
+func TestFitTargetLeavesReservedMemory(t *testing.T) {
+	t.Setenv(llamaArgFitTargetEnv, "")
+	os.Unsetenv(llamaArgFitTargetEnv)
+	gpus := func(reservedMiB ...uint64) (gpus []ml.DeviceInfo) {
+		for _, mib := range reservedMiB {
+			gpus = append(gpus, ml.DeviceInfo{ReservedMemory: mib * bytesPerMiB})
+		}
+		return gpus
+	}
+	for _, tt := range []struct {
+		name   string
+		launch llamaServerLaunchConfig
+		want   string
+	}{
+		{"nothing reserved", llamaServerLaunchConfig{gpus: gpus(0)}, ""},
+		{"other models loaded", llamaServerLaunchConfig{gpus: gpus(2048)}, "3072"},
+		{"on one of two GPUs", llamaServerLaunchConfig{gpus: gpus(0, 2048)}, "1024,3072"},
+	} {
+		if got := tt.launch.extraEnvsForStart()[llamaArgFitTargetEnv]; got != tt.want {
+			t.Errorf("%s: fit target = %q, want %q", tt.name, got, tt.want)
+		}
+	}
+
+	t.Setenv(llamaArgFitTargetEnv, "256")
+	launch := llamaServerLaunchConfig{gpus: gpus(2048)}
+	if got, ok := launch.extraEnvsForStart()[llamaArgFitTargetEnv]; ok {
+		t.Errorf("fit target = %q, want the user's setting", got)
 	}
 }
 

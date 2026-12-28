@@ -90,6 +90,11 @@ jobs:
             -DGGML_OPENMP=OFF \
             -DGGML_CPU_ALL_VARIANTS=ON \
             -DOLLAMA_RUNNER_DIR=
+      - name: Verify llama.cpp still logs what the scheduler reads
+        shell: bash
+        run: |
+          # If this was reworded, update parsePlacementLocked in llm/llama_server.go.
+          grep -F 'cannot meet free memory target' "$RUNNER_TEMP"/llama-server-patch-check/_deps/llama_cpp-src/common/fit.cpp
 
   linux:
     needs: [changes]

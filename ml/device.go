@@ -49,6 +49,10 @@ type DeviceInfo struct {
 	// TotalMemory is the total amount of memory the device can use for loading models
 	TotalMemory uint64 `json:"total_memory"`
 
+	// ReservedMemory is how much more memory llama-server has to leave free, for
+	// OLLAMA_GPU_OVERHEAD and for models it can't see.
+	ReservedMemory uint64 `json:"-"`
+
 	// FreeMemory is the amount of memory currently available on the device for loading models
 	FreeMemory uint64 `json:"free_memory,omitempty"`
 
