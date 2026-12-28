@@ -6,7 +6,10 @@
 package store
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -21,7 +24,9 @@ import (
 )
 
 type File struct {
+	ID       int64  `json:"id,omitempty"`
 	Filename string `json:"filename"`
+	Size     int    `json:"size,omitempty"`
 	Data     []byte `json:"data"`
 }
 
@@ -38,6 +43,11 @@ type Message struct {
 	Thinking          string           `json:"thinking"`
 	Stream            bool             `json:"stream"`
 	Model             string           `json:"model,omitempty"`
+	ProjectName       string           `json:"projectName,omitempty"`
+	SkillName         string           `json:"skillName,omitempty"`
+	LoadDurationMs    float64          `json:"loadDurationMs,omitempty"`
+	PromptTokens      int              `json:"promptTokens,omitempty"`
+	OutputTokens      int              `json:"outputTokens,omitempty"`
 	Attachments       []File           `json:"attachments,omitempty"`
 	ToolCalls         []ToolCall       `json:"tool_calls,omitempty"`
 	ToolCall          *ToolCall        `json:"tool_call,omitempty"`
@@ -88,6 +98,7 @@ func NewMessage(role, content string, opts *MessageOptions) Message {
 }
 
 type ToolCall struct {
+	ID       string       `json:"id,omitempty"`
 	Type     string       `json:"type"`
 	Function ToolFunction `json:"function"`
 }
@@ -108,6 +119,7 @@ type Chat struct {
 	ID           string          `json:"id"`
 	Messages     []Message       `json:"messages"`
 	Title        string          `json:"title"`
+	Favorite     bool            `json:"-"`
 	CreatedAt    time.Time       `json:"created_at"`
 	BrowserState json.RawMessage `json:"browser_state,omitempty" ts_type:"BrowserStateData"`
 }
@@ -476,7 +488,57 @@ func (s *Store) Chats() ([]Chat, error) {
 		return nil, err
 	}
 
-	return s.db.getAllChats()
+	return s.db.chatSummaries("")
+}
+
+// ChatSummary reads only the fields used for one history row.
+func (s *Store) ChatSummary(id string) (*Chat, error) {
+	if id == "" {
+		return nil, not.Found
+	}
+	if err := s.ensureDB(); err != nil {
+		return nil, err
+	}
+	chats, err := s.db.chatSummaries(id)
+	if err != nil {
+		return nil, err
+	}
+	if len(chats) == 0 {
+		return nil, not.Found
+	}
+	return &chats[0], nil
+}
+
+func (s *Store) SearchMessages(ctx context.Context, term string) (map[string]MessageMatch, error) {
+	if err := s.ensureDB(); err != nil {
+		return nil, err
+	}
+	return s.db.searchMessages(ctx, term)
+}
+
+func (s *Store) SetChatFavorite(id string, favorite bool) error {
+	if err := s.ensureDB(); err != nil {
+		return err
+	}
+	if !favorite {
+		_, err := s.db.conn.Exec(`DELETE FROM chat_favorites WHERE chat_id = ?`, id)
+		return err
+	}
+	_, err := s.db.conn.Exec(`INSERT OR IGNORE INTO chat_favorites (chat_id) VALUES (?)`, id)
+	return err
+}
+
+// RenameChat changes only the title. Re-saving a chat loaded
+// without attachment data would discard files and race with streaming.
+func (s *Store) RenameChat(id, title string) error {
+	if err := s.ensureDB(); err != nil {
+		return err
+	}
+	err := updateChatTitle(s.db.conn, id, title)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: chat %s", not.Found, id)
+	}
+	return err
 }
 
 func (s *Store) Chat(id string) (*Chat, error) {
@@ -489,11 +551,24 @@ func (s *Store) ChatWithOptions(id string, loadAttachmentData bool) (*Chat, erro
 	}
 
 	chat, err := s.db.getChatWithOptions(id, loadAttachmentData)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: chat %s", not.Found, id)
 	}
+	return chat, err
+}
 
-	return chat, nil
+// ChatAttachment reads one stored file scoped to a conversation. A file name
+// supplied by a caller must never be treated as a path on the host.
+func (s *Store) ChatAttachment(ctx context.Context, chatID string, id int64) (File, error) {
+	if err := s.ensureDB(); err != nil {
+		return File{}, err
+	}
+	var file File
+	err := s.db.conn.QueryRowContext(ctx, `
+		SELECT a.filename, a.data FROM attachments a
+		JOIN messages m ON m.id = a.message_id
+		WHERE a.id = ? AND m.chat_id = ?`, id, chatID).Scan(&file.Filename, &file.Data)
+	return file, err
 }
 
 func (s *Store) SetChat(chat Chat) error {

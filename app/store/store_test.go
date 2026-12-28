@@ -6,11 +6,147 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/cmd/config"
 	"github.com/ollama/ollama/internal/onboarding"
 )
+
+func TestChatHistory(t *testing.T) {
+	s, cleanup := setupTestStore(t)
+	defer cleanup()
+
+	chat := NewChat("history")
+	chat.Messages = []Message{
+		NewMessage("user", "First question", &MessageOptions{Attachments: []File{{Filename: "file.txt", Data: []byte("hello")}}}),
+		NewMessage("assistant", "Received 50%_off", nil),
+		NewMessage("tool", "Private tool result", nil),
+		NewMessage("user", "Second question", nil),
+	}
+	if err := s.SetChat(*chat); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetChatFavorite(chat.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	// A stale copy from a running generation must not overwrite favorites.
+	if err := s.SetChat(*chat); err != nil {
+		t.Fatal(err)
+	}
+	title := "Renamed"
+	if err := s.RenameChat(chat.ID, title); err != nil {
+		t.Fatal(err)
+	}
+	chats, err := s.Chats()
+	if err != nil || len(chats) != 1 || !chats[0].Favorite || chats[0].Title != title {
+		t.Fatalf("history after rename: %+v, %v", chats, err)
+	}
+	loaded, err := s.Chat(chat.ID)
+	if err != nil || !loaded.Favorite || len(loaded.Messages) != 4 || len(loaded.Messages[0].Attachments) != 1 || string(loaded.Messages[0].Attachments[0].Data) != "hello" {
+		t.Fatalf("chat after rename: %+v, %v", loaded, err)
+	}
+	for term, want := range map[string]int{"QUESTION": 3, "%_": 1, "private": -1, "missing": -1} {
+		matches, err := s.SearchMessages(t.Context(), term)
+		if err != nil {
+			t.Fatal(err)
+		}
+		match, found := matches[chat.ID]
+		if found != (want >= 0) || found && (match.Index != want || match.Excerpt != chat.Messages[want].Content) {
+			t.Errorf("search %q: %+v, want index %d", term, matches, want)
+		}
+	}
+	if err := s.SetChatFavorite(chat.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := s.Chat(chat.ID); err != nil || loaded.Favorite || loaded.Title != title {
+		t.Fatalf("unfavorite: %+v, %v", loaded, err)
+	}
+	if err := s.SetChatFavorite(chat.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteChat(chat.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetChat(*chat); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := s.Chat(chat.ID); err != nil || loaded.Favorite {
+		t.Fatalf("favorite survived deletion: %+v, %v", loaded, err)
+	}
+}
+
+func TestHistoryLoadsRelationshipsByMessage(t *testing.T) {
+	s, cleanup := setupTestStore(t)
+	defer cleanup()
+	prompt := strings.Repeat("é", 300) + " suffix"
+	for _, id := range []string{"a", "b"} {
+		chat := NewChat(id)
+		for i := range 3 {
+			marker := fmt.Sprintf("%s-%d", id, i)
+			chat.Messages = append(chat.Messages,
+				NewMessage("user", prompt, &MessageOptions{Attachments: []File{
+					{Filename: "file.txt", Data: []byte(marker)},
+					{Filename: "file.txt", Data: []byte("second")},
+				}}),
+				NewMessage("assistant", "", &MessageOptions{ToolCalls: []ToolCall{
+					{ID: marker, Type: "function", Function: ToolFunction{Name: "list_files", Arguments: "{}"}},
+					{ID: "next", Type: "function", Function: ToolFunction{Name: "read_file", Arguments: "{}"}},
+				}}),
+			)
+		}
+		if err := s.SetChat(*chat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	summary, err := s.ChatSummary("b")
+	if err != nil || len(summary.Messages) != 1 || summary.Messages[0].Content != strings.Repeat("é", 256) {
+		t.Fatalf("unexpected sidebar excerpt: %+v, %v", summary, err)
+	}
+	for _, full := range []bool{false, true} {
+		got, err := s.ChatWithOptions("b", full)
+		if err != nil || len(got.Messages) != 6 {
+			t.Fatalf("read chat: %v", err)
+		}
+		for i := range 3 {
+			user, reply := got.Messages[2*i], got.Messages[2*i+1]
+			if user.Content != prompt || len(user.ToolCalls) != 0 || len(user.Attachments) != 2 || len(reply.Attachments) != 0 || len(reply.ToolCalls) != 2 {
+				t.Fatalf("incorrect message grouping in turn %d", i)
+			}
+			marker := fmt.Sprintf("b-%d", i)
+			first, second := user.Attachments[0], user.Attachments[1]
+			if first.Size != len(marker) || second.Size != 6 || first.ID >= second.ID || reply.ToolCalls[0].ID != marker || reply.ToolCalls[1].ID != "next" {
+				t.Fatalf("wrong metadata or order in turn %d", i)
+			}
+			if full && (string(first.Data) != marker || string(second.Data) != "second") || !full && (first.Data != nil || second.Data != nil) {
+				t.Fatalf("incorrect attachment data in turn %d", i)
+			}
+		}
+	}
+}
+
+func BenchmarkChatHistory(b *testing.B) {
+	s, cleanup := setupTestStore(b)
+	defer cleanup()
+	chat := NewChat("history")
+	for i := range 75 {
+		var options *MessageOptions
+		if i%25 == 0 {
+			options = &MessageOptions{Attachments: []File{{Filename: "notes.txt", Data: make([]byte, 1<<20)}}}
+		}
+		chat.Messages = append(chat.Messages, NewMessage("user", "Question", options), NewMessage("assistant", "Answer", nil))
+	}
+	if err := s.SetChat(*chat); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		loaded, err := s.ChatWithOptions(chat.ID, false)
+		if err != nil || len(loaded.Messages) != len(chat.Messages) {
+			b.Fatalf("read chat history: %v", err)
+		}
+	}
+}
 
 func TestStore(t *testing.T) {
 	s, cleanup := setupTestStore(t)
@@ -461,7 +597,7 @@ func TestCodexDesktopUsedPreservedBySettings(t *testing.T) {
 }
 
 // setupTestStore creates a temporary store for testing
-func setupTestStore(t *testing.T) (*Store, func()) {
+func setupTestStore(t testing.TB) (*Store, func()) {
 	t.Helper()
 
 	tmpDir := t.TempDir()
