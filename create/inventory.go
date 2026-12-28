@@ -223,6 +223,15 @@ func SafetensorsConfigFiles(dir string) ([]string, error) {
 			names = append(names, name)
 		}
 	}
+	tokenizerFiles, err := qwen4TokenizerFiles(dir, names)
+	if err != nil {
+		return nil, err
+	}
+	if slices.Contains(tokenizerFiles, qwen4NativeTokenizer) {
+		// The native ranks are the source of the generated manifest layer.
+		names = slices.DeleteFunc(names, func(name string) bool { return name == qwen4NativeTokenizerLayer })
+	}
+	names = append(names, tokenizerFiles...)
 	if codecDir, err := lfm3CodecDir(dir); err != nil {
 		return nil, err
 	} else if codecDir != "" {
@@ -236,22 +245,21 @@ func SafetensorsConfigFiles(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !hasSidecar {
+	hasAutoTrustDecisionSidecar := slices.Contains(names, "decision_head.json")
+	if !hasSidecar && !hasAutoTrustDecisionSidecar {
 		return names, nil
 	}
 	cfg, _, err := readSourceModelConfig(dir)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Architecture() != "Qwen3_5Model" {
+	autoTrustDecisionSource := cfg.Architecture() == "AutoTrustDecision"
+	qwenDecisionSource := hasSidecar && cfg.Architecture() == "Qwen3_5Model"
+	if !autoTrustDecisionSource && !qwenDecisionSource {
 		return names, nil
 	}
-	format, err := qwenDecisionFormat(dir)
-	if err != nil {
-		return nil, err
-	}
-	// This checkpoint has extra JSON that does not configure inference. Keep
-	// only the files the importer or runner consumes.
+	// These decision checkpoints may have extra JSON that does not configure
+	// inference. Keep only the files the importer or runner consumes.
 	modelMetadata := map[string]bool{
 		"config.json":                  true,
 		"decision_config.json":         true,
@@ -266,10 +274,24 @@ func SafetensorsConfigFiles(dir string) ([]string, error) {
 		"hf_quant_config.json":         true,
 		"quantization_config.json":     true,
 	}
-	if format == d3FormatID {
+	if autoTrustDecisionSource {
+		modelMetadata["adapter_config.json"] = true
+		modelMetadata["calibration.json"] = true
+		modelMetadata["decision_head.json"] = true
 		modelMetadata["preprocessor_config.json"] = true
 		modelMetadata["video_preprocessor_config.json"] = true
 		modelMetadata["vocab.json"] = true
+	}
+	if qwenDecisionSource {
+		format, err := qwenDecisionFormat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if format == d3FormatID {
+			modelMetadata["preprocessor_config.json"] = true
+			modelMetadata["video_preprocessor_config.json"] = true
+			modelMetadata["vocab.json"] = true
+		}
 	}
 	return slices.DeleteFunc(names, func(name string) bool {
 		return filepath.Ext(name) == ".json" && !modelMetadata[name]
@@ -300,6 +322,9 @@ func inventoryShardFiles(dir string, index map[string]string) ([]string, error) 
 		return sortedKeys(files), nil
 	}
 
+	if isMistralNativeDir(dir) {
+		return mistralNativeShards(dir)
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err

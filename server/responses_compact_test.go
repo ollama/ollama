@@ -32,6 +32,7 @@ func TestIsCompactionContextLimit(t *testing.T) {
 	}{
 		{"reported cloud error", 400, `{"error":{"message":"The prompt is too long: 1068408, model maximum context length: 1048576 (ref: 00000000-0000-4000-8000-000000000001)","code":null}}`, true},
 		{"without reference", 400, `{"error":{"message":"The prompt is too long: 100, model maximum context length: 90"}}`, true},
+		{"local runner error", 400, `{"error":{"message":"request (887 tokens) exceeds the available context size (300 tokens), try increasing it","code":null}}`, true},
 		{"structured code", 400, `{"error":{"message":"input too large","code":"context_length_exceeded"}}`, true},
 		{"structured 413", 413, `{"error":{"code":"context_length_exceeded"}}`, true},
 		{"wrong status", 500, `{"error":{"code":"context_length_exceeded"}}`, false},
@@ -39,6 +40,7 @@ func TestIsCompactionContextLimit(t *testing.T) {
 		{"other 413", 413, `{"error":{"message":"request body too large"}}`, false},
 		{"other invalid request", 400, `{"error":{"message":"invalid tool schema","code":"invalid_request_error"}}`, false},
 		{"untrusted embedded phrase", 400, `{"error":{"message":"Invalid input contains: The prompt is too long: 100, model maximum context length: 90"}}`, false},
+		{"untrusted local phrase", 400, `{"error":{"message":"Invalid input contains: request (887 tokens) exceeds the available context size (300 tokens), try increasing it"}}`, false},
 		{"missing counts", 400, `{"error":{"message":"The prompt is too long: unknown, model maximum context length: unknown"}}`, false},
 		{"invalid JSON", 400, `upstream failed`, false},
 	} {
@@ -241,6 +243,20 @@ func postCompactionRequest(t *testing.T, server *httptest.Server, path, body str
 	return response.StatusCode, response.Header.Clone(), responseBody
 }
 
+func TestResponsesCompactRejectsInterruptedSummary(t *testing.T) {
+	local, _ := newCompactionTestServer(t, func(_ int, w http.ResponseWriter, _ *http.Request, _ []byte) {
+		// Even a parseable summary is incomplete if the response body was cut off.
+		body := summaryResponse(t, "Partial summary", nil)
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)+1))
+		_, _ = w.Write(body)
+	})
+	status, _, body := postCompactionRequest(t, local, "/v1/responses/compact", `{"model":"fixture:cloud","input":"hello"}`)
+	var got openai.ErrorResponse
+	if status != http.StatusBadGateway || json.Unmarshal(body, &got) != nil || got.Error.Code == nil || *got.Error.Code != "compaction_failed" {
+		t.Fatalf("expected a 502 compaction_failed response, got %d %s", status, body)
+	}
+}
+
 func TestResponsesCompactUsesOrdinarySelectedCloudModel(t *testing.T) {
 	local, capture := newCompactionTestServer(t, func(_ int, w http.ResponseWriter, _ *http.Request, _ []byte) {
 		w.Header().Set("Content-Type", "application/json")
@@ -346,7 +362,7 @@ func TestResponsesCompactionPreservesSelectedImageIntoNextTurn(t *testing.T) {
 	if err := json.Unmarshal(bodies[0], &summaryRequest); err != nil {
 		t.Fatal(err)
 	}
-	if len(summaryRequest.Input) != 2 {
+	if len(summaryRequest.Input) != 3 {
 		t.Fatalf("unexpected summary input: %s", bodies[0])
 	}
 	var blocks []struct {

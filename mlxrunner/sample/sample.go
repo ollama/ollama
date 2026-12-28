@@ -447,11 +447,8 @@ func (s *Sampler) Sample(seqIDs []int, logits *mlx.Array) Result {
 				if vocab := lp.Dim(lp.NumDims() - 1); k > vocab {
 					k = vocab
 				}
-				// Argpartition on the negated values places the K largest
-				// (unsorted) in positions [0:K].
-				idx := lp.Negative().ArgpartitionAxis(k-1, -1).Slice(mlx.Slice(), mlx.Slice(0, k))
-				res.TopTokens = idx.AsType(mlx.DTypeInt32)
-				res.TopLogprobs = lp.TakeAlongAxis(idx, -1)
+				res.TopTokens = mlx.TopKIndices(lp, k)
+				res.TopLogprobs = lp.TakeAlongAxis(res.TopTokens, -1)
 			}
 		}
 		return res.Arrays()
@@ -537,6 +534,23 @@ func (s *Sampler) SampleDistribution(seqID int, dist Distribution) *mlx.Array {
 func (s *Sampler) Bernoulli(seqID int, p *mlx.Array) *mlx.Array {
 	slot := s.mustSlot("Bernoulli", seqID)
 	return mlx.BernoulliWithKey(p, slot.nextRandomKey())
+}
+
+// RandomPosition is how many draws seqID's seeded RNG stream has made.
+func (s *Sampler) RandomPosition(seqID int) uint64 {
+	return s.mustSlot("RandomPosition", seqID).randomCounter
+}
+
+// SetRandomPosition moves seqID's seeded RNG stream to position, so draws made
+// provisionally can be given back or kept.
+func (s *Sampler) SetRandomPosition(seqID int, position uint64) {
+	s.mustSlot("SetRandomPosition", seqID).randomCounter = position
+}
+
+// Greedy reports whether seqID decodes greedily, where SampleCandidates
+// proposes point masses.
+func (s *Sampler) Greedy(seqID int) bool {
+	return s.mustSlot("Greedy", seqID).opts.Temperature <= 0
 }
 
 func (s *Sampler) mustSlot(caller string, seqID int) *slotState {
@@ -699,9 +713,12 @@ func (s *Sampler) canBatch(slots []*slotState) (Options, bool) {
 	// slots is non-empty (Sample guards) and every slot is registered,
 	// so s.slots[0].opts is the canonical shared value.
 	shared := s.slots[0].opts
-	// TODO(pdevine): Before using multi-slot batching with seeded stochastic sampling,
-	// make sure each row gets its own per-slot random key instead of sharing
-	// slots[0]'s key through one batched categorical op.
+	// A categorical draw with one key does not preserve each slot's random
+	// stream when rows join, leave, or change order. Sample these rows with
+	// their own keys until the uniform path supports a key per row.
+	if len(slots) > 1 && shared.UseSeed && shared.Temperature != 0 {
+		return Options{}, false
+	}
 	if !shared.usesHistory() {
 		return shared, true
 	}
@@ -731,15 +748,9 @@ func (s *Sampler) sampleTokensUniform(slots []*slotState, opts Options, logits *
 	}
 
 	ctx := &slotCtx{opts: opts, history: hist}
+	// Use the first slot to sample all rows with their shared options.
+	// canBatch routes seeded stochastic batches through per-slot sampling.
 	token := slots[0].sample(ctx, logits)
-	if opts.UseSeed && opts.Temperature != 0 {
-		// TODO: This only keeps counters aligned; it does not give each slot
-		// an independent key for the batched draw.
-		for _, slot := range slots[1:] {
-			slot.randomCounter++
-		}
-	}
-
 	if !opts.usesHistory() {
 		return token
 	}
@@ -871,7 +882,7 @@ func (slot *slotState) distribution(ctx *slotCtx, logits *mlx.Array) Distributio
 }
 
 func sparseDistribution(opts Options, scores *mlx.Array) Distribution {
-	ids := scores.Negative().ArgpartitionAxis(opts.TopK-1, -1).Slice(mlx.Slice(), mlx.Slice(0, opts.TopK)).AsType(mlx.DTypeInt32)
+	ids := mlx.TopKIndices(scores, opts.TopK)
 	topScores := scores.TakeAlongAxis(ids, -1).AsType(mlx.DTypeFloat32)
 	probs := mlx.SoftmaxAxis(mlx.DivScalar(topScores, opts.Temperature), -1, true)
 	probs = applyTopPProbs(probs, opts.TopP)

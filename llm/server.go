@@ -14,6 +14,7 @@ import (
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
 	"github.com/ollama/ollama/ml"
+	"github.com/ollama/ollama/types/model"
 )
 
 var ErrLoadRequiredFull = errors.New("unable to load full model on GPU")
@@ -147,11 +148,6 @@ func (s ServerStatus) String() string {
 	}
 }
 
-type ServerStatusResponse struct {
-	Status   ServerStatus `json:"status"`
-	Progress float32      `json:"progress"`
-}
-
 // Request/Response types
 
 const (
@@ -172,12 +168,13 @@ type MediaData struct {
 	Data []byte `json:"data"`
 	ID   int    `json:"id"`
 	Kind MediaKind
+	// TagOffsets are the byte offsets of this attachment's tags, in prompt order.
+	TagOffsets []int `json:"tag_offsets,omitempty"`
 }
 
 type Message struct {
 	Role       string
 	Content    string
-	Thinking   string
 	Media      []MediaData
 	ToolCalls  []api.ToolCall
 	ToolName   string
@@ -193,7 +190,6 @@ func MessageFromAPI(msg api.Message) Message {
 	return Message{
 		Role:       msg.Role,
 		Content:    msg.Content,
-		Thinking:   msg.Thinking,
 		Media:      media,
 		ToolCalls:  msg.ToolCalls,
 		ToolName:   msg.ToolName,
@@ -201,11 +197,31 @@ func MessageFromAPI(msg api.Message) Message {
 	}
 }
 
+// PromptSegment is a piece of a rendered prompt. Content segments are
+// message text, which runners tokenize as plain text so that spelling a
+// special token such as "[INST]" can't produce it; the rest is markup.
+type PromptSegment struct {
+	Text    string
+	Content bool
+	// Tokens, if set, are Text's token IDs, which runners use as they are.
+	Tokens []int `json:",omitempty"`
+}
+
+// SegmentTokenizer counts the tokens a runner will use for a segmented
+// prompt, which can differ from those of its flat text.
+type SegmentTokenizer interface {
+	TokenizeSegments(ctx context.Context, prompt string, segments []PromptSegment) ([]int, error)
+}
+
 type CompletionRequest struct {
-	Prompt  string
-	Format  json.RawMessage
-	Media   []MediaData
-	Options *api.Options
+	Prompt string
+	// Segments, if set, splits Prompt into markup and content.
+	Segments []PromptSegment
+	Format   json.RawMessage
+	Media    []MediaData
+	Options  *api.Options
+	// JSONDocument selects model-decoded content instead of a JSON sampling grammar.
+	JSONDocument bool
 
 	Shift           bool
 	Truncate        bool
@@ -216,6 +232,7 @@ type CompletionRequest struct {
 	// response begins with, which Format leaves free; none when the response
 	// starts in content.
 	ThinkingClose []string
+	FormatFrames  *model.StructuredOutputFrames // MLX framed structured output, when the parser supplies it
 
 	// Logprobs specifies whether to include log probabilities in the response
 	Logprobs bool
@@ -231,6 +248,9 @@ type ChatRequest struct {
 	Options  *api.Options
 	Think    *api.ThinkValue
 	Shift    bool
+
+	// Omit unfinished calls when generation hits a token limit.
+	DropIncompleteToolCalls bool
 
 	Logprobs    bool
 	TopLogprobs int
@@ -254,7 +274,6 @@ type DoneReason int
 const (
 	DoneReasonStop DoneReason = iota
 	DoneReasonLength
-	DoneReasonConnectionClosed
 )
 
 func (d DoneReason) String() string {

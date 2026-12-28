@@ -103,7 +103,9 @@ func (r *Gemma4Renderer) Render(messages []api.Message, tools []api.Tool, thinkV
 		contentFirst := r.contentBeforeToolCalls && role == "model" && len(message.ToolCalls) > 0
 		messageHadContent := false
 		if contentFirst {
-			messageHadContent = r.renderMessageContent(&sb, message, role, &imageOffset)
+			// Text before the calls does not close the model turn after tool
+			// responses. Only content emitted after those responses does.
+			r.renderMessageContent(&sb, message, role, &imageOffset)
 		}
 
 		if len(message.ToolCalls) > 0 {
@@ -366,9 +368,6 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 
 	first := true
 	for _, name := range keys {
-		if isSchemaStandardKey(name) {
-			continue
-		}
 		prop, ok := r.asSchemaMap(props[name])
 		if !ok {
 			continue
@@ -542,18 +541,18 @@ func schemaValueFromToolProperty(prop api.ToolProperty) map[string]any {
 	if len(prop.Required) > 0 {
 		out["required"] = prop.Required
 	}
+	if nullable, ok := prop.Extra["nullable"]; ok {
+		out["nullable"] = nullable
+	}
 	return out
 }
 
 func topLevelTypedSchemaValueFromToolProperty(prop api.ToolProperty) map[string]any {
 	out := make(map[string]any)
 	if len(prop.Type) > 0 {
-		// api.ToolProperty intentionally models nullability through type unions
-		// that include "null" rather than OpenAPI 3.0's nullable:true keyword.
-		// Gemma's template accepts nullable:true as well, but our typed top-level
-		// tool properties do not carry that field. For multi-type unions, the
-		// template stringifies the uppercase list rather than emitting a structured
-		// type array. That is odd, but we match upstream here.
+		// For multi-type unions, the template stringifies the uppercase list
+		// rather than emitting a structured type array. That is odd, but we
+		// match upstream here.
 		out["type"] = upstreamTypedPropertyTypeValue(prop.Type)
 	} else if unionTypes, ok := simpleAnyOfTypes(prop); ok {
 		// Gemma's declaration format does not have a dedicated anyOf construct, so
@@ -575,6 +574,9 @@ func topLevelTypedSchemaValueFromToolProperty(prop api.ToolProperty) map[string]
 	}
 	if len(prop.Required) > 0 {
 		out["required"] = prop.Required
+	}
+	if nullable, ok := prop.Extra["nullable"]; ok {
+		out["nullable"] = nullable
 	}
 	return out
 }
@@ -627,15 +629,6 @@ func isBareTypeOnlyToolProperty(prop api.ToolProperty) bool {
 		len(prop.Enum) == 0 &&
 		prop.Properties == nil &&
 		len(prop.Required) == 0
-}
-
-func isSchemaStandardKey(key string) bool {
-	switch key {
-	case "description", "type", "properties", "required", "nullable":
-		return true
-	default:
-		return false
-	}
 }
 
 func normalizeTypeNames(value any) []string {
@@ -699,15 +692,8 @@ func (r *Gemma4Renderer) formatToolCall(tc api.ToolCall) string {
 	var sb strings.Builder
 	sb.WriteString("<|tool_call>call:" + tc.Function.Name + "{")
 
-	keys := make([]string, 0, tc.Function.Arguments.Len())
-	for k := range tc.Function.Arguments.All() {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
 	first := true
-	for _, key := range keys {
-		value, _ := tc.Function.Arguments.Get(key)
+	for key, value := range sortedToolCallArgumentValues(tc.Function.Arguments) {
 		if !first {
 			sb.WriteString(",")
 		}
