@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"image"
-	"image/color"
 	"math"
+
+	"github.com/ollama/ollama/internal/nemochonk"
 )
 
 var (
@@ -13,21 +14,9 @@ var (
 	imageStd  = [3]float32{0.26862954, 0.26130258, 0.27577711}
 )
 
-// imageSize returns the grid that covers an image once its longer side fits
-// the maximum image size.
-func (c *visionConfig) imageSize(width, height int) imageGrid {
-	ratio := max(float64(height)/float64(c.MaxImageSize), float64(width)/float64(c.MaxImageSize))
-	if ratio > 1 {
-		width = max(int(math.RoundToEven(float64(width)/ratio)), 1)
-		height = max(int(math.RoundToEven(float64(height)/ratio)), 1)
-	}
-	side := c.Patch * c.Merge
-	return imageGrid{rows: (height-1)/side + 1, cols: (width-1)/side + 1}
-}
-
 // preprocess decodes, resizes and normalizes an image as mistral_common does,
 // and returns its patches in row order, each channel first.
-func (c *visionConfig) preprocess(data []byte) ([]float32, imageGrid, error) {
+func preprocess(c *visionConfig, data []byte) ([]float32, imageGrid, error) {
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, imageGrid{}, fmt.Errorf("decode image: %w", err)
@@ -36,7 +25,8 @@ func (c *visionConfig) preprocess(data []byte) ([]float32, imageGrid, error) {
 	if size.X <= 0 || size.Y <= 0 {
 		return nil, imageGrid{}, fmt.Errorf("invalid image size %dx%d", size.X, size.Y)
 	}
-	grid := c.imageSize(size.X, size.Y)
+	rows, cols := c.ImageGrid(size.X, size.Y)
+	grid := imageGrid{rows, cols}
 	width, height := grid.cols*c.Patch*c.Merge, grid.rows*c.Patch*c.Merge
 	pixels := resizeArea(img, width, height)
 
@@ -101,10 +91,8 @@ func resizeArea(img image.Image, width, height int) []float32 {
 func readRow(img image.Image, y int, dst []float32) {
 	minX := img.Bounds().Min.X
 	for x := range len(dst) / 3 {
-		p := color.NRGBAModel.Convert(img.At(minX+x, y)).(color.NRGBA)
-		for ch, v := range [3]uint8{p.R, p.G, p.B} {
-			a := int(p.A)
-			dst[3*x+ch] = float32((int(v)*a + 255*(255-a) + 127) / 255)
+		for ch, v := range nemochonk.RGB(img.At(minX+x, y)) {
+			dst[3*x+ch] = float32(v)
 		}
 	}
 }

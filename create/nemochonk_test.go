@@ -1,6 +1,7 @@
 package create
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"os"
@@ -12,9 +13,17 @@ import (
 	st "github.com/ollama/ollama/fs/safetensors"
 )
 
+func nemoBF16(name string, shape ...int32) *st.TensorData {
+	n := int32(1)
+	for _, d := range shape {
+		n *= d
+	}
+	return st.NewTensorDataFromBytes(name, "BF16", shape, make([]byte, 2*n))
+}
+
 // writeNemoChonkSource writes a Mistral-native source directory: params.json
-// and one consolidated shard holding a dense tensor, an FP8 block scale, a
-// vision tensor, an MTP tensor and two packed MXFP4 experts.
+// and one consolidated shard holding a dense tensor, an FP8 block scale,
+// an MTP tensor and two packed MXFP4 experts.
 func writeNemoChonkSource(t *testing.T, experts int) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -32,13 +41,6 @@ func writeNemoChonkSource(t *testing.T, experts int) string {
 	if err := os.WriteFile(filepath.Join(dir, "tekken.json"), []byte(`{}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	bf16 := func(name string, shape ...int32) *st.TensorData {
-		n := int32(1)
-		for _, d := range shape {
-			n *= d
-		}
-		return st.NewTensorDataFromBytes(name, "BF16", shape, make([]byte, 2*n))
-	}
 	u8 := func(name string, rows, cols int32, fill byte) *st.TensorData {
 		raw := make([]byte, rows*cols)
 		for i := range raw {
@@ -47,10 +49,9 @@ func writeNemoChonkSource(t *testing.T, experts int) string {
 		return st.NewTensorDataFromBytes(name, "U8", []int32{rows, cols}, raw)
 	}
 	tensors := []*st.TensorData{
-		bf16("layers.1.ffn.ffn.w1.weight", 4, 64),
+		nemoBF16("layers.1.ffn.ffn.w1.weight", 4, 64),
 		st.NewTensorDataFromBytes("layers.1.ffn.ffn.w1.qscale_weight", "F32", []int32{4, 2}, encodeFloat32s(1, 1, 1, 1, 1, 1, 1, 1)),
-		bf16("vision_encoder.ln_pre.weight", 8),
-		bf16("mtp_norm.weight", 64),
+		nemoBF16("mtp_norm.weight", 64),
 	}
 	for e := range experts {
 		for _, root := range []string{"layers.2", "mtp_layers.0"} {
@@ -68,36 +69,96 @@ func writeNemoChonkSource(t *testing.T, experts int) string {
 }
 
 func TestNemoChonkImportVisionCapability(t *testing.T) {
-	dir := t.TempDir()
-	params := `{"dim":8,"hybrid_layer_pattern":"M","gdp":{"n_qk_heads":2},"vision_encoder":{"patch_size":14}}`
-	if err := os.WriteFile(filepath.Join(dir, "params.json"), []byte(params), 0o644); err != nil {
-		t.Fatal(err)
+	const text = `{"dim":8,"vocab_size":128,"hybrid_layer_pattern":"M","gdp":{"n_qk_heads":2}}`
+	const vision = `{
+		"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"num_channels":3,
+		"patch_size":14,"spatial_merge_size":2,"max_image_size":1540,"rope_theta":10000,
+		"image_token_id":10,"image_break_token_id":12,"image_end_token_id":13,
+		"mm_projector_id":"patch_merge","add_pre_mm_projector_layer_norm":true
+	}`
+	const layer = "vision_encoder.transformer.layers.0."
+	weights := []*st.TensorData{
+		nemoBF16("vision_encoder.patch_conv.weight", 8, 3, 14, 14),
+		nemoBF16("vision_encoder.ln_pre.weight", 8),
+		nemoBF16("pre_mm_projector_norm.weight", 8),
+		nemoBF16("patch_merger.merging_layer.weight", 8, 32),
+		nemoBF16("vision_language_adapter.w_in.weight", 8, 8),
+		nemoBF16("vision_language_adapter.w_out.weight", 8, 8),
+		nemoBF16(layer+"attention_norm.weight", 8),
+		nemoBF16(layer+"ffn_norm.weight", 8),
+		nemoBF16(layer+"attention.wq.weight", 8, 8),
+		nemoBF16(layer+"attention.wk.weight", 8, 8),
+		nemoBF16(layer+"attention.wv.weight", 8, 8),
+		nemoBF16(layer+"attention.wo.weight", 8, 8),
+		nemoBF16(layer+"feed_forward.w1.weight", 16, 8),
+		nemoBF16(layer+"feed_forward.w2.weight", 8, 16),
+		nemoBF16(layer+"feed_forward.w3.weight", 16, 8),
 	}
-	if err := os.WriteFile(filepath.Join(dir, "tekken.json"), []byte(`{}`), 0o644); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name       string
+		config     string
+		weights    []*st.TensorData
+		missing    string
+		wantVision bool
+		wantErr    string
+	}{
+		{name: "text export", config: vision},
+		{name: "complete", config: vision, weights: weights, wantVision: true},
+		{name: "no config", weights: weights, wantErr: "vision_encoder"},
+		{name: "invalid config", config: `{"patch_size":14}`, weights: weights, wantErr: "vision dimensions"},
+		{name: "patch only", config: vision, weights: weights[:1], wantErr: "vision_encoder.ln_pre.weight"},
+		{name: "no patch", config: vision, weights: weights[1:], wantErr: "vision_encoder.patch_conv.weight"},
+		{name: "wrong patch shape", config: strings.Replace(vision, `"patch_size":14`, `"patch_size":7`, 1), weights: weights, wantErr: "patch_conv.weight has shape"},
+		{name: "missing adapter", config: vision, weights: weights, missing: "vision_language_adapter.w_out.weight"},
+		{name: "missing merger", config: vision, weights: weights, missing: "patch_merger.merging_layer.weight"},
+		{name: "partial encoder", config: vision, weights: weights, missing: layer + "attention.wq.weight"},
+		{name: "missing second layer", config: strings.Replace(vision, `"num_hidden_layers":1`, `"num_hidden_layers":2`, 1), weights: weights, wantErr: "vision_encoder.transformer.layers.1."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			params := text
+			if tc.config != "" {
+				params = strings.TrimSuffix(text, "}") + `,"vision_encoder":` + tc.config + "}"
+			}
+			if err := os.WriteFile(filepath.Join(dir, "params.json"), []byte(params), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "tekken.json"), []byte(`{}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			tensors := []*st.TensorData{nemoBF16("norm.weight", 8)}
+			for _, w := range tc.weights {
+				if w.Name != tc.missing {
+					tensors = append(tensors, w)
+				}
+			}
+			createTestSafetensors(t, filepath.Join(dir, "consolidated.safetensors"), tensors)
+			var manifest *ManifestInfo
+			write := func(_ context.Context, _ string, info ManifestInfo) error {
+				manifest = &info
+				return nil
+			}
+			store := newCaptureStore()
+			err := Create(t.Context(), "nemo", dir, testPipelineOptions(), store, write, func(string) {})
+			if wantErr := cmp.Or(tc.wantErr, tc.missing); wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), wantErr) || manifest != nil {
+					t.Fatalf("error = %v, wrote manifest = %v, want failure naming %q before manifest", err, manifest != nil, wantErr)
+				}
+				return
+			}
+			if err != nil || manifest == nil {
+				t.Fatalf("error = %v, want manifest", err)
+			}
+			if caps := manifest.ModelConfig.Capabilities; slices.Contains(caps, "vision") != tc.wantVision {
+				t.Errorf("capabilities = %v, want vision = %v", caps, tc.wantVision)
+			}
+			for _, w := range tc.weights {
+				if _, ok := store.blobs[w.Name]; !ok {
+					t.Errorf("import omitted %s", w.Name)
+				}
+			}
+		})
 	}
-	createTestSafetensors(t, filepath.Join(dir, "consolidated.safetensors"), []*st.TensorData{
-		st.NewTensorDataFromBytes("norm.weight", "BF16", []int32{8}, make([]byte, 16)),
-	})
-	checkVision := func(want bool) {
-		t.Helper()
-		var manifest ManifestInfo
-		write := func(_ context.Context, _ string, info ManifestInfo) error {
-			manifest = info
-			return nil
-		}
-		if err := Create(t.Context(), "nemo", dir, testPipelineOptions(), newCaptureStore(), write, func(string) {}); err != nil {
-			t.Fatal(err)
-		}
-		if caps := manifest.ModelConfig.Capabilities; slices.Contains(caps, "vision") != want {
-			t.Errorf("capabilities = %v, want vision = %v", caps, want)
-		}
-	}
-	checkVision(false)
-	createTestSafetensors(t, filepath.Join(dir, "consolidated-vision.safetensors"), []*st.TensorData{
-		st.NewTensorDataFromBytes("vision_encoder.patch_conv.weight", "BF16", []int32{8, 3, 14, 14}, make([]byte, 2*8*3*14*14)),
-	})
-	checkVision(true)
 }
 
 func TestNemoChonkImportPlan(t *testing.T) {
@@ -141,7 +202,7 @@ func TestNemoChonkImportPlan(t *testing.T) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	want := []string{"layers.1.ffn.ffn.w1.weight", "layers.2.experts.w1.weight", "layers.2.experts.w2.weight", "mtp_layers.0.experts.w1.weight", "mtp_layers.0.experts.w2.weight", "mtp_norm.weight", "vision_encoder.ln_pre.weight"}
+	want := []string{"layers.1.ffn.ffn.w1.weight", "layers.2.experts.w1.weight", "layers.2.experts.w2.weight", "mtp_layers.0.experts.w1.weight", "mtp_layers.0.experts.w2.weight", "mtp_norm.weight"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("blobs = %v, want %v", names, want)
 	}

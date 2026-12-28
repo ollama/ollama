@@ -108,7 +108,7 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		if cfg.Vision == nil {
 			return fmt.Errorf("nemochonk: vision tensors without a vision_encoder config")
 		}
-		if err := cfg.Vision.validate(cfg.VocabSize); err != nil {
+		if err := cfg.Vision.Validate(cfg.VocabSize); err != nil {
 			return err
 		}
 		m.Vision = l.vision(cfg.Vision)

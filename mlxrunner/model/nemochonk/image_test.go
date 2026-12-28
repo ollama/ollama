@@ -47,24 +47,6 @@ func TestResizeArea(t *testing.T) {
 	}
 }
 
-func TestImageSize(t *testing.T) {
-	for _, c := range []struct {
-		width, height int
-		want          imageGrid
-	}{
-		{1, 1, imageGrid{1, 1}},
-		{28, 29, imageGrid{2, 1}},
-		{640, 427, imageGrid{16, 23}},
-		{1540, 1540, imageGrid{55, 55}},
-		{3000, 2000, imageGrid{37, 55}},
-		{4000, 1, imageGrid{1, 55}},
-	} {
-		if got := testVisionConfig().imageSize(c.width, c.height); got != c.want {
-			t.Errorf("%dx%d: grid %v, want %v", c.width, c.height, got, c.want)
-		}
-	}
-}
-
 func TestPrepareMedia(t *testing.T) {
 	var data bytes.Buffer
 	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 56, 40))); err != nil {
