@@ -16,6 +16,19 @@ import (
 	"github.com/ollama/ollama/auth"
 )
 
+// The standalone web_search tool result is sent to the model whole, unlike
+// the browser tools, which page through full text a view at a time. Bound
+// what one search can add to the next request: the search API occasionally
+// returns a full page (over 1 MB) as a single result's content, which by
+// itself can exceed a local model's context window and fail the follow-up
+// request. 4000 runes per result keeps the default five results to roughly
+// 5000 tokens while leaving ordinary snippets untouched.
+const (
+	maxWebSearchResults       = 10
+	maxWebSearchContentRunes  = 4000
+	webSearchTruncationMarker = "\n\n[content truncated; use web_fetch to read the full page]"
+)
+
 type WebSearch struct{}
 
 type SearchRequest struct {
@@ -81,18 +94,46 @@ func (w *WebSearch) Execute(ctx context.Context, args map[string]any) (any, stri
 
 	maxResults := 5
 	if v, ok := args["max_results"].(float64); ok && int(v) > 0 {
-		maxResults = int(v)
+		maxResults = min(int(v), maxWebSearchResults)
 	}
 
 	result, err := performWebSearch(ctx, queryStr, maxResults)
 	if err != nil {
 		return nil, "", err
 	}
+	// Cap here rather than in performWebSearch: the browser tools share
+	// that call and page through the full text themselves.
+	truncateSearchResults(result)
 	for _, result := range result.Results {
 		addAllowedDirectURL(ctx, result.URL)
 	}
 
 	return result, "", nil
+}
+
+// truncateSearchResults bounds each result's content so a single oversized
+// result cannot push the follow-up request past the model's context limit.
+func truncateSearchResults(result *SearchResponse) {
+	if result == nil {
+		return
+	}
+	if len(result.Results) > maxWebSearchResults {
+		result.Results = result.Results[:maxWebSearchResults]
+	}
+	for i := range result.Results {
+		result.Results[i].Content = truncateRunes(result.Results[i].Content, maxWebSearchContentRunes)
+	}
+}
+
+// truncateRunes shortens s to at most limit runes, marking the cut so the
+// model knows the content is incomplete. Slicing by rune keeps multibyte
+// characters whole.
+func truncateRunes(s string, limit int) string {
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit]) + webSearchTruncationMarker
 }
 
 func performWebSearch(ctx context.Context, query string, maxResults int) (*SearchResponse, error) {
