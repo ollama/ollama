@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -39,6 +41,8 @@ type approvalPrompt struct {
 	approvalMsg
 	choices                         []approvalChoice
 	cursor, offset, page, maxOffset int
+
+	shown atomic.Int64 // when the person could first see it
 
 	detail []string // for a width and a theme: comparing a long file takes a while
 	width  int
@@ -226,6 +230,12 @@ func (p *approvalPrompt) lines(width, height int) []string {
 		pairs = append([]string{"pgup/pgdn", fmt.Sprintf("%d of %d lines", p.offset+p.page, len(detail))}, pairs...)
 	}
 	return append(hang(append(body, "")), keys(width, pairs...))
+}
+
+// seen reports whether it was on screen long enough for a key to be meant for it.
+func (p *approvalPrompt) seen() bool {
+	at := p.shown.Load()
+	return at != 0 && time.Since(time.Unix(0, at)) >= answerAfter
 }
 
 type TerminalTrustPrompter struct{}

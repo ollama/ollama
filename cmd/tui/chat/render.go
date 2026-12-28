@@ -6,27 +6,46 @@ import (
 )
 
 type layout struct {
-	width, height int
+	width, height int // to draw in, which has a minimum
+	columns, rows int // of the window itself, to count what's on screen
 }
 
 // Reserve the last column to avoid terminal auto-wrap at the right edge.
 func newLayout(width, height int) layout {
-	return layout{width: max(12, width-1), height: max(5, height)}
+	return layout{width: max(12, width-1), height: max(5, height), columns: width, rows: height}
 }
 
 func (l layout) contentRows(boxHeight int) int { return max(0, l.height-boxHeight-1) }
 
-func (m *chatModel) View() string {
-	view := m.view()
-	if !m.transcript.reading() && m.transcript.history == nil {
-		view = "\n" + view // One blank row between the conversation and what's live.
-		m.transcript.drawn(view)
+// frame is what's live on the screen now. It first moves what's finished above it.
+func (m *chatModel) frame() []string {
+	t := &m.transcript
+	t.commit(m.state.WordWrap)
+	t.print()
+	t.reflow(m.state)
+	rows := strings.Split(m.view(), "\n")
+	if t.elsewhere() {
+		return rows
 	}
-	return inlineStart + view
+	above := []string{""} // Between the conversation and what's live.
+	if m.overlay.picker == nil && m.overlay.approval == nil {
+		above = t.live.above()
+	}
+	above = above[clamp(len(above)+len(rows)-t.size.rows, 0, len(above)):] // It can be more than there's room for.
+	rows = append(above, rows...)
+	if t.live.tall > 0 {
+		t.live.tall += len(above)
+	}
+	if over := len(rows) - t.size.rows; over > 0 { // The slash menu can be too much for a small window.
+		rows, t.live.tall = rows[over:], 0
+	}
+	t.drawn(len(rows))
+	return rows
 }
 
 func (m *chatModel) view() string {
 	l := m.layout
+	m.transcript.live.tall = 0
 	if picker := m.overlay.picker; picker != nil {
 		list := picker.RenderCompactContent(max(2, min(9, l.height-6)))
 		return list + "\n\n" + keys(l.width, "enter", "to choose", "esc", "to close")
@@ -45,7 +64,7 @@ func (m *chatModel) view() string {
 	var lines []string
 	switch {
 	case approving:
-		lines := hang(groupRows(m.transcript.live.explored, l.width-gutter, m.transcript.show, true))
+		lines := hang(rowTexts(groupRows(m.transcript.live.explored, l.width-gutter, m.transcript.show, true)))
 		card := m.overlay.approval.lines(l.width, l.height-1)
 		if room := l.height - len(card) - 2; len(lines) > 0 && room > 0 {
 			card = append(append(lines[max(0, len(lines)-room):], ""), card...)
@@ -61,6 +80,7 @@ func (m *chatModel) view() string {
 		} else if len(lines) > 0 && len(lines) < page && lines[len(lines)-1] != "" {
 			lines = append(lines, "")
 		}
+		lines = append(lines, m.transcript.hold(len(lines), page)...)
 		lines = append(lines, controls...)
 	}
 	lines = lines[max(0, len(lines)-available):]

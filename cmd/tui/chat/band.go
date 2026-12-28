@@ -13,9 +13,23 @@ import (
 // Everything else lines up with the words on it.
 const gutter = 2
 
-// bandEnd closes a band. Bubble Tea clears the rest of every row after it, which
-// would cut the band short, so inlineOutput takes that out.
+// bandEnd closes a band. The screen doesn't clear the rest of a row that ends with
+// it, or the band would be cut short.
 const bandEnd = "\x1b[0;0m"
+
+func isBand(row string) bool { return strings.HasSuffix(row, bandEnd) }
+
+// solid turns the empty rest of a band into spaces. Ghostty wraps its color like text, so
+// this way it's known how much there is.
+func solid(rows []string, width int) []string {
+	rows = slices.Clone(rows)
+	for i, row := range rows {
+		if isBand(row) {
+			rows[i] = strings.Replace(row, ansi.EraseLineRight, strings.Repeat(" ", max(0, width-ansi.StringWidth(row))), 1)
+		}
+	}
+	return rows
+}
 
 // banded puts whole rows on the band. A terminal without grays gets a caret
 // instead.
@@ -57,6 +71,27 @@ func onColor(bg lipgloss.TerminalColor, row string) string {
 	return open + strings.ReplaceAll(row, reset, reset+open)
 }
 
-func prompted(text string, width int) string {
-	return strings.Join(messageBand(wrapChatText(text, width-gutter), width), "\n")
+// userBlock is a message on its band. A part of one has no top.
+func userBlock(text string) block {
+	return block{edge: true, lay: func(width, from int) []rowAt {
+		if from > 0 && (text[from] == ' ' || text[from] == '\n') { // as at the end of any row
+			from++
+		}
+		rows := wrapRows(text[from:], width-gutter)
+		band := messageBand(rowTexts(rows), width)
+		if len(band) > len(rows) { // It has a row above and one below.
+			rows = slices.Concat(rows[:1], rows, rows[len(rows)-1:])
+		}
+		for i := range rows {
+			rows[i] = rowAt{text: band[i], end: rows[i].end + from}
+		}
+		switch {
+		case from == 0:
+		case hasGrays():
+			return rows[1:]
+		default:
+			rows[0].text = hang([]string{strings.TrimPrefix(rows[0].text, "> ")})[0]
+		}
+		return rows
+	}}
 }

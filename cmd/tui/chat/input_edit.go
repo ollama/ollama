@@ -572,7 +572,7 @@ func inputRows(input []rune, width int) (rows []inputRow) {
 		if width <= 0 || len(line) <= width && !strings.ContainsRune(line, '\t') {
 			rows = append(rows, inputRow{at, end})
 		} else {
-			wrapRanges(appendMarkdownRunes(nil, line, 0), width, false, func(start, end int) {
+			wrapRanges(appendMarkdownRunes(nil, line, 0), width, false, func(start, end, _ int) {
 				rows = append(rows, inputRow{at + start, at + end})
 			})
 		}

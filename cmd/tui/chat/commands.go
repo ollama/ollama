@@ -103,13 +103,9 @@ type DisplayChange struct {
 }
 
 func (d DisplayChange) apply(m *chatModel) tea.Cmd {
-	before := m.state.Preferences
+	m.transcript.show.thinking, m.transcript.stale = !d.HideThinking, m.state.HideThinking != d.HideThinking
 	m.state.Preferences = d.Preferences
 	m.confirm(d.Notice)
-	m.transcript.show.thinking, m.transcript.stale = !d.HideThinking, before.HideThinking != d.HideThinking
-	if before.WordWrap != d.WordWrap || before.HideThinking != d.HideThinking {
-		return tea.Sequence(m.transcript.print(), m.transcript.reflow(m.state, m.layout))
-	}
 	return nil
 }
 
@@ -152,7 +148,8 @@ func (ReviewerSelected) apply(m *chatModel) tea.Cmd {
 	if mode == agent.ApprovalModeAuto {
 		text += " · reviewer " + m.state.Reviewer
 	}
-	return m.transcript.commandText(text, m.layout)
+	m.transcript.commandText(text)
+	return nil
 }
 
 type NextEffort string
@@ -188,7 +185,8 @@ func (m *chatModel) dispatch(in Input, fromComposer bool) tea.Cmd {
 		in.Command = m.state.Commands.Resolve(in.Text)
 	}
 	if m.back.on && fromComposer && !toModel(in.Command) {
-		return tea.Sequence(m.leaveBack(), m.dispatch(in, true))
+		m.leaveBack()
+		return m.dispatch(in, true)
 	}
 	if name, _ := SplitCommand(in.Text); in.Command == nil && mistyped(name) {
 		m.notice = "No command " + name
@@ -228,7 +226,8 @@ func (m *chatModel) begin(in Input, d draft) tea.Cmd {
 		return m.start(in)
 	}
 	if !toModel(in.Command) {
-		return tea.Sequence(m.transcript.user(strings.TrimSpace(string(d.input)), m.layout), m.start(in))
+		m.transcript.user(strings.TrimSpace(string(d.input)))
+		return m.start(in)
 	}
 	m.sentID++
 	in.ID = m.sentID
@@ -239,7 +238,8 @@ func (m *chatModel) begin(in Input, d draft) tea.Cmd {
 		m.back = goingBack{}
 		return start
 	}
-	return tea.Sequence(m.send(d), m.start(in))
+	m.send(d)
+	return m.start(in)
 }
 
 var commandName = regexp.MustCompile(`^/[a-z][a-z_-]*$`)
@@ -271,28 +271,25 @@ func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cm
 	}
 	result := local.Run(snapshot)
 	m.notice = ""
-	var echo, print, action tea.Cmd
 	// Above an answer that fills the screen, nobody would see it.
-	if m.turn != nil && result.Text != "" && m.transcript.viewRows+strings.Count(result.Text, "\n")+1 >= m.layout.height {
+	if m.turn != nil && result.Text != "" && m.transcript.rows+strings.Count(result.Text, "\n")+1 >= m.layout.height {
 		output := tui.TerminalText(result.Text)
 		return m.openPage(tui.TerminalText(text), "Command output", func(width int) []string {
 			return strings.Split(ansi.Wrap(output, width, ""), "\n")
 		})
 	}
 	if result.Text != "" {
+		m.transcript.commit(m.state.WordWrap) // What's written of the answer comes first.
 		if fromComposer {
 			if m.state.History {
 				m.composer.remember(text)
 			}
-			echo = m.transcript.user(text, m.layout)
+			m.transcript.user(text)
 		}
-		print = m.transcript.commandText(result.Text, m.layout)
+		m.transcript.commandText(result.Text)
 	}
 	if result.Action != nil {
-		action = result.Action.apply(m)
+		return result.Action.apply(m)
 	}
-	if echo == nil && print == nil {
-		return action
-	}
-	return tea.Sequence(echo, print, action)
+	return nil
 }

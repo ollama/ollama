@@ -13,10 +13,11 @@ type Compaction struct {
 }
 
 func (c Compaction) apply(m *chatModel) tea.Cmd {
-	return m.transcript.compacted(m.layout, c, "Manual · /compact")
+	m.transcript.compacted(c, "Manual · /compact")
+	return nil
 }
 
-func (t *transcript) compacted(l layout, c Compaction, detail string) tea.Cmd {
+func (t *transcript) compacted(c Compaction, detail string) {
 	stats := c.Stats
 	if stats.AfterTokens > 0 {
 		t.tokens, t.estimated = stats.AfterTokens, true
@@ -37,7 +38,7 @@ func (t *transcript) compacted(l layout, c Compaction, detail string) tea.Cmd {
 	entry := newChatEntry(chatEntry{
 		role: "compaction_summary", content: agent.CompactionSummaryText(c.Summary), label: label, detail: detail,
 	})
-	return t.add(block{step: &entry})
+	t.add(block{step: &entry})
 }
 
 func tokenEstimate(tokens int) string {

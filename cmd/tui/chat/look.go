@@ -48,7 +48,7 @@ func shortPath(path string) string {
 // A table shows whole rows, so its columns don't move at every word.
 func closeMarks(text string) string {
 	last := text[strings.LastIndexByte(text, '\n')+1:]
-	if last != "" && strings.Trim(last, "`") == "" { // A fence, once it's whole.
+	if words := strings.TrimSpace(last); words != "" && strings.Trim(words, "`") == "" { // A fence, once it's whole.
 		return strings.TrimSuffix(text[:len(text)-len(last)], "\n")
 	}
 	if strings.Count(text, "```")%2 == 1 || strings.HasPrefix(strings.TrimSpace(last), "``") {
@@ -76,9 +76,14 @@ func closeMarks(text string) string {
 }
 
 // renderAnswer wraps prose at words, across the whole terminal.
-func renderAnswer(text string, width int, scrollback bool, live *liveCode) string {
-	r := markdownRenderer{width: max(12, width-1), scrollback: scrollback, live: live}
+func renderAnswer(text string, width int, scrollback bool) string {
+	r := answerRenderer(width)
+	r.scrollback = scrollback
 	return r.render(text)
+}
+
+func answerRenderer(width int) markdownRenderer {
+	return markdownRenderer{width: max(12, width-1), scrollback: true}
 }
 
 func hang(rows []string) []string {
@@ -511,7 +516,7 @@ func (m *chatModel) wait() {
 // header opens a conversation with where Ollama will be working.
 func (m *chatModel) header() block {
 	dir := tui.TerminalText(shortPath(m.state.Dir))
-	return block{joins: true, make: func(width int) string {
+	text := func(width int) string {
 		name := bold.Render("Ollama")
 		at := func(room int) string { // The end of a path says the most.
 			if over := lipgloss.Width(dir) - room; over > 0 {
@@ -523,6 +528,11 @@ func (m *chatModel) header() block {
 			return besideCarrot([...]string{name, gray.Render(version.Version), at(beside)})
 		}
 		return name + "  " + at(width-8)
+	}
+	return block{gap: noRow, lay: func(width, from int) []rowAt {
+		rows := fixedRows(strings.Split(text(width), "\n"))
+		rows[len(rows)-1].end = len(carrot) // A narrow window has it all in one row.
+		return between(rows, from, len(carrot))
 	}}
 }
 
@@ -583,5 +593,8 @@ func (m *chatModel) footer(width int) string {
 		}
 	}
 	line := strings.TrimPrefix(strings.Join(right, ""), gap)
+	if lipgloss.Width(line) == 0 {
+		return left // Terminals disagree on whether spaces at the end wrap.
+	}
 	return left + bottom(line, width-lipgloss.Width(left))
 }

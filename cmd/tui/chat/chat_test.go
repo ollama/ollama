@@ -34,7 +34,7 @@ func work(cmd tea.Cmd) tea.Msg {
 func (m *chatModel) askNow(msg approvalMsg) {
 	m.typed = time.Time{}
 	m.Update(msg)
-	m.overlay.asked = time.Time{}
+	m.overlay.approval.shown.Store(1)
 }
 
 func TestLateAllocationAfterAnotherTurn(t *testing.T) {
@@ -68,7 +68,8 @@ func TestApprovalStopsOrDeniesWithoutRunning(t *testing.T) {
 		msg := approvalMsg{answer: make(chan agent.Approval, 1)}
 		msg.req.AddToolCall("1", "bash", "", map[string]any{"command": "echo \x1b[2J text"})
 		m := chatModel{overlay: overlay{approval: newApprovalPrompt(msg)}, turn: &turn{ctx: ctx, parent: t.Context(), cancel: cancel}, layout: newLayout(65, 15)}
-		if text := stripChatANSI(m.View()); strings.Contains(text, "\x1b") || !strings.Contains(text, "Run this command?") {
+		m.overlay.approval.shown.Store(1)
+		if text := stripChatANSI(m.shows()); strings.Contains(text, "\x1b") || !strings.Contains(text, "Run this command?") {
 			t.Fatalf("approval = %q", text)
 		}
 		if key == "esc" {
@@ -128,7 +129,7 @@ func TestApprovalSelector(t *testing.T) {
 			for _, k := range tc.keys {
 				m.key(tea.KeyMsg{Type: k})
 			}
-			view := stripChatANSI(m.View())
+			view := stripChatANSI(m.shows())
 			if !strings.Contains(view, tc.want) || !strings.Contains(view, "go test") || string(m.composer.input) != "draft" || len(msg.answer) != 0 {
 				t.Fatalf("unexpected prompt:\n%s", view)
 			}
@@ -175,7 +176,7 @@ func TestComposerCursorOnIndentedWrappedLine(t *testing.T) {
 	m := chatModel{ctx: t.Context(), layout: newLayout(80, 24)}
 	text := "    " + strings.Repeat("a", 151)
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text), Paste: true})
-	m.View() // Establish the editor width.
+	m.shows() // Establish the editor width.
 	m.key(tea.KeyMsg{Type: tea.KeyUp})
 	if got, want := m.composer.inputCursor, len(text)-m.composer.width; got != want {
 		t.Fatalf("up moved to %d, want %d", got, want)
@@ -263,7 +264,7 @@ func TestComposerTerminalKeys(t *testing.T) {
 func TestPickerShowsOneSetOfShortcuts(t *testing.T) {
 	picker := tui.NewModelSelectorModel("Select a model", []tui.SelectItem{{Name: "writer:cloud"}}, "", "")
 	m := chatModel{layout: newLayout(80, 24), overlay: overlay{picker: &picker}}
-	if got := strings.Count(m.View(), "to close"); got != 1 {
+	if got := strings.Count(m.shows(), "to close"); got != 1 {
 		t.Errorf("picker repeated the shortcut guide %d times", got)
 	}
 }
@@ -292,7 +293,7 @@ func TestRunningComposerPreservesDraft(t *testing.T) {
 		{Payload: &agent.CompactionStarted{}},
 	} {
 		m.Update(event)
-		if view := stripChatANSI(m.View()); !strings.Contains(view, "my next promp[") {
+		if view := stripChatANSI(m.shows()); !strings.Contains(view, "my next promp[") {
 			t.Fatalf("%s lost the draft:\n%s", event.Type(), view)
 		}
 	}
@@ -316,21 +317,21 @@ func TestThinkingSettingsDuringTurn(t *testing.T) {
 		m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	}
 	submit("/think")
-	if view := stripChatANSI(m.View()); !strings.Contains(view, "Show thinking · off") || !strings.Contains(view, "Model effort · high") {
+	if view := stripChatANSI(m.shows()); !strings.Contains(view, "Show thinking · off") || !strings.Contains(view, "Model effort · high") {
 		t.Fatalf("thinking settings = %s", view)
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if !strings.Contains(m.View(), "already buffered") || m.state.HideThinking {
+	if !strings.Contains(m.shows(), "already buffered") || m.state.HideThinking {
 		t.Fatal("picker did not update the current frame")
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
 	submit("/think show")
-	if !strings.Contains(m.View(), "already buffered") {
+	if !strings.Contains(m.shows(), "already buffered") {
 		t.Fatal("explicit show did not display the buffered reasoning")
 	}
 	submit("/think hide")
 	submit("/think high")
-	if strings.Contains(m.View(), "already buffered") || m.turn != worker || m.pendingEffort != "high" {
+	if strings.Contains(m.shows(), "already buffered") || m.turn != worker || m.pendingEffort != "high" {
 		t.Fatal("setting effort disturbed the display or current worker")
 	}
 	submit("/think")
@@ -370,7 +371,7 @@ func TestRunningSlashCompletionKeepsTheTurnAndDraft(t *testing.T) {
 	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: "Still streaming"}})
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
 	m.key(tea.KeyMsg{Type: tea.KeyDown})
-	if view := stripChatANSI(m.View()); !strings.Contains(view, "▸ /clear") || !strings.Contains(view, "Still streaming") {
+	if view := stripChatANSI(m.shows()); !strings.Contains(view, "▸ /clear") || !strings.Contains(view, "Still streaming") {
 		t.Fatalf("missing completion or active reply:\n%s", view)
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyEnter})
@@ -392,7 +393,7 @@ func TestStreamingMarkdownAndComposerFitAfterResize(t *testing.T) {
 	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: " main\n```\n\n**Live tail**"}})
 	for _, size := range []tea.WindowSizeMsg{{Width: 88, Height: 24}, {Width: 32, Height: 9}} {
 		m.Update(size)
-		view := stripChatANSI(m.View())
+		view := stripChatANSI(m.shows())
 		if !strings.Contains(view, "Live tail") || !strings.Contains(view, "> ") {
 			t.Fatalf("missing live output or composer:\n%s", view)
 		}
@@ -444,7 +445,7 @@ func TestFastStreamRetainsTextThroughToolBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
-	if !strings.Contains(m.View(), "file text") || m.transcript.lastAnswer != strings.Repeat("ab", 4096) || m.turn != nil {
+	if !strings.Contains(m.shows(), "file text") || m.transcript.lastAnswer != strings.Repeat("ab", 4096) || m.turn != nil {
 		t.Fatalf("%d response bytes, running %v", len(m.transcript.lastAnswer), m.turn != nil)
 	}
 }
@@ -558,14 +559,14 @@ func TestHiddenThinkingStaysPrivateWhenExpanded(t *testing.T) {
 	if m.transcript.lastAnswer != "previous answer" || len(m.transcript.blocks) != 1 {
 		t.Fatal("loaded transcript was not restored")
 	}
-	m.transcript.event(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "private"}}, m.state, m.layout)
+	m.transcript.event(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "private"}}, m.state)
 	m.Update(doneMsg{reply: Reply{State: state.SessionState, Result: Result{Action: Preview{Request: api.ChatRequest{Messages: msgs}}}}})
 	if strings.Contains(strings.Join(m.transcript.page.lines(80), "\n"), "private") || msgs[0].Thinking != "private" {
 		t.Fatal("request display exposed thinking or mutated the model's messages")
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
-	if strings.Contains(m.View(), "private") {
+	if strings.Contains(m.shows(), "private") {
 		t.Fatal("expanded transcript exposed thinking")
 	}
 }
@@ -573,7 +574,7 @@ func TestHiddenThinkingStaysPrivateWhenExpanded(t *testing.T) {
 func TestToolAndPreviewEscapeControlSequences(t *testing.T) {
 	const payload = "abc\x1b[2J\a"
 	m := chatModel{layout: newLayout(80, 15)}
-	m.transcript.event(agent.Event{Payload: &agent.ToolFinished{ToolName: payload, Args: map[string]any{payload: payload}, Content: payload}}, m.state, m.layout)
+	m.transcript.event(agent.Event{Payload: &agent.ToolFinished{ToolName: payload, Args: map[string]any{payload: payload}, Content: payload}}, m.state)
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
 	loaded := chatModel{layout: newLayout(80, 15), state: State{Preferences: Preferences{WordWrap: true}}}
 	loaded.loadTranscript([]api.Message{{Role: "user", Content: payload}, {Role: "assistant", Content: payload}, {Role: "tool", ToolName: payload, Content: payload}})
@@ -766,8 +767,8 @@ func TestModelPickerRefreshKeepsFocus(t *testing.T) {
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("local")})
 	m.key(tea.KeyMsg{Type: tea.KeyDown})
 	m.Update(refresh())
-	if item, ok := m.overlay.picker.SelectedItem(); !ok || item.Name != "local-b" || m.overlay.picker.Filter() != "local" || !strings.Contains(m.View(), "local-c") {
-		t.Fatalf("refresh moved selection or reset the filter: %s", m.View())
+	if item, ok := m.overlay.picker.SelectedItem(); !ok || item.Name != "local-b" || m.overlay.picker.Filter() != "local" || !strings.Contains(m.shows(), "local-c") {
+		t.Fatalf("refresh moved selection or reset the filter: %s", m.shows())
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
 	late := picker.apply(&m)
@@ -775,7 +776,7 @@ func TestModelPickerRefreshKeepsFocus(t *testing.T) {
 	Picker{Command: "/think", Title: "Thinking mode", Items: []tui.SelectItem{{Name: "auto"}}}.apply(&m)
 	m.Update(late())
 	if item, ok := m.overlay.picker.SelectedItem(); !ok || item.Name != "auto" {
-		t.Fatalf("late model refresh replaced thinking options: %s", m.View())
+		t.Fatalf("late model refresh replaced thinking options: %s", m.shows())
 	}
 }
 
@@ -942,24 +943,59 @@ func TestFirstScreen(t *testing.T) {
 	const hint = "Send a message (/? for help)"
 	m := chatModel{ctx: t.Context(), layout: newLayout(60, 20), state: State{SessionState: SessionState{Dir: "/a/long/way/down/to/the/project"}}}
 	m.loadTranscript(nil, m.header())
-	if got := m.shown(); got != "  Ollama  /a/long/way/down/to/the/project" || !strings.Contains(stripChatANSI(m.View()), hint) {
-		t.Fatalf("header = %q\n%s", got, stripChatANSI(m.View()))
+	if got := m.shown(); got != "  Ollama  /a/long/way/down/to/the/project" || !strings.Contains(stripChatANSI(m.shows()), hint) {
+		t.Fatalf("header = %q\n%s", got, stripChatANSI(m.shows()))
 	}
 	m.layout = newLayout(30, 20)
 	if got := m.shown(); ansi.StringWidth(got) > 30 || !strings.HasSuffix(got, "/project") {
 		t.Fatalf("narrow header = %q", got)
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("hi")})
-	if strings.Contains(stripChatANSI(m.View()), "Send") {
+	if strings.Contains(stripChatANSI(m.shows()), "Send") {
 		t.Fatal("the hint stayed under what was typed")
 	}
 	m.composer.reset()
 	m.sent = []sent{{}}
-	if strings.Contains(stripChatANSI(m.View()), "Send") {
+	if strings.Contains(stripChatANSI(m.shows()), "Send") {
 		t.Fatal("the hint came back during a conversation")
 	}
 	Clear{}.apply(&m)
-	if !strings.Contains(m.shown(), "Ollama") || !strings.Contains(stripChatANSI(m.View()), "Send a message") {
+	if !strings.Contains(m.shown(), "Ollama") || !strings.Contains(stripChatANSI(m.shows()), "Send a message") {
 		t.Fatal("a cleared conversation should start like a new one")
+	}
+}
+
+// A question can wait behind a terminal that's slow to take what we write. A key
+// must not answer it before the person could see it.
+func TestApprovalWaitsUntilItIsOnScreen(t *testing.T) {
+	out := &slowTerminal{open: make(chan struct{})}
+	m := &chatModel{ctx: t.Context(), layout: newLayout(80, 24), turn: testTurn(t)}
+	m.screen = newScreen(out, 80, 24, func() {})
+	m.screen.open, m.measure = true, func() tea.Msg { return nil }
+	answer := make(chan agent.Approval, 1)
+	enter := func() bool {
+		m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		return len(answer) > 0
+	}
+	m.Update(frameMsg{})
+	m.Update(approvalMsg{answer: answer})
+	if m.overlay.approval == nil {
+		t.Fatal("no question")
+	}
+	time.Sleep(answerAfter + 50*time.Millisecond)
+	if enter() {
+		t.Fatal("answered before a byte of it was written")
+	}
+	close(out.open)
+	m.screen.drain()
+	time.Sleep(2 * frameEvery)
+	m.Update(frameMsg{})
+	m.screen.drain()
+	if enter() {
+		t.Fatal("answered the moment it appeared")
+	}
+	time.Sleep(answerAfter + 50*time.Millisecond)
+	if !enter() {
+		t.Fatal("it can't be answered")
 	}
 }

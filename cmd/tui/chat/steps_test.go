@@ -67,7 +67,7 @@ func TestApprovalPagesPreserveCommandAndExtraArguments(t *testing.T) {
 	msg.req.AddToolCall("shell", "bash", "scope", map[string]any{"command": command, "timeout": 45, "other": "value"})
 	m.askNow(msg)
 	view := func() string {
-		text := stripChatANSI(m.View())
+		text := stripChatANSI(m.shows())
 		for _, row := range strings.Split(text, "\n") {
 			if lipgloss.Width(row) > m.layout.width {
 				t.Fatalf("clipped approval row %q", row)
@@ -160,7 +160,7 @@ func TestStepsStayListed(t *testing.T) {
 	}
 	read := newChatEntry(chatEntry{role: "tool", detail: "read", status: agent.ToolStatusDone, args: map[string]any{"path": "src/config.ts"}})
 	rows := func(live, open bool, steps ...chatEntry) string {
-		return stripChatANSI(strings.Join(groupRows(steps, 80, showing{output: open}, live), "\n"))
+		return stripChatANSI(strings.Join(rowTexts(groupRows(steps, 80, showing{output: open}, live)), "\n"))
 	}
 	many := []chatEntry{read, step("ls", agent.ToolStatusDone), step("make", agent.ToolStatusFailed)}
 	if got := rows(false, false, many[1]); got != "Ran ls" {
@@ -193,7 +193,7 @@ func TestWaitingIsAStep(t *testing.T) {
 	emit := func(p agent.EventPayload) { m.Update(agent.Event{Payload: p}) }
 	see := func(when, want string) {
 		t.Helper()
-		view, _, _ := strings.Cut(ansi.Strip(m.View()), ">") // above the prompt
+		view, _, _ := strings.Cut(ansi.Strip(m.shows()), ">") // above the prompt
 		var rows []string
 		for line := range strings.Lines(view) {
 			rows = append(rows, strings.TrimSpace(line))
@@ -208,13 +208,13 @@ func TestWaitingIsAStep(t *testing.T) {
 	}
 	m.transcript.waiting = true
 	see("at once", "")
-	before := strings.Count(m.View(), "\n")
+	before := strings.Count(m.shows(), "\n")
 	request := api.ChatRequest{Messages: []api.Message{{Role: "user", Content: strings.Repeat("a", 50000)}}}
 	m.Update(request)
 	see("once asked", "Reading 12K tokens.")
 	wait(time.Second)
 	see("after a second", "Reading 12K tokens...   1s")
-	if after := strings.Count(m.View(), "\n"); after != before {
+	if after := strings.Count(m.shows(), "\n"); after != before {
 		t.Fatalf("the prompt moved from row %d to %d", before, after)
 	}
 	emit(&agent.ThinkingDelta{Thinking: "Hm."})
@@ -240,7 +240,7 @@ func TestWaitingIsAStep(t *testing.T) {
 	see("a long read", "Ran go test ./a\nRan go test ./b\nRan go test ./c\nRan go test ./d\nRan go test ./e\nRan go test ./f\n\nReading 12K tokens...   2s")
 	m.transcript.size = m.layout
 	rows := func() int {
-		n := strings.Count(m.View(), "\n")
+		n := strings.Count(m.shows(), "\n")
 		for _, b := range m.transcript.blocks {
 			n += b.height(80)
 		}
@@ -260,7 +260,7 @@ func TestThinkingGoesUnderTheSteps(t *testing.T) {
 	m := chatModel{layout: newLayout(80, 30), turn: testTurn(t)}
 	m.Update(agent.Event{Payload: &agent.ToolFinished{ToolName: "bash", ToolStatus: agent.ToolStatusDone, Args: map[string]any{"command": "ls"}}})
 	m.Update(agent.Event{Payload: &agent.ThinkingDelta{Thinking: "Hm."}})
-	if view := ansi.Strip(m.View()); !strings.Contains(view, "  Ran ls\n\n  Hm.\n") {
+	if view := ansi.Strip(m.shows()); !strings.Contains(view, "  Ran ls\n\n  Hm.\n") {
 		t.Fatal(view)
 	}
 }

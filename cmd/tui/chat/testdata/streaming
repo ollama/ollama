@@ -250,6 +250,11 @@ class Model(BaseHTTPRequestHandler):
                 self.wfile.write(delta(content="Still working\n" * 30 + "Waiting for more data"))
                 stop.wait(20)
                 return
+            elif prompt == "List the items":
+                for n in range(150):  # Slow enough for the window to change while it's written.
+                    self.wfile.write(delta(content=f"- Item {n:03d} keeps its place in the list, whatever") + delta(content=" happens to the window\n"))
+                    self.wfile.flush()
+                    time.sleep(.01)
             elif prompt == "Count":
                 self.wfile.write(b"".join(delta(content=f"Counted {n:03d}\n") for n in range(400)))
             elif prompt == "Check the viewport":
@@ -1384,6 +1389,38 @@ def run(server, root, binary, screens, compaction_only):
         screen("68-narrow", "Send a message")
         send("Empty table")
         screen("68-headers", "Long header text", "Another long heading", "And a third", "Fourth", "Fifth", "End of results.")
+
+        # A window that changes in the middle of an answer loses and repeats nothing.
+        tm("new-window", "-c", str(project), shlex.join([*agent_run, "writer"]))
+        tm("resize-window", "-x", "100", "-y", "30")
+        screen("69-ready", "Send a message")
+        send("List the items")
+        screen("69-started", "Item 005")
+        for width, height in ((70, 30), (120, 24), (52, 34), (100, 30)):
+            tm("resize-window", "-x", str(width), "-y", str(height))
+            time.sleep(.3)
+        resized("69-resized", 100, "Item 149")
+        recorded(r"Item (\d{3})", [f"{n:03d}" for n in range(150)])
+
+        # Suspend, resume and an ending from outside all give the shell its terminal back.
+        tm("new-window", "-c", str(project), "env PS1='$ ' /bin/sh -i")
+        tm("resize-window", "-x", "100", "-y", "30")
+        send(shlex.join([*agent_run, "writer"]))
+        screen("70-ready", "Send a message")
+        assert tm("display-message", "-p", "#{pane_title}").strip() == "ollama - project"
+        tm("send-keys", "-l", "keep my draft")
+        screen("70-draft", "keep my draft█")
+        tm("send-keys", "C-z")
+        screen("70-suspended", "topped", editor=False, absent=("keep my draft",))
+        send("echo shell-$((40 + 2)); fg")
+        screen("70-resumed", "shell-42", "keep my draft█")
+        pid = tm("display-message", "-p", "#{pane_pid}").strip()
+        child = subprocess.run(["pgrep", "-P", pid], text=True, stdout=subprocess.PIPE, check=True).stdout.split()[0]
+        subprocess.run(["kill", child], check=True)
+        screen("70-killed", "erminated", editor=False, absent=("keep my draft",))
+        assert tm("display-message", "-p", "#{cursor_flag}").strip() == "1", "the cursor stayed hidden"
+        send("echo shell-$((50 + 1))")
+        screen("70-shell", "shell-51", editor=False)
     finally:
         finish_verify.set()
         cancel_verify.set()
