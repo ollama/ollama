@@ -1079,6 +1079,14 @@ func TestSchedFindRunnerToUnload(t *testing.T) {
 	r2.refCount = 1
 	resp = s.findRunnerToUnload()
 	require.Equal(t, r1, resp)
+
+	// With the same keep-alive, the one used longest ago goes first.
+	now := time.Now()
+	r1.refCount, r1.sessionDuration, r1.expiresAt, r1.modelPath = 0, 5, now.Add(time.Minute), "a"
+	r2.refCount, r2.sessionDuration, r2.expiresAt, r2.modelPath = 0, 5, now, "b"
+	require.Same(t, r2, s.findRunnerToUnload())
+	r2.expiresAt = now.Add(2 * time.Minute)
+	require.Same(t, r1, s.findRunnerToUnload())
 }
 
 func TestSchedNeedsReload(t *testing.T) {
