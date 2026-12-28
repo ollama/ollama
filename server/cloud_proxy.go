@@ -21,6 +21,7 @@ import (
 	"github.com/ollama/ollama/auth"
 	"github.com/ollama/ollama/envconfig"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/version"
 )
@@ -179,6 +180,7 @@ func proxyCloudRequest(c *gin.Context, body []byte, disabledOperation string) {
 }
 
 func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disabledOperation string) {
+	metrics.FromContext(c.Request.Context()).Discard()
 	if disabled, _ := internalcloud.Status(); disabled {
 		c.JSON(http.StatusForbidden, gin.H{"error": internalcloud.DisabledError(disabledOperation)})
 		return

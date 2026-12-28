@@ -378,10 +378,16 @@ func AsMap() map[string]EnvVar {
 	return ret
 }
 
+// Values returns the settings for logging, without proxy credentials.
 func Values() map[string]string {
 	vals := make(map[string]string)
 	for k, v := range AsMap() {
 		vals[k] = fmt.Sprintf("%v", v.Value)
+	}
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if s, ok := vals[k]; ok {
+			vals[k] = s[strings.LastIndex(s, "@")+1:]
+		}
 	}
 	return vals
 }

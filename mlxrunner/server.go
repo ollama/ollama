@@ -218,6 +218,9 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 
 		w.Header().Set("Content-Type", "application/jsonl")
 		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush() // tells the client that a slot took the request
+		}
 		enc := json.NewEncoder(w)
 		for {
 			select {

@@ -2,21 +2,21 @@ package tools
 
 import (
 	"bufio"
-	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/fileedit"
 	"github.com/pmezard/go-difflib/difflib"
+	"golang.org/x/text/cases"
 )
 
 const (
@@ -96,21 +96,48 @@ var sensitivePathNames = []string{
 
 var sensitiveDirNames = map[string]bool{".ssh": true, ".aws": true, ".gnupg": true, ".kube": true, ".docker": true}
 
+var (
+	protectedEditNames = []string{
+		"agents.md", "claude.md", "gemini.md", ".mcp.json", ".claude.json",
+		".gitconfig", ".gitmodules", ".envrc", ".ripgreprc", "*profile.ps1",
+		".bashrc", ".bash_profile", ".bash_login", ".bash_aliases", ".bash_logout",
+		".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout", ".profile",
+		".yarnrc", ".yarnrc.yml", ".pnp.cjs", ".pnp.loader.mjs", ".pnpmfile.cjs", "bunfig.toml", ".bunfig.toml",
+		".bazelrc", ".bazelversion", ".bazeliskrc", "gradle-wrapper.properties", "maven-wrapper.properties",
+		".pre-commit-config.yaml", "lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml",
+		".devcontainer.json", "pyrightconfig.json",
+	}
+	protectedEditDirs = map[string]bool{
+		".git": true, ".config/git": true, ".husky": true,
+		".agents": true, ".ollama": true, ".claude": true,
+		".vscode": true, ".idea": true, ".devcontainer": true,
+		".cargo": true, ".yarn": true, ".mvn": true,
+		"launchagents": true, "launchdaemons": true, "start menu": true, "autostart": true,
+	}
+)
+
 func sensitivePath(path string) bool {
-	parts := strings.FieldsFunc(strings.ToLower(path), func(r rune) bool { return r == '/' || r == '\\' })
+	return matchesPath(path, sensitivePathNames, sensitiveDirNames)
+}
+
+func protectedEdit(path string) bool {
+	// Claude Code keeps whole checkouts here, not settings.
+	path = strings.ReplaceAll(filepath.ToSlash(path), "/.claude/worktrees/", "/")
+	return matchesPath(path, protectedEditNames, protectedEditDirs)
+}
+
+func matchesPath(path string, names []string, dirs map[string]bool) bool {
+	parts := strings.FieldsFunc(cases.Fold().String(path), func(r rune) bool { return r == '/' || r == '\\' })
 	if len(parts) == 0 {
 		return false
 	}
-	for _, part := range parts[:len(parts)-1] {
-		if sensitiveDirNames[part] {
+	for i, part := range parts {
+		if dirs[part] || i > 0 && dirs[parts[i-1]+"/"+part] {
 			return true
 		}
 	}
 	base := parts[len(parts)-1]
-	if sensitiveDirNames[base] {
-		return true
-	}
-	for _, pattern := range sensitivePathNames {
+	for _, pattern := range names {
 		if ok, _ := filepath.Match(pattern, base); ok {
 			return true
 		}
@@ -223,7 +250,77 @@ func sniffImageKind(file *os.File) (string, error) {
 	return readImageKinds[http.DetectContentType(buf[:n])], nil
 }
 
-type Edit struct{}
+var windowsAlias = regexp.MustCompile(`[. ]$|~[0-9]`)
+
+type projectEdit struct{}
+
+func (projectEdit) RequiresApproval(map[string]any, string) bool { return true }
+
+func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
+	path, _ := args["path"].(string)
+	rel, err := cleanRelativePath(path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	root, err := openWorkingRoot(workingDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	full := filepath.Join(root.Name(), rel)
+	if holdsHome, err := ContainsHome(root.Name()); err != nil || holdsHome || sensitivePath(full) || protectedEdit(full) {
+		return false
+	}
+
+	var current string
+	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if windowsAlias.MatchString(part) {
+			return false
+		}
+		current = filepath.Join(current, part)
+		info, err := root.Lstat(current)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		if current == rel {
+			return info.Mode().IsRegular()
+		}
+		if !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// ContainsHome reports whether dir is the home folder or a folder above it.
+func ContainsHome(dir string) (bool, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return false, err
+	}
+	if home, err = canonicalPath(home); err != nil {
+		return false, err
+	}
+	for {
+		if parent, err := os.Stat(home); err == nil && os.SameFile(info, parent) {
+			return true, nil
+		}
+		next := filepath.Dir(home)
+		if next == home {
+			return false, nil
+		}
+		home = next
+	}
+}
+
+type Edit struct{ projectEdit }
 
 func (e *Edit) Name() string {
 	return "edit"
@@ -273,10 +370,6 @@ func (e *Edit) Schema() api.ToolFunction {
 	}
 }
 
-func (e *Edit) RequiresApproval(map[string]any, string) bool {
-	return true
-}
-
 func (e *Edit) ApprovalScopeIn(args map[string]any, workingDir string) string {
 	path, _ := args["path"].(string)
 	return fileApprovalScope(e.Name(), workingDir, path, false)
@@ -288,7 +381,7 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, err
 	}
 
-	edits, replaceAll, err := parseEditArgs(args)
+	plan, err := fileedit.Parse(args)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
@@ -322,172 +415,20 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	}
 	content := string(contentBytes)
 
-	var updated string
-	replacements := 0
-	if replaceAll {
-		matches := strings.Count(content, edits[0].OldText)
-		if matches == 0 {
-			return agent.ToolResult{}, fmt.Errorf("old_text was not found in %s", path)
-		}
-		updated = strings.ReplaceAll(content, edits[0].OldText, edits[0].NewText)
-		replacements = matches
-	} else {
-		// Match edits against the original content so their target ranges are unambiguous.
-		matched := make([]editMatch, 0, len(edits))
-		for i, edit := range edits {
-			offset := strings.Index(content, edit.OldText)
-			if offset < 0 {
-				return agent.ToolResult{}, editNotFoundError(path, i, len(edits))
-			}
-			// Count skips overlapping matches, e.g. "aba" in "ababa".
-			if strings.Contains(content[offset+1:], edit.OldText) {
-				return agent.ToolResult{}, editAmbiguousError(path, i, len(edits), strings.Count(content, edit.OldText))
-			}
-			matched = append(matched, editMatch{
-				editIndex: i,
-				offset:    offset,
-				length:    len(edit.OldText),
-				newText:   edit.NewText,
-			})
-			replacements++
-		}
-
-		slices.SortFunc(matched, func(a, b editMatch) int { return cmp.Compare(a.offset, b.offset) })
-		for i := 1; i < len(matched); i++ {
-			prev, cur := matched[i-1], matched[i]
-			if prev.offset+prev.length > cur.offset {
-				return agent.ToolResult{}, fmt.Errorf("edits[%d] and edits[%d] overlap in %s; merge them into one edit or target disjoint text", prev.editIndex, cur.editIndex, path)
-			}
-		}
-
-		// Apply from the end of the file backwards so earlier offsets stay valid.
-		updated = content
-		for i := len(matched) - 1; i >= 0; i-- {
-			m := matched[i]
-			updated = updated[:m.offset] + m.newText + updated[m.offset+m.length:]
-		}
-	}
-
-	if updated == content {
-		return agent.ToolResult{}, fmt.Errorf("edit produced no changes in %s; replacement text is identical to the original", path)
-	}
-	if len(updated) > maxReadBytes {
-		return agent.ToolResult{}, fmt.Errorf("edited content is too large (%d bytes)", len(updated))
+	updated, replacements, err := plan.Apply(path, content, maxReadBytes)
+	if err != nil {
+		return agent.ToolResult{}, err
 	}
 
 	if err := writeFileAtomic(toolCtx.WorkingDir, path, []byte(updated), info.Mode().Perm()); err != nil {
 		return agent.ToolResult{}, err
 	}
 
-	message := fmt.Sprintf("Updated %s (%d edit%s, %d replacement%s).", path, len(edits), plural(len(edits)), replacements, plural(replacements))
+	message := fmt.Sprintf("Updated %s (%d edit%s, %d replacement%s).", path, len(plan.Edits), plural(len(plan.Edits)), replacements, plural(replacements))
 	if diff := editUnifiedDiff(path, content, updated); diff != "" {
 		message += "\n" + diff
 	}
 	return agent.ToolResult{Content: message}, nil
-}
-
-type editReplacement struct {
-	OldText string
-	NewText string
-}
-
-type editMatch struct {
-	editIndex int
-	offset    int
-	length    int
-	newText   string
-}
-
-func parseEditArgs(args map[string]any) ([]editReplacement, bool, error) {
-	replaceAll, _ := agent.OptionalBoolArg(args, "replace_all")
-
-	var edits []editReplacement
-	if raw, ok := args["edits"]; ok {
-		parsed, err := parseEditArray(raw)
-		if err != nil {
-			return nil, false, err
-		}
-		edits = parsed
-	}
-
-	// Fold a legacy top-level old_text/new_text pair into edits.
-	if oldText, ok := args["old_text"].(string); ok {
-		newText, ok := args["new_text"].(string)
-		if !ok {
-			return nil, false, fmt.Errorf("new_text parameter is required")
-		}
-		edits = append(edits, editReplacement{OldText: oldText, NewText: newText})
-	}
-
-	if len(edits) == 0 {
-		return nil, false, fmt.Errorf("edits parameter is required")
-	}
-	for i, edit := range edits {
-		if edit.OldText == "" {
-			if len(edits) == 1 {
-				return nil, false, fmt.Errorf("old_text parameter is required")
-			}
-			return nil, false, fmt.Errorf("edits[%d].old_text must not be empty", i)
-		}
-	}
-	if replaceAll && len(edits) != 1 {
-		return nil, false, fmt.Errorf("replace_all only applies to a single edit")
-	}
-	return edits, replaceAll, nil
-}
-
-func parseEditArray(raw any) ([]editReplacement, error) {
-	if s, ok := raw.(string); ok {
-		// Some models serialize array arguments as a JSON string.
-		if err := json.Unmarshal([]byte(s), &raw); err != nil {
-			return nil, fmt.Errorf("edits must be an array of {old_text, new_text} objects")
-		}
-	}
-	items, ok := raw.([]any)
-	if !ok {
-		return nil, fmt.Errorf("edits must be an array of {old_text, new_text} objects")
-	}
-
-	edits := make([]editReplacement, 0, len(items))
-	for i, item := range items {
-		entry, ok := item.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("edits[%d] must be an object with old_text and new_text", i)
-		}
-		oldText, oldOK := editTextArg(entry, "old_text", "oldText")
-		newText, newOK := editTextArg(entry, "new_text", "newText")
-		if !oldOK || !newOK {
-			return nil, fmt.Errorf("edits[%d] must be an object with old_text and new_text", i)
-		}
-		edits = append(edits, editReplacement{OldText: oldText, NewText: newText})
-	}
-	return edits, nil
-}
-
-func editTextArg(entry map[string]any, keys ...string) (string, bool) {
-	for _, key := range keys {
-		if value, ok := entry[key].(string); ok {
-			return value, true
-		}
-	}
-	return "", false
-}
-
-func editNotFoundError(path string, editIndex, totalEdits int) error {
-	if totalEdits == 1 {
-		return fmt.Errorf("old_text was not found in %s", path)
-	}
-	return fmt.Errorf("edits[%d].old_text was not found in %s", editIndex, path)
-}
-
-func editAmbiguousError(path string, editIndex, totalEdits, occurrences int) error {
-	if occurrences == 1 {
-		return fmt.Errorf("edits[%d].old_text has overlapping matches in %s, provide more surrounding context", editIndex, path)
-	}
-	if totalEdits == 1 {
-		return fmt.Errorf("old_text matched %d times in %s; set replace_all to true to replace every match", occurrences, path)
-	}
-	return fmt.Errorf("edits[%d].old_text matched %d times in %s; each edit must match exactly once, so provide more surrounding context", editIndex, occurrences, path)
 }
 
 func editUnifiedDiff(path, original, updated string) string {

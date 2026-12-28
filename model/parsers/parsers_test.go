@@ -104,6 +104,8 @@ func TestThinkingClose(t *testing.T) {
 		{parser: "lfm2", think: think(true)},
 		{parser: "nemotron-3-nano", want: thinkTag},
 		{parser: "nemotron-3-nano", think: think(false)},
+		{parser: "nemotron-cascade-3", want: thinkTag},
+		{parser: "nemotron-cascade-3", think: think(false)},
 		{parser: "olmo3-think", want: thinkTag},
 		{parser: "olmo3-think", lastMessage: contentPrefill},
 		{parser: "olmo3"},
@@ -149,6 +151,7 @@ func TestBuiltInParsersStillWork(t *testing.T) {
 		{"harmony"},
 		{"nemotron-3-nano"},
 		{"nemotron-3.5-nano"},
+		{"nemotron-cascade-3"},
 	}
 
 	for _, tt := range tests {

@@ -26,6 +26,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
@@ -274,7 +275,9 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
+	ready := metrics.FromContext(ctx).Wait()
 	resp, err := c.client.Do(httpReq)
+	ready()
 	if err != nil {
 		if errMsg := c.status.LastError(); errMsg != "" {
 			return fmt.Errorf("mlx runner failed: %s", errMsg)
@@ -737,6 +740,12 @@ func (c *Client) currentMemory() uint64 {
 // MemorySize implements llm.LlamaServer.
 func (c *Client) MemorySize() (total, vram uint64) {
 	mem := c.currentMemory()
+	return mem, mem
+}
+
+// LastMemorySize returns the memory from the last health check.
+func (c *Client) LastMemorySize() (total, vram uint64) {
+	mem := c.memory.Load()
 	return mem, mem
 }
 

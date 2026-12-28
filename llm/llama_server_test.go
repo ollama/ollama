@@ -23,11 +23,13 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/internal/metrics"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/ml"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/errtypes"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -4706,4 +4708,56 @@ func TestLlamaServerRejectsMediaWithTokenizedPrompt(t *testing.T) {
 	if !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest || *generated {
 		t.Fatalf("generated %v, error %v", *generated, err)
 	}
+}
+
+func TestLlamaServerCountsWaitingRequests(t *testing.T) {
+	finish := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
+		<-finish
+		fmt.Fprintln(w, `data: {"content":"","stop":true}`)
+	}))
+	defer srv.Close()
+	runner := &llamaServerRunner{
+		port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+		cmd:     fakeRunningCmd(),
+		sem:     semaphore.NewWeighted(1),
+		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+	}
+
+	var m metrics.Metrics
+	var g errgroup.Group
+	for range 2 {
+		g.Go(func() error {
+			ctx, req := m.Start(t.Context())
+			defer req.Finish(http.StatusOK)
+			return runner.Completion(ctx, CompletionRequest{Prompt: "test"}, func(CompletionResponse) {})
+		})
+	}
+	waitFor := func(want string) {
+		t.Helper()
+		var got strings.Builder
+		for range 5000 {
+			got.Reset()
+			if err := m.Write(&got); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(got.String(), want) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Errorf("never saw %q", want)
+	}
+	waitFor("ollama_requests_running 1\n")
+	waitFor("ollama_requests_waiting 1\n")
+	close(finish)
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("ollama_requests_running 0\n")
+	waitFor("ollama_requests_waiting 0\n")
 }

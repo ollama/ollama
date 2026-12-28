@@ -43,6 +43,7 @@ func TestBuiltInRendererStillWorks(t *testing.T) {
 		{name: "qwen3.8"},
 		{name: "nemotron-3-nano"},
 		{name: "nemotron-3.5-nano"},
+		{name: "nemotron-cascade-3"},
 	}
 
 	messages := []api.Message{

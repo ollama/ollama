@@ -40,8 +40,10 @@ type approvalAction uint8
 
 const (
 	// Deny ends the turn. DenyAndContinue returns a refusal to the model.
+	// DenyCalls does too, but still runs calls that needed no approval.
 	Deny approvalAction = iota
 	DenyAndContinue
+	DenyCalls
 	ApproveOnce
 	ApproveAll
 )
@@ -284,6 +286,15 @@ func (s *Session) allows(scope string) bool {
 		return false
 	}
 	return s.ApprovalState.Allows(scope)
+}
+
+func (s *Session) effectiveApprovalMode(ctx context.Context) ApprovalMode {
+	if p, ok := s.ApprovalPrompter.(interface {
+		EffectiveMode(ctx context.Context) ApprovalMode
+	}); ok {
+		return p.EffectiveMode(ctx)
+	}
+	return s.ApprovalState.Mode()
 }
 
 func (s *Session) authorizeToolCalls(ctx context.Context, req ApprovalRequest) (Approval, error) {
