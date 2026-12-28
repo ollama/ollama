@@ -1,4 +1,4 @@
-// Package nemochonk implements Mistral's NemoChonk (Mistral 5) text model for
+// Package nemochonk implements Mistral's NemoChonk (Mistral 5) model for
 // MLX: a hybrid of Gated DeltaProduct linear attention and NoPE sparse MQA
 // blocks over three wide-residual streams, with latent shortcut MoE layers.
 //
@@ -91,6 +91,8 @@ type Config struct {
 			HeadDim  int32 `json:"head_dim"`
 		} `json:"dsa"`
 	} `json:"mtp"`
+
+	Vision *visionConfig `json:"vision_encoder"`
 
 	// Blocks is the hybrid pattern resolved into decoder blocks.
 	Blocks []BlockSpec `json:"-"`

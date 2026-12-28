@@ -18,7 +18,10 @@ func init() {
 	model.Register(architecture, newModel)
 }
 
-var _ model.Model = (*Model)(nil)
+var (
+	_ model.Model      = (*Model)(nil)
+	_ model.MediaModel = (*Model)(nil)
+)
 
 // quantization is the checkpoint's default and per-tensor quantization.
 type quantization struct {
@@ -39,7 +42,8 @@ type Model struct {
 	Output  *mlx.Array // [vocab, dim]; FP32 when the checkpoint unembeds in FP32
 	// OutputQ replaces Output when the import quantized the output head.
 	OutputQ nn.LinearLayer
-	MTP     *mtpHead // nil when the import carries no MTP head
+	MTP     *mtpHead       // nil when the import carries no MTP head
+	Vision  *visionEncoder // nil when the import carries no vision encoder
 }
 
 // Block is one decoder block: a mixer and an optional feed-forward, each
@@ -92,7 +96,7 @@ func (m *Model) NewCaches() []cache.Cache {
 }
 
 func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden *mlx.Array) {
-	x := m.Embed.Forward(b.InputIDs)
+	x := m.embed(b, 0)
 	dims := x.Dims()
 	B, L, D := int32(dims[0]), int32(dims[1]), int32(dims[2])
 	S := m.cfg.numStreams()
