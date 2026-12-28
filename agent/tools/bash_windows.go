@@ -14,7 +14,7 @@ import (
 )
 
 func shellLogHint(start, end int64) string {
-	return fmt.Sprintf("Get-Content FILE | Select-Object -Skip %d -First %d or Select-String -Path FILE -Pattern 'pattern'", start-1, end-start+1)
+	return fmt.Sprintf("Get-Content -Encoding UTF8 FILE | Select-Object -Skip %d -First %d or Select-String -Path FILE -Pattern 'pattern'", start-1, end-start+1)
 }
 
 var bashJobHandles sync.Map
@@ -32,7 +32,7 @@ func shellCommandDescription() string {
 }
 
 func newBashCommand(ctx context.Context, command string) *exec.Cmd {
-	return exec.CommandContext(
+	cmd := exec.CommandContext(
 		ctx,
 		"powershell.exe",
 		"-NoLogo",
@@ -43,10 +43,18 @@ func newBashCommand(ctx context.Context, command string) *exec.Cmd {
 		"-Command",
 		powerShellCommandScript(command),
 	)
+	// The script changes the console's encoding, so give it a console of its own.
+	cmd.SysProcAttr = &windows.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	return cmd
 }
 
 func powerShellCommandScript(command string) string {
 	lines := []string{
+		// Windows PowerShell replaces characters that the system code page lacks.
+		// Constrained language mode does not allow this change.
+		"try { $OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}",
+		// Redirection with > uses Out-File, which writes UTF-16 by default.
+		"$PSDefaultParameterValues['Out-File:Encoding'] = 'utf8'",
 		"$__ollama_status = 0",
 		". {",
 		"try {",
