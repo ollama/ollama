@@ -3,6 +3,10 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"image"
+	"image/png"
 	"reflect"
 	"slices"
 	"strings"
@@ -13,6 +17,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/model/renderers"
+	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/template"
 	"github.com/ollama/ollama/types/model"
 )
@@ -910,6 +915,90 @@ func TestChatPromptNemoChonkDeveloperIsSystem(t *testing.T) {
 	dev, sys := render("developer"), render("system")
 	if dev != sys || strings.Contains(dev, "Model default.") {
 		t.Errorf("developer prompt %q, system prompt %q", dev, sys)
+	}
+}
+
+func TestChatPromptNemoChonkImageTruncation(t *testing.T) {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 32, 32))); err != nil {
+		t.Fatal(err)
+	}
+	url := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	pic := map[string]any{"type": "image_url", "image_url": map[string]any{"url": url}}
+	text := map[string]any{"type": "text", "text": "Describe the colors."}
+	m := Model{Config: testConfigWithRenderer("nemochonk"), ProjectorPaths: []string{"mmproj"}}
+	opts := api.DefaultOptions()
+	for _, parts := range [][]any{{text, pic, pic, pic}, {pic, pic, pic, text}} {
+		req, err := openai.FromChatRequest(openai.ChatCompletionRequest{
+			Messages: []openai.Message{
+				{Role: "system", Content: "Be brief."},
+				{Role: "user", Content: "Earlier question"},
+				{Role: "assistant", Content: "Earlier answer"},
+				{Role: "user", Content: parts},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokenize := func(_ context.Context, p string, segments []llm.PromptSegment) ([]int, error) {
+			if strings.Contains(p, "[img-") || p != joinPromptSegments(segments) {
+				t.Errorf("unexpected text prompt for tokenization: %q", p)
+			}
+			return make([]int, 19), nil
+		}
+		// Each 32x32 image has two rows of two patches and a row terminator.
+		// Even when the latest turn alone exceeds the budget, keep it whole.
+		for _, n := range []int{2048, 19 + 3*6, 19 + 3*6 - 1, 1} {
+			opts.NumCtx = n
+			prompt, media, _, err := chatPrompt(t.Context(), &m, tokenize, &opts, req.Messages, nil, nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(prompt, "Be brief.") || !strings.Contains(prompt, "Describe the colors.") ||
+				len(media) != 3 || !strings.Contains(prompt, "[img-0][img-1][img-2]") {
+				t.Errorf("NumCtx %d: incomplete turn %q with %d images", n, prompt, len(media))
+			}
+			if strings.Contains(prompt, "Earlier question") != (n >= 37) || strings.Contains(prompt, "Earlier answer") != (n >= 37) {
+				t.Errorf("NumCtx %d: unexpected history in %q", n, prompt)
+			}
+		}
+	}
+}
+
+func TestChatPromptNemoChonkImageBudget(t *testing.T) {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 64, 32))); err != nil {
+		t.Fatal(err)
+	}
+	m := Model{
+		Config: testConfigWithRenderer("nemochonk"), ProjectorPaths: []string{"mmproj"},
+		projectorMetadata: []ggufMetadata{{KV: map[string]any{
+			"general.architecture": "clip", "clip.vision.patch_size": json.Number("8"),
+			"clip.vision.spatial_merge_size": json.Number("2"), "clip.vision.preproc_image_size": json.Number("32"),
+		}}},
+	}
+	messages := []api.Message{
+		{Role: "user", Content: "Show [img-0] twice [img-0]", Images: []api.ImageData{buf.Bytes()}},
+		{Role: "assistant", Content: "OK"},
+		{Role: "user", Content: "Explain literal [img-0]"},
+	}
+	tokenize := func(_ context.Context, p string, _ []llm.PromptSegment) ([]int, error) {
+		if strings.Count(p, "[img-0]") != 1 || !strings.Contains(p, "literal [img-0]") {
+			t.Errorf("lost literal or counted image tags as text: %q", p)
+		}
+		return make([]int, 20), nil
+	}
+	// The projector scales to 32x16, one row of two merged patches.
+	opts := api.DefaultOptions()
+	for _, n := range []int{26, 25} {
+		opts.NumCtx = n
+		prompt, media, _, err := chatPrompt(t.Context(), &m, tokenize, &opts, messages, nil, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 26 && (len(media) != 1 || len(media[0].TagOffsets) != 2) || n == 25 && (len(media) != 0 || strings.Contains(prompt, "OK")) {
+			t.Errorf("NumCtx %d: unexpected history in %q with %d images", n, prompt, len(media))
+		}
 	}
 }
 

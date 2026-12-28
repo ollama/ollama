@@ -2,14 +2,18 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg"
 	"log/slog"
 	"slices"
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/nemochonk"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/template"
@@ -35,18 +39,21 @@ func promptTokenizer(r llm.LlamaServer) tokenizeFunc {
 func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.Options, msgs []api.Message, tools []api.Tool, think *api.ThinkValue, truncate bool) (prompt string, media []llm.MediaData, segments []llm.PromptSegment, _ error) {
 	var system []api.Message
 
-	// TODO: This is only a truncation heuristic; llama-server handles the
-	// actual image/media inputs. Replace this with projector/model-aware media
-	// token accounting so image history is neither over-packed nor over-trimmed.
-	// Clip images are represented as 768 tokens, each an embedding.
-	imageNumTokens := 768
-
-	lastMsgIdx := len(msgs) - 1
 	currMsgIdx := 0
 
 	if truncate {
+		imageTokens := nemoChonkImageTokens(m, msgs)
+		visionTurns := len(imageTokens) > 0
 		// Start with all messages and remove from the front until it fits in context
-		for i := 0; i <= lastMsgIdx; i++ {
+		for i := range msgs {
+			if visionTurns && i > 0 {
+				// OpenAI content parts arrive as consecutive messages. Keep
+				// the whole user turn, including its tool calls and results.
+				imageTokens = imageTokens[len(msgs[i-1].Images):]
+				if msgs[i].Role != "user" || msgs[i-1].Role == "user" {
+					continue
+				}
+			}
 			// Collect system messages from the portion we're about to skip
 			system = make([]api.Message, 0)
 			for j := range i {
@@ -61,7 +68,9 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 				return "", nil, nil, err
 			}
 			var p string
+			var mediaTokens int
 			if segs != nil {
+				mediaTokens = countImageTags(segs, imageTokens)
 				p = joinPromptSegments(segs)
 			} else if p, err = renderPrompt(m, candidate, tools, think); err != nil {
 				return "", nil, nil, err
@@ -72,21 +81,15 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 				return "", nil, nil, err
 			}
 
-			ctxLen := len(s)
-			if m.ProjectorPaths != nil {
+			if !visionTurns && m.ProjectorPaths != nil {
 				for _, msg := range msgs[i:] {
-					ctxLen += imageNumTokens * len(msg.Images)
+					mediaTokens += defaultImageTokens * len(msg.Images)
 				}
 			}
 
-			if ctxLen <= opts.NumCtx {
-				currMsgIdx = i
-				break
-			}
-
-			// Must always include at least the last message
-			if i == lastMsgIdx {
-				currMsgIdx = lastMsgIdx
+			// Always keep at least the latest candidate, even if oversized.
+			currMsgIdx = i
+			if len(s)+mediaTokens <= opts.NumCtx {
 				break
 			}
 		}
@@ -132,6 +135,59 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 	}
 
 	return p, media, nil, nil
+}
+
+// Fallback for projectors without model-specific token accounting.
+const defaultImageTokens = 768
+
+// Read each image header once. The renderer numbers images from zero in
+// every candidate, so dropping a message also drops its prefix of this slice.
+func nemoChonkImageTokens(m *Model, msgs []api.Message) []int {
+	if m.Config.Renderer != "nemochonk" {
+		return nil
+	}
+	var md ggufMetadata
+	if len(m.projectorMetadata) > 0 {
+		md = m.projectorMetadata[0]
+	}
+	cfg := nemochonk.VisionConfig{
+		Patch:        cmp.Or(int(md.Int("vision.patch_size")), 14),
+		Merge:        cmp.Or(int(md.Int("vision.spatial_merge_size")), 2),
+		MaxImageSize: cmp.Or(int(md.Int("vision.preproc_image_size")), 1540),
+	}
+	var tokens []int
+	for _, msg := range msgs {
+		for _, data := range msg.Images {
+			n := defaultImageTokens
+			if size, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
+				rows, cols := cfg.ImageGrid(size.Width, size.Height)
+				// A row ends in either an image break or the final image end.
+				n = rows * (cols + 1)
+			}
+			tokens = append(tokens, n)
+		}
+	}
+	return tokens
+}
+
+// Replace markup tags in the temporary counting prompt with their token
+// cost. Literal tags in content remain text, and a repeated image counts
+// once per occurrence. The final prompt is rendered separately.
+func countImageTags(segments []llm.PromptSegment, imageTokens []int) int {
+	total := 0
+	for id, tokens := range imageTokens {
+		tag := fmt.Sprintf("[img-%d]", id)
+		for i, seg := range segments {
+			if seg.Content {
+				continue
+			}
+			if n := strings.Count(seg.Text, tag); n > 0 {
+				total += tokens * n
+				segments[i].Text = strings.ReplaceAll(seg.Text, tag, "")
+			}
+		}
+	}
+	return total
 }
 
 // renderPromptSegments returns nil unless the model's renderer provides
