@@ -108,7 +108,7 @@ func TestNemoChonkImportPlan(t *testing.T) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	want := []string{"layers.1.ffn.ffn.w1.weight", "layers.2.experts.w1.weight", "layers.2.experts.w2.weight", "mtp_layers.0.experts.w1.weight", "mtp_layers.0.experts.w2.weight", "mtp_norm.weight"}
+	want := []string{"layers.1.ffn.ffn.w1.weight", "layers.2.experts.w1.weight", "layers.2.experts.w2.weight", "mtp_layers.0.experts.w1.weight", "mtp_layers.0.experts.w2.weight", "mtp_norm.weight", "vision_encoder.ln_pre.weight"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("blobs = %v, want %v", names, want)
 	}

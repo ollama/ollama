@@ -45,6 +45,7 @@ func readMistralNativeConfig(dir string) (sourceModelConfig, json.RawMessage, er
 		return sourceModelConfig{}, nil, fmt.Errorf("NemoChonk checkpoint needs tekken.json: %w", err)
 	}
 	cfg := sourceModelConfig{ModelType: "nemochonk", Architectures: []string{nemoChonkArchitecture}}
+	cfg.HasVision = params["vision_encoder"] != nil
 	params["architectures"] = cfg.Architectures
 	params["model_type"] = cfg.ModelType
 	// tekken's <s> and </s>.
@@ -71,18 +72,7 @@ func mistralNativeShards(dir string) ([]string, error) {
 	return files, nil
 }
 
-// nemoChonkSkipped reports tensors the text model does not use: the vision
-// tower and adapter. FP8 block scales are consumed with their weights.
-func nemoChonkSkipped(name string) bool {
-	for _, prefix := range []string{"vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm."} {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// planNemoChonk keeps text tensors under their Mistral names. Weights with an
+// planNemoChonk keeps tensors under their Mistral names. Weights with an
 // FP8 block scale move onto that grid as MXFP8, and each layer's MXFP4 experts
 // are stacked into one bank per projection. With trunk "mxfp8", the remaining
 // BF16 trunk matrices are quantized to MXFP8.
@@ -95,7 +85,7 @@ func planNemoChonk(inv Inventory, trunk string) ([]BlobSpec, error) {
 	var specs []BlobSpec
 	for _, name := range sortedTensorNames(inv) {
 		t := inv.Tensors[name]
-		if nemoChonkSkipped(name) || strings.HasSuffix(name, ".weight_scale") {
+		if strings.HasSuffix(name, ".weight_scale") {
 			continue
 		}
 		if group, idx, proj, ok := nemoChonkExpertName(name); ok {
