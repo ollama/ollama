@@ -14,6 +14,7 @@ import {
 import { parseJsonlFromResponse } from "./util/jsonl-parsing";
 import { ollamaClient as ollama } from "./lib/ollama-client";
 import type { ModelResponse } from "ollama/browser";
+import { parseBalance, parseUsage, type UsageRange } from "./lib/cloudReports";
 import { API_BASE, OLLAMA_DOT_COM } from "./lib/config";
 import type {
   ClaudeDesktopStatus,
@@ -24,12 +25,46 @@ import type {
 declare module "@/gotypes" {
   interface Model {
     isCloud(): boolean;
+    capabilities?: string[];
+    size?: number;
+    chat?: boolean;
+    parameterSize?: string;
+    quantization?: string;
+    format?: string;
+    remote?: boolean;
   }
 }
 
 Model.prototype.isCloud = function (): boolean {
-  return this.model.endsWith("cloud");
+  return !!this.remote || isCloudName(this.model);
 };
+
+// Keep tagged names in sync with internal/modelref, including registries with a port.
+export function isCloudName(name: string) {
+  return /:(?:[^:/]+-)?cloud$/i.test(name.trim());
+}
+
+async function cloudReport(path: string, signal: AbortSignal) {
+  const response = await fetch(`${API_BASE}/api/${path}`, {
+    signal,
+    cache: "no-store",
+  });
+  if (response.status === 429)
+    throw new Error("Too many requests. Try again later.");
+  if (!response.ok) throw new Error("Cloud report unavailable");
+  return response.json();
+}
+
+export async function getCloudBalance(signal: AbortSignal) {
+  return parseBalance(await cloudReport("balance", signal));
+}
+
+export async function getCloudUsage(range: UsageRange, signal: AbortSignal) {
+  return parseUsage(
+    await cloudReport("usage?range=" + range + "&group_by=model", signal),
+    range,
+  );
+}
 
 export type CloudStatusSource = "env" | "config" | "both" | "none";
 export interface CloudStatusResponse {
@@ -318,17 +353,96 @@ export async function getClaudeDesktopAvailableModels(
   }
 }
 
+export type ReasoningValue = string | boolean;
+export interface ModelPreferences {
+  contextLength?: number;
+  historyLimit?: number;
+  think?: ReasoningValue;
+}
+
+export async function modelPreferences(
+  model: string,
+  update?: ModelPreferences,
+): Promise<ModelPreferences> {
+  const params = new URLSearchParams({ model });
+  const response = await fetch(
+    `${API_BASE}/api/v1/models/preferences?${params}`,
+    {
+      cache: "no-store",
+      ...(update && {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(update),
+      }),
+    },
+  );
+  if (!response.ok)
+    throw new Error(
+      update
+        ? "Couldn’t save settings for this model."
+        : "Couldn’t load settings for this model.",
+    );
+  return response.json();
+}
+
+export interface ReasoningOptions {
+  values: ReasoningValue[];
+  default: ReasoningValue;
+}
+export interface ModelDetails extends ModelCapabilitiesResponse {
+  voices?: string[];
+  thinking?: ReasoningOptions;
+  contextLimit?: number;
+  maximum?: number;
+  architecture?: string;
+  remote?: boolean;
+}
+
+export type RunningModel = {
+  name: string;
+  size: number;
+  context_length: number;
+};
+
+export async function getRunningModels(
+  signal: AbortSignal,
+): Promise<RunningModel[]> {
+  const response = await fetch(`${API_BASE}/api/ps`, { signal });
+  if (!response.ok) throw new Error("Cannot check model memory");
+  const { models } = await response.json();
+  return Array.isArray(models) ? models : [];
+}
+
 export async function getModelCapabilities(
   modelName: string,
-): Promise<ModelCapabilitiesResponse> {
+): Promise<ModelDetails> {
   try {
-    const showResponse = await ollama.show({ model: modelName });
-
-    return new ModelCapabilitiesResponse({
-      capabilities: Array.isArray(showResponse.capabilities)
-        ? showResponse.capabilities
-        : [],
-    });
+    const details = (await ollama.show({ model: modelName })) as unknown as {
+      model_info?: Record<string, unknown>;
+      capabilities?: string[];
+      thinking?: ReasoningOptions;
+      voices?: string[];
+      serving_context_length?: number;
+      remote_host?: string;
+      remote_model?: string;
+    };
+    const info = details.model_info;
+    const architecture = String(info?.["general.architecture"] || "");
+    return Object.assign(
+      new ModelCapabilitiesResponse({
+        capabilities: Array.isArray(details.capabilities)
+          ? details.capabilities
+          : [],
+      }),
+      {
+        architecture,
+        thinking: details.thinking,
+        voices: Array.isArray(details.voices) ? details.voices : [],
+        contextLimit: details.serving_context_length,
+        maximum: Number(info?.[architecture + ".context_length"]) || undefined,
+        remote: !!(details.remote_host || details.remote_model),
+      },
+    );
   } catch (error) {
     // Model might not be downloaded yet, return empty capabilities
     console.error(`Failed to get capabilities for ${modelName}:`, error);
@@ -576,6 +690,7 @@ export async function* pullModel(
 export interface ModelRecommendation {
   model: string;
   description: string;
+  thinking?: ReasoningOptions;
   context_length?: number;
   max_output_tokens?: number;
   vram_bytes?: number;
