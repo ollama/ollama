@@ -117,6 +117,7 @@ var outOfMemorySubstrings = []string{
 	"hipMalloc failed",
 	"failed to allocate",
 	"allocation failed",
+	"[malloc] unable to allocate", // MLX
 	"not enough memory",
 	"insufficient memory",
 	"vk_error_out_of_device_memory",

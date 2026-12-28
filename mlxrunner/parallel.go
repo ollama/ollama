@@ -16,11 +16,13 @@ const parallelWorkspace = 4 << 30
 // Agents need at least this much context, so never report less.
 const minServingContext = 16 << 10
 
+// servingWorkspace is what a prompt needs besides memory for each token.
+const servingWorkspace = 1 << 30
+
 // servingContextLength returns how long a context can get in the available
-// memory. bytesPerToken is what the cache and reading a prompt need for each token,
-// besides 1 GiB that doesn't depend on the length.
+// memory. bytesPerToken is what the cache and reading a prompt need for each token.
 func servingContextLength(trained int, bytesPerToken, available int64) int {
-	return min(trained, max(minServingContext, int((available-1<<30)/bytesPerToken)))
+	return min(trained, max(minServingContext, int((available-servingWorkspace)/bytesPerToken)))
 }
 
 // attentionShape is the shape of a model's attention over the whole context.
@@ -79,7 +81,7 @@ func (r *Runner) configureContext() {
 	if r.fullContextBytes <= 0 {
 		return
 	}
-	available, err := availableMemory()
+	available, err := availableMemory(r.otherModels)
 	if err != nil {
 		slog.Warn("Unable to read free GPU memory; reporting the full context", "error", err)
 		return
@@ -87,15 +89,17 @@ func (r *Runner) configureContext() {
 	cache := r.fullContextBytes / int64(parallelContextLength(r.contextLength, 0))
 	scratch := r.attention.scratchPerToken()
 	r.servingContext = servingContextLength(r.contextLength, cache+scratch, available)
+	r.fullMemory = uint64(int64(mlx.ActiveMemory()) + servingWorkspace + int64(r.contextLength)*(cache+scratch))
 	slog.Info("MLX context", "context_length", r.servingContext, "max", r.contextLength, "available", available, "cache_per_token", cache, "scratch_per_token", scratch)
 }
 
-// availableMemory returns how much more memory this process can use on the GPU.
-func availableMemory() (int64, error) {
+// availableMemory returns how much more memory this process can use on the GPU,
+// without the other models. A Mac doesn't count what they use.
+func availableMemory(otherModels int64) (int64, error) {
 	overhead := int64(envconfig.GpuOverhead())
 	if mlx.CUDAIsAvailable() {
 		free, err := mlx.FreeMemory()
-		return int64(free) - overhead, err
+		return int64(free) + otherModels - overhead, err
 	}
 	limit, err := mlx.MaxRecommendedWorkingSetSize()
 	return int64(limit) - int64(mlx.ActiveMemory()) - overhead, err
@@ -132,7 +136,7 @@ func (r *Runner) configureParallelism() {
 	if !mlx.MetalIsAvailable() || r.fullContextBytes <= 0 {
 		return
 	}
-	available, err := availableMemory()
+	available, err := availableMemory(r.otherModels)
 	if err != nil {
 		return
 	}

@@ -105,9 +105,11 @@ type queuedRequest interface {
 
 type Runner struct {
 	parallel         int
-	requestedContext int   // Context the user asked for, or 0 to report what fits.
-	servingContext   int   // Context to report. Requests can use contextLength.
-	fullContextBytes int64 // Estimated per-client storage at the projected context size.
+	requestedContext int    // Context the user asked for, or 0 to report what fits.
+	servingContext   int    // Context to report. Requests can use contextLength.
+	fullMemory       uint64 // Memory it needs with contextLength, 0 if unknown.
+	otherModels      int64  // Memory of models that are unloaded if it needs it.
+	fullContextBytes int64  // Estimated per-client storage at the projected context size.
 	attention        attentionShape
 	Model            model.Model
 	weights          *mlx.Scope

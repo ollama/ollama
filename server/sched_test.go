@@ -1614,6 +1614,46 @@ func TestSchedLlamaServerEvictsWhenVRAMInsufficient(t *testing.T) {
 	}
 }
 
+// An MLX model only knows what its full context needs once it has loaded, so it keeps
+// running while a model on the same GPU makes room.
+func TestSchedMLXWaitsForRoom(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		needs     uint64
+		loadedOn  string
+		wantEvict bool
+	}{
+		{"both fit", 5 << 30, "0", false},
+		{"both don't fit", 13 << 30, "0", true},
+		{"other GPU", 13 << 30, "1", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := InitScheduler(t.Context())
+			device := func(library, id string) ml.DeviceInfo {
+				return ml.DeviceInfo{DeviceID: ml.DeviceID{Library: library, ID: id}, TotalMemory: 24 << 30, FreeMemory: 12 << 30}
+			}
+			gpus := []ml.DeviceInfo{device("Vulkan", "0"), device("CUDA", "0"), device("CUDA", "1")}
+			other := &runnerRef{llama: &mockLlm{}, gpus: []ml.DeviceID{{Library: "CUDA", ID: tt.loadedOn}}}
+			s.loaded["other"] = other
+			scenario := newScenarioRequest(t, t.Context(), "mlx", tt.needs, nil, nil)
+			scenario.req.model = &Model{ShortName: "mlx", Config: model.ConfigV2{ModelFormat: "safetensors", Capabilities: []string{"completion"}}}
+			scenario.req.numCtxAuto = true
+			scenario.srv.modelPath = "mlx"
+			s.activeLoading = scenario.srv
+
+			require.Equal(t, tt.wantEvict, s.load(scenario.req, getSystemInfoFn(), gpus, true))
+			require.False(t, scenario.srv.closeCalled.Load())
+			if tt.wantEvict {
+				require.Same(t, scenario.srv, s.activeLoading)
+				require.Same(t, other, s.findRunnerToUnload(scenario.req.loadGPUs...))
+				clear(s.loaded)
+				require.False(t, s.load(scenario.req, getSystemInfoFn(), gpus, false))
+			}
+			require.Equal(t, scenario.srv, (<-scenario.req.successCh).llama)
+		})
+	}
+}
+
 func TestSchedTriesOneGPUFirst(t *testing.T) {
 	device := func(library, id string) ml.DeviceInfo {
 		return ml.DeviceInfo{DeviceID: ml.DeviceID{Library: library, ID: id}, TotalMemory: 24 << 30, FreeMemory: 20 << 30, Integrated: library == "Vulkan"}

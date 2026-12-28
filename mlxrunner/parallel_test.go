@@ -49,6 +49,17 @@ func TestAttentionScratch(t *testing.T) {
 	})
 }
 
+func TestConfigureContextMeasuresFullContext(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const length, bytesPerToken = 32 << 10, 1 << 10
+		r := Runner{contextLength: length, fullContextBytes: length * bytesPerToken}
+		r.configureContext()
+		if least := uint64(servingWorkspace + length*bytesPerToken); r.fullMemory < least {
+			t.Fatalf("the full context needs %d bytes, want at least %d", r.fullMemory, least)
+		}
+	})
+}
+
 func TestConfigureContextLeavesOverhead(t *testing.T) {
 	t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.Itoa(1<<50)) // more than any GPU has
 	mlxtest.Run(t, func(t *mlxtest.T) {

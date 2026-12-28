@@ -598,6 +598,9 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 	llama := s.activeLoading
 	var f *gguf.Model
 	loadGpus := gpus
+	if req.model.IsMLX() && len(gpus) > 0 {
+		loadGpus = []ml.DeviceInfo{mlxrunner.SelectGPU(gpus)} // it only uses one
+	}
 	var launchOpts api.Options
 	var fitContext, canSpread bool
 	var minNumCtx int
@@ -697,13 +700,10 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 		slog.Info("gpu memory", "id", gpu.ID, "library", gpu.Library, "free", format.HumanBytes2(gpu.FreeMemory), "reserved", format.HumanBytes2(gpu.ReservedMemory))
 	}
 
-	mustFit := requireFull
-	if !req.model.IsMLX() {
-		// Only a model that shares these GPUs can make room.
-		req.loadGPUs = loadGpus
-		mustFit = requireFull && (len(loadGpus) > 0 || fitContext) && !explicitPartialGPUOffload(launchOpts, f) &&
-			s.findRunnerToUnload(loadGpus...) != nil
-	}
+	// Only a model that shares these GPUs can make room.
+	req.loadGPUs = loadGpus
+	mustFit := requireFull && (len(loadGpus) > 0 || fitContext) && !explicitPartialGPUOffload(launchOpts, f) &&
+		s.findRunnerToUnload(loadGpus...) != nil
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, mustFit || canSpread)
 	if err != nil {
@@ -721,6 +721,7 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 			}
 			if !req.model.IsMLX() {
 				// llama-server has already exited. Start it again once there is room.
+				// An MLX runner keeps running and waits for it.
 				s.stopLoading()
 			}
 			return true
@@ -1299,6 +1300,7 @@ func (s *Scheduler) updateFreeSpace(systemInfo *ml.SystemInfo, allGpus []ml.Devi
 		used := s.loadedMemory(*gpu)
 		// Reported free memory can lag behind, so use the smaller number.
 		gpu.FreeMemory = min(gpu.FreeMemory, gpu.TotalMemory-min(gpu.TotalMemory, used))
+		gpu.LoadedMemory = used
 
 		// These only save a failed load. If they're wrong and the model runs out
 		// of memory, load unloads another model or leaves more free.
