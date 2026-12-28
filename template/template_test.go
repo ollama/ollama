@@ -615,6 +615,23 @@ func TestCollate(t *testing.T) {
 	}
 }
 
+func TestCollateDoesNotMutateInput(t *testing.T) {
+	msgs := []api.Message{
+		{Role: "user", Content: "Hello"},
+		{Role: "user", Content: "How are you?"},
+	}
+
+	for range 2 {
+		_, collated := collate(msgs)
+		if len(collated) != 1 || collated[0].Content != "Hello\n\nHow are you?" {
+			t.Fatalf("unexpected collated messages: %+v", collated)
+		}
+	}
+	if msgs[0].Content != "Hello" || msgs[1].Content != "How are you?" {
+		t.Errorf("collate mutated its input: %+v", msgs)
+	}
+}
+
 func TestTemplateArgumentsJSON(t *testing.T) {
 	// Test that {{ .Function.Arguments }} outputs valid JSON, not map[key:value]
 	tmpl := `{{- range .Messages }}{{- range .ToolCalls }}{{ .Function.Arguments }}{{- end }}{{- end }}`
