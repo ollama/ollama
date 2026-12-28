@@ -655,6 +655,7 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 		"id_r\u017fa", "LaunchAgent\u017f/agent.plist",
 		".git", "sub/.GIT/config", ".config/git/config", ".hus\u212ay/pre-commit", ".vscode/tasks.json", ".envrc", "lefthook.yml",
 		".agents/skills/review/SKILL.md", ".claude/settings.json", ".claude/worktrees", ".claude/worktrees/fix/.git",
+		".ollama/config.json", ".ollama/worktrees/fix.json", ".ollama/worktrees/fix/.git", ".ollama/worktrees/fix/AGENTS.md",
 	}
 	if err := os.Symlink(".", filepath.Join(dir, "alias")); err == nil {
 		protected = append(protected, "alias/new.txt")
@@ -664,12 +665,12 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 			t.Errorf("expected approval for %q", name)
 		}
 	}
-	for _, name := range []string{".gitignore", ".github/workflows/test.yaml", ".config/nextest.toml", ".claude/worktrees/fix/main.go"} {
+	for _, name := range []string{".gitignore", ".github/workflows/test.yaml", ".config/nextest.toml", ".claude/worktrees/fix/main.go", ".ollama/worktrees/fix/main.go"} {
 		if !(&Write{}).IsProjectEdit(map[string]any{"path": name}, dir) {
 			t.Errorf("unexpected approval for %q", name)
 		}
 	}
-	for name, want := range map[string]bool{".git/hooks": false, ".claude/worktrees/fix": true} {
+	for name, want := range map[string]bool{".git/hooks": false, ".claude/worktrees/fix": true, ".ollama/worktrees/fix": true} {
 		started := filepath.Join(dir, name)
 		if err := os.MkdirAll(started, 0o700); err != nil {
 			t.Fatal(err)
