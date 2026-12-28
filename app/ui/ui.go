@@ -107,6 +107,7 @@ type Server struct {
 	WebSearch    bool   // if true, the server will use single-turn browser tool to fulfill the user's request
 	Agent        bool   // if true, the server will use multi-turn tools to fulfill the user's request
 	WorkingDir   string // Working directory for all agent operations
+	modelActions sync.Map // normalized model name -> in-flight desktop operation
 
 	// Dev is true if the server is running in development mode
 	Dev bool
@@ -298,6 +299,18 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/v1/cloud", handle(s.getCloudSetting))
 	mux.Handle("POST /api/v1/cloud", handle(s.cloudSetting))
 	mux.Handle("GET /api/v1/models/cloud", handle(s.getCloudModels))
+	mux.Handle("GET /api/v1/models/catalog", handle(s.searchCatalog))
+	mux.Handle("GET /api/v1/models/variants", handle(s.modelVariants))
+	origin := http.NewCrossOriginProtection()
+	if s.Dev {
+		for _, address := range []string{"http://127.0.0.1:5173", "http://localhost:5173"} {
+			_ = origin.AddTrustedOrigin(address)
+		}
+	}
+	mux.Handle("POST /api/v1/studio", origin.Handler(handle(s.studio)))
+	mux.Handle("POST /api/v1/models/pull", origin.Handler(handle(s.modelAction)))
+	mux.Handle("POST /api/v1/models/unload", origin.Handler(handle(s.modelAction)))
+	mux.Handle("DELETE /api/v1/models/installed", origin.Handler(handle(s.modelAction)))
 	mux.Handle("GET /api/v1/integrations", handle(s.getIntegrationStatuses))
 	if s.IntegrationModels != nil {
 		mux.Handle("GET /api/v1/integrations/{integration}/models", handle(func(w http.ResponseWriter, r *http.Request) error {
@@ -309,6 +322,7 @@ func (s *Server) Handler() http.Handler {
 	// Ollama proxy endpoints
 	ollamaProxy := s.ollamaProxy()
 	mux.Handle("GET /api/tags", ollamaProxy)
+	mux.Handle("GET /api/ps", ollamaProxy)
 	mux.Handle("POST /api/show", ollamaProxy)
 	mux.Handle("GET /api/version", ollamaProxy)
 	mux.Handle("GET /api/status", ollamaProxy)
