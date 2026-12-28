@@ -337,6 +337,7 @@ console.log(response.message.content);
 - [MindsDB](https://docs.mindsdb.com/integrations/ai-engines/ollama) - Connect Ollama with 200+ data platforms
 - [chromem-go](https://github.com/philippgille/chromem-go/blob/v0.5.0/embed_ollama.go) - Embeddable vector database for Go ([example](https://github.com/philippgille/chromem-go/tree/v0.5.0/examples/rag-wikipedia-ollama))
 - [Kangaroo](https://github.com/dbkangaroo/kangaroo) - AI-powered SQL client
+- [QuoteMem](https://github.com/QuoteMem/QuoteMem) - Local memory with source quotes and optional [Ollama embeddings](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#embeddings-on-this-computer)
 
 ### Infrastructure & Deployment
 
