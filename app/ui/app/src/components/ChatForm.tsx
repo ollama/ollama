@@ -638,7 +638,7 @@ function ChatForm({
     try {
       setFileUploadError(null);
 
-      const results = await window.webview?.selectMultipleFiles();
+      const results = await window.webview?.selectMultipleFiles?.();
       if (results && results.length > 0) {
         // Convert native dialog results to File objects
         const files = results

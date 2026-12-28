@@ -257,7 +257,7 @@ export function ChatSidebar({ currentChatId }: ChatSidebarProps) {
 
   const handleContextMenu = useCallback(
     async (_: React.MouseEvent, chatId: string, chatTitle: string) => {
-      const selectedAction = await window.menu([
+      const selectedAction = await window.menu?.([
         { label: "Rename", enabled: true },
         { label: "Delete", enabled: true },
       ]);

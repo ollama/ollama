@@ -450,6 +450,35 @@ export async function getModelCapabilities(
   }
 }
 
+export interface EditReview {
+  id: string;
+  path: string;
+  before: string;
+  after: string;
+  create: boolean;
+}
+export interface SkillSummary {
+  name: string;
+  description: string;
+  bytes: number;
+}
+export async function listSkills(signal: AbortSignal): Promise<SkillSummary[]> {
+  const response = await fetch(`${API_BASE}/api/v1/skills`, { signal });
+  if (!response.ok) throw new Error("Unable to read skills");
+  const items = await response.json();
+  return Array.isArray(items) ? items : [];
+}
+
+export interface ProjectPreview {
+  name: string;
+  entries?: string[];
+  truncated?: boolean;
+}
+export interface ProjectAccess extends ProjectPreview {
+  id: string;
+  sharedModel?: string;
+  allowEdits: boolean;
+}
 export type ChatEventUnion = ChatEvent | DownloadEvent | ErrorEvent;
 
 export async function* sendMessage(
