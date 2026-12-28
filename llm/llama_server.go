@@ -84,8 +84,7 @@ const (
 )
 
 const (
-	llamaArgFitTargetEnv = "LLAMA_ARG_FIT_TARGET"
-	bytesPerMiB          = 1 << 20
+	bytesPerMiB = 1 << 20
 
 	// mmprojOffloadHeadroom leaves 1 GiB for backend buffers beyond projector weights.
 	mmprojOffloadHeadroom = 1 << 30
@@ -577,7 +576,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		cmd.Stderr = out
 	}
 	cmd.SysProcAttr = LlamaServerSysProcAttr
-	SetupLlamaServerCommandEnv(cmd, exe, launch.gpuLibs, launch.extraEnvsForStart())
+	SetupLlamaServerCommandEnv(cmd, exe, launch.gpuLibs, launch.extraEnvs)
 
 	slog.Info("starting llama-server", "cmd", cmd)
 	slog.Debug("subprocess", "", filteredEnv(cmd.Env))
@@ -605,7 +604,12 @@ func SetupLlamaServerCommandEnv(cmd *exec.Cmd, exe string, gpuLibs []string, ext
 		envUpdates[k] = v
 	}
 
-	libraryPaths := llamaServerLibraryPaths(exe, gpuLibs, envUpdates)
+	// llama.cpp looks for GPU libraries here, and loads them before the one for the
+	// CPU. With GGML_BACKEND_PATH they come after it, and fit then leaves room for
+	// the projector on the wrong device.
+	cmd.Dir = gpuBackendDir(exe, gpuLibs)
+
+	libraryPaths := llamaServerLibraryPaths(exe, gpuLibs)
 	pathEnv := llamaServerLibraryPathEnv()
 	envUpdates[pathEnv] = strings.Join(libraryPaths, string(filepath.ListSeparator))
 
@@ -640,7 +644,18 @@ func llamaServerLibraryPathEnv() string {
 	}
 }
 
-func llamaServerLibraryPaths(exe string, gpuLibs []string, envUpdates map[string]string) []string {
+// gpuBackendDir returns the first folder with a GPU library, if it's not the one
+// llama-server is in.
+func gpuBackendDir(exe string, gpuLibs []string) string {
+	for _, dir := range gpuLibs {
+		if dir != ml.LibOllamaPath && dir != filepath.Dir(exe) && findLlamaServerGPUBackend(dir) != "" {
+			return dir
+		}
+	}
+	return ""
+}
+
+func llamaServerLibraryPaths(exe string, gpuLibs []string) []string {
 	llamaDir := filepath.Dir(exe)
 	seen := map[string]bool{}
 	var libraryPaths []string
@@ -660,11 +675,6 @@ func llamaServerLibraryPaths(exe string, gpuLibs []string, envUpdates map[string
 	for _, dir := range gpuLibs {
 		if dir == ml.LibOllamaPath || dir == llamaDir {
 			continue
-		}
-		if envUpdates["GGML_BACKEND_PATH"] == "" {
-			if backend := findLlamaServerGPUBackend(dir); backend != "" {
-				envUpdates["GGML_BACKEND_PATH"] = backend
-			}
 		}
 		addPath(dir)
 	}
@@ -877,48 +887,7 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 	return false, ""
 }
 
-func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
-	pad, ok := launch.mmprojFitTargetMiB()
-	if !ok {
-		return launch.extraEnvs
-	}
-
-	if existing, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
-		existingTarget, err := strconv.ParseUint(existing, 10, 64)
-		if err != nil {
-			slog.Warn("invalid llama-server fit target", "env", llamaArgFitTargetEnv, "value", existing, "error", err)
-			return launch.extraEnvs
-		}
-
-		envs := cloneStringMap(launch.extraEnvs)
-		envs[llamaArgFitTargetEnv] = strconv.FormatUint(existingTarget+pad, 10)
-		return envs
-	}
-
-	if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok {
-		// Preserve an inherited user override. SetupLlamaServerCommandEnv
-		// will pass it through unless extraEnvs overrides it.
-		return launch.extraEnvs
-	}
-
-	envs := cloneStringMap(launch.extraEnvs)
-	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
-	return envs
-}
-
-func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
-	if len(launch.projectors) == 0 || launch.mmprojMemory == 0 {
-		return 0, false
-	}
-	if disable, _ := launch.mmprojOffloadDisabled(); disable {
-		return 0, false
-	}
-
-	requiredMemory := launch.mmprojMemory + mmprojOffloadHeadroom
-	return (requiredMemory + bytesPerMiB - 1) / bytesPerMiB, true
-}
-
-// mmprojMemoryRequirement is a stopgap until fit accounts for mmproj memory directly.
+// mmprojMemoryRequirement returns the size of the projector's weights.
 func mmprojMemoryRequirement(modelPath string, f *gguf.Model, projectors []string) (uint64, error) {
 	if len(projectors) == 0 {
 		return 0, nil

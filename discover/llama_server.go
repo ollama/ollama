@@ -64,8 +64,6 @@ func llamaServerDiscoverDevices(ctx context.Context, libDirs []string, extraEnvs
 		"--verbose",
 	)
 	cmd.WaitDelay = llamaServerDiscoveryWaitDelay
-	cmd.Env = os.Environ()
-
 	llm.SetupLlamaServerCommandEnv(cmd, llamaServer, libDirs, extraEnvs)
 
 	logutil.Trace("running llama-server for discovery", "cmd", cmd.Path, "libDirs", libDirs)
@@ -142,7 +140,7 @@ func llamaServerDiscoverDevices(ctx context.Context, libDirs []string, extraEnvs
 	// (the brief server startup doesn't print that)
 	cmd2 := exec.CommandContext(ctx, llamaServer, "--list-devices", "--offline", "--verbose")
 	cmd2.WaitDelay = llamaServerDiscoveryWaitDelay
-	cmd2.Env = cmd.Env // reuse same environment
+	llm.SetupLlamaServerCommandEnv(cmd2, llamaServer, libDirs, extraEnvs)
 	listOutput, err := cmd2.CombinedOutput()
 	_, _ = status.Write(listOutput)
 	if err != nil {
