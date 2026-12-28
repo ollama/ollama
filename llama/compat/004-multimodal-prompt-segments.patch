@@ -3,7 +3,7 @@ diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
 @@ -1150,4 +1150,17 @@
  }
-
+ 
 +struct mtmd_prompt_segment {
 +    std::string text;
 +    bool        is_input;
@@ -33,7 +33,7 @@ diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
      for (const auto & part : prompt.parts) {
 @@ -1203,5 +1211,14 @@
      }
-
+ 
 -    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
 +    return tokenize_mtmd_segments(mctx, segs, files, init_opt, is_placeholder);
 +}
