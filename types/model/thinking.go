@@ -158,8 +158,8 @@ func (t *ThinkValue) UnmarshalJSON(data []byte) error {
 }
 
 // MarshalJSON implements json.Marshaler
-func (t *ThinkValue) MarshalJSON() ([]byte, error) {
-	if t == nil || t.Value == nil {
+func (t ThinkValue) MarshalJSON() ([]byte, error) {
+	if t.Value == nil {
 		return []byte("null"), nil
 	}
 	return json.Marshal(t.Value)

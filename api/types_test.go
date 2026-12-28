@@ -1151,6 +1151,27 @@ func TestThinkValueTransportTypes(t *testing.T) {
 	}
 }
 
+func TestChatRequestThinkValueByValue(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		value any
+	}{
+		{"false", false},
+		{"true", true},
+		{"level", "xhigh"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			think := ThinkValue{Value: tt.value}
+			data, err := json.Marshal(map[string]any{"model": "demo", "think": think})
+			require.NoError(t, err)
+			var req ChatRequest
+			require.NoError(t, json.Unmarshal(data, &req))
+			require.NotNil(t, req.Think)
+			require.Equal(t, tt.value, req.Think.Value)
+		})
+	}
+}
+
 func TestToolSchemaKeepsUnmodeledKeywords(t *testing.T) {
 	input := `{
 		"type": "function",
