@@ -96,6 +96,30 @@ func TestNemotron3NanoParser(t *testing.T) {
 			expectedThinking: "",
 			expectedContent:  "Here is my answer.",
 		},
+		{
+			name:             "tool tag mentioned in thinking",
+			input:            "The parser looks for <tool_call> first.</think>Done.",
+			thinkValue:       &api.ThinkValue{Value: true},
+			expectedThinking: "The parser looks for <tool_call> first.",
+			expectedContent:  "Done.",
+		},
+		{
+			name:             "tool tag mentioned in thinking then real call",
+			input:            "The parser looks for <tool_call> first.</think><tool_call><function=echo><parameter=text>hi</parameter></function></tool_call>",
+			thinkValue:       &api.ThinkValue{Value: true},
+			expectedThinking: "The parser looks for <tool_call> first.",
+			expectedCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "echo",
+				Arguments: testArgs(map[string]any{"text": "hi"}),
+			}}},
+		},
+		{
+			name:             "tool tag mentioned in content",
+			input:            "Plan.</think>The <tool_call> tag opens a call and </tool_call> closes it.",
+			thinkValue:       &api.ThinkValue{Value: true},
+			expectedThinking: "Plan.",
+			expectedContent:  "The <tool_call> tag opens a call and </tool_call> closes it.",
+		},
 	}
 
 	for _, tt := range tests {
@@ -544,5 +568,70 @@ func TestNemotron3NanoParser_ToolCallWithoutThinkClose(t *testing.T) {
 	}
 	if diff := cmp.Diff(allCalls, expectedCalls, argsComparer); diff != "" {
 		t.Errorf("calls mismatch (-got +want):\n%s", diff)
+	}
+}
+
+func TestNemotron3NanoParserToolMarkupStreaming(t *testing.T) {
+	cases := []struct {
+		name             string
+		input            string
+		expectedContent  string
+		expectedThinking string
+		expectedCalls    []api.ToolCall
+	}{
+		{
+			name:             "tag mentioned in thinking",
+			input:            "The parser looks for <tool_call> first.</think>Done.",
+			expectedThinking: "The parser looks for <tool_call> first.",
+			expectedContent:  "Done.",
+		},
+		{
+			name:             "tag mentioned in thinking then real call",
+			input:            "The parser looks for <tool_call> first.</think><tool_call><function=echo><parameter=text>hi</parameter></function></tool_call>",
+			expectedThinking: "The parser looks for <tool_call> first.",
+			expectedCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "echo",
+				Arguments: testArgs(map[string]any{"text": "hi"}),
+			}}},
+		},
+		{
+			name:             "close tags in parameter value",
+			input:            "Plan.</think><tool_call>\n<function=echo>\n<parameter=text>a </parameter> </function> b</parameter>\n</function>\n</tool_call>",
+			expectedThinking: "Plan.",
+			expectedCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "echo",
+				Arguments: testArgs(map[string]any{"text": "a </parameter> </function> b"}),
+			}}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, chunkSize := range []int{1, 4, len(tc.input)} {
+				p := &Nemotron3NanoParser{}
+				p.Init(nil, nil, &api.ThinkValue{Value: true})
+
+				var content, thinking string
+				var calls []api.ToolCall
+				for i := 0; i < len(tc.input); i += chunkSize {
+					end := min(i+chunkSize, len(tc.input))
+					c, th, next, err := p.Add(tc.input[i:end], end == len(tc.input))
+					if err != nil {
+						t.Fatalf("chunk %d Add(%q) error: %v", chunkSize, tc.input[i:end], err)
+					}
+					content += c
+					thinking += th
+					calls = append(calls, next...)
+				}
+				if diff := cmp.Diff(content, tc.expectedContent); diff != "" {
+					t.Errorf("chunk %d content mismatch (-got +want):\n%s", chunkSize, diff)
+				}
+				if diff := cmp.Diff(thinking, tc.expectedThinking); diff != "" {
+					t.Errorf("chunk %d thinking mismatch (-got +want):\n%s", chunkSize, diff)
+				}
+				if diff := cmp.Diff(calls, tc.expectedCalls, argsComparer); diff != "" {
+					t.Errorf("chunk %d calls mismatch (-got +want):\n%s", chunkSize, diff)
+				}
+			}
+		})
 	}
 }

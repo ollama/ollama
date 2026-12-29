@@ -117,21 +117,11 @@ func (p *Nemotron3NanoParser) Add(s string, done bool) (content string, thinking
 
 	// Look for end of thinking: </think> or <tool_call> (model may skip </think>)
 	thinkIdx := strings.Index(bufStr, nemotronThinkClose)
-	toolIdx := strings.Index(bufStr, nemotronToolCallOpen)
-
-	var endIdx int = -1
-	var remainder string
+	toolIdx, toolPending := findNemotronToolOpen(bufStr, 0)
 
 	if thinkIdx != -1 && (toolIdx == -1 || thinkIdx < toolIdx) {
-		endIdx = thinkIdx
-		remainder = strings.TrimLeftFunc(bufStr[thinkIdx+len(nemotronThinkClose):], unicode.IsSpace)
-	} else if toolIdx != -1 {
-		endIdx = toolIdx
-		remainder = bufStr[toolIdx:] // Include <tool_call> tag
-	}
-
-	if endIdx != -1 {
-		thinking = strings.TrimRightFunc(bufStr[:endIdx], unicode.IsSpace)
+		thinking = strings.TrimRightFunc(bufStr[:thinkIdx], unicode.IsSpace)
+		remainder := strings.TrimLeftFunc(bufStr[thinkIdx+len(nemotronThinkClose):], unicode.IsSpace)
 		p.buffer.Reset()
 
 		if remainder == "" {
@@ -142,6 +132,24 @@ func (p *Nemotron3NanoParser) Add(s string, done bool) (content string, thinking
 		}
 		return content, thinking, calls, err
 	}
+	if toolIdx != -1 {
+		before := bufStr[:toolIdx]
+		ambiguousStart := len(before) - trailingWhitespaceLen(before)
+		if toolPending {
+			if done {
+				p.buffer.Reset()
+				return "", bufStr, nil, nil
+			}
+			p.buffer.Reset()
+			p.buffer.WriteString(bufStr[ambiguousStart:])
+			return "", bufStr[:ambiguousStart], nil, nil
+		}
+		thinking = strings.TrimRightFunc(before, unicode.IsSpace)
+		p.buffer.Reset()
+		p.state = Nemotron3NanoCollectingContent
+		content, _, calls, err = p.toolParser.Add(bufStr[toolIdx:], done)
+		return content, thinking, calls, err
+	}
 
 	// No end marker - emit unambiguous thinking
 	thinking = p.emitThinking(bufStr)
@@ -150,6 +158,26 @@ func (p *Nemotron3NanoParser) Add(s string, done bool) (content string, thinking
 		p.buffer.Reset()
 	}
 	return "", thinking, nil, nil
+}
+
+// findNemotronToolOpen returns the first <tool_call> tag in buf[from:] that is
+// followed by a function name. A tag followed only by text is literal thinking.
+func findNemotronToolOpen(buf string, from int) (idx int, pending bool) {
+	for {
+		i := strings.Index(buf[from:], nemotronToolCallOpen)
+		if i < 0 {
+			return -1, false
+		}
+		i += from
+		rest := strings.TrimLeftFunc(buf[i+len(nemotronToolCallOpen):], unicode.IsSpace)
+		if strings.HasPrefix(rest, "<function=") {
+			return i, false
+		}
+		if rest == "" || strings.HasPrefix("<function=", rest) {
+			return i, true
+		}
+		from = i + len(nemotronToolCallOpen)
+	}
 }
 
 // emitThinking returns unambiguous thinking content, keeping potential partial tags in buffer
