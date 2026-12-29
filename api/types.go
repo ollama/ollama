@@ -894,7 +894,9 @@ type CreateRequest struct {
 	Parameters map[string]any `json:"parameters,omitempty"`
 
 	// Messages is a list of messages added to the model before chat and generation requests.
-	Messages []Message `json:"messages,omitempty"`
+	// When creating from an existing model, nil inherits its messages and an
+	// empty, non-nil slice removes them.
+	Messages []Message `json:"messages,omitzero"`
 
 	// Renderer is the name of the renderer used when constructing a request to the model.
 	Renderer string `json:"renderer,omitempty"`
