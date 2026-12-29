@@ -1295,16 +1295,12 @@ func (opts *Options) FromMap(m map[string]any) error {
 
 			switch field.Kind() {
 			case reflect.Int:
-				switch t := val.(type) {
-				case int64:
-					field.SetInt(t)
-				case float64:
-					// when JSON unmarshals numbers, it uses float64, not int
-					field.SetInt(int64(t))
-				default:
-					return fmt.Errorf("option %q must be of type integer", key)
+				v, err := intOptionValue(key, val)
+				if err != nil {
+					return err
 				}
-			case reflect.Bool:
+				field.SetInt(int64(v))
+				case reflect.Bool:
 				val, ok := val.(bool)
 				if !ok {
 					return fmt.Errorf("option %q must be of type boolean", key)
@@ -1316,7 +1312,7 @@ func (opts *Options) FromMap(m map[string]any) error {
 				if !ok {
 					return fmt.Errorf("option %q must be of type float32", key)
 				}
-				field.SetFloat(val)
+				if math.IsNaN(val) || math.IsInf(val, 0) || val > math.MaxFloat32 || val < -math.MaxFloat32 { return fmt.Errorf("option %q is out of range", key) }; field.SetFloat(val)
 			case reflect.String:
 				val, ok := val.(string)
 				if !ok {
@@ -1348,17 +1344,12 @@ func (opts *Options) FromMap(m map[string]any) error {
 					}
 					field.Set(reflect.ValueOf(&val))
 				case reflect.Int:
-					var i int
-					switch t := val.(type) {
-					case int64:
-						i = int(t)
-					case float64:
-						i = int(t)
+					v, err := intOptionValue(key, val)
+				if err != nil {
+					return err
+				}
+					field.Set(reflect.ValueOf(&v))
 					default:
-						return fmt.Errorf("option %q must be of type integer", key)
-					}
-					field.Set(reflect.ValueOf(&i))
-				default:
 					return fmt.Errorf("unknown type loading config params: %v %v", field.Kind(), field.Type())
 				}
 			default:
@@ -1489,7 +1480,7 @@ func FormatParams(params map[string][]string) (map[string]any, error) {
 						return nil, fmt.Errorf("invalid float value %s", vals)
 					}
 
-					out[key] = float32(floatVal)
+					if math.IsNaN(floatVal) || math.IsInf(floatVal, 0) { return nil, fmt.Errorf("invalid float value %s", vals) }; out[key] = float32(floatVal)
 				case reflect.Int:
 					intVal, err := strconv.ParseInt(vals[0], 10, 64)
 					if err != nil {
@@ -1534,4 +1525,29 @@ func FormatParams(params map[string][]string) (map[string]any, error) {
 	}
 
 	return out, nil
+}
+
+// intOptionValue converts an integer option value to int, rejecting
+// non-finite and out-of-range values instead of silently overflowing.
+func intOptionValue(key string, val any) (int, error) {
+	switch t := val.(type) {
+	case int64:
+		v := int(t)
+		if int64(v) != t {
+			return 0, fmt.Errorf("option %q is out of range", key)
+		}
+		return v, nil
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) || t < -9223372036854775808.0 || t >= 9223372036854775808.0 {
+			return 0, fmt.Errorf("option %q is out of range", key)
+		}
+		v := int64(t)
+		iv := int(v)
+		if int64(iv) != v {
+			return 0, fmt.Errorf("option %q is out of range", key)
+		}
+		return iv, nil
+	default:
+		return 0, fmt.Errorf("option %q must be of type integer", key)
+	}
 }
