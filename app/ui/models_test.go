@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -564,12 +565,13 @@ func TestProblems(t *testing.T) {
 // tiny is an image of one pixel.
 const tiny = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
 
-// With cloud off, the first model someone gets is one here, though one in the
-// cloud would suit the computer better.
+// On a computer with little memory, the first model someone gets is in the cloud.
+// With cloud off, it's one that's here, or else the smallest to download.
 func TestFirstModelWithoutCloud(t *testing.T) {
+	var here string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/tags" {
-			fmt.Fprint(w, `{"models":[{"name":"tiny:latest","size":2000000000}]}`)
+			fmt.Fprintf(w, `{"models":[%s]}`, here)
 		}
 	}))
 	defer ts.Close()
@@ -578,12 +580,24 @@ func TestFirstModelWithoutCloud(t *testing.T) {
 	defer s.Close()
 	s.fits.Store(&catalog.Room{Bytes: 3e9})
 	settings, _ := s.Store.Settings()
-	settings.SelectedModel = ""
-	s.Store.SetSettings(settings)
-	for off, want := range map[string]string{"": "kimi-k3.1-pro:cloud", "1": "tiny"} {
-		t.Setenv("OLLAMA_NO_CLOUD", off)
-		if got := s.prefs(t.Context()).Model; got != want {
-			t.Errorf("with OLLAMA_NO_CLOUD=%s, the model = %q, want %q", off, got, want)
+	for _, tt := range []struct{ here, saved, off, want string }{
+		{off: "", want: "kimi-k3.1-pro"},
+		{off: "1", want: "gemma4:e2b"},
+		{off: "1", want: "gemma4:e2b", saved: "glm-5.4:cloud"},
+		{off: "", want: "kimi-k3.1-pro", here: `{"name":"tiny:latest","size":2000000000}`},
+		{off: "1", want: "tiny", here: `{"name":"tiny:latest","size":2000000000}`},
+	} {
+		here = tt.here
+		settings.SelectedModel = tt.saved
+		s.Store.SetSettings(settings)
+		t.Setenv("OLLAMA_NO_CLOUD", tt.off)
+		got := s.prefs(t.Context()).Model
+		if catalog.Said(got) != tt.want || catalog.IsCloud(got) != (tt.off == "") {
+			t.Errorf("with OLLAMA_NO_CLOUD=%s and %q here, the model = %q, want %q", tt.off, tt.here, got, tt.want)
+		}
+		list := handle[ModelList](t, s, "model.list", nil).Models
+		if !slices.ContainsFunc(list, func(m catalog.Model) bool { return m.Name == got }) {
+			t.Errorf("with OLLAMA_NO_CLOUD=%s and %q here, %q isn't listed", tt.off, tt.here, got)
 		}
 	}
 }

@@ -32,13 +32,20 @@ type ModelList struct {
 	Models []catalog.Model `json:"models"`
 }
 
-// catalog is what there is to pick from here.
+// catalog is what there is to pick from here. With cloud off, that's at least the
+// smallest model, though this computer may not have room for it.
 func (s *Server) catalog(ctx context.Context) (catalog.Catalog, error) {
 	list, err := s.Client.List(ctx)
 	if err != nil {
 		return catalog.Catalog{}, err
 	}
-	return catalog.New(list.Models, s.room(ctx)), nil
+	room := s.room(ctx)
+	c := catalog.New(list.Models, room)
+	if off, _, _ := s.Store.CloudStatus(); off && !slices.ContainsFunc(c.All(), func(m catalog.Model) bool { return !m.Cloud }) {
+		room.Bytes = catalog.Smallest
+		c = catalog.New(list.Models, room)
+	}
+	return c, nil
 }
 
 // logged is what Ollama logs about this computer as it starts.

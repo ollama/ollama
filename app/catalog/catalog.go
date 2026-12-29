@@ -43,6 +43,9 @@ type Catalog struct {
 	Others []Model `json:"others"`
 }
 
+// Smallest is the memory that the smallest recommended model needs.
+const Smallest = 4 * format.GigaByte
+
 // recommended are the models the app recommends: those in Ollama's cloud, then
 // those that run here, with the memory each needs.
 var recommended = []api.ModelRecommendation{
@@ -55,7 +58,7 @@ var recommended = []api.ModelRecommendation{
 	{Model: "inkling-2-mini", VRAMBytes: 22 * format.GigaByte},
 	{Model: "gemma4:12b", VRAMBytes: 11 * format.GigaByte},
 	{Model: "gemma4:e4b", VRAMBytes: 7 * format.GigaByte},
-	{Model: "gemma4:e2b", VRAMBytes: 4 * format.GigaByte},
+	{Model: "gemma4:e2b", VRAMBytes: Smallest},
 }
 
 // starters are the models to start with, best first: the first that fits. The
