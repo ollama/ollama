@@ -965,7 +965,6 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		// decide when to compact. Each call generates new output tokens.
 		if followUp.Metrics.PromptEvalCount > 0 {
 			usage.PromptEvalCount = followUp.Metrics.PromptEvalCount
-			usage.PromptEvalCachedCount = followUp.Metrics.PromptEvalCachedCount
 		}
 		usage.EvalCount += followUp.Metrics.EvalCount
 

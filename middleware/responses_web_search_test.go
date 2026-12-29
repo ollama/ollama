@@ -81,8 +81,8 @@ func TestWebSearchResponsesWriterNonStreaming(t *testing.T) {
 	if response.Usage == nil || response.Usage.InputTokens != 7 || response.Usage.OutputTokens != 5 {
 		t.Fatalf("usage = %#v", response.Usage)
 	}
-	if response.Usage.InputTokensDetails.CachedTokens != 3 {
-		t.Fatalf("cached input tokens = %d, want 3", response.Usage.InputTokensDetails.CachedTokens)
+	if response.Usage.InputTokensDetails.CachedTokens != 2 {
+		t.Fatalf("cached input tokens = %d, want 2", response.Usage.InputTokensDetails.CachedTokens)
 	}
 	if len(response.Output[1].Content[0].Annotations) != 0 {
 		t.Fatalf("annotations = %#v, want none", response.Output[1].Content[0].Annotations)
@@ -735,7 +735,6 @@ func TestResponsesMiddlewareWebSearchUsageReportsFinalPrompt(t *testing.T) {
 				t.Fatalf("missing usage: %s", recorder.Body.String())
 			}
 			want := openai.ResponsesUsage{InputTokens: 371_000, OutputTokens: 270, TotalTokens: 371_270}
-			want.InputTokensDetails.CachedTokens = 370_500
 			if *response.Usage != want {
 				t.Fatalf("usage = %+v, want %+v", *response.Usage, want)
 			}

@@ -893,7 +893,7 @@ func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 	}
 	// The follow-up prompt already contains the first one, so input usage is
 	// the final prompt rather than a sum; output usage adds up across calls.
-	for _, want := range []string{`"input_tokens":20,`, `"cached_tokens":17}`, `"output_tokens":10,`, `"total_tokens":30}`} {
+	for _, want := range []string{`"input_tokens":20,`, `"cached_tokens":5}`, `"output_tokens":10,`, `"total_tokens":30}`} {
 		if !bytes.Contains(body, []byte(want)) {
 			t.Fatalf("missing %s in token usage: %s", want, body)
 		}
