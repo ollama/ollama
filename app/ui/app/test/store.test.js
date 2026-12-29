@@ -202,6 +202,32 @@ test("a typed model name never implicitly picks the cloud", async () => {
   assert.equal(await page.pickModel("alias"), false);
 });
 
+test("removing one model leaves its other names installed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const deleted = [];
+  const m = { name: "development", also: ["stable", "v1"], installed: true };
+  go["model.delete"] = ({ model }) => deleted.push(model);
+  go["model.here"] = () => [];
+  const next = { name: "stable", installed: true };
+  go["model.list"] = () => ({ models: [next] });
+  page.keep("models", { models: [m, next] });
+  const saved = [];
+  go["prefs.set"] = ({ prefs }) => {
+    saved.push(prefs.model);
+    return { prefs };
+  };
+  await page.pickModel({ name: "development:local", installed: true });
+  page.removeModel(m);
+  t.mock.timers.tick(7000);
+  await new Promise(setImmediate);
+  assert.deepEqual(deleted, ["development"]);
+  assert.deepEqual(saved, ["development:local", "stable"]);
+  page.removeModel({ name: "stable" });
+  await page.undo();
+  t.mock.timers.tick(7000);
+  assert.deepEqual(deleted, ["development"]);
+});
+
 test("files still being read when another chat opens go to the first", async () => {
   let read;
   const added = page.addFiles(new Promise((r) => (read = r)));

@@ -995,10 +995,11 @@ export function removeModel(m: Model) {
   back(true);
   const timer = setTimeout(async () => {
     try {
-      const names = [m.name, ...(m.also ?? [])];
-      for (const model of names) await call("model.delete", { model });
-      const next = kept.here?.find((o) => o.name !== m.name && listedHere(o));
-      if (names.includes(state.app?.prefs.model ?? "") && next)
+      await call("model.delete", { model: m.name });
+      const next = kept.models?.models.find(
+        (o) => !o.cloud && o.installed && !state.removing.includes(o.name),
+      );
+      if (catalogName(state.app?.prefs.model) === m.name && next)
         await setPrefs({ model: next.name, effort: "" });
     } catch (err) {
       toast(err);
@@ -1011,10 +1012,6 @@ export function removeModel(m: Model) {
     back(false);
   });
 }
-
-// listedHere says a model here can chat, as those listed to pick from can.
-const listedHere = (m: Model) =>
-  !!kept.models?.models.some((o) => o.name === m.name && o.installed);
 
 export function pull(model: string) {
   set({ pulls: { ...state.pulls, [model]: { model, completed: 0 } } });

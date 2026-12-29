@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Letters, matched } from "./match";
 import { useLookUp, useModels } from "./Pickers";
 import {
+  catalogName,
   gigabytes,
   pull,
   removeModel,
@@ -38,20 +39,24 @@ export function Models() {
   const others = [
     ...going,
     ...(query.trim() ? [...offered, ...(answer?.models ?? [])] : []),
-  ].filter((m) => !m.cloud && !names.has(m.name) && names.add(m.name));
-  const list = [
-    ...(here ?? []).filter((m) => !gone.includes(m.name)),
-    ...others,
   ]
-    .map((m) => ({
-      m,
-      found:
-        matched([m.name, ...(m.also ?? [])].join(" "), query) ??
-        (answer?.models.some((a) => a.name === m.name)
-          ? new Set<number>()
-          : undefined),
-    }))
-    .filter(({ found }) => found);
+    .map((m) => ({ ...m, name: catalogName(m.name) }))
+    .filter((m) => !m.cloud && !names.has(m.name) && names.add(m.name));
+  // Each name can be removed independently. Count the space they share
+  // only once, beside the first name still shown.
+  const list = [...(here ?? []), ...others].flatMap((m) =>
+    [m.name, ...(m.also ?? [])]
+      .filter((name) => !gone.includes(name))
+      .flatMap((name) => {
+        const found =
+          matched(name, catalogName(query.trim())) ??
+          (answer?.models.some((a) => catalogName(a.name) === name)
+            ? new Set<number>()
+            : undefined);
+        return found ? [{ m: { ...m, name }, found }] : [];
+      })
+      .map((row, i) => ({ ...row, shared: i > 0 })),
+  );
   const note = failed
     ? "Ollama isn't running."
     : !query.trim()
@@ -82,8 +87,8 @@ export function Models() {
             className="min-w-0 flex-1 bg-transparent text-[14px] text-ink outline-none placeholder:text-muted [&::-webkit-search-cancel-button]:appearance-none"
           />
         </label>
-        {list.map(({ m, found }) => (
-          <Line key={m.name} model={m} found={found!} />
+        {list.map(({ m, found, shared }) => (
+          <Line key={m.name} model={m} found={found} shared={shared} />
         ))}
         {(here || failed) && !list.length && (
           <p className="m-0 mt-3 text-[14px] text-muted first-letter:uppercase">
@@ -95,26 +100,31 @@ export function Models() {
   );
 }
 
-// Line is one model: its names, its size, and a button to remove it or to
-// download it.
-function Line({ model: m, found }: { model: Model; found: Set<number> }) {
+// Line is one name with a button to remove it or download it.
+function Line({
+  model: m,
+  found,
+  shared,
+}: {
+  model: Model;
+  found: Set<number>;
+  shared: boolean;
+}) {
   const now = useStore((s) => s.pulls[m.name]);
   const download = useDownload(m);
   const going = now && !now.done;
-  const letters = new Set([...found].filter((i) => i < m.name.length));
   return (
     <div className="flex h-12 items-center gap-3 border-b border-line text-[14px] last:border-0">
       <span className="min-w-0 flex-1 truncate">
-        <Letters name={m.name} found={letters} />
-        {m.also && (
-          <span className="ml-2 text-muted">also {m.also.join(", ")}</span>
-        )}
+        <Letters name={m.name} found={found} />
       </span>
       <span className="text-muted tabular-nums">
         {going
           ? `${now.total ? Math.floor((100 * (now.completed ?? 0)) / now.total) : 0}%`
           : m.installed
-            ? gigabytes(m.size)
+            ? shared
+              ? "Shared"
+              : gigabytes(m.size)
             : download}
       </span>
       {m.installed ? (
