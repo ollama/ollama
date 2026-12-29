@@ -5,236 +5,137 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestDoUpgrade(t *testing.T) {
-	tmpDir := t.TempDir()
-	BundlePath = filepath.Join(tmpDir, "Ollama.app")
-	appContents := filepath.Join(BundlePath, "Contents")
-	appBackupDir = filepath.Join(tmpDir, "backup")
-	appContentsOld := filepath.Join(appBackupDir, "Ollama.app", "Contents")
-	UpdateStageDir = filepath.Join(tmpDir, "updates")
-	UpgradeMarkerFile = filepath.Join(tmpDir, "upgraded")
-	bundle := filepath.Join(UpdateStageDir, "foo", "ollama-darwin.zip")
-
-	err := os.MkdirAll(filepath.Join(appContents, "MacOS"), 0o755)
-	if err != nil {
-		t.Fatal("failed to create empty dirs")
-	}
-	err = os.MkdirAll(filepath.Join(BundlePath, "Contents", "Resources"), 0o755)
-	if err != nil {
-		t.Fatal("failed to create empty dirs")
-	}
-	err = os.MkdirAll(filepath.Dir(bundle), 0o755)
-	if err != nil {
-		t.Fatal("failed to create empty dirs")
-	}
-
-	// No update file, simple failure scenario
-	if err := DoUpgrade(false); err == nil {
-		t.Fatal("expected failure without download")
-	} else if !strings.Contains(err.Error(), "failed to lookup downloads") {
-		t.Fatalf("unexpected error: %s", err.Error())
-	}
-
-	// Start with an unreadable zip file
-	if err := os.WriteFile(bundle, []byte{0x4b, 0x50, 0x40, 0x03, 0x00, 0x0a, 0x00}, 0o755); err != nil {
-		t.Fatalf("failed to create intentionally corrupt zip file: %s", err)
-	}
-	if err := DoUpgrade(false); err == nil {
-		t.Fatal("expected failure with corrupt zip file")
-	} else if !strings.Contains(err.Error(), "unable to open upgrade bundle") {
-		t.Fatalf("unexpected error with corrupt zip file: %s", err)
-	}
-
-	// Generate valid (partial) zip file for remaining scenarios
-	if err := zipCreationHelper(bundle, []testPayload{
-		{
-			Name: "Ollama.app/Contents/MacOS/Ollama",
-			Body: []byte("would be app binary"),
-		},
-		{
-			Name: "Ollama.app/Contents/Resources/ollama",
-			Body: []byte("would be the cli"),
-		},
-		{
-			Name: "Ollama.app/Contents/Resources/dummy",
-			Body: []byte("./ollama"),
-			Mode: os.ModeSymlink,
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// Permission failure on rename
-	if err := os.Chmod(BundlePath, 0o500); err != nil {
-		t.Fatal("failed to remove write permission")
-	}
-	if err := DoUpgrade(false); err == nil {
-		t.Fatal("expected failure with no permission to rename Contents")
-	} else if !strings.Contains(err.Error(), "permission problems") {
-		t.Fatalf("unexpected error with permission failure: %s", err)
-	}
-	if err := os.Chmod(BundlePath, 0o755); err != nil {
-		t.Fatal("failed to restore write permission")
-	}
-
-	// Prior failed upgrade
-	if err := os.MkdirAll(appContentsOld, 0o755); err != nil {
-		t.Fatal("failed to create empty dirs")
-	}
-	if err := DoUpgrade(false); err == nil {
-		t.Fatal("expected failure with old contents existing")
-	} else if !strings.Contains(err.Error(), "prior upgrade failed") {
-		t.Fatalf("unexpected error with old contents: %s", err)
-	}
-	if err := os.RemoveAll(appBackupDir); err != nil {
-		t.Fatal("failed to cleanup dir")
-	}
-
-	// TODO - a failure mode where we revert the backup
-
-	// Happy path
-	if err := DoUpgrade(false); err != nil {
-		t.Fatalf("unexpected error with clean setup: %s", err)
-	}
-	if _, err := os.Stat(appContentsOld); err != nil {
-		t.Fatalf("missing %s", appContentsOld)
-	}
-	if _, err := os.Stat(UpgradeMarkerFile); err != nil {
-		t.Fatalf("missing marker %s", UpgradeMarkerFile)
-	}
-	if _, err := os.Stat(filepath.Join(BundlePath, "Contents", "MacOS", "Ollama")); err != nil {
-		t.Fatalf("missing new App")
-	}
-	if _, err := os.Stat(filepath.Join(BundlePath, "Contents", "Resources", "ollama")); err != nil {
-		t.Fatalf("missing new cli")
-	}
-
-	// Cleanup before next attempt
-	if err := DoPostUpgradeCleanup(); err != nil {
-		t.Fatal("failed to cleanup dir")
-	}
-
-	err = os.MkdirAll(filepath.Dir(bundle), 0o755)
-	if err != nil {
-		t.Fatal("failed to create empty dirs")
-	}
-
-	// Zip file with one corrupt file within to trigger a rollback
-	if err := os.WriteFile(bundle, corruptZipData, 0o755); err != nil {
-		t.Fatalf("failed to create intentionally corrupt zip file: %s", err)
-	}
-	if err := DoUpgrade(false); err == nil {
-		t.Fatal("expected failure with corrupt zip file")
-	} else if !strings.Contains(err.Error(), "failed to open bundle file") {
-		t.Fatalf("unexpected error with corrupt zip file: %s", err)
-	}
-	// Make sure things were restored on partial failure
-	if _, err := os.Stat(appContents); err != nil {
-		t.Fatalf("missing %s", appContents)
-	}
-	if _, err := os.Stat(appContentsOld); err == nil {
-		t.Fatal("old contents still exists")
-	}
-	if _, err := os.Stat(filepath.Join(BundlePath, "Contents", "MacOS", "Ollama")); err != nil {
-		t.Fatalf("missing old App")
-	}
-	if _, err := os.Stat(filepath.Join(BundlePath, "Contents", "Resources", "ollama")); err != nil {
-		t.Fatalf("missing old cli")
+func TestInstallBundle(t *testing.T) {
+	const binary = "Contents/MacOS/Ollama"
+	for _, test := range []string{"success", "corrupt archive", "invalid signature", "failed exchange"} {
+		t.Run(test, func(t *testing.T) {
+			dir := t.TempDir()
+			installed := filepath.Join(dir, "Ollama 2.app")
+			if err := os.MkdirAll(filepath.Join(installed, "Contents", "MacOS"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(installed, binary), []byte("old"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			archive := filepath.Join(t.TempDir(), "update.zip")
+			if test == "corrupt archive" {
+				if err := os.WriteFile(archive, corruptZipData, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := zipCreationHelper(archive, []testPayload{
+				{Name: "Ollama.app/" + binary, Body: []byte("new"), Mode: 0o755},
+				{Name: "Ollama.app/Contents/Resources/link", Body: []byte("../MacOS/Ollama"), Mode: os.ModeSymlink},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			check := func(path, want string) {
+				t.Helper()
+				if data, err := os.ReadFile(path); err != nil || string(data) != want {
+					t.Fatalf("read %s = %q, %v, want %q", path, data, err, want)
+				}
+			}
+			verified := false
+			err := installBundle(archive, installed, false, func(candidate string) error {
+				check(filepath.Join(installed, binary), "old")
+				check(filepath.Join(candidate, "Contents/Resources/link"), "new")
+				verified = true
+				switch test {
+				case "invalid signature":
+					return errors.New("signature rejected")
+				case "failed exchange":
+					// Force the atomic rename itself to fail.
+					if err := os.RemoveAll(candidate); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return nil
+			})
+			if (err == nil) != (test == "success") || verified != (test != "corrupt archive") {
+				t.Fatalf("installBundle error = %v, verified = %v", err, verified)
+			}
+			if test == "success" {
+				check(filepath.Join(installed, binary), "new")
+			} else {
+				check(filepath.Join(installed, binary), "old")
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+				t.Fatalf("leftover staging files %v, %v", entries, err)
+			}
+		})
 	}
 }
 
-func TestDoUpgradeRejectsInvalidBundlePath(t *testing.T) {
-	tmpDir := t.TempDir()
-	BundlePath = filepath.Join(tmpDir, "Ollama.app")
-	appBackupDir = filepath.Join(tmpDir, "backup")
-	UpdateStageDir = filepath.Join(tmpDir, "updates")
-	UpgradeMarkerFile = filepath.Join(tmpDir, "upgraded")
-	bundle := filepath.Join(UpdateStageDir, "foo", "ollama-darwin.zip")
-	invalidTarget := filepath.Join(tmpDir, "invalid-entry")
-
-	if err := os.MkdirAll(filepath.Join(BundlePath, "Contents", "MacOS"), 0o755); err != nil {
-		t.Fatal("failed to create empty dirs")
-	}
-	if err := os.WriteFile(filepath.Join(BundlePath, "Contents", "MacOS", "Ollama"), []byte("old app"), 0o755); err != nil {
-		t.Fatal("failed to create old app")
-	}
-	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
-		t.Fatal("failed to create empty dirs")
-	}
-	if err := zipCreationHelper(bundle, []testPayload{{
-		Name: "Ollama.app/../invalid-entry",
-		Body: []byte("payload"),
-	}}); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := DoUpgrade(false); err == nil {
-		t.Fatal("expected failure with invalid bundle path")
-	} else if !strings.Contains(err.Error(), "bundle contains invalid path") {
-		t.Fatalf("unexpected error with invalid bundle path: %s", err)
-	}
-	if _, err := os.Stat(invalidTarget); err == nil {
-		t.Fatalf("invalid bundle path wrote %s", invalidTarget)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unexpected stat error for %s: %s", invalidTarget, err)
-	}
-	if _, err := os.Stat(filepath.Join(BundlePath, "Contents", "MacOS", "Ollama")); err != nil {
-		t.Fatalf("old app was not restored: %s", err)
+func TestAuthorizeOnlyInteractiveSystemReplacement(t *testing.T) {
+	if !mayAuthorizeReplacement(SystemWidePath, true, os.ErrPermission) ||
+		mayAuthorizeReplacement(SystemWidePath, false, os.ErrPermission) ||
+		mayAuthorizeReplacement("/Applications/Ollama 2.app", true, os.ErrPermission) ||
+		mayAuthorizeReplacement(SystemWidePath, true, os.ErrNotExist) {
+		t.Fatal("unexpected authorization decision")
 	}
 }
 
-func TestDoUpgradeAtStartup(t *testing.T) {
-	tmpDir := t.TempDir()
-	BundlePath = filepath.Join(tmpDir, "Ollama.app")
-	appBackupDir = filepath.Join(tmpDir, "backup")
-	UpdateStageDir = filepath.Join(tmpDir, "updates")
-	UpgradeMarkerFile = filepath.Join(tmpDir, "upgraded")
-	bundle := filepath.Join(UpdateStageDir, "foo", "ollama-darwin.zip")
-
-	if err := DoUpgradeAtStartup(); err == nil {
-		t.Fatal("expected failure without download")
-	} else if !strings.Contains(err.Error(), "failed to lookup downloads") {
-		t.Fatalf("unexpected error: %s", err.Error())
-	}
-
-	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
-		t.Fatal("failed to create empty dirs")
-	}
-
-	if err := zipCreationHelper(bundle, []testPayload{
-		{
-			Name: "Ollama.app/Contents/MacOS/Ollama",
-			Body: []byte("would be app binary"),
-		},
-		{
-			Name: "Ollama.app/Contents/Resources/ollama",
-			Body: []byte("would be the cli"),
-		},
-		{
-			Name: "Ollama.app/Contents/Resources/dummy",
-			Body: []byte("./ollama"),
-			Mode: os.ModeSymlink,
-		},
-	}); err != nil {
+func TestDoUpgradeAtStartupRejectsInvalidSignature(t *testing.T) {
+	setupUpdateTest(t)
+	oldPath, oldMarker := BundlePath, UpgradeMarkerFile
+	t.Cleanup(func() { BundlePath, UpgradeMarkerFile = oldPath, oldMarker })
+	BundlePath = filepath.Join(t.TempDir(), "Ollama.app")
+	UpgradeMarkerFile = filepath.Join(t.TempDir(), "upgraded")
+	if err := os.Mkdir(BundlePath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	if err := DoUpgradeAtStartup(); err != nil {
-		t.Fatalf("unexpected error with verification failure: %s", err)
+	bundle := filepath.Join(UpdateStageDir, "foo", Installer)
+	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(bundle); err == nil {
-		t.Fatalf("unverified bundle still exists %s", bundle)
+	if err := zipCreationHelper(bundle, []testPayload{{Name: "Ollama.app/Contents/MacOS/Ollama", Body: []byte("unsigned")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := DoUpgradeAtStartup(); !errors.Is(err, errInvalidBundle) {
+		t.Fatalf("rejected update would trigger a relaunch: %v", err)
+	}
+	for _, path := range []string{bundle, UpgradeMarkerFile} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected %s: %v", path, err)
+		}
+	}
+}
+
+func TestRejectAdHocSignature(t *testing.T) {
+	app := filepath.Join(t.TempDir(), "Ollama.app")
+	if err := os.MkdirAll(filepath.Join(app, "Contents/MacOS"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []struct{ src, dst string }{
+		{"/usr/bin/true", "MacOS/Ollama"},
+		{"../darwin/Ollama.app/Contents/Info.plist", "Info.plist"},
+	} {
+		data, err := os.ReadFile(file.src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(app, "Contents", file.dst), data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"--force", "--sign", "-", app}, {"--verify", "--strict", app}} {
+		if out, err := exec.Command("/usr/bin/codesign", args...).CombinedOutput(); err != nil {
+			t.Fatalf("codesign: %s: %v", out, err)
+		}
+	}
+	if err := verifyExtractedBundle(app); err == nil {
+		t.Fatal("accepted a valid ad hoc signature with Ollama's identifier")
 	}
 }
 
 func TestVerifyDownloadFailures(t *testing.T) {
+	setupUpdateTest(t)
 	tmpDir := t.TempDir()
-	BundlePath = filepath.Join(tmpDir, "Ollama.app")
-	UpdateStageDir = filepath.Join(tmpDir, "staging")
 	bundle := filepath.Join(UpdateStageDir, "foo", "ollama-darwin.zip")
 	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
 		t.Fatal("failed to create empty dirs")
@@ -244,6 +145,11 @@ func TestVerifyDownloadFailures(t *testing.T) {
 		in       []testPayload
 		expected string
 	}{
+		{"wrong root", []testPayload{{Name: "Another.app/Contents/Ollama"}}, "bundle contains invalid path"},
+		{"cyclic links", []testPayload{
+			{Name: "Ollama.app/a", Body: []byte("b"), Mode: os.ModeSymlink},
+			{Name: "Ollama.app/b", Body: []byte("a"), Mode: os.ModeSymlink},
+		}, "bundle contains invalid symlink"},
 		{"invalid symlink target", []testPayload{
 			{
 				Name: "Ollama.app/",
@@ -326,6 +232,7 @@ func zipCreationHelper(filename string, files []testPayload) error {
 		return err
 	}
 
+	defer fd.Close()
 	w := zip.NewWriter(fd)
 	for _, file := range files {
 		fh := &zip.FileHeader{

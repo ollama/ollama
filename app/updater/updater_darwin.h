@@ -12,5 +12,5 @@ AuthorizationRef getAuthorization(NSString *authorizationPrompt,
 
 AuthorizationRef getAppInstallAuthorization();
 
-const char* verifyExtractedBundle(char *path);
+OSStatus verifyExtractedBundle(const char *path);
 bool chownWithAuthorization(const char *user);
