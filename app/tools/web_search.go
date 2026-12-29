@@ -103,7 +103,7 @@ func (w *WebSearch) Execute(ctx context.Context, args map[string]any) (any, stri
 	}
 	// Cap here rather than in performWebSearch: the browser tools share
 	// that call and page through the full text themselves.
-	truncateSearchResults(result)
+	truncateSearchResults(result, maxResults)
 	for _, result := range result.Results {
 		addAllowedDirectURL(ctx, result.URL)
 	}
@@ -111,14 +111,16 @@ func (w *WebSearch) Execute(ctx context.Context, args map[string]any) (any, stri
 	return result, "", nil
 }
 
-// truncateSearchResults bounds each result's content so a single oversized
-// result cannot push the follow-up request past the model's context limit.
-func truncateSearchResults(result *SearchResponse) {
+// truncateSearchResults drops results beyond the requested count and
+// bounds each result's content so a single oversized result cannot push
+// the follow-up request past the model's context limit.
+func truncateSearchResults(result *SearchResponse, maxResults int) {
 	if result == nil {
 		return
 	}
-	if len(result.Results) > maxWebSearchResults {
-		result.Results = result.Results[:maxWebSearchResults]
+	limit := min(max(maxResults, 0), maxWebSearchResults)
+	if len(result.Results) > limit {
+		result.Results = result.Results[:limit]
 	}
 	for i := range result.Results {
 		result.Results[i].Content = truncateRunes(result.Results[i].Content, maxWebSearchContentRunes)

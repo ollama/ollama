@@ -16,7 +16,7 @@ func TestTruncateSearchResultsBoundsOversizedContent(t *testing.T) {
 		{Title: "small", URL: "https://example.com/small", Content: "short snippet"},
 	}}
 
-	truncateSearchResults(result)
+	truncateSearchResults(result, maxWebSearchResults)
 
 	got := result.Results[0].Content
 	want := strings.Repeat("x", maxWebSearchContentRunes) + webSearchTruncationMarker
@@ -33,7 +33,7 @@ func TestTruncateSearchResultsKeepsMultibyteCharactersWhole(t *testing.T) {
 		{Content: strings.Repeat("电", maxWebSearchContentRunes+100)},
 	}}
 
-	truncateSearchResults(result)
+	truncateSearchResults(result, maxWebSearchResults)
 
 	got := result.Results[0].Content
 	if !utf8.ValidString(got) {
@@ -50,9 +50,34 @@ func TestTruncateSearchResultsCapsResultCount(t *testing.T) {
 		result.Results = append(result.Results, SearchResult{Content: "snippet"})
 	}
 
-	truncateSearchResults(result)
+	truncateSearchResults(result, maxWebSearchResults)
 
 	if len(result.Results) != maxWebSearchResults {
 		t.Fatalf("results = %d, want %d", len(result.Results), maxWebSearchResults)
+	}
+}
+
+func TestTruncateSearchResultsCapsToRequestedCount(t *testing.T) {
+	// The API may return more than max_results asked for; only the
+	// requested number should reach the model.
+	result := &SearchResponse{}
+	for range 8 {
+		result.Results = append(result.Results, SearchResult{Content: "snippet"})
+	}
+
+	truncateSearchResults(result, 3)
+
+	if len(result.Results) != 3 {
+		t.Fatalf("results = %d, want 3", len(result.Results))
+	}
+}
+
+func TestTruncateStringKeepsMultibyteCharactersWhole(t *testing.T) {
+	got := truncateString(strings.Repeat("电", 500), 400)
+	if !utf8.ValidString(got) || utf8.RuneCountInString(got) != 400 {
+		t.Fatalf("truncateString = %d runes, valid UTF-8: %v", utf8.RuneCountInString(got), utf8.ValidString(got))
+	}
+	if got := truncateString("short", 400); got != "short" {
+		t.Fatalf("truncateString changed short input: %q", got)
 	}
 }
