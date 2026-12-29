@@ -50,15 +50,31 @@ func (r registryChallenge) URL() (*url.URL, error) {
 	return redirectURL, nil
 }
 
-func getAuthorizationToken(ctx context.Context, challenge registryChallenge, originalHost string) (string, error) {
+func getAuthorizationToken(ctx context.Context, challenge registryChallenge, original *url.URL) (string, error) {
 	redirectURL, err := challenge.URL()
 	if err != nil {
 		return "", err
 	}
 
+	if original == nil {
+		return "", fmt.Errorf("missing original registry URL")
+	}
+
+	if redirectURL.User != nil {
+		return "", fmt.Errorf("refusing to authenticate to realm with user info")
+	}
+
+	if !strings.EqualFold(redirectURL.Scheme, "http") && !strings.EqualFold(redirectURL.Scheme, "https") {
+		return "", fmt.Errorf("refusing to authenticate to realm with unsupported scheme %q", redirectURL.Scheme)
+	}
+
+	if original != nil && strings.EqualFold(original.Scheme, "https") && strings.EqualFold(redirectURL.Scheme, "http") {
+		return "", fmt.Errorf("refusing to downgrade registry authentication from https to http for realm host %q", redirectURL.Host)
+	}
+
 	// Validate that the realm host matches the original request host to prevent sending tokens cross-origin.
-	if redirectURL.Host != originalHost {
-		return "", fmt.Errorf("realm host %q does not match original host %q", redirectURL.Host, originalHost)
+	if !strings.EqualFold(redirectURL.Host, original.Host) {
+		return "", fmt.Errorf("realm host %q does not match original host %q", redirectURL.Host, original.Host)
 	}
 
 	sha256sum := sha256.Sum256(nil)
