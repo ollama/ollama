@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -26,6 +28,17 @@ func commandContext(ctx context.Context, name string, arg ...string) *exec.Cmd {
 
 func terminate(proc *os.Process) error {
 	return proc.Signal(os.Interrupt)
+}
+
+func processStartNanos(pid int) (int64, error) {
+	p, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return 0, err
+	}
+	if int(p.Proc.P_pid) != pid {
+		return 0, os.ErrProcessDone
+	}
+	return p.Proc.P_starttime.Nano(), nil
 }
 
 func terminated(pid int) (bool, error) {

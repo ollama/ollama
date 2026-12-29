@@ -106,51 +106,72 @@ func ollamaServeArgs(args []string) bool {
 	return false
 }
 
-// cleanup checks the pid file for a running ollama process
-// and shuts it down gracefully if it is running
+func removePIDFile(pid string) {
+	// A replacement app may already have started its own server.
+	if data, err := os.ReadFile(pidFile); err == nil && string(data) == pid {
+		if err := os.Remove(pidFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("failed to remove pid file", "err", err)
+		}
+	}
+}
+
+// cleanup stops a server left behind by a previous app instance.
 func cleanup() error {
-	data, err := os.ReadFile(pidFile)
+	info, err := os.Stat(pidFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
-	defer os.Remove(pidFile)
-
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	data, err := os.ReadFile(pidFile)
 	if err != nil {
 		return err
+	}
+	defer removePIDFile(string(data))
+
+	n, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 32)
+	if err != nil {
+		return err
+	}
+	pid := int(n)
+	if pid <= 1 || pid == os.Getpid() {
+		return nil
 	}
 
 	proc, err := os.FindProcess(pid)
 	if err != nil {
 		return nil
 	}
+	defer proc.Release()
 
-	ok, err := terminated(pid)
-	if err != nil {
-		slog.Debug("cleanup: error checking if terminated", "pid", pid, "err", err)
+	// A PID can be reused, even by another ollama serve. Check again
+	// before escalating if the original process exits during shutdown.
+	sameServer := func() bool {
+		if !ollamaServeProcess(pid) {
+			return false
+		}
+		started, err := processStartNanos(pid)
+		return err == nil && started > 0 && started <= info.ModTime().UnixNano()
 	}
-	if ok {
+	if !sameServer() {
 		return nil
 	}
 
 	slog.Info("detected previous ollama process, cleaning up", "pid", pid)
-	return stop(proc)
+	return stop(proc, func() error {
+		if !sameServer() {
+			return nil
+		}
+		return proc.Kill()
+	})
 }
 
-// stop waits for a process with the provided pid to exit by polling
-// `terminated(pid)`. If the process has not exited within 5 seconds, it logs a
-// warning and kills the process.
-func stop(proc *os.Process) error {
-	if proc == nil {
-		return nil
-	}
-
+// stop gives the server five seconds to exit before forcing it to stop.
+func stop(proc *os.Process, kill func() error) error {
 	if err := terminate(proc); err != nil {
 		slog.Warn("graceful terminate failed, killing", "err", err)
-		return proc.Kill()
+		return kill()
 	}
 
 	deadline := time.NewTimer(5 * time.Second)
@@ -160,7 +181,7 @@ func stop(proc *os.Process) error {
 		select {
 		case <-deadline.C:
 			slog.Warn("timeout waiting for graceful shutdown; killing", "pid", proc.Pid)
-			return proc.Kill()
+			return kill()
 		default:
 			ok, err := terminated(proc.Pid)
 			if err != nil {
@@ -197,6 +218,13 @@ func (s *Server) Run(ctx context.Context) error {
 
 		cmd, err := s.cmd(ctx)
 		if err != nil {
+			// A writer can hold the settings database past SQLite's busy
+			// timeout. Retry at the normal restart interval until shutdown.
+			if store.IsBusy(err) {
+				slog.Warn("server settings database is busy, retrying", "error", err)
+				continue
+			}
+			slog.Error("failed to load server settings", "error", err)
 			return err
 		}
 
@@ -204,12 +232,17 @@ func (s *Server) Run(ctx context.Context) error {
 			return err
 		}
 
-		err = os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
-		if err != nil {
-			slog.Warn("failed to write pid file", "file", pidFile, "err", err)
+		pid := strconv.Itoa(cmd.Process.Pid)
+		pidErr := os.WriteFile(pidFile, []byte(pid), 0o644)
+		if pidErr != nil {
+			slog.Warn("failed to write pid file", "file", pidFile, "err", pidErr)
 		}
 
-		if err = cmd.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+		err = cmd.Wait()
+		if pidErr == nil {
+			removePIDFile(pid)
+		}
+		if err != nil && !errors.Is(err, context.Canceled) {
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && !s.dev && !reaped {
 				reaped = true
@@ -277,7 +310,7 @@ func (s *Server) cmd(ctx context.Context) (*exec.Cmd, error) {
 		if cmd.Process == nil {
 			return nil
 		}
-		return stop(cmd.Process)
+		return stop(cmd.Process, cmd.Process.Kill)
 	}
 
 	return cmd, nil
