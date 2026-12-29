@@ -57,7 +57,22 @@ RUN dnf install -y cuda-toolkit-${CUDA13VERSION//./-}
 ENV PATH=/usr/local/cuda-13/bin:$PATH
 
 FROM base AS rocm-7-deps
+ARG ROCMVERSION
 ENV PATH=/opt/rocm/llvm/bin:/opt/rocm/hcc/bin:/opt/rocm/hip/bin:/opt/rocm/bin:$PATH
+# Replace hipBLAS with a build that does not link rocSOLVER, which ggml does not use.
+RUN curl --retry 3 -fsSL https://github.com/ROCm/rocm-libraries/releases/download/rocm-${ROCMVERSION}/hipblas.tar.gz -o /tmp/hipblas.tar.gz \
+    && tar xzf /tmp/hipblas.tar.gz -C /tmp \
+    && cmake -S /tmp/hipblas -B /tmp/hipblas/build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_COMPILER=clang++ \
+        -DCMAKE_CXX_FLAGS=--gcc-toolchain=/opt/rh/gcc-toolset-13/root/usr \
+        -DCMAKE_INSTALL_PREFIX=/opt/rocm \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+        -DBUILD_WITH_SOLVER=OFF \
+    && cmake --build /tmp/hipblas/build \
+    && cmake --install /tmp/hipblas/build \
+    && rm -rf /tmp/hipblas /tmp/hipblas.tar.gz
 
 FROM base AS vulkan-deps
 ARG VULKANVERSION
