@@ -154,7 +154,7 @@ func UpdateAvailable(ver string) error {
 	return nil
 }
 
-func osRun(_ func(), startHidden bool, urlSchemeRequest string) {
+func osRun(startUpdates func(), startHidden bool, urlSchemeRequest string) {
 	tray, err := newTrayIcon(app)
 	if err != nil {
 		log.Fatalf("Failed to start: %s", err)
@@ -191,12 +191,13 @@ func osRun(_ func(), startHidden bool, urlSchemeRequest string) {
 		}
 	}
 	if !startHidden || urlSchemeRequest != "" {
-		showPendingUpdate()
+		appUpdater.NotifyPending(UpdateAvailable)
 	}
 	runInitialWindowsUI(startHidden, urlSchemeRequest, func() {
 		prepareWindowsUpdate(startHiddenTasks, app.Quit)
 	}, handleURLSchemeInCurrentInstance, openUI)
 
+	startUpdates()
 	tray.Run() // This will block the main thread
 }
 
@@ -302,7 +303,7 @@ func revealCommand(path string, folder bool) *exec.Cmd {
 }
 
 func logStartup() {
-	slog.Info("starting Ollama", "app", appPath, "version", version.Version, "OS", updater.UserAgentOS)
+	slog.Info("starting Ollama", "app", appPath, "version", version.Version, "OS", updater.UserAgentOS())
 }
 
 func runInBackground() {

@@ -9,30 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/ollama/ollama/app/store"
+	"testing/synctest"
 )
-
-func preferenceUpdater(t *testing.T, enabled bool) *Updater {
-	t.Helper()
-	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}
-	t.Cleanup(func() { st.Close() })
-	u := &Updater{Store: st, checkNow: make(chan struct{}, 1)}
-	setAutomatic(t, u, enabled)
-	return u
-}
-
-func setAutomatic(t *testing.T, u *Updater, enabled bool) {
-	t.Helper()
-	settings, err := u.Store.Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	settings.AutoUpdateEnabled = enabled
-	if err := u.Store.SetSettings(settings); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestWindowAndStartupRestart(t *testing.T) {
 	u := new(Updater)
@@ -52,91 +30,94 @@ func TestWindowAndStartupRestart(t *testing.T) {
 }
 
 func TestPreferenceChangeCancelsActiveDownload(t *testing.T) {
-	setupUpdateTest(t)
-	u := preferenceUpdater(t, true)
-	started := make(chan struct{})
-	u.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		close(started)
-		<-req.Context().Done()
-		return nil, req.Context().Err()
-	})}
-	done := make(chan error, 1)
-	go func() {
-		done <- u.download(t.Context(), UpdateResponse{UpdateURL: "https://example.invalid/download"}, true)
-	}()
-	<-started
-	setAutomatic(t, u, false)
-	u.PreferencesChanged(nil)
-	if err := <-done; !errors.Is(err, context.Canceled) || IsUpdatePending() {
-		t.Fatalf("cancellation returned %v, pending = %v", err, IsUpdatePending())
-	}
-
-	setAutomatic(t, u, true)
-	u.PreferencesChanged(nil)
-	select {
-	case <-u.checkNow:
-	default:
-		t.Fatal("re-enabling should request a check")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		u := testUpdater(t)
+		var started bool
+		u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			started = true
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+		done := make(chan error, 1)
+		go func() { done <- u.Download(t.Context(), testRelease()) }()
+		synctest.Wait()
+		if !started {
+			t.Fatal("download did not start")
+		}
+		u.store = testStore{enabled: false}
+		u.PreferencesChanged()
+		if err := <-done; !errors.Is(err, context.Canceled) || hasPending(t, u) {
+			t.Fatalf("cancelled download: %v", err)
+		}
+	})
 }
 
 func TestAutomaticUpdatePolicy(t *testing.T) {
-	for _, tc := range []string{"disabled", "unreadable", "fast", "window"} {
-		t.Run(tc, func(t *testing.T) {
-			setupUpdateTest(t)
-			u := preferenceUpdater(t, tc == "fast" || tc == "window")
-			if tc == "window" {
+	for _, tc := range []struct {
+		name  string
+		store testStore
+		fast  bool
+	}{
+		{"disabled", testStore{}, false},
+		{"unreadable", testStore{enabled: true, err: errors.New("read settings")}, false},
+		{"fast", testStore{enabled: true}, true},
+		{"window", testStore{enabled: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := testUpdater(t)
+			u.store = tc.store
+			if tc.name == "window" {
 				u.WindowOpening()
-			}
-			if tc == "unreadable" {
-				u.Store = &store.Store{DBPath: t.TempDir()} // A directory cannot be a database.
-				defer u.Store.Close()
-			}
-			if tc == "disabled" || tc == "unreadable" {
-				if err := u.download(t.Context(), UpdateResponse{}, true); !errors.Is(err, errAutomaticUpdatesDisabled) {
+			} else if !tc.fast {
+				if err := u.Download(t.Context(), testRelease()); !errors.Is(err, errAutomaticUpdatesDisabled) {
 					t.Fatalf("automatic download returned %v", err)
 				}
 			}
-			path := filepath.Join(UpdateStageDir, "update-1", Installer)
+			path := filepath.Join(u.stageDir, "update-1", installerName)
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			publishFixture(t, path)
-			if tc == "disabled" {
-				setAutomatic(t, u, true)
-				notified := false
-				u.PreferencesChanged(func(string) error { notified = true; return nil })
-				if !notified {
-					t.Fatal("re-enabling skipped the pending notification")
-				}
-				setAutomatic(t, u, false)
-			}
-			// Same-size edit detects whether installation was attempted without
-			// needing a signed payload or launching the installer.
+			publishFixture(t, u, path)
+			// A same-size edit reaches the digest check only if installation
+			// was actually attempted, without ever running an installer.
 			if err := os.WriteFile(path, []byte("modified"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if installed, err := u.InstallAtStartup(tc == "fast"); installed || err != nil || !IsUpdatePending() {
-				t.Fatalf("hidden startup installed = %v, err = %v", installed, err)
+			if started, err := u.InstallAtStartup(tc.fast); started || err != nil || !hasPending(t, u) {
+				t.Fatalf("hidden startup started = %v, err = %v", started, err)
 			}
-			if err := u.installPending(&installRequest{interactive: true}); err == nil || IsUpdatePending() {
+			if err := u.installPending(&installRequest{interactive: true}); err == nil || hasPending(t, u) {
 				t.Fatalf("manual installation did not reach verification: %v", err)
 			}
 		})
 	}
 }
 
+func TestDisableDuringVerification(t *testing.T) {
+	u := testUpdater(t)
+	u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return response(200, "payload"), nil
+	})
+	u.verify = func(string) error {
+		u.store = testStore{}
+		u.PreferencesChanged()
+		return nil
+	}
+	if err := u.Download(t.Context(), testRelease()); !errors.Is(err, context.Canceled) || hasPending(t, u) {
+		t.Fatalf("download after disabling: %v", err)
+	}
+}
+
 // A click on a stale tray item must leave a download in progress alone.
 func TestInstallWithoutPendingUpdate(t *testing.T) {
-	setupUpdateTest(t)
-	VerifyDownload = func(string) error { return nil }
-	u := preferenceUpdater(t, true)
+	u := testUpdater(t)
+	u.verify = func(string) error { return nil }
 	started := make(chan struct{})
 	finish := make(chan struct{})
-	u.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
 			close(started)
 			select {
@@ -146,10 +127,10 @@ func TestInstallWithoutPendingUpdate(t *testing.T) {
 			}
 		}
 		return response(200, "payload"), nil
-	})}
+	})
 	done := make(chan error, 1)
 	go func() {
-		done <- u.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: "https://example.invalid/new"})
+		done <- u.Download(t.Context(), testRelease())
 	}()
 	<-started
 	if ok, err := u.InstallAtStartup(false); ok || err != nil {
@@ -159,7 +140,7 @@ func TestInstallWithoutPendingUpdate(t *testing.T) {
 		t.Error("install succeeded with no ready update")
 	}
 	close(finish)
-	if err := <-done; err != nil || !IsUpdatePending() {
+	if err := <-done; err != nil || !hasPending(t, u) {
 		t.Fatalf("download did not complete: %v", err)
 	}
 }

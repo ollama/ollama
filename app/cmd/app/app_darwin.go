@@ -28,23 +28,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var ollamaPath = func() string {
-	if updater.BundlePath != "" {
-		return filepath.Join(updater.BundlePath, "Contents", "Resources", "ollama")
-	}
+var appLogPath = filepath.Join(os.Getenv("HOME"), ".ollama", "logs", "app.log")
 
-	pwd, err := os.Getwd()
-	if err != nil {
-		slog.Warn("failed to get pwd", "error", err)
-		return ""
-	}
-	return filepath.Join(pwd, "ollama")
-}()
-
-var (
-	isApp      = updater.BundlePath != ""
-	appLogPath = filepath.Join(os.Getenv("HOME"), ".ollama", "logs", "app.log")
-)
+func isApp() bool {
+	return appUpdater != nil && appUpdater.BundlePath() != ""
+}
 
 // StartUI shows the window at one of the app's paths, such as /settings.
 //
@@ -82,7 +70,7 @@ func StartUpdate() {
 
 //export darwinShowPendingUpdate
 func darwinShowPendingUpdate() {
-	showPendingUpdate()
+	appUpdater.NotifyPending(UpdateAvailable)
 }
 
 //export darwinStartHiddenTasks
@@ -112,7 +100,11 @@ func init() {
 
 // prepareLaunch reports whether this instance should continue startup.
 func prepareLaunch(opts launchOptions) bool {
-	if !isApp {
+	return prepareMacLaunch(appUpdater.BundlePath(), opts)
+}
+
+func prepareMacLaunch(bundle string, opts launchOptions) bool {
+	if bundle == "" {
 		return true
 	}
 	if opts.atLogin {
@@ -126,7 +118,6 @@ func prepareLaunch(opts launchOptions) bool {
 	}
 
 	// Respect Finder's "Keep Both" option, e.g. /Applications/Ollama 2.app.
-	bundle := updater.BundlePath
 	var running unix.Stat_t
 	var fs unix.Statfs_t
 	var moving bool
@@ -564,9 +555,10 @@ func runDarwinAppSyncBarrier(moving bool) error {
 }
 
 func installSymlink() {
-	if !isApp {
+	if !isApp() {
 		return
 	}
+	ollamaPath := filepath.Join(appUpdater.BundlePath(), "Contents", "Resources", "ollama")
 	cliPath := C.CString(ollamaPath)
 	defer C.free(unsafe.Pointer(cliPath))
 
@@ -597,7 +589,7 @@ func installSymlink() {
 func UpdateAvailable(ver string) error {
 	slog.Debug("update detected, adjusting menu")
 	// TODO (jmorganca): find a better check for development mode than checking the bundle path
-	if updater.BundlePath != "" {
+	if isApp() {
 		C.updateAvailable()
 		if page != nil {
 			page.UpdateReady(ver)
@@ -606,7 +598,7 @@ func UpdateAvailable(ver string) error {
 	return nil
 }
 
-func osRun(_ func(), startHidden bool, _ string) {
+func osRun(startUpdates func(), startHidden bool, _ string) {
 	handoffSignal := make(chan os.Signal, 1)
 	handoffDone := make(chan struct{})
 	signal.Notify(handoffSignal, syscall.SIGUSR1)
@@ -621,10 +613,11 @@ func osRun(_ func(), startHidden bool, _ string) {
 		}
 	}()
 
-	if isApp && !devMode {
+	if isApp() && !devMode {
 		C.removeLegacyLoginItems()
 	}
 	go migrateClaude()
+	startUpdates()
 
 	// Run the native macOS app
 	// Note: this will block until the app is closed
@@ -637,13 +630,13 @@ func quit() {
 }
 
 func LaunchNewApp() {
-	appName := C.CString(updater.BundlePath)
+	appName := C.CString(appUpdater.BundlePath())
 	defer C.free(unsafe.Pointer(appName))
 	C.launchApp(appName)
 }
 
 func openLicenses() error {
-	path := filepath.Join(filepath.Dir(ollamaPath), licensesFile)
+	path := filepath.Join(appUpdater.BundlePath(), "Contents", "Resources", licensesFile)
 	return exec.Command("/usr/bin/open", path).Run()
 }
 
@@ -658,7 +651,7 @@ func revealCommand(path string, folder bool) *exec.Cmd {
 type launchAgent struct{}
 
 func systemLoginItem() ui.LoginItem {
-	if !isApp {
+	if !isApp() {
 		return nil
 	}
 	return launchAgent{}
@@ -685,7 +678,7 @@ func (item launchAgent) SetEnabled(enabled bool) error {
 }
 
 func logStartup() {
-	appPath := updater.BundlePath
+	appPath := appUpdater.BundlePath()
 	if appPath == updater.SystemWidePath {
 		// Detect sandboxed scenario
 		exe, err := os.Executable()
@@ -700,15 +693,15 @@ func logStartup() {
 			}
 		}
 	}
-	slog.Info("starting Ollama", "app", appPath, "version", version.Version, "OS", updater.UserAgentOS)
+	slog.Info("starting Ollama", "app", appPath, "version", version.Version, "OS", updater.UserAgentOS())
 }
 
 func runInBackground() {
-	cmd := exec.Command(filepath.Join(updater.BundlePath, "Contents", "MacOS", "Ollama"), "--login")
+	cmd := exec.Command(filepath.Join(appUpdater.BundlePath(), "Contents", "MacOS", "Ollama"), "--login")
 	// Unregistering the agent stops its process group. Keep the app running.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Run(); err != nil {
-		slog.Error("failed to run Ollama", "bundlePath", updater.BundlePath, "error", err)
+		slog.Error("failed to run Ollama", "bundlePath", appUpdater.BundlePath(), "error", err)
 		os.Exit(1)
 	}
 }

@@ -31,10 +31,10 @@ func (u *Updater) beginStartupRestart() bool {
 // Keep the effective preference in one place. A missing or unreadable setting
 // must never authorize an automatic download or installation.
 func (u *Updater) automaticUpdatesEnabled() bool {
-	if u.Store == nil {
+	if u.store == nil {
 		return false
 	}
-	settings, err := u.Store.Settings()
+	settings, err := u.store.Settings()
 	if err != nil {
 		slog.Warn("cannot read automatic update preference", "error", err)
 		return false
@@ -43,27 +43,35 @@ func (u *Updater) automaticUpdatesEnabled() bool {
 }
 
 // PreferencesChanged runs after saving the new preference.
-func (u *Updater) PreferencesChanged(notify func(string) error) {
+func (u *Updater) PreferencesChanged() {
 	if !u.automaticUpdatesEnabled() {
-		u.CancelOngoingDownload()
-		return
-	}
-	if s, _ := readPending(); s != nil {
-		if err := notify(s.UpdateVersion); err != nil {
-			slog.Warn("unable to show pending update", "error", err)
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if u.cancelDownload != nil {
+			u.cancelDownload()
 		}
 		return
 	}
-	u.TriggerImmediateCheck()
+	select {
+	case u.reenabled <- struct{}{}:
+	default: // already queued
+	}
 }
 
 // InstallAtStartup is only called on hidden startup. The tray can always
 // install a pending update explicitly, including after a fast startup.
 func (u *Updater) InstallAtStartup(fast bool) (bool, error) {
-	if fast || u.startup.Load() != startupHidden || !IsUpdatePending() || !u.automaticUpdatesEnabled() {
+	if fast || u.startup.Load() != startupHidden {
 		return false, nil
 	}
-	err := u.install(false)
+	pending, err := u.Pending()
+	if err != nil || pending == nil {
+		return false, err
+	}
+	if !u.automaticUpdatesEnabled() {
+		return false, nil
+	}
+	err = u.install(false)
 	if errors.Is(err, errWindowOpened) {
 		return false, nil
 	}
