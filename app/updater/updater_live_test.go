@@ -29,12 +29,10 @@ func TestLiveAppUpdate(t *testing.T) {
 	defer cancel()
 
 	oldUpdateStageDir := UpdateStageDir
-	oldUpdateDownloaded := UpdateDownloaded
 	oldVerifyDownload := VerifyDownload
 	oldVersion := version.Version
 	defer func() {
 		UpdateStageDir = oldUpdateStageDir
-		UpdateDownloaded = oldUpdateDownloaded
 		VerifyDownload = oldVerifyDownload
 		version.Version = oldVersion
 	}()
@@ -53,7 +51,6 @@ func TestLiveAppUpdate(t *testing.T) {
 	}
 
 	UpdateStageDir = filepath.Join(t.TempDir(), "updates")
-	UpdateDownloaded = false
 	verifyCalled := false
 	VerifyDownload = func() error {
 		verifyCalled = true

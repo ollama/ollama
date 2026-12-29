@@ -242,7 +242,7 @@ func main() {
 				upd.CancelOngoingDownload()
 				return
 			}
-			if updater.IsUpdatePending() || updater.UpdateDownloaded {
+			if updater.IsUpdatePending() {
 				UpdateAvailable("")
 			} else {
 				upd.TriggerImmediateCheck()
@@ -263,19 +263,6 @@ func main() {
 	go page.Events.Pump(sendToPage)
 
 	upd.StartBackgroundUpdaterChecker(ctx, UpdateAvailable)
-
-	// Check for pending updates on startup (show tray notification if update is ready)
-	if updater.IsUpdatePending() {
-		// On Windows, the tray is initialized in osRun(). Calling UpdateAvailable
-		// before that would dereference a nil tray callback.
-		// TODO: refactor so the update check runs after platform init on all platforms.
-		if runtime.GOOS == "windows" {
-			slog.Debug("update pending on startup, deferring tray notification until tray initialization")
-		} else {
-			slog.Debug("update pending on startup, showing tray notification")
-			UpdateAvailable("")
-		}
-	}
 
 	hasCompletedFirstRun, err := st.HasCompletedFirstRun()
 	if err != nil {
@@ -351,6 +338,7 @@ func startHiddenTasks() {
 	}
 	if fastStartup {
 		slog.Info("deferring pending update for fast startup")
+		UpdateAvailable("")
 		return
 	}
 	if !automaticUpgradeEnabled(appStore) {
@@ -359,8 +347,11 @@ func startHiddenTasks() {
 	}
 	if err := updater.DoUpgradeAtStartup(); err != nil { //nolint:staticcheck,nolintlint // On Windows a successful upgrade exits.
 		slog.Info("unable to perform upgrade at startup", "error", err)
-		// An interactive upgrade can ask for authorization.
-		UpdateAvailable("")
+		// An interactive upgrade can ask for authorization, but should
+		// never offer a rejected download.
+		if !errors.Is(err, updater.ErrUpdateRejected) && updater.IsUpdatePending() {
+			UpdateAvailable("")
+		}
 		return
 	}
 	slog.Debug("launching new version...")

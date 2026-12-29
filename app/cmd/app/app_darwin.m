@@ -286,13 +286,7 @@ static NSImage *ollamaApplicationIcon(void) {
 
     BOOL hidden = [NSApp isHidden];
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (hidden || startHidden) {
-            darwinStartHiddenTasks();
-        } else {
-            // A new chat, where onboarding happens too the first time, or
-            // what an ollama:// link asked for.
-            StartUI("/");
-        }
+        darwinStartTasks(hidden || startHidden);
     });
 }
 

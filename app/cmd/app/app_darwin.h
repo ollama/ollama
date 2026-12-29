@@ -34,7 +34,7 @@ void ShowUI();
 void StopUI();
 void CloseChats();
 void StartUpdate();
-void darwinStartHiddenTasks();
+void darwinStartTasks(bool hidden);
 void launchApp(const char *appPath);
 void updateAvailable();
 void requestUpdate();

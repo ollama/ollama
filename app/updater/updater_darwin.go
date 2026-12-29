@@ -405,8 +405,7 @@ func DoUpgradeAtStartup() error {
 	// [Re]verify before proceeding
 	if err := VerifyDownload(); err != nil {
 		_ = os.Remove(bundle)
-		slog.Warn("verification failure", "bundle", bundle, "error", err)
-		return nil
+		return fmt.Errorf("%w: %w", ErrUpdateRejected, err)
 	}
 	slog.Info("performing update at startup", "bundle", bundle)
 	return DoUpgrade(false)

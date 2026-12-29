@@ -223,11 +223,23 @@ func TestDoUpgradeAtStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := DoUpgradeAtStartup(); err != nil {
-		t.Fatalf("unexpected error with verification failure: %s", err)
+	if err := DoUpgradeAtStartup(); !errors.Is(err, ErrUpdateRejected) {
+		t.Fatalf("expected unsigned update to be rejected, got %v", err)
 	}
-	if _, err := os.Stat(bundle); err == nil {
-		t.Fatalf("unverified bundle still exists %s", bundle)
+	if IsUpdatePending() {
+		t.Fatal("unsigned update is still pending")
+	}
+	if err := os.WriteFile(bundle, []byte("partial zip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := DoUpgradeAtStartup(); !errors.Is(err, ErrUpdateRejected) || !errors.Is(err, zip.ErrFormat) {
+		t.Fatalf("expected a rejected archive with its verification error, got %v", err)
+	}
+	if IsUpdatePending() {
+		t.Fatal("invalid archive is still pending")
+	}
+	if _, err := os.Stat(UpgradeMarkerFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected upgrade marker after verification failure: %v", err)
 	}
 }
 
