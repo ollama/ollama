@@ -18,15 +18,11 @@ import (
 	"github.com/ollama/ollama/envconfig"
 )
 
-// Prefs are what new messages run with: the model and how hard it thinks,
-// whether it searches the web, whether it can work with files and commands
-// (agent mode), when those ask (ask or auto), and how the window looks. They're
-// kept where the Ollama app kept the model, thinking level, web search and agent
-// mode; the rest are kept with the app's chat settings.
+// Prefs are the defaults for new chats and the settings shared by all chats.
+// Each chat chooses its own approval mode.
 type Prefs struct {
 	Model     string `json:"model"`
 	Effort    string `json:"effort"`
-	Mode      string `json:"mode"`
 	WebSearch bool   `json:"webSearch"`
 	Agent     bool   `json:"agent"`
 	// Developer shows what each reply sent, and how it went.
@@ -112,7 +108,7 @@ func here(c catalog.Catalog) string {
 func (s *Server) saved() Prefs {
 	settings, _ := s.Store.Settings()
 	return Prefs{
-		Model: settings.SelectedModel, Effort: settings.ThinkLevel, Mode: cmp.Or(settings.ApprovalMode, "ask"),
+		Model: settings.SelectedModel, Effort: settings.ThinkLevel,
 		WebSearch: settings.WebSearchEnabled, Agent: settings.Agent,
 		Developer: settings.DeveloperMode, Appearance: settings.Appearance,
 	}
@@ -143,9 +139,6 @@ func (s *Server) setPrefs(change json.RawMessage) error {
 	if p.Model == "" && old.Model != "" {
 		return errors.New("choose a model")
 	}
-	if p.Mode != "ask" && p.Mode != "auto" {
-		return errors.New("choose Ask or Auto")
-	}
 	if p.Appearance != "" && p.Appearance != "light" && p.Appearance != "dark" {
 		return errors.New("choose light or dark")
 	}
@@ -155,7 +148,7 @@ func (s *Server) setPrefs(change json.RawMessage) error {
 	}
 	settings.SelectedModel, settings.ThinkLevel = p.Model, p.Effort
 	settings.WebSearchEnabled, settings.Agent = p.WebSearch, p.Agent
-	settings.ApprovalMode, settings.Appearance, settings.DeveloperMode = p.Mode, p.Appearance, p.Developer
+	settings.Appearance, settings.DeveloperMode = p.Appearance, p.Developer
 	if err := s.Store.SetSettings(settings); err != nil {
 		return err
 	}

@@ -171,6 +171,7 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		Always   bool   `json:"always"`
 		Model    string `json:"model"`
 		Effort   string `json:"effort"`
+		Mode     string `json:"mode"`
 		// Look has the account looked up with the cloud off too, as the person
 		// is looking at it.
 		Look bool `json:"look"`
@@ -212,6 +213,8 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		return s.pickFiles()
 	case "files.picture":
 		return s.picture(a.ID, a.Block, a.N, a.Path)
+	case "chat.mode":
+		return nil, s.chats.setMode(a.ID, a.Mode)
 	case "chat.approve":
 		return nil, s.chats.approve(a.ID, a.Block, a.Allow, a.Always)
 	case "chat.stop":
@@ -411,9 +414,8 @@ func (s *Server) find(text string) ([]store.Found, error) {
 // newChat returns a chat with no messages yet, starting one if there
 // isn't one, in Ollama's own folder. An incognito chat is never kept and isn't listed.
 func (s *Server) newChat(ctx context.Context, incognito bool) (Summary, error) {
-	if c, ok := s.chats.empty(incognito); ok {
-		c.Folder = ownFolder()
-		return c, s.chats.setFolder(c.ID, c.Folder)
+	if c, ok := s.chats.reuseEmpty(incognito); ok {
+		return c, nil
 	}
 	return s.chats.create(s.prefs(ctx), incognito)
 }

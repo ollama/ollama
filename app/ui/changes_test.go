@@ -45,10 +45,8 @@ func TestAsk(t *testing.T) {
 	defer s.Close()
 	dir := inFolder(t)
 	for _, mode := range []string{"ask", "auto"} {
-		p := s.prefs(t.Context())
-		p.Mode = mode
-		handle[any](t, s, "prefs.set", map[string]any{"prefs": p})
 		chat := handle[Summary](t, s, "chat.new", nil)
+		handle[any](t, s, "chat.mode", map[string]string{"id": chat.ID, "mode": mode})
 		write(t, s, chat.ID, "a.txt", mode)
 		if got := content(t, filepath.Join(dir, "a.txt")); got != mode {
 			t.Errorf("in %s, the file is %q", mode, got)

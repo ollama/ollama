@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { call, computer } from "./bridge";
+import { call } from "./bridge";
 import {
   keep,
   refresh,
@@ -12,7 +12,6 @@ import {
   up,
   useKept,
   useStore,
-  autoWorks,
 } from "./store";
 import type { Ollama } from "./types";
 import { Avatar, Choice, Page, Pill, Switch, Tag } from "./ui";
@@ -29,7 +28,6 @@ const lengths = [0, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
 export function Settings() {
   const app = useStore((s) => s.app);
   const out = useStore(signedOut);
-  const auto = useStore(autoWorks);
   const asked = useStore((s) => s.asked);
   const [o, oError] = useKept("ollama");
   const [resetting, setResetting] = useState(false);
@@ -75,7 +73,6 @@ export function Settings() {
       showThinking(false);
       const first = {
         agent: false,
-        mode: "ask",
         webSearch: false,
         developer: false,
       } as const;
@@ -217,20 +214,6 @@ export function Settings() {
                 />
               }
             />
-            {app.prefs.agent && (
-              <Row
-                icon="lock.shield"
-                label="Auto review"
-                detail={`Approve safe actions automatically and ask about the rest.${auto ? "" : ` Models on this ${computer} need a 128k context window.`}`}
-                control={
-                  <Switch
-                    label="Auto review"
-                    checked={app.prefs.mode === "auto"}
-                    onChange={(on) => prefs({ mode: on ? "auto" : "ask" })}
-                  />
-                }
-              />
-            )}
             <Row
               icon="curlybraces"
               label="Developer mode"

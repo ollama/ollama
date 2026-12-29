@@ -537,23 +537,24 @@ func TestChatColumns(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.saveChat(Chat{ID: "a", Title: "A", CreatedAt: time.Now(), Folder: "/work", Pinned: true, Messages: []Message{{Role: "user"}}}, 0); err != nil {
+	if err := db.saveChat(Chat{ID: "a", Title: "A", CreatedAt: time.Now(), Folder: "/work", ApprovalMode: "auto", Pinned: true, Messages: []Message{{Role: "user"}}}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if chat, err := db.getChat("a"); err != nil || chat.Folder != "/work" || !chat.Pinned || chat.Archived {
+	if chat, err := db.getChat("a"); err != nil || chat.Folder != "/work" || chat.ApprovalMode != "auto" || !chat.Pinned || chat.Archived {
 		t.Errorf("chat = %+v, %v", chat, err)
 	}
-	if list, err := db.getAllChats(); err != nil || len(list) != 1 || list[0].Folder != "/work" || !list[0].Pinned || list[0].Archived {
+	if list, err := db.getAllChats(); err != nil || len(list) != 1 || list[0].Folder != "/work" || list[0].ApprovalMode != "auto" || !list[0].Pinned || list[0].Archived {
 		t.Errorf("list = %+v, %v", list, err)
 	}
 }
 
-// TestMigrationToV24 checks chats and settings carry on from the last release,
+// TestMigrationToV25 checks chats and settings carry on from the last release,
 // and from test builds that had some of the columns, and that the cached account
 // and the copies of changed files go.
-func TestMigrationToV24(t *testing.T) {
+func TestMigrationToV25(t *testing.T) {
 	for version, seed := range map[int]string{
 		19: ``,
+		24: `ALTER TABLE settings ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'ask'; UPDATE settings SET approval_mode = 'auto'`,
 		22: `ALTER TABLE settings ADD COLUMN chat_settings TEXT NOT NULL DEFAULT ''; ALTER TABLE chats ADD COLUMN folder TEXT NOT NULL DEFAULT ''`,
 		23: `CREATE TABLE file_changes (chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE, before BLOB); INSERT INTO file_changes VALUES ('a', 'a secret')`,
 	} {
@@ -563,7 +564,7 @@ func TestMigrationToV24(t *testing.T) {
 		}
 		defer db.Close()
 		if _, err := db.conn.Exec(fmt.Sprintf(`
-			ALTER TABLE settings DROP COLUMN approval_mode;
+			ALTER TABLE chats DROP COLUMN approval_mode;
 			ALTER TABLE settings DROP COLUMN appearance;
 			ALTER TABLE settings DROP COLUMN developer_mode;
 			ALTER TABLE chats DROP COLUMN folder;
@@ -582,11 +583,11 @@ func TestMigrationToV24(t *testing.T) {
 			t.Fatalf("from version %d: %v", version, err)
 		}
 		settings, err := db.getSettings()
-		if err != nil || settings.SelectedModel != "llama4" || settings.ApprovalMode != "ask" || settings.Appearance != "" || settings.DeveloperMode {
+		if err != nil || settings.SelectedModel != "llama4" || settings.Appearance != "" || settings.DeveloperMode {
 			t.Errorf("from version %d, settings = %+v, %v", version, settings, err)
 		}
 		chat, err := db.getChat("a")
-		if err != nil || chat.Folder != "" || chat.Pinned || chat.Archived || len(chat.Messages) != 1 {
+		if err != nil || chat.Folder != "" || chat.ApprovalMode != "ask" || chat.Pinned || chat.Archived || len(chat.Messages) != 1 {
 			t.Errorf("from version %d, chat = %+v, %v", version, chat, err)
 		}
 		if n := countRows(t, db, "sqlite_master WHERE name IN ('users', 'file_changes')"); n != 0 {

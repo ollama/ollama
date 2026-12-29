@@ -4,7 +4,13 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { createServer } from "vite";
 
-const chat = (id, more) => ({ id, title: id, updated: "2026-01-01", ...more });
+const chat = (id, more) => ({
+  id,
+  title: id,
+  mode: "ask",
+  updated: "2026-01-01",
+  ...more,
+});
 const go = {
   "chat.open": ({ id }) => ({
     chat: chat(id, {
@@ -49,6 +55,141 @@ const photo = { name: "photo.png", data: "AAAA" };
 beforeEach(async () => {
   for (const id of ["a", "b"]) page.draft(id, { text: "", files: [] });
   await page.openChat("a");
+});
+
+test("changing approval mode only affects that chat, including with Shift+Tab", async (t) => {
+  go["app.state"] = () => ({ prefs: { agent: true, model: "local" } });
+  await page.refreshState();
+  page.foundAuto("local", true);
+  const modes = new Map();
+  const open = go["chat.open"];
+  t.after(() => {
+    go["chat.open"] = open;
+  });
+  go["chat.open"] = ({ id }) => {
+    const snap = open({ id });
+    snap.chat.mode = modes.get(id) ?? "ask";
+    return snap;
+  };
+  const writes = [];
+  go["chat.mode"] = ({ id, mode }) => {
+    writes.push([id, mode]);
+    modes.set(id, mode);
+    ollama.event({ type: "chat.changed", chat: go["chat.open"]({ id }).chat });
+  };
+  await page.openChat("one");
+  await page.setMode("auto");
+  page.foundAuto("previous model", false);
+  assert.equal(page.autoWorks(page.get()), true);
+  await page.openChat("two");
+  assert.equal(page.get().open.chat.mode, "ask");
+  await page.switchMode();
+  await page.switchMode();
+  await page.openChat("one");
+  assert.equal(page.get().open.chat.mode, "auto");
+  assert.deepEqual(writes, [
+    ["one", "auto"],
+    ["two", "auto"],
+    ["two", "ask"],
+  ]);
+  assert.equal(page.get().app.prefs.mode, undefined);
+});
+
+test("Send waits for Ask in its chat while other chats can continue", async () => {
+  go["app.state"] = () => ({ prefs: { agent: true, model: "local" } });
+  await page.refreshState();
+  await page.openChat("first approval");
+  ollama.event({
+    type: "chat.changed",
+    chat: chat("first approval", { model: "local", mode: "auto" }),
+  });
+  let finish;
+  go["chat.mode"] = ({ id, mode }) =>
+    new Promise((resolve) => {
+      finish = () => {
+        ollama.event({
+          type: "chat.changed",
+          chat: chat(id, { model: "local", mode }),
+        });
+        resolve();
+      };
+    });
+  const requests = [];
+  go["chat.send"] = ({ id }) => requests.push(id);
+  const picked = page.switchMode();
+  const sent = page.send("wait for approval");
+  await page.openChat("independent approval");
+  await page.send("other");
+  assert.deepEqual(requests, ["independent approval"]);
+  finish();
+  await Promise.all([picked, sent]);
+  assert.deepEqual(requests, ["independent approval", "first approval"]);
+  assert.equal(page.get().open.chat.id, "independent approval");
+  assert.equal(
+    page.get().chats.find((c) => c.id === "first approval").mode,
+    "ask",
+  );
+});
+
+test("a failed change to Ask keeps the draft out of Auto", async () => {
+  go["app.state"] = () => ({ prefs: { agent: true, model: "local" } });
+  await page.refreshState();
+  ollama.event({
+    type: "chat.changed",
+    chat: chat("a", { model: "local", mode: "auto" }),
+  });
+  const sent = [];
+  go["chat.mode"] = () => Promise.reject(new Error("couldn't change mode"));
+  go["chat.send"] = (args) => sent.push(args);
+  await Promise.all([page.setMode("ask"), page.send("private", [photo])]);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(page.draftOf("a"), { text: "private", files: [photo] });
+  assert.equal(page.get().open.chat.mode, "auto");
+});
+
+test("New Chat waits for a pending Auto choice before reusing an empty chat", async (t) => {
+  go["app.state"] = () => ({ prefs: { agent: true, model: "local" } });
+  await page.refreshState();
+  const open = go["chat.open"];
+  const create = go["chat.new"];
+  t.after(() => {
+    go["chat.open"] = open;
+    go["chat.new"] = create;
+  });
+  let mode = "ask";
+  const operations = [];
+  go["chat.open"] = ({ id }) => ({
+    chat: chat(id, { model: "local", empty: true, mode }),
+    blocks: [],
+    seq: 0,
+  });
+  go["chat.new"] = () => {
+    mode = "ask";
+    operations.push("new");
+    return chat("empty", { mode, empty: true });
+  };
+  await page.openChat("empty");
+  page.foundAuto("local", true);
+  let finish;
+  go["chat.mode"] = (args) =>
+    new Promise((resolve) => {
+      finish = () => {
+        mode = args.mode;
+        operations.push(mode);
+        ollama.event({
+          type: "chat.changed",
+          chat: go["chat.open"](args).chat,
+        });
+        resolve();
+      };
+    });
+  const change = page.setMode("auto");
+  const next = page.newChat();
+  await new Promise(setImmediate);
+  finish();
+  await Promise.all([change, next]);
+  assert.deepEqual(operations, ["auto", "new"]);
+  assert.equal(page.get().open.chat.mode, "ask");
 });
 
 test("a chat keeps its own model when another chat picks a cloud model", async () => {

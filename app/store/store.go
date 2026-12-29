@@ -73,6 +73,8 @@ type Chat struct {
 	Folder string `json:"folder,omitempty"`
 	// Model is the model of its last reply, in the list of chats.
 	Model string `json:"model,omitempty"`
+	// ApprovalMode is how this chat reviews tool calls, either ask or auto.
+	ApprovalMode string `json:"approvalMode,omitempty"`
 	// Pinned chats stay at the top of the list, and Archived ones are out of it.
 	Pinned   bool `json:"pinned,omitempty"`
 	Archived bool `json:"archived,omitempty"`
@@ -139,9 +141,6 @@ type Settings struct {
 
 	// AutoUpdateEnabled indicates if automatic updates should be downloaded
 	AutoUpdateEnabled bool
-
-	// ApprovalMode is when the agent asks before it acts: ask or auto.
-	ApprovalMode string
 
 	// Appearance is light or dark, or empty to match the system.
 	Appearance string

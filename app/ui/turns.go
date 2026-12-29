@@ -286,7 +286,6 @@ func (cs *chats) ask(v *view, m message, p Prefs, before []api.Message, whited b
 		c.First = gist(cmp.Or(m.text, c.Title))
 	}
 	c.Archived = false
-	v.approvals.SetMode(mode(p.Mode))
 	// Keep the model even if the app quits before its first reply.
 	b := cs.add(v, Block{Kind: "user", Text: m.text, Files: m.files, Model: p.Model, told: p.Agent})
 	v.said = append(v.said, &said{block: b.ID, before: before, known: true, whited: whited})
@@ -523,14 +522,36 @@ func (cs *chats) move(v *view, folder string) {
 	cs.dirty(v)
 }
 
-// setPrefs changes when tools ask in every chat, for the calls they make from
-// now on. Messages the model hasn't got to go without what's been turned off.
+// setMode changes how this chat reviews subsequent calls, including those
+// in a running turn. A call already waiting for the person still waits.
+func (cs *chats) setMode(id, choice string) error {
+	if choice != "ask" && choice != "auto" {
+		return errors.New("choose Ask or Auto")
+	}
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	v := cs.views[id]
+	if v == nil {
+		return fmt.Errorf("no chat %q", id)
+	}
+	v.setMode(mode(choice))
+	cs.changed(v)
+	cs.dirty(v)
+	return nil
+}
+
+func (v *view) setMode(m agent.ApprovalMode) {
+	v.info.Mode = m
+	v.approvals.SetMode(m)
+}
+
+// setPrefs keeps messages the model hasn't got to from using tools that
+// have since been turned off.
 func (cs *chats) setPrefs(p Prefs) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	cs.prefs = p
 	for _, v := range cs.views {
-		v.approvals.SetMode(mode(p.Mode))
 		for i := range v.queue {
 			v.queue[i].p = cs.latest(v.queue[i].p)
 		}
@@ -542,7 +563,7 @@ func (cs *chats) setPrefs(p Prefs) {
 
 // latest is a message's prefs without what's been turned off since. The lock is held.
 func (cs *chats) latest(p Prefs) Prefs {
-	p.Mode, p.Agent, p.WebSearch = cs.prefs.Mode, p.Agent && cs.prefs.Agent, p.WebSearch && cs.prefs.WebSearch
+	p.Agent, p.WebSearch = p.Agent && cs.prefs.Agent, p.WebSearch && cs.prefs.WebSearch
 	return p
 }
 

@@ -109,6 +109,7 @@ export type Summary = {
   folder?: string;
   model?: string;
   effort?: string;
+  mode: "ask" | "auto";
   local?: boolean;
   status?: "" | "working" | "waiting" | "done" | "failed" | "stopped";
   note?: string;
@@ -159,7 +160,6 @@ export type Snapshot = Transcript & { seq: number };
 export type Prefs = {
   model: string;
   effort: string;
-  mode: "ask" | "auto";
   webSearch: boolean;
   agent: boolean;
   // developer shows what each reply sent, and how it went.

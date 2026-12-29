@@ -29,6 +29,7 @@ const chat = (id: string, title: string, ago: number, more = {}): Summary => ({
   id,
   title,
   model: "gemma4:12b",
+  mode: "ask",
   local: true,
   folder: "/Users/alex/Projects/shop",
   branch: "fix/cart-total",
@@ -473,7 +474,6 @@ export function fake(emit: (e: Event) => void) {
         q.get("model") ??
         (q.has("onboarding") ? "qwen3.5:9b-q4_K_M" : "gemma4:12b"),
       effort: "medium",
-      mode: "ask",
       webSearch: true,
       appearance: "",
       agent: q.has("agent"),
@@ -517,7 +517,10 @@ export function fake(emit: (e: Event) => void) {
       const empty = [...chats.values()].find(
         (c) => !c.blocks.length && c.chat.incognito === incognito,
       );
-      if (empty) return empty.chat;
+      if (empty) {
+        empty.chat = { ...empty.chat, mode: "ask" };
+        return empty.chat;
+      }
       const id = `new-${chats.size}`;
       chats.set(id, {
         chat: chat(id, "New chat", 0, {
@@ -532,6 +535,11 @@ export function fake(emit: (e: Event) => void) {
         seq: 0,
       });
       return chats.get(id)!.chat;
+    },
+    "chat.mode": ({ id, mode }) => {
+      const c = chats.get(id)!;
+      c.chat = { ...c.chat, mode };
+      event({ type: "chat.changed", chat: c.chat });
     },
     "chat.mark": (a) => {
       const c = chats.get(a.id)!;

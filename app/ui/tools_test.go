@@ -51,14 +51,12 @@ func TestAgentOff(t *testing.T) {
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()
 	chat := handle[Summary](t, s, "chat.new", nil)
-	p := s.prefs(t.Context())
-	p.Mode = "ask"
-	handle[any](t, s, "prefs.set", map[string]any{"prefs": p})
 	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "run it"})
 	b := waitFor(t, s, chat.ID, func(b Block) bool { return b.State == "waiting" })
 	handle[any](t, s, "chat.approve", map[string]any{"id": chat.ID, "block": b.ID, "allow": true})
 	waitDone(t, s, chat.ID)
 
+	p := s.prefs(t.Context())
 	p.Agent = false
 	handle[any](t, s, "prefs.set", map[string]any{"prefs": p})
 	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "and now?"})

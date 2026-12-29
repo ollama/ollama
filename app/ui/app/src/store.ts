@@ -471,8 +471,14 @@ export function selection(s: State) {
 
 export const selectedModel = (s: State) => selection(s)?.model ?? "";
 
+// Wait for this chat's approval change too. Sending immediately after
+// choosing Ask must not start a turn under Auto.
 function forMessage(id: string) {
-  return picking.get(id) ?? selection(state);
+  const choice = picking.get(id) ?? selection(state);
+  const mode = changingMode.get(id);
+  return mode
+    ? Promise.all([choice, mode.saved]).then(([pick]) => pick)
+    : choice;
 }
 
 function forgetPick(id: string) {
@@ -608,10 +614,19 @@ export function step(by: number) {
   if (to) openChat(to.id);
 }
 
+// Go can reuse an empty chat. Let an earlier mode change finish before
+// New Chat resets that chat to Ask.
+async function freshChat(incognito: boolean) {
+  for (const { chat, saved } of changingMode.values()) {
+    if (chat.empty && !!chat.incognito === incognito) await saved;
+  }
+  return call<Summary>("chat.new", { incognito });
+}
+
 // newChat opens a chat with nothing said in it yet.
 export async function newChat() {
   try {
-    const chat = await call<Summary>("chat.new");
+    const chat = await freshChat(false);
     // It doesn't still say a model was updated.
     const { [chat.id]: was, ...updates } = state.updates;
     if (was && state.pulls[was.model]?.done) set({ updates });
@@ -625,7 +640,7 @@ export async function newChat() {
 // listed, and it goes when another chat opens or the app quits.
 export async function newIncognito() {
   try {
-    const chat = await call<Summary>("chat.new", { incognito: true });
+    const chat = await freshChat(true);
     await openChat(chat.id);
   } catch (err) {
     toast(err);
@@ -655,9 +670,10 @@ export async function send(text: string, files: Outgoing[] = []) {
   if (!id || (!text.trim() && !files.length)) return;
   const choice = forMessage(id);
   const previous = sending.get(id) ?? Promise.resolve();
-  const sent = previous
-    .then(async () => {
-      const { model, effort } = (await choice) ?? {};
+  const sent = Promise.allSettled([previous, choice])
+    .then(([, pick]) => {
+      if (pick.status === "rejected") throw pick.reason;
+      const { model, effort } = pick.value ?? {};
       return call("chat.send", {
         id,
         model,
@@ -1200,17 +1216,42 @@ export const autoWorks = (s: State) => {
 
 // foundAuto notes whether Auto works with a model on this computer.
 export function foundAuto(model: string, works: boolean) {
+  if (model !== selectedModel(state)) return;
   const autoHere = works ? model : "";
   if (state.autoHere !== autoHere) set({ autoHere });
 }
 
-// switchMode switches between Ask and Auto, if Auto works with the model.
-export function switchMode() {
-  const prefs = state.app?.prefs;
-  if (!prefs?.agent) return;
-  if (!autoWorks(state))
+// Keep changes in order within a chat. The chat.changed event carries
+// the mode the agent is using, including for a turn already in progress.
+const changingMode = new Map<
+  string,
+  { chat: Summary; mode: Summary["mode"]; saved: Promise<void> }
+>();
+
+export async function setMode(mode: Summary["mode"]) {
+  const chat = state.open?.chat;
+  if (!chat || !agentMode(state) || state.page !== "chat") return;
+  const { id } = chat;
+  if (mode === "auto" && !autoWorks(state))
     return toast("Auto needs a 128k context window with this model");
-  setPrefs({ mode: prefs.mode === "auto" ? "ask" : "auto" });
+  const previous = changingMode.get(id);
+  const save = () => call<void>("chat.mode", { id, mode });
+  const saved = previous ? previous.saved.then(save, save) : save();
+  changingMode.set(id, { chat, mode, saved });
+  try {
+    await saved;
+  } catch (err) {
+    toast(err);
+  } finally {
+    if (changingMode.get(id)?.saved === saved) changingMode.delete(id);
+  }
+}
+
+export function switchMode() {
+  const chat = state.open?.chat;
+  if (!chat) return;
+  const mode = changingMode.get(chat.id)?.mode ?? chat.mode;
+  return setMode(mode === "auto" ? "ask" : "auto");
 }
 
 // changeLast takes back the last message the model hasn't got to, or else

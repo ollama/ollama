@@ -24,7 +24,7 @@ import {
   selectedModel,
   selection,
   setFolder,
-  setPrefs,
+  setMode,
   setWorktree,
   signedOut,
   useKept,
@@ -523,7 +523,7 @@ const modes = [
 // itself, if it has enough context (Server.auto in Go). If not, the button says
 // Ask, as that's how it runs. While the menu's open, a mode's number picks it.
 export function ModeMenu() {
-  const mode = useStore((s) => s.app?.prefs.mode);
+  const mode = useStore((s) => s.open?.chat.mode);
   const works = useStore(autoWorks);
   const [open, setOpen] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
@@ -533,7 +533,7 @@ export function ModeMenu() {
   const choose = (id: (typeof modes)[number]["id"]) => {
     if (id === "auto" && !works) return;
     setOpen(false);
-    setPrefs({ mode: id });
+    setMode(id);
   };
 
   useEffect(() => {

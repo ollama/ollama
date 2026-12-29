@@ -3,6 +3,7 @@
 package store
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -13,9 +14,9 @@ import (
 )
 
 // currentSchemaVersion defines the current database schema version. Versions
-// 20 to 23 were only in test builds.
+// 20 to 24 were only in test builds.
 // Increment this when making schema changes that require migrations.
-const currentSchemaVersion = 24
+const currentSchemaVersion = 25
 
 // database wraps the SQLite connection.
 // SQLite handles its own locking for concurrent access:
@@ -92,7 +93,6 @@ func (db *database) init() error {
 		auto_update_enabled BOOLEAN NOT NULL DEFAULT 1,
 		claude_desktop_used BOOLEAN NOT NULL DEFAULT 0,
 		codex_desktop_used BOOLEAN NOT NULL DEFAULT 0,
-		approval_mode TEXT NOT NULL DEFAULT 'ask',
 		appearance TEXT NOT NULL DEFAULT '',
 		developer_mode BOOLEAN NOT NULL DEFAULT 0,
 		schema_version INTEGER NOT NULL DEFAULT %d
@@ -107,6 +107,7 @@ func (db *database) init() error {
 		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		browser_state TEXT,
 		folder TEXT NOT NULL DEFAULT '',
+		approval_mode TEXT NOT NULL DEFAULT 'ask',
 		pinned BOOLEAN NOT NULL DEFAULT 0,
 		archived BOOLEAN NOT NULL DEFAULT 0
 	);
@@ -291,11 +292,11 @@ func (db *database) migrate() error {
 				return fmt.Errorf("migrate v18 to v19: %w", err)
 			}
 			version = 19
-		case 19, 20, 21, 22, 23:
-			if err := db.migrateV19ToV24(); err != nil {
-				return fmt.Errorf("migrate v19 to v24: %w", err)
+		case 19, 20, 21, 22, 23, 24:
+			if err := db.migrateV19ToV25(); err != nil {
+				return fmt.Errorf("migrate v19 to v25: %w", err)
 			}
-			version = 24
+			version = 25
 		default:
 			// If we have a version we don't recognize, just set it to current
 			// This might happen during development
@@ -607,15 +608,14 @@ func (db *database) migrateV18ToV19() error {
 	return err
 }
 
-// migrateV19ToV24 adds the chat app's settings, the folder a chat works in, and
-// whether it's pinned or archived. It drops the cached account, which is no longer
-// used, and the copies of changed files that test builds kept.
-func (db *database) migrateV19ToV24() error {
+// migrateV19ToV25 adds the app's settings and chat metadata. Existing chats
+// start in Ask, even if a test build had Auto on for the whole app.
+func (db *database) migrateV19ToV25() error {
 	for _, column := range []string{
-		`settings ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'ask'`,
 		`settings ADD COLUMN appearance TEXT NOT NULL DEFAULT ''`,
 		`settings ADD COLUMN developer_mode BOOLEAN NOT NULL DEFAULT 0`,
 		`chats ADD COLUMN folder TEXT NOT NULL DEFAULT ''`,
+		`chats ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'ask'`,
 		`chats ADD COLUMN pinned BOOLEAN NOT NULL DEFAULT 0`,
 		`chats ADD COLUMN archived BOOLEAN NOT NULL DEFAULT 0`,
 	} {
@@ -623,7 +623,7 @@ func (db *database) migrateV19ToV24() error {
 			return fmt.Errorf("alter table %s: %w", column, err)
 		}
 	}
-	_, err := db.conn.Exec(`DROP TABLE IF EXISTS users; DROP TABLE IF EXISTS file_changes; UPDATE settings SET schema_version = 24`)
+	_, err := db.conn.Exec(`DROP TABLE IF EXISTS users; DROP TABLE IF EXISTS file_changes; UPDATE settings SET schema_version = 25`)
 	return err
 }
 
@@ -674,6 +674,7 @@ func (db *database) getAllChats() ([]Chat, error) {
 			COALESCE(first_msg.content, '') as first_user_content,
 			COALESCE(datetime(MAX(m.updated_at)), datetime(c.created_at)) as last_updated,
 			c.folder,
+			c.approval_mode,
 			COALESCE((SELECT model_name FROM messages WHERE chat_id = c.id AND model_name != '' ORDER BY id DESC LIMIT 1), ''),
 			c.pinned,
 			c.archived
@@ -709,6 +710,7 @@ func (db *database) getAllChats() ([]Chat, error) {
 			&firstUserContent,
 			&lastUpdatedStr,
 			&chat.Folder,
+			&chat.ApprovalMode,
 			&chat.Model,
 			&chat.Pinned,
 			&chat.Archived,
@@ -773,7 +775,7 @@ func (db *database) searchChats(text string) ([]Found, error) {
 
 func (db *database) getChat(id string) (*Chat, error) {
 	query := `
-		SELECT id, title, created_at, browser_state, folder, pinned, archived
+		SELECT id, title, created_at, browser_state, folder, approval_mode, pinned, archived
 		FROM chats
 		WHERE id = ?
 	`
@@ -788,6 +790,7 @@ func (db *database) getChat(id string) (*Chat, error) {
 		&createdAt,
 		&browserState,
 		&chat.Folder,
+		&chat.ApprovalMode,
 		&chat.Pinned,
 		&chat.Archived,
 	)
@@ -830,11 +833,12 @@ func (db *database) saveChat(chat Chat, from int) error {
 	// UPSERT would overwrite browser_state with NULL, breaking revisit rendering that relies
 	// on the last persisted full tool state.
 	query := `
-		INSERT INTO chats (id, title, created_at, browser_state, folder, pinned, archived)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO chats (id, title, created_at, browser_state, folder, approval_mode, pinned, archived)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title = excluded.title,
 			folder = excluded.folder,
+			approval_mode = excluded.approval_mode,
 			pinned = excluded.pinned,
 			archived = excluded.archived,
 			browser_state = COALESCE(excluded.browser_state, chats.browser_state)
@@ -851,6 +855,7 @@ func (db *database) saveChat(chat Chat, from int) error {
 		chat.CreatedAt,
 		browserState,
 		chat.Folder,
+		cmp.Or(chat.ApprovalMode, "ask"),
 		chat.Pinned,
 		chat.Archived,
 	)
@@ -1192,9 +1197,9 @@ func (db *database) getSettings() (Settings, error) {
 	var s Settings
 
 	err := db.conn.QueryRow(`
-		SELECT expose, survey, browser, models, agent, tools, working_dir, context_length, turbo_enabled, websearch_enabled, selected_model, sidebar_open, last_home_view, onboarding_version, think_enabled, think_level, auto_update_enabled, approval_mode, appearance, developer_mode
+		SELECT expose, survey, browser, models, agent, tools, working_dir, context_length, turbo_enabled, websearch_enabled, selected_model, sidebar_open, last_home_view, onboarding_version, think_enabled, think_level, auto_update_enabled, appearance, developer_mode
 		FROM settings
-	`).Scan(&s.Expose, &s.Survey, &s.Browser, &s.Models, &s.Agent, &s.Tools, &s.WorkingDir, &s.ContextLength, &s.TurboEnabled, &s.WebSearchEnabled, &s.SelectedModel, &s.SidebarOpen, &s.LastHomeView, &s.OnboardingVersion, &s.ThinkEnabled, &s.ThinkLevel, &s.AutoUpdateEnabled, &s.ApprovalMode, &s.Appearance, &s.DeveloperMode)
+	`).Scan(&s.Expose, &s.Survey, &s.Browser, &s.Models, &s.Agent, &s.Tools, &s.WorkingDir, &s.ContextLength, &s.TurboEnabled, &s.WebSearchEnabled, &s.SelectedModel, &s.SidebarOpen, &s.LastHomeView, &s.OnboardingVersion, &s.ThinkEnabled, &s.ThinkLevel, &s.AutoUpdateEnabled, &s.Appearance, &s.DeveloperMode)
 	if err != nil {
 		return Settings{}, fmt.Errorf("get settings: %w", err)
 	}
@@ -1210,8 +1215,8 @@ func (db *database) setSettings(s Settings) error {
 
 	_, err := db.conn.Exec(`
 		UPDATE settings
-		SET expose = ?, survey = ?, browser = ?, models = ?, agent = ?, tools = ?, working_dir = ?, context_length = ?, turbo_enabled = ?, websearch_enabled = ?, selected_model = ?, sidebar_open = ?, last_home_view = ?, onboarding_version = MAX(onboarding_version, ?), think_enabled = ?, think_level = ?, auto_update_enabled = ?, approval_mode = ?, appearance = ?, developer_mode = ?
-	`, s.Expose, s.Survey, s.Browser, s.Models, s.Agent, s.Tools, s.WorkingDir, s.ContextLength, s.TurboEnabled, s.WebSearchEnabled, s.SelectedModel, s.SidebarOpen, lastHomeView, s.OnboardingVersion, s.ThinkEnabled, s.ThinkLevel, s.AutoUpdateEnabled, s.ApprovalMode, s.Appearance, s.DeveloperMode)
+		SET expose = ?, survey = ?, browser = ?, models = ?, agent = ?, tools = ?, working_dir = ?, context_length = ?, turbo_enabled = ?, websearch_enabled = ?, selected_model = ?, sidebar_open = ?, last_home_view = ?, onboarding_version = MAX(onboarding_version, ?), think_enabled = ?, think_level = ?, auto_update_enabled = ?, appearance = ?, developer_mode = ?
+	`, s.Expose, s.Survey, s.Browser, s.Models, s.Agent, s.Tools, s.WorkingDir, s.ContextLength, s.TurboEnabled, s.WebSearchEnabled, s.SelectedModel, s.SidebarOpen, lastHomeView, s.OnboardingVersion, s.ThinkEnabled, s.ThinkLevel, s.AutoUpdateEnabled, s.Appearance, s.DeveloperMode)
 	if err != nil {
 		return fmt.Errorf("set settings: %w", err)
 	}

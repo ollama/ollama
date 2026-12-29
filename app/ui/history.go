@@ -119,7 +119,7 @@ func (h *history) list() []Summary {
 	}
 	list := make([]Summary, 0, len(kept))
 	for _, c := range kept {
-		s := Summary{ID: c.ID, Title: c.Title, Folder: c.Folder, Model: c.Model, Started: c.CreatedAt, Updated: c.UpdatedAt, Pinned: c.Pinned, Archived: c.Archived}
+		s := Summary{ID: c.ID, Title: c.Title, Folder: c.Folder, Model: c.Model, Mode: mode(c.ApprovalMode).String(), Started: c.CreatedAt, Updated: c.UpdatedAt, Pinned: c.Pinned, Archived: c.Archived}
 		_, s.From = madeFrom(c.Folder)
 		if len(c.Messages) > 0 && s.Title == "" {
 			s.Title = gist(c.Messages[0].Content)
@@ -138,7 +138,7 @@ func (h *history) read(id string) (chat, []Block, []api.Message, error) {
 	if err != nil {
 		return chat{}, nil, nil, err
 	}
-	info := chat{ID: c.ID, Title: c.Title, Folder: c.Folder, Created: c.CreatedAt, Updated: c.CreatedAt, Pinned: c.Pinned, Archived: c.Archived}
+	info := chat{ID: c.ID, Title: c.Title, Folder: c.Folder, Mode: mode(c.ApprovalMode), Created: c.CreatedAt, Updated: c.CreatedAt, Pinned: c.Pinned, Archived: c.Archived}
 	if len(c.Messages) > 0 {
 		info.First = gist(c.Messages[0].Content)
 	}
@@ -222,7 +222,7 @@ func raw(v any) *json.RawMessage {
 
 // toChat is what the database keeps of a chat.
 func toChat(c chat, blocks []Block) store.Chat {
-	chat := store.Chat{ID: c.ID, Title: c.Title, CreatedAt: c.Created, Folder: c.Folder, Pinned: c.Pinned, Archived: c.Archived}
+	chat := store.Chat{ID: c.ID, Title: c.Title, CreatedAt: c.Created, Folder: c.Folder, ApprovalMode: c.Mode.String(), Pinned: c.Pinned, Archived: c.Archived}
 	if chat.Title == "" {
 		chat.Title = title(c)
 	}

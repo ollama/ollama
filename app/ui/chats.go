@@ -95,6 +95,7 @@ type Summary struct {
 	Folder string `json:"folder,omitempty"`
 	Model  string `json:"model,omitempty"`
 	Effort string `json:"effort,omitempty"`
+	Mode   string `json:"mode"`
 	// Local says the model runs on this computer rather than in the cloud.
 	Local bool `json:"local,omitempty"`
 	// Status is working, waiting (for the person), done, failed or stopped,
@@ -176,6 +177,8 @@ type chat struct {
 	// Effort is how hard the model thinks: off, on, or one of its levels.
 	// Empty leaves the model's default.
 	Effort string
+	// Mode controls how this chat reviews tool calls. Its zero value is Ask.
+	Mode agent.ApprovalMode
 	// Status is working, waiting (for the person), done, failed or stopped,
 	// or empty before the first message.
 	Status  string
@@ -351,6 +354,7 @@ func (cs *chats) load(c chat, blocks []Block, messages []api.Message) {
 		}
 	}
 	v.messages = messages
+	v.approvals.SetMode(c.Mode)
 	_, v.from = madeFrom(c.Folder)
 	cs.views[c.ID] = v
 	cs.look(v)
@@ -393,14 +397,19 @@ func (cs *chats) open() []Summary {
 	return list
 }
 
-// empty returns a chat with no messages yet, incognito or not, if there is
-// one.
-func (cs *chats) empty(incognito bool) (Summary, bool) {
+// reuseEmpty returns a blank chat for New Chat. As with a new chat, start
+// in the usual folder and require an explicit choice to use Auto.
+func (cs *chats) reuseEmpty(incognito bool) (Summary, bool) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	for _, v := range cs.views {
 		if s := v.summary(); s.Empty && s.Incognito == incognito {
-			return s, true
+			if v.info.Mode != agent.ApprovalModeReview {
+				v.setMode(agent.ApprovalModeReview)
+				cs.changed(v)
+			}
+			cs.move(v, ownFolder())
+			return v.summary(), true
 		}
 	}
 	return Summary{}, false
@@ -583,7 +592,7 @@ func (v *view) summary() Summary {
 	}
 	c := v.info
 	s := Summary{
-		ID: c.ID, Title: title(c), Folder: c.Folder, Model: c.Model, Effort: c.Effort,
+		ID: c.ID, Title: title(c), Folder: c.Folder, Model: c.Model, Effort: c.Effort, Mode: c.Mode.String(),
 		Local: c.Model != "" && !catalog.IsCloud(c.Model), Status: c.Status, Note: v.note, Actions: actions,
 		Started: c.Created, Updated: c.Updated, Incognito: v.incognito, Changed: v.filesChanged(),
 		Pinned: c.Pinned, Archived: c.Archived, Empty: c.Status == "" && len(v.blocks) == 0,

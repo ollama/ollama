@@ -682,6 +682,86 @@ func waitFor(t *testing.T, s *Server, id string, match func(Block) bool) Block {
 	return Block{}
 }
 
+// TestChatApprovalMode checks both what the menu shows and how the agent
+// reviews calls while the chat is open and after it comes back from history.
+func TestChatApprovalMode(t *testing.T) {
+	ts := httptest.NewServer(&model{command: "echo hello"})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	db := filepath.Join(t.TempDir(), "db.sqlite")
+	s := newServer(t, db)
+	defer func() { s.Close() }()
+
+	choose := func(id, mode string) {
+		t.Helper()
+		handle[any](t, s, "chat.mode", map[string]string{"id": id, "mode": mode})
+	}
+	check := func(id, want string) {
+		t.Helper()
+		snap := handle[Snapshot](t, s, "chat.open", map[string]string{"id": id})
+		s.chats.mu.Lock()
+		v := s.chats.views[id]
+		s.chats.mu.Unlock()
+		if got := v.approvals.EffectiveMode(true).String(); got != want || snap.Chat.Mode != want {
+			t.Fatalf("chat %s: agent %q, menu %q, want %q", id, got, snap.Chat.Mode, want)
+		}
+		if got := v.approvals.EffectiveMode(false).String(); got != "ask" {
+			t.Errorf("without a reviewer, got %q", got)
+		}
+	}
+
+	a := handle[Summary](t, s, "chat.new", nil).ID
+	check(a, "ask")
+	handle[any](t, s, "chat.send", map[string]string{"id": a, "text": "run it"})
+	call := waitFor(t, s, a, func(b Block) bool { return b.State == "waiting" })
+	b := handle[Summary](t, s, "chat.new", nil).ID
+	choose(b, "auto")
+	handle[any](t, s, "chat.send", map[string]string{"id": b, "text": "hi"})
+	waitDone(t, s, b)
+	handle[any](t, s, "prefs.set", map[string]any{"prefs": map[string]bool{"developer": true}})
+	check(a, "ask")
+	check(b, "auto")
+
+	// Changing this turn's mode doesn't approve the pending command.
+	choose(a, "auto")
+	check(a, "auto")
+	handle[any](t, s, "chat.approve", map[string]any{"id": a, "block": call.ID, "allow": false})
+	waitDone(t, s, a)
+	choose(a, "ask")
+	check(b, "auto")
+	if _, err := s.Handle(t.Context(), "chat.mode", *raw(map[string]string{"id": a, "mode": "full"})); err == nil {
+		t.Error("accepted an invalid approval mode")
+	}
+	if _, err := s.Handle(t.Context(), "prefs.set", json.RawMessage(`{"prefs":{"mode":"auto"}}`)); err == nil {
+		t.Error("accepted a global approval mode")
+	}
+	s.Close()
+	s = newServer(t, db)
+	check(a, "ask")
+	check(b, "auto")
+	choose(b, "ask")
+	s.Close()
+	s = newServer(t, db)
+	check(b, "ask")
+}
+
+func TestNewChatStartsInAsk(t *testing.T) {
+	ts := httptest.NewServer(&model{})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	for _, incognito := range []bool{false, true} {
+		args := map[string]bool{"incognito": incognito}
+		first := handle[Summary](t, s, "chat.new", args)
+		handle[any](t, s, "chat.mode", map[string]string{"id": first.ID, "mode": "auto"})
+		again := handle[Summary](t, s, "chat.new", args)
+		if first.Mode != "ask" || again.Mode != "ask" || again.ID != first.ID {
+			t.Errorf("first %+v, reused %+v", first, again)
+		}
+	}
+}
+
 // TestApproval checks a command waits for the person: allowed, it runs and
 // the model hears what it printed; not allowed, it doesn't run and the
 // model hears that the person declined.
