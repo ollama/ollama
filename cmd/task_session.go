@@ -237,7 +237,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		}
 		state := chatui.State{SessionState: t.state(), Preferences: chatui.Preferences{
 			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap,
-			HideThinking: opts.HideThinking || !cmd.Flags().Changed("think") && !cmd.Flags().Changed("verbose"),
+			HideThinking: opts.HideThinking,
 		}}
 		if discover {
 			state.DiscoverAccount = t.discoverAccount()
@@ -336,7 +336,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 				}
 				fmt.Fprintln(os.Stderr, tui.TerminalText(fmt.Sprintf("Skipped: %s (%s)", callSummary(data.ToolName, data.Args), reason)))
 			} else if t.verbose {
-				fmt.Fprintln(os.Stderr, tui.TerminalText(data.ToolName+" · "+string(data.ToolStatus)+" · "+data.Content))
+				fmt.Fprintln(os.Stderr, tui.TerminalText(data.ToolName+" ("+string(data.ToolStatus)+") "+data.Content))
 			} else if verb := map[string]string{"edit": "Edited", "write": "Wrote"}[data.ToolName]; verb != "" && data.ToolStatus == agent.ToolStatusDone {
 				path, _ := data.Args["path"].(string)
 				fmt.Fprintln(os.Stderr, tui.TerminalText(verb+": "+strings.Join(strings.Fields(path), " ")))
@@ -475,11 +475,13 @@ func (t *taskSession) allocationRefresh() chatui.SessionRefresh {
 	if t.cloud {
 		return nil
 	}
-	client, model := t.client, t.opts.Model
+	client, model, info := t.client, t.opts.Model, t.info
 	return func(ctx context.Context) func() chatui.SessionState {
 		allocated := activeAllocation(ctx, client, model)
 		return func() chatui.SessionState {
-			t.setAllocation(allocated)
+			if t.info == info { // A command can have switched to another model.
+				t.setAllocation(allocated)
+			}
 			return t.state()
 		}
 	}

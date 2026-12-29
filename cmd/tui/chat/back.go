@@ -28,7 +28,6 @@ type goingBack struct {
 // send shows a message and remembers how to come back to it.
 func (m *chatModel) send(d draft) {
 	t := &m.transcript
-	t.settle()
 	m.sent = append(m.sent, sent{
 		id: m.sentID, draft: d,
 		blocks: len(t.blocks), tokens: t.tokens, lastAnswer: t.lastAnswer,
@@ -77,6 +76,7 @@ func (m *chatModel) replaceSent() {
 		return
 	}
 	m.turn.replacing = nil
+	m.transcript.finishView(m.sent)
 	m.transcript.cut(m.sent[r.at])
 	m.sent = m.sent[:r.at]
 	m.send(r.draft)
@@ -118,7 +118,7 @@ func (b *block) paint(rows []string) []string {
 	rows = slices.Clone(rows)
 	for i, row := range rows {
 		rows[i] = ""
-		if row = ansi.Strip(row); strings.Trim(row, " "+halfBlock) != "" {
+		if row = ansi.Strip(row); strings.TrimSpace(row) != "" {
 			rows[i] = gray.Render(row)
 		}
 	}
@@ -135,18 +135,15 @@ func (t *transcript) fade(from int) {
 	}
 }
 
-// cut drops a message and everything after it. The next print clears their
-// rows, so the new message takes their place in one step.
+// cut drops a message and everything after it. Their rows are left over, and go away with
+// the next redraw, which puts the new message in their place.
 func (t *transcript) cut(s sent) {
-	t.print() // While what's on screen is still what the blocks say.
-	for i := t.done - 1; i >= s.blocks && !t.blocks[i].past && !t.blocks[i].stays; i-- {
-		_, rows := t.blocks[i].fits(t.room()-t.erase, t.size.columns)
-		if t.erase += rows; t.blocks[i].cut {
-			break
-		}
+	for i := s.blocks; i < t.done; i++ {
+		t.blocks[i].lay, t.blocks[i].full, t.blocks[i].part = nil, nil, nil
 	}
-	t.blocks, t.done = t.blocks[:s.blocks], min(t.done, s.blocks)
-	t.tokens, t.lastAnswer = s.tokens, s.lastAnswer
+	t.blocks, t.stale = t.blocks[:max(s.blocks, t.done)], true
+	t.tokens, t.lastAnswer, t.live.held = s.tokens, s.lastAnswer, false
+	t.reader.again()
 }
 
 // SentByUser tells the person's messages from the summaries that stand in for them.

@@ -28,6 +28,7 @@ type terminal struct {
 	sticks        bool // a line that wrapped goes on in the next row until all of the row is cleared, as in tmux
 	splits        bool // clearing the row it goes on in ends it too
 	pulls         bool // rows come back from the history when the window grows
+	anchors       bool // With a history, the last row stays the last one, even if it's empty. If that pushes the cursor off, it goes there, as in Terminal.
 	pushed        bool // the row with the cursor went into the history
 
 	// The cursor stays put when rows under it push the screen up, as in kitty. If it's on
@@ -289,6 +290,21 @@ func (t *terminal) resize(width, height int) {
 		t.resizeXterm(width, height)
 		return
 	}
+	tmux := t.sticks && t.splits
+	if tmux {
+		// tmux changes the height before wrapping, keeping even empty rows.
+		if height < t.height {
+			t.rows = t.rows[:len(t.rows)-min(t.height-height, t.height-1-t.y)]
+			t.y = min(t.y, height-1)
+		} else {
+			back := min(t.top(), height-t.height)
+			t.y += back
+			for range height - t.height - back {
+				t.rows = append(t.rows, t.blank())
+			}
+		}
+		t.height = height
+	}
 	cursor, x := t.top()+t.y, t.x
 	var prompt []termRow
 	if t.rows[cursor].prompt {
@@ -341,6 +357,7 @@ func (t *terminal) resize(width, height int) {
 		}
 		from = to + 1
 	}
+	anchored := t.anchors && t.top() > 0
 	t.width, t.height = width, height
 	switch under := len(t.rows) - cursor; {
 	case t.pulls && t.kitty: // It leaves as much room under the cursor as there was.
@@ -349,7 +366,7 @@ func (t *terminal) resize(width, height int) {
 		start = 0
 	}
 	// Empty rows under the cursor go first.
-	for len(rows)-1 > at && len(rows) > start+height && rows[len(rows)-1].empty(t.counts) {
+	for !anchored && !tmux && len(rows)-1 > at && len(rows) > start+height && rows[len(rows)-1].empty(t.counts) {
 		rows = rows[:len(rows)-1]
 	}
 	for len(rows) < start+height {
@@ -361,6 +378,8 @@ func (t *terminal) resize(width, height int) {
 	t.rows, t.pushed = rows, at < len(rows)-height
 	if t.y, t.x, t.full = max(0, at-t.top()), x, false; t.kitty && !t.pulls && t.top() > start {
 		t.y = min(at-start, height-1)
+	} else if anchored && t.pushed {
+		t.y = height - 1
 	}
 	for i, row := range prompt[:min(len(prompt), height-t.y)] {
 		row.cells = append(slices.Clone(row.cells), t.blank().cells...)[:width]

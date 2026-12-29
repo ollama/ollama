@@ -371,6 +371,10 @@ func TestLocalTurnRefreshesRunnerAllocation(t *testing.T) {
 			if state.Reviewer != tc.reviewer || tc.after > 0 && state.Context != tc.after {
 				t.Fatalf("context = %d, reviewer = %q", state.Context, state.Reviewer)
 			}
+			s.info, s.window = &api.ShowResponse{}, 1 // Another model was picked meanwhile.
+			if state := commit(); state.Context != 1 {
+				t.Fatalf("that one got a context of %d", state.Context)
+			}
 		})
 	}
 }

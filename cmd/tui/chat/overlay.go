@@ -1,7 +1,6 @@
 package chat
 
 import (
-	"slices"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -32,7 +31,7 @@ func (p SystemPrompt) apply(m *chatModel) tea.Cmd {
 	if text == "" {
 		text = "No system prompt"
 	}
-	return m.openPage("System prompt", "Current system instructions", func(width int) []string {
+	return m.openPage("System prompt", func(width int) []string {
 		return strings.Split(ansi.Wrap(text, width, ""), "\n")
 	})
 }
@@ -45,14 +44,15 @@ type Preview struct {
 func (p Preview) apply(m *chatModel) tea.Cmd {
 	p.Request.Messages = m.state.displayMessages(p.Request.Messages)
 	debug := &chatPromptDebug{request: p.Request, tokens: p.Estimate, window: m.state.Context}
-	return m.openPage("Prompt", "Request preview", debug.promptDebugLines)
+	return m.openPage("Prompt", debug.promptDebugLines)
 }
 
-func (m *chatModel) openPage(title, subtitle string, lines func(int) []string) tea.Cmd {
+func (m *chatModel) openPage(title string, lines func(int) []string) tea.Cmd {
 	if m.overlay.picker != nil || m.overlay.approval != nil || m.transcript.reading() {
 		return nil
 	}
-	m.transcript.page = &textPage{title: title, subtitle: subtitle, lines: lines}
+	m.transcript.closeReader() // There's only one full screen.
+	m.transcript.page = &textPage{title: title, lines: lines}
 	m.transcript.steps = append(m.transcript.steps, step{page: 1}) // Without the wheel, so text can be selected.
 	return nil
 }
@@ -62,9 +62,9 @@ func (t *transcript) reading() bool {
 }
 
 // elsewhere is while the full screen covers the conversation.
-func (t *transcript) elsewhere() bool { return t.reading() || t.history != nil }
+func (t *transcript) elsewhere() bool { return t.reading() || t.reader != nil }
 
-func (t *transcript) closeReader() {
+func (t *transcript) closePage() {
 	if t.reading() {
 		t.page = nil
 		t.steps = append(t.steps, step{page: -1})
@@ -78,7 +78,7 @@ type Picker struct {
 }
 
 func (p Picker) apply(m *chatModel) tea.Cmd {
-	if m.overlay.picker != nil || m.transcript.reading() {
+	if m.overlay.picker != nil || m.overlay.approval != nil || m.transcript.reading() {
 		return nil
 	}
 	picker := tui.NewModelSelectorModel(p.Title, p.Items, p.Current, "")
@@ -130,13 +130,13 @@ func (m *chatModel) permissionKey(k tea.KeyMsg) bool {
 	if decision == nil {
 		return false
 	}
-	label := "Approved by you · once"
+	label := "Approved by you (once)"
 	if !decision.Allowed() {
 		label = "Denied by you"
 	} else if _, scoped := decision.Decision.(agent.ApproveScopes); scoped {
-		label = "Approved by you · session"
+		label = "Approved by you (this session)"
 	} else if k.Type == tea.KeyShiftTab {
-		label = "Approved by you · full"
+		label = "Approved by you (full access)"
 	}
 	for _, call := range o.approval.req.Calls {
 		m.transcript.live.recordApproval(call.ToolCallID, toolApproval{review: o.approval.req.DeniedReview, manual: label})
@@ -147,18 +147,21 @@ func (m *chatModel) permissionKey(k tea.KeyMsg) bool {
 }
 
 type textPage struct {
-	title, subtitle string
-	lines           func(width int) []string
-	scroll          int
+	title  string
+	lines  func(width int) []string
+	scroll int
 }
 
+// room is how many rows the title and the keys leave.
+func (m *textPage) room(l layout) int { return max(1, l.height-4) }
+
 func (m *textPage) move(delta int, l layout) {
-	limit := max(0, len(m.lines(l.width))-l.height+4)
+	limit := max(0, len(m.lines(l.text()))-m.room(l))
 	m.scroll = clamp(clamp(m.scroll, 0, limit)+delta, 0, limit)
 }
 
 func (m *textPage) key(k tea.KeyMsg, l layout) {
-	page := max(1, l.height-4)
+	page := m.room(l)
 	switch k.Type {
 	case tea.KeyUp, tea.KeyCtrlP:
 		m.move(-1, l)
@@ -171,31 +174,20 @@ func (m *textPage) key(k tea.KeyMsg, l layout) {
 	case tea.KeyHome, tea.KeyCtrlHome:
 		m.scroll = 0
 	case tea.KeyEnd, tea.KeyCtrlEnd:
-		m.move(len(m.lines(l.width)), l)
+		m.move(len(m.lines(l.text())), l)
 	}
 }
 
 func (m *textPage) render(l layout) string {
-	width, height := l.width, l.height
-	header := []string{
-		chatPickerTitleStyle.Render(m.title),
-		chatPickerMetaStyle.Render(m.subtitle),
-		"",
+	m.move(0, l)
+	body := m.lines(l.text())
+	body = body[m.scroll:min(len(body), m.scroll+m.room(l))]
+	rows := append([]string{bold.Render(m.title), ""}, body...)
+	for len(rows) < l.height-2 {
+		rows = append(rows, "")
 	}
-	footer := chatPickerMetaStyle.Render("enter/esc close • ↑/↓ scroll • pgup/pgdn page")
-	bodyHeight := max(0, height-len(header)-1)
-	body := m.lines(width)
-	maxScroll := max(0, len(body)-bodyHeight)
-	scroll := clamp(m.scroll, 0, maxScroll)
-	if bodyHeight < len(body) {
-		body = body[scroll:min(len(body), scroll+bodyHeight)]
+	for i, row := range rows {
+		rows[i] = clipRenderedLine(row, l.width)
 	}
-
-	lines := slices.Clone(header)
-	lines = append(lines, body...)
-	for len(lines) < height-1 {
-		lines = append(lines, "")
-	}
-	lines = append(lines, footer)
-	return renderFrameLines(lines, width, height)
+	return strings.Join(append(rows, "", keys("↑↓", "to scroll", "Esc", "to close")), "\n")
 }

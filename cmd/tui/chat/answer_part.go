@@ -1,6 +1,10 @@
 package chat
 
-import "unicode"
+import (
+	"math"
+	"strings"
+	"unicode"
+)
 
 // answerPart is a printed block of an answer, or the rows of it that are final. It
 // keeps the source around them, so they can be laid out again.
@@ -10,12 +14,20 @@ type answerPart struct {
 	printed    int // where the ones that are on screen end
 	flow       flow
 	gap        gap
-	goesOn     bool // it's the rest of a paragraph
+	goesOn     bool           // it's the rest of a paragraph
+	thought    bool           // it's a line of thinking
+	table      *markdownTable // the one it's from, if its rows are printed as they come
 }
 
 func (p *answerPart) lay(width, from int) []rowAt {
+	if p.thought {
+		return p.layThought(width, from)
+	}
 	r := answerRenderer(width)
 	r.from, r.to = max(from, p.start), p.end
+	if p.table != nil {
+		return between(p.table.draw(r.width, r.from, math.MaxInt), r.from, r.to)
+	}
 	lines := mdLines(p.text)
 	if p.goesOn {
 		return between(r.wrap(lines[0], r.width), r.from, r.to)
@@ -23,13 +35,46 @@ func (p *answerPart) lay(width, from int) []rowAt {
 	return between(r.block(lines, p.flow).rows, r.from, r.to)
 }
 
+func (p *answerPart) layThought(width, from int) []rowAt {
+	if from >= p.end {
+		return nil
+	}
+	from = nextRow(p.text, from)
+	rows := wrapThought(p.text[from:p.end], width)
+	for i := range rows {
+		rows[i].end += from
+	}
+	return rows
+}
+
+// nextRow is where the row after one that ends here starts. The space between them is left out.
+func nextRow(text string, end int) int {
+	if end > 0 && strings.HasPrefix(text[end:], " ") {
+		end++
+	}
+	return end
+}
+
+// goOn adds the next words of a thought.
+func (p *answerPart) goOn(text string) {
+	p.text += text
+	p.end = len(strings.TrimRight(p.text, " \t\r"))
+}
+
 // addPart prints the rows of the first block that end before a place in the text.
 func (m *transcript) addPart(b mdBlock, text string, end int) {
 	a := &m.live.answer
 	if a.part == nil {
 		a.part = &answerPart{start: a.printed, printed: a.printed, flow: a.flow, goesOn: a.goesOn}
-		m.addToAnswer(block{lay: a.part.lay, part: a.part, gap: a.flow.gap(b.above)})
+		gap := a.flow.gap(b.above)
+		if a.printed > 0 {
+			gap = noRow
+		}
+		m.addToAnswer(block{lay: a.part.lay, part: a.part, gap: gap})
 		a.part.gap = m.blocks[len(m.blocks)-1].gap
+		if a.table != nil && a.table.grows {
+			a.part.table = a.table
+		}
 	}
 	a.part.text, a.part.end, a.printed = text, end, end
 }
@@ -37,11 +82,23 @@ func (m *transcript) addPart(b mdBlock, text string, end int) {
 // unprint starts over with what's final of the block that's still being written. At
 // another width, that ends in another place.
 func (m *transcript) unprint() {
-	a := &m.live.answer
-	if a.part != nil {
-		a.printed = max(a.part.start, m.blocks[len(m.blocks)-1].from)
-		a.part.end = a.printed
-		m.commit(true)
+	a, p := &m.live.answer, m.live.thought
+	for _, b := range m.blocks {
+		if p != nil && b.part == p {
+			from := nextRow(p.text, b.from)
+			rest := p.text[from:] + m.live.thinking.String()
+			p.text, p.end = p.text[:from], b.from
+			m.live.thinking.Reset()
+			m.live.thinking.WriteString(rest)
+			m.commitThoughts()
+			return
+		}
+		if a.part != nil && b.part == a.part {
+			a.printed = max(a.part.start, b.from)
+			a.part.end = a.printed
+			m.commit(true)
+			return
+		}
 	}
 }
 
@@ -94,21 +151,25 @@ func (m *transcript) split() {
 }
 
 // grow returns the rows the last block got since it was printed.
-func (m *transcript) grow(i int) []string {
+func (m *transcript) grow() []string {
+	i := m.done - 1
+	for i >= 0 && m.blocks[i].lay == nil {
+		i--
+	}
+	if i < 0 || m.blocks[i].part == nil || m.blocks[i].part.printed == m.blocks[i].part.end {
+		return nil
+	}
 	b := &m.blocks[i]
-	if b.part == nil || b.part.printed == b.part.end {
+	if b.thought && !m.thinking {
 		return nil
 	}
 	if len(b.printed) == 0 {
 		return m.layOut(i)
 	}
-	laid := b.lay(m.size.width-gutter, b.part.printed)
-	rows := trimRight(hang(rowTexts(laid)))
+	laid := b.lay(m.size.text(), b.part.printed)
+	rows := trimRight(rowTexts(laid))
 	b.printed, b.ends = append(b.printed, rows...), append(b.ends, rowEnds(laid)...)
 	b.part.printed = b.part.end
-	if b.columns != m.size.columns {
-		b.columns = 0 // Its rows are for different windows now.
-	}
 	return rows
 }
 

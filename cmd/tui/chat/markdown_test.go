@@ -6,7 +6,6 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
-	"github.com/ollama/ollama/agent"
 )
 
 func renderMarkdownForView(text string, width int) string {
@@ -23,7 +22,7 @@ func TestMarkdownCodeColors(t *testing.T) {
 		for _, dark := range []bool{false, true} {
 			lipgloss.SetHasDarkBackground(dark)
 			got := renderMarkdownForView(source, 80)
-			if text := stripChatANSI(got); text != "Run go test here.\n\n  go test -run \"TestChat\" ./cmd && echo 'done'\n\nNext" {
+			if text := stripChatANSI(got); text != "Run go test here.\n\n    go test -run \"TestChat\" ./cmd && echo 'done'\n\nNext" {
 				t.Errorf("%v dark=%v changed the text: %q", profile, dark, text)
 			}
 			if colored := got != stripChatANSI(got); colored == (profile == termenv.Ascii) || colored && seen[got] {
@@ -39,7 +38,7 @@ func TestShellScrollbackPreservesWhitespace(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.TrueColor)
 	const source = "```bash\n\tprintf 'first line\nx'\t# keep\ttabs\n\n```"
 	got := (markdownRenderer{width: 15, scrollback: true}).render(source)
-	if stripChatANSI(got) != "      printf 'first line\n  x'    # keep    tabs" {
+	if stripChatANSI(got) != "        printf 'first line\n    x'    # keep    tabs" {
 		t.Fatalf("shell highlighting changed the copied command: %q", got)
 	}
 }
@@ -288,25 +287,20 @@ func TestRenderMarkdownLinkRoundTripVisibleWidth(t *testing.T) {
 	}
 }
 
-func TestCodeIsColoredAsItIsWritten(t *testing.T) {
-	defer lipgloss.SetColorProfile(lipgloss.ColorProfile())
-	lipgloss.SetColorProfile(termenv.TrueColor)
+func TestCodeIsColoredLineByLine(t *testing.T) {
+	inColor(t)
 	const source = "```go\n/* one\ntwo */\nfunc main() {\n\treturn 42\n}\n```\n"
-	m := chatModel{layout: newLayout(80, 24), turn: testTurn(t), state: State{Preferences: Preferences{WordWrap: true}}}
-	m.transcript.size = m.layout
-	for i := range source {
-		m.transcript.event(agent.Event{Payload: &agent.MessageDelta{Content: source[i : i+1]}}, m.state)
-		m.frame()
-		if strings.HasSuffix(source[:i+1], "return ") && !strings.Contains(strings.Join(m.transcript.live.lines, "\n"), "\x1b[") {
-			t.Fatalf("no color yet: %q", m.transcript.live.lines)
+	m := answering(t, 80, 24, true)
+	stream(m, source, 1, func(sofar string) {
+		if strings.HasSuffix(sofar, "return 42\n") {
+			rows := m.transcript.there(false)
+			if len(rows) == 0 || !strings.Contains(rows[len(rows)-1], "\x1b[") || !strings.Contains(m.transcript.shown(), "return 42") {
+				t.Fatalf("expected a colored return statement, got %q", rows)
+			}
 		}
-	}
-	var printed []string
-	for _, b := range m.transcript.blocks {
-		printed = append(printed, b.printed...)
-	}
-	got := strings.Trim(strings.Join(printed, "\n"), "\n")
-	if want := strings.Join(hang(strings.Split(renderAnswer(source, 78, true), "\n")), "\n"); got != want {
+	})
+	got := strings.Trim(strings.Join(m.transcript.there(false), "\n"), "\n")
+	if want := renderAnswer(source, 78, true); got != want {
 		t.Fatalf("the colors depend on how it came:\n%q\n%q", got, want)
 	}
 }

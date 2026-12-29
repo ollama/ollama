@@ -20,31 +20,34 @@ type chatCompletion struct {
 const menuRows = 6
 
 // menuLines opens under the box, so the box stays where it is.
-func (m *composer) menuLines(s State, width int) []string {
+func (m *composer) menuLines(s State, width, room int) []string {
+	if room < 1 {
+		return nil
+	}
 	completions := m.completions(s)
 	if len(completions) == 0 {
 		return nil
 	}
 	selected := clamp(m.complete, 0, len(completions)-1)
-	start, end := completionWindow(len(completions), selected, menuRows)
+	start, end := completionWindow(len(completions), selected, min(menuRows, room))
 	nameWidth := 0
 	for _, c := range completions[start:end] {
 		nameWidth = max(nameWidth, lipgloss.Width(c.label))
 	}
 	var lines []string
 	for i, c := range completions[start:end] {
-		style, mark := gray, "  "
+		style, mark := gray, "   "
 		if start+i == selected && c.value != "" {
-			style, mark = bold, "▸ "
+			style, mark = bold, "  ▸"
 		}
 		label := tui.TerminalText(c.label)
 		pad := strings.Repeat(" ", nameWidth-lipgloss.Width(c.label)+4)
 		description := ansi.Truncate(tui.TerminalText(c.description), max(0, width-nameWidth-10), "…")
-		row := style.Render(mark+label+pad) + gray.Render(description)
+		row := style.Render(mark+" "+label+pad) + gray.Render(description) // Under what's typed.
 		lines = append(lines, ansi.Truncate(row, width, "…"))
 	}
-	if more := len(completions) - end; more > 0 {
-		lines = append(lines, gray.Render(fmt.Sprintf("  ↓ %d more", more)))
+	if more := len(completions) - end; more > 0 && len(lines) < room {
+		lines = append(lines, typed(false, gray.Render(fmt.Sprintf("%d more", more))))
 	}
 	return lines
 }

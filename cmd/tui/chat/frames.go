@@ -15,9 +15,10 @@ const frameEvery = 16 * time.Millisecond
 // Nothing queues up. Before making a frame, ask if it's ready. If it isn't, wake
 // is called when it's time, and the frame made then shows everything since.
 type frameWriter struct {
-	out    io.Writer
-	wake   func()
-	frames chan frame
+	out     io.Writer
+	wake    func()
+	frames  chan frame
+	pending frame // unwritten part of the last frame, read only when ready
 
 	mu    sync.Mutex
 	open  bool
@@ -33,6 +34,7 @@ type frame struct {
 	bytes []byte
 	shown func() // called once it's written
 	half  bool   // the next one can come at once
+	retry bool
 }
 
 func newFrameWriter(out io.Writer, wake func()) *frameWriter {
@@ -42,15 +44,26 @@ func newFrameWriter(out io.Writer, wake func()) *frameWriter {
 }
 
 func (w *frameWriter) run() {
-	for frame := range w.frames {
-		if frame.bytes == nil { // See drain.
+	for f := range w.frames {
+		if f.bytes == nil { // See drain.
 			continue
 		}
-		if _, err := w.out.Write(frame.bytes); err == nil && frame.shown != nil {
-			frame.shown()
+		n, err := w.out.Write(f.bytes)
+		ok := err == nil && n == len(f.bytes)
+		if ok && f.shown != nil {
+			f.shown()
 		}
 		w.mu.Lock()
 		late := w.late
+		if !ok {
+			w.pending = f
+			w.pending.bytes = f.bytes[n:]
+			// Give a stalled write one retry even if nothing changes.
+			late = late || len(w.pending.bytes) > 0 && (!f.retry || n > 0)
+		} else {
+			w.pending = frame{}
+			late = late || f.retry // Catch up after the retry.
+		}
 		w.busy, w.late = false, false
 		w.mu.Unlock()
 		if late {

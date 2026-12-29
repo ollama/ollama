@@ -149,13 +149,22 @@ func (m *composer) edit(k tea.KeyMsg, s State) error {
 	return nil
 }
 
+// prompt goes before what the person types. The rows under it line up.
+const prompt = ">>> "
+
+func typed(first bool, row string) string {
+	if first {
+		return prompt + row
+	}
+	return strings.Repeat(" ", len(prompt)) + row
+}
+
 func (m *composer) box(l layout) []string {
-	width, height := l.width, l.height
-	cursor := m.normalizedInputCursor()
-	lines, top := renderInputBoxLines(tui.TerminalText(string(m.input)), m.hint, cursor, width, clamp(height-9, 1, maxInputBoxBodyLines), m.top)
-	m.top, m.width = top, width-gutter
-	if height >= 16 {
-		lines = append([]string{""}, lines...) // A little more air than between other rows.
+	width := l.text() - len(prompt)
+	lines, top := renderInputBoxLines(tui.TerminalText(string(m.input)), m.hint, m.normalizedInputCursor(), width, clamp(l.height-9, 1, maxInputBoxBodyLines), m.top)
+	m.top, m.width = top, width
+	for i, line := range lines {
+		lines[i] = typed(top+i == 0, line)
 	}
 	return lines
 }

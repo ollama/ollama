@@ -214,14 +214,14 @@ func (r markdownRenderer) block(lines []mdLine, f flow) mdBlock {
 			b.lines++
 			b.rows = r.narrow().codeBlock(code, language)
 		}
-		prefixRows(b.rows, strings.Repeat(" ", gutter))
+		prefixRows(b.rows, strings.Repeat(" ", codeIndent))
 		b.next.block = true
 	case mdTable:
 		var table markdownTable
 		for b.lines = 0; b.lines < len(lines) && strings.Contains(lines[b.lines].text, "|"); b.lines++ {
 			table.add(r.cut(lines[b.lines], true))
 		}
-		b.rows = table.draw(r.width, math.MaxInt)
+		b.rows = table.draw(r.width, 0, math.MaxInt)
 		all = r.ends(lines, b.lines) || b.lines < len(lines) && lines[b.lines].half // Its bar can still come.
 		b.next.block = true
 	case mdRule: // The space says it without a line.
@@ -350,9 +350,16 @@ type markdownInlineRune struct {
 
 // Parse emphasis before wrapping so delimiters can span visual lines.
 func (r markdownRenderer) wrap(line mdLine, width int) []rowAt {
+	if end := line.end(); !line.half && 0 < end && end <= r.from {
+		return printedRow(end)
+	}
 	runes, open := parseInline(line.text, line.at, 0)
 	return r.wrapRunes(runes, line.end(), r.changes(line, open), width)
 }
+
+// printedRow stands for all rows up to a place that's printed. They're left out in the end,
+// so wrapping and coloring them would be for nothing. Like them, it isn't empty.
+func printedRow(end int) []rowAt { return []rowAt{{text: "…", end: end}} }
 
 // changes is the place in a line from which more text could change it. open is the
 // first mark that isn't closed.
@@ -389,7 +396,12 @@ func (r markdownRenderer) wrapRunes(runes []markdownInlineRune, end, changes, wi
 	}
 	for _, place := range []int{r.from, r.to} {
 		if n := runeAt(runes, place); n > 0 && place <= end {
-			wrap(runes[:n], place)
+			if place == r.from {
+				rows = printedRow(place)
+				rows[0].open = n >= sure
+			} else {
+				wrap(runes[:n], place)
+			}
 			if n < len(runes) && runes[n].r == ' ' { // as at the end of any row
 				n++
 			}
@@ -736,8 +748,9 @@ func (r markdownRenderer) blockquote(lines []mdLine) (rows []rowAt, used int) {
 	for i := len(rows) - 1; i >= 0 && rows[i].end <= 0; i-- { // They're there even with nothing under them.
 		rows[i].end, rows[i].open = end, r.growing
 	}
+	bar := chatBlockquoteStyle.Render("▎") + " "
 	for i := range rows {
-		rows[i].text = chatBlockquoteStyle.Render("▎") + " " + rows[i].text
+		rows[i].text = bar + rows[i].text
 	}
 	return rows, used
 }
@@ -896,6 +909,9 @@ func (r markdownRenderer) continuationParagraph(lines []mdLine, inside int) ([]r
 		starts, moved = append(starts, text.Len()), append(moved, line.at-text.Len())
 		text.WriteString(line.text)
 	}
+	if end := lines[used-1].end(); 0 < end && end <= r.from {
+		return prefixRows(printedRow(end), strings.Repeat(" ", inside)), used
+	}
 	source := func(at int) int {
 		line, found := slices.BinarySearch(starts, at)
 		if !found {
@@ -941,9 +957,12 @@ func indentOf(line string) int {
 
 const wholeLines = 1 << 20
 
-// narrow leaves room to set a block of code apart from the text around it.
+// codeIndent sets a block of code apart from the text around it.
+const codeIndent = 4
+
+// narrow leaves room for that.
 func (r markdownRenderer) narrow() markdownRenderer {
-	r.width = max(1, r.width-gutter)
+	r.width = max(1, r.width-codeIndent)
 	return r
 }
 
@@ -952,15 +971,15 @@ func (r markdownRenderer) codeBlock(source []mdLine, language string) []rowAt {
 	return r.codeRows(source, highlightMarkdownCodeBlock(language, strings.Join(code, "\n"), r.live))
 }
 
-// openBlock draws code that's still being written.
+// openBlock draws complete lines of code inside a list or quote.
 func (r markdownRenderer) openBlock(source []mdLine, language string) []rowAt {
+	if n := len(source); n > 0 && source[n-1].half {
+		source = source[:n-1]
+	}
 	if r.live == nil || len(source) == 0 {
 		return r.codeBlock(source, language)
 	}
-	lines := codeLines(source)
-	done, last := lines[:len(lines)-1], lines[len(lines)-1]
-	writing, _ := colorCode(language, last)
-	return r.codeRows(source, strings.Join(slices.Concat(r.live.color(language, done), []string{writing}), "\n"))
+	return r.codeRows(source, strings.Join(r.live.color(language, codeLines(source)), "\n"))
 }
 
 func codeLines(source []mdLine) []string {
@@ -1158,9 +1177,11 @@ type markdownTable struct {
 	natural, words []int
 	aligns         []string
 	bare           bool // the header is empty
+	grows          bool // Its rows are printed as they come.
 
 	width  int
 	widths []int
+	dark   bool
 	list   bool
 	done   int // how many rows are in drawn
 	drawn  []rowAt
@@ -1190,6 +1211,12 @@ func (t *markdownTable) add(source mdLine) {
 	t.rows = append(t.rows, row)
 }
 
+// grow is for a table that doesn't fit the window. The columns are set once more, with some
+// room to spare, and its rows are final from then on.
+func (t *markdownTable) grow() { t.grows, t.width = true, 0 }
+
+// columns are as wide as they have to be. Once rows are printed they stay as they are, until a
+// word doesn't fit or a cell gets very tall.
 func (t *markdownTable) columns(width int) []int {
 	available := width - 3*len(t.natural) - 1
 	widths := markdownTableWidths(t.natural, t.words, available)
@@ -1200,13 +1227,28 @@ func (t *markdownTable) columns(width int) []int {
 		}
 		widths = markdownTableWidths(t.natural, words, available)
 	}
+	if !t.grows || widths == nil {
+		return widths
+	}
+	fits := width == t.width && len(widths) == len(t.widths)
+	for i, w := range widths {
+		fits = fits && (w <= t.widths[i] || min(t.words[i], 12) <= t.widths[i] && t.natural[i] <= 6*t.widths[i])
+		available -= w
+	}
+	if fits {
+		return t.widths
+	}
+	for i, w := range widths {
+		widths[i] += min(available/len(widths), max(4, w/2))
+	}
 	return widths
 }
 
-// draw returns the last rows of the drawing, up to the limit.
-func (t *markdownTable) draw(width, limit int) []rowAt {
-	if widths := t.columns(width); width != t.width || !slices.Equal(widths, t.widths) {
-		t.width, t.widths, t.list, t.done = width, widths, widths == nil, 0
+// draw returns the first rows after what's already printed.
+func (t *markdownTable) draw(width, from, limit int) []rowAt {
+	dark := lipgloss.HasDarkBackground()
+	if widths := t.columns(width); width != t.width || dark != t.dark || !slices.Equal(widths, t.widths) {
+		t.width, t.widths, t.dark, t.list, t.done = width, widths, dark, widths == nil, 0
 		t.drawn = []rowAt{{text: t.rule("┌", "┬", "┐"), end: ahead}}
 	}
 	for ; t.done < len(t.rows) && !t.list; t.done++ {
@@ -1215,14 +1257,10 @@ func (t *markdownTable) draw(width, limit int) []rowAt {
 			break
 		}
 	}
-	if !t.list {
-		first := max(0, len(t.drawn)+1-limit)
-		return append(slices.Clone(t.drawn[first:]), rowAt{text: t.rule("└", "┴", "┘"), end: t.ends[len(t.ends)-1]})
-	}
-	if len(t.rows) == 1 {
+	if t.list && len(t.rows) == 1 {
 		return tableRowAt(markdownTableList(t.rows, width), t.ends[0])
 	}
-	if t.done == 0 {
+	if t.list && t.done == 0 {
 		t.done, t.drawn = 1, nil
 	}
 	for ; t.done < len(t.rows); t.done++ {
@@ -1231,7 +1269,15 @@ func (t *markdownTable) draw(width, limit int) []rowAt {
 		}
 		t.drawn = append(t.drawn, tableRowAt(markdownTableList([][]markdownCell{t.rows[0], t.rows[t.done]}, width), t.ends[t.done])...)
 	}
-	return slices.Clone(t.drawn[max(0, len(t.drawn)-limit):])
+	rows := t.drawn
+	if from > 0 {
+		rows = between(rows, from, math.MaxInt)
+	}
+	drawn := slices.Clone(firstRows(rows, limit))
+	if !t.list && len(drawn) == len(rows) {
+		drawn = append(drawn, rowAt{text: t.rule("└", "┴", "┘"), end: t.ends[len(t.ends)-1]})
+	}
+	return drawn
 }
 
 func (t *markdownTable) rule(left, middle, right string) string {

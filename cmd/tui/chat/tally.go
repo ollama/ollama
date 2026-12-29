@@ -7,8 +7,8 @@ import (
 	"github.com/ollama/ollama/agent"
 )
 
-// tally estimates how many tokens the model has written in the step in progress.
-// The shown count trails a little, so it climbs smoothly.
+// tally estimates how many tokens the model has written since the person asked. The shown
+// count trails a little, so it climbs smoothly.
 type tally struct{ runes, shown int }
 
 func (t *tally) roll() {
