@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ const (
 	Gemma4CollectingThinking
 	Gemma4CollectingToolCall
 	Gemma4IgnoringPostToolCallNoise
+	Gemma4CollectingStructuredOutput // the answer to a request with a format, all of it content
 )
 
 const (
@@ -32,15 +34,25 @@ const (
 	gemma4StringDelimiter  = `<|"|>`
 )
 
-var gemma4QuotedStringRe = regexp.MustCompile(`(?s)<\|"\|>(.*?)<\|"\|>`)
+// A letter right after "<|tool_call>" starts a call. Otherwise the tag is just text.
+var (
+	gemma4ToolCallStartRe = regexp.MustCompile(`<\|tool_call>[A-Za-z_]`)
+	gemma4TagRe           = regexp.MustCompile(`<\|channel>|<channel\|>|<\|tool_call>[A-Za-z_]`)
+)
+
+// gemma4:12b sometimes leaves out the tag. This also matches as much of "call:name{"
+// as has come in.
+var gemma4UntaggedCallRe = regexp.MustCompile("call:(" + gemma4ToolName + `(\{|$)|$)`)
 
 type Gemma4Parser struct {
 	state                 Gemma4ParserState
 	buffer                strings.Builder
+	text                  strings.Builder // what came before the buffer, since the last tag
 	tools                 []api.Tool
 	callIndex             int
 	hasThinkingSupport    bool
 	thinkingEnabled       bool // true when both model supports and user requested thinking
+	structured            bool // the request sets a format, so the answer is JSON
 	contentPrefill        bool // true when the prompt continues assistant content
 	needsChannelNameStrip bool // true when we just entered thinking and need to strip "thought\n"
 }
@@ -73,6 +85,7 @@ func (p *Gemma4Parser) PreservedTokens() []string {
 
 func (p *Gemma4Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.tools = tools
+	p.structured = false
 	p.callIndex = 0
 
 	p.contentPrefill = lastMessage != nil && lastMessage.Role == "assistant" && lastMessage.Content != ""
@@ -165,10 +178,20 @@ func (p *Gemma4Parser) parseEvents(done bool) []gemma4Event {
 	keepLooping := true
 	for keepLooping {
 		var events []gemma4Event
+		state := p.state
 		events, keepLooping = p.eat(done)
-		if len(events) > 0 {
-			all = append(all, events...)
+		for _, event := range events {
+			switch event := event.(type) {
+			case gemma4EventContent:
+				p.text.WriteString(event.content)
+			case gemma4EventThinkingContent:
+				p.text.WriteString(event.content)
+			}
 		}
+		if p.state != state {
+			p.text.Reset()
+		}
+		all = append(all, events...)
 	}
 
 	return all
@@ -186,6 +209,74 @@ func longestOverlap(bufStr string, tags ...string) int {
 	return maxOverlap
 }
 
+// SetStructuredOutput tells the parser that the request sets a format. A tag or
+// a call in the answer is then part of a JSON string.
+func (p *Gemma4Parser) SetStructuredOutput() {
+	p.structured = true
+}
+
+// inCode reports whether a tag after s, the start of the buffer, is in Markdown
+// code, where gemma4:e4b shows what its calls look like. Every line that starts
+// with "```" opens or closes a block. Inline code ends with its line, and opens at
+// a backtick after a space, "(" or "*": others close code from an earlier line.
+// gemma4Grammar has the same rules.
+func (p *Gemma4Parser) inCode(s string) bool {
+	block, inline := false, false
+	for line := range strings.SplitSeq(p.text.String()+s, "\n") {
+		line = strings.TrimLeft(line, " \t")
+		inline = false
+		if strings.HasPrefix(line, "```") {
+			block = !block
+			continue
+		}
+		for i := range line {
+			if line[i] == '`' {
+				inline = !inline && (i == 0 || strings.IndexByte(" \t(*", line[i-1]) >= 0)
+			}
+		}
+	}
+	return block || inline
+}
+
+// indexTag returns the start of the first tag in s, the start of the buffer, that
+// isn't in Markdown code, or -1.
+func (p *Gemma4Parser) indexTag(s string, tag *regexp.Regexp) int {
+	for start := 0; ; {
+		at := tag.FindStringIndex(s[start:])
+		if at == nil {
+			return -1
+		}
+		if !p.inCode(s[:start+at[0]]) {
+			return start + at[0]
+		}
+		start += at[1]
+	}
+}
+
+// untaggedCall finds a call without its opening tag, which gemma4:12b sometimes
+// writes at the end of a thought. It returns -1 if there is none, and complete is
+// false until the call has ended.
+func (p *Gemma4Parser) untaggedCall(s string, done bool) (start int, complete bool) {
+	start = p.indexTag(s, gemma4UntaggedCallRe)
+	if start < 0 || len(p.tools) == 0 || p.structured {
+		return -1, false
+	}
+	end := gemma4ToolCallEnd(s[start:], done)
+	if end >= 0 {
+		s = s[:start+end]
+	}
+	if p.indexTag(s, gemma4TagRe) >= 0 {
+		return -1, false // the tag comes first
+	}
+	if end < 0 {
+		return start, false
+	}
+	if _, err := parseGemma4ToolCall(s[start:], p.tools); err != nil {
+		return -1, false
+	}
+	return start, true
+}
+
 func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	var events []gemma4Event
 	bufStr := p.buffer.String()
@@ -193,32 +284,53 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		return events, false
 	}
 
+	pending := 0 // how much of the end may still turn into a tag or a call
+	if p.state == Gemma4CollectingContent || p.state == Gemma4CollectingThinking {
+		start, complete := p.untaggedCall(bufStr, done)
+		if complete {
+			// With its tag back, it is a call like any other.
+			p.buffer.Reset()
+			p.buffer.WriteString(bufStr[:start] + gemma4ToolCallOpenTag + bufStr[start:])
+			return events, true
+		}
+		pending = longestOverlap(bufStr, gemma4ThinkingOpenTag, gemma4ThinkingCloseTag, gemma4ToolCallOpenTag, "call:")
+		if start >= 0 {
+			pending = len(bufStr) - start
+		}
+	}
+
 	switch p.state {
 	case Gemma4CollectingContent:
-		// Check for thinking open tag
-		if idx := strings.Index(bufStr, gemma4ThinkingOpenTag); idx != -1 {
-			contentBefore := bufStr[:idx]
-			remaining := bufStr[idx+len(gemma4ThinkingOpenTag):]
-
-			p.buffer.Reset()
-			p.buffer.WriteString(remaining)
-			p.state = Gemma4CollectingThinking
-			p.needsChannelNameStrip = true
-
-			if contentBefore = strings.TrimRightFunc(contentBefore, unicode.IsSpace); len(contentBefore) > 0 {
-				events = append(events, gemma4EventContent{content: contentBefore})
+		if answer := strings.TrimLeftFunc(bufStr, unicode.IsSpace); p.structured && !strings.HasPrefix(answer, gemma4ThinkingOpenTag) {
+			if !done && strings.HasPrefix(gemma4ThinkingOpenTag, answer) {
+				return events, false
 			}
+			p.state = Gemma4CollectingStructuredOutput
 			return events, true
 		}
 
-		// Check for tool call open tag
-		if idx := strings.Index(bufStr, gemma4ToolCallOpenTag); idx != -1 {
-			contentBefore := bufStr[:idx]
-			remaining := bufStr[idx+len(gemma4ToolCallOpenTag):]
+		// The first tag counts, so one inside a call's arguments belongs to the call.
+		if at := p.indexTag(bufStr, gemma4TagRe); at >= 0 {
+			contentBefore, remaining := bufStr[:at], bufStr[at:]
+			if thought, ok := strings.CutPrefix(remaining, gemma4ThinkingOpenTag); ok {
+				remaining = thought
+				p.state = Gemma4CollectingThinking
+				p.needsChannelNameStrip = true
+			} else if call, ok := strings.CutPrefix(remaining, gemma4ToolCallOpenTag); ok {
+				remaining = call
+				p.state = Gemma4CollectingToolCall
+			} else {
+				// gemma4:e4b can close a thought it never opened. Show a paragraph
+				// break instead of the tag, once something follows it.
+				remaining = strings.TrimLeftFunc(remaining[len(gemma4ThinkingCloseTag):], unicode.IsSpace)
+				if remaining == "" && !done {
+					return events, false
+				}
+				remaining = "\n\n" + remaining
+			}
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
-			p.state = Gemma4CollectingToolCall
 
 			if contentBefore = strings.TrimRightFunc(contentBefore, unicode.IsSpace); len(contentBefore) > 0 {
 				events = append(events, gemma4EventContent{content: contentBefore})
@@ -228,8 +340,8 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 		// Check for partial tag overlap
 		if !done {
-			if overlapLen := longestOverlap(bufStr, gemma4ThinkingOpenTag, gemma4ToolCallOpenTag); overlapLen > 0 {
-				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
+			if pending > 0 {
+				beforePartialTag := bufStr[:len(bufStr)-pending]
 				trailingLen := trailingWhitespaceLen(beforePartialTag)
 				ambiguousStart := len(beforePartialTag) - trailingLen
 
@@ -251,6 +363,10 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		}
 		return events, false
 
+	case Gemma4CollectingStructuredOutput:
+		p.buffer.Reset()
+		return append(events, gemma4EventContent{content: bufStr}), false
+
 	case Gemma4CollectingThinking:
 		// Strip channel name (e.g., "thought\n") after <|channel>.
 		// Gemma 4 format: <|channel>thought\n...content...<channel|>
@@ -270,10 +386,21 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 			}
 		}
 
-		if strings.Contains(bufStr, gemma4ThinkingCloseTag) {
-			split := strings.SplitN(bufStr, gemma4ThinkingCloseTag, 2)
-			thinking := strings.TrimRightFunc(split[0], unicode.IsSpace)
-			remaining := strings.TrimLeftFunc(split[1], unicode.IsSpace)
+		// The reply can open its own thought: truncation dropped the turn that
+		// opened this one, or gemma4:12b opened it twice.
+		if strings.HasPrefix(bufStr, gemma4ThinkingOpenTag) && !p.inCode("") {
+			p.state = Gemma4CollectingContent
+			return events, true
+		}
+
+		thinking, remaining, ended := strings.Cut(bufStr, gemma4ThinkingCloseTag)
+		remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
+		// A call can start before the thought is closed, and ends it.
+		if call := p.indexTag(thinking, gemma4ToolCallStartRe); call >= 0 && !p.structured {
+			thinking, remaining, ended = bufStr[:call], bufStr[call:], true
+		}
+		if ended {
+			thinking = strings.TrimRightFunc(thinking, unicode.IsSpace)
 
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
@@ -287,8 +414,8 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 
 		// Check for partial close tag
 		if !done {
-			if overlapLen := overlap(bufStr, gemma4ThinkingCloseTag); overlapLen > 0 {
-				beforePartialTag := bufStr[:len(bufStr)-overlapLen]
+			if pending > 0 {
+				beforePartialTag := bufStr[:len(bufStr)-pending]
 				trailingLen := trailingWhitespaceLen(beforePartialTag)
 				ambiguousStart := len(beforePartialTag) - trailingLen
 
@@ -324,7 +451,16 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		return events, false
 
 	case Gemma4CollectingToolCall:
-		if idx := strings.Index(bufStr, gemma4ToolCallCloseTag); idx != -1 {
+		if idx := gemma4ToolCallEnd(bufStr, done); idx != -1 {
+			// A string the model forgot to close can run into the next call.
+			// If the two don't parse as one, end where that call starts.
+			if next := strings.Index(bufStr[:idx], gemma4ToolCallOpenTag); next != -1 {
+				end := strings.LastIndex(bufStr[:next], gemma4ToolCallCloseTag)
+				if _, err := parseGemma4ToolCall(bufStr[:idx], p.tools); err != nil && end != -1 {
+					idx = end
+				}
+			}
+
 			toolCallContent := bufStr[:idx]
 			remaining := bufStr[idx+len(gemma4ToolCallCloseTag):]
 			remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
@@ -398,6 +534,35 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	return events, false
 }
 
+// gemma4ToolCallEnd returns the start of the call's closing tag, or -1 if it
+// isn't there yet. A tag inside a string is part of the string, unless the reply
+// is done and the string was never closed.
+func gemma4ToolCallEnd(s string, done bool) int {
+	// Most chunks have no closer yet. Only scan strings once we see one.
+	closeAt := strings.Index(s, gemma4ToolCallCloseTag)
+	for i := 0; i < closeAt; {
+		if s[i] != '"' && !strings.HasPrefix(s[i:], gemma4StringDelimiter) {
+			i++
+			continue
+		}
+		i = gemma4StringEnd(s, i)
+		if i < 0 {
+			if done {
+				return closeAt
+			}
+			return -1
+		}
+		if i > closeAt {
+			next := strings.Index(s[i:], gemma4ToolCallCloseTag)
+			if next < 0 {
+				return -1
+			}
+			closeAt = i + next
+		}
+	}
+	return closeAt
+}
+
 // parseGemma4ToolCall parses a tool call in Gemma 4 format:
 // call:NAME{key:value,key:value}
 func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error) {
@@ -438,34 +603,19 @@ func parseGemma4ToolCall(content string, tools []api.Tool) (api.ToolCall, error)
 
 // gemma4ArgsToJSON converts Gemma 4's custom argument format to valid JSON.
 func gemma4ArgsToJSON(s string) string {
-	var quotedStrings []string
-	text := gemma4QuotedStringRe.ReplaceAllStringFunc(s, func(match string) string {
-		submatches := gemma4QuotedStringRe.FindStringSubmatch(match)
-		quotedStrings = append(quotedStrings, submatches[1])
-		return "\x00" + string(rune(len(quotedStrings)-1)) + "\x00"
-	})
-
-	text = quoteGemma4BareKeys(text)
-
-	for i, value := range quotedStrings {
-		escaped, _ := json.Marshal(value)
-		text = strings.ReplaceAll(text, "\x00"+string(rune(i))+"\x00", string(escaped))
-	}
-
-	return text
-}
-
-func quoteGemma4BareKeys(s string) string {
 	var sb strings.Builder
 	sb.Grow(len(s) + 16)
 
 	for i := 0; i < len(s); {
-		if s[i] == '"' {
-			if end := gemma4JSONQuotedStringEnd(s, i); end != -1 {
+		if end := gemma4StringEnd(s, i); end != -1 {
+			if s[i] == '"' {
 				sb.WriteString(s[i:end])
-				i = end
-				continue
+			} else {
+				quoted, _ := json.Marshal(s[i+len(gemma4StringDelimiter) : end-len(gemma4StringDelimiter)])
+				sb.Write(quoted)
 			}
+			i = end
+			continue
 		}
 
 		if s[i] != '{' && s[i] != ',' {
@@ -496,15 +646,20 @@ func quoteGemma4BareKeys(s string) string {
 }
 
 func gemma4BareKeyEnd(s string, start int) int {
-	i := start
-	for i < len(s) {
+	end := start
+	for i := start; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+		if r == ' ' && i > start {
+			i += size
+			continue
+		}
+		if r <= ' ' || strings.ContainsRune(",:{}<>[]\"\\", r) {
 			break
 		}
 		i += size
+		end = i
 	}
-	return i
+	return end
 }
 
 // repairGemma4ToolCallArgs is a best-effort repair after strict parsing fails.
@@ -552,9 +707,7 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	addCandidate(argsStr, false)
-	if closed, ok := repairGemma4UnclosedObjectInArray(argsStr); ok {
-		addCandidate(closed, false)
-	}
+	addCandidate(repairGemma4MissingBrackets(argsStr), false)
 	if raw, ok := repairGemma4RawTerminalStringValue(argsStr, toolName, tools); ok {
 		addCandidate(raw, true)
 	}
@@ -562,35 +715,50 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	return candidates
 }
 
-// repairGemma4UnclosedObjectInArray adds the "}" the model left out when it
-// closes an array while an object inside it is still open:
+// repairGemma4MissingBrackets adds the "}" the model left out when it closes a
+// list around an open object, and the "]" it left out when it goes on to the next
+// argument:
 //
-//	{items:[{label:<|"|>a<|"|>]}  ->  {items:[{label:<|"|>a<|"|>}]}
-//
-// It fixes only the first occurrence.
-func repairGemma4UnclosedObjectInArray(s string) (string, bool) {
+//	{items:[{n:1]}         ->  {items:[{n:1}]}
+//	{items:[{n:1},path:2}  ->  {items:[{n:1}],path:2}
+func repairGemma4MissingBrackets(s string) string {
+	var sb strings.Builder
 	var open []byte // the '{' and '[' not yet closed, innermost last
 	for i := 0; i < len(s); i++ {
 		if end := gemma4StringEnd(s, i); end != -1 {
-			i = end - 1 // skip the string; brackets inside it don't count
+			sb.WriteString(s[i:end]) // brackets inside a string don't count
+			i = end - 1
 			continue
 		}
 
-		switch s[i] {
+		c := s[i]
+		if c == ']' && bytes.HasSuffix(open, []byte("[{")) {
+			sb.WriteByte('}')
+			open = open[:len(open)-1]
+		}
+		if (c == '}' || c == ',' && gemma4KeyFollows(s, i+1)) && bytes.HasSuffix(open, []byte("{[")) {
+			sb.WriteByte(']')
+			open = open[:len(open)-1]
+		}
+		sb.WriteByte(c)
+
+		switch c {
 		case '{', '[':
-			open = append(open, s[i])
+			open = append(open, c)
 		case '}', ']':
-			n := len(open)
-			if s[i] == ']' && n >= 2 && open[n-1] == '{' && open[n-2] == '[' {
-				return s[:i] + "}" + s[i:], true
-			}
-			if n == 0 {
-				return s, false
-			}
-			open = open[:n-1]
+			open = open[:max(0, len(open)-1)]
 		}
 	}
-	return s, false
+	return sb.String()
+}
+
+func gemma4KeyFollows(s string, i int) bool {
+	i = gemma4SkipSpace(s, i)
+	end := gemma4BareKeyEnd(s, i)
+	if i < len(s) && s[i] == '"' {
+		end = gemma4JSONQuotedStringEnd(s, i)
+	}
+	return end > i && end < len(s) && s[end] == ':'
 }
 
 // gemma4StringEnd returns the index just past the Gemma (<|"|>...<|"|>) or
@@ -610,15 +778,32 @@ func gemma4StringEnd(s string, i int) int {
 }
 
 // repairGemma4MissingStringDelimiter closes an unbalanced Gemma string marker.
-// When the value is immediately followed by a closing brace/bracket, the marker
-// is inserted before that structural close rather than after it.
+// When the value is immediately followed by the closing braces/brackets of the
+// objects and lists around it, the marker is inserted before them.
 func repairGemma4MissingStringDelimiter(s string) string {
 	if strings.Count(s, gemma4StringDelimiter)%2 == 0 {
 		return s
 	}
 
+	depth := 0 // objects and lists still open where the last string starts
+	for i := 0; i < len(s); i++ {
+		if end := gemma4StringEnd(s, i); end != -1 {
+			i = end - 1
+			continue
+		}
+		if strings.HasPrefix(s[i:], gemma4StringDelimiter) {
+			break
+		}
+		switch s[i] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		}
+	}
+
 	insertAt := gemma4TrimRightSpaceIndex(s)
-	if insertAt > 0 && (s[insertAt-1] == '}' || s[insertAt-1] == ']') {
+	for ; depth > 0 && insertAt > 0 && (s[insertAt-1] == '}' || s[insertAt-1] == ']'); depth-- {
 		insertAt--
 	}
 
@@ -813,14 +998,7 @@ func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) 
 		}
 
 		keyStart := gemma4SkipSpace(s, i+1)
-		keyEnd := keyStart
-		for keyEnd < len(s) {
-			r, size := utf8.DecodeRuneInString(s[keyEnd:])
-			if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
-				break
-			}
-			keyEnd += size
-		}
+		keyEnd := gemma4BareKeyEnd(s, keyStart)
 		if keyEnd == keyStart {
 			continue
 		}
