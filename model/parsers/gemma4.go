@@ -1031,7 +1031,18 @@ func gemma4ValueStartsStructured(s string, pos int) bool {
 		return true
 	}
 
-	return gemma4LooksLikeJSONLiteralStart(s[pos])
+	// A literal-looking first byte also occurs in raw code and prose
+	// (for example, "function"). Only protect a complete JSON literal.
+	// Stop at syntax delimiters, even when the following key is not in the
+	// schema, so a genuine literal is never folded into another argument.
+	if !gemma4LooksLikeJSONLiteralStart(s[pos]) {
+		return false
+	}
+	value := s[pos:]
+	if end := strings.IndexAny(value, ",}"); end >= 0 {
+		value = value[:end]
+	}
+	return json.Valid([]byte(value))
 }
 
 func gemma4JSONQuotedStringEnd(s string, start int) int {
