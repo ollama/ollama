@@ -537,7 +537,7 @@ func TestChatColumns(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if err := db.saveChat(Chat{ID: "a", Title: "A", CreatedAt: time.Now(), Folder: "/work", Pinned: true}, 0); err != nil {
+	if err := db.saveChat(Chat{ID: "a", Title: "A", CreatedAt: time.Now(), Folder: "/work", Pinned: true, Messages: []Message{{Role: "user"}}}, 0); err != nil {
 		t.Fatal(err)
 	}
 	if chat, err := db.getChat("a"); err != nil || chat.Folder != "/work" || !chat.Pinned || chat.Archived {

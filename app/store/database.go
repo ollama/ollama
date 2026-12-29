@@ -665,7 +665,7 @@ func columnNotExists(err error) bool {
 }
 
 func (db *database) getAllChats() ([]Chat, error) {
-	// Query chats with their first user message and latest update time
+	// Query chats that have messages, with the first from the user and latest update time
 	query := `
 		SELECT 
 			c.id, 
@@ -684,7 +684,7 @@ func (db *database) getAllChats() ([]Chat, error) {
 			WHERE role = 'user'
 			GROUP BY chat_id
 		) first_msg ON c.id = first_msg.chat_id
-		LEFT JOIN messages m ON c.id = m.chat_id
+		JOIN messages m ON c.id = m.chat_id
 		GROUP BY c.id, c.title, c.created_at, first_msg.content
 		ORDER BY last_updated DESC
 	`

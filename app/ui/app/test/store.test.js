@@ -1,5 +1,4 @@
-// What's typed and added in one chat stays with it, whatever else is opened, and
-// whenever it's ready. Vite loads the page's store, and go plays Go.
+// Vite loads the page's store, and go plays Go.
 
 import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
@@ -8,7 +7,7 @@ import { createServer } from "vite";
 const chat = (id, more) => ({ id, title: id, updated: "2026-01-01", ...more });
 const go = {
   "chat.open": ({ id }) => ({
-    chat: chat(id, { incognito: id === "ghost" }),
+    chat: chat(id, { incognito: id.startsWith("ghost") }),
     blocks: [],
     seq: 0,
   }),
@@ -44,7 +43,7 @@ const page = await vite.ssrLoadModule("/src/store.ts");
 
 const photo = { name: "photo.png", data: "AAAA" };
 beforeEach(async () => {
-  for (const id of ["a", "b", "ghost"]) page.draft(id, { text: "", files: [] });
+  for (const id of ["a", "b"]) page.draft(id, { text: "", files: [] });
   await page.openChat("a");
 });
 
@@ -105,6 +104,29 @@ test("an incognito chat's unsent message goes with it", async () => {
   page.draft("ghost", { text: "a secret", files: [photo] });
   await page.openChat("a");
   assert.deepEqual(page.draftOf("ghost"), { text: "", files: [] });
+});
+
+test("nothing comes back to an incognito chat that's closed", async () => {
+  let read, fail;
+  go["chat.send"] = () => new Promise((_, reject) => (fail = reject));
+  await page.openChat("ghost 2");
+  const sent = page.send("a secret");
+  const added = page.addFiles(new Promise((r) => (read = r)));
+  await page.openChat("a");
+  read([photo]);
+  fail(new Error("no"));
+  await Promise.all([sent, added]);
+  assert.deepEqual(page.draftOf("ghost 2"), { text: "", files: [] });
+});
+
+test("a chat is listed once something's said, whatever it's named", () => {
+  const listed = (more) => {
+    ollama.event({ type: "chat.changed", chat: chat("c", more) });
+    return page.get().chats.some((c) => c.id === "c");
+  };
+  assert.equal(listed({ title: "New chat", empty: true }), false);
+  assert.equal(listed({ title: "New chat", status: "working" }), true);
+  assert.equal(listed({ title: "New chat" }), true);
 });
 
 test("opening a chat asks for nothing to be done in it", async () => {

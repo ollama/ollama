@@ -363,6 +363,39 @@ func TestChatRoundTrip(t *testing.T) {
 	}
 }
 
+// TestAnyName checks that a chat with something said in it is listed whatever it's
+// named, even without a name, as one that began with a picture was, and that one with
+// nothing said isn't.
+func TestAnyName(t *testing.T) {
+	ts := httptest.NewServer(&model{})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	db := filepath.Join(t.TempDir(), "db.sqlite")
+	s := newServer(t, db)
+	defer func() { s.Close() }()
+	for id, messages := range map[string][]store.Message{"picture": {{Role: "user"}}, "nothing": nil} {
+		if err := s.Store.SetChat(store.Chat{ID: id, CreatedAt: time.Unix(0, 0), Messages: messages}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chat := handle[Summary](t, s, "chat.new", nil)
+	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "say hello"})
+	waitDone(t, s, chat.ID)
+	handle[any](t, s, "chat.rename", map[string]string{"id": chat.ID, "title": "New chat"})
+	handle[Summary](t, s, "chat.new", nil)
+	for _, when := range []string{"at first", "after starting again"} {
+		var got []string
+		for _, c := range handle[[]Summary](t, s, "chat.list", nil) {
+			got = append(got, c.ID+" "+c.Title)
+		}
+		if want := []string{chat.ID + " New chat", "picture New chat"}; !slices.Equal(got, want) {
+			t.Errorf("%s, listed %q, want %q", when, got, want)
+		}
+		s.Close()
+		s = newServer(t, db)
+	}
+}
+
 // TestUnfinished checks a reply with nothing in it, or that stopped for want of
 // room, says so.
 func TestUnfinished(t *testing.T) {

@@ -73,8 +73,9 @@ export type State = {
   // it, so one that finished while they were elsewhere stands out.
   seen: Record<string, string>;
   // drafts are what's in each chat's message box, by its ID. They go when the app
-  // quits, and an incognito chat's when it does.
-  drafts: Record<string, Draft>;
+  // quits, and an incognito chat's when it does, which leaves null, so that nothing
+  // on its way there is kept.
+  drafts: Record<string, Draft | null>;
   // editing is the block of the message being changed, if one is.
   editing: string | null;
   // panel is what the panel beside a chat shows, or null while it's away,
@@ -273,9 +274,7 @@ function forget(id: string) {
 function changed(chat: Summary) {
   const open = state.open;
   const chats = state.chats.filter((c) => c.id !== chat.id);
-  if (!chat.incognito && (chat.status || chat.title !== "New chat")) {
-    chats.push(chat);
-  }
+  if (!chat.incognito && !chat.empty) chats.push(chat);
   chats.sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated));
   set({ chats });
   if (open?.chat.id === chat.id) {
@@ -539,8 +538,7 @@ export async function openChat(id: string, fromTrail = false) {
     for (const e of since) if (e.seq > snap.seq) apply(e);
     // An incognito chat goes once another's open.
     if (was?.incognito && was.id !== id) {
-      const { [was.id]: _, ...drafts } = state.drafts;
-      set({ drafts });
+      set({ drafts: { ...state.drafts, [was.id]: null } });
       call("chat.delete", { id: was.id }).catch(() => {});
     }
   } catch (err) {
@@ -665,6 +663,7 @@ export const draftOf = (id = "", s: State = state): Draft =>
 
 // draft changes what's in a chat's message box.
 export function draft(id: string, to: Partial<Draft>) {
+  if (state.drafts[id] === null) return;
   set({ drafts: { ...state.drafts, [id]: { ...draftOf(id), ...to } } });
 }
 

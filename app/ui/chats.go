@@ -111,6 +111,8 @@ type Summary struct {
 	Archived bool `json:"archived,omitempty"`
 	// Incognito chats aren't kept or listed.
 	Incognito bool `json:"incognito,omitempty"`
+	// Empty chats have nothing said in them yet, and aren't listed.
+	Empty bool `json:"empty,omitempty"`
 	// Changed counts the files its replies changed, or in a Git repository,
 	// the files changed since the last commit, and Branch is the branch it's
 	// on there.
@@ -393,8 +395,8 @@ func (cs *chats) empty(incognito bool) (Summary, bool) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	for _, v := range cs.views {
-		if v.incognito == incognito && len(v.blocks) == 0 && v.info.Status == "" {
-			return v.summary(), true
+		if s := v.summary(); s.Empty && s.Incognito == incognito {
+			return s, true
 		}
 	}
 	return Summary{}, false
@@ -580,7 +582,7 @@ func (v *view) summary() Summary {
 		ID: c.ID, Title: title(c), Folder: c.Folder, Model: c.Model,
 		Local: c.Model != "" && !catalog.IsCloud(c.Model), Status: c.Status, Note: v.note, Actions: actions,
 		Started: c.Created, Updated: c.Updated, Incognito: v.incognito, Changed: v.filesChanged(),
-		Pinned: c.Pinned, Archived: c.Archived,
+		Pinned: c.Pinned, Archived: c.Archived, Empty: c.Status == "" && len(v.blocks) == 0,
 	}
 	if v.repo {
 		s.Changed = v.uncommitted

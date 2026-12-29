@@ -390,8 +390,7 @@ func (s *Server) list() []Summary {
 			list = append(list, c)
 		}
 	}
-	// A new chat with nothing said yet isn't listed.
-	list = slices.DeleteFunc(list, func(c Summary) bool { return c.Status == "" && c.Title == "New chat" })
+	list = slices.DeleteFunc(list, func(c Summary) bool { return c.Empty })
 	slices.SortFunc(list, func(a, b Summary) int { return b.Updated.Compare(a.Updated) })
 	if list == nil {
 		list = []Summary{}

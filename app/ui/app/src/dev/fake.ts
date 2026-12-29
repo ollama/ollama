@@ -522,6 +522,7 @@ export function fake(emit: (e: Event) => void) {
       chats.set(id, {
         chat: chat(id, "New chat", 0, {
           incognito,
+          empty: true,
           folder: state.folder,
           branch: undefined,
         }),
@@ -812,7 +813,8 @@ export function fake(emit: (e: Event) => void) {
         status: st,
         note,
         updated: iso(Date.now()),
-        title: s.chat.title === "New chat" ? text.slice(0, 40) : s.chat.title,
+        title: s.chat.empty ? text.slice(0, 40) : s.chat.title,
+        empty: false,
       };
       event({ type: "chat.changed", chat: s.chat });
     };

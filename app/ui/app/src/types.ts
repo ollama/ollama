@@ -120,6 +120,8 @@ export type Summary = {
   archived?: boolean;
   // incognito chats aren't kept or listed (ui.Summary).
   incognito?: boolean;
+  // empty chats have nothing said in them yet, and aren't listed.
+  empty?: boolean;
   // changed counts the files its replies changed, or in a Git repository,
   // the files changed since the last commit, and branch is the branch it's on.
   changed?: number;
