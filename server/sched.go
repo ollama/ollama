@@ -1408,7 +1408,8 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	optsExisting := runner.Options.Runner
 	optsNew := req.opts.Runner
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
-	if req.numCtxAuto {
+	// MLX grows its KV cache on demand, even when loaded with an explicit num_ctx.
+	if req.numCtxAuto && !req.model.IsMLX() {
 		limited := !runner.numCtxAuto || runner.partialGPU && req.opts.NumGPU < 0
 		if limited && (runner.trainContext == 0 || optsExisting.NumCtx < runner.trainContext) {
 			return "an earlier request limited the context, and this one gets the most that fits"

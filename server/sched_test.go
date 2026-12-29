@@ -2313,6 +2313,30 @@ func TestSchedReusesLoadedContext(t *testing.T) {
 	}
 }
 
+func TestSchedReusesMLXAcrossContextChanges(t *testing.T) {
+	m := &Model{Config: model.ConfigV2{ModelFormat: "safetensors"}}
+	opts := api.DefaultOptions()
+	opts.NumCtx = 4096
+	srv := &mockLlm{}
+	runner := &runnerRef{llama: srv, Options: &opts}
+	runner.model.Store(m)
+
+	req := &LlmRequest{model: m, opts: api.DefaultOptions(), numCtxAuto: true}
+	req.opts.NumCtx = minAutoContext
+	require.False(t, runner.needsReload(t.Context(), req), "explicit to auto")
+	req.opts.NumCtx = minAutoContextTools
+	require.False(t, runner.needsReload(t.Context(), req), "auto with tools")
+	srv.pingResp = errors.New("runner unavailable")
+	require.True(t, runner.needsReload(t.Context(), req))
+	srv.pingResp = nil
+
+	req.numCtxAuto = false
+	req.opts.NumCtx = 8192
+	require.False(t, runner.needsReload(t.Context(), req), "different explicit context")
+	runner.numCtxAuto = true
+	require.False(t, runner.needsReload(t.Context(), req), "auto to explicit")
+}
+
 func TestSchedRefitsAfterPartialGPU(t *testing.T) {
 	m := &Model{ModelPath: "/tmp/model.gguf"}
 	opts := api.DefaultOptions()
