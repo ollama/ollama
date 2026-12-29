@@ -94,6 +94,8 @@ const (
 	thumbSize = 480
 )
 
+var errTooManyFiles = fmt.Errorf("you can add up to %d files per message", maxFiles)
+
 // imageExts are the images Ollama can show a model.
 var imageExts = []string{".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
@@ -105,6 +107,9 @@ func (s *Server) pickFiles() ([]Attached, error) {
 	paths, err := s.Host.PickFiles("Add photos and files")
 	if err != nil || len(paths) == 0 {
 		return []Attached{}, err
+	}
+	if len(paths) > maxFiles {
+		return nil, errTooManyFiles
 	}
 	files := make([]Attached, 0, len(paths))
 	for _, p := range paths {
@@ -153,7 +158,7 @@ func (s *Server) picture(id, block string, n int, path string) (string, error) {
 // be shown: images, PDFs, Word documents and text files.
 func (s *Server) attach(agentMode bool, uploads []upload) ([]Attached, error) {
 	if len(uploads) > maxFiles {
-		return nil, fmt.Errorf("you can add up to %d files", maxFiles)
+		return nil, errTooManyFiles
 	}
 	var files []Attached
 	for _, u := range uploads {

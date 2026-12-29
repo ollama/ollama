@@ -276,7 +276,7 @@ func (cs *chats) ask(v *view, m message, p Prefs, before []api.Message, whited b
 	c.Model, c.Effort = p.Model, p.Effort
 	c.Folder = cmp.Or(c.Folder, ownFolder())
 	if c.Title == "" {
-		v.naming = v.auto && !v.incognito
+		v.naming = v.needsName()
 		c.Title = cut(firstLine(m.text), 60)
 		if c.Title == "" {
 			c.Title = cut(attachedTitle(m.files), 60)
@@ -287,7 +287,7 @@ func (cs *chats) ask(v *view, m message, p Prefs, before []api.Message, whited b
 	}
 	c.Archived = false
 	// Keep the model even if the app quits before its first reply.
-	b := cs.add(v, Block{Kind: "user", Text: m.text, Files: m.files, Model: p.Model, told: p.Agent})
+	b := cs.add(v, Block{Kind: "user", Text: m.text, Files: m.files, Model: p.Model, effort: p.Effort, told: p.Agent})
 	v.said = append(v.said, &said{block: b.ID, before: before, known: true, whited: whited})
 	c.Status, c.Answer, c.Updated = "working", "", time.Now()
 	cs.changed(v)
@@ -852,16 +852,14 @@ func (cs *chats) summarize(ctx context.Context, v *view, t *turn, c chat, messag
 	})
 }
 
-// nameAfter is how long a chat's first turn runs before the chat is named,
-// rather than when it ends.
+// nameAfter is how long to wait before trying to name a chat mid-turn.
 const nameAfter = 4 * time.Second
 
-// nameEarly names a chat whose first turn goes on for a while. A model on this
-// computer is busy with it, so until it's done the chat goes by the person's
-// words.
+// nameEarly retries on long turns while the chat still needs a name. A local
+// model is busy answering, so it names the chat when the turn ends.
 func (cs *chats) nameEarly(v *view, t *turn) {
 	cs.mu.Lock()
-	early := v.turn == t && v.naming
+	early := v.turn == t && !t.stopped && !t.downloading && v.needsName()
 	id, cloud := v.info.ID, catalog.IsCloud(v.info.Model)
 	cs.mu.Unlock()
 	switch {
@@ -1056,16 +1054,13 @@ func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, a
 		ApprovalPrompter: reviewed{reviewer: agent.AutoReviewer{Client: cs.client, Model: reviewer}, cs: cs, v: k.v, t: k.t},
 	}
 	opts := agent.RunOptions{ChatID: c.ID, Model: name, SystemPrompt: show.System}
-	// The effort saved may be one for another model, which this one can't do.
-	if slices.Contains(offered(show).Levels, c.Effort) {
-		opts.Think = think(c.Effort)
-	}
 	usesTools := agent.SupportsTasks(show.Capabilities)
 	cs.mu.Lock()
 	k.t.ready = true
 	p := k.t.p
 	web := p.WebSearch && online && !k.v.noWeb
 	cs.mu.Unlock()
+	opts.Think = think(offered(show).choice(c.Effort, p.thinkEnabled))
 	if !usesTools || (!p.Agent && !web) {
 		s.DisableTools = true
 		return s, opts, nil

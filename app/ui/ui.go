@@ -338,6 +338,9 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		return s.lookUp(ctx, a.Text)
 	case "model.efforts":
 		e := efforts(ctx, s.Client, a.Model)
+		if fallback := e.choice("", s.saved().thinkEnabled); fallback != "" {
+			e.Default = fallback
+		}
 		e.Auto = s.auto(ctx, a.Model)
 		return e, nil
 	case "chat.usage":

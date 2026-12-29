@@ -14,6 +14,25 @@ import (
 	"github.com/ollama/ollama/app/store"
 )
 
+func TestLegacyThinkingSwitch(t *testing.T) {
+	toggle := Efforts{Levels: []string{"off", "on"}}
+	levels := Efforts{Levels: []string{"low", "high"}}
+	for _, enabled := range []bool{true, false} {
+		for _, level := range []string{"", "high"} {
+			p := savedPrefs(store.Settings{ThinkEnabled: enabled, ThinkLevel: level})
+			if got := toggle.choice(p.Effort, p.thinkEnabled); got != effort(enabled) {
+				t.Errorf("switch %v with level %q gave %q", enabled, level, got)
+			}
+			if got := levels.choice(p.Effort, p.thinkEnabled); got != level {
+				t.Errorf("level %q with switch %v gave %q", level, enabled, got)
+			}
+		}
+	}
+	if got := toggle.choice("off", true); got != "off" {
+		t.Errorf("chat's explicit setting lost: %q", got)
+	}
+}
+
 func TestConcurrentSettingsChanges(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.sqlite")
 	s := newServer(t, path)

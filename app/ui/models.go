@@ -316,6 +316,18 @@ type Efforts struct {
 	Auto bool `json:"auto,omitempty"`
 }
 
+// choice keeps the chat's selection when supported. The previous app
+// saved its thinking switch independently of the level for other models.
+func (e Efforts) choice(level string, enabled bool) string {
+	if slices.Contains(e.Levels, level) {
+		return level
+	}
+	if slices.Contains(e.Levels, "on") && slices.Contains(e.Levels, "off") {
+		return effort(enabled)
+	}
+	return ""
+}
+
 // efforts lists how hard a model can think, from what Ollama says about
 // it.
 func efforts(ctx context.Context, client *api.Client, model string) Efforts {

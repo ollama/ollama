@@ -21,10 +21,12 @@ import (
 // Prefs are the defaults for new chats and the settings shared by all chats.
 // Each chat chooses its own approval mode.
 type Prefs struct {
-	Model     string `json:"model"`
-	Effort    string `json:"effort"`
-	WebSearch bool   `json:"webSearch"`
-	Agent     bool   `json:"agent"`
+	Model  string `json:"model"`
+	Effort string `json:"effort"`
+	// Earlier versions saved a separate switch for models with on/off thinking.
+	thinkEnabled bool
+	WebSearch    bool `json:"webSearch"`
+	Agent        bool `json:"agent"`
 	// Developer shows what each reply sent, and how it went.
 	Developer bool `json:"developer"`
 	// Appearance is light or dark, or empty for the computer's own.
@@ -111,8 +113,12 @@ func (s *Server) saved() Prefs {
 }
 
 func savedPrefs(settings store.Settings) Prefs {
+	level := settings.ThinkLevel
+	if level == "" && settings.ThinkEnabled {
+		level = "on"
+	}
 	return Prefs{
-		Model: settings.SelectedModel, Effort: settings.ThinkLevel,
+		Model: settings.SelectedModel, Effort: level, thinkEnabled: settings.ThinkEnabled,
 		WebSearch: settings.WebSearchEnabled, Agent: settings.Agent,
 		Developer: settings.DeveloperMode, Appearance: settings.Appearance,
 	}
@@ -152,13 +158,19 @@ func (s *Server) setPrefs(change json.RawMessage) error {
 	if p.Appearance != "" && p.Appearance != "light" && p.Appearance != "dark" {
 		return errors.New("choose light or dark")
 	}
-	settings.SelectedModel, settings.ThinkLevel = p.Model, p.Effort
+	settings.SelectedModel = p.Model
+	if p.Effort != old.Effort {
+		settings.ThinkLevel = p.Effort
+		if p.Effort == "on" || p.Effort == "off" {
+			settings.ThinkEnabled = p.Effort == "on"
+		}
+	}
 	settings.WebSearchEnabled, settings.Agent = p.WebSearch, p.Agent
 	settings.Appearance, settings.DeveloperMode = p.Appearance, p.Developer
 	if err := s.Store.SetSettings(settings); err != nil {
 		return err
 	}
-	s.chats.setPrefs(p)
+	s.chats.setPrefs(savedPrefs(settings))
 	if p.Appearance != old.Appearance && s.Host.Appearance != nil {
 		s.Host.Appearance(p.Appearance)
 	}

@@ -593,6 +593,47 @@ func TestNames(t *testing.T) {
 	}
 }
 
+func TestEarlyNameAfterStop(t *testing.T) {
+	ts := httptest.NewServer(&model{})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	for _, name := range []string{"fake:cloud", "fake"} {
+		t.Run(name, func(t *testing.T) {
+			s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+			defer s.Close()
+			id := handle[Summary](t, s, "chat.new", nil).ID
+			chat := map[string]string{"id": id}
+			send := func(text string) {
+				handle[any](t, s, "chat.send", map[string]string{"id": id, "model": name, "text": text})
+			}
+
+			send("keep going")
+			first := waitFor(t, s, id, func(b Block) bool { return b.Text == "On and on" })
+			handle[any](t, s, "chat.stop", chat)
+			waitFor(t, s, id, func(b Block) bool { return b.Kind == "end" })
+
+			send("keep going again")
+			waitFor(t, s, id, func(b Block) bool { return b.Text == "On and on" && b.ID != first.ID })
+			if c := handle[Snapshot](t, s, "chat.open", chat).Chat; c.Naming || c.Title != "keep going" {
+				t.Fatalf("follow-up hid the first message: %+v", c)
+			}
+			// Fire the timer's callback while the second reply is still streaming.
+			s.chats.mu.Lock()
+			v := s.chats.views[id]
+			turn := v.turn
+			s.chats.mu.Unlock()
+			s.chats.nameEarly(v, turn)
+			want := "keep going"
+			if name == "fake:cloud" {
+				want = "Saying hello"
+			}
+			if c := handle[Snapshot](t, s, "chat.open", chat).Chat; c.Status != "working" || c.Title != want {
+				t.Errorf("during follow-up got status %q, title %q, want working and %q", c.Status, c.Title, want)
+			}
+		})
+	}
+}
+
 // TestDelete checks a session deleted is gone, and comes back whole when
 // the person wants it back.
 func TestDelete(t *testing.T) {

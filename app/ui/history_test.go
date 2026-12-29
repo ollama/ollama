@@ -22,6 +22,31 @@ import (
 	"github.com/ollama/ollama/app/store"
 )
 
+func TestReopenKeepsChatEffort(t *testing.T) {
+	ts := httptest.NewServer(&model{})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	path := filepath.Join(t.TempDir(), "db.sqlite")
+	s := newServer(t, path)
+	wants := make(map[string]string)
+	for _, level := range []string{"high", "off", ""} {
+		c := handle[Summary](t, s, "chat.new", nil)
+		handle[any](t, s, "chat.send", map[string]string{"id": c.ID, "text": "hello", "model": "fake", "effort": level})
+		waitDone(t, s, c.ID)
+		wants[c.ID] = level
+	}
+	handle[any](t, s, "prefs.set", map[string]any{"prefs": map[string]string{"effort": "low"}})
+	s.Close()
+	again := newServer(t, path)
+	defer again.Close()
+	for id, want := range wants {
+		p, err := again.messagePrefs(t.Context(), id, "", "")
+		if err != nil || p.Model != "fake" || p.Effort != want {
+			t.Errorf("reopened model %q effort %q, want fake %q: %v", p.Model, p.Effort, want, err)
+		}
+	}
+}
+
 // TestHistoryKeepsBlocks checks that every kind of block comes back from
 // the database as it went in.
 func TestHistoryKeepsBlocks(t *testing.T) {
