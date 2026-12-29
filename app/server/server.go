@@ -187,12 +187,12 @@ func (s *Server) Run(ctx context.Context) error {
 		slog.Warn("failed to cleanup previous ollama process", "err", err)
 	}
 
-	reaped := false
+	delay := restartDelay
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(restartDelay):
+		case <-time.After(delay):
 		}
 
 		cmd, err := s.cmd(ctx)
@@ -200,6 +200,7 @@ func (s *Server) Run(ctx context.Context) error {
 			return err
 		}
 
+		started := time.Now()
 		if err := cmd.Start(); err != nil {
 			return err
 		}
@@ -211,18 +212,15 @@ func (s *Server) Run(ctx context.Context) error {
 
 		if err = cmd.Wait(); err != nil && !errors.Is(err, context.Canceled) {
 			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && !s.dev && !reaped {
-				reaped = true
-				// This could be a port conflict, try to kill any existing ollama processes
-				if err := reapServers(); err != nil {
-					slog.Warn("failed to stop existing ollama server", "err", err)
-				} else {
-					slog.Debug("conflicting server stopped, waiting for port to be released")
-					continue
-				}
-			}
 			slog.Error("ollama exited", "err", err)
+			// A quick exit could be a configuration error. Even a port
+			// conflict doesn't mean the app owns the other server.
+			if !s.dev && errors.As(err, &exitErr) && time.Since(started) < 5*time.Second {
+				delay = min(2*delay, 30*time.Second)
+				continue
+			}
 		}
+		delay = restartDelay
 	}
 	return ctx.Err()
 }
