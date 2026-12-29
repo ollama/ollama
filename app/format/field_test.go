@@ -11,6 +11,8 @@ func TestKebabCase(t *testing.T) {
 	}{
 		{"already-kebab-case", "already-kebab-case"},
 		{"simpleCamelCase", "simple-camel-case"},
+		{"caféAPI", "café-api"},
+		{"HTTPÉcole", "http-école"},
 		{"PascalCase", "pascal-case"},
 		{"camelCaseWithNumber123", "camel-case-with-number123"},
 		{"APIResponse", "api-response"},
