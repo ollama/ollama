@@ -799,6 +799,7 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 
 			messages = appendResponseToolCall(messages, toolCall, &pendingThinking)
 		case ResponsesFunctionCallOutput:
+			messages = mergeParallelFunctionCalls(messages, r.Input.Items[i:])
 			content := v.Output
 			var images []api.ImageData
 			if len(v.OutputItems) > 0 {
@@ -963,6 +964,63 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 		Think:    think,
 		Truncate: truncate,
 	}, nil
+}
+
+// A streamed response can put assistant text between parallel function calls.
+// Chat needs the calls together immediately before their results. Only join
+// groups when the consecutive results account for every call, in any order.
+func mergeParallelFunctionCalls(messages []api.Message, items []ResponsesInputItem) []api.Message {
+	last := len(messages) - 1
+	if last < 1 || messages[last].Role != "assistant" || messages[last-1].Role != "assistant" {
+		return messages
+	}
+
+	pending := make(map[string]bool)
+	for _, item := range items {
+		output, ok := item.(ResponsesFunctionCallOutput)
+		if !ok {
+			break
+		}
+		if output.CallID == "" || pending[output.CallID] {
+			return messages
+		}
+		pending[output.CallID] = true
+	}
+	if len(pending) < 2 {
+		return messages
+	}
+
+	start := last
+	for i := last; i >= 0 && messages[i].Role == "assistant" && len(pending) > 0; i-- {
+		for _, call := range messages[i].ToolCalls {
+			if !pending[call.ID] {
+				return messages
+			}
+			delete(pending, call.ID)
+			start = i
+		}
+	}
+	if len(pending) != 0 || start == last {
+		return messages
+	}
+
+	var content, thinking []string
+	for i := start; i <= last; i++ {
+		msg := messages[i]
+		if msg.Content != "" {
+			content = append(content, msg.Content)
+		}
+		if msg.Thinking != "" {
+			thinking = append(thinking, msg.Thinking)
+		}
+		if i > start {
+			messages[start].Images = append(messages[start].Images, msg.Images...)
+			messages[start].ToolCalls = append(messages[start].ToolCalls, msg.ToolCalls...)
+		}
+	}
+	messages[start].Content = strings.Join(content, "\n")
+	messages[start].Thinking = strings.Join(thinking, "\n")
+	return messages[:start+1]
 }
 
 func appendResponseToolCall(messages []api.Message, toolCall api.ToolCall, pendingThinking *string) []api.Message {
