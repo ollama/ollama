@@ -404,16 +404,51 @@ export function refresh<K extends keyof Kept>(key: K): Promise<Kept[K]> {
 }
 
 async function load<K extends keyof Kept>(key: K): Promise<Kept[K]> {
+  const before = kept[key];
   try {
     const value = (await loaders[key]()) as Kept[K];
+    // Opening Settings refreshes it while the controls are already usable.
+    // Don't put a snapshot from before an edit back over the new choices.
+    if (key === "ollama" && (writing || kept[key] !== before)) {
+      return kept[key] ?? value;
+    }
     keep(key, value);
     // The one in use may not be the same now, as when the cloud's turned off.
     if (key === "models") refreshState().catch(() => {});
     return value;
   } catch (err) {
+    if (key === "ollama" && (writing || kept[key] !== before)) throw err;
     failed[key] = err instanceof Error ? err.message : String(err);
     keptChanged();
     throw err;
+  }
+}
+
+// Submit only the edited fields, in order. Only the last response can
+// replace the choices shown while the requests were in flight.
+let writing: Promise<Ollama> | undefined;
+export async function setOllama(change: Partial<Ollama> | "reset") {
+  const save = () =>
+    change === "reset"
+      ? call<Ollama>("ollama.reset")
+      : call<Ollama>("ollama.set", { ollama: change });
+  const write = writing ? writing.then(save, save) : save();
+  writing = write;
+  if (change !== "reset" && kept.ollama) {
+    keep("ollama", { ...kept.ollama, ...change });
+  }
+  try {
+    const saved = await write;
+    if (writing === write) keep("ollama", saved);
+  } catch (err) {
+    if (writing === write) {
+      writing = undefined;
+      // A failed write can still have applied some settings.
+      load("ollama").catch(() => {});
+    }
+    throw err;
+  } finally {
+    if (writing === write) writing = undefined;
   }
 }
 

@@ -181,7 +181,7 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		Look bool `json:"look"`
 		// Prefs are those to change.
 		Prefs  json.RawMessage `json:"prefs"`
-		Ollama *Ollama         `json:"ollama"`
+		Ollama json.RawMessage `json:"ollama"`
 		// API is whose API to write a request for.
 		API string `json:"api"`
 		// N is which of a message's files.
@@ -303,15 +303,15 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 	case "ollama.get":
 		return s.ollama(ctx)
 	case "ollama.set":
-		if a.Ollama == nil {
+		if len(a.Ollama) == 0 || string(a.Ollama) == "null" {
 			return nil, errors.New("no settings")
 		}
-		if err := s.setOllama(*a.Ollama); err != nil {
+		if err := s.setOllama(a.Ollama); err != nil {
 			return nil, err
 		}
 		return s.ollama(ctx)
 	case "ollama.reset":
-		if err := s.reset(ctx); err != nil {
+		if err := s.setOllama(nil); err != nil {
 			return nil, err
 		}
 		return s.ollama(ctx)

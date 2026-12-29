@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { call } from "./bridge";
 import {
-  keep,
-  refresh,
   refreshAccount,
+  setOllama,
   setPrefs,
   showThinking,
   signOut,
@@ -38,17 +37,12 @@ export function Settings() {
 
   const change = async (next: Partial<Ollama>) => {
     if (!o) return;
-    keep("ollama", { ...o, ...next });
     try {
-      keep(
-        "ollama",
-        await call<Ollama>("ollama.set", { ollama: { ...o, ...next } }),
-      );
+      await setOllama(next);
       if (next.cloud !== undefined) up();
       flash();
     } catch (err) {
       toast(err);
-      refresh("ollama").catch(() => {});
     }
   };
 
@@ -69,7 +63,7 @@ export function Settings() {
   const reset = async () => {
     setResetting(true);
     try {
-      keep("ollama", await call<Ollama>("ollama.reset"));
+      await setOllama("reset");
       showThinking(false);
       const first = {
         agent: false,
@@ -450,9 +444,8 @@ function Stops({
           if (v !== value) onChange(v);
         }}
         onKeyDown={(e) => {
-          const i =
-            stop +
-            (e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0);
+          if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+          const i = stop + (e.key === "ArrowRight" ? 1 : -1);
           if (i < 0 || i >= lengths.length || lengths[i] === at) return;
           e.preventDefault();
           onChange(lengths[i]);
