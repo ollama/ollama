@@ -172,6 +172,65 @@ func TestNonSourceCachesBoundedAndBatchIndependent(t *testing.T) {
 	})
 }
 
+// Attention keeps its whole history in the K slot. Storing it in V as well
+// doubles the cache, which dominates a request's memory at long context.
+func TestAttentionCachesHistoryOnce(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const width = 32
+		identity := make([]float32, width*width)
+		for i := range width {
+			identity[i*width+i] = 1
+		}
+		weight := mlx.FromValues(identity, width, width)
+		packed, scales, _ := mlx.Quantize(weight, 32, 8, "mxfp8")
+		output, err := newGroupedOutput(packed, scales, 1, width, width)
+		if err != nil {
+			t.Fatal(err)
+		}
+		norm := nn.NewRMSNorm(mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, width), 1), 1e-6)
+		for _, tc := range []struct {
+			name       string
+			state      cache.Cache
+			compressor *compressor
+			indexer    *sparseIndexer
+		}{
+			{"source", cache.NewKVCache(), &compressor{
+				KeyValue: nn.NewLinear(weight, nil), Gate: nn.NewLinear(weight, nil), Norm: norm, Ratio: 2,
+			}, &sparseIndexer{
+				Query: nn.NewLinear(weight, nil), Weights: nn.NewLinear(mlx.Zeros(mlx.DTypeFloat32, 1, width), nil),
+				Key: nn.NewLinear(weight, nil), KeyNorm: norm, Heads: 1, Width: width, TopK: 1,
+			}},
+			{"window", cache.NewOrderedWindowKVCache(3), nil, nil},
+		} {
+			defer tc.state.Free()
+			layer := &transformerLayer{Attention: &latentAttention{
+				QueryLow: nn.NewLinear(weight, nil), QueryHigh: nn.NewLinear(weight, nil),
+				KeyValue: nn.NewLinear(weight, nil), OutputLow: output, OutputHigh: nn.NewLinear(weight, nil),
+				QueryNorm: norm, KeyNorm: norm, Sink: mlx.Zeros(mlx.DTypeFloat32, 1),
+				Frequencies: []float32{1}, Heads: 1, HeadWidth: width, Window: 3,
+				Compressor: tc.compressor, Indexer: tc.indexer,
+			}}
+			// The prompt outgrows the first 256-row buffer; the single token
+			// then takes the decode path.
+			for _, length := range []int{300, 1} {
+				start := tc.state.Offset()
+				positions := make([]int32, length)
+				for i := range positions {
+					positions[i] = int32(start + i)
+				}
+				b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, length), SeqOffsets: []int32{int32(start)}, SeqQueryLens: []int32{int32(length)}}
+				input := mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 1, length, width), 1)
+				layer.attend(input, mlx.FromValues(positions, 1, length), b, tc.state, []*sparseState{{}})
+				k, v := tc.state.State()[0], tc.state.State()[1]
+				if keys := k.Dim(1) * k.Dim(2); v.NumBytes() == 0 || v.NumBytes() > keys {
+					t.Errorf("%s cache at offset %d: V slot holds %d bytes for %d keys (K holds %d), want 1 per key",
+						tc.name, tc.state.Offset(), v.NumBytes(), keys, k.NumBytes())
+				}
+			}
+		}
+	})
+}
+
 func TestNewCachesSelectsKVSourceLayers(t *testing.T) {
 	m := &Model{Config: &Config{CompressRatios: []int{0, 2, 2, 0}, KVSourceLayerIDs: []int{1}, SlidingWindow: 128}, Layers: make([]*transformerLayer, 4)}
 	caches := m.NewCaches()
