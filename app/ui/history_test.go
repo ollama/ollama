@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/app/catalog"
 	"github.com/ollama/ollama/app/store"
 )
@@ -171,6 +173,156 @@ func TestHistoryReadsOldChats(t *testing.T) {
 	if b := blocks[2]; b.Name != "web_search" || b.Args["query"] != "ollama" || b.Output != `{"results":["a"]}` || b.State != "done" {
 		t.Errorf("tool = %+v", b)
 	}
+}
+
+func TestChatMetadataKeepsMessages(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	output := raw(map[string]string{"content": strings.Repeat("x", 80<<10) + "the end"})
+	c := store.Chat{ID: "old", Title: "Search", CreatedAt: time.Now(), Messages: []store.Message{
+		{Role: "user", Content: "search", Attachments: []store.File{{Filename: "notes.txt", Data: []byte("notes")}}},
+		{Role: "assistant", ToolCalls: []store.ToolCall{{Type: "function", Function: store.ToolFunction{Name: "web_fetch", Arguments: "{}"}}}},
+		{Role: "tool", ToolName: "web_fetch", Content: string(*output), ToolResult: output},
+	}}
+	if err := s.Store.SetChat(c, 0); err != nil {
+		t.Fatal(err)
+	}
+	read := func() *store.Chat {
+		t.Helper()
+		if !s.history.flush() {
+			t.Fatal("save failed")
+		}
+		got, err := s.Store.Chat(c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	before := read()
+	snap := handle[Snapshot](t, s, "chat.open", map[string]string{"id": c.ID})
+	if snap.Blocks[1].Output != clip(string(*output)) {
+		t.Fatal("expected a shortened result on the page")
+	}
+	folder := t.TempDir()
+	handle[any](t, s, "chat.folder", map[string]string{"id": c.ID, "folder": folder})
+	if got := read(); got.Folder != folder || !reflect.DeepEqual(got.Messages, before.Messages) {
+		t.Error("folder change did not preserve the original messages")
+	}
+	handle[any](t, s, "chat.mode", map[string]string{"id": c.ID, "mode": "auto"})
+	if got := read(); got.ApprovalMode != "auto" || !reflect.DeepEqual(got.Messages, before.Messages) {
+		t.Error("approval mode change did not preserve the original messages")
+	}
+	for _, change := range []struct {
+		op               string
+		args             map[string]any
+		pinned, archived bool
+	}{
+		{"chat.rename", map[string]any{"id": c.ID, "title": "New"}, false, false},
+		{"chat.mark", map[string]any{"id": c.ID, "pinned": true}, true, false},
+		{"chat.mark", map[string]any{"id": c.ID, "archived": true}, false, true},
+	} {
+		handle[any](t, s, change.op, change.args)
+		got := read()
+		if got.Title != "New" || got.Pinned != change.pinned || got.Archived != change.archived {
+			t.Errorf("metadata after %v = %q, %v, %v", change.args, got.Title, got.Pinned, got.Archived)
+		}
+		if got.Folder != folder || got.ApprovalMode != "auto" {
+			t.Errorf("lost folder or approval mode after %v", change.args)
+		}
+		if !reflect.DeepEqual(got.Messages, before.Messages) {
+			t.Errorf("messages changed after %v", change.args)
+		}
+	}
+
+	// A title change must not suppress a queued transcript save, either.
+	s.chats.mu.Lock()
+	s.chats.add(s.chats.views[c.ID], Block{Kind: "user", Text: "more"})
+	s.chats.mu.Unlock()
+	s.chats.rename(c.ID, "Latest", "")
+	got := read()
+	if got.Title != "Latest" || got.Messages[len(got.Messages)-1].Content != "more" {
+		t.Fatal("lost a pending change")
+	}
+	_, blocks, _, err := s.history.read(c.ID)
+	if err != nil || blocks[1].Output != string(*output) {
+		t.Fatalf("lost full tool result after continuing chat: %v", err)
+	}
+}
+
+func TestLiveToolResult(t *testing.T) {
+	cs := newChats(&Events{}, nil, nil, nil)
+	v := &view{calls: make(map[string]string)}
+	var reg agent.Registry
+	reg.Register(&tools.Read{})
+	cs.tool(v, "call", "read", nil, "running", nil, "")
+	seq := cs.events.Seq()
+	output := strings.Repeat("x", 80<<10) + "the end"
+	cs.event(v, &turn{tools: &reg}, agent.Event{Payload: &agent.ToolFinished{
+		ToolCallID: "call", ToolName: "read", ToolStatus: agent.ToolStatusDone, Content: output,
+	}})
+	events, _, cancel := cs.events.Subscribe(seq)
+	defer cancel()
+	var msg struct{ Block Block }
+	if len(events) != 1 || json.Unmarshal(events[0].JSON, &msg) != nil || msg.Block.Output != clip(output) {
+		t.Error("expected a shortened live tool result on the page")
+	}
+	if v.blocks[0].Output != output {
+		t.Error("lost the end of a live tool result before saving")
+	}
+}
+
+// Editing a later message sends the earlier blocks to the page again.
+// A long tool result stays complete in history and short on the page.
+func TestEditKeepsToolResult(t *testing.T) {
+	ts := httptest.NewServer(&model{})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+
+	output := strings.Repeat("x", 80<<10) + "the end"
+	c := store.Chat{ID: "old", Title: "Search", CreatedAt: time.Now(), Messages: []store.Message{
+		{Role: "user", Content: "first"},
+		{Role: "assistant", ToolCalls: []store.ToolCall{{Type: "function", Function: store.ToolFunction{Name: "bash", Arguments: "{}"}}}},
+		{Role: "tool", ToolName: "bash", Content: output},
+		{Role: "assistant", Content: "done", Model: "fake"},
+		{Role: "user", Content: "second"},
+		{Role: "assistant", Content: "done", Model: "fake"},
+	}}
+	if err := s.Store.SetChat(c, 0); err != nil {
+		t.Fatal(err)
+	}
+	snap := handle[Snapshot](t, s, "chat.open", map[string]string{"id": c.ID})
+	if got := blockKinds(snap.Blocks); got != "user tool text end user text end" {
+		t.Fatalf("blocks = %s", got)
+	}
+	handle[any](t, s, "chat.edit", map[string]string{"id": c.ID, "block": snap.Blocks[4].ID, "text": "instead"})
+	waitDone(t, s, c.ID)
+	if !s.history.flush() {
+		t.Fatal("save failed")
+	}
+	_, blocks, _, err := s.history.read(c.ID)
+	if err != nil || len(blocks) < 2 || blocks[1].Output != output {
+		t.Fatalf("lost full tool result after edit: %v", err)
+	}
+	events, _, cancel := s.Events.Subscribe(snap.Seq)
+	defer cancel()
+	for _, e := range events {
+		var msg struct {
+			Type   string
+			Blocks []Block
+		}
+		if err := json.Unmarshal(e.JSON, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Type == "chat.replaced" {
+			if len(msg.Blocks) < 2 || msg.Blocks[1].Output != clip(output) {
+				t.Error("expected a shortened result on the page after edit")
+			}
+			return
+		}
+	}
+	t.Fatal("no replacement event")
 }
 
 // TestHistoryReadsBrowsing checks what gpt-oss did on the web in a chat the

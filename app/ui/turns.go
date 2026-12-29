@@ -519,7 +519,7 @@ func (cs *chats) move(v *view, folder string) {
 	_, v.from = madeFrom(folder)
 	cs.look(v)
 	cs.changed(v)
-	cs.dirty(v)
+	cs.save(v, false)
 }
 
 // setMode changes how this chat reviews subsequent calls, including those
@@ -536,7 +536,7 @@ func (cs *chats) setMode(id, choice string) error {
 	}
 	v.setMode(mode(choice))
 	cs.changed(v)
-	cs.dirty(v)
+	cs.save(v, false)
 	return nil
 }
 
@@ -1333,9 +1333,9 @@ func plain(s string) string {
 // it: where all of it is, and that it was stopped.
 var notes = regexp.MustCompile(`^\[[^\n]* (?:saved to [^\n]*|log unavailable)\]\n(?:\[read start=[^\n]*\]\n)?|\s*\[The user stopped this command\.\]$`)
 
-// printed is what a call printed, as the page shows it.
+// printed keeps the full result without terminal controls or notes to the model.
 func printed(s string) string {
-	return clip(plain(notes.ReplaceAllString(s, "")))
+	return plain(notes.ReplaceAllString(s, ""))
 }
 
 // statusLine is an HTTP status before what went wrong.
