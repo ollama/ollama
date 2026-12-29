@@ -42,7 +42,7 @@ var (
 
 // gemma4:12b sometimes leaves out the tag. This also matches as much of "call:name{"
 // as has come in.
-var gemma4UntaggedCallRe = regexp.MustCompile(`call:([^(){}<>"\x00-\x20\x7f]+(\{|$)|$)`)
+var gemma4UntaggedCallRe = regexp.MustCompile("call:(" + gemma4ToolName + `(\{|$)|$)`)
 
 type Gemma4Parser struct {
 	state                 Gemma4ParserState
@@ -219,6 +219,7 @@ func (p *Gemma4Parser) SetStructuredOutput() {
 // code, where gemma4:e4b shows what its calls look like. Every line that starts
 // with "```" opens or closes a block. Inline code ends with its line, and opens at
 // a backtick after a space, "(" or "*": others close code from an earlier line.
+// gemma4Grammar has the same rules.
 func (p *Gemma4Parser) inCode(s string) bool {
 	block, inline := false, false
 	for line := range strings.SplitSeq(p.text.String()+s, "\n") {
