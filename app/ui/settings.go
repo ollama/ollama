@@ -234,29 +234,30 @@ func (s *Server) setOllama(o Ollama) error {
 	if o.ContextLength < 0 {
 		return errors.New("the context window can't be negative")
 	}
+	// Read both sources before saving. Otherwise a retry sees the new
+	// database values and skips the restart that never happened.
+	disabled, source, err := s.Store.CloudStatus()
+	if err != nil {
+		return err
+	}
 	n := old
 	n.Expose, n.Models, n.ContextLength, n.AutoUpdateEnabled = o.Expose, o.Models, o.ContextLength, o.AutoUpdate
 	if err := s.Store.SetSettings(n); err != nil {
 		return err
 	}
-	disabled, source, err := s.Store.CloudStatus()
-	if err != nil {
-		return err
-	}
-	// OLLAMA_NO_CLOUD keeps cloud off whatever the setting says.
-	cloud := o.Cloud == disabled && source != "env" && source != "both"
-	if cloud {
-		if err := s.Store.SetCloudEnabled(o.Cloud); err != nil {
-			return err
-		}
+	// Apply the committed settings even if the separate cloud write fails.
+	restart := old.Expose != n.Expose || old.Models != n.Models || old.ContextLength != n.ContextLength
+	if o.Cloud == disabled && source != "env" && source != "both" {
+		err = s.Store.SetCloudEnabled(o.Cloud)
+		restart = restart || err == nil
 	}
 	if old.AutoUpdateEnabled != n.AutoUpdateEnabled && s.Host.AutoUpdate != nil {
 		s.Host.AutoUpdate(n.AutoUpdateEnabled)
 	}
-	if (cloud || old.Expose != n.Expose || old.Models != n.Models || old.ContextLength != n.ContextLength) && s.Host.RestartServer != nil {
+	if restart && s.Host.RestartServer != nil {
 		s.Host.RestartServer()
 	}
-	return nil
+	return err
 }
 
 // reset puts how Ollama runs back as it was at first. The page resets the

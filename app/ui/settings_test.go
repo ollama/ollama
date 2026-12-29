@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -59,6 +60,65 @@ func TestConcurrentSettingsChanges(t *testing.T) {
 	defer s.chats.mu.Unlock()
 	if p := s.chats.prefs; p.Agent || p.Appearance != "dark" {
 		t.Errorf("chat preferences = %+v", p)
+	}
+}
+
+func TestRetrySettingsAfterConfigReadFailure(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	o, err := s.ollama(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := o
+	o.ContextLength = 8192
+	o.AutoUpdate = !o.AutoUpdate
+	var restarts, updates int
+	s.Host.RestartServer = func() { restarts++ }
+	s.Host.AutoUpdate = func(enabled bool) {
+		updates++
+		if enabled != o.AutoUpdate {
+			t.Errorf("auto update = %v, want %v", enabled, o.AutoUpdate)
+		}
+	}
+	checkSaved := func(want Ollama) {
+		t.Helper()
+		got, err := s.Store.Settings()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.ContextLength != want.ContextLength || got.AutoUpdateEnabled != want.AutoUpdate {
+			t.Errorf("saved context and auto update = %d, %v, want %d, %v", got.ContextLength, got.AutoUpdateEnabled, want.ContextLength, want.AutoUpdate)
+		}
+	}
+
+	// A directory at server.json makes the cloud settings unreadable.
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(home, ".ollama", "server.json")
+	if err := os.MkdirAll(config, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.setOllama(o); err == nil {
+		t.Fatal("expected config read failure")
+	}
+	if restarts != 0 || updates != 0 {
+		t.Fatal("applied settings despite a failed read")
+	}
+	checkSaved(before)
+	if err := os.Remove(config); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.setOllama(o); err != nil {
+			t.Fatal(err)
+		}
+		checkSaved(o)
+		if restarts != 1 || updates != 1 {
+			t.Errorf("after retry: %d restarts, %d update changes, want one each", restarts, updates)
+		}
 	}
 }
 
