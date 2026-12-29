@@ -120,7 +120,7 @@ COPY llama/server llama/server
 COPY llama/compat llama/compat
 COPY cmake cmake
 RUN --mount=type=cache,target=/root/.ccache \
-    cmake -S llama/server --preset llama_cuda_v13_linux \
+    cmake -S llama/server --preset llama_cuda_v13_linux$([ "$(uname -m)" = "aarch64" ] && echo "_arm64") \
         && cmake --build build/llama-server-cuda_v13 -- -l $(nproc) \
         && cmake --install build/llama-server-cuda_v13 --component llama-server --strip
 
