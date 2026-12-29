@@ -276,7 +276,7 @@ func (cs *chats) ask(v *view, m message, p Prefs, before []api.Message, whited b
 	c.Model, c.Effort = p.Model, p.Effort
 	c.Folder = cmp.Or(c.Folder, ownFolder())
 	if c.Title == "" {
-		v.naming = v.auto && !v.incognito
+		v.naming = v.needsName()
 		c.Title = cut(firstLine(m.text), 60)
 		if c.Title == "" {
 			c.Title = cut(attachedTitle(m.files), 60)
@@ -852,16 +852,14 @@ func (cs *chats) summarize(ctx context.Context, v *view, t *turn, c chat, messag
 	})
 }
 
-// nameAfter is how long a chat's first turn runs before the chat is named,
-// rather than when it ends.
+// nameAfter is how long to wait before trying to name a chat mid-turn.
 const nameAfter = 4 * time.Second
 
-// nameEarly names a chat whose first turn goes on for a while. A model on this
-// computer is busy with it, so until it's done the chat goes by the person's
-// words.
+// nameEarly retries on long turns while the chat still needs a name. A local
+// model is busy answering, so it names the chat when the turn ends.
 func (cs *chats) nameEarly(v *view, t *turn) {
 	cs.mu.Lock()
-	early := v.turn == t && v.naming
+	early := v.turn == t && !t.stopped && !t.downloading && v.needsName()
 	id, cloud := v.info.ID, catalog.IsCloud(v.info.Model)
 	cs.mu.Unlock()
 	switch {

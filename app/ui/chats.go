@@ -130,8 +130,7 @@ type Summary struct {
 	Gone     bool   `json:"gone,omitempty"`
 	// Downloading says its model is downloading, to answer.
 	Downloading bool `json:"downloading,omitempty"`
-	// Naming says the title is the first message's for now: its model
-	// names the chat once it has answered.
+	// Naming tells the page to show "New chat" while waiting for the first title.
 	Naming bool `json:"naming,omitempty"`
 	// Context is how full the model's window is, once it has replied.
 	Context *Context `json:"context,omitempty"`
@@ -243,9 +242,8 @@ type view struct {
 	// noWeb says the person skipped what using the web needs, so the chat goes
 	// on without it.
 	noWeb bool
-	// auto says its title isn't the person's, so its model may name it, titled
-	// that it has, and naming that its title is its first message's until the
-	// model has had a look.
+	// auto lets the model name the chat and titled says it already has a name.
+	// naming hides the first message only until the first attempt ends.
 	auto, titled, naming bool
 	// repo says its folder is in a Git repository, where uncommitted files
 	// have changed since the last commit, and looking that it's about to
@@ -472,13 +470,18 @@ func (cs *chats) named(id string) {
 	}
 }
 
+// A stopped turn reveals the first message but leaves the chat to be named.
+func (v *view) needsName() bool {
+	return v.auto && !v.titled && !v.incognito
+}
+
 // nameless returns a chat for its model to name, if it's time: after each of
 // the first few messages in it, until it has a name.
 func (cs *chats) nameless(id string) (Snapshot, bool) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	v := cs.views[id]
-	if v == nil || !v.auto || v.titled || v.incognito {
+	if v == nil || !v.needsName() {
 		return Snapshot{}, false
 	}
 	said := 0
