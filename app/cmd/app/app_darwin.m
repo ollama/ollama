@@ -394,7 +394,17 @@ static NSImage *ollamaApplicationIcon(void) {
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     if (self.systemShutdownInProgress) {
-        return NSTerminateNow;
+        // AppKit exits directly at logout. The code after [NSApp run]
+        // that saves the chats on a normal Quit won't run.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            CloseChats();
+            // AppKit is waiting in its termination run loop.
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+                [sender replyToApplicationShouldTerminate:YES];
+            });
+            CFRunLoopWakeUp(CFRunLoopGetMain());
+        });
+        return NSTerminateLater;
     }
     // Otherwise just hide the app (for Cmd+Q, close button, etc.)
     [NSApp hide:nil];

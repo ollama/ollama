@@ -791,7 +791,11 @@ func pullError(text string) string {
 // Close stops every chat, and saves what's left.
 func (s *Server) Close() {
 	s.chats.close()
-	s.history.flush()
+	// Quit can be the first attempt to save a chat. Give a temporarily
+	// locked database one more chance, just as for a failed autosave.
+	if !s.history.flush() {
+		s.history.flush()
+	}
 }
 
 func decode(args json.RawMessage, v any) error {

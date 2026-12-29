@@ -61,18 +61,24 @@ func (h *history) changed(id string) {
 	defer h.mu.Unlock()
 	h.pending[id] = true
 	if h.timer == nil {
-		h.timer = time.AfterFunc(saveDelay, h.flush)
+		h.timer = time.AfterFunc(saveDelay, func() { h.flush() })
 	}
 }
 
-// flush saves every chat that changed.
-func (h *history) flush() {
+// flush saves every chat that changed and reports whether all the saves worked.
+func (h *history) flush() bool {
+	// An earlier save may put a chat back in pending. Wait for it before
+	// taking the list, especially on the last save at quit.
+	h.saving.Lock()
+	defer h.saving.Unlock()
 	h.mu.Lock()
+	if h.timer != nil {
+		h.timer.Stop()
+	}
 	ids := h.pending
 	h.pending, h.timer = make(map[string]bool), nil
 	h.mu.Unlock()
-	h.saving.Lock()
-	defer h.saving.Unlock()
+	saved := true
 	for id := range ids {
 		c, blocks, ok := h.chats.kept(id)
 		if !ok {
@@ -82,6 +88,7 @@ func (h *history) flush() {
 		err := h.store.SetChat(chat, alike(h.saved[id], chat.Messages))
 		delete(h.saved, id)
 		if err != nil {
+			saved = false
 			slog.Warn("couldn't save a chat", "chat", id, "error", err)
 			// It goes with the next save, or as the app quits.
 			h.mu.Lock()
@@ -91,6 +98,7 @@ func (h *history) flush() {
 			h.saved[id] = chat.Messages
 		}
 	}
+	return saved
 }
 
 // alike is how many messages at the start of a chat are as they were.

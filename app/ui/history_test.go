@@ -313,6 +313,59 @@ func TestHistoryTriesAgain(t *testing.T) {
 	}
 }
 
+// Quit starts while an autosave is waiting for SQLite. The failed save puts
+// the chat back in pending just as the writer lets go of the database.
+func TestQuitDuringAutosave(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "chat.db")
+	st := &store.Store{DBPath: path}
+	defer st.Close()
+	s, err := New(t.Context(), NewClient(), st, Host{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.chats.load(chat{ID: "one", Folder: t.TempDir()}, []Block{
+		{Kind: "user", Text: "hello"}, {Kind: "text", Text: "hi"}, {Kind: "end"},
+	}, nil)
+
+	writer, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	writer.SetMaxOpenConns(1)
+	if _, err := writer.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	s.history.pending["one"] = true
+	released := make(chan error, 1)
+	go func() {
+		s.history.flush()
+		_, err := writer.Exec("ROLLBACK")
+		released <- err
+	}()
+	for deadline := time.Now().Add(3 * time.Second); s.history.saving.TryLock(); {
+		s.history.saving.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("autosave did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	s.Close()
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	reopened := &store.Store{DBPath: path}
+	defer reopened.Close()
+	c, err := reopened.Chat("one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Messages) != 3 || c.Messages[1].Content != "hi" {
+		t.Fatalf("got %+v after quitting", c.Messages)
+	}
+}
+
 // TestHistoryOrder checks a chat that began with only a photo is listed by when
 // it last changed.
 func TestHistoryOrder(t *testing.T) {

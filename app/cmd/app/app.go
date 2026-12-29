@@ -31,6 +31,10 @@ import (
 
 var appStore *store.Store
 
+// A session ending and a normal Quit can overlap. Both must wait for the
+// same final save before the process goes away.
+var closeChats = sync.OnceFunc(func() { page.Close() })
+
 var debug = strings.EqualFold(os.Getenv("OLLAMA_DEBUG"), "true") || os.Getenv("OLLAMA_DEBUG") == "1"
 
 var (
@@ -305,7 +309,7 @@ func main() {
 	osRun(cancel, hasCompletedFirstRun, startHidden, urlSchemeRequest)
 
 	slog.Info("stopping the chats")
-	page.Close()
+	closeChats()
 
 	slog.Info("shutting down ollama server")
 	cancel()

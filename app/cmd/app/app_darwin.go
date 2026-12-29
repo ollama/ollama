@@ -63,6 +63,11 @@ func StopUI() {
 	closeUI()
 }
 
+//export CloseChats
+func CloseChats() {
+	closeChats()
+}
+
 //export StartUpdate
 func StartUpdate() {
 	if err := updater.DoUpgrade(true); err != nil {

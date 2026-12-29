@@ -32,6 +32,7 @@ extern void Restart();
 void StartUI(const char *path);
 void ShowUI();
 void StopUI();
+void CloseChats();
 void StartUpdate();
 void darwinStartHiddenTasks();
 void launchApp(const char *appPath);
