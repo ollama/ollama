@@ -4,7 +4,7 @@
 // operations, a name and JSON arguments, through the window's message
 // handler; Server.Handle runs each one. Go tells the page what changed with
 // numbered events. Each chat runs on Ollama's agent; the app's database
-// keeps them. app/AGENTS.md says how it fits together.
+// keeps them.
 package ui
 
 //go:generate npm --prefix ./app run build
