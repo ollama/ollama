@@ -142,7 +142,7 @@ RUN --mount=type=cache,target=/root/.ccache \
 FROM scratch AS publish-llama-server-cuda_v13
 COPY --from=llama-server-cuda_v13 dist/lib/ollama /lib/ollama/
 
-FROM rocm-7-deps AS llama-server-rocm_v7_2
+FROM rocm-7-deps AS build-llama-server-rocm_v7_2
 ENV CC=clang CXX=clang++ CXXFLAGS=--gcc-toolchain=/opt/rh/gcc-toolset-13/root/usr
 COPY LLAMA_CPP_VERSION .
 COPY llama/server llama/server
@@ -153,6 +153,19 @@ RUN --mount=type=cache,target=/root/.ccache \
         && cmake --build build/llama-server-rocm_v7_2 -- -l $(nproc) \
         && cmake --install build/llama-server-rocm_v7_2 --component llama-server --strip
 RUN rm -f dist/lib/ollama/rocm_v7_2/rocblas/library/*gfx90[06]*
+
+# Check the package without the system ROCm libraries from the build image.
+# libggml-base ships separately in the CPU payload.
+FROM ubuntu:24.04 AS llama-server-rocm_v7_2
+COPY --from=build-llama-server-rocm_v7_2 /build/llama-server-rocm_v7_2/bin/libggml-base.so* /ggml/
+COPY --from=build-llama-server-rocm_v7_2 /dist/lib/ollama /dist/lib/ollama
+RUN set -eu; \
+    dir=/dist/lib/ollama/rocm_v7_2; \
+    solver="$(find "$dir" -name 'librocsolver.so*' -print -quit)"; \
+    if [ -n "$solver" ]; then echo "Unexpected ROCm dependency: $solver" >&2; exit 1; fi; \
+    deps="$(LD_LIBRARY_PATH="$dir:/ggml" ldd -r "$dir/libggml-hip.so" 2>&1)" || { echo "$deps" >&2; exit 1; }; \
+    echo "$deps"; \
+    if echo "$deps" | grep -Eq 'not found|undefined symbol'; then exit 1; fi
 
 FROM scratch AS publish-llama-server-rocm_v7_2
 COPY --from=llama-server-rocm_v7_2 dist/lib/ollama /lib/ollama/
