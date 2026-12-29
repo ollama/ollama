@@ -39,12 +39,8 @@ func skills(folder string) []skill {
 }
 
 // skillIn is the skill a message names, as "/review the last commit" does, or
-// "" if it doesn't.
-func skillIn(folder, text string) string {
-	if !strings.Contains(text, "/") {
-		return ""
-	}
-	found, _ := agent.LoadDefaultSkills(folder)
+// "" if it doesn't name one of these.
+func skillIn(found *agent.SkillCatalog, text string) string {
 	if found == nil {
 		return ""
 	}

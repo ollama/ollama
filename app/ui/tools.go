@@ -171,15 +171,15 @@ func (o *openFolder) Execute(_ context.Context, tc agent.ToolContext, args map[s
 		return agent.ToolResult{}, err
 	}
 	o.cs.mu.Lock()
+	defer o.cs.mu.Unlock()
+	if o.v.info.Folder == folder {
+		return agent.ToolResult{Content: "This chat works in " + folder + " already."}, nil
+	}
 	if o.v.turn == o.t {
 		o.cs.move(o.v, folder)
+		o.t.leave()
 	}
-	o.cs.mu.Unlock()
-	said := "Now working in " + folder + ". Relative paths and commands start there."
-	if data, err := os.ReadFile(filepath.Join(folder, "AGENTS.md")); err == nil {
-		said += "\n\nProject instructions from AGENTS.md\n" + strings.ToValidUTF8(string(data[:min(len(data), 8192)]), "")
-	}
-	return agent.ToolResult{Content: said, WorkingDir: folder}, nil
+	return agent.ToolResult{Content: "Now working in " + folder + ". Relative paths and commands start there. Calls made after this one in the same step didn't run."}, nil
 }
 
 var errPrivate = errors.New("chats can't work in a folder for keys or Git's own files")

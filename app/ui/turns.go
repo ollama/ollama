@@ -106,10 +106,13 @@ type turn struct {
 	// asked says that's all the turn is for.
 	notice string
 	asked  bool
-	// skill is the one its message named.
-	skill string
-	// tools are those the model has.
-	tools *agent.Registry
+	// text is what its message says, which may name a skill.
+	text string
+	// tools and skills are those the model has, for the folder the chat works in.
+	// leave ends the run that has them, once the chat moves to another.
+	tools  *agent.Registry
+	skills *agent.SkillCatalog
+	leave  context.CancelFunc
 	// downloading says it waits for its model to download, and sees that its
 	// model sees images.
 	downloading, sees bool
@@ -130,12 +133,10 @@ type waiting struct {
 	scope   string
 }
 
-// message is what the person sent: text, the skill it names, if any, the files
-// it came with as the page shows them, their paths, the images the model sees,
-// and the files' text.
+// message is what the person sent: text, the files it came with as the page shows
+// them, their paths, the images the model sees, and the files' text.
 type message struct {
 	text   string
-	skill  string
 	shown  []Attached
 	paths  []string
 	images []api.ImageData
@@ -284,7 +285,7 @@ func (cs *chats) start(v *view, m message, p Prefs) {
 	b.missed = true
 	user := m.forModel(p.Agent)
 	run, t := v.newTurn(p)
-	t.message, t.skill = b.ID, m.skill
+	t.message, t.text = b.ID, m.text
 	v.writing, v.note = "", ""
 	// A model may use a call's ID again in a later turn.
 	clear(v.calls)
@@ -337,7 +338,7 @@ func (cs *chats) take(v *view, t *turn, messages []api.Message) []api.Message {
 			last.news, v.news = append(last.news, v.news...), nil
 		}
 		fits := func(q queued) bool {
-			return q.m.skill == "" && (t.sees || len(q.m.images) == 0) && q.p.Model == v.info.Model && q.p.Effort == v.info.Effort && q.p.Agent == t.p.Agent && q.p.WebSearch == t.p.WebSearch
+			return skillIn(t.skills, q.m.text) == "" && (t.sees || len(q.m.images) == 0) && q.p.Model == v.info.Model && q.p.Effort == v.info.Effort && q.p.Agent == t.p.Agent && q.p.WebSearch == t.p.WebSearch
 		}
 		asked := false
 		for len(v.queue) > 0 && fits(v.queue[0]) {
@@ -826,7 +827,7 @@ func (cs *chats) compact(id string, p Prefs) error {
 
 // summarize has a chat's model summarize it.
 func (cs *chats) summarize(ctx context.Context, v *view, t *turn, c chat, messages []api.Message) (agent.CompactionResult, error) {
-	s, opts, _, err := cs.session(ctx, c, keeper{cs, v, t})
+	s, opts, err := cs.session(ctx, c, keeper{cs, v, t})
 	if err != nil {
 		return agent.CompactionResult{}, err
 	}
@@ -866,7 +867,8 @@ func awaitOllama(ctx context.Context, client *api.Client) {
 	}
 }
 
-// agent runs the agent on a turn's message.
+// agent runs the agent on a turn's message. When the model moves the chat to another
+// folder, it's set up again, as that folder has instructions and skills of its own.
 func (cs *chats) agent(ctx context.Context, v *view, t *turn, c chat, user api.Message, history []api.Message) (*agent.RunResult, error) {
 	early := time.AfterFunc(nameAfter, func() { cs.nameEarly(v, t) })
 	defer early.Stop()
@@ -880,22 +882,48 @@ func (cs *chats) agent(ctx context.Context, v *view, t *turn, c chat, user api.M
 			cs.changed(v)
 		}
 	})
-	s, opts, reviewer, err := cs.session(ctx, c, keeper{cs, v, t})
+	s, opts, err := cs.session(ctx, c, keeper{cs, v, t})
 	loading.Stop()
 	if err != nil {
 		return nil, err
 	}
+	if len(user.Images) > 0 && !s.SupportsImages {
+		return nil, errUnseen
+	}
+	opts.Messages, opts.NewMessages, opts.SkillName = history, []api.Message{user}, skillIn(s.Skills, t.text)
+	for {
+		result, err := cs.work(ctx, v, t, s, opts)
+		cs.mu.Lock()
+		moved := v.info.Folder != c.Folder
+		c = v.info
+		cs.mu.Unlock()
+		if !moved || ctx.Err() != nil {
+			return result, err
+		}
+		// What this turn is about begins where it did, unless it's been summarized.
+		at := min(len(opts.Messages), len(result.Messages)-1)
+		for at > 0 && result.Messages[at].Role != "user" {
+			at--
+		}
+		if s, opts, err = cs.setUp(ctx, c, keeper{cs, v, t}); err != nil {
+			return result, err
+		}
+		opts.Messages, opts.NewMessages = result.Messages[:at], result.Messages[at:]
+	}
+}
+
+// work runs the agent until it's done, or the chat moves to another folder.
+func (cs *chats) work(ctx context.Context, v *view, t *turn, s *agent.Session, opts agent.RunOptions) (*agent.RunResult, error) {
+	ctx, leave := context.WithCancel(ctx)
+	defer leave()
 	cs.mu.Lock()
+	t.tools, t.skills, t.sees, t.leave = s.Tools, s.Skills, s.SupportsImages, leave
 	v.window, v.note = s.Compactor.ContextWindowTokens(nil), ""
 	v.weigh(s, opts)
 	if v.turn == t {
 		cs.changed(v)
 	}
 	cs.mu.Unlock()
-	t.tools, t.sees = s.Tools, s.SupportsImages
-	if len(user.Images) > 0 && !t.sees {
-		return nil, errUnseen
-	}
 	s.Interject = func(messages []api.Message) []api.Message { return cs.take(v, t, messages) }
 	s.ReportRequest = func(context.Context, api.ChatRequest) error {
 		cs.mu.Lock()
@@ -906,27 +934,31 @@ func (cs *chats) agent(ctx context.Context, v *view, t *turn, c chat, user api.M
 		}
 		return nil
 	}
-	s.ApprovalState = &v.approvals
-	s.ApprovalPrompter = reviewed{reviewer: agent.AutoReviewer{Client: cs.client, Model: reviewer}, cs: cs, v: v, t: t}
 	s.EventSinks = []agent.EventSink{agent.EventSinkFunc(func(e agent.Event) error {
 		cs.mu.Lock()
 		defer cs.mu.Unlock()
-		if v.turn == t && cs.views[c.ID] == v {
+		switch e.Payload.(type) {
+		case *agent.CompactionStarted, *agent.CompactionSkipped:
+			// It tries to summarize as it stops too, which can't work.
+			if ctx.Err() != nil && t.notice == "" {
+				return nil
+			}
+		}
+		if v.turn == t && cs.views[v.info.ID] == v {
 			cs.event(v, t, e)
 		}
 		return nil
 	})}
-	opts.Messages, opts.NewMessages = history, []api.Message{user}
 	return s.Run(ctx, opts)
 }
 
 // session loads a chat's model, which tells how much it can see, and sets the
 // agent up for it. One that isn't here downloads first.
-func (cs *chats) session(ctx context.Context, c chat, k keeper) (*agent.Session, agent.RunOptions, string, error) {
+func (cs *chats) session(ctx context.Context, c chat, k keeper) (*agent.Session, agent.RunOptions, error) {
 	name := agent.ModelID(c.Model)
 	if catalog.IsCloud(c.Model) && cs.signedOut() {
 		// Nothing's sent until they've signed in.
-		return nil, agent.RunOptions{}, "", errors.New("unauthorized")
+		return nil, agent.RunOptions{}, errors.New("unauthorized")
 	}
 	if !catalog.IsCloud(c.Model) && !modelref.HasExplicitCloudSource(name) {
 		load := func() error {
@@ -941,7 +973,7 @@ func (cs *chats) session(ctx context.Context, c chat, k keeper) (*agent.Session,
 			}
 		}
 		if err != nil {
-			return nil, agent.RunOptions{}, "", err
+			return nil, agent.RunOptions{}, err
 		}
 	}
 	return cs.setUp(ctx, c, k)
@@ -971,12 +1003,12 @@ func (k keeper) downloading(on bool, note string) {
 // tools and skills if the model can use them, how much of the conversation
 // it can see, and the model Auto review asks. Files, commands and skills
 // come only in agent mode, and web search only when it's on.
-func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, agent.RunOptions, string, error) {
+func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, agent.RunOptions, error) {
 	name := agent.ModelID(c.Model)
 	cloud := catalog.IsCloud(c.Model) || modelref.HasExplicitCloudSource(name)
 	show, err := cs.client.Show(ctx, &api.ShowRequest{Model: name})
 	if err != nil {
-		return nil, agent.RunOptions{}, "", err
+		return nil, agent.RunOptions{}, err
 	}
 	window, allocated := cs.window(ctx, show, name, cloud)
 	reviewer := agent.DefaultReviewer(name, cloud, allocated)
@@ -986,10 +1018,12 @@ func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, a
 	}
 	sees := slices.Contains(show.Capabilities, "vision")
 	s := &agent.Session{
-		Client:         recalls{cs.client},
-		WorkingDir:     c.Folder,
-		SupportsImages: sees,
-		Compactor:      &agent.SimpleCompactor{Client: cs.client, Options: agent.CompactionOptions{ContextWindowTokens: window}},
+		Client:           recalls{cs.client},
+		WorkingDir:       c.Folder,
+		SupportsImages:   sees,
+		Compactor:        &agent.SimpleCompactor{Client: cs.client, Options: agent.CompactionOptions{ContextWindowTokens: window}},
+		ApprovalState:    &k.v.approvals,
+		ApprovalPrompter: reviewed{reviewer: agent.AutoReviewer{Client: cs.client, Model: reviewer}, cs: cs, v: k.v, t: k.t},
 	}
 	opts := agent.RunOptions{ChatID: c.ID, Model: name, SystemPrompt: show.System}
 	// The effort saved may be one for another model, which this one can't do.
@@ -1004,7 +1038,7 @@ func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, a
 	cs.mu.Unlock()
 	if !usesTools || (!p.Agent && !web) {
 		s.DisableTools = true
-		return s, opts, reviewer, nil
+		return s, opts, nil
 	}
 	s.Tools = &agent.Registry{}
 	if p.Agent {
@@ -1021,15 +1055,14 @@ func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, a
 		}
 	}
 	if !p.Agent {
-		return s, opts, reviewer, nil
+		return s, opts, nil
 	}
 	if skills, _ := agent.LoadDefaultSkills(c.Folder); skills != nil && len(skills.List()) > 0 {
 		s.Skills = skills
 		s.Tools.Register(&tools.Skill{Catalog: skills})
-		opts.SkillName = k.t.skill
 	}
 	opts.SystemPrompt = agent.TaskPrompt(show.System, c.Folder, s.Tools, s.Skills, window)
-	return s, opts, reviewer, nil
+	return s, opts, nil
 }
 
 // recalls tells a model in words what it did with tools it doesn't have now, as

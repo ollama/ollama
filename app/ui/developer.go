@@ -71,7 +71,7 @@ func (cs *chats) request(ctx context.Context, id, block string, p Prefs) (*api.C
 	kept := toChat(c, blocks)
 	cs.mu.Unlock()
 
-	s, opts, _, err := cs.setUp(ctx, c, keeper{cs, v, &turn{p: p}})
+	s, opts, err := cs.setUp(ctx, c, keeper{cs, v, &turn{p: p}})
 	if err != nil {
 		return nil, err
 	}

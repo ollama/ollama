@@ -574,9 +574,6 @@ func (s *Server) send(ctx context.Context, id, text string, files []upload, mode
 		return err
 	}
 	m.text = text
-	if p.Agent {
-		m.skill = skillIn(s.folderOf(id), text)
-	}
 	return s.chats.send(id, m, p)
 }
 
@@ -599,9 +596,6 @@ func (s *Server) edit(ctx context.Context, id, block, text string) error {
 	}
 	m := withFiles(files)
 	m.text = text
-	if p.Agent {
-		m.skill = skillIn(s.folderOf(id), text)
-	}
 	return s.chats.edit(ctx, id, block, m, p)
 }
 

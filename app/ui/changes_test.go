@@ -364,7 +364,7 @@ func TestOpenFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	cs := newChats(&Events{}, func(string) {}, nil, nil)
-	turn := &turn{}
+	turn := &turn{leave: func() {}}
 	v := &view{info: chat{ID: "a", Folder: ownFolder()}, conversation: conversation{turn: turn}}
 	cs.views["a"] = v
 	for _, path := range []string{"~", "~/", filepath.VolumeName(home) + string(filepath.Separator), filepath.Dir(home), "~/.ssh", "~/work/.git", "~/note.txt"} {
@@ -374,8 +374,8 @@ func TestOpenFolder(t *testing.T) {
 	}
 	want := filepath.Join(home, "git", "notes")
 	r, err := (&openFolder{cs, v, turn}).Execute(t.Context(), agent.ToolContext{}, map[string]any{"path": "~/git/notes"})
-	if err != nil || r.WorkingDir != want || v.info.Folder != want || !isFolder(want) {
-		t.Errorf("moved to %q, %q, %v", r.WorkingDir, v.info.Folder, err)
+	if err != nil || !strings.Contains(r.Content, want) || v.info.Folder != want || !isFolder(want) {
+		t.Errorf("moved to %q, %q, %v", v.info.Folder, r.Content, err)
 	}
 }
 

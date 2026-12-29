@@ -96,10 +96,11 @@ export function Commands({
   const list = useRef<HTMLDivElement>(null);
   const pointer = useRef("");
   const id = chat?.id;
+  const folder = chat?.folder;
 
   useEffect(() => {
     if (agent) listSkills(id).then(setMine);
-  }, [agent, id]);
+  }, [agent, id, folder]);
   useEffect(() => {
     refresh("models").catch(() => {});
   }, []);
@@ -112,7 +113,7 @@ export function Commands({
     return () => {
       live = false;
     };
-  }, [kind, typed, agent, id]);
+  }, [kind, typed, agent, id, folder]);
   useEffect(() => setPicked(0), [kind, typed]);
 
   const own: Choice[] = agent
