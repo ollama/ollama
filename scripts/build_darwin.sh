@@ -142,11 +142,15 @@ _prepare_darwin_runtime() {
     mkdir -p dist/darwin
     lipo -create -output dist/darwin/ollama dist/darwin-amd64/ollama dist/darwin-arm64/ollama
     chmod +x dist/darwin/ollama
-    lipo dist/darwin/ollama -verify_arch x86_64 arm64
 
     lipo -create -output dist/darwin/llama-server dist/darwin-amd64/lib/ollama/llama-server dist/darwin-arm64/lib/ollama/llama-server
     chmod +x dist/darwin/llama-server
-    lipo dist/darwin/llama-server -verify_arch x86_64 arm64
+
+    # Some versions of lipo parse a second architecture as an input file.
+    for ARCH in x86_64 arm64; do
+        lipo dist/darwin/ollama -verify_arch "$ARCH"
+        lipo dist/darwin/llama-server -verify_arch "$ARCH"
+    done
 
     _merge_darwin_payload
 }
