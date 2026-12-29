@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/internal/fileedit"
 )
 
 // Editor hooks use absolute paths. A failed client operation must never be
@@ -133,11 +134,11 @@ func (e *Editor) plan(ctx context.Context, dir, tool string, args map[string]any
 		if !change.Exists {
 			return change, result, os.ErrNotExist
 		}
-		edits, all, err := parseEditArgs(args)
+		plan, err := fileedit.Parse(args)
 		if err != nil {
 			return change, result, err
 		}
-		change.NewText, result, err = applyEdits(path, change.OldText, edits, all)
+		change.NewText, result, err = applyEdits(path, change.OldText, plan)
 		if err != nil {
 			return change, result, err
 		}

@@ -29,7 +29,7 @@ func TestEditorPreviewBoundaries(t *testing.T) {
 	}
 	for _, path := range []string{"link", "link/missing"} {
 		args := map[string]any{"path": path, "content": "new"}
-		if _, err := (&Write{Editor: editor}).Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, args); err == nil {
+		if _, err := (&Write{projectEdit{Editor: editor}}).Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, args); err == nil {
 			t.Errorf("write allowed %s", path)
 		}
 		if _, err := (&Read{Editor: editor}).Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, args); err == nil {
@@ -58,7 +58,7 @@ func TestEditorReadOnlyBuffer(t *testing.T) {
 		}
 	}
 	args := map[string]any{"path": "sample", "old_text": "buffer", "new_text": "changed"}
-	if _, err := (&Edit{Editor: editor}).Execute(t.Context(), tc, args); err == nil {
+	if _, err := (&Edit{projectEdit{Editor: editor}}).Execute(t.Context(), tc, args); err == nil {
 		t.Fatal("edited a divergent buffer without write capability")
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "disk" {

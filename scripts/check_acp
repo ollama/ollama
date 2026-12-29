@@ -461,7 +461,7 @@ class Checks(unittest.TestCase):
         self.assertNotIn("original turn", str(request))
 
     def test_commands_skills_and_compaction(self):
-        root = self.project / ".agents" / "skills" / "demo"
+        root = self.root / ".agents" / "skills" / "demo"
         root.mkdir(parents=True)
         (root / "SKILL.md").write_text("---\nname: demo\ndescription: Example local skill\n---\nSYNTHETIC INSTRUCTIONS")
         c = self.launch(capabilities={"session": {"compaction": {}}})

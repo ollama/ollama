@@ -48,6 +48,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/errtypes"
 )
@@ -1787,6 +1788,21 @@ type llamaServerTokenProb struct {
 	TopProbs    []llamaServerTokenProb `json:"top_probs"`
 }
 
+func (s *llamaServerRunner) acquireSlot(ctx context.Context) (release func(), err error) {
+	req := metrics.FromContext(ctx)
+	ready := req.Wait()
+	err = s.sem.Acquire(ctx, 1)
+	ready()
+	if err != nil {
+		return nil, err
+	}
+	done := req.Work()
+	return func() {
+		s.sem.Release(1)
+		done()
+	}, nil
+}
+
 func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionRequest, fn func(CompletionResponse)) error {
 	slog.Debug("llama-server completion request", "media", len(req.Media), "prompt_len", len(req.Prompt))
 
@@ -1795,13 +1811,14 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		req.Options = &opts
 	}
 
-	if err := s.sem.Acquire(ctx, 1); err != nil {
+	release, err := s.acquireSlot(ctx)
+	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			slog.Info("aborting completion request due to client closing the connection")
 		}
 		return err
 	}
-	defer s.sem.Release(1)
+	defer release()
 
 	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.options.NumCtx)
 
@@ -2213,13 +2230,14 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 		req.Options = &opts
 	}
 
-	if err := s.sem.Acquire(ctx, 1); err != nil {
+	release, err := s.acquireSlot(ctx)
+	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			slog.Info("aborting chat request due to client closing the connection")
 		}
 		return err
 	}
-	defer s.sem.Release(1)
+	defer release()
 
 	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.options.NumCtx)
 
@@ -2667,10 +2685,11 @@ func llamaServerChatResponseFormat(format json.RawMessage) (map[string]any, erro
 }
 
 func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [][]byte) ([]float32, int, error) {
-	if err := s.sem.Acquire(ctx, 1); err != nil {
+	release, err := s.acquireSlot(ctx)
+	if err != nil {
 		return nil, 0, err
 	}
-	defer s.sem.Release(1)
+	defer release()
 
 	var prompt any = input
 	if len(media) > 0 {

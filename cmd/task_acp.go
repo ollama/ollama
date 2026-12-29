@@ -302,7 +302,11 @@ func (a *acpServer) newSession(ctx context.Context, id json.RawMessage, p acpSet
 		a.fail(id, -32602, err.Error())
 		return
 	}
-	s.task.loadSkills()
+	if err := s.task.loadSkills(ctx, nil); err != nil {
+		s.close()
+		a.fail(id, -32602, err.Error())
+		return
+	}
 	// CLI setup skills are for configuring the editor, not for an active ACP session.
 	for _, skill := range s.task.skills.List() {
 		if skill.Path == "" {

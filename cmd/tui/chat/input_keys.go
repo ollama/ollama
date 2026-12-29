@@ -12,6 +12,7 @@ import (
 // Keep the terminal file descriptor available for raw mode and interruptible reads.
 type keyInput struct {
 	*os.File
+	colorAnswers
 	kitty   bool
 	paste   bool
 	pending []byte
@@ -50,6 +51,13 @@ func (in *keyInput) translate(buf []byte) int {
 		}
 		out = append(out, buf[:i]...)
 		buf = buf[i:]
+		if n, more := in.take(buf); more {
+			in.pending = bytes.Clone(buf)
+			break
+		} else if n > 0 {
+			buf = buf[n:]
+			continue
+		}
 		if len(buf) > 1 && buf[1] != '[' {
 			out = append(out, buf[0])
 			buf = buf[1:]

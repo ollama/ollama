@@ -1835,7 +1835,7 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 		tr.DialContext = testMakeRequestDialContext
 		c.Transport = tr
 	}
-	return c.Do(req)
+	return transfer.Do(c, req)
 }
 
 // getValue returns the value of key in a WWW-Authenticate challenge. The

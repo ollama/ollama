@@ -2,15 +2,16 @@ package chat
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/cmd/tui"
+	"github.com/ollama/ollama/internal/fileedit"
 )
 
 type approvalChoice struct {
@@ -25,7 +26,7 @@ type toolApproval struct {
 
 func (a toolApproval) lines(width int) []string {
 	var lines []string
-	if a.review != nil {
+	if a.review != nil && a.review.Outcome != "deny" { // A denial is always shown.
 		lines = reviewLines(a.review, width)
 	}
 	if a.manual != "" {
@@ -38,35 +39,44 @@ type approvalPrompt struct {
 	approvalMsg
 	choices                         []approvalChoice
 	cursor, offset, page, maxOffset int
+
+	detail []string // for a width and a theme: comparing a long file takes a while
+	width  int
+	dark   bool
 }
 
 func newApprovalPrompt(msg approvalMsg) *approvalPrompt {
 	p := &approvalPrompt{approvalMsg: msg}
-	p.choices = append(p.choices, approvalChoice{"Approve once", agent.Approval{Decision: agent.ApproveOnce}})
+	if msg.trustDir != "" {
+		p.choices = []approvalChoice{
+			{"No, exit", agent.Approval{Decision: agent.DenyAndContinue}},
+			{"Yes, I trust this folder", agent.Approval{Decision: agent.ApproveOnce}},
+		}
+		return p
+	}
+	p.choices = append(p.choices, approvalChoice{"Yes", agent.Approval{Decision: agent.ApproveOnce}})
 	if scopes := approvalScopes(msg.req); len(scopes) > 0 {
 		p.choices = append(p.choices, approvalChoice{approvalScopeLabel(msg.req), agent.Approval{Decision: agent.ApproveScopes(scopes)}})
 	}
-	p.choices = append(p.choices, approvalChoice{"Deny", agent.Approval{Decision: agent.DenyAndContinue, Reason: "The user declined this action."}})
+	p.choices = append(p.choices, approvalChoice{"No", agent.Approval{Decision: agent.DenyAndContinue, Reason: "The user declined this action."}})
 	return p
 }
 
 func approvalScopeLabel(req agent.ApprovalRequest) string {
-	if len(req.Calls) != 1 {
-		return "Always allow these requests"
+	if len(req.Calls) > 1 {
+		return "Yes, and don’t ask again for these"
 	}
 	switch name := req.Calls[0].ToolName; name {
 	case "bash", "powershell":
-		return "Always allow this command"
+		return "Yes, and don’t ask again for this command"
 	case "read", "write", "edit":
-		return "Always allow " + name + " on this file"
-	case "skill":
-		return "Always allow this skill"
+		return "Yes, and don’t ask again for this file"
 	case "web_search":
-		return "Always allow web searches"
+		return "Yes, and don’t ask again for searches"
 	case "web_fetch":
-		return "Always allow web fetches"
+		return "Yes, and don’t ask again for web pages"
 	default:
-		return "Always allow " + tui.TerminalText(name)
+		return "Yes, and don’t ask again for " + tui.TerminalText(name)
 	}
 }
 
@@ -85,20 +95,6 @@ func approvalScopes(request agent.ApprovalRequest) []string {
 		scopes = append(scopes, scope)
 	}
 	return scopes
-}
-
-func approvalLines(req agent.ApprovalRequest, width int) []string {
-	var lines []string
-	if req.DeniedReview != nil {
-		lines = reviewLines(req.DeniedReview, width)
-	}
-	for _, c := range req.Calls {
-		if len(lines) > 0 {
-			lines = append(lines, "")
-		}
-		lines = append(lines, toolCallLines(c.ToolName, c.Args, "", width)...)
-	}
-	return lines
 }
 
 func reviewLines(review *agent.ReviewDecision, width int) []string {
@@ -126,18 +122,13 @@ func reviewLines(review *agent.ReviewDecision, width int) []string {
 }
 
 func editApprovalSummary(args map[string]any) string {
-	edits := rawEditEntries(args)
-	if len(edits) > 0 {
+	if plan, err := fileedit.Parse(args); err == nil && args["edits"] != nil {
 		oldChars, newChars := 0, 0
-		for _, entry := range edits {
-			if oldText, ok := editEntryText(entry, "old_text"); ok {
-				oldChars += len([]rune(oldText))
-			}
-			if newText, ok := editEntryText(entry, "new_text"); ok {
-				newChars += len([]rune(newText))
-			}
+		for _, edit := range plan.Edits {
+			oldChars += len([]rune(edit.OldText))
+			newChars += len([]rune(edit.NewText))
 		}
-		return fmt.Sprintf("edits: %d (old: %d chars, new: %d chars)", len(edits), oldChars, newChars)
+		return fmt.Sprintf("edits: %d (old: %d chars, new: %d chars)", len(plan.Edits), oldChars, newChars)
 	}
 	if raw, ok := args["edits"]; ok {
 		if s, ok := raw.(string); ok {
@@ -153,42 +144,6 @@ func editApprovalSummary(args map[string]any) string {
 		lines = append(lines, fmt.Sprintf("new_text: %d chars", len([]rune(newText))))
 	}
 	return strings.Join(lines, "\n")
-}
-
-func rawEditEntries(args map[string]any) []map[string]any {
-	raw, ok := args["edits"]
-	if !ok {
-		return nil
-	}
-	if s, ok := raw.(string); ok {
-		var decoded []map[string]any
-		if err := json.Unmarshal([]byte(s), &decoded); err != nil {
-			return nil
-		}
-		return decoded
-	}
-	items, ok := raw.([]any)
-	if !ok {
-		return nil
-	}
-	entries := make([]map[string]any, 0, len(items))
-	for _, item := range items {
-		if entry, ok := item.(map[string]any); ok {
-			entries = append(entries, entry)
-		}
-	}
-	return entries
-}
-
-func editEntryText(entry map[string]any, snake string) (string, bool) {
-	if value, ok := entry[snake].(string); ok {
-		return value, true
-	}
-	camel := strings.TrimSuffix(snake, "_text") + "Text"
-	if value, ok := entry[camel].(string); ok {
-		return value, true
-	}
-	return "", false
 }
 
 func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
@@ -212,75 +167,82 @@ func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
 	case tea.KeyEnter:
 		return &p.choices[p.cursor].decision
 	case tea.KeyRunes:
-		switch msg.String() {
+		switch key := msg.String(); key {
 		case "1", "2", "3":
 			if i := int(msg.Runes[0] - '1'); i < count {
 				return &p.choices[i].decision
 			}
-		case "y":
-			return &p.choices[0].decision
-		case "n":
-			return &p.choices[count-1].decision
+		case "y", "n":
+			for i := range p.choices {
+				if p.choices[i].decision.Allowed() == (key == "y") {
+					return &p.choices[i].decision
+				}
+			}
 		}
 	}
 	return nil
 }
 
+// lines draws the question in the box the person types in. Long details page.
 func (p *approvalPrompt) lines(width, height int) []string {
-	detail := approvalLines(p.req, width)
-	room := height - len(p.choices)
-	p.page = max(1, room-2)
+	inner := width - gutter
+	title := "Trust this folder?"
+	detail := strings.Split(ansi.Hardwrap(tui.TerminalText(p.trustDir), inner, true), "\n")
+	if p.trustDir == "" {
+		if dark := lipgloss.HasDarkBackground(); p.detail == nil || p.width != inner || p.dark != dark {
+			p.detail, p.width, p.dark = approvalBody(p.req, inner), inner, dark
+		}
+		title, detail = approvalTitle(p.req), p.detail
+	}
+	room := height - len(p.choices) - 3
+	// Keep the full target visible while paging the diff. If the question
+	// itself fills the screen, page through it along with the diff.
+	body := styledRows(title, inner, bold)
+	if len(body) >= room {
+		detail = append(body, detail...)
+		body = nil
+	}
+	room -= len(body)
+	p.page = clamp(room-2, 1, max(1, len(detail)))
 	p.maxOffset = max(0, len(detail)-p.page)
 	p.offset = min(p.offset, p.maxOffset)
-	var lines []string
-	if room >= 2 {
-		title := "Allow this action?"
-		if room == 2 && p.maxOffset > 0 {
-			title = "Allow?  pgup/pgdn"
-		}
-		lines = append(lines, chatHeaderStyle.Render(ansi.Truncate(title, width, "…")))
-		if len(detail)+2 <= p.page {
-			lines = append(lines, "")
-		}
+	if len(body) > 0 && room >= p.page+1 {
+		body = append(body, "")
 	}
-	lines = append(lines, detail[p.offset:min(len(detail), p.offset+p.page)]...)
-	if len(lines)+len(p.choices)+1 < height {
-		lines = append(lines, "")
+	body = append(body, detail[p.offset:min(len(detail), p.offset+p.page)]...)
+	if room >= p.page+2 {
+		body = append(body, "")
 	}
 	for i, choice := range p.choices {
-		label := fmt.Sprintf("%d. %s", i+1, choice.label)
+		label := ansi.Truncate(fmt.Sprintf("%d. %s", i+1, choice.label), inner-2, "…")
 		if i == p.cursor {
-			lines = append(lines, chatPickerSelectedStyle.Render(ansi.Truncate("› "+label, width, "…")))
+			body = append(body, bold.Render("▸ "+label))
 		} else {
-			lines = append(lines, ansi.Truncate("  "+label, width, "…"))
+			body = append(body, "  "+label)
 		}
 	}
-	if room >= 3 {
-		hint := "↑↓ move   enter select   esc stop"
-		if p.maxOffset > 0 {
-			hint = fmt.Sprintf("pgup/pgdn %d/%d   enter select   esc stop", p.offset+p.page, len(detail))
-		}
-		lines = append(lines, chatMetaStyle.Render(ansi.Truncate(hint, width, "…")))
+	pairs := []string{"enter", "to choose"}
+	if p.maxOffset > 0 {
+		pairs = append([]string{"pgup/pgdn", fmt.Sprintf("%d of %d lines", p.offset+p.page, len(detail))}, pairs...)
 	}
-	return lines
+	return append(hang(append(body, "")), keys(width, pairs...))
 }
 
-// TerminalApproval uses the same selector when a single prompt runs in a TTY.
-type TerminalApproval struct{}
+type TerminalTrustPrompter struct{}
 
-func (TerminalApproval) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
-	m := &approvalModel{approvalPrompt: newApprovalPrompt(approvalMsg{req: req}), width: 80, height: 24}
+func (TerminalTrustPrompter) TrustFolder(ctx context.Context, dir string) (bool, error) {
+	m := &approvalModel{approvalPrompt: newApprovalPrompt(approvalMsg{trustDir: dir}), width: 80, height: 24}
 	_, err := tea.NewProgram(m, tea.WithContext(ctx), tea.WithOutput(os.Stderr), tea.WithoutSignalHandler()).Run()
 	if ctx.Err() != nil {
-		return agent.Approval{}, ctx.Err()
+		return false, ctx.Err()
 	}
 	if err != nil {
-		return agent.Approval{}, err
+		return false, err
 	}
 	if m.result == nil {
-		return agent.Approval{}, context.Canceled
+		return false, context.Canceled
 	}
-	return *m.result, nil
+	return m.result.Allowed(), nil
 }
 
 type approvalModel struct {

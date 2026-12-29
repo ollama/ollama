@@ -12,8 +12,8 @@ import (
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
 	modelmolmo3 "github.com/ollama/ollama/model/molmo3"
+	"github.com/ollama/ollama/tokenizer"
 
 	"github.com/ollama/ollama/mlx/mlxtest"
 )

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +52,22 @@ func TestBashBoundsOutputWhileRunning(t *testing.T) {
 	}
 	if len(result.Content) > maxBashOutputBytes+200 {
 		t.Fatalf("content length = %d, want bounded output", len(result.Content))
+	}
+}
+
+func TestBoundedOutputStreamsCompleteRunes(t *testing.T) {
+	var chunks []string
+	out := boundedOutput{
+		Limit: len("a界b") + 1,
+		emit:  func(s string) { chunks = append(chunks, s) },
+	}
+
+	// The write boundary splits the first 界 and the byte limit splits the second.
+	p := []byte("a界b界")
+	out.Write(p[:2])
+	out.Write(p[2:])
+	if want := []string{"a", "界b"}; !slices.Equal(chunks, want) {
+		t.Fatalf("live output = %q, want %q", chunks, want)
 	}
 }
 
@@ -117,29 +134,23 @@ func TestBoundedOutputTrimsTrailingPartialUTF8(t *testing.T) {
 	}
 }
 
-func TestUTF8SafePrefixRejectsMalformedLeadByte(t *testing.T) {
-	input := []byte{'a', 0xc0, 0x80, 'b'}
-	if got := utf8SafePrefixLen(input); got != 1 {
-		t.Fatalf("safe prefix length = %d, want 1", got)
-	}
-}
-
-func TestBoundedOutputDropsMalformedUTF8(t *testing.T) {
-	var out boundedOutput
-	out.Limit = 4
-
-	if _, err := out.Write([]byte{'a', 0xc0, 0x80, 'b'}); err != nil {
-		t.Fatal(err)
-	}
-	content := out.String("stdout")
-	if !utf8.ValidString(content) {
-		t.Fatalf("content is not valid UTF-8: %q", content)
-	}
-	if strings.ContainsRune(content, utf8.RuneError) {
-		t.Fatalf("content contains replacement rune: %q", content)
-	}
-	if !strings.HasPrefix(content, "a\n\n[stdout truncated:") {
-		t.Fatalf("content = %q, want valid prefix and truncation marker", content)
+func TestBoundedOutputKeepsTextAroundInvalidUTF8(t *testing.T) {
+	for _, tt := range []struct {
+		name, data, want string
+		limit            int
+	}{
+		{"latin-1", "caf\xe9: 1 match\nFAILED", "caf�: 1 match\nFAILED", 100},
+		{"malformed", "a\xc0\x80b", "a�b", 4},
+		{"cut off at the end", "abc\xe7", "abc�", 100},
+		{"truncated", "\xe9bcdefghijkl", "�bcdef\n\n[stdout truncated: showing first ~2 tokens and last ~1 tokens; omitted ~1 tokens.]\n\nkl", 8},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out := boundedOutput{Limit: tt.limit}
+			out.Write([]byte(tt.data))
+			if got := out.String("stdout"); got != tt.want {
+				t.Fatalf("content = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 

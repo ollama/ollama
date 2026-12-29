@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/ollama/ollama/api"
 )
@@ -21,7 +22,12 @@ type toolCallPlan struct {
 	toolName string
 	args     map[string]any
 	// Snapshot the directory at the start of the batch.
-	workingDir string
+	workingDir  string
+	projectEdit projectEditor
+}
+
+type projectEditor interface {
+	IsProjectEdit(args map[string]any, workingDir string) bool
 }
 
 func (s *Session) planToolCall(call api.ToolCall, workingDir string) toolCallPlan {
@@ -137,11 +143,16 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 	if approvalReq.Task == "" {
 		approvalReq.Task = latestUserMessageContent(messages)
 	}
+	mode := sync.OnceValue(func() ApprovalMode { return s.effectiveApprovalMode(ctx) })
 	for i, call := range calls {
 		plan := s.planToolCall(call, workingDir)
 		plans = append(plans, plan)
 		_, wasDenied := denied[toolArgsKey(plan.toolName, plan.args)]
 		if wasDenied || plan.tool == nil || !plan.tool.RequiresApproval(plan.args, workingDir) {
+			continue
+		}
+		if editor, ok := plan.tool.(projectEditor); ok && editor.IsProjectEdit(plan.args, workingDir) && mode() == ApprovalModeReview {
+			plans[i].projectEdit = editor
 			continue
 		}
 		scope := plan.tool.ApprovalScopeIn(plan.args, workingDir)
@@ -169,7 +180,13 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 				return toolBatchResult{}, err
 			}
 		}
-		if !approval.Allowed() {
+		if approval.Decision == DenyCalls {
+			for i, plan := range plans {
+				if prompted[i] {
+					denied[toolArgsKey(plan.toolName, plan.args)] = approval.Reason
+				}
+			}
+		} else if !approval.Allowed() {
 			return b.deny(ctx, plans, prompted, approval, denied)
 		}
 	}
@@ -223,6 +240,9 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 	key := toolArgsKey(plan.toolName, plan.args)
 	if reason, ok := denied[key]; ok {
 		return b.settle(ctx, plan, toolDenied(reason))
+	}
+	if plan.projectEdit != nil && !plan.projectEdit.IsProjectEdit(plan.args, plan.workingDir) {
+		return b.settle(ctx, plan, toolSkipped("File path changed and now requires approval."))
 	}
 	if err := s.emit(b.meta.event(&ToolStarted{
 		ToolCallID: plan.call.ID,

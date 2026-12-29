@@ -894,7 +894,13 @@ func createModel(ctx context.Context, r api.CreateRequest, name model.Name, base
 						config.Renderer = cmp.Or(config.Renderer, "laguna")
 						config.Parser = cmp.Or(config.Parser, "laguna")
 					case "nemotron_h", "nemotron_h_moe", "nemotron_h_omni":
-						config.Renderer = cmp.Or(config.Renderer, "nemotron-3-nano")
+						// Cascade 3 shares Nano's architecture and output syntax, but
+						// its template gives tool results their own role.
+						renderer := "nemotron-3-nano"
+						if arch == "nemotron_h_moe" && strings.Contains(layer.GGUF.ChatTemplate(), "render_tool_as_user") {
+							renderer = "nemotron-cascade-3"
+						}
+						config.Renderer = cmp.Or(config.Renderer, renderer)
 						config.Parser = cmp.Or(config.Parser, "nemotron-3-nano")
 					}
 				}

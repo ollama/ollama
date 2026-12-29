@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"os"
 	"runtime"
+	"strings"
+	"sync"
 
 	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/term"
@@ -12,9 +14,10 @@ import (
 var (
 	// Separate permanent Println output from the first row of the live view.
 	inlineStart = ansi.CursorHorizontalAbsolute(1)
-	// Delete Line clips to the bottom margin. Unlike clearing the screen
-	// from row one, it won't save a stale frame in tmux scrollback.
-	deleteView = ansi.DeleteLine(9999)
+	// deleteView erases from the cursor down. From the top row, tmux saves what
+	// "erase below" removes in its scrollback, and Terminal what "delete line"
+	// does, so the first row goes on its own.
+	deleteView = ansi.SaveCursor + ansi.EraseEntireLine + ansi.CursorNextLine(1) + ansi.EraseScreenBelow + ansi.RestoreCursor
 )
 
 // Bubble Tea v1 rewinds at the start of the next frame. Rewind at the end
@@ -22,6 +25,7 @@ var (
 // the start of the live view even when a terminal split rewraps its lines.
 type inlineOutput struct {
 	*os.File
+	mu     sync.Mutex
 	rewind string
 	kitty  bool
 	keys   bool
@@ -38,9 +42,25 @@ func kittyTerminal() bool {
 }
 
 func (o *inlineOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if _, err := o.write(bytes.ReplaceAll(p, []byte(bandEnd+ansi.EraseLineRight), []byte(bandEnd))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// keepLast saves the last row of a view that got shorter. When that row is the
+// same as before, Bubble Tea leaves it, then erases from its start instead of
+// from the row below.
+func keepLast(frame []byte) []byte {
+	return bytes.ReplaceAll(frame, []byte("\n"+ansi.EraseScreenBelow), []byte("\n\n"+ansi.EraseScreenBelow+ansi.CursorUp(1)))
+}
+
+func (o *inlineOutput) write(p []byte) (int, error) {
 	// Only inline frames end in CR. Alternate-screen frames use absolute positioning.
 	if len(p) < 2 || p[len(p)-1] != '\r' {
-		return o.File.Write(p)
+		return o.File.Write(keepLast(p))
 	}
 	frame := bytes.TrimPrefix(p, []byte(o.rewind))
 	prefix, view, found := bytes.Cut(frame, []byte(inlineStart))
@@ -61,7 +81,7 @@ func (o *inlineOutput) Write(p []byte) (int, error) {
 	out = append(out, prefix...)
 	// A frame prepared before SIGWINCH can reach an already narrower pane.
 	out = append(out, ansi.ResetAutoWrapMode...)
-	out = append(out, view...)
+	out = append(out, keepLast(view)...)
 	out = append(out, ansi.SetAutoWrapMode...)
 	out = append(out, o.rewind...)
 	if _, err := o.File.Write(out); err != nil {
@@ -71,6 +91,12 @@ func (o *inlineOutput) Write(p []byte) (int, error) {
 }
 
 func (o *inlineOutput) WriteString(s string) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if title, ok := strings.CutPrefix(s, "\x1b]2;"); ok { // Name the tab too, not only the window.
+		_, err := o.File.WriteString("\x1b]0;" + title)
+		return len(s), err
+	}
 	seq := s
 	if s == ansi.EraseEntireLine || s == ansi.SetAltScreenSaveCursorMode {
 		seq = ansi.EraseEntireLine

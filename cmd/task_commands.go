@@ -13,17 +13,19 @@ import (
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/cmd/internal/filedata"
 	"github.com/ollama/ollama/cmd/tui"
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/types/model"
 )
 
-const hotkeys = "Shift+Tab  Cycle permissions     Ctrl+R  Switch model\nShift+Enter / Ctrl+J  New line   Ctrl+O  Tool output and approvals\nPgUp       View history          @       Complete a file path\nCtrl+T     Open editor           Ctrl+G  Open diff viewer\n↑ ↓        Prompt history        Tab     Complete a command\nEsc        Stop generation       Ctrl+D twice  Exit"
-
 func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.EventSink, human agent.ApprovalPrompter) (reply chatui.Reply, err error) {
-	defer func() { reply.State = t.state() }()
+	defer func() {
+		reply.State = t.state()
+		if errors.Is(err, errUntrusted) {
+			reply.Action, err = chatui.Exit{}, nil
+		}
+	}()
 	if in.ThinkingEffort != "" {
 		if err := t.setThinkingEffort(in.ThinkingEffort); err != nil {
 			return reply, err
@@ -32,16 +34,17 @@ func (t *taskSession) execute(ctx context.Context, in chatui.Input, sink agent.E
 	var skill string
 	switch command := in.Command.(type) {
 	case chatui.Work:
+		enabled, skills := t.enabled(), t.skills
 		reply.Result, err = command.Run(ctx)
+		if err == nil && (enabled != t.enabled() || skills != t.skills) {
+			prompter, _ := human.(chatui.TrustPrompter)
+			err = t.loadSkills(ctx, prompter)
+		}
 		return reply, err
 	case chatui.Skill:
 		skill, in.Text = command.Name, command.Prompt
 	case nil:
-		cmd, _ := chatui.SplitCommand(in.Text)
 		skill, in.Text = t.skillInvocation(in.Text)
-		if skill == "" && strings.HasPrefix(cmd, "/") && len(in.Images) == 0 && !(t.opts.MultiModal && len(filedata.ExtractNames(cmd)) > 0) {
-			return reply, fmt.Errorf("unknown command %s. Use /help for commands", cmd)
-		}
 	default:
 		return reply, errors.New("terminal command cannot execute on the session worker")
 	}
@@ -82,6 +85,12 @@ func (t *taskSession) thinkingArguments() []string {
 	args = append(args, "auto")
 	if t.opts.ThinkingControls.Valid() {
 		for _, v := range t.opts.ThinkingControls.Values {
+			switch v {
+			case true:
+				v = "on"
+			case false:
+				v = "off"
+			}
 			args = append(args, fmt.Sprint(v))
 		}
 	} else {
@@ -267,6 +276,9 @@ func (t *taskSession) commandClear(context.Context, string, string) (chatui.Resu
 }
 
 func (t *taskSession) commandCompact(ctx context.Context, _, _ string) (reply chatui.Result, err error) {
+	if len(t.conversation.prompt) == 0 {
+		return chatui.Result{Text: "Nothing to compact yet"}, nil
+	}
 	session, opts := t.core()
 	if session.Compactor == nil {
 		session.Compactor = t.compactor()
@@ -293,9 +305,6 @@ func (t *taskSession) commandSkills(_ context.Context, _, arg string) (reply cha
 		return reply, err
 	}
 	t.skills = nil
-	if t.enabled() && !t.homePending {
-		t.loadSkills()
-	}
 	reply.Text = fmt.Sprintf("Imported %d skills · %d already present", len(result.Imported), len(result.Existing))
 	for _, failure := range result.Failures {
 		reply.Text += fmt.Sprintf("\nSkipped %s · %v", failure.Name, failure.Err)
@@ -317,8 +326,12 @@ func (t *taskSession) skillList() chatui.Local {
 	}
 	return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
 		var lines []string
+		width := 18
 		for _, sk := range skills {
-			line := "/" + sk.Name + "  " + skillDescription(sk.Description)
+			width = max(width, len(sk.Name)+1)
+		}
+		for _, sk := range skills {
+			line := fmt.Sprintf("%-*s  %s", width, "/"+sk.Name, skillDescription(sk.Description))
 			if s.Width > 0 {
 				line = ansi.Truncate(line, s.Width, "…")
 			}
@@ -331,10 +344,33 @@ func (t *taskSession) skillList() chatui.Local {
 	}}
 }
 
+func (t *taskSession) modelInfo() string {
+	rows := [][2]string{
+		{"Model", t.modelLabel()},
+		{"Family", t.info.Details.Family},
+		{"Parameters", t.info.Details.ParameterSize},
+		{"Quantization", t.info.Details.QuantizationLevel},
+	}
+	if t.window > 0 {
+		rows = append(rows, [2]string{"Context", fmt.Sprintf("%dK", t.window/1024)})
+	}
+	var abilities []string
+	for _, c := range t.info.Capabilities {
+		abilities = append(abilities, c.String())
+	}
+	rows = append(rows, [2]string{"Can do", strings.Join(abilities, ", ")})
+	var lines []string
+	for _, row := range rows {
+		if row[1] != "" {
+			lines = append(lines, fmt.Sprintf("%-14s%s", row[0], tui.TerminalText(row[1])))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (t *taskSession) modelFields() map[string]chatui.Local {
-	info := fmt.Sprintf("%s · %s %s · %d tokens\n%v", t.modelLabel(), t.info.Details.Family, t.info.Details.ParameterSize, t.window, t.info.Capabilities)
 	fields := map[string]chatui.Local{
-		"info": textResult(info), "license": textResult(t.info.License), "modelfile": textResult(t.info.Modelfile),
+		"info": textResult(t.modelInfo()), "license": textResult(t.info.License), "modelfile": textResult(t.info.Modelfile),
 		"parameters": textResult(t.info.Parameters), "system": textResult(t.opts.System), "template": textResult(t.info.Template),
 	}
 	if len(t.opts.Options) > 0 {
@@ -391,9 +427,6 @@ func (t *taskSession) set(arg string) (string, error) {
 		t.toolsOff = value == "off"
 	default:
 		return "", fmt.Errorf("unknown setting %q", key)
-	}
-	if t.enabled() && !t.homePending {
-		t.loadSkills()
 	}
 	return "Updated " + key, nil
 }
