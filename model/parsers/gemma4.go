@@ -998,14 +998,24 @@ func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) 
 		}
 
 		keyStart := gemma4SkipSpace(s, i+1)
-		keyEnd := gemma4BareKeyEnd(s, keyStart)
-		if keyEnd == keyStart {
-			continue
+		var key string
+		var keyEnd int
+		if keyStart < len(s) && s[keyStart] == '"' {
+			keyEnd = gemma4JSONQuotedStringEnd(s, keyStart)
+			if keyEnd < 0 || json.Unmarshal([]byte(s[keyStart:keyEnd]), &key) != nil {
+				continue
+			}
+		} else {
+			keyEnd = gemma4BareKeyEnd(s, keyStart)
+			if keyEnd == keyStart {
+				continue
+			}
+			key = s[keyStart:keyEnd]
 		}
 
 		colon := gemma4SkipSpace(s, keyEnd)
 		if colon < len(s) && s[colon] == ':' {
-			if _, ok := props.Get(s[keyStart:keyEnd]); ok {
+			if _, ok := props.Get(key); ok {
 				return i
 			}
 		}

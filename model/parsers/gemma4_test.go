@@ -1911,3 +1911,63 @@ func TestGemma4RawStringRepair_PreservesCompleteLiterals(t *testing.T) {
 		})
 	}
 }
+
+func TestGemma4Parser_RawLiteralPrefixBeforeQuotedKey(t *testing.T) {
+	tests := []struct {
+		name   string
+		raw    string
+		suffix string
+		key    string
+	}{
+		{"for", "for (;;);", `,"path":"example.js"`, "path"},
+		{"function", "function render() {}", `,"path":"example.js"`, "path"},
+		{"try", "try {", `,"path":"example.js"`, "path"},
+		{"new", "new Date()", `,"path":"example.js"`, "path"},
+		{"false", "false alarm", `,"path":"example.js"`, "path"},
+		{"true", "true to form", `,"path":"example.js"`, "path"},
+		{"null", "null check", `,"path":"example.js"`, "path"},
+		{"minus", "- item", `,"path":"example.js"`, "path"},
+		{"digit", "2027 plan", `,"path":"example.js"`, "path"},
+		{"escaped_key", "function f()", `, "p\u0061th" : "example.js"`, "path"},
+		{"quote_in_key", "for (;;);", `,"file\"name":"example.js"`, "file\"name"},
+		{"undeclared_key_is_raw_text", `for (;;);,"other":"text"`, `,"path":"example.js"`, "path"},
+		{"malformed_key_is_raw_text", `for (;;);,"pa\x74h":"text"`, `,"path":"example.js"`, "path"},
+		{"bare_key_control", "for (;;);", `,path:<|"|>example.js<|"|>`, "path"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := `<|tool_call>call:edit{literal:true,extra:17,snippet:` + tt.raw + tt.suffix + `}<tool_call|>`
+			want := []api.ToolCall{{Function: api.ToolCallFunction{
+				Name: "edit",
+				Arguments: testArgs(map[string]any{
+					"literal": true, "extra": float64(17), "snippet": tt.raw, tt.key: "example.js",
+				}),
+			}}}
+			check := func(chunks []string) {
+				t.Helper()
+				parser := &Gemma4Parser{hasThinkingSupport: true}
+				parser.Init([]api.Tool{gemma4TestStringTool("edit", "literal", "snippet", tt.key)}, nil, &api.ThinkValue{Value: false})
+				var calls []api.ToolCall
+				for i, chunk := range chunks {
+					_, _, got, err := parser.Add(chunk, i == len(chunks)-1)
+					if err != nil {
+						t.Fatalf("chunks %q: %v", chunks, err)
+					}
+					calls = append(calls, got...)
+				}
+				if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+					t.Fatalf("chunks %q: tool calls mismatch (-want +got):\n%s", chunks, diff)
+				}
+			}
+			check([]string{input})
+			for i := 1; i < len(input); i++ {
+				check([]string{input[:i], input[i:]})
+			}
+			bytes := make([]string, len(input))
+			for i := range bytes {
+				bytes[i] = input[i : i+1]
+			}
+			check(bytes)
+		})
+	}
+}
