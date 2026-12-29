@@ -80,6 +80,11 @@ func StartUpdate() {
 	// not reached if upgrade works, the new app will kill this process
 }
 
+//export darwinShowPendingUpdate
+func darwinShowPendingUpdate() {
+	showPendingUpdate()
+}
+
 //export darwinStartHiddenTasks
 func darwinStartHiddenTasks() {
 	startHiddenTasks()

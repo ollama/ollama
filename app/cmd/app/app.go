@@ -237,17 +237,7 @@ func main() {
 				done <- osrv.Run(octx)
 			}()
 		},
-		AutoUpdate: func(on bool) {
-			if !on {
-				appUpdater.CancelOngoingDownload()
-				return
-			}
-			if updater.IsUpdatePending() {
-				UpdateAvailable("")
-			} else {
-				appUpdater.TriggerImmediateCheck()
-			}
-		},
+		AutoUpdate: func(bool) { appUpdater.PreferencesChanged(UpdateAvailable) },
 		Update: func() error {
 			go installUpdate()
 			return nil
@@ -264,19 +254,6 @@ func main() {
 	go page.Events.Pump(sendToPage)
 
 	appUpdater.StartBackgroundUpdaterChecker(ctx, UpdateAvailable)
-
-	// Check for pending updates on startup (show tray notification if update is ready)
-	if updater.IsUpdatePending() {
-		// On Windows, the tray is initialized in osRun(). Calling UpdateAvailable
-		// before that would dereference a nil tray callback.
-		// TODO: refactor so the update check runs after platform init on all platforms.
-		if runtime.GOOS == "windows" {
-			slog.Debug("update pending on startup, deferring tray notification until tray initialization")
-		} else {
-			slog.Debug("update pending on startup, showing tray notification")
-			UpdateAvailable("")
-		}
-	}
 
 	// capture SIGINT and SIGTERM signals and gracefully shutdown the app
 	signals := make(chan os.Signal, 1)
@@ -324,41 +301,27 @@ func runInitialWindowsUI(
 	showUIFn("/")
 }
 
-func startHiddenTasks() {
-	// If an upgrade is ready and we're in hidden mode, perform it at startup.
-	// If we're not in hidden mode, we want to start as fast as possible and not
-	// slow the user down with an upgrade.
+func showPendingUpdate() {
 	if updater.IsUpdatePending() {
-		if fastStartup {
-			// CLI triggered app startup use-case
-			slog.Info("deferring pending update for fast startup")
-		} else {
-			// Check if auto-update is enabled before automatically upgrading
-			settings, err := appStore.Settings()
-			if err != nil {
-				slog.Warn("failed to load settings for upgrade check", "error", err)
-			} else if !settings.AutoUpdateEnabled {
-				slog.Info("auto-update disabled, skipping automatic upgrade at startup")
-				// Still show tray notification so user knows update is ready
-				UpdateAvailable("")
-				return
-			}
-
-			if err := updater.DoUpgradeAtStartup(); err != nil { //nolint:staticcheck,nolintlint // DoUpgradeAtStartup may always return non-nil on Windows
-				slog.Info("unable to perform upgrade at startup", "error", err)
-				// Make sure the restart to upgrade menu shows so we can attempt an interactive upgrade to get authorization
-				UpdateAvailable("")
-			} else {
-				slog.Debug("launching new version...")
-				// TODO - consider a timer that aborts if this takes too long and we haven't been killed yet...
-				LaunchNewApp()
-				os.Exit(0)
-			}
-		}
+		UpdateAvailable("")
 	}
 }
 
-// signedIn reports whether this computer is signed in to ollama.com.
+func startHiddenTasks() {
+	installed, err := appUpdater.InstallAtStartup(fastStartup)
+	if err != nil {
+		slog.Info("unable to perform upgrade at startup", "error", err)
+	}
+	if !installed {
+		// Offer manual installation when deferred or authorization is needed.
+		// A rejected download has already been removed.
+		showPendingUpdate()
+		return
+	}
+	LaunchNewApp()
+	os.Exit(0)
+}
+
 func signedIn() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
