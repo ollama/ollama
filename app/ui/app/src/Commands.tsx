@@ -12,6 +12,8 @@ import { keepInView, panel } from "./Menu";
 import { useEfforts, useModels } from "./Pickers";
 import {
   agentMode,
+  catalogName,
+  cloudTag,
   compact,
   newChat,
   pickEffort,
@@ -37,6 +39,7 @@ type Choice = {
   also?: string;
   note?: string;
   checked?: boolean;
+  cloud?: boolean;
   run?: () => void;
   gives?: Choice[];
   other?(typed: string): void;
@@ -91,7 +94,7 @@ export function Commands({
   const [mine, setMine] = useState(skills);
   // files are those found, and for what, which shows until there are others.
   const [files, setFiles] = useState({ typed: "", found: [] as string[] });
-  const [picked, setPicked] = useState(0);
+  const [highlighted, setPicked] = useState<number>();
   // closed is the word it was closed at, with Escape.
   const [closed, setClosed] = useState(-1);
   const list = useRef<HTMLDivElement>(null);
@@ -115,7 +118,7 @@ export function Commands({
       live = false;
     };
   }, [kind, typed, agent, id, folder]);
-  useEffect(() => setPicked(0), [kind, typed]);
+  useEffect(() => setPicked(undefined), [kind, typed]);
 
   const own: Choice[] = agent
     ? mine
@@ -133,6 +136,7 @@ export function Commands({
   const starts = (c: Choice) => plain(c.name).startsWith(plain(typed));
   const found = all
     .flatMap((c) => {
+      if (c.cloud && /:local$/i.test(typed.trim())) return [];
       const letters = matched(c.name, kind === "@" ? files.typed : typed);
       if (letters) return [{ c, letters }];
       return typed && c.also?.startsWith(typed)
@@ -143,6 +147,8 @@ export function Commands({
       kind === "@" ? 0 : Number(starts(b.c)) - Number(starts(a.c)),
     );
   const open = !!at && at.from !== closed && found.length > 0;
+  const picked =
+    highlighted ?? found.findIndex(({ c }) => !c.cloud || cloudTag(typed));
   const sign = kind === "@" ? "@" : kind === "/" ? "/" : "";
 
   // put has the word, or the whole of a command, be something else.
@@ -168,10 +174,14 @@ export function Commands({
       if (!open) return false;
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
       const by = { ArrowDown: 1, ArrowUp: -1 }[e.key];
-      if (by) setPicked((picked + by + found.length) % found.length);
+      if (by)
+        setPicked(
+          ((picked < 0 && by < 0 ? 0 : picked) + by + found.length) %
+            found.length,
+        );
       else if (e.key === "Escape") setClosed(at.from);
-      else if (e.key === "Enter" || e.key === "Tab")
-        pick(found[Math.min(picked, found.length - 1)].c, e.key === "Tab");
+      else if (found[picked] && (e.key === "Enter" || e.key === "Tab"))
+        pick(found[picked].c, e.key === "Tab");
       else return false;
       e.preventDefault();
       return true;
@@ -184,7 +194,10 @@ export function Commands({
       if (!c && (rest || own.some((s) => s.name === name))) return false;
       const other = rest && c?.other && (() => c.other!(rest));
       const run = c?.gives
-        ? (c.gives.find((g) => plain(g.name) === plain(rest))?.run ?? other)
+        ? (c.gives.find(
+            (g) =>
+              (!g.cloud || cloudTag(rest)) && plain(g.name) === plain(rest),
+          )?.run ?? other)
         : !rest && c?.run;
       if (run) {
         onText("", 0);
@@ -252,7 +265,7 @@ const answered = (blocks: Block[]) =>
 // summarizing a chat that hasn't begun, aren't there.
 function useCommands(): Choice[] {
   const open = useStore((s) => s.open);
-  const model = useStore(selectedModel);
+  const model = catalogName(useStore(selectedModel));
   const agent = useStore(agentMode);
   const models = useModels();
   const { levels, level } = useEfforts();
@@ -277,7 +290,9 @@ function useCommands(): Choice[] {
       name: "model",
       note: "Switch models",
       gives: models.map((m) => ({
-        name: m.label || m.name,
+        name: m.cloud ? m.name : m.label || m.name,
+        cloud: m.cloud,
+        note: m.cloud ? "Cloud" : undefined,
         checked: m.name === model,
         run: () => pickModel(m),
       })),

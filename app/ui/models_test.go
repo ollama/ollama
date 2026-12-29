@@ -52,7 +52,7 @@ func TestLookUp(t *testing.T) {
 		if body, ok := have[strings.Replace(strings.TrimPrefix(r.URL.Path, "/v2/"), "/blobs/sha256:", "/manifests/", 1)]; ok {
 			fmt.Fprint(w, body)
 		} else if r.URL.Path == "/api/tags" {
-			fmt.Fprint(w, `{"models":[]}`)
+			fmt.Fprint(w, `{"models":[{"name":"mine:latest","size":1000},{"name":"remote:latest","remote_host":"https://ollama.com"}]}`)
 		} else {
 			http.NotFound(w, r)
 		}
@@ -68,6 +68,9 @@ func TestLookUp(t *testing.T) {
 	find := func(text string) string {
 		var names []string
 		for _, m := range handle[ModelList](t, s, "model.list", nil).Models {
+			if m.Name == "mine" || m.Name == "remote" {
+				continue
+			}
 			if m.Installed || !m.Recommended && m.Name != "fake" {
 				t.Errorf("listed %+v, besides the recommended models and the one in use", m)
 			}
@@ -83,7 +86,12 @@ func TestLookUp(t *testing.T) {
 		"https://ollama.com/library/gemma4": "gemma4",
 		"gemma4:latest":                     "gemma4",
 		"kimi-k3.1-pro":                     "kimi-k3.1-pro:cloud",
-		"huge":                              "huge:cloud huge",
+		"huge":                              "huge huge:cloud",
+		"huge:local":                        "huge:local",
+		"gemma4:31b:local":                  "gemma4:31b:local",
+		"mine:local":                        "mine:local",
+		"remote:local":                      "",
+		"kimi-k3.1-pro:local":               "",
 		"alex/draw":                         "",
 		"nothere":                           "",
 		"what is this?":                     "",
@@ -155,6 +163,7 @@ func TestAuto(t *testing.T) {
 		want   bool
 	}{
 		{"glm-5.4:cloud", 0, true},
+		{"cloud/fake", 0, false},
 		{"fake", 128 << 10, true},
 		{"fake", 64 << 10, false},
 		{"fake", 0, false},
@@ -234,6 +243,9 @@ func TestDownload(t *testing.T) {
 		switch {
 		case r.URL.Path == "/":
 		case r.URL.Path == "/api/pull":
+			if req.Model != "big" {
+				t.Errorf("pulling %q, want the installed name big", req.Model)
+			}
 			fmt.Fprintln(w, `{"status":"pulling","digest":"sha256:a","total":100,"completed":40}`)
 			w.(http.Flusher).Flush()
 			pulling <- true
@@ -246,7 +258,7 @@ func TestDownload(t *testing.T) {
 			}
 		case r.URL.Path != "/api/chat" && r.URL.Path != "/api/show":
 			http.NotFound(w, r)
-		case req.Model == "big" && !here.Load():
+		case (req.Model == "big" || req.Model == "big:local") && !here.Load():
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `{"error":"model 'big' not found"}`)
 		case r.URL.Path == "/api/show":
@@ -284,12 +296,12 @@ func TestDownload(t *testing.T) {
 	handle[any](t, s, "chat.stop", id)
 	<-stopped
 
-	// Two chats that need it share one download, which one of them leaving
-	// doesn't stop.
+	// Two chats share one download, even when one explicitly asks for
+	// :local. Stopping the first leaves the other running locally.
 	send("two", "big")
 	<-pulling
 	other := handle[Summary](t, s, "chat.new", nil)
-	handle[any](t, s, "chat.send", map[string]string{"id": other.ID, "text": "also", "model": "big"})
+	handle[any](t, s, "chat.send", map[string]string{"id": other.ID, "text": "also", "model": "big:local"})
 	for !downloading(other.ID) {
 		time.Sleep(time.Millisecond)
 	}
@@ -300,7 +312,7 @@ func TestDownload(t *testing.T) {
 	send("four", "big")
 	waitDone(t, s, c.ID)
 	mu.Lock()
-	if got := strings.Join(asked, ", "); got != "fake: three, big: also, big: four" {
+	if got := strings.Join(asked, ", "); got != "fake: three, big:local: also, big: four" {
 		t.Errorf("the models were asked %q", got)
 	}
 	mu.Unlock()
@@ -565,8 +577,7 @@ func TestProblems(t *testing.T) {
 // tiny is an image of one pixel.
 const tiny = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
 
-// On a computer with little memory, the first model someone gets is in the cloud.
-// With cloud off, it's one that's here, or else the smallest to download.
+// Even on a computer with little memory, only a saved choice starts in the cloud.
 func TestFirstModelWithoutCloud(t *testing.T) {
 	var here string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -581,10 +592,11 @@ func TestFirstModelWithoutCloud(t *testing.T) {
 	s.fits.Store(&catalog.Room{Bytes: 3e9})
 	settings, _ := s.Store.Settings()
 	for _, tt := range []struct{ here, saved, off, want string }{
-		{off: "", want: "kimi-k3.1-pro"},
+		{off: "", want: ""},
+		{off: "", want: "glm-5.4:cloud", saved: "glm-5.4:cloud"},
 		{off: "1", want: "gemma4:e2b"},
 		{off: "1", want: "gemma4:e2b", saved: "glm-5.4:cloud"},
-		{off: "", want: "kimi-k3.1-pro", here: `{"name":"tiny:latest","size":2000000000}`},
+		{off: "", want: "tiny", here: `{"name":"tiny:latest","size":2000000000}`},
 		{off: "1", want: "tiny", here: `{"name":"tiny:latest","size":2000000000}`},
 	} {
 		here = tt.here
@@ -592,12 +604,46 @@ func TestFirstModelWithoutCloud(t *testing.T) {
 		s.Store.SetSettings(settings)
 		t.Setenv("OLLAMA_NO_CLOUD", tt.off)
 		got := s.prefs(t.Context()).Model
-		if catalog.Said(got) != tt.want || catalog.IsCloud(got) != (tt.off == "") {
+		if catalog.Said(got) != catalog.Said(tt.want) || catalog.IsCloud(got) != catalog.IsCloud(tt.want) {
 			t.Errorf("with OLLAMA_NO_CLOUD=%s and %q here, the model = %q, want %q", tt.off, tt.here, got, tt.want)
+		}
+		if got == "" {
+			c := handle[Summary](t, s, "chat.new", nil)
+			if err := s.send(t.Context(), c.ID, "private", nil, "", ""); err == nil {
+				t.Fatal("sent a message before a model was chosen")
+			}
+			continue
 		}
 		list := handle[ModelList](t, s, "model.list", nil).Models
 		if !slices.ContainsFunc(list, func(m catalog.Model) bool { return m.Name == got }) {
 			t.Errorf("with OLLAMA_NO_CLOUD=%s and %q here, %q isn't listed", tt.off, tt.here, got)
+		}
+	}
+}
+
+// A local namespace named cloud is part of the model's name, even for
+// models that also exist in Ollama Cloud.
+func TestLocalCloudNamespace(t *testing.T) {
+	fake := &model{}
+	ts := httptest.NewServer(fake)
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	for _, name := range []string{"cloud/gpt-oss:20b", "gpt-oss:120b:local"} {
+		id := handle[Summary](t, s, "chat.new", nil).ID
+		handle[any](t, s, "chat.send", map[string]any{
+			"id": id, "text": "summarize", "model": name,
+			"files": []upload{{Name: "notes.txt", Data: base64.StdEncoding.EncodeToString([]byte("private notes"))}},
+		})
+		snap := waitDone(t, s, id)
+		var req api.ChatRequest
+		got := fake.last()
+		if err := json.Unmarshal([]byte(got), &req); err != nil {
+			t.Fatal(err)
+		}
+		if !snap.Chat.Local || snap.Chat.Model != name || req.Model != name || !strings.Contains(got, "private notes") {
+			t.Fatalf("displayed %q, sent %s", snap.Chat.Model, got)
 		}
 	}
 }

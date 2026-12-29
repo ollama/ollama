@@ -173,6 +173,35 @@ test("an edit waits for a model named with /model to be found", async () => {
   ]);
 });
 
+test("a typed model name never implicitly picks the cloud", async () => {
+  go["prefs.set"] = ({ prefs }) => ({ prefs });
+  const remote = { name: "huge:cloud", cloud: true };
+  const local = { name: "huge", cloud: false };
+  go["model.find"] = () => [remote, local];
+  assert.equal(await page.pickModel("huge"), true);
+  assert.equal(page.selectedModel(page.get()), "huge");
+  assert.equal(await page.pickModel("huge:cloud"), true);
+  assert.equal(page.selectedModel(page.get()), "huge:cloud");
+  go["model.find"] = () => [{ name: "huge:local", cloud: false }];
+  assert.equal(await page.pickModel("huge:local"), true);
+  assert.equal(page.selectedModel(page.get()), "huge:local");
+
+  go["model.find"] = () => [{ name: "only:cloud", cloud: true }];
+  const requests = [];
+  go["chat.send"] = (args) => requests.push(args);
+  const picking = page.pickModel("only:local");
+  await page.send("private", [photo]);
+  assert.equal(await picking, false);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(page.draftOf("a"), { text: "private", files: [photo] });
+  assert.equal(await page.pickModel("only"), false);
+  assert.equal(await page.pickModel("only:cloud"), true);
+  // A remote alias can have the same name as a registry download.
+  page.keep("models", { models: [{ name: "alias", cloud: true }] });
+  go["model.find"] = () => [{ name: "alias", cloud: false }];
+  assert.equal(await page.pickModel("alias"), false);
+});
+
 test("files still being read when another chat opens go to the first", async () => {
   let read;
   const added = page.addFiles(new Promise((r) => (read = r)));

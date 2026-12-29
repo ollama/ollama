@@ -14,6 +14,8 @@ import { Letters, matched, plain } from "./match";
 import { useGlide } from "./motion";
 import {
   blank,
+  catalogName,
+  cloudTag,
   lookUp,
   pickEffort,
   pickFolder,
@@ -114,7 +116,7 @@ const percent = (p: Pull) =>
 // download mark. The models are kept from the last look, so the menu opens
 // whole, and it looks again each time it opens.
 export function ModelMenu() {
-  const model = useStore(selectedModel);
+  const model = catalogName(useStore(selectedModel));
   const pulls = useStore((s) => s.pulls);
   const [list] = useKept("models");
   const chats = useStore((s) => s.chats);
@@ -159,7 +161,7 @@ export function ModelMenu() {
   const offered = all.filter((m) => !out || !m.cloud || m.name === model);
   const last: string[] = [];
   const use = (name = "") => {
-    name = name.replace(/:latest$/, "");
+    name = catalogName(name).replace(/:latest$/, "");
     if (!last.includes(name) && offered.some((m) => m.name === name)) {
       last.push(name);
     }
@@ -359,9 +361,10 @@ function MoreModels({
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const pointer = useRef("");
-  const [at, setAt] = useState(-1);
+  const [highlighted, setHighlighted] = useState<string>();
   const find = (q: string) =>
     models.flatMap((m) => {
+      if (m.cloud && /:local$/i.test(q.trim())) return [];
       // By its whole name too, which says it's in the cloud.
       for (const name of [m.label || m.name, m.name]) {
         const letters = matched(name, q);
@@ -393,6 +396,24 @@ function MoreModels({
       size: gigabytes(m.size),
     })),
   ];
+  // Lookup can add rows after the person types. Pick a local row by
+  // default, and keep a deliberate selection by name as the list changes.
+  const typed = plain(q);
+  const names = found.map(({ m, name }) =>
+    m.cloud === cloudTag(q) ? plain(name) : "",
+  );
+  const exact = names.indexOf(typed);
+  const starts = names.findIndex((n) => n.startsWith(typed));
+  const at =
+    highlighted !== undefined
+      ? found.findIndex(({ m }) => m.name === highlighted)
+      : !typed
+        ? -1
+        : exact >= 0
+          ? exact
+          : starts >= 0
+            ? starts
+            : names.findIndex(Boolean);
   useGlide(list);
   // The cursor goes back to where it was as the menu closes.
   useLayoutEffect(() => {
@@ -417,17 +438,13 @@ function MoreModels({
             box.style.width ||= box.offsetWidth + 2 + "px";
             box.style.height ||= box.offsetHeight + "px";
             onQuery(q);
-            const typed = plain(q);
-            const names = find(q).map((f) => plain(f.name));
-            const same = names.indexOf(typed);
-            const starts = names.findIndex((n) => n.startsWith(typed));
-            setAt(typed ? Math.max(0, same < 0 ? starts : same) : -1);
+            setHighlighted(undefined);
           }}
           onKeyDown={(e) => {
             if (e.key === "Escape" && query) {
               e.stopPropagation();
               onQuery("");
-              setAt(-1);
+              setHighlighted(undefined);
             }
             if (e.key === "Enter") {
               // The message box has the cursor next, and isn't to have this.
@@ -438,7 +455,8 @@ function MoreModels({
             if (!by) return;
             e.preventDefault();
             if (!found.length) return;
-            setAt(Math.min(Math.max(at + by, 0), found.length - 1));
+            const next = Math.min(Math.max(at + by, 0), found.length - 1);
+            setHighlighted(found[next].m.name);
           }}
           placeholder="Search"
           aria-label="Search models"
@@ -457,9 +475,9 @@ function MoreModels({
           if (spot === pointer.current) return;
           pointer.current = spot;
           const to = (e.target as Element).closest("[data-row]");
-          setAt([...list.current!.children].indexOf(to!));
+          setHighlighted(to?.getAttribute("data-row") ?? undefined);
         }}
-        onMouseLeave={() => query || setAt(-1)}
+        onMouseLeave={() => query || setHighlighted(undefined)}
       >
         {found.map(({ m, name, letters, size }, i) => (
           <div key={m.name} data-row={m.name}>

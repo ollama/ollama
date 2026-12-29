@@ -16,7 +16,6 @@ import (
 	"github.com/ollama/ollama/app/catalog"
 	"github.com/ollama/ollama/app/store"
 	"github.com/ollama/ollama/envconfig"
-	"github.com/ollama/ollama/internal/modelref"
 )
 
 // Prefs are what new messages run with: the model and how hard it thinks,
@@ -41,15 +40,14 @@ type Prefs struct {
 // reviews its own, which takes a context length of
 // agent.LocalReviewerMinContext. Without that, Auto asks as Ask does.
 func (s *Server) auto(ctx context.Context, model string) bool {
-	name := agent.ModelID(model)
-	if catalog.IsCloud(model) || modelref.HasExplicitCloudSource(name) {
+	if catalog.IsCloud(model) {
 		return true
 	}
-	show, err := s.Client.Show(ctx, &api.ShowRequest{Model: name})
+	show, err := s.Client.Show(ctx, &api.ShowRequest{Model: model})
 	if err != nil {
 		return false
 	}
-	window, allocated := s.chats.window(ctx, show, name, false)
+	window, allocated := s.chats.window(ctx, show, model, false)
 	if allocated == 0 {
 		// It isn't loaded, so this is what it will be loaded with.
 		o, err := s.ollama(ctx)
@@ -65,19 +63,21 @@ func (s *Server) auto(ctx context.Context, model string) bool {
 // model saved, it suggests one this computer runs well.
 func (s *Server) prefs(ctx context.Context) Prefs {
 	p := s.saved()
-	if p.Model == "" {
-		p.Model = "gemma4:12b"
-		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		if c, err := s.catalog(ctx); err == nil {
-			if m, ok := c.Suggested(); ok {
-				p.Model = m.Name
-			}
-		}
+	if p.Model != "" && !s.cloudOff(p.Model) {
+		return p
 	}
-	// With cloud off, chats use a model here until it's back on.
-	if s.cloudOff(p.Model) {
-		p.Model = cmp.Or(s.here(ctx), p.Model)
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	c, err := s.catalog(ctx)
+	if err != nil {
+		p.Model = cmp.Or(p.Model, "gemma4:12b")
+		return p
+	}
+	// A cloud model needs an explicit choice, even when nothing fits.
+	if m, ok := c.Suggested(); p.Model == "" && ok && !m.Cloud {
+		p.Model = m.Name
+	} else {
+		p.Model = here(c)
 	}
 	return p
 }
@@ -94,18 +94,10 @@ func (s *Server) cloudOff(model string) bool {
 // here is a model on this computer to use instead of one in the cloud: a
 // recommended one that's here, or else any that's here, or else the first
 // recommended one to download.
-func (s *Server) here(ctx context.Context) string {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	c, err := s.catalog(ctx)
-	if err != nil {
-		return ""
-	}
-	for _, list := range [][]catalog.Model{c.Recommended, c.All()} {
-		for _, m := range list {
-			if !m.Cloud && m.Installed {
-				return m.Name
-			}
+func here(c catalog.Catalog) string {
+	for _, m := range c.All() {
+		if !m.Cloud && m.Installed {
+			return m.Name
 		}
 	}
 	for _, m := range c.Recommended {

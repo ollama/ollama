@@ -94,7 +94,7 @@ func (s *Server) models(ctx context.Context) (ModelList, error) {
 	}
 	// The model in use is listed even if it isn't here, and so are those
 	// downloading.
-	use := []string{s.saved().Model}
+	use := []string{strings.TrimSuffix(s.saved().Model, ":local")}
 	s.mu.Lock()
 	sizes := map[string]int64{}
 	for name, p := range s.pulls {
@@ -158,9 +158,8 @@ func (s *Server) has(ctx context.Context, name string) bool {
 // ollama.com.
 var copied = regexp.MustCompile(`^(ollama (run|pull) )?(https://)?(ollama\.com/)?`)
 
-// lookUp looks on ollama.com for a model by its whole name: the one to
-// download, and the same one in Ollama Cloud. The first is the one that was
-// typed, unless it's too big for this computer.
+// lookUp lists the local model first unless the person asked for the cloud.
+// A :local request never falls back to the cloud, even when the model is big.
 func (s *Server) lookUp(ctx context.Context, text string) ([]catalog.Model, error) {
 	found := []catalog.Model{}
 	ref, err := modelref.ParseRef(copied.ReplaceAllString(strings.TrimSpace(text), ""))
@@ -175,6 +174,26 @@ func (s *Server) lookUp(ctx context.Context, text string) ([]catalog.Model, erro
 	defer cancel()
 
 	name := catalog.Short(n.DisplayShortest())
+	if ref.Source == modelref.ModelSourceLocal {
+		// A local name needn't exist in the registry. Keep :local so the
+		// server won't follow a remote alias even if it changes later.
+		local := catalog.Model{Name: name + ":local", Label: name}
+		if c, err := s.catalog(ctx); err == nil {
+			if m, ok := c.Find(name); ok && m.Installed {
+				if m.Cloud {
+					return found, nil
+				}
+				local.Installed, local.Size = true, m.Size
+				return []catalog.Model{local}, nil
+			}
+		}
+		size, err := download(ctx, n)
+		if err != nil || size == 0 {
+			return found, err
+		}
+		local.Size = size
+		return []catalog.Model{local}, nil
+	}
 	cloud := make(chan bool, 1)
 	cloudName, _, _ := modelref.NormalizePullName(name + ":cloud")
 	go func() {
@@ -198,7 +217,7 @@ func (s *Server) lookUp(ctx context.Context, text string) ([]catalog.Model, erro
 	}
 	if size > 0 {
 		m := catalog.Model{Name: name, Label: name, Size: size}
-		if ref.Source == modelref.ModelSourceCloud || !catalog.Fits(size, s.room(ctx).Bytes) {
+		if ref.Source == modelref.ModelSourceCloud {
 			found = append(found, m)
 		} else {
 			found = slices.Insert(found, 0, m)

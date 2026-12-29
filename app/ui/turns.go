@@ -167,11 +167,9 @@ var (
 	errGone           = errors.New("that message is gone")
 )
 
-// create starts a chat with no messages yet.
+// create starts a chat with no messages yet. It can wait for a model to
+// be picked before its first message.
 func (cs *chats) create(p Prefs, incognito bool) (Summary, error) {
-	if strings.TrimSpace(p.Model) == "" {
-		return Summary{}, errors.New("choose a model")
-	}
 	now := time.Now()
 	v := &view{
 		info:      chat{ID: uuid.NewString(), Folder: ownFolder(), Model: p.Model, Effort: p.Effort, Created: now, Updated: now},
@@ -960,19 +958,22 @@ func (cs *chats) work(ctx context.Context, v *view, t *turn, s *agent.Session, o
 // session loads a chat's model, which tells how much it can see, and sets the
 // agent up for it. One that isn't here downloads first.
 func (cs *chats) session(ctx context.Context, c chat, k keeper) (*agent.Session, agent.RunOptions, error) {
-	name := agent.ModelID(c.Model)
-	if catalog.IsCloud(c.Model) && cs.signedOut() {
-		// Nothing's sent until they've signed in.
+	// Use the API name from the picker. The agent's cloud/ shorthand
+	// would redirect a local model in a namespace literally named cloud.
+	cloud := catalog.IsCloud(c.Model)
+	if cloud && cs.signedOut() {
 		return nil, agent.RunOptions{}, errors.New("unauthorized")
 	}
-	if !catalog.IsCloud(c.Model) && !modelref.HasExplicitCloudSource(name) {
+	if !cloud {
 		load := func() error {
-			return cs.client.Chat(ctx, &api.ChatRequest{Model: name}, func(api.ChatResponse) error { return nil })
+			return cs.client.Chat(ctx, &api.ChatRequest{Model: c.Model}, func(api.ChatResponse) error { return nil })
 		}
 		err := load()
 		if notHere(err) {
 			k.downloading(true, "")
-			if err = cs.fetch(ctx, c.Model); err == nil {
+			// A pull uses the installed name. Retry the original request
+			// with its source constraint intact.
+			if err = cs.fetch(ctx, strings.TrimSuffix(c.Model, ":local")); err == nil {
 				k.downloading(false, "Loading "+modelName(c.Model))
 				err = load()
 			}
@@ -1009,14 +1010,17 @@ func (k keeper) downloading(on bool, note string) {
 // it can see, and the model Auto review asks. Files, commands and skills
 // come only in agent mode, and web search only when it's on.
 func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, agent.RunOptions, error) {
-	name := agent.ModelID(c.Model)
-	cloud := catalog.IsCloud(c.Model) || modelref.HasExplicitCloudSource(name)
+	name := c.Model
+	cloud := catalog.IsCloud(name)
 	show, err := cs.client.Show(ctx, &api.ShowRequest{Model: name})
 	if err != nil {
 		return nil, agent.RunOptions{}, err
 	}
 	window, allocated := cs.window(ctx, show, name, cloud)
 	reviewer := agent.DefaultReviewer(name, cloud, allocated)
+	if reviewer != "" && modelref.HasExplicitLocalSource(name) {
+		reviewer = name
+	}
 	online := cs.web != nil && cs.web()
 	if modelref.HasExplicitCloudSource(reviewer) && (!online || cs.signedOut()) {
 		reviewer = ""

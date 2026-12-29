@@ -398,13 +398,12 @@ export const drag = {
 
 const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-// isCloud says whether a model runs in Ollama Cloud, by its name.
-export const isCloud = (name = "") => /(:cloud|-cloud)$/.test(name);
+export { isCloud } from "./store";
 
 // modelName is a model as Ollama names it, but for its cloud and latest tags:
 // "glm-5.4:cloud" is "glm-5.4", as catalog.Label has it in Go.
 export const modelName = (name = "") =>
-  labelOf(name) ?? name.replace(/(:cloud|-cloud|:latest)$/, "");
+  labelOf(name) ?? name.replace(/(:cloud|-cloud|:local|:latest)$/i, "");
 
 export function effortName(e = ""): string {
   return e === "xhigh" ? "Extra high" : capital(e);

@@ -146,6 +146,10 @@ func Build(installed []api.ListModelResponse, recommended []api.ModelRecommendat
 			m.Name, m.Cloud, m.Installed, m.Size = Label(name), false, true, h.Size
 		case m.Cloud:
 			m.Installed = here
+		case here:
+			// A remote alias already owns this local name. List it
+			// with the other installed models, never as a local download.
+			continue
 		case !Fits(m.Size, room.Bytes):
 			// Too big here: its cloud version, if it has one.
 			cloudName, ok := cloud[name]

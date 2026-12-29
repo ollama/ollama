@@ -9,7 +9,6 @@ import (
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
-	"github.com/ollama/ollama/internal/modelref"
 )
 
 // Usage is how full a model's window is with a chat, and with what. What isn't
@@ -53,10 +52,9 @@ func (cs *chats) usage(ctx context.Context, id, model string, length int) Usage 
 	}
 	cs.mu.Unlock()
 
-	name := agent.ModelID(model)
-	cloud := catalog.IsCloud(model) || modelref.HasExplicitCloudSource(name)
-	if show, err := cs.client.Show(ctx, &api.ShowRequest{Model: name}); err == nil {
-		window, allocated := cs.window(ctx, show, name, cloud)
+	cloud := catalog.IsCloud(model)
+	if show, err := cs.client.Show(ctx, &api.ShowRequest{Model: model}); err == nil {
+		window, allocated := cs.window(ctx, show, model, cloud)
 		switch {
 		case cloud, allocated > 0:
 			u.Window = window

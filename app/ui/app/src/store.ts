@@ -465,8 +465,7 @@ export function selection(s: State) {
   const chat = s.open?.chat;
   if (!chat) return s.app?.prefs;
   const pick = s.picks[chat.id] ?? chat;
-  if (s.app?.cloudOff && /(:cloud|-cloud)$/.test(pick.model ?? ""))
-    return s.app.prefs;
+  if (s.app?.cloudOff && isCloud(pick.model)) return s.app.prefs;
   return pick;
 }
 
@@ -1034,6 +1033,32 @@ export function update(model: string) {
   pull(model);
 }
 
+// Only a source tag asks for cloud by name. A namespace like cloud/
+// can be a perfectly ordinary local model.
+export const cloudTag = (name = "") => /:([^/:]+-)?cloud$/i.test(name.trim());
+
+// :local constrains a request, but isn't part of the installed name.
+export const catalogName = (name = "") => name.replace(/:local$/i, "");
+
+export const isCloud = (name = "") =>
+  cloudTag(name) || !!kept.models?.models.find((m) => m.name === name)?.cloud;
+
+// A typed command has no menu row to show which source would be used.
+// Match the source it requested even if the registry returns only one.
+async function namedModel(text: string) {
+  const cloud = cloudTag(text);
+  const found = await lookUp(text);
+  const choice = found.find((m) =>
+    cloud ? m.cloud : !m.cloud && !isCloud(m.name),
+  );
+  if (choice) return choice;
+  if (!cloud && found.length)
+    throw new Error(
+      "No local model found. Choose a cloud model explicitly to use it.",
+    );
+  throw new Error(`No model called ${text}`);
+}
+
 // pickModel uses a model picked in the model menu. One that isn't here
 // downloads once there's a message for it. One found on ollama.com is listed
 // from then on, which for one in the cloud takes a download now, of next to
@@ -1042,12 +1067,12 @@ export function pickModel(model: Model | string) {
   // /model can name a model we still have to look up. Count that time
   // as part of the pick, before the person can send another message.
   return savePrefs(async () => {
-    const m = typeof model === "string" ? (await lookUp(model))[0] : model;
-    if (!m) throw new Error(`No model called ${model}`);
+    const m = typeof model === "string" ? await namedModel(model) : model;
     const list = kept.models;
-    const known = list?.models.find((k) => k.name === m.name);
+    const name = catalogName(m.name);
+    const known = list?.models.find((k) => k.name === name);
     if (list && !known)
-      keep("models", { ...list, models: [...list.models, m] });
+      keep("models", { ...list, models: [...list.models, { ...m, name }] });
     if (!known && m.cloud) pull(m.name);
     return { model: m.name, effort: "" };
   }, state.open?.chat.id);
@@ -1173,7 +1198,7 @@ export function answer(allow: boolean, always = false) {
 // or one here with enough context to review its own calls.
 export const autoWorks = (s: State) => {
   const model = selectedModel(s);
-  return /(:cloud|-cloud)$/.test(model) || (!!model && s.autoHere === model);
+  return isCloud(model) || (!!model && s.autoHere === model);
 };
 
 // foundAuto notes whether Auto works with a model on this computer.

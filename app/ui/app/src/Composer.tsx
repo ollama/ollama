@@ -16,6 +16,7 @@ import { Greeting, Hello, IncognitoNote } from "./Start";
 import {
   addFiles,
   agentMode,
+  catalogName,
   changeLast,
   discard,
   draft,
@@ -416,7 +417,7 @@ const looked = new Map<string, { at: number; newer: Promise<boolean> }>();
 // It waits for a reply to finish. In a new chat it's said in place of the
 // greeting, or.
 function Newer({ or }: { or?: ReactNode }) {
-  const model = useStore(selectedModel);
+  const model = catalogName(useStore(selectedModel));
   const [newer, setNewer] = useState(false);
 
   useEffect(() => {

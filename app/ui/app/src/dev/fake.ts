@@ -693,16 +693,24 @@ export function fake(emit: (e: Event) => void) {
     },
     "model.find": async (a) => {
       await new Promise((r) => setTimeout(r, 300));
+      const text = a.text.trim();
+      const local = /:local$/i.test(text);
       const [, name = "", tag = ""] =
         /^(gemma4|qwen3\.5|qwen4|glm-5\.3)(?::([\w.-]+?))?(?:[:-]cloud)?$/.exec(
-          a.text.trim(),
+          text.replace(/:local$/i, ""),
         ) ?? [];
       if (!name) return [];
       const base = name + (tag && tag !== "cloud" ? `:${tag}` : "");
       const size = tag.startsWith("9b") ? 6.6e9 : 20.4e9;
       const here = { name: base, label: base, cloud: false, size };
-      const cloud = { name: `${base}-cloud`, label: base, cloud: true };
-      return a.text.includes("cloud") ? [cloud, here] : [here, cloud];
+      if (local) return [{ ...here, name: base + ":local" }];
+      if (!settings.cloud) return [here];
+      const cloud = {
+        name: base + (base.includes(":") ? "-cloud" : ":cloud"),
+        label: base,
+        cloud: true,
+      };
+      return text.includes("cloud") ? [cloud, here] : [here, cloud];
     },
     "model.efforts": () => ({
       levels: ["off", "low", "medium", "high"],
