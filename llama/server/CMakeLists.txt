@@ -20,6 +20,9 @@ endif()
 if(APPLE)
     set(CMAKE_INSTALL_RPATH "@loader_path")
     set(CMAKE_BUILD_RPATH "@loader_path")
+    # Drop local symbols and unused code before signing. Keep the exports
+    # needed by the dynamically loaded Intel CPU backends.
+    add_link_options("$<$<CONFIG:Release>:LINKER:-x,-dead_strip>")
 elseif(NOT WIN32)
     set(CMAKE_INSTALL_RPATH "$ORIGIN")
     set(CMAKE_BUILD_RPATH "$ORIGIN")
