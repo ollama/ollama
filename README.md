@@ -270,6 +270,7 @@ console.log(response.message.content);
 - [Stakpak](https://github.com/stakpak/agent) - Open source DevOps agent
 - [Hexabot](https://github.com/hexastack/hexabot) - Conversational AI builder
 - [Neuro SAN](https://github.com/cognizant-ai-lab/neuro-san-studio) - Multi-agent orchestration ([docs](https://github.com/cognizant-ai-lab/neuro-san-studio/blob/main/docs/user_guide.md#ollama))
+- [Acronous LLM](https://github.com/hriteshkumarpatro-design/Acronous-LLM) - Self-hosted, benchmark-driven open-source LLM runtime with auto-upgrading Ollama models, RAG, MCP and Indic support ([Ollama profile](https://ollama.com/hriteshkumarpatro/acronous))
 
 ### RAG & Knowledge Bases
 
