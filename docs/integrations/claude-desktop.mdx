@@ -3,40 +3,43 @@ title: Claude Desktop
 description: Use Ollama models in Claude on macOS.
 ---
 
-
 ## Prerequisites
 
-- [Ollama](https://ollama.com/download/). Windows support coming soon.
-- To use a local model, [download it](/quickstart#run-a-model-locally) before setup.
-- To use a cloud model, sign in to Ollama and enable cloud models. Some models require a [paid plan](https://ollama.com/pricing).
+Install [Ollama](https://ollama.com/download) and [Claude Desktop](https://claude.com/download) on the same Mac.
 
-If Claude is not installed, Ollama offers to download it during setup.
+To use a cloud model, sign in to Ollama and enable cloud models. Some models require a [paid plan](https://ollama.com/pricing).
 
 ## Set up Claude
 
-1. Open Ollama and select **Apps**.
-2. Connect **Claude**.
-3. Follow the setup prompts to install Claude if needed and restart it when prompted.
+To start with Ollama's recommended cloud models, run this command in a terminal.
+
+```shell
+ollama launch claude-desktop
+```
+
+If Claude is already open, Ollama asks to restart it. Keep Ollama running while you use Claude.
 
 ## Switch models
 
-Open Ollama **Settings → Apps**. Choose your models, then select **Restart Claude**. You can use the same model for more than one option.
+To start with a specific local or cloud model, replace `<model>` with its name. You can also use this command the first time you connect Claude.
+
+```shell
+ollama launch claude-desktop --model <model>
+```
 
 ## Supported features
 
 - **Subagents** - Split larger tasks across agents
 - **Web search** - Supported by default through [Ollama's web search](/capabilities/web-search)
-- **Cowork** - Complete difficult tasks with Claude Cowork 
+- **Cowork** - Complete difficult tasks with Claude Cowork
 - **Auto mode** - Let the agent decide when to ask before making changes
 
 ## Disconnect Claude
 
-Open Ollama **Apps** and disconnect Claude. Ollama restores Claude's previous settings. Restart Claude when prompted.
-
-You can also restore Claude from the terminal:
+Claude keeps the Ollama profile when you quit Ollama. To switch back to your usual Claude profile, run the following command.
 
 ```shell
 ollama launch claude-desktop --restore
 ```
 
-Quitting Ollama while Claude is connected also restores Claude's usual configuration.
+If Claude is open, Ollama asks to restart it.

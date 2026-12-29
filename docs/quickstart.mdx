@@ -12,16 +12,43 @@ Use Ollama in [desktop apps](#connect-a-desktop-app) and [coding agents](#use-a-
 ollama
 ```
 
-Follow the setup prompts. Sign in to use cloud models, or choose a local model.
+Follow the setup prompts. Sign in to use cloud models, or choose a local model. In the app, a local model downloads when you send your first message.
 
 ## Connect a desktop app
 
-On macOS, open Ollama and select **Apps**. Connect **Claude** or **ChatGPT (Desktop)**. Follow the prompts to install or restart the app.
+<Tabs>
+  <Tab title="ChatGPT Desktop">
 
-Choose your Ollama models in **Settings → Apps**.
+On macOS or Windows, add your Ollama models to ChatGPT.
 
-- [Claude Desktop](/integrations/claude-desktop) — use Ollama models in Claude.
-- [ChatGPT Desktop](/integrations/chatgpt) — use Ollama models in Codex mode. Regular Chat and voice use your usual ChatGPT connection.
+```shell
+ollama launch chatgpt
+```
+
+Use them in Codex mode. Regular Chat and voice use your usual ChatGPT connection. See [ChatGPT Desktop](/integrations/chatgpt) for details.
+
+  </Tab>
+  <Tab title="Claude Desktop">
+
+On macOS, start Claude Desktop with Ollama's recommended cloud models.
+
+```shell
+ollama launch claude-desktop
+```
+
+To use a local model, add `--model` followed by the model name. See [Claude Desktop](/integrations/claude-desktop) for details.
+
+  </Tab>
+  <Tab title="Hermes Desktop">
+
+Launch [Hermes Desktop](/integrations/hermes-desktop) to chat with Hermes Agent.
+
+```shell
+ollama launch hermes-desktop
+```
+
+  </Tab>
+</Tabs>
 
 ## Use a coding agent
 
@@ -65,7 +92,7 @@ Choose a model when prompted, then try:
 Explain how this repository is organized.
 ```
 
-For more tools, see [Integrations](/integrations). To connect an agent directly with an API key, see [Claude Code](/integrations/claude-code#connect-directly-to-ollama-cloud).
+For more tools, see [Integrations](/integrations). To connect an agent directly with an API key, see [Claude Code](/integrations/claude-code#connect-directly-to-ollama%E2%80%99s-cloud).
 
 ## Build an application
 
