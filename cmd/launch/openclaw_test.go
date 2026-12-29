@@ -5,14 +5,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/internal/fileutil"
 	"github.com/ollama/ollama/types/model"
 )
@@ -2746,5 +2751,222 @@ func TestClearSessionModelOverride(t *testing.T) {
 	t.Run("no-op when sessions file missing", func(t *testing.T) {
 		os.RemoveAll(sessionsDir)
 		clearSessionModelOverride("new-model") // should not panic or error
+	})
+}
+
+func TestOpenclawResolveCapabilitiesFallback(t *testing.T) {
+	readModelEntry := func(t *testing.T, configPath, id string) map[string]any {
+		t.Helper()
+		data, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatalf("read openclaw config: %v", err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			t.Fatalf("unmarshal openclaw config: %v", err)
+		}
+		models := cfg["models"].(map[string]any)["providers"].(map[string]any)["ollama"].(map[string]any)["models"].([]any)
+		for _, raw := range models {
+			entry, ok := raw.(map[string]any)
+			if ok && entry["id"] == id {
+				return entry
+			}
+		}
+		t.Fatalf("model %q not found in %s", id, string(data))
+		return nil
+	}
+
+	t.Run("falls back to /api/show when /api/tags omits capabilities", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setTestHome(t, tmpDir)
+		configPath := filepath.Join(tmpDir, ".openclaw", "openclaw.json")
+
+		var showCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/experimental/model-recommendations":
+				fmt.Fprint(w, `{"recommendations":[]}`)
+			case "/api/tags":
+				fmt.Fprint(w, `{"models":[{"name":"llava:7b"},{"name":"llama3.2:latest"}]}`)
+			case "/api/show":
+				showCalls.Add(1)
+				var req api.ShowRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("decode show request: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch req.Model {
+				case "llava:7b":
+					fmt.Fprint(w, `{"capabilities":["completion","vision","tools","thinking"],"model_info":{"llama.context_length":4096}}`)
+				case "llama3.2:latest":
+					fmt.Fprint(w, `{"capabilities":["completion"]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("OLLAMA_HOST", srv.URL)
+
+		client, err := newLauncherClient(defaultLaunchPolicy(false, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resolved := client.resolveRunModels(t.Context(), "openclaw", []string{"llava:7b", "llama3.2:latest"})
+		if err := (&Openclaw{}).Edit(resolved); err != nil {
+			t.Fatalf("Edit() error = %v", err)
+		}
+
+		if got := showCalls.Load(); got != 2 {
+			t.Fatalf("/api/show calls = %d, want 2", got)
+		}
+
+		visionEntry := readModelEntry(t, configPath, "llava:7b")
+		if !slices.Equal(visionEntry["input"].([]any), []any{"text", "image"}) {
+			t.Errorf("llava:7b input = %v, want [text image]", visionEntry["input"])
+		}
+		if visionEntry["reasoning"] != true {
+			t.Errorf("llava:7b reasoning = %v, want true", visionEntry["reasoning"])
+		}
+		if visionEntry["contextWindow"] != float64(4096) {
+			t.Errorf("llava:7b contextWindow = %v, want 4096", visionEntry["contextWindow"])
+		}
+
+		textEntry := readModelEntry(t, configPath, "llama3.2:latest")
+		if !slices.Equal(textEntry["input"].([]any), []any{"text"}) {
+			t.Errorf("llama3.2:latest input = %v, want [text]", textEntry["input"])
+		}
+		if _, ok := textEntry["reasoning"]; ok {
+			t.Errorf("llama3.2:latest reasoning = %v, want omitted", textEntry["reasoning"])
+		}
+	})
+
+	t.Run("skips /api/show when /api/tags already provides capabilities", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setTestHome(t, tmpDir)
+		configPath := filepath.Join(tmpDir, ".openclaw", "openclaw.json")
+
+		var showCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/experimental/model-recommendations":
+				fmt.Fprint(w, `{"recommendations":[]}`)
+			case "/api/tags":
+				fmt.Fprint(w, `{"models":[{"name":"llava:7b","capabilities":["completion","vision"]},{"name":"llama3.2:latest","capabilities":["completion"]}]}`)
+			case "/api/show":
+				showCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("OLLAMA_HOST", srv.URL)
+
+		client, err := newLauncherClient(defaultLaunchPolicy(false, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resolved := client.resolveRunModels(t.Context(), "openclaw", []string{"llava:7b", "llama3.2:latest"})
+		if err := (&Openclaw{}).Edit(resolved); err != nil {
+			t.Fatalf("Edit() error = %v", err)
+		}
+
+		if got := showCalls.Load(); got != 0 {
+			t.Fatalf("/api/show calls = %d, want 0 when /api/tags provides capabilities", got)
+		}
+
+		visionEntry := readModelEntry(t, configPath, "llava:7b")
+		if !slices.Equal(visionEntry["input"].([]any), []any{"text", "image"}) {
+			t.Errorf("llava:7b input = %v, want [text image]", visionEntry["input"])
+		}
+		textEntry := readModelEntry(t, configPath, "llama3.2:latest")
+		if !slices.Equal(textEntry["input"].([]any), []any{"text"}) {
+			t.Errorf("llama3.2:latest input = %v, want [text]", textEntry["input"])
+		}
+	})
+
+	t.Run("updates existing text-only entry when /api/show reports vision", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setTestHome(t, tmpDir)
+		configDir := filepath.Join(tmpDir, ".openclaw")
+		configPath := filepath.Join(configDir, "openclaw.json")
+		if err := os.MkdirAll(configDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(configPath, []byte(`{"models":{"providers":{"ollama":{"models":[{"id":"llava:7b","name":"llava:7b","input":["text"]}]}}}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/experimental/model-recommendations":
+				fmt.Fprint(w, `{"recommendations":[]}`)
+			case "/api/tags":
+				fmt.Fprint(w, `{"models":[{"name":"llava:7b"}]}`)
+			case "/api/show":
+				fmt.Fprint(w, `{"capabilities":["completion","vision"]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("OLLAMA_HOST", srv.URL)
+
+		client, err := newLauncherClient(defaultLaunchPolicy(false, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resolved := client.resolveRunModels(t.Context(), "openclaw", []string{"llava:7b"})
+		if err := (&Openclaw{}).Edit(resolved); err != nil {
+			t.Fatalf("Edit() error = %v", err)
+		}
+
+		entry := readModelEntry(t, configPath, "llava:7b")
+		if !slices.Equal(entry["input"].([]any), []any{"text", "image"}) {
+			t.Errorf("llava:7b input = %v, want [text image]", entry["input"])
+		}
+	})
+
+	t.Run("falls back to text-only when /api/show fails", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		setTestHome(t, tmpDir)
+		configPath := filepath.Join(tmpDir, ".openclaw", "openclaw.json")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/experimental/model-recommendations":
+				fmt.Fprint(w, `{"recommendations":[]}`)
+			case "/api/tags":
+				fmt.Fprint(w, `{"models":[{"name":"llava:7b"}]}`)
+			case "/api/show":
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("OLLAMA_HOST", srv.URL)
+
+		client, err := newLauncherClient(defaultLaunchPolicy(false, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		resolved := client.resolveRunModels(t.Context(), "openclaw", []string{"llava:7b"})
+		if err := (&Openclaw{}).Edit(resolved); err != nil {
+			t.Fatalf("Edit() error = %v", err)
+		}
+
+		entry := readModelEntry(t, configPath, "llava:7b")
+		if !slices.Equal(entry["input"].([]any), []any{"text"}) {
+			t.Errorf("llava:7b input = %v, want [text]", entry["input"])
+		}
 	})
 }
