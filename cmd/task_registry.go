@@ -139,7 +139,7 @@ func reviewerStatus(mode, effective agent.ApprovalMode, reviewer string, usage b
 	}
 	if usage {
 		if effective == agent.ApprovalModeReview {
-			text += "\nAsk allows ordinary project edits and asks before shell commands."
+			text += "\nAsk allows ordinary edits in the working directory and asks before shell commands."
 		}
 		text += "\n" + reviewerUsage
 	}

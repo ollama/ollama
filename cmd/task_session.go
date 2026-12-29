@@ -34,7 +34,7 @@ func addTaskFlags(cmd *cobra.Command) {
 	flags := cmd.Flags()
 	flags.BoolP(experimentalChatFlag, "x", false, "Use experimental chat (see ollama run -x --help)")
 	flags.String("review-model", "", "Choose an Ollama model for Auto review (MODEL or MODEL:cloud)")
-	flags.String("permission-mode", "", "Select the agent's approval mode: ask (allow ordinary project edits, ask before shell commands), auto, or full (allow every action)")
+	flags.String("permission-mode", "", "Select the agent's approval mode: ask (allow ordinary edits in the working directory, ask before shell commands), auto, or full (allow every action)")
 	flags.Bool("auto", false, "Enable tools with auto review (default in interactive chat)")
 	flags.Bool("x-auto-verify", false, "Experimentally verify work after five or more tool calls")
 	flags.Bool("yolo", false, "Enable tools and run them without approval")
@@ -198,7 +198,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	t.autoVerify, _ = cmd.Flags().GetBool("x-auto-verify")
 	if t.homePending && agent.SupportsTasks(info.Capabilities) && opts.Format == "" {
 		if !terminal {
-			return fmt.Errorf("you're in %s; run from a project folder to use tools", homePlace(dir))
+			return fmt.Errorf("you're in %s. Run from a folder that doesn't contain your home directory to use tools", homePlace(dir))
 		}
 		if _, err := t.trustFolder(ctx, chatui.TerminalTrustPrompter{}); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, errUntrusted) {
@@ -625,7 +625,7 @@ func taskPrivacy(cloud, tools, review, web bool) string {
 	if cloud {
 		lines = append(lines, "Cloud chat sends the conversation, attachments and tool results to Ollama Cloud.")
 		if tools {
-			lines = append(lines, "The system prompt can include project instructions and skill descriptions.")
+			lines = append(lines, "The system prompt can include instructions from AGENTS.md and skill descriptions.")
 		}
 	}
 	if tools && review {
