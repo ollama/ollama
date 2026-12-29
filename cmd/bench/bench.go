@@ -1066,6 +1066,9 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 				metrics.HasCachedTokens = true
 			}
 			if d := chunk.Usage.CompletionTokensDetails; d != nil && d.ReasoningTokens != nil {
+				if *d.ReasoningTokens < 0 {
+					return nil, errors.New("invalid reasoning token usage")
+				}
 				metrics.ReasoningTokens = *d.ReasoningTokens
 				metrics.ReasoningFromUsage = true
 			}

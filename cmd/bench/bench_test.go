@@ -1856,6 +1856,7 @@ func TestOpenAIGenerateStreamValidation(t *testing.T) {
 		{"missing count", "data: {\"usage\":{\"prompt_tokens\":12}}\n\ndata: [DONE]\n", "usage", 0},
 		{"unfinished", "data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n", "incomplete", 0},
 		{"negative count", "data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":-1}}\n\ndata: [DONE]\n", "usage", 0},
+		{"negative reasoning count", "data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5,\"completion_tokens_details\":{\"reasoning_tokens\":-1}}}\n\ndata: [DONE]\n", "usage", 0},
 		{"zero count", "data: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":0}}\n\ndata: [DONE]\n", "", 0},
 		{"large frame", "data: {\"choices\":[{\"delta\":{\"content\":\"" + strings.Repeat("x", 70<<10) + "\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\ndata: [DONE]\n", "", 5},
 	} {
@@ -2042,6 +2043,14 @@ func TestOpenAIGenerate_ReasoningTokens(t *testing.T) {
 				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":7}}}\n\n" +
 				"data: [DONE]\n",
 			7, true,
+		},
+		{
+			"explicit zero wins over chunk count",
+			"data: {\"choices\":[{\"delta\":{\"reasoning\":\"a\"}}]}\n\n" +
+				"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"b\"}}]}\n\n" +
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":0}}}\n\n" +
+				"data: [DONE]\n",
+			0, true,
 		},
 		{
 			"chunks are approximate without usage details",
