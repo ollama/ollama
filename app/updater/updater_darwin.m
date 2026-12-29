@@ -143,7 +143,7 @@ OSStatus verifyExtractedBundle(const char *path) {
         "info[CFBundleExecutable] = \"Ollama\" and "
         "info[CFBundlePackageType] = \"APPL\" and "
         "((identifier \"com.electron.ollama\" and info[CFBundleIdentifier] = \"com.electron.ollama\") or "
-        "(identifier \"ai.ollama.ollama\" and info[CFBundleIdentifier] = \"ai.ollama.ollama\"))");
+        "(identifier \"com.ollama.ollama\" and info[CFBundleIdentifier] = \"com.ollama.ollama\"))");
 
     SecRequirementRef expected = NULL;
     OSStatus status = SecRequirementCreateWithString(requirement, kSecCSDefaultFlags, &expected);
