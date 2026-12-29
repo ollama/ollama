@@ -522,6 +522,8 @@ export function fake(emit: (e: Event) => void) {
       chats.set(id, {
         chat: chat(id, "New chat", 0, {
           incognito,
+          model: state.prefs.model,
+          effort: state.prefs.effort,
           empty: true,
           folder: state.folder,
           branch: undefined,
@@ -598,7 +600,7 @@ export function fake(emit: (e: Event) => void) {
         c.queued = [...(c.queued ?? []), item];
         return event({ type: "chat.queued", id: a.id, queued: c.queued });
       }
-      return void stream(c, a.text, a.files);
+      return void stream(c, a.text, a.files, a.model, a.effort);
     },
     "chat.unqueue": (a) => {
       const c = chats.get(a.id)!;
@@ -623,7 +625,7 @@ export function fake(emit: (e: Event) => void) {
       const files = c.blocks[at].files;
       c.blocks = c.blocks.slice(0, at);
       event({ type: "chat.replaced", id: a.id, blocks: c.blocks });
-      void stream(c, a.text, files);
+      void stream(c, a.text, files, a.model, a.effort);
     },
     "chat.changes": (a) => (chats.get(a.id)!.chat.changed ? edits : []),
     "chat.look": () => null,
@@ -788,8 +790,15 @@ export function fake(emit: (e: Event) => void) {
   // stream plays a turn: the message, a moment's thought, a command, then a
   // reply written a few characters at a time, until it's stopped. What was
   // sent meanwhile is next.
-  async function stream(s: Snapshot, text: string, files: Outgoing[] = []) {
+  async function stream(
+    s: Snapshot,
+    text: string,
+    files: Outgoing[] = [],
+    model = s.chat.model,
+    effort = s.chat.effort,
+  ) {
     const id = s.chat.id;
+    const local = !/(:cloud|-cloud)$/.test(model ?? "");
     const turn = {};
     turns.set(id, turn);
     const on = () => turns.get(id) === turn;
@@ -811,6 +820,9 @@ export function fake(emit: (e: Event) => void) {
     const status = (st: Summary["status"], note = "") => {
       s.chat = {
         ...s.chat,
+        model,
+        local,
+        effort,
         status: st,
         note,
         updated: iso(Date.now()),
@@ -820,7 +832,7 @@ export function fake(emit: (e: Event) => void) {
       event({ type: "chat.changed", chat: s.chat });
     };
     const end = (st: Summary["status"]) => {
-      add({ kind: "end", model: state.prefs.model, local: true });
+      add({ kind: "end", model, local });
       status(st);
       turns.delete(id);
       const [q, ...rest] = s.queued ?? [];
@@ -842,7 +854,7 @@ export function fake(emit: (e: Event) => void) {
             : undefined,
       })),
     });
-    status("working", "Loading gemma4:12b");
+    status("working", `Loading ${model}`);
     // Stopping closes the reply as it is.
     const watch = setInterval(() => {
       if (on()) return;
@@ -855,11 +867,7 @@ export function fake(emit: (e: Event) => void) {
 
     await wait(400);
     // A cloud model with no one signed in says so, as the server does.
-    if (
-      q.has("signedout") &&
-      !sessionStorage.getItem("signed-in") &&
-      /(:cloud|-cloud)$/.test(state.prefs.model)
-    ) {
+    if (q.has("signedout") && !sessionStorage.getItem("signed-in") && !local) {
       add({
         kind: "error",
         text: "GLM 5.3 needs an Ollama account.",
@@ -874,7 +882,7 @@ export function fake(emit: (e: Event) => void) {
       return end("failed");
     }
     if (/credit/i.test(text)) {
-      if (!/cloud$/.test(state.prefs.model)) {
+      if (local) {
         add({
           kind: "tool",
           name: "web_search",
@@ -986,14 +994,14 @@ export function fake(emit: (e: Event) => void) {
     // What was sent while it worked is heard now, in the same turn.
     const heard = s.queued ?? [];
     if (heard.length) {
-      add({ kind: "end", model: state.prefs.model, local: true });
+      add({ kind: "end", model, local });
       for (const m of heard)
         add({ kind: "user", text: m.text, files: m.files });
       s.queued = [];
       event({ type: "chat.queued", id, queued: [] });
     }
     // A model that thinks thinks next, for a couple of seconds.
-    if (state.prefs.effort !== "off" && !q.has("onboarding")) {
+    if (effort !== "off" && !q.has("onboarding")) {
       const t = add({ kind: "thinking", text: "" });
       for (let i = 0; i < thought.length; i += 12) {
         const delta = thought.slice(i, i + 12);

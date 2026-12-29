@@ -289,7 +289,8 @@ func (cs *chats) ask(v *view, m message, p Prefs, before []api.Message, whited b
 	}
 	c.Archived = false
 	v.approvals.SetMode(mode(p.Mode))
-	b := cs.add(v, Block{Kind: "user", Text: m.text, Files: m.files, told: p.Agent})
+	// Keep the model even if the app quits before its first reply.
+	b := cs.add(v, Block{Kind: "user", Text: m.text, Files: m.files, Model: p.Model, told: p.Agent})
 	v.said = append(v.said, &said{block: b.ID, before: before, known: true, whited: whited})
 	c.Status, c.Answer, c.Updated = "working", "", time.Now()
 	cs.changed(v)
@@ -1251,7 +1252,7 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 		}
 	case *agent.CompactionStarted:
 		v.writing = ""
-		t.notice = cs.add(v, Block{Kind: "notice", State: "running", Text: "Summarizing earlier messages"}).ID
+		t.notice = cs.add(v, Block{Kind: "notice", State: "running", Text: "Summarizing earlier messages", Model: v.info.Model}).ID
 		v.note = "Summarizing earlier messages"
 		cs.changed(v)
 	case *agent.Compacted:

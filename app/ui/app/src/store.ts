@@ -37,6 +37,9 @@ export type State = {
   chats: Summary[];
   // open is the chat on screen, current to open.seq.
   open: Snapshot | null;
+  // A pick belongs to the chat it was made in, even before the next
+  // message and while an earlier reply still uses a different model.
+  picks: Partial<Record<string, Pick<Prefs, "model" | "effort">>>;
   page: "chat" | "settings" | "models" | "apps";
   // sidebar says the sidebar is open, and sidebarWidth how wide the person
   // dragged it.
@@ -106,6 +109,7 @@ let state: State = {
   asked: false,
   chats: [],
   open: null,
+  picks: {},
   page: "chat",
   sidebar: localStorage.getItem(sidebarKey) !== "closed",
   sidebarWidth:
@@ -449,14 +453,39 @@ export async function up(): Promise<boolean> {
   return late;
 }
 
-// changes counts the prefs being changed and changed, so an answer from before
-// one doesn't undo it on screen.
+// Save preferences in order. A message waits only for the pick in its own
+// chat at the time it was sent.
+let saving: Promise<Prefs> | undefined;
+const picking = new Map<string, Promise<Prefs>>();
 let changes = 0;
+
+// The app preference supplies the default for a new chat. Each chat
+// starts with its own model, including the last one used in a saved chat.
+export function selection(s: State) {
+  const chat = s.open?.chat;
+  if (!chat) return s.app?.prefs;
+  const pick = s.picks[chat.id] ?? chat;
+  if (s.app?.cloudOff && /(:cloud|-cloud)$/.test(pick.model ?? ""))
+    return s.app.prefs;
+  return pick;
+}
+
+export const selectedModel = (s: State) => selection(s)?.model ?? "";
+
+function forMessage(id: string) {
+  return picking.get(id) ?? selection(state);
+}
+
+function forgetPick(id: string) {
+  picking.delete(id);
+  const { [id]: _, ...picks } = state.picks;
+  set({ picks });
+}
 
 export async function refreshState() {
   const n = changes;
   const app = await call<AppState>("app.state");
-  if (n === changes) set({ app });
+  if (!saving && n === changes) set({ app });
 }
 
 // lastAccount is who was signed in when the app last asked, to show until it
@@ -549,6 +578,7 @@ export async function openChat(id: string, fromTrail = false) {
     for (const e of since) if (e.seq > snap.seq) apply(e);
     // An incognito chat goes once another's open.
     if (was?.incognito && was.id !== id) {
+      forgetPick(was.id);
       set({ drafts: { ...state.drafts, [was.id]: null } });
       call("chat.delete", { id: was.id }).catch(() => {});
     }
@@ -614,9 +644,9 @@ export function leaveIncognito() {
 // missing says a model runs here, and isn't downloaded yet.
 export const missing = (m: Model) => !m.cloud && !m.installed;
 
-// sending is the last message on its way. One with a big file takes longer, so
-// the next waits for it.
-let sending: Promise<unknown> = Promise.resolve();
+// A message with a big file, or waiting for a model pick, takes longer.
+// Keep sends in order within each chat.
+const sending = new Map<string, Promise<unknown>>();
 
 // send sends a message in the chat open, to the model picked as it goes. One
 // that couldn't be sent goes back to the chat's message box. Files go by their
@@ -624,22 +654,28 @@ let sending: Promise<unknown> = Promise.resolve();
 export async function send(text: string, files: Outgoing[] = []) {
   const id = state.open?.chat.id;
   if (!id || (!text.trim() && !files.length)) return;
-  const { model, effort } = state.app?.prefs ?? {};
-  const sent = sending.then(() =>
-    call("chat.send", {
-      id,
-      model,
-      effort,
-      text,
-      files: files.map(({ name, path, data }) => ({ name, path, data })),
-    }),
-  );
-  sending = sent.catch(() => {});
+  const choice = forMessage(id);
+  const previous = sending.get(id) ?? Promise.resolve();
+  const sent = previous
+    .then(async () => {
+      const { model, effort } = (await choice) ?? {};
+      return call("chat.send", {
+        id,
+        model,
+        effort,
+        text,
+        files: files.map(({ name, path, data }) => ({ name, path, data })),
+      });
+    })
+    .catch((err) => {
+      toast(err);
+      putBack(id, [{ text, files }]);
+    });
+  sending.set(id, sent);
   try {
     await sent;
-  } catch (err) {
-    toast(err);
-    putBack(id, [{ text, files }]);
+  } finally {
+    if (sending.get(id) === sent) sending.delete(id);
   }
 }
 
@@ -728,9 +764,10 @@ export async function editMessage(
   if (!open) return false;
   const id = open.chat.id;
   try {
+    const { model, effort } = (await forMessage(id)) ?? {};
     if (open.queued?.length) putBack(id, await call("chat.unqueue", { id }));
-    await call("chat.edit", { id, block, text });
-    set({ editing: null, reply: null });
+    await call("chat.edit", { id, block, text, model, effort });
+    if (state.open?.chat.id === id) set({ editing: null, reply: null });
     return true;
   } catch (err) {
     toast(err);
@@ -742,6 +779,18 @@ export async function editMessage(
 export function again(block: string) {
   const b = state.open?.blocks.find((b) => b.id === block);
   if (b) editMessage(block, b.text ?? "");
+}
+
+// Compact sends the conversation to the model, just as a follow-up does.
+export async function compact() {
+  const id = state.open?.chat.id;
+  if (!id) return;
+  try {
+    const { model, effort } = (await forMessage(id)) ?? {};
+    await call("chat.compact", { id, model, effort });
+  } catch (err) {
+    toast(err);
+  }
 }
 
 // commandTo stops a running command, or sends it to the background.
@@ -866,7 +915,10 @@ export async function remove(id: string) {
         putBack(id, await call<Queued[]>("chat.restore", { id }));
         await openChat(id);
       },
-      () => void call("chat.forget", { id }).catch(() => {}),
+      () => {
+        forgetPick(id);
+        void call("chat.forget", { id }).catch(() => {});
+      },
     );
   } catch (err) {
     toast(err);
@@ -887,16 +939,38 @@ export async function undo() {
 }
 
 // setPrefs changes what new messages run with, and says whether it did.
-export async function setPrefs(prefs: Partial<Prefs>): Promise<boolean> {
+export function setPrefs(prefs: Partial<Prefs>) {
+  return savePrefs(() => prefs);
+}
+
+async function savePrefs(
+  change: () => Partial<Prefs> | Promise<Partial<Prefs>>,
+  id?: string,
+): Promise<boolean> {
   if (!state.app) return false;
-  changes++;
+  const save = async () => {
+    const prefs = await change();
+    const app = await call<AppState>("prefs.set", { prefs });
+    const { model, effort } = app.prefs;
+    if (id && model !== prefs.model)
+      throw new Error("Couldn't switch to that model");
+    if (id && picking.has(id)) {
+      set({ app, picks: { ...state.picks, [id]: { model, effort } } });
+    } else set({ app });
+    return app.prefs;
+  };
+  const saved = saving ? saving.then(save, save) : save();
+  saving = saved;
+  if (id) picking.set(id, saved);
   try {
-    set({ app: await call<AppState>("prefs.set", { prefs }) });
+    await saved;
     return true;
   } catch (err) {
     toast(err);
     return false;
   } finally {
+    if (id && picking.get(id) === saved) picking.delete(id);
+    if (saving === saved) saving = undefined;
     changes++;
   }
 }
@@ -964,12 +1038,26 @@ export function update(model: string) {
 // downloads once there's a message for it. One found on ollama.com is listed
 // from then on, which for one in the cloud takes a download now, of next to
 // nothing.
-export function pickModel(m: Model) {
-  const list = kept.models;
-  const known = list?.models.find((k) => k.name === m.name);
-  if (list && !known) keep("models", { ...list, models: [...list.models, m] });
-  if (!known && m.cloud) pull(m.name);
-  setPrefs({ model: m.name, effort: "" });
+export function pickModel(model: Model | string) {
+  // /model can name a model we still have to look up. Count that time
+  // as part of the pick, before the person can send another message.
+  return savePrefs(async () => {
+    const m = typeof model === "string" ? (await lookUp(model))[0] : model;
+    if (!m) throw new Error(`No model called ${model}`);
+    const list = kept.models;
+    const known = list?.models.find((k) => k.name === m.name);
+    if (list && !known)
+      keep("models", { ...list, models: [...list.models, m] });
+    if (!known && m.cloud) pull(m.name);
+    return { model: m.name, effort: "" };
+  }, state.open?.chat.id);
+}
+
+export function pickEffort(effort: string) {
+  const id = state.open?.chat.id;
+  if (!id) return;
+  const choice = forMessage(id);
+  return savePrefs(async () => ({ model: (await choice)?.model, effort }), id);
 }
 
 // lookUp finds a model on ollama.com by its whole name: to download, and in
@@ -1084,7 +1172,7 @@ export function answer(allow: boolean, always = false) {
 // autoWorks says whether Auto runs with the model in use: one in Ollama Cloud,
 // or one here with enough context to review its own calls.
 export const autoWorks = (s: State) => {
-  const model = s.app?.prefs.model ?? "";
+  const model = selectedModel(s);
   return /(:cloud|-cloud)$/.test(model) || (!!model && s.autoHere === model);
 };
 

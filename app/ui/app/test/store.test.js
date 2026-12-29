@@ -7,7 +7,11 @@ import { createServer } from "vite";
 const chat = (id, more) => ({ id, title: id, updated: "2026-01-01", ...more });
 const go = {
   "chat.open": ({ id }) => ({
-    chat: chat(id, { incognito: id.startsWith("ghost") }),
+    chat: chat(id, {
+      incognito: id.startsWith("ghost"),
+      model: "local",
+      effort: "low",
+    }),
     blocks: [],
     seq: 0,
   }),
@@ -45,6 +49,128 @@ const photo = { name: "photo.png", data: "AAAA" };
 beforeEach(async () => {
   for (const id of ["a", "b"]) page.draft(id, { text: "", files: [] });
   await page.openChat("a");
+});
+
+test("a chat keeps its own model when another chat picks a cloud model", async () => {
+  let prefs = { model: "local", effort: "low" };
+  go["app.state"] = () => ({ prefs });
+  go["prefs.set"] = (args) => {
+    prefs = args.prefs;
+    return { prefs };
+  };
+  const requests = [];
+  go["chat.send"] = go["chat.compact"] = ({ id, model, effort }) =>
+    requests.push([id, model, effort]);
+  await page.refreshState();
+  await page.openChat("first");
+  await page.send("first", [photo]);
+  await page.openChat("second");
+  await page.pickModel({ name: "other:cloud", cloud: true });
+  await page.send("second");
+  await page.openChat("first");
+  await page.refreshState();
+  assert.equal(page.selectedModel(page.get()), "local");
+  await page.send("continue");
+  await page.compact();
+  await page.openChat("second");
+  assert.equal(page.selectedModel(page.get()), "other:cloud");
+  assert.deepEqual(requests, [
+    ["first", "local", "low"],
+    ["second", "other:cloud", ""],
+    ["first", "local", "low"],
+    ["first", "local", "low"],
+  ]);
+});
+
+test("a message waits for the model picked when it was sent", async () => {
+  go["app.state"] = () => ({ prefs: { model: "old:cloud", effort: "high" } });
+  await page.refreshState();
+  await page.openChat("switch");
+  const requests = [];
+  go["chat.send"] = (args) => requests.push(args);
+  let save;
+  go["prefs.set"] = ({ prefs }) =>
+    prefs.model === "local"
+      ? new Promise((resolve) => (save = () => resolve({ prefs })))
+      : { prefs };
+
+  await page.pickModel({ name: "old:cloud", cloud: true });
+  const picked = page.pickModel({ name: "local" });
+  const sent = page.send("read this here", [photo]);
+  await page.openChat("independent");
+  const other = page.send("independent");
+  const next = page.pickModel({ name: "next:cloud" });
+  await new Promise(setImmediate);
+  const beforeSave = requests.map((r) => [r.id, r.model]);
+  save();
+  await Promise.all([picked, sent, other, next]);
+  assert.deepEqual(beforeSave, [["independent", "local"]]);
+  assert.deepEqual(requests.slice(1), [
+    {
+      id: "switch",
+      model: "local",
+      effort: "",
+      text: "read this here",
+      files: [{ ...photo, path: undefined }],
+    },
+  ]);
+  assert.equal(page.selectedModel(page.get()), "next:cloud");
+  await page.openChat("switch");
+  assert.equal(page.selectedModel(page.get()), "local");
+});
+
+test("a later pick in the same chat doesn't redirect a pending message", async () => {
+  await page.openChat("rapid");
+  go["app.state"] = () => ({ prefs: { model: "old:cloud" } });
+  await page.refreshState();
+  go["prefs.set"] = ({ prefs }) => ({ prefs });
+  const models = [];
+  go["chat.send"] = ({ model }) => models.push(model);
+  page.pickModel({ name: "local" });
+  const first = page.send("first");
+  page.pickModel({ name: "next:cloud", cloud: true });
+  await page.send("second");
+  await first;
+  assert.deepEqual(models, ["local", "next:cloud"]);
+});
+
+test("a failed model switch returns the draft without sending it", async () => {
+  go["app.state"] = () => ({ prefs: { model: "old:cloud" } });
+  await page.refreshState();
+  go["prefs.set"] = ({ prefs }) => ({ prefs });
+  await page.pickModel({ name: "old:cloud", cloud: true });
+  go["prefs.set"] = () => Promise.reject(new Error("couldn't save the model"));
+  const requests = [];
+  go["chat.send"] = (args) => requests.push(args);
+  page.pickModel({ name: "local" });
+  const sent = page.send("private", [photo]);
+  await page.openChat("b");
+  await sent;
+  assert.deepEqual(requests, []);
+  assert.deepEqual(page.draftOf("a"), { text: "private", files: [photo] });
+  assert.deepEqual(page.draftOf("b"), { text: "", files: [] });
+});
+
+test("an edit waits for a model named with /model to be found", async () => {
+  go["app.state"] = () => ({ prefs: { model: "old:cloud" } });
+  await page.refreshState();
+  await page.openChat("edit");
+  let found;
+  go["model.find"] = () => new Promise((resolve) => (found = resolve));
+  go["prefs.set"] = ({ prefs }) => ({ prefs });
+  const edits = [];
+  go["chat.edit"] = (args) => edits.push(args);
+
+  const picked = page.pickModel("local");
+  const edited = page.editMessage("first", "revise");
+  await new Promise(setImmediate);
+  const beforeLookup = edits.length;
+  found([{ name: "local" }]);
+  await Promise.all([picked, edited]);
+  assert.equal(beforeLookup, 0);
+  assert.deepEqual(edits, [
+    { id: "edit", block: "first", text: "revise", model: "local", effort: "" },
+  ]);
 });
 
 test("files still being read when another chat opens go to the first", async () => {

@@ -22,6 +22,7 @@ import {
   draftOf,
   focusComposer,
   get,
+  selectedModel,
   send,
   stop,
   toast,
@@ -119,10 +120,11 @@ export function Composer({
 
   // The model starts loading as the person starts to type, so its reply
   // comes sooner.
+  const model = useStore(selectedModel);
   const begun = text !== "";
   useEffect(() => {
-    if (begun) call("model.warm").catch(() => {});
-  }, [begun]);
+    if (begun && model) call("model.warm", { model }).catch(() => {});
+  }, [begun, model]);
 
   useLayoutEffect(() => {
     const el = box.current;
@@ -414,7 +416,7 @@ const looked = new Map<string, { at: number; newer: Promise<boolean> }>();
 // It waits for a reply to finish. In a new chat it's said in place of the
 // greeting, or.
 function Newer({ or }: { or?: ReactNode }) {
-  const model = useStore((s) => s.app?.prefs.model ?? "");
+  const model = useStore(selectedModel);
   const [newer, setNewer] = useState(false);
 
   useEffect(() => {

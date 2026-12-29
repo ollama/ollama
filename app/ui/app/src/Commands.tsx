@@ -12,11 +12,12 @@ import { keepInView, panel } from "./Menu";
 import { useEfforts, useModels } from "./Pickers";
 import {
   agentMode,
-  lookUp,
+  compact,
   newChat,
+  pickEffort,
   pickModel,
   refresh,
-  setPrefs,
+  selectedModel,
   toast,
   togglePanel,
   useStore,
@@ -251,7 +252,7 @@ const answered = (blocks: Block[]) =>
 // summarizing a chat that hasn't begun, aren't there.
 function useCommands(): Choice[] {
   const open = useStore((s) => s.open);
-  const prefs = useStore((s) => s.app?.prefs);
+  const model = useStore(selectedModel);
   const agent = useStore(agentMode);
   const models = useModels();
   const { levels, level } = useEfforts();
@@ -277,14 +278,10 @@ function useCommands(): Choice[] {
       note: "Switch models",
       gives: models.map((m) => ({
         name: m.label || m.name,
-        checked: m.name === prefs?.model,
+        checked: m.name === model,
         run: () => pickModel(m),
       })),
-      other: (name) =>
-        void lookUp(name).then(
-          ([m]) => (m ? pickModel(m) : toast(`No model called ${name}`)),
-          toast,
-        ),
+      other: pickModel,
     },
     ...only(levels.length, {
       name: "think",
@@ -292,13 +289,13 @@ function useCommands(): Choice[] {
       gives: levels.map((effort) => ({
         name: effort,
         checked: effort === level,
-        run: () => void setPrefs({ effort }),
+        run: () => void pickEffort(effort),
       })),
     }),
     ...only(blocks.length && !busy, {
       name: "compact",
       note: "Summarize older messages",
-      run: () => void call("chat.compact", { id: open!.chat.id }).catch(toast),
+      run: compact,
     }),
     ...only(answer, {
       name: "copy",

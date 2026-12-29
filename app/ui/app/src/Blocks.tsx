@@ -26,6 +26,7 @@ import {
   landed,
   openURL,
   pull,
+  selectedModel,
   showPanel,
   signIn,
   skipWeb,
@@ -1215,7 +1216,7 @@ function ProblemCard({
   web?: boolean;
 }) {
   const signedIn = useStore((s) => s.account?.signedIn);
-  const model = useStore((s) => s.app?.prefs.model ?? "");
+  const model = useStore(selectedModel);
   const [went, setWent] = useState(false);
   // Back from signing in, the message goes.
   const signing = useRef(false);

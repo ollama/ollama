@@ -82,9 +82,18 @@ func TestCompacted(t *testing.T) {
 		handle[any](t, s, "chat.send", map[string]string{"id": c.ID, "text": "say hello. " + strings.Repeat("Remember this. ", 200)})
 		waitDone(t, s, c.ID)
 	}
+	// A different default for new chats mustn't receive this chat's history.
+	handle[any](t, s, "prefs.set", map[string]any{"prefs": map[string]string{"model": "other:cloud"}})
 	handle[any](t, s, "chat.compact", id)
 	waitFor(t, s, c.ID, func(b Block) bool { return b.Kind == "notice" && b.State == "done" })
 	waitDone(t, s, c.ID)
+	var req api.ChatRequest
+	if err := json.Unmarshal([]byte(fake.last()), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Model != c.Model {
+		t.Errorf("summarized with %q, want %q", req.Model, c.Model)
+	}
 	left := func() string {
 		s.chats.mu.Lock()
 		defer s.chats.mu.Unlock()

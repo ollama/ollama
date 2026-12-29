@@ -94,6 +94,7 @@ type Summary struct {
 	Title  string `json:"title"`
 	Folder string `json:"folder,omitempty"`
 	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
 	// Local says the model runs on this computer rather than in the cloud.
 	Local bool `json:"local,omitempty"`
 	// Status is working, waiting (for the person), done, failed or stopped,
@@ -582,7 +583,7 @@ func (v *view) summary() Summary {
 	}
 	c := v.info
 	s := Summary{
-		ID: c.ID, Title: title(c), Folder: c.Folder, Model: c.Model,
+		ID: c.ID, Title: title(c), Folder: c.Folder, Model: c.Model, Effort: c.Effort,
 		Local: c.Model != "" && !catalog.IsCloud(c.Model), Status: c.Status, Note: v.note, Actions: actions,
 		Started: c.Created, Updated: c.Updated, Incognito: v.incognito, Changed: v.filesChanged(),
 		Pinned: c.Pinned, Archived: c.Archived, Empty: c.Status == "" && len(v.blocks) == 0,

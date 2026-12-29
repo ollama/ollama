@@ -303,7 +303,7 @@ func toBlocks(messages []store.Message, web pages) []Block {
 		case "user":
 			end()
 			s := sent(m)
-			b := Block{Kind: "user", Text: m.Content, Files: filesOf(m, s), told: s.Told, missed: s.Missed}
+			b := Block{Kind: "user", Text: m.Content, Files: filesOf(m, s), Model: m.Model, told: s.Told, missed: s.Missed}
 			for i := range b.Files {
 				b.Files[i].Thumb = keptThumb(b.Files[i].data)
 			}
@@ -366,7 +366,7 @@ func toBlocks(messages []store.Message, web pages) []Block {
 			}
 			add(b, at)
 		case "notice":
-			b := Block{Kind: "notice", Text: m.Content, State: "done"}
+			b := Block{Kind: "notice", Text: m.Content, State: "done", Model: m.Model}
 			if m.ToolResult != nil {
 				var r toolResult
 				if json.Unmarshal(*m.ToolResult, &r) == nil {

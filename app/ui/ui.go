@@ -221,12 +221,13 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 	case "chat.unqueue":
 		return s.chats.takeBack(a.ID, a.Item), nil
 	case "chat.edit":
-		return nil, s.edit(ctx, a.ID, a.Block, a.Text)
+		return nil, s.edit(ctx, a.ID, a.Block, a.Text, a.Model, a.Effort)
 	case "chat.compact":
-		if _, err := s.open(a.ID); err != nil {
+		p, err := s.messagePrefs(ctx, a.ID, a.Model, a.Effort)
+		if err != nil {
 			return nil, err
 		}
-		return nil, s.chats.compact(a.ID, s.prefs(ctx))
+		return nil, s.chats.compact(a.ID, p)
 	case "skills.list":
 		return skills(s.folderOf(a.ID)), nil
 	case "skills.import":
@@ -339,7 +340,7 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		}
 		return s.chats.usage(ctx, a.ID, a.Model, cmp.Or(o.ContextLength, o.DefaultContextLength)), nil
 	case "model.warm":
-		go s.warm()
+		go s.warm(a.Model)
 		return nil, nil
 	case "model.pull":
 		s.pull(a.Model, false)
@@ -538,32 +539,49 @@ func (s *Server) restore(ctx context.Context, id string) error {
 
 // warm loads the model new messages go to, if it runs here, so the first
 // reply starts sooner. The page asks once the person starts typing.
-func (s *Server) warm() {
-	p := s.saved()
-	if p.Model == "" || catalog.IsCloud(p.Model) {
+func (s *Server) warm(model string) {
+	if model == "" || catalog.IsCloud(model) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := s.Client.Chat(ctx, &api.ChatRequest{Model: p.Model}, func(api.ChatResponse) error { return nil }); err != nil {
-		slog.Debug("couldn't load the model early", "model", p.Model, "error", err)
+	if err := s.Client.Chat(ctx, &api.ChatRequest{Model: model}, func(api.ChatResponse) error { return nil }); err != nil {
+		slog.Debug("couldn't load the model early", "model", model, "error", err)
 	}
 }
 
-// send sends a message in a chat, with its files, to the model it was written
-// for, and otherwise with the prefs as they are now. A chat from history
-// carries on with what was said in it.
-func (s *Server) send(ctx context.Context, id, text string, files []upload, model, effort string) error {
-	if s.cloudOff(cmp.Or(model, s.saved().Model)) {
+// messagePrefs uses the model picked for this message, or the chat's own
+// model. Another chat may have changed the default for new chats.
+func (s *Server) messagePrefs(ctx context.Context, id, model, effort string) (Prefs, error) {
+	snap, err := s.open(id)
+	if err != nil {
+		return Prefs{}, err
+	}
+	if model == "" {
+		model, effort = snap.Chat.Model, snap.Chat.Effort
+	}
+	if model == "" {
+		return Prefs{}, errors.New("choose a model for this chat")
+	}
+	if s.cloudOff(model) {
 		// It may be starting again for that, before it can say what's here.
 		awaitOllama(ctx, s.Client)
-		model = ""
+		p := s.prefs(ctx)
+		if catalog.IsCloud(p.Model) {
+			return Prefs{}, errors.New("choose a local model for this chat")
+		}
+		return p, nil
 	}
-	p := s.prefs(ctx)
-	if model != "" {
-		p.Model, p.Effort = model, effort
-	}
-	if _, err := s.open(id); err != nil {
+	p := s.saved()
+	p.Model, p.Effort = model, effort
+	return p, nil
+}
+
+// send sends a message in a chat, with its files. A chat from history
+// carries on with what was said in it.
+func (s *Server) send(ctx context.Context, id, text string, files []upload, model, effort string) error {
+	p, err := s.messagePrefs(ctx, id, model, effort)
+	if err != nil {
 		return err
 	}
 	attached, err := s.attach(p.Agent, files)
@@ -581,9 +599,9 @@ func (s *Server) folderOf(id string) string {
 
 // edit changes a message, with the files it came with, and has the chat
 // carry on from there.
-func (s *Server) edit(ctx context.Context, id, block, text string) error {
-	p := s.prefs(ctx)
-	if _, err := s.open(id); err != nil {
+func (s *Server) edit(ctx context.Context, id, block, text, model, effort string) error {
+	p, err := s.messagePrefs(ctx, id, model, effort)
+	if err != nil {
 		return err
 	}
 	files, err := s.chats.sentFiles(id, block)
@@ -597,8 +615,9 @@ func (s *Server) edit(ctx context.Context, id, block, text string) error {
 // prefs, whether onboarding is done, the page to show, and what the app
 // around the page can do.
 type State struct {
-	User  User  `json:"user"`
-	Prefs Prefs `json:"prefs"`
+	User     User  `json:"user"`
+	Prefs    Prefs `json:"prefs"`
+	CloudOff bool  `json:"cloudOff,omitempty"`
 	// Folder is where new chats work.
 	Folder     string `json:"folder"`
 	Onboarding bool   `json:"onboarding"`
@@ -625,6 +644,7 @@ type Can struct {
 
 func (s *Server) state(ctx context.Context) State {
 	p := s.prefs(ctx)
+	off, _, _ := s.Store.CloudStatus()
 	home, _ := os.UserHomeDir()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -633,6 +653,7 @@ func (s *Server) state(ctx context.Context) State {
 	return State{
 		User:       User{Name: s.name, FirstName: s.first, Home: home},
 		Prefs:      p,
+		CloudOff:   off,
 		Folder:     ownFolder(),
 		Onboarding: s.onboarding(),
 		Page:       page,

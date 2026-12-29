@@ -108,6 +108,7 @@ export type Summary = {
   naming?: boolean;
   folder?: string;
   model?: string;
+  effort?: string;
   local?: boolean;
   status?: "" | "working" | "waiting" | "done" | "failed" | "stopped";
   note?: string;
@@ -180,6 +181,7 @@ export type Page =
 export type AppState = {
   user: { name: string; firstName: string; home: string };
   prefs: Prefs;
+  cloudOff?: boolean;
   // folder is where new chats work.
   folder: string;
   onboarding: boolean;

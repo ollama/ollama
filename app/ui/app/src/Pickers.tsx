@@ -15,9 +15,12 @@ import { useGlide } from "./motion";
 import {
   blank,
   lookUp,
+  pickEffort,
   pickFolder,
   pickModel,
   refresh,
+  selectedModel,
+  selection,
   setFolder,
   setPrefs,
   setWorktree,
@@ -54,11 +57,11 @@ const efforts = new Map<string, Efforts>();
 
 // useEfforts is how hard the model in use can think.
 export function useEfforts(): { levels: string[]; level: string } {
-  const prefs = useStore((s) => s.app?.prefs);
+  const model = useStore(selectedModel);
+  const chosen = useStore((s) => selection(s)?.effort ?? "");
   const status = useStore((s) => s.open?.chat.status);
   const [, setSaid] = useState<Efforts>();
   useEffect(() => {
-    const model = prefs?.model;
     if (!model) return;
     call<Efforts>("model.efforts", { model })
       .then((e) => {
@@ -69,10 +72,9 @@ export function useEfforts(): { levels: string[]; level: string } {
       .catch(() => {});
     // How much context a model here has is known once it's loaded, as a
     // reply begins.
-  }, [prefs?.model, status]);
-  const now = efforts.get(prefs?.model ?? "");
+  }, [model, status]);
+  const now = efforts.get(model);
   const levels = now?.levels ?? [];
-  const chosen = prefs?.effort ?? "";
   return {
     levels,
     // The one saved may be for another model.
@@ -112,7 +114,7 @@ const percent = (p: Pull) =>
 // download mark. The models are kept from the last look, so the menu opens
 // whole, and it looks again each time it opens.
 export function ModelMenu() {
-  const prefs = useStore((s) => s.app?.prefs);
+  const model = useStore(selectedModel);
   const pulls = useStore((s) => s.pulls);
   const [list] = useKept("models");
   const chats = useStore((s) => s.chats);
@@ -154,9 +156,7 @@ export function ModelMenu() {
   // models, but for the one in use.
   const all = useModels();
   const out = useStore(signedOut);
-  const offered = all.filter(
-    (m) => !out || !m.cloud || m.name === prefs?.model,
-  );
+  const offered = all.filter((m) => !out || !m.cloud || m.name === model);
   const last: string[] = [];
   const use = (name = "") => {
     name = name.replace(/:latest$/, "");
@@ -164,7 +164,7 @@ export function ModelMenu() {
       last.push(name);
     }
   };
-  use(prefs?.model);
+  use(model);
   chats.forEach((c) => use(c.model));
   all.filter((m) => m.recommended).forEach((m) => use(m.name));
   const picks = all.filter((m) => last.slice(0, shortlist).includes(m.name));
@@ -188,7 +188,6 @@ export function ModelMenu() {
     return () => window.removeEventListener("keydown", keys);
   });
 
-  if (!prefs) return null;
   const thinks = levels.some((e) => e !== "off");
   // Some only think or don't, which has no name to show by the model's.
   const switches = levels.includes("on");
@@ -222,10 +221,8 @@ export function ModelMenu() {
         onClick={() => (open ? close() : setOpen(true))}
         className={`inline-flex h-7 max-w-[280px] items-center gap-1.5 rounded-[8px] px-2.5 text-[13.5px] whitespace-nowrap text-ink transition-colors ${open ? "bg-active" : "hover:bg-hover"}`}
       >
-        <span className="truncate">{modelName(prefs.model)}</span>
-        {isCloud(prefs.model) && (
-          <span className="shrink-0 text-muted">Cloud</span>
-        )}
+        <span className="truncate">{modelName(model) || "Choose model"}</span>
+        {isCloud(model) && <span className="shrink-0 text-muted">Cloud</span>}
         {thinks && !switches && level && level !== "off" && (
           <span className="shrink-0 text-muted @max-[420px]/row:in-[:has(>[aria-label=Folder])]:hidden">
             {effortName(level)}
@@ -242,7 +239,7 @@ export function ModelMenu() {
                 label={m.label || m.name}
                 tag={mark(m)}
                 value={progress(m) ?? gigabytes(m.download)}
-                checked={m.name === prefs.model}
+                checked={m.name === model}
                 hotkey={String(i + 1)}
                 onHover={show("")}
                 onClick={() => choose(m)}
@@ -282,7 +279,7 @@ export function ModelMenu() {
                     label={effortName(e)}
                     checked={(level || "off") === e}
                     onClick={() => {
-                      setPrefs({ effort: e });
+                      pickEffort(e);
                       close();
                     }}
                   />
@@ -296,7 +293,7 @@ export function ModelMenu() {
                   row={(m) => ({
                     tag: mark(m),
                     value: progress(m),
-                    checked: m.name === prefs.model,
+                    checked: m.name === model,
                   })}
                 />
               )}
@@ -716,7 +713,7 @@ function FolderMenu({
 // reply begins and ends, and every other second while it's on show; as a reply
 // goes, the chat itself says how full it gets.
 function useUsage(chat: Summary | undefined, shown: boolean) {
-  const model = useStore((s) => s.app?.prefs.model);
+  const model = useStore(selectedModel);
   const [last, setLast] = useState<Usage & { of: string }>();
   const id = chat?.id;
   const working = chat?.status === "working";
@@ -744,7 +741,7 @@ function useUsage(chat: Summary | undefined, shown: boolean) {
 // place is kept until then, so nothing moves as it comes.
 export function ContextMenu() {
   const chat = useStore((s) => (blank(s) ? undefined : s.open?.chat));
-  const model = useStore((s) => s.app?.prefs.model);
+  const model = useStore(selectedModel);
   const [open, setOpen] = useState(false);
   const usage = useUsage(chat, open);
   const button = useRef<HTMLButtonElement>(null);

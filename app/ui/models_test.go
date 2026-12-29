@@ -602,6 +602,81 @@ func TestFirstModelWithoutCloud(t *testing.T) {
 	}
 }
 
+// A chat with an attachment stays on its own model after another chat
+// picks a cloud model, including when opened from history.
+func TestChatModel(t *testing.T) {
+	fake := &model{}
+	ts := httptest.NewServer(fake)
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	db := filepath.Join(t.TempDir(), "db.sqlite")
+	s := newServer(t, db)
+	defer func() { s.Close() }()
+	id := handle[Summary](t, s, "chat.new", nil).ID
+	handle[any](t, s, "chat.send", map[string]any{
+		"id": id, "text": "first", "model": "fake",
+		"files": []upload{{Name: "notes.txt", Data: base64.StdEncoding.EncodeToString([]byte("private notes"))}},
+	})
+	waitDone(t, s, id)
+	handle[any](t, s, "prefs.set", map[string]any{"prefs": map[string]string{"model": "other:cloud"}})
+	other := handle[Summary](t, s, "chat.new", nil)
+	if other.Model != "other:cloud" {
+		t.Fatalf("new chat model = %q", other.Model)
+	}
+	handle[any](t, s, "chat.send", map[string]string{"id": other.ID, "text": "second"})
+	waitDone(t, s, other.ID)
+	for _, restart := range []bool{false, true} {
+		if restart {
+			s.Close()
+			again, err := New(t.Context(), NewClient(), s.Store, Host{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s = again
+		}
+		handle[any](t, s, "chat.send", map[string]string{"id": id, "text": "continue"})
+		waitDone(t, s, id)
+		var req api.ChatRequest
+		got := fake.last()
+		if err := json.Unmarshal([]byte(got), &req); err != nil {
+			t.Fatal(err)
+		}
+		if req.Model != "fake" || !strings.Contains(got, "private notes") {
+			t.Fatalf("restart %v: expected the attachment on fake, got %s", restart, got)
+		}
+	}
+}
+
+// An edit sends the original files to the model picked for the edit, even
+// if another model has been saved by the time it gets here.
+func TestEditModel(t *testing.T) {
+	fake := &model{}
+	ts := httptest.NewServer(fake)
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+
+	id := handle[Summary](t, s, "chat.new", nil).ID
+	handle[any](t, s, "chat.send", map[string]any{
+		"id": id, "text": "first",
+		"files": []upload{{Name: "notes.txt", Data: base64.StdEncoding.EncodeToString([]byte("private notes"))}},
+	})
+	block := waitDone(t, s, id).Blocks[0]
+	handle[any](t, s, "prefs.set", map[string]any{"prefs": map[string]string{"model": "other:cloud"}})
+	handle[any](t, s, "chat.edit", map[string]string{"id": id, "block": block.ID, "text": "edited", "model": "other-local"})
+	waitDone(t, s, id)
+
+	var req api.ChatRequest
+	if err := json.Unmarshal([]byte(fake.last()), &req); err != nil {
+		t.Fatal(err)
+	}
+	last := req.Messages[len(req.Messages)-1]
+	if req.Model != "other-local" || !strings.Contains(last.Content, "private notes") || !strings.Contains(last.Content, "edited") {
+		t.Errorf("%q heard %q, want the edit and its file on other-local", req.Model, last.Content)
+	}
+}
+
 // TestCloudOff checks that with the cloud off, messages go to a model here, even
 // ones for the model in the cloud that was chosen, which is still the one chosen
 // once it's back on, whatever else has changed.
