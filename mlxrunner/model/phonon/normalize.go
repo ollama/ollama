@@ -356,9 +356,12 @@ func stripClosingQuote(text string) string {
 }
 
 // spellSymbols spells out the '@', '+' and '_' of a word no rule claimed, reads
-// its slashes, and gives the pieces they leave their own turn at the rules:
-// "1500+20" reads "15 hundred plus 20".
+// its slashes and lists of numbers, and gives the pieces they leave their own
+// turn at the rules: "1500+20" reads "15 hundred plus 20".
 func spellSymbols(word string) string {
+	if text, ok := splitList(word); ok {
+		return rewriteEach(text)
+	}
 	if text, ok := splitSlash(word); ok {
 		return rewriteEach(text)
 	}
@@ -394,6 +397,22 @@ func rewriteEach(text string) string {
 		}
 	}
 	return strings.Join(out, " ")
+}
+
+// splitList parts the numbers a word starts with at commas that do not group
+// thousands: "1,2,3" is "1, 2, 3" and "5,2024" is "5, 2024". A word that is not a
+// number without them, such as "3,5%", stays as written.
+func splitList(word string) (string, bool) {
+	list, _, _ := runOf(word, func(c rune) bool { return isASCIIDigit(c) || c == ',' })
+	list = strings.TrimRight(list, ",")
+	rest := word[len(list):]
+	if list == "" || isGrouped(list) {
+		return "", false
+	}
+	if _, ok := numbers(strings.ReplaceAll(list, ",", "") + rest); !ok {
+		return "", false
+	}
+	return strings.ReplaceAll(list, ",", ", ") + rest, true
 }
 
 // Units that a slash reads "per" before: "km/h" is "km per hour".
