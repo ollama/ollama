@@ -27,7 +27,6 @@ jobs:
           && !contains(github.event.pull_request.labels.*.name, 'pr full build') }}
       chat_changed: ${{ steps.scope.outputs.chat_changed }}
       changed: ${{ steps.changes.outputs.changed }}
-      docker_changed: ${{ steps.changes.outputs.docker_changed }}
       app_changed: ${{ steps.changes.outputs.app_changed }}
       go_mod_changed: ${{ steps.changes.outputs.go_mod_changed }}
       enginehash: ${{ steps.changes.outputs.enginehash }}
@@ -69,7 +68,6 @@ jobs:
             'mlxrunner/xgrammar/native/**' \
             'mlxrunner/xgrammar/native/**/*' \
             '.github/**/*') | tee -a $GITHUB_OUTPUT
-          echo docker_changed=$(changed 'Dockerfile') | tee -a $GITHUB_OUTPUT
           echo app_changed=$(changed 'app/**' 'app/**/*') | tee -a $GITHUB_OUTPUT
           echo go_mod_changed=$(changed 'go.mod') | tee -a $GITHUB_OUTPUT
           echo enginehash=$(cat LLAMA_CPP_VERSION)-$(cat MLX_VERSION)-$(cat MLX_C_VERSION) | tee -a $GITHUB_OUTPUT
@@ -92,22 +90,6 @@ jobs:
             -DGGML_OPENMP=OFF \
             -DGGML_CPU_ALL_VARIANTS=ON \
             -DOLLAMA_RUNNER_DIR=
-
-  # The local ROCm build below uses stock hipBLAS. Only the Docker build
-  # installs the solver-free version and verifies its packaged dependencies.
-  rocm-package:
-    needs: changes
-    if: needs.changes.outputs.docker_changed == 'True'
-    runs-on: linux
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          target: publish-llama-server-rocm_v7_2
-          outputs: type=cacheonly
 
   linux:
     needs: [changes]
