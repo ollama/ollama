@@ -402,7 +402,13 @@ func reveal(path string) error {
 	if err != nil {
 		return err
 	}
-	return revealCommand(path, info.IsDir()).Start()
+	cmd := revealCommand(path, info.IsDir())
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// Reap the helper without waiting for a File Explorer window to close.
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // openInBrowser opens the specified URL in the default browser

@@ -372,12 +372,6 @@ static NSImage *ollamaApplicationIcon(void) {
 }
 
 - (void)uiRequest:(NSString *)path {
-    if (path == nil) {
-        appLogInfo(@"app UI request for URL is missing");
-    }
-
-    appLogInfo([NSString
-        stringWithFormat:@"XXX got app UI request for URL: %@", path]);
     StartUI([path UTF8String]);
 }
 
@@ -990,14 +984,6 @@ void requestUpdate() {
 void quit() {
     dispatch_async(dispatch_get_main_queue(), ^{
       [appDelegate quit];
-    });
-}
-
-void uiRequest(char *path) {
-    NSString *p = [NSString stringWithFormat:@"%s", path];
-    appLogInfo([NSString stringWithFormat:@"XXX UI request for URL: %@", p]);
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [appDelegate uiRequest:p];
     });
 }
 

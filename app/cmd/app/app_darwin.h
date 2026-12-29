@@ -39,7 +39,6 @@ void launchApp(const char *appPath);
 void updateAvailable();
 void requestUpdate();
 void quit();
-void uiRequest(char *path);
 void registerSelfAsLoginItem(bool firstTimeRun);
 void unregisterSelfFromLoginItem();
 void handleConnectURL();
