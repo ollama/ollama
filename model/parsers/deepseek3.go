@@ -52,6 +52,10 @@ func (p *DeepSeek3Parser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *DeepSeek3Parser) ToolCallOpen() []string {
+	return []string{deepseekToolCallsBeginTag}
+}
+
 func (p *DeepSeek3Parser) PreservedTokens() []string {
 	return []string{
 		deepseekThinkingCloseTag,

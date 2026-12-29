@@ -46,6 +46,10 @@ func (p *DeepSeekV41Parser) ThinkingClose() []string {
 	return nil
 }
 
+func (*DeepSeekV41Parser) ToolCallOpen() []string {
+	return []string{deepseek41CallsOpen}
+}
+
 func (p *DeepSeekV41Parser) Init(tools []api.Tool, lastMessage *api.Message, think *api.ThinkValue) []api.Tool {
 	p.buffer, p.callIndex = "", 0
 	p.state = deepseek41Reasoning

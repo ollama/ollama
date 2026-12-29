@@ -64,6 +64,10 @@ func (p *MinistralParser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *MinistralParser) ToolCallOpen() []string {
+	return []string{ministralToolCallsTag}
+}
+
 func (p *MinistralParser) PreservedTokens() []string {
 	return []string{
 		ministralToolCallsTag,

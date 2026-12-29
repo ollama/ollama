@@ -63,6 +63,10 @@ func (p *GLM46Parser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *GLM46Parser) ToolCallOpen() []string {
+	return []string{glm46ToolOpenTag}
+}
+
 func (p *GLM46Parser) PreservedTokens() []string {
 	return []string{
 		glm46ThinkingOpenTag,

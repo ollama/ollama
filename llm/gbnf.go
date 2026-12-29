@@ -13,6 +13,22 @@ import (
 // closing. A closing that is a prefix of another ends the thinking as soon
 // as it is complete.
 func thinkingGrammar(closings []string, format string) string {
+	return formatGrammar(closings, nil, format)
+}
+
+// formatGrammar wraps format for thinking models and tool-enabled requests.
+// When closings is non-empty, text before the first complete closing is
+// unconstrained (and the response may end before any closing), and the output
+// rule applies after it. When toolOpens is non-empty, the output may be either
+// the format grammar or a tool call starting with any opener in toolOpens
+// (allowing short leading whitespace before either branch so models that emit
+// newlines after a thinking block can still choose either path).
+func formatGrammar(closings, toolOpens []string, format string) string {
+	opens := nonEmptyUnique(toolOpens)
+	if len(closings) == 0 && len(opens) == 0 {
+		return format
+	}
+
 	// The rules added here take a prefix no rule of the format grammar starts
 	// with.
 	prefix := "ollama-"
@@ -20,38 +36,95 @@ func thinkingGrammar(closings []string, format string) string {
 		prefix += "ollama-"
 	}
 	thinking, formatted := prefix+"thinking-", prefix+"format"
-
-	a := newClosingAutomaton(closings)
-	var b strings.Builder
-	fmt.Fprintf(&b, "root ::= %s0\n", thinking)
-	for state := range a.states {
-		fmt.Fprintf(&b, "%s%d ::=", thinking, state)
-		var matching, terminal []rune
-		next := map[int][]rune{}
-		for _, r := range a.alphabet {
-			to, done := a.next(state, r)
-			if done {
-				terminal = append(terminal, r)
-			} else if to != 0 {
-				next[to] = append(next[to], r)
-			}
-			if done || to != 0 {
-				matching = append(matching, r)
-			}
-		}
-		// Any other character restarts the search from the empty prefix.
-		fmt.Fprintf(&b, " | %s %s0", gbnfCharClass(matching, true), thinking)
-		for to := range a.states {
-			if rs := next[to]; len(rs) > 0 {
-				fmt.Fprintf(&b, " | %s %s%d", gbnfCharClass(rs, false), thinking, to)
-			}
-		}
-		if len(terminal) > 0 {
-			fmt.Fprintf(&b, " | %s %s", gbnfCharClass(terminal, false), formatted)
-		}
-		b.WriteByte('\n')
+	target := formatted
+	if len(opens) > 0 {
+		target = prefix + "output"
 	}
+
+	var b strings.Builder
+	if len(closings) > 0 {
+		a := newClosingAutomaton(closings)
+		fmt.Fprintf(&b, "root ::= %s0\n", thinking)
+		for state := range a.states {
+			fmt.Fprintf(&b, "%s%d ::=", thinking, state)
+			var matching, terminal []rune
+			next := map[int][]rune{}
+			for _, r := range a.alphabet {
+				to, done := a.next(state, r)
+				if done {
+					terminal = append(terminal, r)
+				} else if to != 0 {
+					next[to] = append(next[to], r)
+				}
+				if done || to != 0 {
+					matching = append(matching, r)
+				}
+			}
+			// Any other character restarts the search from the empty prefix.
+			fmt.Fprintf(&b, " | %s %s0", gbnfCharClass(matching, true), thinking)
+			for to := range a.states {
+				if rs := next[to]; len(rs) > 0 {
+					fmt.Fprintf(&b, " | %s %s%d", gbnfCharClass(rs, false), thinking, to)
+				}
+			}
+			if len(terminal) > 0 {
+				fmt.Fprintf(&b, " | %s %s", gbnfCharClass(terminal, false), target)
+			}
+			b.WriteByte('\n')
+		}
+	} else {
+		fmt.Fprintf(&b, "root ::= %s\n", target)
+	}
+
+	if len(opens) > 0 {
+		ws, tool, anyRule := prefix+"ws", prefix+"tool", prefix+"any"
+		fmt.Fprintf(&b, "%s ::= %s (%s | %s)\n", target, ws, formatted, tool)
+		// Allow leading blank lines / indentation before either branch, bounded
+		// to prevent runaway whitespace loops (matching llama.cpp JSON space).
+		fmt.Fprintf(&b, "%s ::= [ \\t\\r\\n]{0,16}\n", ws)
+		lits := make([]string, len(opens))
+		for i, open := range opens {
+			lits[i] = gbnfLiteral(open)
+		}
+		fmt.Fprintf(&b, "%s ::= (%s) %s\n", tool, strings.Join(lits, " | "), anyRule)
+		fmt.Fprintf(&b, "%s ::= | . %s\n", anyRule, anyRule)
+	}
+
 	b.WriteString(renameGrammarRule(format, "root", formatted))
+	return b.String()
+}
+
+func nonEmptyUnique(ss []string) []string {
+	var out []string
+	for _, s := range ss {
+		if s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func gbnfLiteral(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '\\' || r == '"':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r > unicode.MaxASCII || !unicode.IsPrint(r):
+			fmt.Fprintf(&b, `\U%08X`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
 	return b.String()
 }
 

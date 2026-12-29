@@ -43,6 +43,10 @@ func (p *Olmo3Parser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *Olmo3Parser) ToolCallOpen() []string {
+	return []string{olmo3FuncCallsOpenTag}
+}
+
 func (p *Olmo3Parser) PreservedTokens() []string {
 	return []string{
 		olmo3FuncCallsOpenTag,

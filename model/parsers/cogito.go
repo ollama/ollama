@@ -53,6 +53,10 @@ func (p *CogitoParser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *CogitoParser) ToolCallOpen() []string {
+	return []string{cogitoToolCallsBeginTag}
+}
+
 func (p *CogitoParser) PreservedTokens() []string {
 	return []string{
 		cogitoThinkingCloseTag,

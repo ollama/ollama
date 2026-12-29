@@ -30,6 +30,7 @@ type LFM3AudioParser struct {
 func (p *LFM3AudioParser) HasToolSupport() bool     { return true }
 func (p *LFM3AudioParser) HasThinkingSupport() bool { return false }
 func (p *LFM3AudioParser) ThinkingClose() []string  { return nil }
+func (p *LFM3AudioParser) ToolCallOpen() []string   { return []string{toolOpenTag} }
 func (p *LFM3AudioParser) PreservedTokens() []string {
 	return []string{"<think>", "</think>", toolOpenTag, toolCloseTag}
 }

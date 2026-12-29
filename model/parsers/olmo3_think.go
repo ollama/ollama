@@ -41,6 +41,10 @@ func (p *Olmo3ThinkParser) ThinkingClose() []string {
 	return nil
 }
 
+func (p *Olmo3ThinkParser) ToolCallOpen() []string {
+	return nil
+}
+
 func (p *Olmo3ThinkParser) PreservedTokens() []string {
 	return []string{
 		olmo3ThinkCloseTag,
