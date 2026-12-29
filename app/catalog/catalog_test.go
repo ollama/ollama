@@ -65,6 +65,17 @@ func TestBuild(t *testing.T) {
 	}
 }
 
+func TestRemoteAliasIsNotALocalRecommendation(t *testing.T) {
+	here := []api.ListModelResponse{{Name: "gemma4:e4b", RemoteHost: "https://ollama.com"}}
+	c := Build(here, recommended, Room{Bytes: 12e9})
+	if m, ok := c.Find("gemma4:e4b"); !ok || !m.Cloud || !m.Installed {
+		t.Errorf("remote alias = %+v", m)
+	}
+	if m, ok := c.Suggested(); !ok || m.Cloud || m.Name == "gemma4:e4b" {
+		t.Errorf("suggested %+v instead of a local model", m)
+	}
+}
+
 // The app starts on the best of a few models that fits, or on one that's here.
 func TestSuggested(t *testing.T) {
 	for _, tt := range []struct {
