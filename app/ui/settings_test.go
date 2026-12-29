@@ -18,12 +18,6 @@ func TestConcurrentSettingsChanges(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db.sqlite")
 	s := newServer(t, path)
 	defer s.Close()
-	o, err := s.ollama(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	o.ContextLength = 8192
-
 	// Hold the writer so overlapping requests can read the same old row.
 	db, err := sql.Open("sqlite3", path+"?_txlock=immediate")
 	if err != nil {
@@ -35,16 +29,17 @@ func TestConcurrentSettingsChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	done := make(chan error, 4)
+	done := make(chan error, 5)
 	go func() { done <- s.setPrefs(json.RawMessage(`{"agent":false}`)) }()
 	go func() { done <- s.setPrefs(json.RawMessage(`{"appearance":"dark"}`)) }()
-	go func() { done <- s.setOllama(o) }()
+	go func() { done <- s.setOllama(json.RawMessage(`{"contextLength":8192}`)) }()
+	go func() { done <- s.setOllama(json.RawMessage(`{"autoUpdate":false}`)) }()
 	go func() { done <- s.finishOnboarding() }()
 	time.Sleep(100 * time.Millisecond)
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	for range 4 {
+	for range 5 {
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
@@ -53,13 +48,38 @@ func TestConcurrentSettingsChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Agent || got.Appearance != "dark" || got.ContextLength != 8192 || got.OnboardingVersion != store.CurrentOnboardingVersion {
+	if got.Agent || got.Appearance != "dark" || got.ContextLength != 8192 || got.AutoUpdateEnabled || got.OnboardingVersion != store.CurrentOnboardingVersion {
 		t.Errorf("lost settings change: %+v", got)
 	}
 	s.chats.mu.Lock()
 	defer s.chats.mu.Unlock()
 	if p := s.chats.prefs; p.Agent || p.Appearance != "dark" {
 		t.Errorf("chat preferences = %+v", p)
+	}
+}
+
+func TestOllamaEditsOnlyChangeSuppliedSettings(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	var updates []bool
+	s.Host.AutoUpdate = func(on bool) { updates = append(updates, on) }
+	set := func(change map[string]any) Ollama {
+		t.Helper()
+		return handle[Ollama](t, s, "ollama.set", map[string]any{"ollama": change})
+	}
+	folder := t.TempDir()
+	set(map[string]any{"models": folder, "contextLength": 8192, "expose": true})
+	o := set(map[string]any{"autoUpdate": false})
+	if !o.Expose || o.Models != folder || o.ContextLength != 8192 {
+		t.Fatalf("changing updates overwrote another field: %+v", o)
+	}
+	set(map[string]any{"cloud": false, "expose": false})
+	o = set(map[string]any{"contextLength": 0})
+	if o.AutoUpdate || o.Expose || o.Cloud || o.ContextLength != 0 || o.Models != folder {
+		t.Fatalf("changing context overwrote another field: %+v", o)
+	}
+	if len(updates) != 1 || updates[0] {
+		t.Errorf("update changes = %v, want [false]", updates)
 	}
 }
 
@@ -73,6 +93,10 @@ func TestRetrySettingsAfterConfigReadFailure(t *testing.T) {
 	before := o
 	o.ContextLength = 8192
 	o.AutoUpdate = !o.AutoUpdate
+	change, err := json.Marshal(o)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var restarts, updates int
 	s.Host.RestartServer = func() { restarts++ }
 	s.Host.AutoUpdate = func(enabled bool) {
@@ -101,7 +125,7 @@ func TestRetrySettingsAfterConfigReadFailure(t *testing.T) {
 	if err := os.MkdirAll(config, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.setOllama(o); err == nil {
+	if err := s.setOllama(change); err == nil {
 		t.Fatal("expected config read failure")
 	}
 	if restarts != 0 || updates != 0 {
@@ -112,7 +136,7 @@ func TestRetrySettingsAfterConfigReadFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := s.setOllama(o); err != nil {
+		if err := s.setOllama(change); err != nil {
 			t.Fatal(err)
 		}
 		checkSaved(o)
