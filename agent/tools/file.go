@@ -28,7 +28,18 @@ const (
 	editDiffMaxBytes = 1 << 20
 )
 
+type fileTool struct{}
+
+const externalFilePrefix = "external\x00"
+
+func (fileTool) RequiresUserApproval(scope string) bool {
+	return strings.HasPrefix(scope, externalFilePrefix)
+}
+
+const filePathDescription = "Relative or absolute file path. Use an absolute path to request approval outside the working directory."
+
 type Read struct {
+	fileTool
 	Outputs *ShellOutputs
 }
 
@@ -37,14 +48,14 @@ func (r *Read) Name() string {
 }
 
 func (r *Read) Description() string {
-	return "Read a text file in the working directory or a command output log from this session. When the model supports images, image files (png, jpeg, webp) are returned as image data the model can see."
+	return "Read a text file or a command output log from this session. When the model supports images, image files (png, jpeg, webp) are returned as image data the model can see."
 }
 
 func (r *Read) Schema() api.ToolFunction {
 	props := api.NewToolPropertiesMap()
 	props.Set("path", api.ToolProperty{
 		Type:        api.PropertyType{"string"},
-		Description: "Relative or absolute path inside the working directory, or the exact log path returned by a shell command.",
+		Description: filePathDescription + " For a shell command log, use the exact path returned by the command.",
 	})
 	props.Set("start", api.ToolProperty{
 		Type:        api.PropertyType{"integer"},
@@ -70,21 +81,15 @@ func (r *Read) RequiresApproval(args map[string]any, workingDir string) bool {
 	if log, err := r.Outputs.reader(path); log != nil || err != nil {
 		return err != nil
 	}
-	if strings.TrimSpace(path) == "" {
+	file, err := resolveToolPath(workingDir, path)
+	if err != nil || file.external {
 		return true
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(workingDir, path)
-	}
-	target, err := filepath.EvalSymlinks(path)
+	target, err := filepath.EvalSymlinks(filepath.Join(file.root, file.rel))
 	if err != nil || sensitivePath(target) {
 		return true
 	}
-	root, err := filepath.EvalSymlinks(workingDir)
-	if err != nil {
-		return true
-	}
-	rel, err := filepath.Rel(root, target)
+	rel, err := filepath.Rel(file.root, target)
 	return err != nil || !filepath.IsLocal(rel)
 }
 
@@ -147,7 +152,7 @@ func matchesPath(path string, names []string, dirs map[string]bool) bool {
 
 func (r *Read) ApprovalScopeIn(args map[string]any, workingDir string) string {
 	path, _ := args["path"].(string)
-	return fileApprovalScope(r.Name(), workingDir, path, true)
+	return fileApprovalScope(r.Name(), workingDir, path)
 }
 
 func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
@@ -163,7 +168,12 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if log != nil {
 		return readText(ctx, log, path, log.Size(), args)
 	}
-	file, info, err := openRegularFile(toolCtx.WorkingDir, path, true)
+	root, rel, err := openFileRoot(toolCtx, r.Name(), path)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	defer root.Close()
+	file, info, err := openRegularFile(root, rel, path)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
@@ -252,7 +262,7 @@ func sniffImageKind(file *os.File) (string, error) {
 
 var windowsAlias = regexp.MustCompile(`[. ]$|~[0-9]`)
 
-type projectEdit struct{}
+type projectEdit struct{ fileTool }
 
 func (projectEdit) RequiresApproval(map[string]any, string) bool { return true }
 
@@ -327,7 +337,7 @@ func (e *Edit) Name() string {
 }
 
 func (e *Edit) Description() string {
-	return "Edit a text file in the current working directory by replacing exact text. Pass multiple edits to change separate parts of the file in one call."
+	return "Edit a text file by replacing exact text. Pass multiple edits to change separate parts of the file in one call."
 }
 
 func (e *Edit) Schema() api.ToolFunction {
@@ -344,7 +354,7 @@ func (e *Edit) Schema() api.ToolFunction {
 	props := api.NewToolPropertiesMap()
 	props.Set("path", api.ToolProperty{
 		Type:        api.PropertyType{"string"},
-		Description: "Path to the file to edit, relative to the working directory.",
+		Description: filePathDescription,
 	})
 	props.Set("edits", api.ToolProperty{
 		Type: api.PropertyType{"array"},
@@ -372,7 +382,7 @@ func (e *Edit) Schema() api.ToolFunction {
 
 func (e *Edit) ApprovalScopeIn(args map[string]any, workingDir string) string {
 	path, _ := args["path"].(string)
-	return fileApprovalScope(e.Name(), workingDir, path, false)
+	return fileApprovalScope(e.Name(), workingDir, path)
 }
 
 func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
@@ -386,11 +396,13 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, err
 	}
 
-	if err := rejectFinalSymlink(toolCtx.WorkingDir, path); err != nil {
+	root, rel, err := openFileRoot(toolCtx, e.Name(), path)
+	if err != nil {
 		return agent.ToolResult{}, err
 	}
+	defer root.Close()
 
-	file, info, err := openRegularFile(toolCtx.WorkingDir, path, false)
+	file, info, err := openRegularFile(root, rel, path)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
@@ -420,7 +432,10 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, err
 	}
 
-	if err := writeFileAtomic(toolCtx.WorkingDir, path, []byte(updated), info.Mode().Perm()); err != nil {
+	if err := rejectRootFinalSymlink(root, rel, path); err != nil {
+		return agent.ToolResult{}, err
+	}
+	if err := writeRootFileAtomic(root, rel, []byte(updated), info.Mode().Perm()); err != nil {
 		return agent.ToolResult{}, err
 	}
 
@@ -637,68 +652,93 @@ func cleanRelativePath(path string) (string, error) {
 	return cleaned, nil
 }
 
-// Accept absolute paths within the working directory and reject escapes.
-func resolveWithinWorkingDir(workingDir, path string) (string, error) {
-	if strings.TrimSpace(path) == "" {
-		return "", fmt.Errorf("path parameter is required")
+// Files outside the working directory are rooted at their closest existing
+// parent. A write can create the missing directories after approval.
+type fileTarget struct {
+	root, rel string
+	external  bool
+}
+
+func resolveToolPath(workingDir, path string) (fileTarget, error) {
+	root, err := workingDirAbs(workingDir)
+	if err != nil {
+		return fileTarget{}, err
 	}
 	if !filepath.IsAbs(path) {
-		return cleanRelativePath(path)
+		rel, err := cleanRelativePath(path)
+		return fileTarget{root: root, rel: rel}, err
 	}
 
-	root, err := workingDirAbs(workingDir)
-	if err != nil {
-		return "", err
-	}
 	cleaned := filepath.Clean(path)
-	parent, base := filepath.Dir(cleaned), filepath.Base(cleaned)
-	// Resolve the parent only: a symlink in the final component must stay
-	// visible so regularRootFileInfo can reject it.
-	canonicalParent, err := canonicalPath(parent)
+	// Leave the final component visible so regularRootFileInfo can reject symlinks.
+	parent := filepath.Dir(cleaned)
+	canonicalParent, err := filepath.EvalSymlinks(parent)
+	for os.IsNotExist(err) && parent != filepath.Dir(parent) {
+		parent = filepath.Dir(parent)
+		canonicalParent, err = filepath.EvalSymlinks(parent)
+	}
 	if err != nil {
-		return "", err
+		return fileTarget{}, err
 	}
-	rel, err := filepath.Rel(root, filepath.Join(canonicalParent, base))
-	if err != nil || filepath.IsAbs(rel) || rel == ".." ||
-		strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("path escapes working directory")
+	name, err := filepath.Rel(parent, cleaned)
+	if err != nil {
+		return fileTarget{}, err
 	}
-	return rel, nil
+	rel, err := filepath.Rel(root, filepath.Join(canonicalParent, name))
+	if err == nil && filepath.IsLocal(rel) {
+		return fileTarget{root: root, rel: rel}, nil
+	}
+
+	// A symlink under the working directory cannot grant access elsewhere.
+	// Require the caller to name the file directly.
+	abs, err := filepath.Abs(workingDir)
+	if err != nil {
+		return fileTarget{}, err
+	}
+	for _, dir := range []string{abs, root} {
+		if rel, err := filepath.Rel(dir, cleaned); err == nil && filepath.IsLocal(rel) {
+			return fileTarget{}, fmt.Errorf("path escapes working directory")
+		}
+	}
+	return fileTarget{root: canonicalParent, rel: name, external: true}, nil
 }
 
-func resolveToolPath(workingDir, path string, allowAbsolute bool) (string, error) {
-	if !allowAbsolute {
-		return cleanRelativePath(path)
-	}
-	return resolveWithinWorkingDir(workingDir, path)
-}
-
-// fileApprovalScope keys approval to the resolved target path, so "always
-// allow" on one file does not grant access to the rest of the tree.
-func fileApprovalScope(toolName, workingDir, path string, allowAbsolute bool) string {
-	root, err := workingDirAbs(workingDir)
+func fileApprovalScope(toolName, workingDir, path string) string {
+	target, err := resolveToolPath(workingDir, path)
 	if err != nil {
 		return ""
 	}
-	rel, err := resolveToolPath(workingDir, path, allowAbsolute)
-	if err != nil {
-		return ""
-	}
-	return toolName + "\x00" + filepath.Join(root, rel)
+	return target.scope(toolName)
 }
 
-func openRegularFile(workingDir, path string, allowAbsolute bool) (*os.File, os.FileInfo, error) {
-	rel, err := resolveToolPath(workingDir, path, allowAbsolute)
-	if err != nil {
-		return nil, nil, err
+func (t fileTarget) scope(toolName string) string {
+	scope := toolName + "\x00" + filepath.Join(t.root, t.rel)
+	if t.external {
+		return externalFilePrefix + scope
 	}
-	root, err := openWorkingRoot(workingDir)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer root.Close()
+	return scope
+}
 
-	if _, err := regularRootFileInfo(root, rel, path); err != nil {
+// Recheck the approved action and path at execution, then use the same
+// directory handle for the entire operation, including atomic replacements.
+func openFileRoot(tc agent.ToolContext, toolName, path string) (*os.Root, string, error) {
+	target, err := resolveToolPath(tc.WorkingDir, path)
+	if err != nil {
+		return nil, "", err
+	}
+	if target.external && tc.ApprovedScope == "" {
+		return nil, "", fmt.Errorf("path escapes working directory")
+	}
+	if tc.ApprovedScope != "" && tc.ApprovedScope != target.scope(toolName) {
+		return nil, "", fmt.Errorf("file target changed after approval")
+	}
+	root, err := os.OpenRoot(target.root)
+	return root, target.rel, err
+}
+
+func openRegularFile(root *os.Root, rel, path string) (*os.File, os.FileInfo, error) {
+	before, err := regularRootFileInfo(root, rel, path)
+	if err != nil {
 		return nil, nil, err
 	}
 	file, err := root.Open(rel)
@@ -714,6 +754,10 @@ func openRegularFile(workingDir, path string, allowAbsolute bool) (*os.File, os.
 		file.Close()
 		return nil, nil, err
 	}
+	if !os.SameFile(before, info) {
+		file.Close()
+		return nil, nil, fmt.Errorf("%s changed while opening", path)
+	}
 	return file, info, nil
 }
 
@@ -724,7 +768,7 @@ func regularRootFileInfo(root *os.Root, rel, path string) (os.FileInfo, error) {
 	}
 	// Require the final path component to name the file itself, even for symlinks within the root.
 	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%s is a symlink; read the target file directly", path)
+		return nil, fmt.Errorf("%s is a symlink. Use the target file directly", path)
 	}
 	if err := rejectNonRegularFile(path, info); err != nil {
 		return nil, err
@@ -740,23 +784,6 @@ func rejectNonRegularFile(path string, info os.FileInfo) error {
 		return fmt.Errorf("%s is not a regular file", path)
 	}
 	return nil
-}
-
-func writeFileAtomic(workingDir, path string, data []byte, perm os.FileMode) error {
-	rel, err := cleanRelativePath(path)
-	if err != nil {
-		return err
-	}
-	root, err := openWorkingRoot(workingDir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	if err := rejectRootFinalSymlink(root, rel, path); err != nil {
-		return err
-	}
-
-	return writeRootFileAtomic(root, rel, data, perm)
 }
 
 func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMode) error {
@@ -798,19 +825,6 @@ func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMod
 		}
 		return nil
 	}
-}
-
-func rejectFinalSymlink(workingDir, path string) error {
-	rel, err := cleanRelativePath(path)
-	if err != nil {
-		return err
-	}
-	root, err := openWorkingRoot(workingDir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	return rejectRootFinalSymlink(root, rel, path)
 }
 
 func rejectRootFinalSymlink(root *os.Root, rel, path string) error {

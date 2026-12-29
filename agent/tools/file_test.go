@@ -739,7 +739,7 @@ func TestReadAllowsAbsolutePathInsideWorkingDir(t *testing.T) {
 	}
 }
 
-func TestReadRejectsAbsolutePathOutsideWorkingDir(t *testing.T) {
+func TestReadRejectsAbsolutePathOutsideWorkingDirWithoutApproval(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "note.txt")
 	if err := os.WriteFile(path, []byte("secret\n"), 0o644); err != nil {
@@ -754,6 +754,40 @@ func TestReadRejectsAbsolutePathOutsideWorkingDir(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "path escapes working directory") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestExternalReadApprovalIsBoundToTarget(t *testing.T) {
+	project, downloads := t.TempDir(), filepath.Join(t.TempDir(), "Downloads")
+	if err := os.Mkdir(downloads, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(downloads, "handoff.md")
+	other := filepath.Join(downloads, "other.md")
+	for _, file := range []string{path, other, filepath.Join(project, "handoff.md")} {
+		if err := os.WriteFile(file, []byte("notes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := &Read{}
+	args := map[string]any{"path": path}
+	tc := agent.ToolContext{WorkingDir: project, ApprovedScope: read.ApprovalScopeIn(args, project)}
+	if !read.RequiresUserApproval(tc.ApprovedScope) {
+		t.Fatal("external read did not require user approval")
+	}
+	if _, err := read.Execute(t.Context(), tc, map[string]any{"path": other}); err == nil {
+		t.Fatal("read another file with the same approval")
+	}
+
+	// The target can change while the question is on screen.
+	if err := os.Rename(downloads, downloads+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(project, downloads); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := read.Execute(t.Context(), tc, args); err == nil {
+		t.Fatal("a different target inherited the approval")
 	}
 }
 
@@ -790,9 +824,12 @@ func TestReadRejectsAbsolutePathThroughParentSymlink(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	_, err := (&Read{}).Execute(context.Background(), agent.ToolContext{WorkingDir: workDir}, map[string]any{
-		"path": filepath.Join(link, "secret.txt"),
-	})
+	read := &Read{}
+	args := map[string]any{"path": filepath.Join(link, "secret.txt")}
+	if scope := read.ApprovalScopeIn(args, workDir); scope != "" {
+		t.Fatalf("unexpected grant through an escaping symlink: %q", scope)
+	}
+	_, err := read.Execute(t.Context(), agent.ToolContext{WorkingDir: workDir}, args)
 	if err == nil {
 		t.Fatal("expected a path through an escaping symlink to fail")
 	}
@@ -861,25 +898,30 @@ func TestReadRejectsAbsoluteSymlink(t *testing.T) {
 	}
 }
 
-func TestEditRejectsAbsolutePath(t *testing.T) {
+func TestExternalFilesRequireApprovalForEachAction(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "note.txt")
-	if err := os.WriteFile(path, []byte("hello\n"), 0o644); err != nil {
+	path := filepath.Join(t.TempDir(), "note.txt")
+	if err := os.WriteFile(path, []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	_, err := (&Edit{}).Execute(context.Background(), agent.ToolContext{WorkingDir: dir}, map[string]any{
-		"path": path,
-		"edits": []any{map[string]any{
-			"old_text": "hello",
-			"new_text": "goodbye",
-		}},
-	})
-	if err == nil {
-		t.Fatal("expected edit to reject an absolute path")
+	args := map[string]any{"path": path, "old_text": "hello", "new_text": "edited", "content": "replaced"}
+	tools := []agent.Tool{&Read{}, &Edit{}, &Write{}}
+	for _, tool := range tools {
+		for _, grant := range append(tools, nil) {
+			if grant == tool {
+				continue
+			}
+			tc := agent.ToolContext{WorkingDir: dir}
+			if grant != nil {
+				tc.ApprovedScope = grant.ApprovalScopeIn(args, dir)
+			}
+			if _, err := tool.Execute(t.Context(), tc, args); err == nil {
+				t.Errorf("%s accepted grant %q", tool.Name(), tc.ApprovedScope)
+			}
+		}
 	}
-	if !strings.Contains(err.Error(), "absolute paths are not allowed") {
-		t.Fatalf("err = %v", err)
+	if data, err := os.ReadFile(path); err != nil || string(data) != "hello" {
+		t.Fatalf("unapproved change: %q, %v", data, err)
 	}
 }
 
@@ -905,8 +947,8 @@ func TestFileApprovalScopesUseResolvedTargets(t *testing.T) {
 	if got, want := edit.ApprovalScopeIn(map[string]any{"path": "notes.txt"}, dir), "edit\x00"+filepath.Join(root, "notes.txt"); got != want {
 		t.Fatalf("edit scope = %q, want %q", got, want)
 	}
-	if got := edit.ApprovalScopeIn(map[string]any{"path": filepath.Join(root, "notes.txt")}, dir); got == edit.ApprovalScopeIn(map[string]any{"path": "notes.txt"}, dir) {
-		t.Fatalf("absolute edit path collapsed into the relative scope: %q", got)
+	if got := edit.ApprovalScopeIn(map[string]any{"path": filepath.Join(root, "notes.txt")}, dir); got != edit.ApprovalScopeIn(map[string]any{"path": "notes.txt"}, dir) {
+		t.Fatalf("absolute edit scope = %q, want the same scope as the relative edit", got)
 	}
 
 	for _, path := range []string{"", "../a", "../b"} {

@@ -592,6 +592,33 @@ func TestAutoReviewPrompterModes(t *testing.T) {
 	})
 }
 
+func TestAutoReviewRequiresUserForExternalReads(t *testing.T) {
+	state := &ApprovalState{}
+	state.SetMode(ApprovalModeAuto)
+	var req ApprovalRequest
+	req.AddToolCall("1", "read", "file", nil).RequireUser = true
+	client := &fakeClient{responses: [][]api.ChatResponse{
+		{decisionResponse("allow", "low", "requested actions")},
+		{decisionResponse("deny", "critical", "destructive command")},
+	}}
+	p := AutoReviewPrompter{State: state, Reviewer: &AutoReviewer{Client: client, Model: "reviewer"}}
+	if got, err := p.PromptApproval(t.Context(), req); err != nil || got.Allowed() {
+		t.Fatalf("without a user: %+v, %v", got, err)
+	}
+	human := &recordingApprovalPrompter{results: []Approval{{Decision: ApproveOnce}, {Decision: Deny}}}
+	p.Next = human
+	if got, err := p.PromptApproval(t.Context(), req); err != nil || !got.Allowed() || len(client.requests) != 0 {
+		t.Fatalf("expected to ask the user directly: %+v, %v", got, err)
+	}
+	req.AddToolCall("2", "bash", "command", nil)
+	for _, outcome := range []string{"allow", "deny"} {
+		got, err := p.PromptApproval(t.Context(), req)
+		if err != nil || got.Allowed() || got.Review == nil || got.Review.Outcome != outcome || len(human.requests) != 2 {
+			t.Fatalf("mixed batch on %s: %+v, %v, prompts = %d", outcome, got, err, len(human.requests))
+		}
+	}
+}
+
 func TestApprovalStateModes(t *testing.T) {
 	state := &ApprovalState{}
 	if state.Mode() != ApprovalModeReview {

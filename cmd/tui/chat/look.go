@@ -318,7 +318,7 @@ func approvalTitle(req agent.ApprovalRequest) string {
 }
 
 func approvalTarget(call agent.ApprovalToolCall) string {
-	if call.ToolName == "edit" || call.ToolName == "write" {
+	if call.ToolName == "read" || call.ToolName == "edit" || call.ToolName == "write" {
 		if path, ok := rawStringArg(call.Args, "path"); ok {
 			return strings.ReplaceAll(tui.TerminalText(path), "\t", "    ")
 		}
@@ -354,7 +354,7 @@ func approvalBody(req agent.ApprovalRequest, width int) []string {
 			lines = append(lines, shellOptions(call.Args, width, true)...)
 			continue
 		}
-		head := toolTarget(call.ToolName, call.Args)
+		head := approvalTarget(call)
 		if len(req.Calls) > 1 {
 			head = bold.Render(toolVerb(call.ToolName).do) + " " + head
 		}

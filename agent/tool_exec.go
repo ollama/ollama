@@ -22,12 +22,17 @@ type toolCallPlan struct {
 	toolName string
 	args     map[string]any
 	// Snapshot the directory at the start of the batch.
-	workingDir  string
-	projectEdit projectEditor
+	workingDir    string
+	approvalScope string
+	projectEdit   projectEditor
 }
 
 type projectEditor interface {
 	IsProjectEdit(args map[string]any, workingDir string) bool
+}
+
+type userApprovalTool interface {
+	RequiresUserApproval(scope string) bool
 }
 
 func (s *Session) planToolCall(call api.ToolCall, workingDir string) toolCallPlan {
@@ -156,9 +161,13 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 			continue
 		}
 		scope := plan.tool.ApprovalScopeIn(plan.args, workingDir)
+		plans[i].approvalScope = scope
 		if !s.allows(scope) {
 			prompted[i] = true
-			approvalReq.AddToolCall(call.ID, plan.toolName, scope, plan.args)
+			pending := approvalReq.AddToolCall(call.ID, plan.toolName, scope, plan.args)
+			if tool, ok := plan.tool.(userApprovalTool); ok {
+				pending.RequireUser = tool.RequiresUserApproval(scope)
+			}
 		}
 	}
 
@@ -256,6 +265,7 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 	b.result.executed++
 	result, err := s.Tools.Execute(ctx, ToolContext{
 		WorkingDir:     plan.workingDir,
+		ApprovedScope:  plan.approvalScope,
 		SupportsImages: s.SupportsImages,
 		ToolCallID:     plan.call.ID,
 		OutputLimit:    b.budget.previewLimit(plan.toolName, plan.call.ID, b.baseTokens),

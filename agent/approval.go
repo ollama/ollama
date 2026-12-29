@@ -18,13 +18,14 @@ type ApprovalRequest struct {
 	DeniedReview *ReviewDecision
 }
 
-func (r *ApprovalRequest) AddToolCall(id, name, scope string, args map[string]any) {
+func (r *ApprovalRequest) AddToolCall(id, name, scope string, args map[string]any) *ApprovalToolCall {
 	r.Calls = append(r.Calls, ApprovalToolCall{
 		ToolCallID:    id,
 		ToolName:      name,
 		Args:          args,
 		ApprovalScope: scope,
 	})
+	return &r.Calls[len(r.Calls)-1]
 }
 
 type ApprovalToolCall struct {
@@ -32,6 +33,8 @@ type ApprovalToolCall struct {
 	ToolName      string
 	Args          map[string]any
 	ApprovalScope string
+	// RequireUser prevents Auto from granting this action on the user's behalf.
+	RequireUser bool
 }
 
 type ApprovalDecision interface{ approvalDecision() }
