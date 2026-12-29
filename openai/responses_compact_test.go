@@ -1075,6 +1075,45 @@ func TestCompactionMessageAgentMessage(t *testing.T) {
 	}
 }
 
+func TestCompactionReplaysExactFunctionArguments(t *testing.T) {
+	const args = `{"id":9007199254740993,"items":[{"price":0.1234567890123456789,"count":1.0}],"text":"5"}`
+	body := fmt.Sprintf(`{"model":"test","input":[{"type":"function_call","call_id":"call_order","name":"lookup_order","arguments":%q}]}`, args)
+	plan, err := PrepareStandaloneCompaction([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := plan.Complete(compactionResponseBody(t, map[string]any{
+		"summary": "Order lookup pending.", "retain_item_ids": []string{"item_000001"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(result.Item.EncryptedContent, args) {
+		t.Fatalf("arguments changed in payload: %s", result.Item.EncryptedContent)
+	}
+	next, err := json.Marshal(map[string]any{"model": "test", "input": []any{result.Item}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, changed, err := ExpandResponsesCompactionInput(next)
+	if err != nil || !changed {
+		t.Fatalf("expand: changed=%v err=%v", changed, err)
+	}
+	var request struct{ Input []ResponsesFunctionCall }
+	if err := json.Unmarshal(replayed, &request); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range request.Input {
+		if call.CallID == "call_order" {
+			if call.Arguments != args {
+				t.Errorf("replayed arguments = %s, want %s", call.Arguments, args)
+			}
+			return
+		}
+	}
+	t.Fatal("missing retained call_order")
+}
+
 func TestCompactionKeepsArgumentNumbers(t *testing.T) {
 	const args = `{"id":9007199254740993,"items":[{"z":1.0,"a":2}],"text":"5"}`
 	message, _, err := compactionMessage(ResponsesFunctionCall{CallID: "1", Name: "f", Arguments: args})

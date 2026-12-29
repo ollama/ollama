@@ -355,6 +355,11 @@ func decodeOllamaCompactionItem(item json.RawMessage) (OllamaCompactionPayload, 
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return OllamaCompactionPayload{}, errors.New("unsupported compaction item: encrypted_content contains more than one JSON value")
 	}
+	for _, message := range payload.Retained {
+		for index := range message.ToolCalls {
+			toolargs.KeepNumbers(&message.ToolCalls[index].Function.Arguments)
+		}
+	}
 	return payload, nil
 }
 
