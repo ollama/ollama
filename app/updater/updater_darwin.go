@@ -8,6 +8,7 @@ import "C"
 
 import (
 	"archive/zip"
+	"compress/flate"
 	"errors"
 	"fmt"
 	"io"
@@ -104,16 +105,30 @@ func DoUpgrade(interactive bool) error {
 	return nil
 }
 
-func installBundle(archive, installed string, interactive bool, verify func(string) error) error {
-	if !filepath.IsAbs(installed) || filepath.Ext(installed) != ".app" {
-		return errors.New("not running from an application bundle")
+// Keep a link in /Applications intact. Both the swap and cleanup must
+// operate alongside the actual bundle, which may be on another volume.
+func resolveBundlePath(path string) (string, error) {
+	if !filepath.IsAbs(path) || filepath.Ext(path) != ".app" {
+		return "", errors.New("not running from an application bundle")
+	}
+	installed, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
 	}
 	info, err := os.Lstat(installed)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("invalid installation path %s", installed)
+	if !info.IsDir() || filepath.Ext(installed) != ".app" {
+		return "", fmt.Errorf("invalid installation path %s", installed)
+	}
+	return installed, nil
+}
+
+func installBundle(archive, installed string, interactive bool, verify func(string) error) error {
+	installed, err := resolveBundlePath(installed)
+	if err != nil {
+		return err
 	}
 
 	// Stage on the destination volume. A failed exchange leaves the running
@@ -134,6 +149,13 @@ func installBundle(archive, installed string, interactive bool, verify func(stri
 		}
 	}()
 	if err := extractAndVerify(archive, dir, verify); err != nil {
+		// Corruption can surface while reading an entry long after the ZIP
+		// was opened. Keep the download for retry on local filesystem errors.
+		var corrupt flate.CorruptInputError
+		if errors.Is(err, zip.ErrFormat) || errors.Is(err, zip.ErrChecksum) ||
+			errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &corrupt) {
+			return fmt.Errorf("%w: %w", errInvalidBundle, err)
+		}
 		return err
 	}
 	candidate := filepath.Join(dir, updateArchiveRoot)
@@ -173,7 +195,8 @@ func cleanupInstallFiles() {
 // An interrupted swap can leave either copy in the temporary directory.
 // Only remove private, inactive staging directories belonging to this user.
 func cleanupBundleDirs(installed string) {
-	if !filepath.IsAbs(installed) || filepath.Ext(installed) != ".app" {
+	installed, err := resolveBundlePath(installed)
+	if err != nil {
 		return
 	}
 	parent := filepath.Dir(installed)
@@ -244,9 +267,6 @@ func verifyDownload() error {
 func extractAndVerify(bundle, dir string, verify func(string) error) error {
 	r, err := zip.OpenReader(bundle)
 	if err != nil {
-		if errors.Is(err, zip.ErrFormat) {
-			return fmt.Errorf("%w: %w", errInvalidBundle, err)
-		}
 		return fmt.Errorf("open upgrade bundle: %w", err)
 	}
 	defer r.Close()
