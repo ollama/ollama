@@ -30,6 +30,7 @@ const (
 
 type Read struct {
 	Outputs *ShellOutputs
+	Editor  *Editor
 }
 
 func (r *Read) Name() string {
@@ -163,6 +164,17 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if log != nil {
 		return readText(ctx, log, path, log.Size(), args)
 	}
+	var editorPathName string
+	if r.Editor != nil && r.Editor.ReadText != nil {
+		name, exists, err := editorPath(toolCtx.WorkingDir, path, true)
+		if err != nil {
+			return agent.ToolResult{}, err
+		}
+		if !exists {
+			return r.Editor.read(ctx, name, path, args)
+		}
+		editorPathName = name
+	}
 	file, info, err := openRegularFile(toolCtx.WorkingDir, path, true)
 	if err != nil {
 		return agent.ToolResult{}, err
@@ -175,6 +187,9 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	}
 	if imageKind != "" {
 		return readImageResult(toolCtx, file, path, imageKind, info.Size(), args)
+	}
+	if editorPathName != "" {
+		return r.Editor.read(ctx, editorPathName, path, args)
 	}
 	return readText(ctx, file, path, info.Size(), args)
 }
@@ -252,11 +267,15 @@ func sniffImageKind(file *os.File) (string, error) {
 
 var windowsAlias = regexp.MustCompile(`[. ]$|~[0-9]`)
 
-type projectEdit struct{}
+type projectEdit struct{ Editor *Editor }
 
 func (projectEdit) RequiresApproval(map[string]any, string) bool { return true }
 
-func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
+func (e projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
+	// An editor may have an unsaved buffer that differs from the file on disk.
+	if e.Editor != nil {
+		return false
+	}
 	path, _ := args["path"].(string)
 	rel, err := cleanRelativePath(path)
 	if err != nil || !filepath.IsLocal(rel) {
@@ -376,6 +395,9 @@ func (e *Edit) ApprovalScopeIn(args map[string]any, workingDir string) string {
 }
 
 func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
+	if e.Editor != nil {
+		return e.Editor.apply(ctx, toolCtx, e.Name(), args)
+	}
 	path, err := agent.RequiredStringArg(args, "path")
 	if err != nil {
 		return agent.ToolResult{}, err
@@ -415,7 +437,7 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	}
 	content := string(contentBytes)
 
-	updated, replacements, err := plan.Apply(path, content, maxReadBytes)
+	updated, result, err := applyEdits(path, content, plan)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
@@ -424,11 +446,19 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, err
 	}
 
+	return result, nil
+}
+
+func applyEdits(path, content string, plan fileedit.Plan) (string, agent.ToolResult, error) {
+	updated, replacements, err := plan.Apply(path, content, maxReadBytes)
+	if err != nil {
+		return "", agent.ToolResult{}, err
+	}
 	message := fmt.Sprintf("Updated %s (%d edit%s, %d replacement%s).", path, len(plan.Edits), plural(len(plan.Edits)), replacements, plural(replacements))
 	if diff := editUnifiedDiff(path, content, updated); diff != "" {
 		message += "\n" + diff
 	}
-	return agent.ToolResult{Content: message}, nil
+	return updated, agent.ToolResult{Content: message}, nil
 }
 
 func editUnifiedDiff(path, original, updated string) string {

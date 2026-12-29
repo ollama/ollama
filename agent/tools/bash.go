@@ -23,7 +23,8 @@ const (
 )
 
 type Bash struct {
-	Outputs *ShellOutputs
+	Outputs  *ShellOutputs
+	Terminal func(context.Context, agent.ToolContext, []string) (string, error)
 }
 
 func (b *Bash) Name() string {
@@ -108,6 +109,16 @@ func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	defer cancel()
 
 	cmd := newBashCommand(commandCtx, command)
+	if b.Terminal != nil {
+		output, err := b.Terminal(commandCtx, toolCtx, cmd.Args)
+		if ctx.Err() == nil && commandCtx.Err() == context.DeadlineExceeded {
+			err = fmt.Errorf("command timed out after %s: %w", timeout, commandCtx.Err())
+		}
+		if output == "" && err == nil {
+			output = "(no output)"
+		}
+		return agent.ToolResult{Content: output}, err
+	}
 	cmd.WaitDelay = bashWaitDelay
 	cmd.Cancel = func() error {
 		return killBashCommand(cmd)

@@ -32,6 +32,9 @@ func (w *Write) ApprovalScopeIn(args map[string]any, wd string) string {
 }
 
 func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
+	if w.Editor != nil {
+		return w.Editor.apply(ctx, tc, w.Name(), args)
+	}
 	var result agent.ToolResult
 	path, _ := args["path"].(string)
 	rel, err := cleanRelativePath(path)
