@@ -3,732 +3,357 @@
 package updater
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/app/store"
 )
 
-func TestRejectUnsafeFilename(t *testing.T) {
-	for _, tt := range []struct {
-		name     string
-		filename string
+type testStore struct {
+	enabled bool
+	err     error
+}
+
+func (s testStore) Settings() (store.Settings, error) {
+	return store.Settings{AutoUpdateEnabled: s.enabled}, s.err
+}
+func (s testStore) ID() (string, error) { return "test-device", nil }
+
+func testUpdater(t *testing.T) *Updater {
+	t.Helper()
+	u := New(testStore{enabled: true})
+	u.stageDir = filepath.Join(t.TempDir(), "updates")
+	if err := os.Mkdir(u.stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	u.checkURL = "https://example.invalid/api/update"
+	u.version = "1.0.0"
+	u.sign = func(context.Context, []byte) (string, error) { return "test-signature", nil }
+	u.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return nil, fmt.Errorf("unexpected request to %s", req.URL)
+	})}
+	return u
+}
+
+func testRelease() Release {
+	return Release{URL: "https://example.invalid/v2/" + installerName, Version: "v2"}
+}
+
+func hasPending(t *testing.T, u *Updater) bool {
+	t.Helper()
+	r, err := u.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r != nil
+}
+
+func TestCheck(t *testing.T) {
+	t.Parallel()
+	u := testUpdater(t)
+	var signed string
+	u.sign = func(ctx context.Context, data []byte) (string, error) {
+		signed = string(data)
+		return "test-signature", nil
+	}
+	u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query()
+		if r.Method != "GET" || r.URL.Path != "/api/update" || q.Get("nonce") == "" || q.Get("ts") == "" ||
+			q.Get("os") != runtime.GOOS || q.Get("arch") != runtime.GOARCH || q.Get("version") != u.version {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		if (q.Get("id") == "test-device") != (runtime.GOOS == "darwin") {
+			t.Fatalf("unexpected device ID: %s", q.Get("id"))
+		}
+		if r.Header.Get("Authorization") != "test-signature" || signed != "GET,"+r.URL.RequestURI() ||
+			r.UserAgent() != fmt.Sprintf("ollama/%s %s Go/%s %s", u.version, runtime.GOARCH, runtime.Version(), UserAgentOS()) {
+			t.Fatalf("signed %q, headers: %v", signed, r.Header)
+		}
+		return response(200, fmt.Sprintf(`{"url":%q}`, testRelease().URL)), nil
+	})
+	if got, err := u.Check(t.Context()); err != nil || got == nil || *got != testRelease() {
+		t.Fatalf("release = %v, err = %v", got, err)
+	}
+}
+
+func TestCheckPrefersServerVersion(t *testing.T) {
+	u := testUpdater(t)
+	u.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return response(200, `{"version":"0.42.0","url":"https://example.invalid/latest/download.zip"}`), nil
+	})
+	if r, err := u.Check(t.Context()); err != nil || r == nil || r.Version != "0.42.0" {
+		t.Fatalf("release = %v, err = %v", r, err)
+	}
+}
+
+func TestCheckServerResponses(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
 	}{
-		{"empty", ""},
-		{"dot", "."},
-		{"dotdot", ".."},
-		{"posix_parent", "../OllamaSetup.exe"},
-		{"windows_parent", `..\OllamaSetup.exe`},
-		{"posix_absolute_tmp", "/tmp/OllamaSetup.exe"},
-		{"darwin_absolute_app", "/Applications/Ollama.app"},
-		{"darwin_bundle_path", "Ollama.app/Contents/MacOS/Ollama"},
-		{"darwin_user_download", "~/Downloads/Ollama-darwin.zip"},
-		{"windows_absolute", `C:\Users\Public\OllamaSetup.exe`},
-		{"colon", "Ollama:Setup.exe"},
+		{204, ""}, {503, "unavailable"}, {200, "{"}, {200, "{}"}, {200, `{"url":"relative"}`},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if _, err := safeUpdateFilename(tt.filename); err == nil {
-				t.Fatal("expected unsafe filename to be rejected")
+		u := testUpdater(t)
+		u.sign = func(context.Context, []byte) (string, error) { return "", errors.New("key not created yet") }
+		u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Header.Get("Authorization") != "" || r.URL.Query().Get("nonce") == "" {
+				t.Fatal("unexpected unsigned check")
 			}
+			return response(tc.status, tc.body), nil
 		})
+		if r, err := u.Check(t.Context()); r != nil || (err == nil) != (tc.status == 204) {
+			t.Errorf("%+v: release=%v, err=%v", tc, r, err)
+		}
 	}
 }
 
-func setupUpdateTest(t *testing.T) {
-	t.Helper()
-	stage, installer, verify := UpdateStageDir, Installer, VerifyDownload
-	initial, interval, base := UpdateCheckInitialDelay, UpdateCheckInterval, UpdateCheckURLBase
-	t.Cleanup(func() {
-		UpdateStageDir, Installer, VerifyDownload = stage, installer, verify
-		UpdateCheckInitialDelay, UpdateCheckInterval, UpdateCheckURLBase = initial, interval, base
+func TestRejectUnsafeFilename(t *testing.T) {
+	for _, name := range []string{"", ".", "..", "../OllamaSetup.exe", `..\OllamaSetup.exe`, "/tmp/Setup.exe", `C:\Users\Public\Setup.exe`, "Ollama:Setup.exe"} {
+		if err := validateFilename(name); err == nil {
+			t.Errorf("accepted %q", name)
+		}
+	}
+	u := testUpdater(t)
+	u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodHead {
+			t.Fatal("requested unsafe download")
+		}
+		resp := response(200, "")
+		resp.Header.Set("Content-Disposition", `attachment; filename="../OllamaSetup.exe"`)
+		return resp, nil
 	})
-	UpdateStageDir = t.TempDir()
+	if err := u.Download(t.Context(), testRelease()); err == nil || !strings.Contains(err.Error(), "unsafe update filename") {
+		t.Fatalf("download returned %v", err)
+	}
 }
 
-func TestIsNewReleaseAvailable(t *testing.T) {
-	setupUpdateTest(t)
-	level := slog.SetLogLoggerLevel(slog.LevelDebug)
-	t.Cleanup(func() { slog.SetLogLoggerLevel(level) })
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/update.json" {
-			w.Write([]byte(
-				fmt.Sprintf(`{"version": "9.9.9", "url": "%s"}`,
-					server.URL+"/download/"+Installer)))
-			// TODO - wire up the redirects to mimic real behavior
+func TestDownloadReusesMatchingETagAndSize(t *testing.T) {
+	t.Parallel()
+	u := testUpdater(t)
+	gets, verified := 0, 0
+	u.verify = func(path string) error {
+		verified++
+		return nil
+	}
+	u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		res := response(200, "payload")
+		if r.Method == http.MethodGet {
+			gets++
+		}
+		if gets == 0 {
+			res.Header.Set("ETag", "original")
 		} else {
-			slog.Debug("unexpected request", "url", r.URL)
+			res.Header.Set("ETag", `"../escaped"`)
 		}
-	}))
-	defer server.Close()
-	slog.Debug("server", "url", server.URL)
-
-	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}}
-	defer updater.Store.Close() // Ensure database is closed
-	UpdateCheckURLBase = server.URL + "/update.json"
-	updatePresent, resp := updater.checkForUpdate(t.Context())
-	if !updatePresent {
-		t.Fatal("expected update to be available")
-	}
-	if resp.UpdateVersion != "9.9.9" {
-		t.Fatal("unexpected response", "url", resp.UpdateURL, "version", resp.UpdateVersion)
-	}
-}
-
-func TestDownloadNewReleaseRejectsUnsafeHeaderFilename(t *testing.T) {
-	setupUpdateTest(t)
-	Installer = "OllamaSetup.exe"
-	VerifyDownload = func(string) error {
-		t.Fatal("verification should not run for rejected downloads")
-		return nil
-	}
-
-	var getAttempted atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
-			w.Header().Set("ETag", `"safe"`)
-			w.Header().Set("Content-Disposition", `attachment; filename="../OllamaSetup.exe"`)
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		getAttempted.Store(true)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	updater := &Updater{}
-	err := updater.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: server.URL + "/download"})
-	if err == nil || !strings.Contains(err.Error(), "unsafe update filename") {
-		t.Fatalf("expected unsafe filename error, got %v", err)
-	}
-	if getAttempted.Load() {
-		t.Fatal("download should not continue after unsafe filename")
-	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(UpdateStageDir), "OllamaSetup.exe")); err == nil {
-		t.Fatal("download escaped update stage dir")
-	}
-}
-
-func TestDownloadNewReleaseDoesNotUseRawETagAsPathComponent(t *testing.T) {
-	setupUpdateTest(t)
-	Installer = "OllamaSetup.exe"
-	VerifyDownload = func(string) error {
-		return nil
-	}
-
-	payload := []byte("payload")
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("ETag", `"../escaped"`)
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			_, _ = w.Write(payload)
-		}
-	}))
-	defer server.Close()
-
-	updater := &Updater{}
-	if err := updater.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: server.URL + "/download"}); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := os.Stat(filepath.Join(filepath.Dir(UpdateStageDir), "escaped", Installer)); err == nil {
-		t.Fatal("download escaped update stage dir via etag")
-	}
-
-	stageFilename := mustPending(t).path()
-	got, err := os.ReadFile(stageFilename)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != string(payload) {
-		t.Fatalf("unexpected staged payload %q", got)
-	}
-}
-
-func TestDownloadNewReleaseRemovesInterruptedDownload(t *testing.T) {
-	setupUpdateTest(t)
-	VerifyDownload = func(string) error {
-		t.Error("an interrupted download should not be verified")
-		return nil
-	}
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet {
-			// Promise more than is sent, so the connection drops mid-body.
-			w.Header().Set("Content-Length", "1024")
-			_, _ = w.Write([]byte("partial"))
-		}
-	}))
-	defer server.Close()
-
-	updater := &Updater{}
-	err := updater.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: server.URL + "/" + Installer})
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("DownloadNewRelease error = %v, want %v", err, io.ErrUnexpectedEOF)
-	}
-	if IsUpdatePending() {
-		t.Fatal("IsUpdatePending should be false after an interrupted download")
-	}
-
-	files, err := filepath.Glob(filepath.Join(UpdateStageDir, "*", "*"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(files) != 0 {
-		t.Fatalf("interrupted download left files behind: %v", files)
-	}
-}
-
-// stopChecker cancels the background update checker and waits for its
-// goroutine to return. Tests must join it before returning: the goroutine
-// reads package-level knobs (UpdateCheckURLBase, UpdateCheckInterval, ...)
-// that the next test rewrites.
-func stopChecker(t *testing.T, cancel context.CancelFunc, done <-chan struct{}) {
-	t.Helper()
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Error("background update checker did not stop")
-	}
-}
-
-// waitDownloadIdle blocks until no download is in flight, so staged-file
-// handles close before t.TempDir cleanup removes the stage directory. After
-// the context is cancelled a new download can't write (it aborts at the HEAD
-// request), so reaching idle makes cleanup race-free.
-func (u *Updater) waitDownloadIdle() {
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		u.cancelDownloadLock.Lock()
-		idle := u.cancelDownload == nil
-		u.cancelDownloadLock.Unlock()
-		if idle {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
-func TestBackgroundCheckerSkipsAlreadyStagedETagDownload(t *testing.T) {
-	setupUpdateTest(t)
-	Installer = "OllamaSetup.exe"
-	UpdateCheckInitialDelay = time.Millisecond
-	UpdateCheckInterval = 5 * time.Millisecond
-
-	var verifyCount atomic.Int32
-	VerifyDownload = func(string) error {
-		verifyCount.Add(1)
-		return nil
-	}
-
-	headETag := `"old-update"`
-	getETag := `"download-response-etag"`
-	payload := []byte("payload")
-	var headCount atomic.Int32
-	var getCount atomic.Int32
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/update.json":
-			fmt.Fprintf(w, `{"url": "%s/9.9.9/%s"}`, server.URL, Installer)
-		case "/9.9.9/" + Installer:
-			w.Header().Set("Content-Disposition", `attachment; filename="OllamaSetup.exe"`)
-			switch r.Method {
-			case http.MethodHead:
-				etag := headETag
-				if getCount.Load() > 0 {
-					etag = getETag
-				}
-				w.Header().Set("ETag", etag)
-				headCount.Add(1)
-				w.WriteHeader(http.StatusOK)
-			case http.MethodGet:
-				w.Header().Set("ETag", getETag)
-				getCount.Add(1)
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(payload)
-			default:
-				t.Errorf("unexpected request method %s", r.Method)
-				w.WriteHeader(http.StatusMethodNotAllowed)
-			}
-		default:
-			t.Errorf("unexpected request path %s", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer server.Close()
-	UpdateCheckURLBase = server.URL + "/update.json"
-
-	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}}
-	defer updater.Store.Close()
-	settings, err := updater.Store.Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	settings.AutoUpdateEnabled = true
-	if err := updater.Store.SetSettings(settings); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	callbacks := make(chan string, 4)
-	checkerDone := updater.startBackgroundUpdaterChecker(ctx, func(ver string) error {
-		callbacks <- ver
-		return nil
+		return res, nil
 	})
-	defer updater.waitDownloadIdle()
-	defer stopChecker(t, cancel, checkerDone)
-
-	for range 2 {
-		select {
-		case ver := <-callbacks:
-			if ver != "9.9.9" {
-				t.Fatalf("update version from URL = %q, want 9.9.9", ver)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for repeated update checks")
-		}
-	}
-	cancel()
-
-	stage := mustPending(t)
-	if stage.ETag != getETag {
-		t.Fatalf("stored ETag = %s, want %s", stage.ETag, getETag)
-	}
-	stageFilename := stage.path()
-	got, err := os.ReadFile(stageFilename)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != string(payload) {
-		t.Fatalf("unexpected staged payload %q", got)
-	}
-
-	if headCount.Load() < 2 {
-		t.Fatalf("HEAD count = %d, want at least 2", headCount.Load())
-	}
-	if getCount.Load() != 1 {
-		t.Fatalf("GET count = %d, want 1", getCount.Load())
-	}
-	if verifyCount.Load() != 1 {
-		t.Fatalf("verification count = %d, want 1", verifyCount.Load())
-	}
-	if !IsUpdatePending() {
-		t.Fatal("IsUpdatePending should stay true for already staged update")
-	}
-}
-
-func TestBackgoundChecker(t *testing.T) {
-	setupUpdateTest(t)
-	haveUpdate := false
-	verified := false
-	// Buffered + non-blocking send: the checker keeps calling cb every
-	// UpdateCheckInterval, and a blocking send would wedge its goroutine once
-	// the test stops receiving.
-	done := make(chan int, 1)
-	cb := func(ver string) error {
-		haveUpdate = true
-		select {
-		case done <- 0:
-		default:
-		}
-		return nil
-	}
-	stallTimer := time.NewTimer(5 * time.Second)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	UpdateCheckInitialDelay = 5 * time.Millisecond
-	UpdateCheckInterval = 5 * time.Millisecond
-	VerifyDownload = func(string) error {
-		verified = true
-		return nil
-	}
-
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/update.json" {
-			w.Write([]byte(
-				fmt.Sprintf(`{"version": "9.9.9", "url": "%s"}`,
-					server.URL+"/9.9.9/"+Installer)))
-			// TODO - wire up the redirects to mimic real behavior
-		} else if r.URL.Path == "/9.9.9/"+Installer {
-			buf := &bytes.Buffer{}
-			zw := zip.NewWriter(buf)
-			zw.Close()
-			io.Copy(w, buf)
-		} else {
-			slog.Debug("unexpected request", "url", r.URL)
-		}
-	}))
-	defer server.Close()
-	UpdateCheckURLBase = server.URL + "/update.json"
-
-	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}}
-	defer updater.Store.Close()
-
-	settings, err := updater.Store.Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	settings.AutoUpdateEnabled = true
-	if err := updater.Store.SetSettings(settings); err != nil {
-		t.Fatal(err)
-	}
-
-	checkerDone := updater.startBackgroundUpdaterChecker(ctx, cb)
-	defer updater.waitDownloadIdle()
-	defer stopChecker(t, cancel, checkerDone)
-	select {
-	case <-stallTimer.C:
-		t.Fatal("stalled")
-	case <-done:
-		if !haveUpdate {
-			t.Fatal("no update received")
-		}
-		if !verified {
-			t.Fatal("unverified")
-		}
-	}
-}
-
-func TestAutoUpdateDisabledSkipsDownload(t *testing.T) {
-	setupUpdateTest(t)
-	var downloadAttempted atomic.Bool
-	done := make(chan struct{})
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	UpdateCheckInitialDelay = 5 * time.Millisecond
-	UpdateCheckInterval = 5 * time.Millisecond
-	VerifyDownload = func(string) error {
-		return nil
-	}
-
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/update.json" {
-			w.Write([]byte(
-				fmt.Sprintf(`{"version": "9.9.9", "url": "%s"}`,
-					server.URL+"/9.9.9/"+Installer)))
-		} else if r.URL.Path == "/9.9.9/"+Installer {
-			downloadAttempted.Store(true)
-			buf := &bytes.Buffer{}
-			zw := zip.NewWriter(buf)
-			zw.Close()
-			io.Copy(w, buf)
-		}
-	}))
-	defer server.Close()
-	UpdateCheckURLBase = server.URL + "/update.json"
-
-	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}}
-	defer updater.Store.Close()
-
-	// Ensure auto-update is disabled
-	settings, err := updater.Store.Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	settings.AutoUpdateEnabled = false
-	if err := updater.Store.SetSettings(settings); err != nil {
-		t.Fatal(err)
-	}
-
-	cb := func(ver string) error {
-		t.Error("callback should not be called when auto-update is disabled")
-		return nil
-	}
-
-	checkerDone := updater.startBackgroundUpdaterChecker(ctx, cb)
-	defer updater.waitDownloadIdle()
-	defer stopChecker(t, cancel, checkerDone)
-
-	// Wait enough time for multiple check cycles
-	time.Sleep(50 * time.Millisecond)
-	close(done)
-
-	if downloadAttempted.Load() {
-		t.Fatal("download should not be attempted when auto-update is disabled")
-	}
-}
-
-func TestBackgroundCheckerRemovesPartialDownloads(t *testing.T) {
-	setupUpdateTest(t)
-	UpdateCheckInitialDelay = 5 * time.Millisecond
-	UpdateCheckInterval = 5 * time.Millisecond
-
-	staged := filepath.Join(UpdateStageDir, "etag", Installer)
-	partial := staged + ".partial"
-	if err := os.MkdirAll(filepath.Dir(staged), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{staged, partial} {
-		if err := os.WriteFile(name, []byte("installer"), 0o755); err != nil {
+	for i, want := range []int{1, 1, 2} {
+		if err := u.Download(t.Context(), testRelease()); err != nil {
 			t.Fatal(err)
 		}
+		s := mustPending(t, u)
+		if gets != want || verified != want || s.ETag != `"../escaped"` || filepath.Dir(filepath.Dir(s.path())) != u.stageDir {
+			t.Fatalf("gets=%d, verified=%d, stage=%+v", gets, verified, s)
+		}
+		if err := s.unchanged(); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			if err := os.WriteFile(s.path(), []byte("short"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
+}
 
-	// No update is offered, so no download runs to clear the stage dir.
-	checked := make(chan struct{}, 1)
+func TestCancelHTTPDownload(t *testing.T) {
+	t.Parallel()
+	u := testUpdater(t)
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
+		if r.Method == http.MethodHead {
+			return
+		}
+		w.Header().Set("Content-Length", "4096")
+		_, _ = io.WriteString(w, "incomplete")
+		w.(http.Flusher).Flush()
+		close(started)
+		<-r.Context().Done()
+		close(cancelled)
+	}))
+	defer server.Close()
+	u.client = server.Client()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- u.Download(ctx, Release{URL: server.URL}) }()
+	<-started
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) || hasPending(t, u) {
+		t.Fatalf("download returned %v", err)
+	}
+	<-cancelled
+}
+
+func TestRunDisabledAndReenabled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := testUpdater(t)
+		u.store = testStore{}
+		var checks, gets int
+		u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/update" {
+				checks++
+				return response(200, fmt.Sprintf(`{"url":%q}`, testRelease().URL)), nil
+			}
+			if r.Method == http.MethodGet {
+				gets++
+			}
+			return response(200, "payload"), nil
+		})
+		u.verify = func(string) error { return nil }
+		var notifications []string
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go u.Run(ctx, func(version string) error { notifications = append(notifications, version); return nil })
+		<-time.After(time.Hour + 3*time.Second)
+		synctest.Wait()
+		if checks != 2 || gets != 0 || len(notifications) != 0 {
+			t.Fatalf("checks=%d gets=%d notifications=%v", checks, gets, notifications)
+		}
+		u.store = testStore{enabled: true}
+		u.PreferencesChanged()
+		synctest.Wait()
+		if checks != 3 || gets != 1 || len(notifications) != 1 || notifications[0] != "v2" {
+			t.Fatalf("checks=%d gets=%d notifications=%v", checks, gets, notifications)
+		}
+		u.store = testStore{}
+		u.PreferencesChanged()
+		u.store = testStore{enabled: true}
+		u.PreferencesChanged()
+		synctest.Wait()
+		if checks != 3 || gets != 1 || len(notifications) != 2 {
+			t.Fatalf("checks=%d gets=%d notifications=%v", checks, gets, notifications)
+		}
+	})
+}
+
+func TestLongDownloadKeepsChecking(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := testUpdater(t)
+		u.verify = func(string) error { return nil }
+		var checks, gets int
+		u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/api/update" {
+				if req.Header.Get("Authorization") != "test-signature" {
+					t.Error("unsigned heartbeat")
+				}
+				checks++
+				return response(200, fmt.Sprintf(`{"url":%q}`, testRelease().URL)), nil
+			}
+			if req.Method == http.MethodHead {
+				return response(200, ""), nil
+			}
+			gets++
+			resp := response(200, "")
+			reader, writer := io.Pipe()
+			resp.Body = reader
+			resp.ContentLength = 361
+			go func() {
+				defer writer.Close()
+				for range 361 {
+					<-time.After(time.Minute)
+					if _, err := io.WriteString(writer, "a"); err != nil {
+						return
+					}
+				}
+			}()
+			return resp, nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			u.Run(ctx, func(string) error { cancel(); return nil })
+		}()
+		<-time.After(362 * time.Minute)
+		synctest.Wait()
 		select {
-		case checked <- struct{}{}:
+		case <-done:
 		default:
+			t.Fatal("download did not finish")
 		}
-	}))
-	defer server.Close()
-	UpdateCheckURLBase = server.URL + "/update.json"
-
-	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}}
-	defer updater.Store.Close()
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	checkerDone := updater.startBackgroundUpdaterChecker(ctx, func(string) error { return nil })
-	defer stopChecker(t, cancel, checkerDone)
-
-	select {
-	case <-checked:
-	case <-time.After(10 * time.Second):
-		t.Fatal("no update check ran")
-	}
-
-	if _, err := os.Stat(partial); !os.IsNotExist(err) {
-		t.Errorf("partial download was not removed: %v", err)
-	}
-	if _, err := os.Stat(staged); !os.IsNotExist(err) {
-		t.Errorf("untracked legacy installer was not removed: %v", err)
-	}
+		if checks != 7 || gets != 1 || !hasPending(t, u) {
+			t.Fatalf("checks=%d, gets=%d", checks, gets)
+		}
+	})
 }
 
-func TestAutoUpdateReenabledDownloadsUpdate(t *testing.T) {
-	setupUpdateTest(t)
-	var downloadAttempted atomic.Bool
-	callbackCalled := make(chan struct{}, 1)
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	UpdateCheckInitialDelay = 5 * time.Millisecond
-	UpdateCheckInterval = 5 * time.Millisecond
-	VerifyDownload = func(string) error {
-		return nil
-	}
-
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/update.json" {
-			w.Write([]byte(
-				fmt.Sprintf(`{"version": "9.9.9", "url": "%s"}`,
-					server.URL+"/9.9.9/"+Installer)))
-		} else if r.URL.Path == "/9.9.9/"+Installer {
-			downloadAttempted.Store(true)
-			buf := &bytes.Buffer{}
-			zw := zip.NewWriter(buf)
-			zw.Close()
-			io.Copy(w, buf)
+func TestRunJoinsDownloadAndCleansAbandonedFiles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := testUpdater(t)
+		old := filepath.Join(u.stageDir, "old", installerName)
+		if err := os.MkdirAll(filepath.Dir(old), 0o700); err != nil {
+			t.Fatal(err)
 		}
-	}))
-	defer server.Close()
-	UpdateCheckURLBase = server.URL + "/update.json"
-
-	upd := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}}
-	defer upd.Store.Close()
-
-	// Start with auto-update disabled
-	settings, err := upd.Store.Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	settings.AutoUpdateEnabled = false
-	if err := upd.Store.SetSettings(settings); err != nil {
-		t.Fatal(err)
-	}
-
-	cb := func(ver string) error {
-		select {
-		case callbackCalled <- struct{}{}:
-		default:
+		for _, path := range []string{old, old + ".partial"} {
+			if err := os.WriteFile(path, []byte("legacy"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
-		return nil
-	}
-
-	checkerDone := upd.startBackgroundUpdaterChecker(ctx, cb)
-	defer upd.waitDownloadIdle()
-	defer stopChecker(t, cancel, checkerDone)
-
-	// Wait for a few cycles with auto-update disabled - no download should happen
-	time.Sleep(50 * time.Millisecond)
-	if downloadAttempted.Load() {
-		t.Fatal("download should not happen while auto-update is disabled")
-	}
-
-	// Re-enable auto-update
-	settings.AutoUpdateEnabled = true
-	if err := upd.Store.SetSettings(settings); err != nil {
-		t.Fatal(err)
-	}
-
-	// Wait for the checker to pick it up and download
-	select {
-	case <-callbackCalled:
-		// Success: download happened and callback was called after re-enabling
-		if !downloadAttempted.Load() {
-			t.Fatal("expected download to be attempted after re-enabling")
+		started, stopped := false, false
+		u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/update" {
+				return response(200, fmt.Sprintf(`{"url":%q}`, testRelease().URL)), nil
+			}
+			started = true
+			<-r.Context().Done()
+			stopped = true
+			return nil, r.Context().Err()
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			u.Run(ctx, func(string) error { t.Error("unexpected notification"); return nil })
+		}()
+		<-time.After(3 * time.Second)
+		synctest.Wait()
+		cancel()
+		<-done
+		if !started || !stopped {
+			t.Fatal("background download was not joined")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("expected download and callback after re-enabling auto-update")
-	}
+		if _, err := os.Stat(old + ".partial"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("partial file: %v", err)
+		}
+		if _, err := os.Stat(old); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("legacy installer still present: %v", err)
+		}
+	})
 }
 
-func TestCancelOngoingDownload(t *testing.T) {
-	setupUpdateTest(t)
-	downloadStarted := make(chan struct{})
-	downloadCancelled := make(chan struct{})
-
-	ctx := t.Context()
-	VerifyDownload = func(string) error {
-		return nil
-	}
-
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/update.json" {
-			w.Write([]byte(
-				fmt.Sprintf(`{"version": "9.9.9", "url": "%s"}`,
-					server.URL+"/9.9.9/"+Installer)))
-		} else if r.URL.Path == "/9.9.9/"+Installer {
-			if r.Method == http.MethodHead {
-				w.Header().Set("Content-Length", "1000000")
-				w.WriteHeader(http.StatusOK)
-				return
-			}
-			// Signal that download has started
-			close(downloadStarted)
-			// Wait for cancellation or timeout
-			select {
-			case <-r.Context().Done():
-				close(downloadCancelled)
-				return
-			case <-time.After(5 * time.Second):
-				t.Error("download was not cancelled in time")
-			}
+func TestCheckDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := testUpdater(t)
+		u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})
+		if _, err := u.Check(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stalled check: %v", err)
 		}
-	}))
-	defer server.Close()
-	UpdateCheckURLBase = server.URL + "/update.json"
-
-	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}}
-	defer updater.Store.Close()
-
-	_, resp := updater.checkForUpdate(ctx)
-
-	// Start download in goroutine
-	downloadDone := make(chan struct{})
-	go func() {
-		defer close(downloadDone)
-		_ = updater.DownloadNewRelease(ctx, resp)
-	}()
-
-	// Wait for download to start
-	select {
-	case <-downloadStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("download did not start in time")
-	}
-
-	// Cancel the download
-	updater.CancelOngoingDownload()
-
-	// Verify cancellation was received
-	select {
-	case <-downloadCancelled:
-		// Success
-	case <-time.After(2 * time.Second):
-		t.Fatal("download cancellation was not received by server")
-	}
-
-	// Wait for the download goroutine to unwind: it drags along a background
-	// update-check loop that reads package-level knobs the next test rewrites.
-	<-downloadDone
-}
-
-func TestTriggerImmediateCheck(t *testing.T) {
-	setupUpdateTest(t)
-	checkCount := atomic.Int32{}
-	checkDone := make(chan struct{}, 10)
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	// Set a very long interval so only TriggerImmediateCheck causes checks
-	UpdateCheckInitialDelay = 1 * time.Millisecond
-	UpdateCheckInterval = 1 * time.Hour
-	VerifyDownload = func(string) error {
-		return nil
-	}
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/update.json" {
-			checkCount.Add(1)
-			select {
-			case checkDone <- struct{}{}:
-			default:
-			}
-			// Return no update available
-			w.WriteHeader(http.StatusNoContent)
-		}
-	}))
-	defer server.Close()
-	UpdateCheckURLBase = server.URL + "/update.json"
-
-	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "test.db")}}
-	defer updater.Store.Close()
-
-	cb := func(ver string) error {
-		return nil
-	}
-
-	checkerDone := updater.startBackgroundUpdaterChecker(ctx, cb)
-	defer updater.waitDownloadIdle()
-	defer stopChecker(t, cancel, checkerDone)
-
-	// Wait for the initial check that fires after the initial delay
-	select {
-	case <-checkDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("initial check did not happen")
-	}
-
-	initialCount := checkCount.Load()
-
-	// Trigger immediate check
-	updater.TriggerImmediateCheck()
-
-	// Wait for the triggered check
-	select {
-	case <-checkDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("triggered check did not happen")
-	}
-
-	finalCount := checkCount.Load()
-	if finalCount <= initialCount {
-		t.Fatalf("TriggerImmediateCheck did not cause additional check: initial=%d, final=%d", initialCount, finalCount)
-	}
+	})
 }

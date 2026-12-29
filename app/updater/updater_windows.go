@@ -39,58 +39,20 @@ type cryptAttributes struct {
 	Attributes unsafe.Pointer
 }
 
-type OSVERSIONINFOEXW struct {
-	dwOSVersionInfoSize uint32
-	dwMajorVersion      uint32
-	dwMinorVersion      uint32
-	dwBuildNumber       uint32
-	dwPlatformId        uint32
-	szCSDVersion        [128]uint16
-	wServicePackMajor   uint16
-	wServicePackMinor   uint16
-	wSuiteMask          uint16
-	wProductType        uint8
-	wReserved           uint8
+const installerName = "OllamaSetup.exe"
+
+type paths struct {
+	stageDir string
 }
 
-func init() {
-	VerifyDownload = verifyDownload
-	localAppData := os.Getenv("LOCALAPPDATA")
-	appDataDir := filepath.Join(localAppData, "Ollama")
-
-	// Use a distinct update staging directory from the old desktop app
-	// to avoid double upgrades on the transition
-	UpdateStageDir = filepath.Join(appDataDir, "updates_v2")
-
-	UpgradeLogFile = filepath.Join(appDataDir, "upgrade.log")
-	Installer = "OllamaSetup.exe"
-	UpgradeMarkerFile = filepath.Join(appDataDir, "upgraded")
-
-	loadOSVersion()
+func defaultPaths() paths {
+	// Preserve the separate cache used by the current desktop app.
+	return paths{stageDir: filepath.Join(os.Getenv("LOCALAPPDATA"), "Ollama", "updates_v2")}
 }
 
-func loadOSVersion() {
-	UserAgentOS = "Windows"
-	verInfo := OSVERSIONINFOEXW{}
-	verInfo.dwOSVersionInfoSize = uint32(unsafe.Sizeof(verInfo))
-	ntdll, err := windows.LoadDLL("ntdll.dll")
-	if err != nil {
-		slog.Warn("unable to find ntdll", "error", err)
-		return
-	}
-	defer ntdll.Release()
-	pRtlGetVersion, err := ntdll.FindProc("RtlGetVersion")
-	if err != nil {
-		slog.Warn("unable to locate RtlGetVersion", "error", err)
-		return
-	}
-	status, _, err := pRtlGetVersion.Call(uintptr(unsafe.Pointer(&verInfo)))
-	if status < 0x80000000 { // Success or Informational
-		// Note: Windows 11 reports 10.0.22000 or newer
-		UserAgentOS = fmt.Sprintf("Windows/%d.%d.%d", verInfo.dwMajorVersion, verInfo.dwMinorVersion, verInfo.dwBuildNumber)
-	} else {
-		slog.Warn("unable to get OS version", "error", err)
-	}
+func UserAgentOS() string {
+	v := windows.RtlGetVersion()
+	return fmt.Sprintf("Windows/%d.%d.%d", v.MajorVersion, v.MinorVersion, v.BuildNumber)
 }
 
 func lockFile(f *os.File) error {
@@ -104,8 +66,8 @@ func lockFile(f *os.File) error {
 // Older updaters moved Setup out of the cache before launching it. The
 // installer can still be running when it starts the new app. Try again on
 // every launch, even after the upgrade marker has been consumed.
-func cleanupInstallFiles(ctx context.Context) {
-	path := filepath.Join(filepath.Dir(UpdateStageDir), Installer)
+func (u *Updater) cleanupInstallFiles(ctx context.Context) {
+	path := filepath.Join(filepath.Dir(u.stageDir), installerName)
 	for attempt := 0; ; attempt++ {
 		err := os.Remove(path)
 		if err == nil || errors.Is(err, os.ErrNotExist) {
@@ -123,11 +85,9 @@ func cleanupInstallFiles(ctx context.Context) {
 	}
 }
 
-func DoPostUpgradeCleanup() error {
-	return os.Remove(UpgradeMarkerFile)
-}
+func (u *Updater) cleanupLegacyUpgrade() error { return nil }
 
-func verifyDownload(bundle string) error {
+func (paths) verifyDownload(bundle string) error {
 	slog.Debug("verifying update", "bundle", bundle)
 
 	if err := verifyWindowsInstallerSignature(bundle); err != nil {

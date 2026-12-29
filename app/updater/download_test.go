@@ -7,10 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -47,10 +45,10 @@ func TestDownloadRetries(t *testing.T) {
 		{"body", 2, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			setupUpdateTest(t)
 			synctest.Test(t, func(t *testing.T) {
+				u := testUpdater(t)
 				var attempts, verified int
-				VerifyDownload = func(string) error {
+				u.verify = func(string) error {
 					verified++
 					if tt.name == "verify" {
 						return errors.New("rejected")
@@ -96,10 +94,10 @@ func TestDownloadRetries(t *testing.T) {
 					}
 					return response(200, "full"), nil
 				})
-				u := &Updater{client: &http.Client{Transport: tr}}
-				err := u.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: "https://example.invalid/file"})
-				if (err == nil) != tt.success || attempts != tt.attempts || IsUpdatePending() != tt.success {
-					t.Fatalf("attempts = %d, downloaded = %v, err = %v", attempts, IsUpdatePending(), err)
+				u.client.Transport = tr
+				err := u.Download(t.Context(), Release{URL: "https://example.invalid/file"})
+				if (err == nil) != tt.success || attempts != tt.attempts || hasPending(t, u) != tt.success {
+					t.Fatalf("attempts = %d, downloaded = %v, err = %v", attempts, hasPending(t, u), err)
 				}
 				if (tt.name == "body" || tt.name == "partial stall" || tt.name == "headers") && !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("want timeout, got %v", err)
@@ -107,7 +105,7 @@ func TestDownloadRetries(t *testing.T) {
 				if (verified == 1) != (tt.success || tt.name == "verify") {
 					t.Errorf("verification count = %d", verified)
 				}
-				files, err := filepath.Glob(filepath.Join(UpdateStageDir, "*", "*"))
+				files, err := filepath.Glob(filepath.Join(u.stageDir, "*", "*"))
 				if err != nil || len(files) > 1 || (len(files) == 1) != tt.success {
 					t.Fatalf("files = %v, err = %v", files, err)
 				}
@@ -125,12 +123,12 @@ func TestDownloadRetryAfter(t *testing.T) {
 		{http.MethodGet, http.StatusServiceUnavailable},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
-			setupUpdateTest(t)
 			synctest.Test(t, func(t *testing.T) {
-				VerifyDownload = func(string) error { return nil }
+				u := testUpdater(t)
+				u.verify = func(string) error { return nil }
 				start := time.Now()
 				var calls int
-				u := &Updater{client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					calls++
 					if req.Method == tc.method && time.Since(start) < 2*time.Hour {
 						resp := response(tc.status, "")
@@ -142,9 +140,9 @@ func TestDownloadRetryAfter(t *testing.T) {
 						return resp, nil
 					}
 					return response(200, "full"), nil
-				})}}
+				})
 				download := func() error {
-					return u.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: "https://example.invalid/file"})
+					return u.Download(t.Context(), testRelease())
 				}
 				if err := download(); err == nil || time.Since(start) != 0 {
 					t.Fatalf("expected immediate deferral, got %v after %v", err, time.Since(start))
@@ -171,64 +169,23 @@ func (b stalledBody) Read([]byte) (int, error) {
 }
 
 func TestCancelDuringBackoff(t *testing.T) {
-	setupUpdateTest(t)
 	synctest.Test(t, func(t *testing.T) {
+		u := testUpdater(t)
 		attempts := 0
 		tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			attempts++
 			return response(503, ""), nil
 		})
-		u := &Updater{client: &http.Client{Transport: tr}}
+		u.client.Transport = tr
+		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
 		go func() {
-			done <- u.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: "https://example.invalid/file"})
+			done <- u.Download(ctx, Release{URL: "https://example.invalid/file"})
 		}()
 		synctest.Wait()
-		u.CancelOngoingDownload()
+		cancel()
 		if err := <-done; !errors.Is(err, context.Canceled) || attempts != 1 {
 			t.Fatalf("err = %v, attempts = %d", err, attempts)
-		}
-	})
-}
-
-func TestLongDownloadKeepsChecking(t *testing.T) {
-	setupUpdateTest(t)
-	VerifyDownload = func(string) error { return nil }
-	UpdateCheckInterval = time.Hour
-	UpdateCheckURLBase = "https://example.invalid/api/update"
-	synctest.Test(t, func(t *testing.T) {
-		var checks atomic.Int32
-		tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if req.URL.Path == "/api/update" {
-				checks.Add(1)
-				return response(204, ""), nil
-			}
-			if req.Method == http.MethodHead {
-				return response(200, ""), nil
-			}
-			resp := response(200, "")
-			resp.ContentLength = 361
-			reader, writer := io.Pipe()
-			resp.Body = reader
-			go func() {
-				defer writer.Close()
-				// A slow transfer can run past six hours without stalling.
-				for range 361 {
-					<-time.After(time.Minute)
-					if _, err := io.WriteString(writer, "a"); err != nil {
-						return
-					}
-				}
-			}()
-			return resp, nil
-		})
-		u := &Updater{client: &http.Client{Transport: tr}}
-		err := u.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: "https://example.invalid/file"})
-		if err != nil || checks.Load() != 6 {
-			t.Fatalf("err = %v, checks = %d", err, checks.Load())
-		}
-		if _, err := os.Stat(mustPending(t).path()); err != nil {
-			t.Fatal(err)
 		}
 	})
 }

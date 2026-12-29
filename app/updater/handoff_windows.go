@@ -31,12 +31,12 @@ func (u *Updater) startInstall(interactive bool) error {
 	if err != nil {
 		return err
 	}
-	helper := filepath.Join(UpdateStageDir, helperName)
+	helper := filepath.Join(u.stageDir, helperName)
 	if err := copyHelper(original, helper); err != nil {
 		return fmt.Errorf("prepare update helper: %w", err)
 	}
 	cmd := exec.Command(helper, HelperFlag, strconv.FormatBool(interactive))
-	cmd.Dir = UpdateStageDir
+	cmd.Dir = u.stageDir
 	// Large installers can take several minutes to hash and verify on a slow disk.
 	return u.startHelper(cmd, 5*time.Minute, interactive)
 }
@@ -99,26 +99,30 @@ func copyHelper(original, helper string) error {
 	return closeErr
 }
 
+func (u *Updater) upgradeLogFile() string {
+	return filepath.Join(filepath.Dir(u.stageDir), "upgrade.log")
+}
+
 // RunHelper runs before normal desktop startup. The helper holds the stage
 // lock from selection through verification, installation and relaunch.
 func RunHelper(mode string) error {
+	st := &store.Store{}
+	defer st.Close()
+	u := New(st)
 	interactive, err := strconv.ParseBool(mode)
 	if err != nil {
 		return err
 	}
 	exe, err := os.Executable()
-	if err != nil || !strings.EqualFold(exe, filepath.Join(UpdateStageDir, helperName)) {
+	if err != nil || !strings.EqualFold(exe, filepath.Join(u.stageDir, helperName)) {
 		return errors.New("unexpected update helper path")
 	}
-	log, err := os.OpenFile(filepath.Join(filepath.Dir(UpgradeLogFile), "upgrade-result.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	log, err := os.OpenFile(filepath.Join(filepath.Dir(u.stageDir), "upgrade-result.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	defer log.Close()
 	slog.SetDefault(slog.New(slog.NewTextHandler(log, nil)))
-	st := &store.Store{}
-	defer st.Close()
-	u := &Updater{Store: st}
 	if err := u.installPending(interactive); err != nil {
 		slog.Error("update failed", "error", err)
 		return err
@@ -148,7 +152,11 @@ func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 		}
 		return result
 	}
-	return finishInstall(stage, result, func() error {
+	if result != nil && inno.CheckRunning() != nil {
+		// Another installer owns relaunch.
+		return result
+	}
+	return u.finishInstall(stage, result, func() error {
 		// Fast startup avoids immediately retrying a failed update.
 		relaunch := exec.Command(app, "hidden", "--fast-startup")
 		relaunch.Dir = filepath.Dir(app)
@@ -179,7 +187,7 @@ func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent win
 		return false, err
 	}
 	defer windows.CloseHandle(h)
-	if err := VerifyDownload(stage.path()); err != nil {
+	if err := u.verify(stage.path()); err != nil {
 		return false, fmt.Errorf("%w: %w", errRejectedInstaller, err)
 	}
 	if err := inno.CheckRunning(); err != nil {
@@ -188,7 +196,7 @@ func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent win
 	if !interactive && !u.automaticUpdatesEnabled() {
 		return false, errAutomaticUpdatesDisabled
 	}
-	cmd := inno.Command(stage.path(), UpgradeLogFile, interactive)
+	cmd := inno.Command(stage.path(), u.upgradeLogFile(), interactive)
 	if _, err := fmt.Fprintln(os.Stdout, "ready"); err != nil {
 		return false, err
 	}
@@ -201,25 +209,20 @@ func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent win
 		return false, errors.New("timed out waiting for desktop shutdown")
 	}
 
-	slog.Info("starting installer", "version", stage.UpdateVersion, "log", UpgradeLogFile)
+	slog.Info("starting installer", "version", stage.Version, "log", u.upgradeLogFile())
 	return true, inno.Run(cmd)
 }
 
-func finishInstall(stage *stagedUpdate, result error, relaunch func() error) error {
+func (u *Updater) finishInstall(stage *stagedUpdate, result error, relaunch func() error) error {
 	if result == nil {
 		slog.Info("installation completed", "exit", 0)
-		if err := os.WriteFile(UpgradeMarkerFile, nil, 0o600); err != nil {
-			slog.Warn("write upgrade marker", "error", err)
-		}
+		u.markUpgraded()
 		stage.discard()
-	} else if err := inno.CheckRunning(); err != nil {
-		// Another installer owns relaunch.
-		return result
 	}
 	if err := relaunch(); err != nil {
 		if result == nil {
 			// Leave the next explicit launch visible.
-			_ = os.Remove(UpgradeMarkerFile)
+			_ = os.Remove(u.markerFile())
 		}
 		return errors.Join(ErrRelaunchFailed, result, err)
 	}

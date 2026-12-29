@@ -28,15 +28,32 @@ import (
 const (
 	updateArchiveRoot = "Ollama.app"
 	bundleTempPrefix  = ".ollama-update-"
+	SystemWidePath    = "/Applications/Ollama.app"
+	installerName     = "Ollama-darwin.zip"
 )
 
-var (
-	appBackupDir   string
-	SystemWidePath = "/Applications/Ollama.app"
-)
+type paths struct {
+	stageDir      string
+	bundlePath    string
+	runningBundle os.FileInfo
+}
 
-var BundlePath = func() string {
-	if bundle := alreadyMoved(); bundle != "" {
+func defaultPaths() paths {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		slog.Warn("unable to determine user cache dir, falling back to tmpdir", "error", err)
+		cache = os.TempDir()
+	}
+	bundle := findBundle()
+	// Remember the resolved directory before a manual install can replace it.
+	original, _ := os.Stat(bundle)
+	return paths{stageDir: filepath.Join(cache, "ollama", "updates"), bundlePath: bundle, runningBundle: original}
+}
+
+func (u *Updater) BundlePath() string { return u.bundlePath }
+
+func findBundle() string {
+	if bundle := alreadyMoved(SystemWidePath); bundle != "" {
 		return bundle
 	}
 
@@ -52,44 +69,14 @@ var BundlePath = func() string {
 	}
 
 	return filepath.Dir(filepath.Dir(filepath.Dir(exe)))
-}()
+}
 
-// Remember the resolved directory before a manual install can replace it.
-var runningBundle, _ = os.Stat(BundlePath)
-
-func init() {
-	VerifyDownload = verifyDownload
-	Installer = "Ollama-darwin.zip"
-	home, err := os.UserHomeDir()
-	if err != nil {
-		panic(err)
-	}
-
+func UserAgentOS() string {
 	var uts unix.Utsname
-	if err := unix.Uname(&uts); err == nil {
-		sysname := unix.ByteSliceToString(uts.Sysname[:])
-		release := unix.ByteSliceToString(uts.Release[:])
-		UserAgentOS = fmt.Sprintf("%s/%s", sysname, release)
-	} else {
-		slog.Warn("unable to determine OS version", "error", err)
-		UserAgentOS = "Darwin"
+	if err := unix.Uname(&uts); err != nil {
+		return "Darwin"
 	}
-
-	// TODO handle failure modes here, and developer mode better...
-
-	// Executable = Ollama.app/Contents/MacOS/Ollama
-
-	UpgradeLogFile = filepath.Join(home, ".ollama", "logs", "upgrade.log")
-
-	cacheDir, err := os.UserCacheDir()
-	if err != nil {
-		slog.Warn("unable to determine user cache dir, falling back to tmpdir", "error", err)
-		cacheDir = os.TempDir()
-	}
-	appDataDir := filepath.Join(cacheDir, "ollama")
-	UpgradeMarkerFile = filepath.Join(appDataDir, "upgraded")
-	appBackupDir = filepath.Join(appDataDir, "backup")
-	UpdateStageDir = filepath.Join(appDataDir, "updates")
+	return fmt.Sprintf("%s/%s", unix.ByteSliceToString(uts.Sysname[:]), unix.ByteSliceToString(uts.Release[:]))
 }
 
 func lockFile(f *os.File) error {
@@ -106,15 +93,13 @@ func (u *Updater) startInstall(interactive bool) error {
 
 func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 	bundle := stage.path()
-	if err := u.installBundle(bundle, BundlePath, interactive, verifyExtractedBundle); err != nil {
+	if err := u.installBundle(bundle, u.bundlePath, interactive, verifyExtractedBundle); err != nil {
 		if errors.Is(err, errInvalidBundle) || errors.Is(err, ErrUpdateObsolete) {
 			stage.discard()
 		}
 		return err
 	}
-	if err := os.WriteFile(UpgradeMarkerFile, nil, 0o600); err != nil {
-		slog.Warn("unable to create marker file", "file", UpgradeMarkerFile, "error", err)
-	}
+	u.markUpgraded()
 	stage.discard()
 	return nil
 }
@@ -149,7 +134,7 @@ func (u *Updater) installBundle(archive, installed string, interactive bool, ver
 	if err != nil || !original.IsDir() {
 		return fmt.Errorf("invalid installation path %s", installed)
 	}
-	if runningBundle != nil && !os.SameFile(runningBundle, original) {
+	if u.runningBundle != nil && !os.SameFile(u.runningBundle, original) {
 		return ErrUpdateObsolete
 	}
 	file, err := os.Open(archive)
@@ -278,8 +263,8 @@ func lockBundleDir(path string) (*os.File, error) {
 	return os.OpenFile(path, unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_EXLOCK|unix.O_NONBLOCK, 0)
 }
 
-func cleanupInstallFiles(_ context.Context) {
-	cleanupBundleDirs(BundlePath)
+func (u *Updater) cleanupInstallFiles(_ context.Context) {
+	cleanupBundleDirs(u.bundlePath)
 }
 
 // An interrupted swap can leave either copy in the temporary directory.
@@ -329,19 +314,13 @@ func mayAuthorizeReplacement(installed string, interactive bool, err error) bool
 	return interactive && installed == SystemWidePath && errors.Is(err, os.ErrPermission) && !errors.Is(err, errInvalidBundle)
 }
 
-func DoPostUpgradeCleanup() error {
-	slog.Debug("post upgrade cleanup", "backup", appBackupDir)
-	err := os.RemoveAll(appBackupDir)
-	if err != nil {
-		return err
-	}
-	slog.Debug("post upgrade cleanup", "old", UpgradeMarkerFile)
-	return os.Remove(UpgradeMarkerFile)
+func (u *Updater) cleanupLegacyUpgrade() error {
+	return os.RemoveAll(filepath.Join(filepath.Dir(u.stageDir), "backup"))
 }
 
 var errInvalidBundle = errors.New("invalid update bundle")
 
-func verifyDownload(bundle string) error {
+func (p paths) verifyDownload(bundle string) error {
 	dir, err := os.MkdirTemp("", "ollama_update_verify")
 	if err != nil {
 		return err
@@ -350,8 +329,8 @@ func verifyDownload(bundle string) error {
 	if err := extractAndVerify(bundle, dir, verifyExtractedBundle); err != nil {
 		return err
 	}
-	if BundlePath != "" {
-		return checkBundleVersion(filepath.Join(dir, updateArchiveRoot), BundlePath)
+	if p.bundlePath != "" {
+		return checkBundleVersion(filepath.Join(dir, updateArchiveRoot), p.bundlePath)
 	}
 	return nil
 }
@@ -488,10 +467,10 @@ func goLogDebug(msg *C.cchar_t) {
 	slog.Debug(C.GoString(msg))
 }
 
-func alreadyMoved() string {
+func alreadyMoved(systemPath string) string {
 	// Respect users intent if they chose "keep" vs. "replace" when dragging to Applications
 	installedAppPaths, err := filepath.Glob(filepath.Join(
-		strings.TrimSuffix(SystemWidePath, filepath.Ext(SystemWidePath))+"*"+filepath.Ext(SystemWidePath),
+		strings.TrimSuffix(systemPath, filepath.Ext(systemPath))+"*"+filepath.Ext(systemPath),
 		"Contents", "MacOS", "Ollama"))
 	if err != nil {
 		slog.Warn("failed to lookup installed app paths", "error", err)

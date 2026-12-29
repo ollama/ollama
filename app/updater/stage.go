@@ -14,19 +14,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	"github.com/ollama/ollama/app/version"
 )
 
 var errUpdateBusy = errors.New("an update is already in progress")
 
 // Keep one lock file across generations. The OS releases the lock on crash.
 // Readers only look at the atomically published ready record.
-func lockStage() (*os.File, error) {
-	if err := os.MkdirAll(UpdateStageDir, 0o700); err != nil {
+func (u *Updater) lockStage() (*os.File, error) {
+	if err := os.MkdirAll(u.stageDir, 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(UpdateStageDir, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(filepath.Join(u.stageDir, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +38,8 @@ func lockStage() (*os.File, error) {
 // The digest identifies the bytes we verified locally. It never substitutes
 // for checking the native signature again at installation.
 type stagedUpdate struct {
-	UpdateResponse
+	root string
+	Release
 	FromVersion string
 	Dir         string
 	ETag        string
@@ -49,7 +48,7 @@ type stagedUpdate struct {
 }
 
 func (s stagedUpdate) path() string {
-	return filepath.Join(UpdateStageDir, s.Dir, Installer)
+	return filepath.Join(s.root, s.Dir, installerName)
 }
 
 func (s stagedUpdate) unchanged() error {
@@ -69,7 +68,7 @@ func (s stagedUpdate) unchanged() error {
 }
 
 func (s stagedUpdate) publish() error {
-	f, err := os.CreateTemp(UpdateStageDir, "ready-*.partial")
+	f, err := os.CreateTemp(s.root, "ready-*.partial")
 	if err != nil {
 		return err
 	}
@@ -82,7 +81,7 @@ func (s stagedUpdate) publish() error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(f.Name(), filepath.Join(UpdateStageDir, "ready.json"))
+	return os.Rename(f.Name(), filepath.Join(s.root, "ready.json"))
 }
 
 func stageDirectory(name string) bool {
@@ -91,29 +90,29 @@ func stageDirectory(name string) bool {
 	return ok && err == nil
 }
 
-func readPending() (*stagedUpdate, error) {
-	data, err := os.ReadFile(filepath.Join(UpdateStageDir, "ready.json"))
+func (u *Updater) readPending() (*stagedUpdate, error) {
+	data, err := os.ReadFile(filepath.Join(u.stageDir, "ready.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var s stagedUpdate
+	s := stagedUpdate{root: u.stageDir}
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, err
 	}
 	digest, err := hex.DecodeString(s.SHA256)
-	if !stageDirectory(s.Dir) || s.Size <= 0 || err != nil || len(digest) != sha256.Size || s.UpdateURL == "" {
+	if !stageDirectory(s.Dir) || s.Size <= 0 || err != nil || len(digest) != sha256.Size || s.URL == "" {
 		return nil, errors.New("invalid staged update record")
 	}
 	// A manual install may have superseded this download. Only the build
 	// that staged it may offer or install it. Startup cleanup holds the
 	// lock when removing obsolete records and their files.
-	if s.FromVersion == "" || s.FromVersion != version.Version {
+	if s.FromVersion == "" || s.FromVersion != u.version {
 		return nil, nil
 	}
-	dir, err := os.Lstat(filepath.Join(UpdateStageDir, s.Dir))
+	dir, err := os.Lstat(filepath.Join(u.stageDir, s.Dir))
 	if err != nil || !dir.IsDir() {
 		return nil, errors.New("missing or invalid staged update directory")
 	}
@@ -124,24 +123,29 @@ func readPending() (*stagedUpdate, error) {
 	return &s, nil
 }
 
-func IsUpdatePending() bool {
-	pending, _ := readPending()
-	return pending != nil
+// Pending returns the last published release without hashing a large file
+// on the startup path. Installation verifies both the bytes and signature.
+func (u *Updater) Pending() (*Release, error) {
+	s, err := u.readPending()
+	if err != nil || s == nil {
+		return nil, err
+	}
+	return &s.Release, nil
 }
 
 // Call only while holding the stage lock.
 func (s stagedUpdate) discard() {
-	if err := os.Remove(filepath.Join(UpdateStageDir, "ready.json")); err != nil {
+	if err := os.Remove(filepath.Join(s.root, "ready.json")); err != nil {
 		slog.Warn("remove update record", "error", err)
 	}
-	if err := os.RemoveAll(filepath.Join(UpdateStageDir, s.Dir)); err != nil {
+	if err := os.RemoveAll(filepath.Join(s.root, s.Dir)); err != nil {
 		slog.Warn("remove update", "error", err)
 	}
 }
 
-// A stale tray action must not interrupt a download with nothing ready.
+// Install checks for a pending update before interrupting another download.
 func (u *Updater) Install() error {
-	pending, err := readPending()
+	pending, err := u.Pending()
 	if err != nil {
 		return err
 	}
@@ -154,9 +158,9 @@ func (u *Updater) Install() error {
 // Both manual and eligible startup installs take priority over a download.
 // Recheck the pending file under the stage lock after the download stops.
 func (u *Updater) install(interactive bool) error {
-	u.cancelDownloadLock.Lock()
+	u.mu.Lock()
 	if u.installing {
-		u.cancelDownloadLock.Unlock()
+		u.mu.Unlock()
 		return errUpdateBusy
 	}
 	u.installing = true
@@ -164,25 +168,28 @@ func (u *Updater) install(interactive bool) error {
 		u.cancelDownload()
 	}
 	done := u.downloadDone
-	u.cancelDownloadLock.Unlock()
+	u.mu.Unlock()
 	defer func() {
-		u.cancelDownloadLock.Lock()
+		u.mu.Lock()
 		u.installing = false
-		u.cancelDownloadLock.Unlock()
+		u.mu.Unlock()
 	}()
 	if done != nil {
 		<-done
 	}
+	// On hidden launch the tray and the check loop can start together.
+	// Finish startup cleanup before either process tries to install.
+	u.startupCleanup.Do(u.cleanupPartialDownloads)
 	return u.startInstall(interactive)
 }
 
 func (u *Updater) installPending(interactive bool) error {
-	lock, err := lockStage()
+	lock, err := u.lockStage()
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	s, err := readPending()
+	s, err := u.readPending()
 	if err != nil {
 		return err
 	}
@@ -196,29 +203,29 @@ func (u *Updater) installPending(interactive bool) error {
 	return u.installPlatform(s, interactive)
 }
 
-func cleanupPartialDownloads() {
-	lock, err := lockStage()
+func (u *Updater) cleanupPartialDownloads() {
+	lock, err := u.lockStage()
 	if err != nil {
 		return
 	}
 	defer lock.Close()
-	pending, err := readPending()
+	pending, err := u.readPending()
 	if err != nil {
 		slog.Warn("read pending update", "error", err)
 		return
 	}
-	cleanupStage(pending)
+	u.cleanupStage(pending)
 }
 
 // Called under the stage lock. Older clients used an ETag directory or
 // placed the installer directly in the cache.
-func cleanupStage(keep *stagedUpdate) {
+func (u *Updater) cleanupStage(keep *stagedUpdate) {
 	if keep == nil {
-		if err := os.Remove(filepath.Join(UpdateStageDir, "ready.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(filepath.Join(u.stageDir, "ready.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("remove obsolete update record", "error", err)
 		}
 	}
-	files, err := os.ReadDir(UpdateStageDir)
+	files, err := os.ReadDir(u.stageDir)
 	if err != nil {
 		slog.Warn("read update stage", "error", err)
 		return
@@ -228,7 +235,7 @@ func cleanupStage(keep *stagedUpdate) {
 		if keep != nil && name == keep.Dir {
 			continue
 		}
-		path := filepath.Join(UpdateStageDir, name)
+		path := filepath.Join(u.stageDir, name)
 		switch {
 		case stageDirectory(name):
 			if err := os.RemoveAll(path); err != nil {
@@ -254,5 +261,5 @@ func cleanupStage(keep *stagedUpdate) {
 }
 
 func legacyDownload(name string) bool {
-	return strings.EqualFold(name, Installer) || strings.HasSuffix(name, ".partial")
+	return strings.EqualFold(name, installerName) || strings.HasSuffix(name, ".partial")
 }

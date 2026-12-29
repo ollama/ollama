@@ -52,6 +52,10 @@ type launchOptions struct {
 }
 
 func main() {
+	st := &store.Store{}
+	appStore = st
+	appUpdater = updater.New(st)
+
 	startHidden := false
 	atLogin := false
 	var urlSchemeRequest string
@@ -146,25 +150,15 @@ func main() {
 		checkAndHandleExistingInstance(urlSchemeRequest)
 	}
 
-	// Detect if this is a first start after an upgrade, in
-	// which case we need to do some cleanup
-	skipMove := atLogin
-	if _, err := os.Stat(updater.UpgradeMarkerFile); err == nil {
-		slog.Debug("first start after upgrade")
-		err = updater.DoPostUpgradeCleanup()
-		if err != nil {
-			slog.Error("failed to cleanup prior version", "error", err)
-		}
-		// We never prompt to move the app after an upgrade
-		skipMove = true
-		// Start hidden after updates to prevent UI from opening automatically
+	afterUpgrade := appUpdater.AfterUpgrade()
+	if afterUpgrade {
 		startHidden = true
 	}
 
 	if !prepareLaunch(launchOptions{
 		startHidden: startHidden,
 		atLogin:     atLogin,
-		allowMove:   !skipMove && !fastStartup,
+		allowMove:   !atLogin && !afterUpgrade && !fastStartup,
 	}) {
 		return
 	}
@@ -173,14 +167,12 @@ func main() {
 	// from /usr/local/bin/ollama to the app bundle
 	installSymlink()
 
-	st := &store.Store{}
 	if devMode {
 		if dbPath := strings.TrimSpace(os.Getenv("OLLAMA_APP_DB_PATH")); dbPath != "" {
 			st.DBPath = dbPath
 			slog.Debug("using development app database", "path", dbPath)
 		}
 	}
-	appStore = st
 
 	// In development the page comes from Vite's dev server, with hot reload.
 	if devMode {
@@ -212,8 +204,6 @@ func main() {
 		done <- osrv.Run(octx)
 	}()
 
-	appUpdater = &updater.Updater{Store: st}
-
 	var login ui.LoginItem
 	if !devMode {
 		login = systemLoginItem()
@@ -235,7 +225,7 @@ func main() {
 				done <- osrv.Run(octx)
 			}()
 		},
-		AutoUpdate: func(bool) { appUpdater.PreferencesChanged(UpdateAvailable) },
+		AutoUpdate: func(bool) { appUpdater.PreferencesChanged() },
 		Update: func() error {
 			go installUpdate()
 			return nil
@@ -249,8 +239,6 @@ func main() {
 		return
 	}
 	go page.Events.Pump(sendToPage)
-
-	appUpdater.StartBackgroundUpdaterChecker(ctx, UpdateAvailable)
 
 	// capture SIGINT and SIGTERM signals and gracefully shutdown the app
 	signals := make(chan os.Signal, 1)
@@ -269,13 +257,19 @@ func main() {
 		slog.Debug("no URL scheme request to handle")
 	}
 
-	osRun(cancel, startHidden, urlSchemeRequest)
+	// Start notifications once the tray can receive them. Join the updater
+	// on shutdown so it cannot outlive the app or leave a half-written file.
+	var updates sync.WaitGroup
+	osRun(func() {
+		updates.Go(func() { appUpdater.Run(ctx, UpdateAvailable) })
+	}, startHidden, urlSchemeRequest)
 
 	slog.Info("stopping the chats")
 	closeChats()
 
 	slog.Info("shutting down ollama server")
 	cancel()
+	updates.Wait()
 	<-done
 }
 
@@ -308,12 +302,6 @@ func runInitialWindowsUI(
 	showUIFn("/")
 }
 
-func showPendingUpdate() {
-	if updater.IsUpdatePending() {
-		UpdateAvailable("")
-	}
-}
-
 func startHiddenTasks() bool {
 	started, err := appUpdater.InstallAtStartup(fastStartup)
 	if err != nil {
@@ -322,7 +310,7 @@ func startHiddenTasks() bool {
 	if !started {
 		// Offer manual installation when deferred or authorization is needed.
 		// A rejected download has already been removed.
-		showPendingUpdate()
+		appUpdater.NotifyPending(UpdateAvailable)
 	}
 	return started
 }

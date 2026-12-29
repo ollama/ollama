@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/app/store"
-	"github.com/ollama/ollama/app/version"
 )
 
 // TestLiveAppUpdate exercises the production update endpoint and downloads the
@@ -28,21 +27,9 @@ func TestLiveAppUpdate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	oldUpdateStageDir := UpdateStageDir
-	oldVerifyDownload := VerifyDownload
-	oldVersion := version.Version
-	defer func() {
-		UpdateStageDir = oldUpdateStageDir
-		VerifyDownload = oldVerifyDownload
-		version.Version = oldVersion
-	}()
-
-	version.Version = spoofedVersion
-
 	expectedFilename := ""
 	switch runtime.GOOS {
 	case "windows":
-		t.Setenv("LOCALAPPDATA", t.TempDir())
 		expectedFilename = "OllamaSetup.exe"
 	case "darwin":
 		expectedFilename = "Ollama-darwin.zip"
@@ -50,36 +37,42 @@ func TestLiveAppUpdate(t *testing.T) {
 		t.Fatalf("unsupported updater live test OS %q", runtime.GOOS)
 	}
 
-	UpdateStageDir = filepath.Join(t.TempDir(), "updates")
-	verifyCalled := false
-	VerifyDownload = func(path string) error {
-		verifyCalled = true
-		return verifyDownload(path)
+	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer st.Close()
+	if err := st.SetSettings(store.Settings{AutoUpdateEnabled: true}); err != nil {
+		t.Fatal(err)
 	}
-
-	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}}
-	defer updater.Store.Close()
-
-	available, updateResp := updater.checkForUpdate(ctx)
-	if !available {
+	u := New(st)
+	u.stageDir = filepath.Join(t.TempDir(), "updates")
+	u.version = spoofedVersion
+	verifyCalled := false
+	u.verify = func(path string) error {
+		verifyCalled = true
+		return u.verifyDownload(path)
+	}
+	updateResp, err := u.Check(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updateResp == nil {
 		t.Fatalf("expected production update check to offer an update for spoofed version %s", spoofedVersion)
 	}
-	if updateResp.UpdateURL == "" {
+	if updateResp.URL == "" {
 		t.Fatal("production update response did not include a download URL")
 	}
-	t.Logf("production update version=%q url=%q", updateResp.UpdateVersion, updateResp.UpdateURL)
+	t.Logf("production update version=%q url=%q", updateResp.Version, updateResp.URL)
 
-	if err := updater.DownloadNewRelease(ctx, updateResp); err != nil {
+	if err := u.Download(ctx, *updateResp); err != nil {
 		t.Fatalf("download production update: %v", err)
 	}
 
-	staged := mustPending(t).path()
+	staged := mustPending(t, u).path()
 	if staged == "" {
 		t.Fatal("production update was not staged")
 	}
 	t.Logf("staged production update at %s", staged)
 
-	assertPathInsideDir(t, UpdateStageDir, staged)
+	assertPathInsideDir(t, u.stageDir, staged)
 	if filepath.Base(staged) != expectedFilename {
 		t.Fatalf("expected staged %s update filename to be %q, got %q", runtime.GOOS, expectedFilename, filepath.Base(staged))
 	}
@@ -97,7 +90,7 @@ func TestLiveAppUpdate(t *testing.T) {
 	}
 
 	if !verifyCalled {
-		t.Fatal("DownloadNewRelease did not call VerifyDownload")
+		t.Fatal("download skipped verification")
 	}
 	t.Logf("production updater download path verified staged %s update", runtime.GOOS)
 }
