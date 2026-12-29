@@ -56,6 +56,7 @@ const (
 
 func main() {
 	startHidden := false
+	atLogin := false
 	var urlSchemeRequest string
 	if len(os.Args) > 1 {
 		for _, arg := range os.Args {
@@ -77,6 +78,10 @@ func main() {
 				fmt.Fprintln(os.Stdout, "starting in background")
 				runInBackground()
 				os.Exit(0)
+			case "--login":
+				// Squirrel launches the app both at login and when the
+				// launch agent is first enabled.
+				atLogin, startHidden = true, true
 			case "hidden", "-j", "--hide":
 				// startHidden suppresses the UI on startup, and can be triggered multiple ways
 				// On windows, path based via login startup detection
@@ -146,7 +151,7 @@ func main() {
 
 	// Detect if this is a first start after an upgrade, in
 	// which case we need to do some cleanup
-	var skipMove bool
+	skipMove := atLogin
 	if _, err := os.Stat(updater.UpgradeMarkerFile); err == nil {
 		slog.Debug("first start after upgrade")
 		err = updater.DoPostUpgradeCleanup()
@@ -166,8 +171,7 @@ func main() {
 	}
 
 	// Check if another instance is already running
-	// On Windows, focus the existing instance; on other platforms, kill it
-	if !handleExistingInstance(startHidden) {
+	if !handleExistingInstance(startHidden, atLogin) {
 		return
 	}
 
@@ -216,12 +220,17 @@ func main() {
 
 	upd := &updater.Updater{Store: st}
 
+	var login ui.LoginItem
+	if !devMode {
+		login = systemLoginItem()
+	}
 	var restarting sync.Mutex
 	page, err = ui.New(ctx, ui.NewClient(), st, ui.Host{
 		PickFolder: pickFolder,
 		PickFiles:  pickFiles,
 		SaveFile:   saveFile,
 		Appearance: setAppearance,
+		LoginItem:  login,
 		RestartServer: func() {
 			restarting.Lock()
 			defer restarting.Unlock()
@@ -272,16 +281,8 @@ func main() {
 		}
 	}
 
-	hasCompletedFirstRun, err := st.HasCompletedFirstRun()
-	if err != nil {
-		slog.Error("failed to load has completed first run", "error", err)
-	}
-
-	if !hasCompletedFirstRun {
-		err = st.SetHasCompletedFirstRun(true)
-		if err != nil {
-			slog.Error("failed to set has completed first run", "error", err)
-		}
+	if err := setupLoginItem(st, login); err != nil {
+		slog.Warn("unable to set up startup at login", "error", err)
 	}
 
 	// capture SIGINT and SIGTERM signals and gracefully shutdown the app
@@ -301,7 +302,7 @@ func main() {
 		slog.Debug("no URL scheme request to handle")
 	}
 
-	osRun(cancel, hasCompletedFirstRun, startHidden, urlSchemeRequest)
+	osRun(cancel, startHidden, urlSchemeRequest)
 
 	slog.Info("stopping the chats")
 	closeChats()
@@ -309,6 +310,22 @@ func main() {
 	slog.Info("shutting down ollama server")
 	cancel()
 	<-done
+}
+
+// Register only on the first run. A missing login item on later launches
+// means the person turned it off, either here or in the operating system.
+func setupLoginItem(st *store.Store, item ui.LoginItem) error {
+	if item == nil {
+		return nil
+	}
+	done, err := st.HasCompletedFirstRun()
+	if err != nil || done {
+		return err
+	}
+	if err := st.SetHasCompletedFirstRun(true); err != nil {
+		return err
+	}
+	return item.SetEnabled(true)
 }
 
 func runInitialWindowsUI(

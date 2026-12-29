@@ -5,7 +5,6 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreServices/CoreServices.h>
 #import <Security/Security.h>
-#import <ServiceManagement/ServiceManagement.h>
 #import <objc/runtime.h>
 #include <errno.h>
 #include <libproc.h>
@@ -466,43 +465,8 @@ static NSImage *ollamaApplicationIcon(void) {
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-- (void)registerSelfAsLoginItem:(BOOL)firstTimeRun {
-    appLogInfo(@"using v13+ SMAppService for login registration");
-    // Maps to the file Ollama.app/Contents/Library/LaunchAgents/com.ollama.ollama.plist
-    SMAppService* service = [SMAppService agentServiceWithPlistName:@"com.ollama.ollama.plist"];
-    if (!service) {
-        appLogInfo(@"SMAppService failed to find service for com.ollama.ollama.plist");
-        return;
-    }
-    SMAppServiceStatus status = [service status];
-    switch (status) {
-        case SMAppServiceStatusNotRegistered:
-            appLogInfo(@"service not registered, registering now");
-            break;
-        case SMAppServiceStatusEnabled:
-            appLogInfo(@"service is already enabled, no need to register again");
-            return;
-        case SMAppServiceStatusRequiresApproval: 
-            // User has disabled our login behavior explicitly so leave it as is
-            appLogInfo(@"service is currently disabled and will not start at login");
-            return;
-        case SMAppServiceStatusNotFound:
-            appLogInfo(@"service not found, registering now");
-            break;
-        default:
-            appLogInfo([NSString stringWithFormat:@"unexpected status: %ld", (long)status]);
-            break;
-    }
-    NSError *error = nil;
-    if (![service registerAndReturnError:&error]) {
-        appLogInfo([NSString stringWithFormat:@"Failed to register %@ as a login item: %@", NSBundle.mainBundle.bundleURL, error]);
-        return;
-    }
-    return;
-}
-
 /// Remove legacy Ollama login items now that we use a launch agent.
-- (void)unregisterSelfFromLoginItem {
+- (void)removeLegacyLoginItems {
     NSString *bundlePrefix = [SystemWidePath stringByDeletingPathExtension];
 
     LSSharedFileListRef loginItems =
@@ -977,15 +941,32 @@ void quit() {
     });
 }
 
-void registerSelfAsLoginItem(bool firstTimeRun) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [appDelegate registerSelfAsLoginItem:firstTimeRun];
-    });
+static SMAppService *loginService(void) {
+    return [SMAppService agentServiceWithPlistName:@"com.ollama.ollama.plist"];
 }
 
-void unregisterSelfFromLoginItem() {
+SMAppServiceStatus loginItemStatus(void) {
+    @autoreleasepool {
+        return loginService().status;
+    }
+}
+
+char *setLoginItemEnabled(bool enabled) {
+    @autoreleasepool {
+        SMAppService *service = loginService();
+        NSError *error = nil;
+        BOOL ok = enabled ? [service registerAndReturnError:&error]
+                          : [service unregisterAndReturnError:&error];
+        if (!ok) {
+            return strdup(error.localizedDescription.UTF8String ?: "Couldn't change startup at login.");
+        }
+        return NULL;
+    }
+}
+
+void removeLegacyLoginItems(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [appDelegate unregisterSelfFromLoginItem];
+        [appDelegate removeLegacyLoginItems];
     });
 }
 
