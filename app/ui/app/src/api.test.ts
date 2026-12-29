@@ -10,6 +10,7 @@ import {
   getClaudeDesktopModelsSettings,
   getCodexDesktopModelsSettings,
   getIntegrationStatuses,
+  getModels,
   sendMessage,
 } from "./api";
 import { Model } from "@/gotypes";
@@ -293,5 +294,35 @@ describe("getClaudeDesktopAvailableModels", () => {
     const models = await getClaudeDesktopAvailableModels(true);
 
     expect(models.map((model) => model.model)).toEqual(["qwen3:8b"]);
+  });
+});
+
+describe("getModels", () => {
+  afterEach(() => {
+    listModels.mockReset();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("preserves size for local models and omits it for remote-backed models", async () => {
+    listModels.mockResolvedValue({
+      models: [
+        { name: "qwen3:8b", digest: "local-1", size: 5225388164 },
+        {
+          name: "custom-remote-alias",
+          digest: "remote-1",
+          size: 342,
+          remote_host: "https://ollama.com",
+          remote_model: "gpt-oss:120b",
+        },
+      ],
+    });
+
+    const models = await getModels();
+
+    expect(models.map((m) => ({ model: m.model, size: m.size }))).toEqual([
+      { model: "qwen3:8b", size: 5225388164 },
+      { model: "custom-remote-alias", size: undefined },
+    ]);
   });
 });
