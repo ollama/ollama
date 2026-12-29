@@ -858,6 +858,7 @@ function ChatForm({
         <div className="relative w-full px-5">
           <textarea
             ref={textareaRef}
+            dir="auto"
             value={message.content}
             onChange={handleTextareaChange}
             placeholder="Send a message"

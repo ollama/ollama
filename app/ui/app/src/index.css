@@ -37,6 +37,38 @@
   }
 }
 
+/*
+ * Right-to-left markdown. postcss-preset-env compiles logical properties (such
+ * as the typography plugin's padding-inline-start) to their left-to-right
+ * physical equivalents, so they have to be mirrored explicitly.
+ */
+.markdown-content :is(ul, ol)[dir="rtl"] {
+  padding-left: 0;
+  padding-right: 1.625em;
+}
+
+.markdown-content [dir="rtl"] > li {
+  padding-left: 0;
+  padding-right: 0.375em;
+}
+
+.markdown-content blockquote[dir="rtl"] {
+  padding-left: 0;
+  padding-right: 1em;
+  border-left-width: 0;
+  border-right-width: 0.25rem;
+  border-right-color: var(--tw-prose-quote-borders);
+}
+
+.markdown-content table[dir="rtl"] :is(th, td) {
+  text-align: right;
+  border-right-width: 0;
+}
+
+.markdown-content table[dir="rtl"] :is(th, td):not(:last-child) {
+  border-left-width: 1px;
+}
+
 /* messaging-style typing indicator animation */
 @keyframes typing {
   0%,

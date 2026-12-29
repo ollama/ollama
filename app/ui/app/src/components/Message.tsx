@@ -3,6 +3,7 @@ import Thinking from "./Thinking";
 import StreamingMarkdownContent from "./StreamingMarkdownContent";
 import { ImageThumbnail } from "./ImageThumbnail";
 import { isImageFile } from "@/utils/imageUtils";
+import { estimateDirection } from "@/utils/rehypeTextDirection";
 import CopyButton from "./CopyButton";
 import React, { useState, useMemo, useRef } from "react";
 
@@ -851,7 +852,10 @@ function UserMessage({
               </div>
             )}
 
-          <div className="message-content whitespace-pre-line break-words">
+          <div
+            className="message-content whitespace-pre-line break-words"
+            dir={estimateDirection(message.content) ?? "auto"}
+          >
             {message.content}
           </div>
 
