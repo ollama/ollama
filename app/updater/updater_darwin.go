@@ -15,13 +15,17 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-const updateArchiveRoot = "Ollama.app"
+const (
+	updateArchiveRoot = "Ollama.app"
+	bundleTempPrefix  = ".ollama-update-"
+)
 
 var (
 	appBackupDir   string
@@ -114,10 +118,16 @@ func installBundle(archive, installed string, interactive bool, verify func(stri
 
 	// Stage on the destination volume. A failed exchange leaves the running
 	// app in place. After success the private directory holds the old app.
-	dir, err := os.MkdirTemp(filepath.Dir(installed), ".ollama-update-*")
+	dir, err := os.MkdirTemp(filepath.Dir(installed), bundleTempPrefix)
 	if err != nil {
 		return fmt.Errorf("prepare update next to %s: %w", installed, err)
 	}
+	lock, err := lockBundleDir(dir)
+	if err != nil {
+		_ = os.Remove(dir)
+		return err
+	}
+	defer lock.Close()
 	defer func() {
 		if err := os.RemoveAll(dir); err != nil {
 			slog.Warn("unable to clean up update", "path", dir, "error", err)
@@ -127,7 +137,15 @@ func installBundle(archive, installed string, interactive bool, verify func(stri
 		return err
 	}
 	candidate := filepath.Join(dir, updateArchiveRoot)
-	err = unix.RenamexNp(candidate, installed, unix.RENAME_SWAP)
+	// A writable parent may allow the swap even when we cannot remove
+	// the other user's bundle afterwards.
+	swap := func() error {
+		if err := unix.Access(filepath.Join(installed, "Contents"), unix.W_OK); errors.Is(err, os.ErrPermission) {
+			return err
+		}
+		return unix.RenamexNp(candidate, installed, unix.RENAME_SWAP)
+	}
+	err = swap()
 	// The authorization helper only operates on /Applications/Ollama.app.
 	if mayAuthorizeReplacement(installed, interactive, err) {
 		u, userErr := user.Current()
@@ -135,13 +153,63 @@ func installBundle(archive, installed string, interactive bool, verify func(stri
 			return userErr
 		}
 		if chownWithAuthorization(u.Username) {
-			err = unix.RenamexNp(candidate, installed, unix.RENAME_SWAP)
+			err = swap()
 		}
 	}
 	if err != nil {
 		return fmt.Errorf("replace %s: %w", installed, err)
 	}
 	return nil
+}
+
+func lockBundleDir(path string) (*os.File, error) {
+	return os.OpenFile(path, unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_EXLOCK|unix.O_NONBLOCK, 0)
+}
+
+func cleanupInstallFiles() {
+	cleanupBundleDirs(BundlePath)
+}
+
+// An interrupted swap can leave either copy in the temporary directory.
+// Only remove private, inactive staging directories belonging to this user.
+func cleanupBundleDirs(installed string) {
+	if !filepath.IsAbs(installed) || filepath.Ext(installed) != ".app" {
+		return
+	}
+	parent := filepath.Dir(installed)
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		id, ok := strings.CutPrefix(entry.Name(), bundleTempPrefix)
+		if !ok || !entry.IsDir() {
+			continue
+		}
+		if _, err := strconv.ParseUint(id, 10, 32); err != nil {
+			continue
+		}
+		path := filepath.Join(parent, entry.Name())
+		dir, err := lockBundleDir(path)
+		if err != nil {
+			continue
+		}
+		if isBundleTempDir(dir) {
+			if err := os.RemoveAll(path); err != nil {
+				slog.Warn("remove interrupted app update", "path", path, "error", err)
+			}
+		}
+		dir.Close()
+	}
+}
+
+func isBundleTempDir(dir *os.File) bool {
+	var stat unix.Stat_t
+	if unix.Fstat(int(dir.Fd()), &stat) != nil || int(stat.Uid) != os.Geteuid() || stat.Mode&0o077 != 0 {
+		return false
+	}
+	files, err := dir.ReadDir(-1)
+	return err == nil && len(files) == 1 && files[0].IsDir() && files[0].Name() == updateArchiveRoot
 }
 
 func mayAuthorizeReplacement(installed string, interactive bool, err error) bool {

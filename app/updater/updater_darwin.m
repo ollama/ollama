@@ -102,7 +102,9 @@ bool chownWithAuthorization(const char *user) {
         return NO;
     }
     const char *chownTool = "/usr/sbin/chown";
-    const char *chownArgs[] = {"-h", user, [SystemWidePath UTF8String], NULL};
+    // The old bundle must be removable after the swap. Do not follow
+    // symlinks or cross mount points during the ownership change.
+    const char *chownArgs[] = {"-R", "-P", "-x", user, [SystemWidePath UTF8String], NULL};
 
     FILE *pipe = NULL;
 #pragma clang diagnostic push

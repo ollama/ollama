@@ -13,7 +13,7 @@ import (
 
 func TestInstallBundle(t *testing.T) {
 	const binary = "Contents/MacOS/Ollama"
-	for _, test := range []string{"success", "corrupt archive", "invalid signature", "failed exchange"} {
+	for _, test := range []string{"success", "corrupt archive", "invalid signature", "failed exchange", "read-only contents"} {
 		t.Run(test, func(t *testing.T) {
 			dir := t.TempDir()
 			installed := filepath.Join(dir, "Ollama 2.app")
@@ -48,6 +48,15 @@ func TestInstallBundle(t *testing.T) {
 				switch test {
 				case "invalid signature":
 					return errors.New("signature rejected")
+				case "read-only contents":
+					if os.Geteuid() == 0 {
+						t.Skip("root can write read-only directories")
+					}
+					contents := filepath.Join(installed, "Contents")
+					if err := os.Chmod(contents, 0o555); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(contents, 0o755) })
 				case "failed exchange":
 					// Force the atomic rename itself to fail.
 					if err := os.RemoveAll(candidate); err != nil {
@@ -77,6 +86,48 @@ func TestAuthorizeOnlyInteractiveSystemReplacement(t *testing.T) {
 		mayAuthorizeReplacement("/Applications/Ollama 2.app", true, os.ErrPermission) ||
 		mayAuthorizeReplacement(SystemWidePath, true, os.ErrNotExist) {
 		t.Fatal("unexpected authorization decision")
+	}
+}
+
+func TestCleanupBundleDirs(t *testing.T) {
+	parent := t.TempDir()
+	installed := filepath.Join(parent, "Ollama.app")
+	makeDir := func(name string) string {
+		t.Helper()
+		path := filepath.Join(parent, name)
+		if err := os.MkdirAll(filepath.Join(path, updateArchiveRoot, "Contents"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	stale := makeDir(bundleTempPrefix + "1")
+	busy := makeDir(bundleTempPrefix + "2")
+	other := makeDir(bundleTempPrefix + "3")
+	unrelated := makeDir(bundleTempPrefix + "notes")
+	if err := os.WriteFile(filepath.Join(other, "keep"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(parent, bundleTempPrefix+"4")
+	if err := os.Symlink(unrelated, link); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := lockBundleDir(busy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupBundleDirs(installed)
+	lock.Close()
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("abandoned bundle still present: %v", err)
+	}
+	for _, path := range []string{busy, other, unrelated, link} {
+		if _, err := os.Stat(filepath.Join(path, updateArchiveRoot, "Contents")); err != nil {
+			t.Fatalf("removed active or unrelated directory: %v", err)
+		}
+	}
+	cleanupBundleDirs(installed)
+	if _, err := os.Stat(busy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unlocked directory still present: %v", err)
 	}
 }
 
