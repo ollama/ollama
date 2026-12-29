@@ -2,19 +2,16 @@
 
 package main
 
+// #include <stdlib.h>
 // #include "menu.h"
 import "C"
 
 import (
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
-	"os"
-	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +19,7 @@ import (
 
 	"github.com/ollama/ollama/app/dialog"
 	"github.com/ollama/ollama/app/store"
+	"github.com/ollama/ollama/app/tools"
 	"github.com/ollama/ollama/app/webview"
 )
 
@@ -40,8 +38,10 @@ type Webview struct {
 	webview    webview.WebView
 	mutex      sync.Mutex
 	onboarding atomic.Bool
+	session    uint64
 
-	Store *store.Store
+	Store     *store.Store
+	Workspace tools.Workspace
 }
 
 // Run initializes the webview and starts its event loop.
@@ -153,8 +153,9 @@ func (w *Webview) Run(path string) unsafe.Pointer {
 
 		init += fmt.Sprintf(`
 			window.OLLAMA_PLATFORM = %q;
+			window.OLLAMA_PREVIEW = %t;
 			window.OLLAMA_WEBSEARCH = true;
-		`, runtime.GOOS)
+		`, runtime.GOOS, localPreview)
 
 		wv.Init(init)
 
@@ -226,6 +227,7 @@ func (w *Webview) Run(path string) unsafe.Pointer {
 		bindCodexDesktop(wv)
 
 		wv.Bind("close", func() {
+			w.windowClosed()
 			hideWindow(wv.Window())
 		})
 
@@ -262,120 +264,21 @@ func (w *Webview) Run(path string) unsafe.Pointer {
 		})
 
 		// Webviews do not allow access to the file system by default, so we need to
-		// bind file system operations here
 		wv.Bind("selectModelsDirectory", func() {
 			go func() {
-				// Helper function to call the JavaScript callback with data or null
-				callCallback := func(data interface{}) {
-					dataJSON, _ := json.Marshal(data)
-					wv.Dispatch(func() {
-						wv.Eval(fmt.Sprintf("window.__selectModelsDirectoryCallback && window.__selectModelsDirectoryCallback(%s)", dataJSON))
-					})
-				}
-
 				directory, err := dialog.Directory().Title("Select Model Directory").ShowHidden(true).Browse()
-				if err != nil {
-					slog.Debug("Directory selection cancelled or failed", "error", err)
-					callCallback(nil)
-					return
+				if err != nil && !errors.Is(err, dialog.ErrCancelled) {
+					err = errors.New("Could not open the model directory")
 				}
-				slog.Debug("Directory selected", "path", directory)
-				callCallback(directory)
+				w.sendPickerResult(wv, "__selectModelsDirectoryCallback", directory, err)
 			}()
 		})
 
-		// Bind selectFiles function for selecting multiple files at once
-		wv.Bind("selectFiles", func() {
-			go func() {
-				// Helper function to call the JavaScript callback with data or null
-				callCallback := func(data interface{}) {
-					dataJSON, _ := json.Marshal(data)
-					wv.Dispatch(func() {
-						wv.Eval(fmt.Sprintf("window.__selectFilesCallback && window.__selectFilesCallback(%s)", dataJSON))
-					})
-				}
+		wv.Bind("decideProjectEdit", w.Workspace.Decide)
+		wv.Bind("previewProject", w.Workspace.Preview)
+		wv.Bind("disconnectProject", w.Workspace.Disconnect)
 
-				// Define allowed extensions for native dialog filtering
-				textExts := []string{
-					"pdf", "docx", "txt", "md", "csv", "json", "xml", "html", "htm",
-					"js", "jsx", "ts", "tsx", "py", "java", "cpp", "c", "cc", "h", "cs", "php", "rb",
-					"go", "rs", "swift", "kt", "scala", "sh", "bat", "yaml", "yml", "toml", "ini",
-					"cfg", "conf", "log", "rtf",
-				}
-				imageExts := []string{"png", "jpg", "jpeg", "webp"}
-				allowedExts := append(textExts, imageExts...)
-
-				// Use native multiple file selection with extension filtering
-				filenames, err := dialog.File().
-					Filter("Supported Files", allowedExts...).
-					Title("Select Files").
-					LoadMultiple()
-				if err != nil {
-					slog.Debug("Multiple file selection cancelled or failed", "error", err)
-					callCallback(nil)
-					return
-				}
-
-				if len(filenames) == 0 {
-					callCallback(nil)
-					return
-				}
-
-				var files []map[string]string
-				maxFileSize := int64(10 * 1024 * 1024) // 10MB
-
-				for _, filename := range filenames {
-					// Check file extension (double-check after native dialog filtering)
-					ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(filename), "."))
-					validExt := false
-					for _, allowedExt := range allowedExts {
-						if ext == allowedExt {
-							validExt = true
-							break
-						}
-					}
-					if !validExt {
-						slog.Warn("file extension not allowed, skipping", "filename", filepath.Base(filename), "extension", ext)
-						continue
-					}
-
-					// Check file size before reading (pre-filter large files)
-					fileStat, err := os.Stat(filename)
-					if err != nil {
-						slog.Error("failed to get file info", "error", err, "filename", filename)
-						continue
-					}
-
-					if fileStat.Size() > maxFileSize {
-						slog.Warn("file too large, skipping", "filename", filepath.Base(filename), "size", fileStat.Size())
-						continue
-					}
-
-					fileBytes, err := os.ReadFile(filename)
-					if err != nil {
-						slog.Error("failed to read file", "error", err, "filename", filename)
-						continue
-					}
-
-					mimeType := http.DetectContentType(fileBytes)
-					dataURL := fmt.Sprintf("data:%s;base64,%s", mimeType, base64.StdEncoding.EncodeToString(fileBytes))
-
-					fileResult := map[string]string{
-						"filename": filepath.Base(filename),
-						"path":     filename,
-						"dataURL":  dataURL,
-					}
-
-					files = append(files, fileResult)
-				}
-
-				if len(files) == 0 {
-					callCallback(nil)
-				} else {
-					callCallback(files)
-				}
-			}()
-		})
+		w.bindDesktopMedia(wv)
 
 		wv.Bind("drag", func() {
 			wv.Dispatch(func() {
@@ -389,55 +292,35 @@ func (w *Webview) Run(path string) unsafe.Pointer {
 			})
 		})
 
-		// Add binding for working directory selection
 		wv.Bind("selectWorkingDirectory", func() {
+			w.mutex.Lock()
+			session := w.session
+			w.mutex.Unlock()
 			go func() {
-				// Helper function to call the JavaScript callback with data or null
-				callCallback := func(data interface{}) {
-					dataJSON, _ := json.Marshal(data)
-					wv.Dispatch(func() {
-						wv.Eval(fmt.Sprintf("window.__selectWorkingDirectoryCallback && window.__selectWorkingDirectoryCallback(%s)", dataJSON))
-					})
-				}
-
-				directory, err := dialog.Directory().Title("Select Working Directory").ShowHidden(true).Browse()
-				if err != nil {
-					slog.Debug("Directory selection cancelled or failed", "error", err)
-					callCallback(nil)
+				directory, err := dialog.Directory().Title("Choose a Project Folder").Browse()
+				w.mutex.Lock()
+				defer w.mutex.Unlock()
+				if w.webview != wv {
 					return
 				}
-				slog.Debug("Directory selected", "path", directory)
-				callCallback(directory)
+				const callback = "__selectWorkingDirectoryCallback"
+				switch {
+				case w.session != session || errors.Is(err, dialog.ErrCancelled):
+					wv.Dispatch(pickerReply(wv, callback, nil))
+				case err != nil:
+					wv.Dispatch(pickerReply(wv, callback, map[string]string{"error": "Folder selection failed"}))
+				default:
+					project, err := w.Workspace.Select(directory)
+					if err != nil {
+						wv.Dispatch(pickerReply(wv, callback, map[string]string{"error": "Could not read the selected folder"}))
+						return
+					}
+					wv.Dispatch(pickerReply(wv, callback, project))
+				}
 			}()
 		})
 
-		wv.Bind("setContextMenuItems", func(items []map[string]interface{}) error {
-			menuMutex.Lock()
-			defer menuMutex.Unlock()
-
-			if len(menuItems) > 0 {
-				pinner.Unpin()
-			}
-
-			menuItems = nil
-			for _, item := range items {
-				menuItem := C.menuItem{
-					label:     C.CString(item["label"].(string)),
-					enabled:   0,
-					separator: 0,
-				}
-
-				if item["enabled"] != nil {
-					menuItem.enabled = 1
-				}
-
-				if item["separator"] != nil {
-					menuItem.separator = 1
-				}
-				menuItems = append(menuItems, menuItem)
-			}
-			return nil
-		})
+		wv.Bind("setContextMenuItems", setContextMenuItems)
 
 		// Debounce resize events
 		var resizeTimer *time.Timer
@@ -495,6 +378,16 @@ func (w *Webview) Run(path string) unsafe.Pointer {
 	return w.webview.Window()
 }
 
+func (w *Webview) windowClosed() {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	w.session++
+	w.Workspace.Reset()
+	if w.webview != nil {
+		w.webview.Eval(`window.dispatchEvent(new Event("ollama:closed"))`)
+	}
+}
+
 func (w *Webview) Terminate() {
 	w.onboarding.Store(false)
 	w.mutex.Lock()
@@ -505,6 +398,8 @@ func (w *Webview) Terminate() {
 
 	wv := w.webview
 	w.webview = nil
+	w.Workspace.Reset()
+	setContextMenuItems(nil)
 	w.mutex.Unlock()
 	wv.Terminate()
 	wv.Destroy()
@@ -520,34 +415,76 @@ func (w *Webview) IsRunning() bool {
 	return w.webview != nil
 }
 
+type contextMenuItem struct {
+	Label     string `json:"label"`
+	Enabled   bool   `json:"enabled"`
+	Separator bool   `json:"separator"`
+}
+
 var (
-	menuItems []C.menuItem
-	menuMutex sync.RWMutex
-	pinner    runtime.Pinner
+	menuItems []contextMenuItem
+	menuMutex sync.Mutex
 )
 
-//export menu_get_item_count
-func menu_get_item_count() C.int {
-	menuMutex.RLock()
-	defer menuMutex.RUnlock()
-	return C.int(len(menuItems))
+func setContextMenuItems(items []contextMenuItem) {
+	menuMutex.Lock()
+	menuItems = items
+	menuMutex.Unlock()
+}
+
+// A new context menu can arrive while a native view is still reading the
+// last one. Hand each reader an independent snapshot and release it after
+// AppKit or WebView2 has copied the labels.
+func copyMenuItems() []C.menuItem {
+	menuMutex.Lock()
+	items := menuItems
+	menuMutex.Unlock()
+	if len(items) == 0 {
+		return nil
+	}
+	ptr := C.calloc(C.size_t(len(items)), C.sizeof_menuItem)
+	if ptr == nil {
+		return nil
+	}
+	snapshot := unsafe.Slice((*C.menuItem)(ptr), len(items))
+	for i, item := range items {
+		if item.Separator {
+			snapshot[i].separator = 1
+			continue
+		}
+		snapshot[i].label = C.CString(item.Label)
+		if item.Enabled {
+			snapshot[i].enabled = 1
+		}
+	}
+	return snapshot
 }
 
 //export menu_get_items
-func menu_get_items() unsafe.Pointer {
-	menuMutex.RLock()
-	defer menuMutex.RUnlock()
+func menu_get_items(count *C.int) unsafe.Pointer {
+	snapshot := copyMenuItems()
+	*count = C.int(len(snapshot))
+	return unsafe.Pointer(unsafe.SliceData(snapshot))
+}
 
-	if len(menuItems) == 0 {
-		return nil
+//export menu_free_items
+func menu_free_items(ptr unsafe.Pointer, count C.int) {
+	freeMenuItems(unsafe.Slice((*C.menuItem)(ptr), count))
+}
+
+func freeMenuItems(items []C.menuItem) {
+	for _, item := range items {
+		C.free(unsafe.Pointer(item.label))
 	}
-
-	// Return pointer to the slice data
-	pinner.Pin(&menuItems[0])
-	return unsafe.Pointer(&menuItems[0])
+	C.free(unsafe.Pointer(unsafe.SliceData(items)))
 }
 
 //export menu_handle_selection
 func menu_handle_selection(item *C.char) {
-	wv.webview.Eval(fmt.Sprintf("window.handleContextMenuResult('%s')", C.GoString(item)))
+	wv.mutex.Lock()
+	defer wv.mutex.Unlock()
+	if wv.webview != nil {
+		label, _ := json.Marshal(C.GoString(item))
+		wv.webview.Eval(fmt.Sprintf("window.handleContextMenuResult?.(%s)", label))
+	}
 }

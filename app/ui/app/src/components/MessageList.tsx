@@ -1,13 +1,44 @@
 import { Message as MessageType, DownloadEvent, ErrorEvent } from "@/gotypes";
 import React from "react";
-import Message from "./Message";
+import type { BrowserStateData } from "@/gotypes";
+import Message, { ProjectResult } from "./Message";
+import { projectSteps } from "@/lib/projectTools";
+import { useChatRun } from "@/hooks/useChats";
+import { ModelLoading } from "./ModelLoading";
+import { EditRequest } from "./ProjectControls";
 import Downloading from "./Downloading";
 import { ErrorMessage } from "./ErrorMessage";
 
+import { useInstalledModels } from "@/hooks/useModels";
+import { studioChoices } from "@/lib/studio";
+
+const SpeechDialog = React.lazy(() => import("./studio/SpeechDialog"));
+
+function PageButton({
+  earlier,
+  onClick,
+}: {
+  earlier?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`${earlier ? "mb-5" : "mb-14"} self-center rounded-lg px-3 py-1.5 text-sm text-neutral-500 hover:bg-neutral-500/10 dark:text-neutral-400`}
+      onClick={onClick}
+    >
+      {earlier ? "Show earlier messages" : "Show later messages"}
+    </button>
+  );
+}
+
 export default function MessageList({
   messages,
-  spacerHeight,
-  isWaitingForLoad,
+  first,
+  end,
+  showEarlier,
+  showLater,
+  chatId,
   isStreaming,
   downloadProgress,
   onEditMessage,
@@ -16,23 +47,41 @@ export default function MessageList({
   browserToolResult,
 }: {
   messages: MessageType[];
-  spacerHeight: number;
-  isWaitingForLoad?: boolean;
+  first: number;
+  end?: number;
+  showEarlier: () => void;
+  showLater: () => void;
+  chatId: string;
   isStreaming: boolean;
   downloadProgress?: DownloadEvent;
-  onEditMessage?: (content: string, index: number) => void | Promise<void>;
+  onEditMessage?: (
+    content: string,
+    index: number,
+    message: MessageType,
+  ) => void | Promise<void>;
   editingMessageIndex?: number;
   error?: ErrorEvent | null;
-  browserToolResult?: any;
+  browserToolResult?: BrowserStateData;
 }) {
+  const run = useChatRun(chatId);
+  const { data: inventory } = useInstalledModels();
+  const speechModels = React.useMemo(
+    () => studioChoices(inventory ?? [], "speech"),
+    [inventory],
+  );
+  const [speech, setSpeech] = React.useState<string>();
+  React.useEffect(() => {
+    setSpeech(undefined);
+  }, [chatId]);
   const [showDots, setShowDots] = React.useState(false);
   const isDownloadingModel = downloadProgress && !downloadProgress.done;
-  const shouldShowDownload = messages.length > 0;
 
   React.useEffect(() => {
     let timer: number;
     if (
-      (isStreaming || isWaitingForLoad) &&
+      isStreaming &&
+      !run?.startedAt &&
+      !run?.review &&
       !isDownloadingModel &&
       messages.length > 0 &&
       messages[messages.length - 1]?.role === "user"
@@ -45,18 +94,22 @@ export default function MessageList({
     }
 
     return () => window.clearTimeout(timer);
-  }, [isStreaming, isWaitingForLoad, isDownloadingModel, messages]);
+  }, [isStreaming, run, isDownloadingModel, messages]);
 
   const lastIdx = messages.length - 1;
+  const visible = React.useMemo(
+    () => messages.slice(first, end),
+    [messages, first, end],
+  );
+  const steps = React.useMemo(() => projectSteps(visible), [visible]);
 
   // Memoize the last tool query (web_search query or web_fetch url) at each message index
   const lastToolQueries = React.useMemo(() => {
     const queries: (string | undefined)[] = [];
     let lastQuery: string | undefined = undefined;
-    for (let i = 0; i < messages.length; i++) {
-      const m: any = messages[i] as any;
-      const toolCalls: any[] | undefined = Array.isArray(m?.tool_calls)
-        ? (m.tool_calls as any[])
+    for (const m of visible) {
+      const toolCalls = Array.isArray(m.tool_calls)
+        ? m.tool_calls
         : m?.tool_call
           ? [m.tool_call]
           : undefined;
@@ -73,96 +126,103 @@ export default function MessageList({
                     ? String(args.url).trim()
                     : "";
               if (candidate) lastQuery = candidate;
-            } catch { /* ignored */ }
+            } catch {
+              /* ignored */
+            }
           }
         }
       }
       queries.push(lastQuery);
     }
     return queries;
-  }, [messages]);
+  }, [visible]);
 
   return (
     <div
-      className="mx-auto flex max-w-[768px] flex-1 flex-col px-6 pb-12 select-text"
+      className="mx-auto flex max-w-[768px] flex-1 flex-col px-6 pb-2 select-text"
       data-role="message-list"
     >
-      {messages.map((message, idx) => {
-        const lastToolQuery = lastToolQueries[idx];
+      {first > 0 && <PageButton earlier onClick={showEarlier} />}
+      {visible.map((message, offset) => {
+        const idx = first + offset;
+        if (steps.merged.has(offset)) return null;
+        const call = steps.calls.get(offset);
+        const lastToolQuery = lastToolQueries[offset];
+        const faded =
+          editingMessageIndex !== undefined && idx >= editingMessageIndex;
         return (
-          <div key={`${message.created_at}-${idx}`} data-message-index={idx}>
-            <Message
-              message={message}
-              onEditMessage={onEditMessage}
-              messageIndex={idx}
-              isStreaming={isStreaming && idx === lastIdx}
-              isFaded={
-                editingMessageIndex !== undefined && idx >= editingMessageIndex
-              }
-              browserToolResult={browserToolResult}
-              lastToolQuery={lastToolQuery}
-            />
+          <div
+            key={`${idx}-${message.role}`}
+            id={`message-${idx}`}
+            className="chat-turn"
+            data-arriving={isStreaming && idx === lastIdx ? "" : undefined}
+            data-message-index={idx}
+          >
+            {call ? (
+              <div className={faded ? "mb-2 opacity-50" : "mb-2"}>
+                <ProjectResult message={message} call={call} />
+              </div>
+            ) : (
+              <Message
+                chatId={chatId}
+                message={message}
+                onSpeak={speechModels.length && !faded ? setSpeech : undefined}
+                loadDurationMs={
+                  message.loadDurationMs ??
+                  (idx === lastIdx ? run?.loadDurationMs : undefined)
+                }
+                onEditMessage={onEditMessage}
+                messageIndex={idx}
+                isStreaming={isStreaming && idx === lastIdx}
+                isFaded={faded}
+                browserToolResult={browserToolResult}
+                lastToolQuery={lastToolQuery}
+              />
+            )}
           </div>
         );
       })}
 
+      {end !== undefined && <PageButton onClick={showLater} />}
+      {speech && (
+        <React.Suspense fallback={null}>
+          <SpeechDialog
+            text={speech}
+            models={speechModels}
+            onClose={() => setSpeech(undefined)}
+          />
+        </React.Suspense>
+      )}
       {/* Inline error message */}
       {error && error.code !== "cloud_unauthorized" && (
         <ErrorMessage error={error} />
       )}
 
       {/* Indeterminate loading indicator */}
-      {showDots && (
-        <div className="flex items-center space-x-1.5 py-3 mt-2 self-start rounded-full px-4 min-w-0 bg-neutral-100 dark:bg-neutral-800 border-neutral-200 dark:border-neutral-700">
-          <div
-            className="w-1.5 h-1.5 bg-neutral-400 dark:bg-neutral-500 rounded-full opacity-0"
-            style={{
-              animation: "typing 1.4s infinite",
-              animationDelay: "0s",
-            }}
-          />
-          <div
-            className="w-1.5 h-1.5 bg-neutral-400 dark:bg-neutral-500 rounded-full opacity-0"
-            style={{
-              animation: "typing 1.4s infinite",
-              animationDelay: "0.15s",
-            }}
-          />
-          <div
-            className="w-1.5 h-1.5 bg-neutral-400 dark:bg-neutral-500 rounded-full opacity-0"
-            style={{
-              animation: "typing 1.4s infinite",
-              animationDelay: "0.3s",
-            }}
-          />
+      {isStreaming && run?.startedAt && (
+        <ModelLoading model={run.model} startedAt={run.startedAt} />
+      )}
+      {isStreaming && run?.review && (
+        <EditRequest key={run.review.id} edit={run.review} />
+      )}
+      {showDots && !run && (
+        <div className="typing-indicator flex items-center space-x-1.5 py-3 mt-2 self-start rounded-full px-4 min-w-0 bg-neutral-100 dark:bg-neutral-800 border-neutral-200 dark:border-neutral-700">
+          <span /> <span /> <span />
         </div>
       )}
 
       {/* Downloading model */}
       {/* Only show for models larger than 1KiB */}
-      {downloadProgress?.total && downloadProgress.total > 1024 && (
-        <section
-          className={`
-          transition-all ease-out
-          ${shouldShowDownload ? "duration-300" : "duration-0"}
-          ${
-            downloadProgress
-              ? downloadProgress.done
-                ? "opacity-0 -translate-y-8"
-                : "opacity-100 translate-y-0"
-              : "opacity-0 translate-y-4 pointer-events-none"
-          }
-        `}
-        >
-          <Downloading
-            completed={downloadProgress?.completed || 0}
-            total={downloadProgress?.total || 0}
-          />
-        </section>
-      )}
-
-      {/* Dynamic spacer to allow scrolling the last message to the top of the container */}
-      <div style={{ height: `${spacerHeight}px` }} aria-hidden="true" />
+      {downloadProgress &&
+        !downloadProgress.done &&
+        downloadProgress.total > 1024 && (
+          <section className="model-loading">
+            <Downloading
+              completed={downloadProgress?.completed || 0}
+              total={downloadProgress?.total || 0}
+            />
+          </section>
+        )}
     </div>
   );
 }

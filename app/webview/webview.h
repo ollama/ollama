@@ -384,8 +384,8 @@ typedef struct
     int enabled;
     int separator;
 } menuItem;
-int menu_get_item_count();
-void *menu_get_items();
+void *menu_get_items(int *count);
+void menu_free_items(void *items, int count);
 void menu_handle_selection(char *item);
 
 #ifdef __cplusplus
@@ -3102,68 +3102,66 @@ public:
     items->get_Count(&count);
 
     // Add custom menu items at the top
-    int item_count = menu_get_item_count();
-    if (item_count > 0) {
-        // std::wstring message = L"Found " + std::to_wstring(customItemCount) + L" custom menu items";
-        // MessageBoxW(m_window, message.c_str(), L"Custom Menu Items", MB_OK | MB_ICONINFORMATION);
+    int item_count = 0;
+    menuItem* customItems = static_cast<menuItem*>(menu_get_items(&item_count));
+    if (customItems) {
+        ICoreWebView2_11 *webview = nullptr;
+        if (sender) {
+            sender->QueryInterface(IID_ICoreWebView2_11,
+                                        reinterpret_cast<void **>(&webview));
+        }
 
-        menuItem* customItems = static_cast<menuItem*>(menu_get_items());
-        if (customItems) {
-            ICoreWebView2_11 *webview = nullptr;
-            if (sender) {
-                sender->QueryInterface(IID_ICoreWebView2_11,
-                                            reinterpret_cast<void **>(&webview));
-            }
-
-            ICoreWebView2Environment* env_base = nullptr;
-            ICoreWebView2Environment9* env = nullptr;
-            if (SUCCEEDED(webview->get_Environment(&env_base)) && env_base) {
-                env_base->QueryInterface(IID_ICoreWebView2Environment9, (void**)&env);
-                env_base->Release();
-                
-                int insertIndex = 0;
-                for (int i = 0; i < item_count; i++) {
-                    if (customItems[i].separator) {
-                        ICoreWebView2ContextMenuItem* separator = nullptr;
-                        env->CreateContextMenuItem(L"", nullptr, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR, &separator);
-                        if (separator) {
-                            items->InsertValueAtIndex(insertIndex++, separator);
-                            separator->Release();
-                        }
-                    } else if (customItems[i].label) {
-                        std::string label(customItems[i].label);
-                        std::wstring wlabel = widen_string(label);
-                        
-                        ICoreWebView2ContextMenuItem* menuItem = nullptr;
-                        env->CreateContextMenuItem(wlabel.c_str(), nullptr, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, &menuItem);
-                        
-                        if (menuItem) {
-                            menuItem->put_IsEnabled(customItems[i].enabled);
-                            
-                            // Add click handler
-                            EventRegistrationToken token;
-                            menuItem->add_CustomItemSelected(this, &token);
-                            
-                            // Insert at the top (current insertIndex)
-                            items->InsertValueAtIndex(insertIndex++, menuItem);
-                            menuItem->Release();
-                        }
-                    }
-                }
-
-                items->get_Count(&count);
-                if (count > 0) {
+        ICoreWebView2Environment* env_base = nullptr;
+        ICoreWebView2Environment9* env = nullptr;
+        if (webview && SUCCEEDED(webview->get_Environment(&env_base)) && env_base) {
+            env_base->QueryInterface(IID_ICoreWebView2Environment9, (void**)&env);
+            env_base->Release();
+        }
+        if (webview) webview->Release();
+        if (env) {
+            int insertIndex = 0;
+            for (int i = 0; i < item_count; i++) {
+                if (customItems[i].separator) {
                     ICoreWebView2ContextMenuItem* separator = nullptr;
                     env->CreateContextMenuItem(L"", nullptr, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR, &separator);
                     if (separator) {
-                        items->InsertValueAtIndex(insertIndex, separator);
+                        items->InsertValueAtIndex(insertIndex++, separator);
                         separator->Release();
                     }
+                } else if (customItems[i].label) {
+                    std::string label(customItems[i].label);
+                    std::wstring wlabel = widen_string(label);
+
+                    ICoreWebView2ContextMenuItem* menuItem = nullptr;
+                    env->CreateContextMenuItem(wlabel.c_str(), nullptr, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, &menuItem);
+
+                    if (menuItem) {
+                        menuItem->put_IsEnabled(customItems[i].enabled);
+
+                        // Add click handler
+                        EventRegistrationToken token;
+                        menuItem->add_CustomItemSelected(this, &token);
+
+                        // Insert at the top (current insertIndex)
+                        items->InsertValueAtIndex(insertIndex++, menuItem);
+                        menuItem->Release();
+                    }
                 }
-                
-                env->Release();
             }
+
+            items->get_Count(&count);
+            if (count > 0) {
+                ICoreWebView2ContextMenuItem* separator = nullptr;
+                env->CreateContextMenuItem(L"", nullptr, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR, &separator);
+                if (separator) {
+                    items->InsertValueAtIndex(insertIndex, separator);
+                    separator->Release();
+                }
+            }
+
+            env->Release();
         }
+        menu_free_items(customItems, item_count);
     }
 
     return S_OK;

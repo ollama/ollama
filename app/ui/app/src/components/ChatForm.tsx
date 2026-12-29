@@ -1,21 +1,20 @@
 import Logo from "@/components/Logo";
+import { RecentChats } from "./RecentChats";
+import { readDraft, saveDraft } from "@/lib/chatSession";
+import { focusComposerFromPage } from "@/lib/keyboard";
 import { ModelPicker } from "@/components/ModelPicker";
 import { WebSearchButton } from "@/components/WebSearchButton";
-import { ImageThumbnail } from "@/components/ImageThumbnail";
-import { isImageFile } from "@/utils/imageUtils";
+import { MediaPreview } from "@/components/MediaPreview";
+import { isImageFile, mediaType } from "@/utils/imageUtils";
 import {
   useRef,
   useState,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useCallback,
 } from "react";
-import {
-  useSendMessage,
-  useIsStreaming,
-  useCancelMessage,
-} from "@/hooks/useChats";
-import { useNavigate } from "@tanstack/react-router";
+import { useIsStreaming, useCancelMessage } from "@/hooks/useChats";
 import { useSelectedModel } from "@/hooks/useSelectedModel";
 import {
   useHasVisionCapability,
@@ -26,43 +25,52 @@ import { DisplayLogin } from "@/components/DisplayLogin";
 import { ErrorEvent, Message } from "@/gotypes";
 import { useSettings } from "@/hooks/useSettings";
 import { useCloudStatus } from "@/hooks/useCloudStatus";
-import { ThinkButton } from "./ThinkButton";
+import { attachmentURL, type ChatAttachment, type ProjectAccess } from "@/api";
+import { useFeaturedModels } from "@/hooks/useFeaturedModels";
+import { useModelCapabilities } from "@/hooks/useModelCapabilities";
+import { catalogKey } from "@/lib/modelCatalog";
+import { reasoningChoices, reasoningValue } from "@/lib/reasoning";
+import { CloudReview, ProjectControls } from "./ProjectControls";
+import { useProject } from "@/hooks/useProject";
+import { SkillPicker } from "./SkillPicker";
+import { projectTool } from "@/lib/projectTools";
+import { skillCommand, selectSkill } from "@/lib/skillCommand";
+import { useSkills } from "@/hooks/useSkills";
+import { ContextMeter } from "./ContextMeter";
+import { ThinkButton, type ReasoningControl } from "./ThinkButton";
+import { useModelPreferences } from "@/hooks/useModelPreferences";
 import { ErrorMessage } from "./ErrorMessage";
-import { processFiles } from "@/utils/fileValidation";
-import type { ImageData } from "@/types/webview";
-import { PlusIcon } from "@heroicons/react/24/outline";
-
-export type ThinkingLevel = "low" | "medium" | "high";
-
-interface FileAttachment {
-  filename: string;
-  data: Uint8Array;
-  type?: string; // MIME type
-}
+import { desktopFile, isAudioFile, processFiles } from "@/utils/fileValidation";
+import { PaperClipIcon } from "@heroicons/react/24/outline";
 
 interface MessageInput {
   content: string;
   attachments: Array<{
     id: string;
     filename: string;
-    data?: Uint8Array; // undefined for existing files from editing
+    data?: Uint8Array;
+    originalID?: number;
+    size?: number;
+    originalData?: number[]; // Preview only. Edits reuse the attachment in the store.
   }>;
   fileErrors: Array<{ filename: string; error: string }>;
 }
 
 interface ChatFormProps {
-  hasMessages: boolean;
-  onSubmit?: (
+  history?: Message[];
+  sendError?: ErrorEvent | null;
+  onSubmit: (
     message: string,
     options: {
-      attachments?: FileAttachment[];
+      attachments?: ChatAttachment[];
       index?: number;
       webSearch?: boolean;
-      fileTools?: boolean;
+      project?: ProjectAccess;
+      skill?: string;
+      shareContext?: boolean;
       think?: boolean | string;
     },
   ) => void;
-  autoFocus?: boolean;
   chatId?: string;
   isDownloadingModel?: boolean;
   isDisabled?: boolean;
@@ -82,9 +90,9 @@ interface ChatFormProps {
 }
 
 function ChatForm({
-  hasMessages,
   onSubmit,
-  autoFocus = false,
+  history = [],
+  sendError,
   chatId = "new",
   isDownloadingModel = false,
   isDisabled = false,
@@ -92,23 +100,15 @@ function ChatForm({
   onCancelEdit,
   onFilesReceived,
 }: ChatFormProps) {
-  const [message, setMessage] = useState<MessageInput>({
-    content: "",
+  const [message, setMessage] = useState<MessageInput>(() => ({
+    content: readDraft(chatId),
     attachments: [],
     fileErrors: [],
-  });
+  }));
   const [isEditing, setIsEditing] = useState<boolean>(false);
   const compositionEndTimeoutRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const thinkButtonRef = useRef<HTMLButtonElement>(null);
-  const thinkingLevelButtonRef = useRef<HTMLButtonElement>(null);
-  const webSearchButtonRef = useRef<HTMLButtonElement>(null);
-  const modelPickerRef = useRef<HTMLButtonElement>(null);
-  const submitButtonRef = useRef<HTMLButtonElement>(null);
-
-  const { mutate: sendMessageMutation } = useSendMessage(chatId);
-  const navigate = useNavigate();
   const isStreaming = useIsStreaming(chatId);
   const cancelMessage = useCancelMessage();
   const isDownloading = isDownloadingModel;
@@ -122,68 +122,98 @@ function ChatForm({
     null,
   );
 
-  const handleThinkingLevelDropdownToggle = (isOpen: boolean) => {
-    if (
-      isOpen &&
-      modelPickerRef.current &&
-      (modelPickerRef.current as any).closeDropdown
-    ) {
-      (modelPickerRef.current as any).closeDropdown();
-    }
-  };
-
-  const handleModelPickerDropdownToggle = (isOpen: boolean) => {
-    if (
-      isOpen &&
-      thinkingLevelButtonRef.current &&
-      (thinkingLevelButtonRef.current as any).closeDropdown
-    ) {
-      (thinkingLevelButtonRef.current as any).closeDropdown();
-    }
-  };
-
   const {
     settings: {
-      webSearchEnabled,
+      webSearchEnabled: webSearchSetting,
       thinkEnabled,
       thinkLevel: settingsThinkLevel,
     },
+    settingsData,
     setSettings,
   } = useSettings();
   const { cloudDisabled } = useCloudStatus();
 
-  const supportsWebSearch = useHasToolsCapability(selectedModel?.model);
-  // Use per-chat thinking level instead of global
-  const thinkLevel: ThinkingLevel =
-    settingsThinkLevel === "none" || !settingsThinkLevel
-      ? "medium"
-      : (settingsThinkLevel as ThinkingLevel);
-  const setThinkingLevel = (newLevel: ThinkingLevel) => {
-    setSettings({ ThinkLevel: newLevel });
+  const hasTools = useHasToolsCapability(selectedModel?.model);
+  const { project, updateProject } = useProject(chatId);
+  const [confirmCloud, setConfirmCloud] = useState(false);
+  const modelName = selectedModel?.model ?? "";
+  const preferences = useModelPreferences(modelName);
+  const { data: details, isLoading: checkingModel } =
+    useModelCapabilities(modelName);
+  const hasAudio = details?.capabilities?.includes("audio") ?? false;
+  const unsupported = (name: string) => {
+    if (checkingModel) return;
+    if (!hasAudio && isAudioFile(name))
+      return "Choose a model with audio input";
+    if (!hasVisionCapability && isImageFile(name))
+      return "Choose a model with vision";
   };
-
-  const modelSupportsThinkingLevels =
-    selectedModel?.model.toLowerCase().startsWith("gpt-oss") || false;
-  const supportsThinkToggling =
-    selectedModel?.model.toLowerCase().startsWith("deepseek-v3.1") || false;
-
+  const { data: featured } = useFeaturedModels();
+  const recommendation = featured?.find(
+    (m) => catalogKey(m.model) === catalogKey(modelName),
+  );
+  const remote = !!(selectedModel?.isCloud() || details?.remote);
+  const { name: command, prefix } = skillCommand(message.content);
+  const skills = useSkills(!!command);
+  const skill = command
+    ? skills.data?.find((s) => s.name === command)
+    : undefined;
+  // Keep the command in the draft and transcript while presenting it once as
+  // a removable skill in the editor.
+  const skillPrefix =
+    skill && prefix === undefined
+      ? message.content.slice(0, skill.name.length + 2)
+      : "";
+  const editorContent = message.content.slice(skillPrefix.length);
+  const projectHistory = useMemo(
+    () =>
+      history.some(
+        (m) =>
+          m.projectName ||
+          m.skillName ||
+          m.tool_calls?.some((call) => projectTool(call.function.name)),
+      ),
+    [history],
+  );
+  const listingOnly = !!project && !!details?.capabilities?.length && !hasTools;
+  const needsSharing = remote && !!(project || projectHistory || skill);
+  const shared = !!project?.id && project.sharedModel === modelName;
+  const needsReview = needsSharing && (!shared || !!skill);
   useEffect(() => {
-    if (supportsThinkToggling && thinkEnabled && webSearchEnabled) {
-      setSettings({ WebSearchEnabled: false });
-    }
-  }, [
-    selectedModel?.model,
-    supportsThinkToggling,
+    setConfirmCloud(false);
+  }, [chatId, modelName, project?.id, skill?.name]);
+  const reasoning = reasoningChoices(
+    modelName,
+    details,
+    recommendation?.thinking,
+  );
+  const level = reasoningValue(
+    reasoning,
+    settingsThinkLevel,
     thinkEnabled,
-    webSearchEnabled,
-    setSettings,
-  ]);
+    preferences.values.think,
+  );
+  const exclusiveTools = /^deepseek-v3\.1/i.test(modelName);
+  const webSearchEnabled =
+    webSearchSetting && !(exclusiveTools && level === true);
+  const reasoningControl: ReasoningControl | undefined =
+    preferences.ready &&
+    reasoning &&
+    level !== undefined &&
+    !(exclusiveTools && project)
+      ? {
+          options: reasoning,
+          value: level,
+          customized: preferences.values.think !== undefined,
+          onChange: (think) => preferences.update({ think }),
+        }
+      : undefined;
 
   useEffect(() => {
-    if (cloudDisabled && webSearchEnabled) {
+    if (cloudDisabled && webSearchSetting) {
       setSettings({ WebSearchEnabled: false });
     }
-  }, [cloudDisabled, webSearchEnabled, setSettings]);
+  }, [cloudDisabled, webSearchSetting, setSettings]);
 
   const removeFile = (index: number) => {
     setMessage((prev) => ({
@@ -242,33 +272,21 @@ function ChatForm({
     !cloudDisabled &&
     !isLoadingUser &&
     !isAuthenticated &&
-    ((webSearchEnabled && supportsWebSearch) || selectedModel?.isCloud());
+    ((!skill && !project && !projectHistory && webSearchEnabled && hasTools) ||
+      remote);
 
   // Determine which feature to highlight in the banner
   const getActiveFeatureForBanner = () => {
     if (cloudDisabled) return null;
     if (!isAuthenticated) {
       if (loginPromptFeature) return loginPromptFeature;
-      if (webSearchEnabled && selectedModel?.isCloud()) return "webSearch";
+      if (remote) return "turbo";
       if (webSearchEnabled) return "webSearch";
-      if (selectedModel?.isCloud()) return "turbo";
     }
     return null;
   };
 
   const activeFeatureForBanner = getActiveFeatureForBanner();
-
-  const resetChatForm = () => {
-    setMessage({
-      content: "",
-      attachments: [],
-      fileErrors: [],
-    });
-
-    if (textareaRef.current) {
-      textareaRef.current.style.height = "auto";
-    }
-  };
 
   // Clear loginPromptFeature when user becomes authenticated or no features are enabled
   useEffect(() => {
@@ -281,182 +299,97 @@ function ChatForm({
     }
   }, [isAuthenticated, webSearchEnabled, selectedModel, cloudDisabled]);
 
-  // When entering edit mode, populate the composition with existing data
-  useEffect(() => {
-    if (!editingMessage) {
-      // Clear composition and reset textarea height when not editing
-      resetChatForm();
-      return;
-    }
-
-    const existingAttachments =
-      editingMessage.originalMessage?.attachments || [];
-    setMessage({
-      content: editingMessage.content,
-      attachments: existingAttachments.map((att) => ({
-        id: crypto.randomUUID(),
-        filename: att.filename,
-        // No data for existing files - backend will handle them
-      })),
-      fileErrors: [],
-    });
-  }, [editingMessage]);
-
-  // Focus and setup textarea when editing
+  const beforeEdit = useRef<MessageInput | null>(null);
   useLayoutEffect(() => {
-    if (editingMessage && textareaRef.current) {
-      textareaRef.current.focus();
-      textareaRef.current.style.transition =
-        "height 0.2s ease-out, opacity 0.3s ease-in";
-      textareaRef.current.style.height = "auto";
-      textareaRef.current.style.height =
-        Math.min(textareaRef.current.scrollHeight, 24 * 8) + "px";
+    if (editingMessage) {
+      beforeEdit.current ??= message;
+      setMessage({
+        content: editingMessage.content,
+        attachments: (editingMessage.originalMessage?.attachments ?? []).map(
+          (att) => ({
+            id: crypto.randomUUID(),
+            filename: att.filename,
+            originalID: att.id,
+            size: att.size,
+            originalData: att.data,
+          }),
+        ),
+        fileErrors: [],
+      });
+    } else if (beforeEdit.current) {
+      setMessage(beforeEdit.current);
+      beforeEdit.current = null;
     }
+    // Snapshot only when switching to an edit, never while typing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingMessage]);
 
-  // Clear composition and reset textarea height when chatId changes
-  useEffect(() => {
-    resetChatForm();
-  }, [chatId]);
+  useLayoutEffect(() => {
+    const field = textareaRef.current;
+    if (!field) return;
+    field.style.height = "auto";
+    field.style.height = Math.min(field.scrollHeight, 24 * 8) + "px";
+  }, [editorContent]);
 
-  // Auto-focus textarea when autoFocus is true or when streaming completes (but not when editing)
   useEffect(() => {
-    if ((autoFocus || !isStreaming) && textareaRef.current && !editingMessage) {
-      const timer = setTimeout(
-        () => {
-          textareaRef.current?.focus();
-        },
-        autoFocus ? 0 : 100,
-      );
-      return () => clearTimeout(timer);
+    if (
+      editingMessage &&
+      !isDisabled &&
+      !document.querySelector('[role="dialog"]')
+    ) {
+      textareaRef.current?.focus({ preventScroll: true });
     }
-  }, [autoFocus, isStreaming, editingMessage]);
+  }, [editingMessage, isDisabled]);
 
   const focusChatFormInput = () => {
-    // Focus textarea after model selection or navigation
-    if (textareaRef.current) {
-      setTimeout(() => {
-        textareaRef.current?.focus();
-      }, 100);
-    }
+    textareaRef.current?.focus({ preventScroll: true });
   };
-
-  // Navigation helper function
-  const navigateToNextElement = useCallback(
-    (current: HTMLElement, direction: "next" | "prev") => {
-      const elements = [
-        textareaRef,
-        modelSupportsThinkingLevels ? thinkingLevelButtonRef : thinkButtonRef,
-        webSearchButtonRef,
-        modelPickerRef,
-        submitButtonRef,
-      ]
-        .map((ref) => ref.current)
-        .filter(Boolean) as HTMLElement[];
-      const index = elements.indexOf(current);
-      if (index === -1) return;
-      const nextIndex =
-        direction === "next"
-          ? (index + 1) % elements.length
-          : (index - 1 + elements.length) % elements.length;
-      elements[nextIndex].focus();
-    },
-    [],
-  );
-
-  // Focus textarea when navigating to a chat (when chatId changes)
-  useEffect(() => {
-    if (chatId !== "new") {
-      focusChatFormInput();
-    }
-  }, [chatId]);
 
   // Global keyboard and paste event handlers
   useEffect(() => {
-    const focusTextareaIfAppropriate = (target: HTMLElement) => {
-      if (
-        !textareaRef.current ||
-        textareaRef.current === document.activeElement
-      ) {
-        return;
-      }
-
-      const isEditableTarget =
-        target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.contentEditable === "true" ||
-        target.closest("input") ||
-        target.closest("textarea") ||
-        target.closest("[contenteditable='true']");
-
-      if (!isEditableTarget) {
-        textareaRef.current.focus();
-      }
-    };
-
     const handleKeyDown = (e: KeyboardEvent) => {
+      const source = e.target as HTMLElement;
+      if (
+        e.defaultPrevented ||
+        source.closest(
+          'input, [role="menu"], [role="dialog"], [contenteditable="true"]',
+        )
+      )
+        return;
       // Handle escape key for canceling
       if (e.key === "Escape") {
         e.preventDefault();
         if (editingMessage && onCancelEdit) {
-          handleCancelEdit();
+          onCancelEdit();
         } else if (isStreaming) {
-          handleCancel();
+          cancelMessage(chatId);
         }
         return;
-      }
-
-      // Handle Tab navigation between controls
-      if (e.key === "Tab" && e.target !== textareaRef.current) {
-        const target = e.target as HTMLElement;
-        const focusableElements = [
-          modelSupportsThinkingLevels
-            ? thinkingLevelButtonRef.current
-            : thinkButtonRef.current,
-          webSearchButtonRef.current,
-          modelPickerRef.current,
-          submitButtonRef.current,
-        ].filter(Boolean) as HTMLElement[];
-
-        if (focusableElements.includes(target)) {
-          e.preventDefault();
-          if (e.shiftKey) {
-            navigateToNextElement(target, "prev");
-          } else {
-            navigateToNextElement(target, "next");
-          }
-          return;
-        }
       }
 
       // Handle paste shortcuts
       const isPasteShortcut = (e.ctrlKey || e.metaKey) && e.key === "v";
       if (isPasteShortcut) {
-        focusTextareaIfAppropriate(e.target as HTMLElement);
+        focusComposerFromPage(textareaRef.current, source);
         return;
       }
 
-      // Handle auto-focus when typing printable characters
-      const target = e.target as HTMLElement;
-      const isInInputField =
-        target.tagName === "INPUT" ||
-        target.tagName === "TEXTAREA" ||
-        target.contentEditable === "true";
-
+      // Let the first keystroke focus the composer. Opening a chat for reading
+      // should not keep the WebView repainting a blinking caret.
       if (
-        !isInInputField &&
-        e.key.length === 1 &&
+        !source.closest("button, a, [role=button]") &&
+        (e.key.length === 1 || e.key === "Dead" || e.key === "Process") &&
         !e.ctrlKey &&
         !e.metaKey &&
-        !e.altKey &&
-        textareaRef.current
+        (!e.altKey || e.key === "Dead")
       ) {
-        textareaRef.current.focus();
+        focusComposerFromPage(textareaRef.current, source);
       }
     };
 
     const handlePaste = (e: ClipboardEvent) => {
-      focusTextareaIfAppropriate(e.target as HTMLElement);
+      if (!e.defaultPrevented && e.target instanceof HTMLElement)
+        focusComposerFromPage(textareaRef.current, e.target);
     };
 
     window.addEventListener("keydown", handleKeyDown);
@@ -466,64 +399,69 @@ function ChatForm({
       window.removeEventListener("keydown", handleKeyDown);
       document.removeEventListener("paste", handlePaste);
     };
-  }, [isStreaming, editingMessage, onCancelEdit, navigateToNextElement]);
+  }, [isStreaming, editingMessage, onCancelEdit, cancelMessage, chatId]);
 
-  const handleSubmit = async () => {
-    if (!message.content.trim() || isStreaming || isDownloading) return;
-
-    if (cloudDisabled && selectedModel?.isCloud()) {
+  const canSend = Boolean(
+    message.content.trim() &&
+      !isDisabled &&
+      selectedModel &&
+      !preferences.loading &&
+      !preferences.saving &&
+      (!project || project.id) &&
+      !(command && skills.isLoading) &&
+      !(checkingModel && (project || skill || projectHistory)) &&
+      !(message.attachments.length && checkingModel) &&
+      !message.attachments.some((a) => unsupported(a.filename)) &&
+      !message.fileErrors.length &&
+      !shouldShowLoginBanner &&
+      !(cloudDisabled && remote),
+  );
+  const handleSubmit = () => {
+    if (!canSend || isStreaming || isDownloading) return;
+    if (needsReview) {
+      setConfirmCloud(true);
       return;
     }
+    submitMessage(false);
+  };
+  const submitMessage = (remember: boolean) => {
+    setConfirmCloud(false);
+    if (!canSend || isStreaming || isDownloading) return;
+    if (remember) updateProject({ sharedModel: modelName });
 
-    // Check if cloud mode is enabled but user is not authenticated
-    if (shouldShowLoginBanner) {
-      return;
-    }
-
-    // Prepare attachments for submission, excluding unsupported images
-    const attachmentsToSend: FileAttachment[] = message.attachments
-      .filter(
-        (att) => hasVisionCapability || !isImageFile(att.filename),
-      )
-      .map((att) => ({
+    // Keep incompatible attachments in the draft until the user resolves them.
+    const attachmentsToSend: ChatAttachment[] = message.attachments.map(
+      (att) => ({
         filename: att.filename,
-        data: att.data || new Uint8Array(0), // Empty data for existing files
-      }));
+        id: att.originalID,
+        size: att.size,
+        data: att.data ?? new Uint8Array(0),
+      }),
+    );
 
     const useWebSearch =
-      supportsWebSearch && webSearchEnabled && !cloudDisabled;
-    const useThink = modelSupportsThinkingLevels
-      ? thinkLevel
-      : supportsThinkToggling
-        ? thinkEnabled
-        : undefined;
+      !project &&
+      !skill &&
+      !projectHistory &&
+      hasTools &&
+      webSearchEnabled &&
+      !cloudDisabled;
 
-    if (onSubmit) {
-      onSubmit(message.content, {
-        attachments: attachmentsToSend,
-        index: undefined,
-        webSearch: useWebSearch,
-        think: useThink,
-      });
-    } else {
-      sendMessageMutation({
-        message: message.content,
-        attachments: attachmentsToSend,
-        webSearch: useWebSearch,
-        think: useThink,
-        onChatEvent: (event) => {
-          if (event.eventName === "chat_created" && event.chatId) {
-            navigate({
-              to: "/c/$chatId",
-              params: {
-                chatId: event.chatId,
-              },
-            });
-          }
-        },
-      });
-    }
-
+    onSubmit(message.content, {
+      attachments: attachmentsToSend,
+      webSearch: useWebSearch,
+      skill: skill?.name,
+      think: exclusiveTools && project ? false : level,
+      shareContext: needsSharing || undefined,
+      project: project && {
+        ...project,
+        allowEdits: project.allowEdits && !listingOnly,
+        sharedModel: remember ? modelName : project.sharedModel,
+      },
+    });
+    // A new conversation unmounts only once the server accepts the first turn.
+    if (editingMessage || chatId === "new") return;
+    saveDraft(chatId, "");
     // Clear composition after successful submission
     setMessage({
       content: "",
@@ -531,45 +469,30 @@ function ChatForm({
       fileErrors: [],
     });
 
-    // Reset textarea height and refocus after submit
-    setTimeout(() => {
-      if (textareaRef.current) {
-        textareaRef.current.style.height = "auto";
-        textareaRef.current.focus();
-      }
-    }, 100);
+    textareaRef.current?.blur();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (
+      e.key === "Backspace" &&
+      skillPrefix &&
+      !editorContent &&
+      !e.nativeEvent.isComposing
+    ) {
+      e.preventDefault();
+      updateContent("");
+      return;
+    }
     // Handle Enter to submit
-    if (e.key === "Enter" && !e.shiftKey && !isEditing) {
+    if (
+      e.key === "Enter" &&
+      !e.shiftKey &&
+      !isEditing &&
+      !e.nativeEvent.isComposing
+    ) {
       e.preventDefault();
       if (!isStreaming && !isDownloading) {
         handleSubmit();
-      }
-      return;
-    }
-
-    // Handle Tab navigation
-    if (e.key === "Tab") {
-      e.preventDefault();
-      const focusableElements = [
-        modelSupportsThinkingLevels
-          ? thinkingLevelButtonRef.current
-          : thinkButtonRef.current,
-        webSearchButtonRef.current,
-        modelPickerRef.current,
-        submitButtonRef.current,
-      ].filter(Boolean);
-
-      if (e.shiftKey) {
-        // Shift+Tab: focus last focusable element
-        const lastElement = focusableElements[focusableElements.length - 1];
-        lastElement?.focus();
-      } else {
-        // Tab: focus first focusable element
-        const firstElement = focusableElements[0];
-        firstElement?.focus();
       }
       return;
     }
@@ -595,13 +518,6 @@ function ChatForm({
   };
 
   const handleCancelEdit = () => {
-    // Clear composition and call parent callback
-    setMessage({
-      content: "",
-      attachments: [],
-      fileErrors: [],
-    });
-
     onCancelEdit?.();
 
     // Focus the textarea after canceling edit mode
@@ -610,58 +526,34 @@ function ChatForm({
     }, 0);
   };
 
-  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files) return;
-
-    Array.from(files).forEach((file) => {
-      const reader = new FileReader();
-      reader.readAsDataURL(file);
-    });
-
-    // Reset file input
-    if (e.target) {
-      e.target.value = "";
-    }
+  const updateContent = (content: string) => {
+    setMessage((prev) => ({ ...prev, content }));
+    if (!editingMessage) saveDraft(chatId, content);
   };
 
-  // Auto-resize textarea function
-  const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    setMessage((prev) => ({ ...prev, content: e.target.value }));
-
-    // Reset height to auto to get the correct scrollHeight, then cap at 8 lines
-    e.target.style.height = "auto";
-    e.target.style.height = Math.min(e.target.scrollHeight, 24 * 8) + "px";
+  const handleFileInputChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    const { validFiles, errors } = await processFiles(files, {
+      selectedModel,
+      hasVisionCapability,
+    });
+    handleFilesReceived(validFiles, errors);
   };
 
   const handleFilesUpload = async () => {
+    if (!window.webview?.selectMultipleFiles) {
+      fileInputRef.current?.click();
+      return;
+    }
     try {
       setFileUploadError(null);
 
       const results = await window.webview?.selectMultipleFiles();
       if (results && results.length > 0) {
-        // Convert native dialog results to File objects
-        const files = results
-          .map((result: ImageData) => {
-            if (result.dataURL) {
-              // Convert dataURL back to File object
-              const base64Data = result.dataURL.split(",")[1];
-              const mimeType = result.dataURL.split(";")[0].split(":")[1];
-              const binaryString = atob(base64Data);
-              const bytes = new Uint8Array(binaryString.length);
-              for (let i = 0; i < binaryString.length; i++) {
-                bytes[i] = binaryString.charCodeAt(i);
-              }
-
-              const blob = new Blob([bytes], { type: mimeType });
-              const file = new File([blob], result.filename, {
-                type: mimeType,
-              });
-              return file;
-            }
-            return null;
-          })
-          .filter(Boolean) as File[];
+        const files = results.filter((item) => item.dataURL).map(desktopFile);
 
         if (files.length > 0) {
           const { validFiles, errors } = await processFiles(files, {
@@ -688,12 +580,50 @@ function ChatForm({
       });
 
       setFileUploadError(errorEvent);
+    } finally {
+      focusChatFormInput();
     }
   };
+  const projectControls = project && (
+    <ProjectControls
+      chatId={chatId}
+      disabled={isStreaming || isDownloading}
+      listingOnly={listingOnly}
+      remote={remote}
+      shared={shared}
+      onReturn={focusChatFormInput}
+    />
+  );
   return (
-    <div className={`pb-3 px-3 ${hasMessages ? "mt-auto" : "my-auto"}`}>
-      {chatId === "new" && <Logo />}
+    <div
+      data-chat-form=""
+      className={
+        chatId === "new" ? "w-full max-w-[720px] mx-auto" : "px-5 pb-5"
+      }
+    >
+      {chatId === "new" && (
+        <div className="welcome-heading mb-7 text-center select-none">
+          <Logo size={60} showBackground={false} containerClassName="mb-3" />
+          <h2
+            key={project ? "code" : "chat"}
+            className="font-rounded text-[28px] font-semibold tracking-tight"
+          >
+            {project ? "What should we build?" : "How can I help?"}
+          </h2>
+        </div>
+      )}
 
+      {chatId !== "new" && projectControls}
+      {confirmCloud && needsSharing && (
+        <CloudReview
+          model={modelName}
+          project={project}
+          skill={skill?.name}
+          listingOnly={listingOnly}
+          onCancel={() => setConfirmCloud(false)}
+          onShare={submitMessage}
+        />
+      )}
       {shouldShowLoginBanner && (
         <DisplayLogin
           error={
@@ -721,89 +651,108 @@ function ChatForm({
       )}
 
       {/* File upload error message */}
-      {fileUploadError && <ErrorMessage error={fileUploadError} />}
-      <div
-        className={`relative mx-auto flex bg-neutral-100 w-full max-w-[768px] flex-col items-center rounded-3xl pb-2 pt-4 dark:bg-neutral-800 dark:border-neutral-700 min-h-[88px] transition-opacity duration-200 ${isDisabled ? "opacity-50" : "opacity-100"}`}
-      >
-        {isDisabled && (
-          // overlay to block interaction
-          <div className="absolute inset-0 z-50 rounded-3xl" />
-        )}
+      {sendError && <ErrorMessage error={sendError} />}
+      {preferences.error && (
+        <p role="alert" className="mb-2 text-sm text-red-700 dark:text-red-300">
+          {preferences.error.message}{" "}
+          <button
+            type="button"
+            className="underline"
+            onClick={preferences.retry}
+          >
+            Retry
+          </button>
+        </p>
+      )}
+      {fileUploadError && (
+        <ErrorMessage
+          error={fileUploadError}
+          onDismiss={() => setFileUploadError(null)}
+        />
+      )}
+      <div className="composer relative mx-auto flex w-full max-w-[768px] flex-col items-center rounded-[22px] border border-neutral-300 bg-white pt-4 pb-2.5 focus-within:border-neutral-400 dark:border-white/15 dark:bg-[#232426] dark:focus-within:border-white/30">
         {editingMessage && (
           <div className="w-full px-5 pb-2">
             <p className="text-xs text-neutral-500 dark:text-neutral-400">
-              Press ESC to cancel editing
+              Editing this message replaces later replies.{" "}
+              <button
+                onClick={handleCancelEdit}
+                className="font-medium underline"
+              >
+                Cancel
+              </button>
             </p>
           </div>
         )}
         {(message.attachments.length > 0 || message.fileErrors.length > 0) && (
-          <div className="flex gap-2 overflow-x-auto px-3 pt pb-3 w-full scrollbar-hide">
+          <div className="attachment-list flex gap-2 overflow-x-auto px-3 pb-3 w-full">
             {message.attachments.map((attachment, index) => {
-              const isUnsupportedImage =
-                !hasVisionCapability && isImageFile(attachment.filename);
+              const issue = unsupported(attachment.filename);
               return (
-              <div
-                key={attachment.id}
-                className={`group flex items-center gap-2 py-2 px-3 rounded-lg transition-colors flex-shrink-0 ${
-                  isUnsupportedImage
-                    ? "bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800"
-                    : "bg-neutral-50 dark:bg-neutral-700/50 hover:bg-neutral-100 dark:hover:bg-neutral-700"
-                }`}
-              >
-                {isImageFile(attachment.filename) ? (
-                  <ImageThumbnail
-                    image={{
-                      filename: attachment.filename,
-                      data: attachment.data || new Uint8Array(0),
-                    }}
-                    className="w-8 h-8 object-cover rounded-md flex-shrink-0"
-                  />
-                ) : (
-                  <svg
-                    className="w-4 h-4 text-neutral-400 dark:text-neutral-500 flex-shrink-0"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    stroke="currentColor"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={1.5}
-                      d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-                    />
-                  </svg>
-                )}
-                <div className="flex flex-col min-w-0">
-                  <span className={`text-sm max-w-36 truncate ${isUnsupportedImage ? "text-red-700 dark:text-red-300" : "text-neutral-700 dark:text-neutral-300"}`}>
-                    {attachment.filename}
-                  </span>
-                  {isUnsupportedImage && (
-                    <span className="text-xs text-red-600 dark:text-red-400 opacity-75">
-                      This model does not support images
-                    </span>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => removeFile(index)}
-                  className="opacity-0 group-hover:opacity-100 transition-opacity text-neutral-400 hover:text-neutral-600 dark:text-neutral-500 dark:hover:text-neutral-300 -mr-1 cursor-pointer"
-                  aria-label={`Remove ${attachment.filename}`}
+                <div
+                  key={attachment.id}
+                  className={`group flex items-center gap-2 py-2 px-3 rounded-lg transition-colors flex-shrink-0 ${
+                    issue
+                      ? "bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800"
+                      : "bg-neutral-50 dark:bg-neutral-700/50 hover:bg-neutral-100 dark:hover:bg-neutral-700"
+                  }`}
                 >
-                  <svg
-                    className="w-4 h-4"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    stroke="currentColor"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M6 18L18 6M6 6l12 12"
+                  {mediaType(attachment.filename) ? (
+                    <MediaPreview
+                      filename={attachment.filename}
+                      data={attachment.data ?? attachment.originalData}
+                      dataURL={attachmentURL(chatId, attachment.originalID)}
+                      compact
                     />
-                  </svg>
-                </button>
-              </div>
+                  ) : (
+                    <svg
+                      className="w-4 h-4 text-neutral-400 dark:text-neutral-500 flex-shrink-0"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      stroke="currentColor"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth={1.5}
+                        d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+                      />
+                    </svg>
+                  )}
+                  <div className="flex flex-col min-w-0">
+                    <span
+                      title={attachment.filename}
+                      className={`text-sm max-w-36 truncate ${issue ? "text-red-700 dark:text-red-300" : "text-neutral-700 dark:text-neutral-300"}`}
+                    >
+                      {attachment.filename}
+                    </span>
+                    {issue && (
+                      <span className="text-xs text-red-600 dark:text-red-400 opacity-75">
+                        {issue}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => removeFile(index)}
+                    className="opacity-80 hover:opacity-100 transition-opacity text-neutral-400 hover:text-neutral-600 dark:text-neutral-500 dark:hover:text-neutral-300 -mr-1 cursor-pointer"
+                    aria-label={`Remove ${attachment.filename}`}
+                  >
+                    <svg
+                      className="w-4 h-4"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      stroke="currentColor"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth={2}
+                        d="M6 18L18 6M6 6l12 12"
+                      />
+                    </svg>
+                  </button>
+                </div>
               );
             })}
             {message.fileErrors.map((fileError, index) => (
@@ -833,7 +782,7 @@ function ChatForm({
                 <button
                   type="button"
                   onClick={() => removeFileError(index)}
-                  className="opacity-0 group-hover:opacity-100 transition-opacity text-red-400 hover:text-red-600 dark:text-red-500 dark:hover:text-red-300 -mr-1 ml-auto"
+                  className="opacity-80 hover:opacity-100 transition-opacity text-red-400 hover:text-red-600 dark:text-red-500 dark:hover:text-red-300 -mr-1 ml-auto"
                   aria-label={`Remove ${fileError.filename}`}
                 >
                   <svg
@@ -855,17 +804,46 @@ function ChatForm({
           </div>
         )}
 
+        {skill && skillPrefix && (
+          <div className="skill-tag mb-2 w-full px-5 text-xs text-blue-600 dark:text-blue-400">
+            <button
+              type="button"
+              className="max-w-full truncate rounded-lg bg-blue-500/10 px-2 py-1"
+              title="Remove skill"
+              aria-label={`Remove /${skill.name}`}
+              onClick={() => {
+                updateContent(editorContent);
+                focusChatFormInput();
+              }}
+            >
+              {skill.name} ×
+            </button>
+          </div>
+        )}
         <div className="relative w-full px-5">
           <textarea
             ref={textareaRef}
-            value={message.content}
-            onChange={handleTextareaChange}
-            placeholder="Send a message"
+            value={editorContent}
+            onChange={(event) =>
+              updateContent(skillPrefix + event.target.value)
+            }
+            aria-label="Message"
+            autoCorrect={project || prefix !== undefined ? "off" : undefined}
+            autoCapitalize={project || prefix !== undefined ? "off" : undefined}
+            spellCheck={project || prefix !== undefined ? false : undefined}
+            placeholder={
+              isDisabled
+                ? "Connecting to Ollama…"
+                : project
+                  ? "Describe a change or ask about the project"
+                  : chatId === "new"
+                    ? "Ask anything"
+                    : "Message Ollama"
+            }
             disabled={isDisabled}
-            className={`allow-context-menu w-full overflow-y-auto text-neutral-700 outline-none resize-none border-none bg-transparent dark:text-white placeholder:text-neutral-400 dark:placeholder:text-neutral-500 min-h-[24px] leading-6 transition-opacity duration-300 ${
-              editingMessage ? "animate-fade-in" : ""
-            }`}
-            rows={1}
+            readOnly={chatId === "new" && isStreaming}
+            className="allow-context-menu block w-full resize-none overflow-y-auto bg-transparent leading-6 outline-none placeholder:text-neutral-500 dark:placeholder:text-neutral-400"
+            rows={chatId === "new" ? 2 : 1}
             onKeyDown={handleKeyDown}
             onCompositionStart={handleCompositionStart}
             onCompositionEnd={handleCompositionEnd}
@@ -873,73 +851,57 @@ function ChatForm({
         </div>
 
         {/* Controls */}
-        <div className="flex w-full items-center justify-end gap-2 px-3 pt-2">
-          {/* Tool buttons - animate from underneath model picker */}
+        <div className="composer-row flex w-full items-center justify-end gap-1 px-3 pt-3">
           {!isDisabled && (
-            <div className="flex-1 flex justify-end items-center gap-2">
-              <div className={`flex gap-2`}>
+            <div className="mr-auto flex shrink-0 items-center gap-2">
+              <div className="composer-tools flex gap-1">
                 {/* File Upload Buttons */}
                 <button
                   type="button"
                   onClick={handleFilesUpload}
-                  className="flex h-9 w-9 items-center justify-center rounded-full bg-white dark:bg-neutral-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer border border-transparent"
-                  title="Upload multiple files"
+                  className="icon-button"
+                  aria-label="Attach files"
+                  title={[
+                    "Attach documents",
+                    hasVisionCapability && "images",
+                    hasAudio && "WAV, M4A or MP3 audio",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
                 >
-                  <PlusIcon className="w-4.5 h-4.5 stroke-2 text-neutral-500 dark:text-neutral-400" />
+                  <PaperClipIcon className="size-5 stroke-[1.7]" />
                 </button>
-                {/* Thinking Level Button */}
-                {modelSupportsThinkingLevels && (
-                  <>
-                    <ThinkButton
-                      mode="thinkingLevel"
-                      ref={thinkingLevelButtonRef}
-                      isVisible={modelSupportsThinkingLevels}
-                      currentLevel={thinkLevel}
-                      onLevelChange={setThinkingLevel}
-                      onDropdownToggle={handleThinkingLevelDropdownToggle}
-                    />
-                  </>
-                )}
-                {/* Think Button turn on and off */}
-                {supportsThinkToggling && !modelSupportsThinkingLevels && (
-                  <>
-                    <ThinkButton
-                      mode="think"
-                      ref={thinkButtonRef}
-                      isVisible={
-                        supportsThinkToggling && !modelSupportsThinkingLevels
-                      }
-                      isActive={thinkEnabled}
-                      onToggle={() => {
-                        // DeepSeek-v3 specific - thinking and web search are mutually exclusive
-                        if (supportsThinkToggling) {
-                          const enable = !thinkEnabled;
-                          setSettings({
-                            ThinkEnabled: enable,
-                            ...(enable ? { WebSearchEnabled: false } : {}),
-                          });
-                          return;
-                        }
-                        setSettings({ ThinkEnabled: !thinkEnabled });
-                      }}
-                    />
-                  </>
+                <SkillPicker
+                  active={skill?.name}
+                  remote={remote}
+                  prefix={prefix}
+                  composer={textareaRef}
+                  onPick={(name) => {
+                    updateContent(
+                      selectSkill(message.content, name, skill?.name),
+                    );
+                    focusChatFormInput();
+                  }}
+                />
+                {reasoningControl && (
+                  <ThinkButton key={modelName} control={reasoningControl} />
                 )}
                 <WebSearchButton
-                  ref={webSearchButtonRef}
-                  isVisible={supportsWebSearch && cloudDisabled === false}
+                  isVisible={
+                    !project &&
+                    !projectHistory &&
+                    !skill &&
+                    hasTools &&
+                    cloudDisabled === false
+                  }
                   isActive={webSearchEnabled}
                   onToggle={() => {
                     if (!webSearchEnabled && !isAuthenticated) {
                       setLoginPromptFeature("webSearch");
                     }
                     const enable = !webSearchEnabled;
-                    if (supportsThinkToggling && enable) {
-                      setSettings({
-                        WebSearchEnabled: true,
-                        ThinkEnabled: false,
-                      });
-                      return;
+                    if (exclusiveTools && enable && level === true) {
+                      preferences.update({ think: false });
                     }
                     setSettings({ WebSearchEnabled: enable });
                   }}
@@ -949,29 +911,52 @@ function ChatForm({
           )}
 
           {/* Model picker and submit button */}
-          <div className="flex items-center gap-2 relative z-20">
-            <ModelPicker
-              ref={modelPickerRef}
+          <div className="composer-selection relative flex min-w-0 max-w-full items-center gap-1.5">
+            <ContextMeter
+              key={modelName}
+              preferences={preferences}
+              reasoning={reasoningControl}
               chatId={chatId}
+              history={history}
+              editIndex={editingMessage?.index}
+              draft={message}
+              skillBytes={skill?.bytes}
+              project={project}
+              vision={hasVisionCapability}
+              model={modelName}
+              remote={remote}
+              details={details}
+              configured={settingsData?.ContextLength}
+              recommended={recommendation?.context_length}
+            />
+            <ModelPicker
+              chatId={chatId}
+              contextLength={preferences.values.contextLength}
               onModelSelect={focusChatFormInput}
               onEscape={focusChatFormInput}
-              isDisabled={isDisabled}
-              onDropdownToggle={handleModelPickerDropdownToggle}
+              isDisabled={isDisabled || isStreaming}
             />
             <button
-              ref={submitButtonRef}
+              type="button"
+              title={
+                isStreaming || isDownloading
+                  ? "Stop"
+                  : project && !project.id
+                    ? "Choose a folder first"
+                    : needsReview
+                      ? "Review before sending to Cloud"
+                      : "Send message"
+              }
+              aria-haspopup={
+                needsReview && !isStreaming && !isDownloading
+                  ? "dialog"
+                  : undefined
+              }
               onClick={
                 isStreaming || isDownloading ? handleCancel : handleSubmit
               }
-              disabled={
-                !isStreaming &&
-                !isDownloading &&
-                (!message.content.trim() ||
-                  shouldShowLoginBanner ||
-                  (cloudDisabled && selectedModel?.isCloud()) ||
-                  message.fileErrors.length > 0)
-              }
-              className={`flex items-center justify-center h-9 w-9 rounded-full disabled:cursor-default cursor-pointer bg-black text-white dark:bg-white dark:text-black disabled:opacity-10 focus:outline-none focus:ring-2 focus:ring-blue-500`}
+              disabled={!isStreaming && !isDownloading && !canSend}
+              className={`send-message flex items-center justify-center size-9 shrink-0 rounded-full bg-blue-600 text-white hover:bg-blue-700 disabled:bg-neutral-200 disabled:text-neutral-500 dark:disabled:bg-white/10 dark:disabled:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-blue-500`}
             >
               {isStreaming || isDownloading ? (
                 <svg
@@ -997,6 +982,20 @@ function ChatForm({
         </div>
       </div>
 
+      {chatId === "new" && projectControls}
+      {chatId === "new" && (
+        <RecentChats
+          key={project ? "code" : "chat"}
+          codeMode={!!project}
+          listingOnly={listingOnly}
+          vision={hasVisionCapability}
+          audio={hasAudio}
+          onPrompt={(text) => {
+            updateContent(skillPrefix + text + editorContent);
+            textareaRef.current?.focus();
+          }}
+        />
+      )}
       {/* Hidden file input for fallback */}
       <input
         ref={fileInputRef}

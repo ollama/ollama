@@ -1,3 +1,4 @@
+import { installNativeBridge } from "./lib/nativeBridge";
 import { StrictMode } from "react";
 import ReactDOM from "react-dom/client";
 import { RouterProvider, createRouter } from "@tanstack/react-router";
@@ -7,6 +8,13 @@ import { queryClient } from "./lib/queryClient";
 import { userQueryOptions } from "./hooks/useUser";
 import { StreamingProvider } from "./contexts/StreamingContext";
 
+installNativeBridge();
+window.addEventListener("ollama:closed", () => {
+  // On macOS, closing the window hides the WebView but revokes its folder.
+  queryClient.setQueryData(["project"], null);
+  if (document.activeElement instanceof HTMLElement)
+    document.activeElement.blur();
+});
 void queryClient.prefetchQuery(userQueryOptions);
 
 const router = createRouter({

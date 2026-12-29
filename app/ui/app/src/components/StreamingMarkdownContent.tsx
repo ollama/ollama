@@ -6,14 +6,13 @@ import {
 } from "streamdown";
 import remarkCitationParser from "@/utils/remarkCitationParser";
 import CopyButton from "./CopyButton";
-import type { BundledLanguage } from "shiki";
-import { highlighter } from "@/lib/highlighter";
+import type { loadSyntax } from "@/lib/highlighter";
 
 interface StreamingMarkdownContentProps {
   content: string;
   isStreaming?: boolean;
   size?: "sm" | "md" | "lg";
-  browserToolResult?: any; // TODO: proper type
+  browserToolResult?: { page_stack?: string[] };
 }
 
 // Helper to extract text from React nodes
@@ -21,11 +20,8 @@ const extractText = (node: React.ReactNode): string => {
   if (typeof node === "string") return node;
   if (typeof node === "number") return String(node);
   if (!node) return "";
-  if (React.isValidElement(node)) {
-    const props = node.props as any;
-    if (props?.children) {
-      return extractText(props.children as React.ReactNode);
-    }
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractText(node.props.children);
   }
   if (Array.isArray(node)) {
     return node.map(extractText).join("");
@@ -35,94 +31,111 @@ const extractText = (node: React.ReactNode): string => {
 
 const safeRehypePlugins = [defaultRehypePlugins.katex];
 
+type Syntax = Awaited<ReturnType<typeof loadSyntax>>;
+const StreamingCode = React.createContext(false);
+const darkTheme =
+  typeof window !== "undefined"
+    ? window.matchMedia?.("(prefers-color-scheme: dark)")
+    : undefined;
+const darkMode = () => darkTheme?.matches ?? false;
+function onThemeChange(refresh: () => void) {
+  darkTheme?.addEventListener("change", refresh);
+  return () => darkTheme?.removeEventListener("change", refresh);
+}
+
 const CodeBlock = React.memo(
   ({ children }: React.HTMLAttributes<HTMLPreElement>) => {
-    // Extract code and language from children
-    const codeElement = children as React.ReactElement<{
-      className?: string;
-      children: React.ReactNode;
-    }>;
-    const language =
-      codeElement.props.className?.replace(/language-/, "") || "";
-    const codeText = extractText(codeElement.props.children);
-
-    // Synchronously highlight code using the pre-loaded highlighter
-    const tokens = React.useMemo(() => {
-      if (!highlighter) return null;
-
-      try {
-        return {
-          light: highlighter.codeToTokensBase(codeText, {
-            lang: language as BundledLanguage,
-            theme: "one-light" as any,
-          }),
-          dark: highlighter.codeToTokensBase(codeText, {
-            lang: language as BundledLanguage,
-            theme: "one-dark" as any,
-          }),
+    const language = React.isValidElement<{ className?: string }>(children)
+      ? (children.props.className?.match(/(?:^|\s)language-(\S+)/)?.[1] ?? "")
+      : "";
+    const text = extractText(children);
+    const block = React.useRef<HTMLDivElement>(null);
+    const streaming = React.useContext(StreamingCode);
+    const dark = React.useSyncExternalStore(
+      onThemeChange,
+      darkMode,
+      () => false,
+    );
+    const [syntax, setSyntax] = React.useState<{
+      language: string;
+      tokenize: Syntax;
+    }>();
+    // Keep large pastes and incomplete code as plain, selectable text.
+    const ready = !!language && !streaming && text.length <= 48 * 1024;
+    React.useEffect(() => {
+      if (!ready || !block.current) return;
+      let active = true;
+      const load = () => {
+        void import("@/lib/highlighter")
+          .then(({ loadSyntax }) => loadSyntax(language))
+          .then((tokenize) => {
+            if (active && tokenize) setSyntax({ language, tokenize });
+          })
+          .catch(() => {
+            /* Keep the original text if a grammar cannot load. */
+          });
+      };
+      if (typeof IntersectionObserver === "undefined") {
+        load();
+        return () => {
+          active = false;
         };
-      } catch (error) {
-        console.error("Failed to highlight code:", error);
-        return null;
       }
-    }, [codeText, language]);
+      const observer = new IntersectionObserver(
+        ([entry]) => {
+          if (entry.isIntersecting) {
+            observer.disconnect();
+            load();
+          }
+        },
+        { rootMargin: "300px" },
+      );
+      observer.observe(block.current);
+      return () => {
+        active = false;
+        observer.disconnect();
+      };
+    }, [language, ready]);
+    const tokens = React.useMemo(() => {
+      if (!ready || syntax?.language !== language) return;
+      try {
+        return syntax.tokenize?.(text, dark);
+      } catch {
+        return;
+      }
+    }, [text, dark, syntax, language, ready]);
 
     return (
-      <div className="relative bg-neutral-100 dark:bg-neutral-800 rounded-2xl overflow-hidden my-6">
-        <div className="flex select-none">
+      <div
+        ref={block}
+        className="relative my-3 max-w-full rounded-xl bg-neutral-100 dark:bg-neutral-800 overflow-hidden"
+      >
+        <div className="flex items-center select-none">
           {language && (
-            <div className="text-[13px] text-neutral-500 dark:text-neutral-400 font-mono px-4 py-2">
+            <div className="min-w-0 truncate text-[13px] text-neutral-500 dark:text-neutral-400 font-mono px-4 py-2">
               {language}
             </div>
           )}
           <CopyButton
-            content={codeText}
-            showLabels={true}
-            className="copy-button text-neutral-500 dark:text-neutral-400 bg-neutral-100 dark:bg-neutral-800 ml-auto"
+            content={text}
+            showLabels
+            className="copy-button shrink-0 text-neutral-500 dark:text-neutral-400 ml-auto"
           />
         </div>
-        {/* Light mode */}
-        <pre className="dark:hidden m-0 bg-neutral-100 text-sm overflow-x-auto p-4">
+        <pre className="m-0 text-sm overflow-x-auto px-4 pb-4">
           <code className="font-mono text-sm">
-            {tokens?.light
-              ? tokens.light.map((line: any, i: number) => (
+            {tokens
+              ? tokens.map((line, i) => (
                   <React.Fragment key={i}>
-                    {line.map((token: any, j: number) => (
-                      <span
-                        key={j}
-                        style={{
-                          color: token.color,
-                        }}
-                      >
+                    {line.map((token, j) => (
+                      <span key={j} style={{ color: token.color }}>
                         {token.content}
                       </span>
                     ))}
-                    {i < tokens.light.length - 1 && "\n"}
+                    {i < tokens.length - 1 && "\n"}
                   </React.Fragment>
                 ))
-              : codeText}
-          </code>
-        </pre>
-        {/* Dark mode */}
-        <pre className="hidden dark:block m-0 bg-neutral-800 text-sm overflow-x-auto p-4">
-          <code className="font-mono text-sm">
-            {tokens?.dark
-              ? tokens.dark.map((line: any, i: number) => (
-                  <React.Fragment key={i}>
-                    {line.map((token: any, j: number) => (
-                      <span
-                        key={j}
-                        style={{
-                          color: token.color,
-                        }}
-                      >
-                        {token.content}
-                      </span>
-                    ))}
-                    {i < tokens.dark.length - 1 && "\n"}
-                  </React.Fragment>
-                ))
-              : codeText}
+              : text}
           </code>
         </pre>
       </div>
@@ -213,80 +226,84 @@ const StreamingMarkdownContent: React.FC<StreamingMarkdownContentProps> =
           content={content}
           isStreaming={isStreaming}
         >
-          <Streamdown
-            parseIncompleteMarkdown={isStreaming}
-            isAnimating={isStreaming}
-            rehypePlugins={safeRehypePlugins}
-            remarkPlugins={remarkPlugins}
-            controls={false}
-            components={{
-              img: ({ alt }: React.ImgHTMLAttributes<HTMLImageElement>) =>
-                alt ? <span>{alt}</span> : null,
-              pre: CodeBlock,
-              table: ({
-                children,
-                ...props
-              }: React.HTMLAttributes<HTMLTableElement>) => (
-                <div className="overflow-x-auto max-w-full">
-                  <table
-                    {...props}
-                    className="border-collapse w-full border border-neutral-200 dark:border-neutral-700 rounded-lg overflow-hidden"
-                  >
-                    {children}
-                  </table>
-                </div>
-              ),
-              // @ts-expect-error: custom citation type
-              "ol-citation": ({
-                cursor,
-              }: {
-                cursor: number;
-                start: number;
-                end: number;
-              }) => {
-                const pageStack = browserToolResult?.page_stack;
-                const hasValidPage = pageStack && cursor < pageStack.length;
-                const pageUrl = hasValidPage ? pageStack[cursor] : null;
-
-                const getPageTitle = (url: string) => {
-                  if (url.startsWith("search_results_")) {
-                    const searchTerm = url.substring("search_results_".length);
-                    return `Search: ${searchTerm}`;
-                  }
-                  try {
-                    const urlObj = new URL(url);
-                    return urlObj.hostname;
-                  } catch {
-                    return url;
-                  }
-                };
-
-                const citationElement = (
-                  <span className="text-xs text-neutral-500 dark:text-neutral-400 bg-neutral-100 dark:bg-neutral-800 rounded-full px-2 py-1 ml-1">
-                    [{cursor}]
-                  </span>
-                );
-
-                if (pageUrl && pageUrl.startsWith("http")) {
-                  return (
-                    <a
-                      href={pageUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center hover:opacity-80 transition-opacity no-underline"
-                      title={getPageTitle(pageUrl)}
+          <StreamingCode.Provider value={isStreaming}>
+            <Streamdown
+              parseIncompleteMarkdown={isStreaming}
+              isAnimating={isStreaming}
+              rehypePlugins={safeRehypePlugins}
+              remarkPlugins={remarkPlugins}
+              controls={false}
+              components={{
+                img: ({ alt }: React.ImgHTMLAttributes<HTMLImageElement>) =>
+                  alt ? <span>{alt}</span> : null,
+                pre: CodeBlock,
+                table: ({
+                  children,
+                  ...props
+                }: React.HTMLAttributes<HTMLTableElement>) => (
+                  <div className="overflow-x-auto max-w-full">
+                    <table
+                      {...props}
+                      className="border-collapse w-full border border-neutral-200 dark:border-neutral-700 rounded-lg overflow-hidden"
                     >
-                      {citationElement}
-                    </a>
-                  );
-                }
+                      {children}
+                    </table>
+                  </div>
+                ),
+                // @ts-expect-error: custom citation type
+                "ol-citation": ({
+                  cursor,
+                }: {
+                  cursor: number;
+                  start: number;
+                  end: number;
+                }) => {
+                  const pageStack = browserToolResult?.page_stack;
+                  const hasValidPage = pageStack && cursor < pageStack.length;
+                  const pageUrl = hasValidPage ? pageStack[cursor] : null;
 
-                return citationElement;
-              },
-            }}
-          >
-            {content}
-          </Streamdown>
+                  const getPageTitle = (url: string) => {
+                    if (url.startsWith("search_results_")) {
+                      const searchTerm = url.substring(
+                        "search_results_".length,
+                      );
+                      return `Search: ${searchTerm}`;
+                    }
+                    try {
+                      const urlObj = new URL(url);
+                      return urlObj.hostname;
+                    } catch {
+                      return url;
+                    }
+                  };
+
+                  const citationElement = (
+                    <span className="text-xs text-neutral-500 dark:text-neutral-400 bg-neutral-100 dark:bg-neutral-800 rounded-full px-2 py-1 ml-1">
+                      [{cursor}]
+                    </span>
+                  );
+
+                  if (pageUrl && pageUrl.startsWith("http")) {
+                    return (
+                      <a
+                        href={pageUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center hover:opacity-80 transition-opacity no-underline"
+                        title={getPageTitle(pageUrl)}
+                      >
+                        {citationElement}
+                      </a>
+                    );
+                  }
+
+                  return citationElement;
+                },
+              }}
+            >
+              {content}
+            </Streamdown>
+          </StreamingCode.Provider>
         </StreamingMarkdownErrorBoundary>
       </div>
     );

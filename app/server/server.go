@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/logrotate"
 	"github.com/ollama/ollama/app/store"
 )
@@ -26,10 +27,11 @@ const restartDelay = time.Second
 
 // Server is a managed ollama server process
 type Server struct {
-	store *store.Store
-	bin   string // resolved path to `ollama`
-	log   io.WriteCloser
-	dev   bool // true if running with the dev flag
+	ReuseExisting bool // Side-by-side previews must not take ownership of another server's PID.
+	store         *store.Store
+	bin           string // resolved path to `ollama`
+	log           io.WriteCloser
+	dev           bool // true if running with the dev flag
 }
 
 type InferenceCompute struct {
@@ -176,6 +178,13 @@ func stop(proc *os.Process) error {
 }
 
 func (s *Server) Run(ctx context.Context) error {
+	if s.ReuseExisting {
+		// If another app or the CLI is serving, leave its lifecycle alone.
+		// Start our own child only when the existing service goes away.
+		if err := waitForExistingServer(ctx); err != nil {
+			return err
+		}
+	}
 	l, err := openRotatingLog()
 	if err != nil {
 		return err
@@ -183,8 +192,10 @@ func (s *Server) Run(ctx context.Context) error {
 	s.log = l
 	defer s.log.Close()
 
-	if err := cleanup(); err != nil {
-		slog.Warn("failed to cleanup previous ollama process", "err", err)
+	if !s.ReuseExisting {
+		if err := cleanup(); err != nil {
+			slog.Warn("failed to cleanup previous ollama process", "err", err)
+		}
 	}
 
 	reaped := false
@@ -204,12 +215,20 @@ func (s *Server) Run(ctx context.Context) error {
 			return err
 		}
 
-		err = os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
-		if err != nil {
-			slog.Warn("failed to write pid file", "file", pidFile, "err", err)
+		if !s.ReuseExisting {
+			err = os.WriteFile(pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+			if err != nil {
+				slog.Warn("failed to write pid file", "file", pidFile, "err", err)
+			}
 		}
 
 		if err = cmd.Wait(); err != nil && !errors.Is(err, context.Canceled) {
+			if s.ReuseExisting {
+				if err := waitForExistingServer(ctx); err != nil {
+					return err
+				}
+				continue
+			}
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && !s.dev && !reaped {
 				reaped = true
@@ -225,6 +244,26 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}
 	return ctx.Err()
+}
+
+func waitForExistingServer(ctx context.Context) error {
+	client, err := api.ClientFromEnvironment()
+	if err != nil {
+		return err
+	}
+	for {
+		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := client.Heartbeat(probe)
+		cancel()
+		if err != nil {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(15 * time.Second):
+		}
+	}
 }
 
 func (s *Server) cmd(ctx context.Context) (*exec.Cmd, error) {

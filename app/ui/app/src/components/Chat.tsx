@@ -1,13 +1,11 @@
-import MessageList from "./MessageList";
+import type { ChatAttachment, ProjectAccess } from "@/api";
 import ChatForm from "./ChatForm";
 import { FileUpload } from "./FileUpload";
 import { DisplayStale } from "./DisplayStale";
 import { DisplayLogin } from "./DisplayLogin";
 import {
-  useChat,
   useSendMessage,
   useIsStreaming,
-  useIsWaitingForLoad,
   useDownloadProgress,
   useChatError,
   useShouldShowStaleDisplay,
@@ -15,25 +13,27 @@ import {
 } from "@/hooks/useChats";
 import { useHealth } from "@/hooks/useHealth";
 import { useMessageAutoscroll } from "@/hooks/useMessageAutoscroll";
-import {
-  useState,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useCallback,
-} from "react";
+import { lazy, useState, useRef, useCallback } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useSelectedModel } from "@/hooks/useSelectedModel";
 import { useHasVisionCapability } from "@/hooks/useModelCapabilities";
-import { Message } from "@/gotypes";
+import { Message, type Chat as ChatData } from "@/gotypes";
+import { ArrowDownIcon } from "@heroicons/react/24/outline";
 
-export default function Chat({ chatId }: { chatId: string }) {
+const MessageList = lazy(() => import("./MessageList"));
+
+export default function Chat({
+  chatId,
+  chat,
+}: {
+  chatId: string;
+  chat?: ChatData;
+}) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const chatQuery = useChat(chatId === "new" ? "" : chatId);
-  const chatErrorQuery = useChatError(chatId === "new" ? "" : chatId);
-  const { selectedModel } = useSelectedModel(chatId);
+  const chatErrorQuery = useChatError(chatId);
+  const { selectedModel } = useSelectedModel();
   const hasVisionCapability = useHasVisionCapability(selectedModel?.model);
   const shouldShowStaleDisplay = useShouldShowStaleDisplay(selectedModel);
   const dismissStaleModel = useDismissStaleModel();
@@ -44,7 +44,6 @@ export default function Chat({ chatId }: { chatId: string }) {
     index: number;
     originalMessage: Message;
   } | null>(null);
-  const prevChatIdRef = useRef<string>(chatId);
 
   const chatFormCallbackRef = useRef<
     | ((
@@ -80,55 +79,37 @@ export default function Chat({ chatId }: { chatId: string }) {
     [],
   );
 
-  const allMessages = chatQuery?.data?.chat?.messages ?? [];
+  const messages = chat?.messages ?? [];
   // TODO(parthsareen): will need to consolidate when used with more tools with state
-  const browserToolResult = chatQuery?.data?.chat?.browser_state;
+  const browserToolResult = chat?.browser_state;
   const chatError = chatErrorQuery.data;
 
-  const messages = allMessages;
   const isStreaming = useIsStreaming(chatId);
-  const isWaitingForLoad = useIsWaitingForLoad(chatId);
   const downloadProgress = useDownloadProgress(chatId);
   const isDownloadingModel = downloadProgress && !downloadProgress.done;
   const isDisabled = !isHealthy;
 
-  // Clear editing state when navigating to a different chat
-  useEffect(() => {
-    setEditingMessage(null);
-  }, [chatId]);
-
   const sendMessageMutation = useSendMessage(chatId);
-
-  const { containerRef, handleNewUserMessage, spacerHeight } =
-    useMessageAutoscroll({
-      messages,
-      isStreaming,
-      chatId,
-    });
-
-  // Scroll to bottom only when switching to a different existing chat
-  useLayoutEffect(() => {
-    // Only scroll if the chatId actually changed (not just messages updating)
-    if (
-      prevChatIdRef.current !== chatId &&
-      containerRef.current &&
-      messages.length > 0 &&
-      chatId !== "new"
-    ) {
-      // Always scroll to the bottom when opening a chat
-      containerRef.current.scrollTop = containerRef.current.scrollHeight;
-    }
-    prevChatIdRef.current = chatId;
-  }, [chatId, messages.length]);
+  const {
+    containerRef,
+    showLatest,
+    scrollToLatest,
+    first,
+    end,
+    showEarlier,
+    showLater,
+  } = useMessageAutoscroll(chatId, messages);
 
   // Simplified submit handler - ChatForm handles all the attachment logic
   const handleChatFormSubmit = (
     message: string,
     options: {
-      attachments?: Array<{ filename: string; data: Uint8Array }>;
+      attachments?: ChatAttachment[];
       index?: number;
       webSearch?: boolean;
-      fileTools?: boolean;
+      project?: ProjectAccess;
+      skill?: string;
+      shareContext?: boolean;
       think?: boolean | string;
     },
   ) => {
@@ -138,43 +119,41 @@ export default function Chat({ chatId }: { chatId: string }) {
       clearChatError();
     }
 
-    // Prepare attachments for backend
-    const allAttachments = (options.attachments || []).map((att) => ({
-      filename: att.filename,
-      data: att.data.length === 0 ? new Uint8Array(0) : att.data,
-    }));
-
-    sendMessageMutation.mutate({
-      message,
-      attachments: allAttachments,
-      index: editingMessage ? editingMessage.index : options.index,
-      webSearch: options.webSearch,
-      fileTools: options.fileTools,
-      think: options.think,
-      onChatEvent: (event) => {
-        if (event.eventName === "chat_created" && event.chatId) {
-          navigate({
-            to: "/c/$chatId",
-            params: {
-              chatId: event.chatId,
-            },
-          });
-        }
+    sendMessageMutation.mutate(
+      {
+        message,
+        attachments: options.attachments ?? [],
+        index: editingMessage ? editingMessage.index : options.index,
+        webSearch: options.webSearch,
+        project: options.project,
+        skill: options.skill,
+        shareContext: options.shareContext,
+        think: options.think,
+        onChatEvent: (event) => {
+          if (event.eventName === "chat_created" && event.chatId) {
+            navigate({
+              to: "/c/$chatId",
+              params: {
+                chatId: event.chatId,
+              },
+            });
+          }
+        },
       },
-    });
+      { onSettled: sendMessageMutation.reset },
+    );
 
     // Clear edit mode after submission
     setEditingMessage(null);
-    handleNewUserMessage();
+    scrollToLatest();
   };
 
-  const handleEditMessage = (content: string, index: number) => {
-    setEditingMessage({
-      content,
-      index,
-      originalMessage: messages[index],
-    });
-  };
+  const handleEditMessage = useCallback(
+    (content: string, index: number, originalMessage: Message) => {
+      setEditingMessage({ content, index, originalMessage });
+    },
+    [],
+  );
 
   const handleCancelEdit = () => {
     setEditingMessage(null);
@@ -184,59 +163,66 @@ export default function Chat({ chatId }: { chatId: string }) {
   };
 
   const clearChatError = () => {
-    queryClient.setQueryData(
-      ["chatError", chatId === "new" ? "" : chatId],
-      null,
-    );
+    queryClient.setQueryData(["chatError", chatId], null);
   };
 
-  const isWindows = navigator.platform.toLowerCase().includes("win");
+  const composer = (
+    <ChatForm
+      onSubmit={handleChatFormSubmit}
+      chatId={chatId}
+      history={messages}
+      sendError={chatId === "new" ? chatError : null}
+      editingMessage={editingMessage}
+      onCancelEdit={handleCancelEdit}
+      isDisabled={isDisabled}
+      isDownloadingModel={isDownloadingModel}
+      onFilesReceived={handleFilesReceived}
+    />
+  );
 
-  return chatId === "new" || chatQuery ? (
+  return (
     <FileUpload
       onFilesAdded={handleFilesProcessed}
       selectedModel={selectedModel}
       hasVisionCapability={hasVisionCapability}
     >
       {chatId === "new" ? (
-        <div className="flex flex-col h-screen justify-center relative">
-          <div className="px-6">
-            <ChatForm
-              hasMessages={false}
-              onSubmit={handleChatFormSubmit}
-              chatId={chatId}
-              autoFocus={true}
-              editingMessage={editingMessage}
-              onCancelEdit={handleCancelEdit}
-              isDownloadingModel={isDownloadingModel}
-              isDisabled={isDisabled}
-              onFilesReceived={handleFilesReceived}
-            />
-          </div>
-        </div>
+        <main className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 pb-7">
+          <div className="welcome-content w-full">{composer}</div>
+        </main>
       ) : (
-        <main className="flex h-screen w-full flex-col relative allow-context-menu select-none">
+        <main className="relative flex min-h-0 w-full flex-1 flex-col allow-context-menu select-none">
           <section
-            key={chatId} // This key forces React to recreate the element when chatId changes
             ref={containerRef}
-            className={`flex-1 overflow-y-auto overscroll-contain relative min-h-0 select-none ${isWindows ? "xl:pt-4" : "xl:pt-8"}`}
+            aria-label="Conversation"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain [overflow-anchor:none] pt-5"
           >
             <MessageList
+              first={first}
+              end={end}
+              showEarlier={showEarlier}
+              showLater={showLater}
               messages={messages}
-              spacerHeight={spacerHeight}
-              isWaitingForLoad={isWaitingForLoad}
+              chatId={chatId}
               isStreaming={isStreaming}
               downloadProgress={downloadProgress}
-              onEditMessage={(content: string, index: number) => {
-                handleEditMessage(content, index);
-              }}
+              onEditMessage={handleEditMessage}
               editingMessageIndex={editingMessage?.index}
               error={chatError}
               browserToolResult={browserToolResult}
             />
           </section>
 
-          <div className="flex-shrink-0 sticky bottom-0 z-20">
+          <div className="relative z-10 shrink-0">
+            {showLatest && (
+              <button
+                onClick={scrollToLatest}
+                title="Jump to latest message"
+                className="jump-latest absolute -top-12 left-1/2 flex size-9 -translate-x-1/2 items-center justify-center rounded-full border border-neutral-200 bg-white shadow-sm hover:bg-neutral-100 dark:border-white/15 dark:bg-neutral-800 dark:hover:bg-neutral-700"
+              >
+                <ArrowDownIcon className="size-4" />
+              </button>
+            )}
             {selectedModel && shouldShowStaleDisplay && (
               <div className="pb-2">
                 <DisplayStale
@@ -245,14 +231,7 @@ export default function Chat({ chatId }: { chatId: string }) {
                     dismissStaleModel(selectedModel?.model || "")
                   }
                   chatId={chatId}
-                  onScrollToBottom={() => {
-                    if (containerRef.current) {
-                      containerRef.current.scrollTo({
-                        top: containerRef.current.scrollHeight,
-                        behavior: "smooth",
-                      });
-                    }
-                  }}
+                  onScrollToBottom={scrollToLatest}
                 />
               </div>
             )}
@@ -261,22 +240,10 @@ export default function Chat({ chatId }: { chatId: string }) {
                 <DisplayLogin error={chatError} />
               </div>
             )}
-            <ChatForm
-              hasMessages={messages.length > 0}
-              onSubmit={handleChatFormSubmit}
-              chatId={chatId}
-              autoFocus={true}
-              editingMessage={editingMessage}
-              onCancelEdit={handleCancelEdit}
-              isDisabled={isDisabled}
-              isDownloadingModel={isDownloadingModel}
-              onFilesReceived={handleFilesReceived}
-            />
+            {composer}
           </div>
         </main>
       )}
     </FileUpload>
-  ) : (
-    <div>Loading...</div>
   );
 }

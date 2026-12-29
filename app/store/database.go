@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -298,7 +299,47 @@ func (db *database) migrate() error {
 		}
 	}
 
-	return nil
+	// Keep desktop metadata independent of the shared schema version so the
+	// standard desktop app can still run its own migrations.
+	_, err = db.conn.Exec(`CREATE TABLE IF NOT EXISTS chat_favorites (
+		chat_id TEXT PRIMARY KEY NOT NULL REFERENCES chats(id) ON DELETE CASCADE
+	);
+	CREATE TABLE IF NOT EXISTS desktop_categories (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		name_key TEXT UNIQUE NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS desktop_chat_organization (
+		chat_id TEXT PRIMARY KEY NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+		category_id INTEGER REFERENCES desktop_categories(id) ON DELETE SET NULL,
+		status TEXT NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS desktop_history_view (
+		id INTEGER PRIMARY KEY CHECK(id = 1),
+		sidebar_width INTEGER NOT NULL DEFAULT 264,
+		group_by TEXT NOT NULL DEFAULT 'recent'
+	);
+	INSERT OR IGNORE INTO desktop_history_view (id) VALUES (1);
+	CREATE TABLE IF NOT EXISTS desktop_message_context (
+		message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+		project_name TEXT NOT NULL,
+		skill_name TEXT NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS desktop_model_preferences (
+		model TEXT PRIMARY KEY NOT NULL,
+		preferences TEXT NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS desktop_reply_metrics (
+		message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+		load_ms REAL NOT NULL,
+		prompt_tokens INTEGER NOT NULL,
+		output_tokens INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS desktop_tool_call_ids (
+		row_id INTEGER PRIMARY KEY REFERENCES tool_calls(id) ON DELETE CASCADE,
+		call_id TEXT NOT NULL
+	)`)
+	return err
 }
 
 // migrateV1ToV2 adds the context_length column to the settings table
@@ -639,28 +680,27 @@ func columnNotExists(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "no such column")
 }
 
-func (db *database) getAllChats() ([]Chat, error) {
-	// Query chats with their first user message and latest update time
+// The same summary serves both the sidebar and the rename response. Use
+// the chat_id index instead of grouping messages by their full text.
+func (db *database) chatSummaries(id string) ([]Chat, error) {
 	query := `
-		SELECT 
-			c.id, 
-			c.title, 
+		SELECT c.id, c.title,
+			EXISTS (SELECT 1 FROM chat_favorites WHERE chat_id = c.id),
 			c.created_at,
-			COALESCE(first_msg.content, '') as first_user_content,
-			COALESCE(datetime(MAX(m.updated_at)), datetime(c.created_at)) as last_updated
-		FROM chats c
-		LEFT JOIN (
-			SELECT chat_id, content, MIN(id) as min_id
-			FROM messages
-			WHERE role = 'user'
-			GROUP BY chat_id
-		) first_msg ON c.id = first_msg.chat_id
-		LEFT JOIN messages m ON c.id = m.chat_id
-		GROUP BY c.id, c.title, c.created_at, first_msg.content
-		ORDER BY last_updated DESC
-	`
-
-	rows, err := db.conn.Query(query)
+			COALESCE((SELECT substr(content, 1, 256) FROM messages
+				WHERE chat_id = c.id AND role = 'user' AND content <> ''
+				ORDER BY id LIMIT 1), ''),
+			COALESCE((SELECT datetime(MAX(updated_at)) FROM messages
+				WHERE chat_id = c.id), datetime(c.created_at)) AS last_updated
+		FROM chats c`
+	var args []any
+	if id != "" {
+		query += " WHERE c.id = ?"
+		args = append(args, id)
+	} else {
+		query += " ORDER BY last_updated DESC, c.id DESC"
+	}
+	rows, err := db.conn.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query chats: %w", err)
 	}
@@ -676,30 +716,21 @@ func (db *database) getAllChats() ([]Chat, error) {
 		err := rows.Scan(
 			&chat.ID,
 			&chat.Title,
+			&chat.Favorite,
 			&createdAt,
 			&firstUserContent,
 			&lastUpdatedStr,
 		)
-
-		// Parse the last updated time
-		lastUpdated, _ := time.Parse("2006-01-02 15:04:05", lastUpdatedStr)
 		if err != nil {
 			return nil, fmt.Errorf("scan chat: %w", err)
 		}
-
-		chat.CreatedAt = createdAt
-
-		// Add a dummy first user message for the UI to display
-		// This is just for the excerpt, full messages are loaded when needed
-		chat.Messages = []Message{}
-		if firstUserContent != "" {
-			chat.Messages = append(chat.Messages, Message{
-				Role:      "user",
-				Content:   firstUserContent,
-				UpdatedAt: lastUpdated,
-			})
+		lastUpdated, err := time.Parse("2006-01-02 15:04:05", lastUpdatedStr)
+		if err != nil {
+			lastUpdated = createdAt
 		}
-
+		chat.CreatedAt = createdAt
+		// An attachment-only turn still has a date even when its excerpt is empty.
+		chat.Messages = []Message{{Role: "user", Content: firstUserContent, UpdatedAt: lastUpdated}}
 		chats = append(chats, chat)
 	}
 
@@ -710,9 +741,43 @@ func (db *database) getAllChats() ([]Chat, error) {
 	return chats, nil
 }
 
+type MessageMatch struct {
+	Index   int    `json:"index"`
+	Excerpt string `json:"excerpt"`
+}
+
+func (db *database) searchMessages(ctx context.Context, term string) (map[string]MessageMatch, error) {
+	// Return only the latest matching turn per chat. Count all roles to match
+	// the message order in getMessages, without reading any attachment data.
+	rows, err := db.conn.QueryContext(ctx, `
+		SELECT m.chat_id,
+			(SELECT count(*) FROM messages p WHERE p.chat_id = m.chat_id AND p.id < m.id),
+			substr(m.content, max(1, instr(lower(m.content), lower(?1)) - 40), 160)
+		FROM messages m
+		WHERE m.id IN (
+			SELECT max(id) FROM messages
+			WHERE role IN ('user', 'assistant') AND instr(lower(content), lower(?1)) > 0
+			GROUP BY chat_id
+		)`, term)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	matches := make(map[string]MessageMatch)
+	for rows.Next() {
+		var id string
+		var match MessageMatch
+		if err := rows.Scan(&id, &match.Index, &match.Excerpt); err != nil {
+			return nil, err
+		}
+		matches[id] = match
+	}
+	return matches, rows.Err()
+}
+
 func (db *database) getChatWithOptions(id string, loadAttachmentData bool) (*Chat, error) {
 	query := `
-		SELECT id, title, created_at, browser_state
+		SELECT id, title, EXISTS (SELECT 1 FROM chat_favorites WHERE chat_id = chats.id), created_at, browser_state
 		FROM chats
 		WHERE id = ?
 	`
@@ -724,13 +789,11 @@ func (db *database) getChatWithOptions(id string, loadAttachmentData bool) (*Cha
 	err := db.conn.QueryRow(query, id).Scan(
 		&chat.ID,
 		&chat.Title,
+		&chat.Favorite,
 		&createdAt,
 		&browserState,
 	)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("chat not found")
-		}
 		return nil, fmt.Errorf("query chat: %w", err)
 	}
 
@@ -831,6 +894,16 @@ func (db *database) deleteChat(id string) error {
 	return nil
 }
 
+func saveReplyMetrics(tx *sql.Tx, id int64, msg Message) error {
+	if msg.LoadDurationMs == 0 && msg.PromptTokens == 0 && msg.OutputTokens == 0 {
+		return nil
+	}
+	_, err := tx.Exec(`INSERT OR REPLACE INTO desktop_reply_metrics
+		(message_id, load_ms, prompt_tokens, output_tokens) VALUES (?, ?, ?, ?)`,
+		id, msg.LoadDurationMs, msg.PromptTokens, msg.OutputTokens)
+	return err
+}
+
 func (db *database) updateLastMessage(chatID string, msg Message) error {
 	tx, err := db.conn.Begin()
 	if err != nil {
@@ -897,6 +970,10 @@ func (db *database) updateLastMessage(chatID string, msg Message) error {
 		return fmt.Errorf("no message found to update")
 	}
 
+	if err := saveReplyMetrics(tx, messageID, msg); err != nil {
+		return fmt.Errorf("save reply metrics: %w", err)
+	}
+
 	_, err = tx.Exec("DELETE FROM attachments WHERE message_id = ?", messageID)
 	if err != nil {
 		return fmt.Errorf("delete existing attachments: %w", err)
@@ -947,8 +1024,12 @@ func (db *database) appendMessage(chatID string, msg Message) error {
 
 func (db *database) getMessages(chatID string, loadAttachmentData bool) ([]Message, error) {
 	query := `
-		SELECT id, role, content, thinking, stream, model_name, created_at, updated_at, thinking_time_start, thinking_time_end, tool_result
+		SELECT id, role, content, thinking, stream, model_name, created_at, updated_at, thinking_time_start, thinking_time_end, tool_result,
+		       COALESCE(ctx.project_name, ''), COALESCE(ctx.skill_name, ''),
+		       COALESCE(metrics.load_ms, 0), COALESCE(metrics.prompt_tokens, 0), COALESCE(metrics.output_tokens, 0)
 		FROM messages
+		LEFT JOIN desktop_message_context ctx ON ctx.message_id = messages.id
+		LEFT JOIN desktop_reply_metrics metrics ON metrics.message_id = messages.id
 		WHERE chat_id = ?
 		ORDER BY id ASC
 	`
@@ -960,6 +1041,7 @@ func (db *database) getMessages(chatID string, loadAttachmentData bool) ([]Messa
 	defer rows.Close()
 
 	var messages []Message
+	byID := make(map[int64]int)
 	for rows.Next() {
 		var msg Message
 		var messageID int64
@@ -979,16 +1061,15 @@ func (db *database) getMessages(chatID string, loadAttachmentData bool) ([]Messa
 			&thinkingTimeStart,
 			&thinkingTimeEnd,
 			&toolResult,
+			&msg.ProjectName,
+			&msg.SkillName,
+			&msg.LoadDurationMs,
+			&msg.PromptTokens,
+			&msg.OutputTokens,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("scan message: %w", err)
 		}
-
-		attachments, err := db.getAttachments(messageID, loadAttachmentData)
-		if err != nil {
-			return nil, fmt.Errorf("get attachments: %w", err)
-		}
-		msg.Attachments = attachments
 
 		if thinkingTimeStart.Valid {
 			msg.ThinkingTimeStart = &thinkingTimeStart.Time
@@ -1010,13 +1091,7 @@ func (db *database) getMessages(chatID string, loadAttachmentData bool) ([]Messa
 			msg.Model = modelName.String
 		}
 
-		// Get tool calls for this message
-		toolCalls, err := db.getToolCalls(messageID)
-		if err != nil {
-			return nil, fmt.Errorf("get tool calls: %w", err)
-		}
-		msg.ToolCalls = toolCalls
-
+		byID[messageID] = len(messages)
 		messages = append(messages, msg)
 	}
 
@@ -1024,6 +1099,16 @@ func (db *database) getMessages(chatID string, loadAttachmentData bool) ([]Messa
 		return nil, fmt.Errorf("iterate messages: %w", err)
 	}
 
+	// Fetch each one-to-many relationship once per chat. Joining both into
+	// the message query would duplicate blobs for turns with multiple tools.
+	if len(messages) > 0 {
+		if err := db.loadAttachments(chatID, messages, byID, loadAttachmentData); err != nil {
+			return nil, fmt.Errorf("load attachments: %w", err)
+		}
+		if err := db.loadToolCalls(chatID, messages, byID); err != nil {
+			return nil, fmt.Errorf("load tool calls: %w", err)
+		}
+	}
 	return messages, nil
 }
 
@@ -1077,6 +1162,15 @@ func (db *database) insertMessage(tx *sql.Tx, chatID string, msg Message) (int64
 		return 0, err
 	}
 
+	if err := saveReplyMetrics(tx, messageID, msg); err != nil {
+		return 0, fmt.Errorf("save reply metrics: %w", err)
+	}
+	if msg.ProjectName != "" || msg.SkillName != "" {
+		if _, err := tx.Exec("INSERT INTO desktop_message_context (message_id, project_name, skill_name) VALUES (?, ?, ?)", messageID, msg.ProjectName, msg.SkillName); err != nil {
+			return 0, fmt.Errorf("save message context: %w", err)
+		}
+	}
+
 	for _, att := range msg.Attachments {
 		err := db.insertAttachment(tx, messageID, att)
 		if err != nil {
@@ -1087,74 +1181,57 @@ func (db *database) insertMessage(tx *sql.Tx, chatID string, msg Message) (int64
 	return messageID, nil
 }
 
-func (db *database) getAttachments(messageID int64, loadData bool) ([]File, error) {
-	var query string
-	if loadData {
-		query = `
-			SELECT filename, data
-			FROM attachments
-			WHERE message_id = ?
-			ORDER BY id ASC
-		`
-	} else {
-		query = `
-			SELECT filename, '' as data
-			FROM attachments
-			WHERE message_id = ?
-			ORDER BY id ASC
-		`
-	}
-
-	rows, err := db.conn.Query(query, messageID)
+func (db *database) loadAttachments(chatID string, messages []Message, byID map[int64]int, loadData bool) error {
+	rows, err := db.conn.Query(`
+		SELECT a.message_id, a.id, a.filename, length(a.data), CASE WHEN ? THEN a.data END
+		FROM messages m JOIN attachments a ON a.message_id = m.id
+		WHERE m.chat_id = ?
+		ORDER BY m.id, a.id`, loadData, chatID)
 	if err != nil {
-		return nil, fmt.Errorf("query attachments: %w", err)
+		return err
 	}
 	defer rows.Close()
-
-	var attachments []File
 	for rows.Next() {
+		var messageID int64
 		var file File
-		err := rows.Scan(&file.Filename, &file.Data)
-		if err != nil {
-			return nil, fmt.Errorf("scan attachment: %w", err)
+		if err := rows.Scan(&messageID, &file.ID, &file.Filename, &file.Size, &file.Data); err != nil {
+			return err
 		}
-		attachments = append(attachments, file)
+		// Skip messages appended after the initial query.
+		if i, ok := byID[messageID]; ok {
+			messages[i].Attachments = append(messages[i].Attachments, file)
+		}
 	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate attachments: %w", err)
-	}
-
-	return attachments, nil
+	return rows.Err()
 }
 
-func (db *database) getToolCalls(messageID int64) ([]ToolCall, error) {
-	query := `
-		SELECT type, function_name, function_arguments, function_result
-		FROM tool_calls
-		WHERE message_id = ?
-		ORDER BY id ASC
-	`
-
-	rows, err := db.conn.Query(query, messageID)
+func (db *database) loadToolCalls(chatID string, messages []Message, byID map[int64]int) error {
+	rows, err := db.conn.Query(`
+		SELECT t.message_id, t.type, t.function_name, t.function_arguments, t.function_result, COALESCE(ids.call_id, '')
+		FROM messages m JOIN tool_calls t ON t.message_id = m.id
+		LEFT JOIN desktop_tool_call_ids ids ON ids.row_id = t.id
+		WHERE m.chat_id = ?
+		ORDER BY m.id, t.id`, chatID)
 	if err != nil {
-		return nil, fmt.Errorf("query tool calls: %w", err)
+		return err
 	}
 	defer rows.Close()
 
-	var toolCalls []ToolCall
 	for rows.Next() {
+		var messageID int64
 		var tc ToolCall
 		var functionResult sql.NullString
 
 		err := rows.Scan(
+			&messageID,
 			&tc.Type,
 			&tc.Function.Name,
 			&tc.Function.Arguments,
 			&functionResult,
+			&tc.ID,
 		)
 		if err != nil {
-			return nil, fmt.Errorf("scan tool call: %w", err)
+			return fmt.Errorf("scan tool call: %w", err)
 		}
 
 		if functionResult.Valid && functionResult.String != "" {
@@ -1165,14 +1242,11 @@ func (db *database) getToolCalls(messageID int64) ([]ToolCall, error) {
 			}
 		}
 
-		toolCalls = append(toolCalls, tc)
+		if i, ok := byID[messageID]; ok {
+			messages[i].ToolCalls = append(messages[i].ToolCalls, tc)
+		}
 	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate tool calls: %w", err)
-	}
-
-	return toolCalls, nil
+	return rows.Err()
 }
 
 func (db *database) insertAttachment(tx *sql.Tx, messageID int64, file File) error {
@@ -1200,13 +1274,21 @@ func (db *database) insertToolCall(tx *sql.Tx, messageID int64, tc ToolCall) err
 		functionResult = sql.NullString{String: string(resultJSON), Valid: true}
 	}
 
-	_, err := tx.Exec(query,
+	result, err := tx.Exec(query,
 		messageID,
 		tc.Type,
 		tc.Function.Name,
 		tc.Function.Arguments,
 		functionResult,
 	)
+	if err != nil || tc.ID == "" {
+		return err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec("INSERT INTO desktop_tool_call_ids (row_id, call_id) VALUES (?, ?)", id, tc.ID)
 	return err
 }
 

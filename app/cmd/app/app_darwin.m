@@ -311,7 +311,7 @@ static NSImage *ollamaApplicationIcon(void) {
         } else if (showOnboarding) {
             StartUI("/");
         } else {
-            StartUI("/connect");
+            StartUI("/c/new");
         }
     });
 }
@@ -827,12 +827,14 @@ didCompleteWithError:(NSError *)error {
 }
 
 - (IBAction)terminate:(id)sender {
+    WindowClosed();
     [NSApp hide:nil];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 }
 
 - (BOOL)windowShouldClose:(id)sender {
-    // Keep the webview alive without restoring the window on app activation.
+    // The WebView survives a close, but folder access belongs to the window session.
+    WindowClosed();
     [sender orderOut:nil];
     return NO;
 }
@@ -1176,32 +1178,31 @@ decidePolicyForNavigationAction:(WKNavigationAction *)action
         [menu removeItem:item];
     }
 
-    int customItemCount = menu_get_item_count();
-    if (customItemCount > 0) {
-        menuItem* customItems = (menuItem*)menu_get_items();
-        if (customItems) {
-            NSInteger insertIndex = 0;
-            
-            for (int i = 0; i < customItemCount; i++) {
-                if (customItems[i].separator) {
-                    [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex++];
-                } else if (customItems[i].label) {
-                    NSString *label = [NSString stringWithUTF8String:customItems[i].label];
-                    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:label
-                                                                  action:@selector(handleCustomMenuItem:)
-                                                           keyEquivalent:@""];
-                    [item setTarget:self];
-                    [item setRepresentedObject:label];
-                    [item setEnabled:customItems[i].enabled];
-                    [menu insertItem:item atIndex:insertIndex++];
-                }
-            }
-            
-            // Add separator after custom items if there are remaining items
-            if (insertIndex > 0 && menu.itemArray.count > insertIndex) {
-                [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex];
+    int customItemCount = 0;
+    menuItem* customItems = (menuItem*)menu_get_items(&customItemCount);
+    if (customItems) {
+        NSInteger insertIndex = 0;
+
+        for (int i = 0; i < customItemCount; i++) {
+            if (customItems[i].separator) {
+                [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex++];
+            } else if (customItems[i].label) {
+                NSString *label = [NSString stringWithUTF8String:customItems[i].label];
+                NSMenuItem *item = [menu insertItemWithTitle:label
+                                                    action:@selector(handleCustomMenuItem:)
+                                             keyEquivalent:@""
+                                                   atIndex:insertIndex++];
+                [item setTarget:self];
+                [item setRepresentedObject:label];
+                [item setEnabled:customItems[i].enabled];
             }
         }
+
+        // Add separator after custom items if there are remaining items
+        if (insertIndex > 0 && menu.itemArray.count > insertIndex) {
+            [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex];
+        }
+        menu_free_items(customItems, customItemCount);
     }
 }
 
@@ -1215,11 +1216,14 @@ decidePolicyForNavigationAction:(WKNavigationAction *)action
 @end
 
 AppDelegate *appDelegate;
-void run(bool so, bool sh) {
+static BOOL initialPreviewWindow;
+void run(bool so, bool sh, bool preview) {
     // Retain update notifications that arrive while AppKit initializes.
     appDelegate = [[AppDelegate alloc] init];
     [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    initialPreviewWindow = preview && !sh;
+    [NSApp setActivationPolicy:initialPreviewWindow ? NSApplicationActivationPolicyRegular
+                                                   : NSApplicationActivationPolicyAccessory];
     [NSApp setDelegate:appDelegate];
     showOnboarding = so;
     startHidden = sh;
@@ -1724,10 +1728,18 @@ void hideWindow(uintptr_t wndPtr) {
 
 void showWindow(uintptr_t wndPtr) {
     NSWindow *w = (__bridge NSWindow *)wndPtr;
-        
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        // Launch Services activates a regular app opened from Finder. Respect
+        // background launches and focus changes while the webview is loading.
+        if (initialPreviewWindow) {
+            initialPreviewWindow = NO;
+            if (![NSApp isActive]) {
+                [w orderBack:nil];
+                return;
+            }
+        }
         [NSApp unhide:nil];
         [NSApp activateIgnoringOtherApps:YES];
         [w makeKeyAndOrderFront:nil];

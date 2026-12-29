@@ -2,7 +2,6 @@
 
 interface ImageData {
   filename: string;
-  path: string;
   dataURL: string; // base64 encoded file data
 }
 
@@ -119,15 +118,41 @@ type ClaudeDesktopInstallResult = "opened" | "cancelled" | "failed";
 type CodexDesktopInstallResult = "opened" | "cancelled" | "failed";
 
 interface WebviewAPI {
+  selectMedia: (kind: "image" | "audio" | "media") => Promise<ImageData | null>;
+  saveSpeech: (base64: string) => Promise<boolean | null>;
   selectFile: () => Promise<ImageData | null>;
   selectMultipleFiles: () => Promise<ImageData[] | null>;
   selectModelsDirectory: () => Promise<string | null>;
-  selectWorkingDirectory: () => Promise<string | null>;
+  selectWorkingDirectory: () => Promise<
+    (import("@/api").ProjectPreview & { id: string }) | null
+  >;
 }
+
+type NativeAction = () => void | Promise<void>;
+type NativeCallback<T> = (result: T | null | { error: string }) => void;
 
 declare global {
   interface Window {
-    webview?: WebviewAPI;
+    webview?: Partial<WebviewAPI>;
+    selectFiles?: NativeAction;
+    selectMedia?: (kind: "image" | "audio" | "media") => Promise<void>;
+    saveSpeech?: (base64: string) => Promise<void>;
+    __selectMediaCallback?: NativeCallback<ImageData>;
+    __saveSpeechCallback?: NativeCallback<boolean>;
+    selectModelsDirectory?: NativeAction;
+    selectWorkingDirectory?: NativeAction;
+    __selectFilesCallback?: NativeCallback<ImageData[]>;
+    __selectModelsDirectoryCallback?: NativeCallback<string>;
+    __selectWorkingDirectoryCallback?: NativeCallback<
+      NonNullable<Awaited<ReturnType<WebviewAPI["selectWorkingDirectory"]>>>
+    >;
+    ready?: NativeAction;
+    resize?: (width: number, height: number) => void;
+    setContextMenuItems?: (items: MenuItem[]) => void;
+    handleContextMenuResult?: (selected: string | null) => void;
+    decideProjectEdit?: (id: string, allowed: boolean) => Promise<boolean>;
+    previewProject?: (id: string) => Promise<import("@/api").ProjectPreview>;
+    disconnectProject?: (id: string) => Promise<void>;
     drag?: () => void;
     doubleClick?: () => void;
     activateOllama?: () => void;
@@ -165,9 +190,10 @@ declare global {
       restartConfirmed: boolean,
     ) => Promise<ClaudeDesktopActionResult>;
     setOnboardingWindow?: (enabled: boolean) => void;
-    menu: (items: MenuItem[]) => Promise<string | null>;
+    menu?: (items: MenuItem[]) => Promise<string | null>;
     OLLAMA_TOOLS?: boolean;
     OLLAMA_WEBSEARCH?: boolean;
+    OLLAMA_PREVIEW?: boolean;
     OLLAMA_PLATFORM?: "darwin" | "windows";
   }
 
@@ -200,8 +226,8 @@ export type {
   CodexDesktopModelStatus,
   CodexDesktopModelsSettingsResult,
   CodexDesktopStatus,
-  ContextMenuItem,
-  ContextMenuResult,
+  NativeAction,
+  NativeCallback,
   ImageData,
   WebviewAPI,
 };

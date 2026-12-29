@@ -78,41 +78,70 @@ DlgResult alertDlg(AlertDlgParams* params) {
 @end
 
 @interface FileDlg : NSObject {
+@public
 	FileDlgParams* params;
-	DlgResult result;
 }
-+ (FileDlg*)init:(FileDlgParams*)params;
-- (DlgResult)run;
+- (NSSavePanel*)panel;
+- (DlgResult)selection:(NSSavePanel*)panel response:(NSModalResponse)response;
 @end
 
+static NSWindow* dialogParent(void) {
+	NSWindow* parent = [NSApp mainWindow];
+	if (parent.isVisible) return parent;
+	for (NSWindow* window in [NSApp orderedWindows]) {
+		if (window.isVisible && window.canBecomeMainWindow && ![window isKindOfClass:[NSPanel class]]) {
+			return window;
+		}
+	}
+	return nil;
+}
+
 DlgResult fileDlg(FileDlgParams* params) {
-	return [[FileDlg init:params] run];
+	FileDlg* dialog = [[FileDlg alloc] init];
+	dialog->params = params;
+	__block DlgResult result = DLG_CANCEL;
+	if ([NSThread isMainThread]) {
+		NSSavePanel* panel = [dialog panel];
+		result = [dialog selection:panel response:[panel runModal]];
+	} else {
+		// The desktop bridge runs on a worker. Only that worker waits for the sheet.
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			NSWindow* parent = dialogParent();
+			if (!parent || parent.attachedSheet) {
+				dispatch_semaphore_signal(done);
+				return;
+			}
+			NSSavePanel* panel = [dialog panel];
+			[panel beginSheetModalForWindow:parent completionHandler:^(NSModalResponse response) {
+				result = [dialog selection:panel response:response];
+				dispatch_semaphore_signal(done);
+			}];
+		});
+		dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+		dispatch_release(done);
+	}
+	[dialog release];
+	return result;
 }
 
 @implementation FileDlg
-+ (FileDlg*)init:(FileDlgParams*)params {
-	FileDlg* d = [FileDlg alloc];
-	d->params = params;
-	return d;
-}
-
-- (DlgResult)run {
-	if(![NSThread isMainThread]) {
-		[self performSelectorOnMainThread:@selector(run) withObject:nil waitUntilDone:YES];
-	} else if(self->params->mode == SAVEDLG) {
-		self->result = [self save];
+- (NSSavePanel*)panel {
+	checkActivationPolicy();
+	NSSavePanel* panel;
+	if (params->mode == SAVEDLG) {
+		panel = [NSSavePanel savePanel];
 	} else {
-		self->result = [self load];
+		NSOpenPanel* open = [NSOpenPanel openPanel];
+		[open setCanChooseDirectories:params->mode == DIRDLG];
+		[open setCanChooseFiles:params->mode != DIRDLG];
+		[open setAllowsMultipleSelection:params->allowMultiple != 0];
+		panel = open;
 	}
-	return self->result;
-}
-
-- (NSInteger)runPanel:(NSSavePanel*)panel {
-	[panel setFloatingPanel:YES];
 	[panel setShowsHiddenFiles:self->params->showHidden ? YES : NO];
 	[panel setCanCreateDirectories:YES];
 	if(self->params->title != nil) {
-		[panel setTitle:[[NSString alloc] initWithUTF8String:self->params->title]];
+		[panel setTitle:[NSString stringWithUTF8String:params->title]];
 	}
 	// Use modern allowedContentTypes API for better file type support (especially video files)
 	if(self->params->numext > 0) {
@@ -132,43 +161,22 @@ DlgResult fileDlg(FileDlgParams* params) {
 		[panel setAllowsOtherFileTypes:YES];
 	}
 	if(self->params->startDir) {
-		[panel setDirectoryURL:[NSURL URLWithString:[[NSString alloc] initWithUTF8String:self->params->startDir]]];
+		[panel setDirectoryURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:params->startDir] isDirectory:YES]];
 	}
 	if(self->params->filename != nil) {
-		[panel setNameFieldStringValue:[[NSString alloc] initWithUTF8String:self->params->filename]];
+		[panel setNameFieldStringValue:[NSString stringWithUTF8String:params->filename]];
 	}
 
-	checkActivationPolicy();
-
-	return [panel runModal];
+	return panel;
 }
 
-- (DlgResult)save {
-	NSSavePanel* panel = [NSSavePanel savePanel];
-	if(![self runPanel:panel]) {
-		return DLG_CANCEL;
-	} else if(![[panel URL] getFileSystemRepresentation:self->params->buf maxLength:self->params->nbuf]) {
-		return DLG_URLFAIL;
+- (DlgResult)selection:(NSSavePanel*)panel response:(NSModalResponse)response {
+	if (response != NSModalResponseOK) return DLG_CANCEL;
+	if (params->mode == SAVEDLG) {
+		return [[panel URL] getFileSystemRepresentation:params->buf maxLength:params->nbuf] ? DLG_OK : DLG_URLFAIL;
 	}
-	return DLG_OK;
-}
 
-- (DlgResult)load {
-	NSOpenPanel* panel = [NSOpenPanel openPanel];
-	if(self->params->mode == DIRDLG) {
-		[panel setCanChooseDirectories:YES];
-		[panel setCanChooseFiles:NO];
-	}
-	
-	if(self->params->allowMultiple) {
-		[panel setAllowsMultipleSelection:YES];
-	}
-	
-	if(![self runPanel:panel]) {
-		return DLG_CANCEL;
-	}
-	
-	NSArray* urls = [panel URLs];
+	NSArray* urls = [(NSOpenPanel*)panel URLs];
 	if([urls count] == 0) {
 		return DLG_CANCEL;
 	}

@@ -1,11 +1,11 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { Switch } from "@/components/ui/switch";
-import { Text } from "@/components/ui/text";
 import { Input } from "@/components/ui/input";
 import { Field, Label, Description } from "@/components/ui/fieldset";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
+import { contextOptions } from "@/lib/contextUsage";
 import {
   ClaudeDesktopModelsSettings,
   type ClaudeDesktopModelsSettingsHandle,
@@ -40,20 +40,6 @@ import {
   updateSettings,
   getInferenceCompute,
 } from "@/api";
-
-function AnimatedDots() {
-  return (
-    <span className="inline-flex">
-      <span className="animate-pulse">.</span>
-      <span className="animate-pulse" style={{ animationDelay: "0.2s" }}>
-        .
-      </span>
-      <span className="animate-pulse" style={{ animationDelay: "0.4s" }}>
-        .
-      </span>
-    </span>
-  );
-}
 
 interface SettingsDefaultsActions {
   updateSettings: (settings: SettingsType) => Promise<unknown>;
@@ -134,8 +120,8 @@ export async function applySettingsDefaults({
 export default function Settings() {
   const queryClient = useQueryClient();
   const [showSaved, setShowSaved] = useState(false);
-  const [restartMessage, setRestartMessage] = useState(false);
   const [resettingToDefaults, setResettingToDefaults] = useState(false);
+  const [directoryError, setDirectoryError] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
   const [hasClaudeDraftChanges, setHasClaudeDraftChanges] = useState(false);
   const [hasCodexDraftChanges, setHasCodexDraftChanges] = useState(false);
@@ -149,18 +135,7 @@ export default function Settings() {
     enableBeforeUnload: hasClaudeDraftChanges || hasCodexDraftChanges,
     disabled: !hasClaudeDraftChanges && !hasCodexDraftChanges,
   });
-  const {
-    user,
-    isAuthenticated,
-    refreshUser,
-    isRefreshing,
-    fetchConnectUrl,
-    isLoading,
-    disconnectUser,
-  } = useUser();
-  const [isAwaitingConnection, setIsAwaitingConnection] = useState(false);
-  const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [pollingInterval, setPollingInterval] = useState<number | null>(null);
+  const { user, isAuthenticated } = useUser();
   const {
     cloudDisabled,
     cloudStatus,
@@ -196,8 +171,6 @@ export default function Settings() {
     queryFn: getSettings,
   });
 
-  const settings = settingsData?.settings || null;
-
   const { data: inferenceComputeResponse } = useQuery({
     queryKey: ["inferenceCompute"],
     queryFn: getInferenceCompute,
@@ -208,10 +181,13 @@ export default function Settings() {
   const updateSettingsMutation = useMutation({
     scope: settingsMutationScope,
     mutationFn: updateSettings,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["settings"] });
-    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["settings"] }),
   });
+  // Keep the released position until the saved settings have been read back.
+  const settings =
+    updateSettingsMutation.isPending && !resettingToDefaults
+      ? updateSettingsMutation.variables
+      : settingsData?.settings;
 
   const updateCloudMutation = useMutation({
     scope: settingsMutationScope,
@@ -268,47 +244,6 @@ export default function Settings() {
     return updateCloudMutation.mutateAsync({ enabled, requestId });
   };
 
-  useEffect(() => {
-    const handleFocus = () => {
-      if (isAwaitingConnection && pollingInterval) {
-        // Stop polling when window gets focus
-        clearInterval(pollingInterval);
-        setPollingInterval(null);
-        // Reset awaiting connection state
-        setIsAwaitingConnection(false);
-        // Make one last refresh request
-        refreshUser();
-      }
-    };
-
-    window.addEventListener("focus", handleFocus);
-
-    return () => {
-      window.removeEventListener("focus", handleFocus);
-    };
-  }, [isAwaitingConnection, refreshUser, pollingInterval]);
-
-  // Check if user is authenticated after refresh
-  useEffect(() => {
-    if (isAwaitingConnection && isAuthenticated) {
-      setIsAwaitingConnection(false);
-      setConnectionError(null);
-      if (pollingInterval) {
-        clearInterval(pollingInterval);
-        setPollingInterval(null);
-      }
-    }
-  }, [isAuthenticated, isAwaitingConnection, pollingInterval]);
-
-  // Cleanup interval on unmount
-  useEffect(() => {
-    return () => {
-      if (pollingInterval) {
-        clearInterval(pollingInterval);
-      }
-    };
-  }, [pollingInterval]);
-
   const handleChange = useCallback(
     (field: keyof SettingsType, value: boolean | string | number) => {
       if (settings) {
@@ -317,16 +252,7 @@ export default function Settings() {
           [field]: value,
         });
 
-        // If context length is being changed, show restart message
-        if (field === "ContextLength" && value !== settings.ContextLength) {
-          setRestartMessage(true);
-          // Hide restart message after 3 seconds
-          window.setTimeout(
-            () => setRestartMessage(false),
-            savedConfirmationDuration,
-          );
-        }
-
+        setShowSaved(false);
         updateSettingsMutation.mutate(updatedSettings, {
           onSuccess: showSavedConfirmation,
         });
@@ -357,7 +283,6 @@ export default function Settings() {
       savedConfirmationTimeoutRef.current = null;
     }
     setShowSaved(false);
-    setRestartMessage(false);
     setResetError(null);
     try {
       await applySettingsDefaults({
@@ -382,51 +307,6 @@ export default function Settings() {
     }
   };
 
-  const handleConnectOllamaAccount = async () => {
-    setConnectionError(null);
-
-    // If user is already authenticated, no need to connect
-    if (isAuthenticated) {
-      return;
-    }
-
-    try {
-      // If we don't have a user or user has no name, get connect URL
-      if (!user || !user?.name) {
-        const { data: connectUrl } = await fetchConnectUrl();
-        if (connectUrl) {
-          window.open(connectUrl, "_blank");
-          setIsAwaitingConnection(true);
-          // Start polling every 5 seconds
-          const interval = setInterval(() => {
-            refreshUser();
-          }, 5000);
-          setPollingInterval(interval);
-        } else {
-          setConnectionError("Failed to get connect URL");
-        }
-      }
-    } catch (error) {
-      console.error("Error connecting to Ollama account:", error);
-      setConnectionError(
-        error instanceof Error
-          ? error.message
-          : "Failed to connect to Ollama account",
-      );
-      setIsAwaitingConnection(false);
-    }
-  };
-
-  const handleDisconnectOllamaAccount = async () => {
-    setConnectionError(null);
-    try {
-      await disconnectUser();
-      window.location.reload();
-    } catch {
-      setConnectionError("Failed to disconnect Ollama account");
-    }
-  };
-
   if (loading) {
     return null;
   }
@@ -442,122 +322,16 @@ export default function Settings() {
   const isWindows = isWindowsPlatform();
 
   return (
-    <main className="flex min-h-0 w-full flex-1 flex-col select-none dark:bg-neutral-900">
+    <div className="flex min-h-0 w-full flex-1 flex-col select-none dark:bg-neutral-900">
       <div className="w-full p-6 overflow-y-auto flex-1 overscroll-contain">
         <fieldset
           disabled={resettingToDefaults}
           aria-busy={resettingToDefaults}
-          className="mx-auto max-w-4xl space-y-4 border-0 p-0"
+          className="mx-auto min-w-0 max-w-3xl space-y-3 border-0 p-0"
         >
-          {/* Connect Ollama Account */}
-          <div className="overflow-hidden rounded-xl bg-white dark:bg-neutral-800">
-            <div className="p-4">
-              <Field>
-                {isLoading ? (
-                  // Loading skeleton, this will only happen if the app started recently
-                  <div className="flex items-center justify-between">
-                    <div className="space-y-2">
-                      <div className="h-4 bg-neutral-200 dark:bg-neutral-700 rounded animate-pulse w-24"></div>
-                      <div className="h-3 bg-neutral-200 dark:bg-neutral-700 rounded animate-pulse w-32"></div>
-                    </div>
-                    <div className="h-10 w-10 bg-neutral-200 dark:bg-neutral-700 rounded-full animate-pulse"></div>
-                  </div>
-                ) : user && user.name ? (
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="flex items-center space-x-2">
-                        <Label className="text-sm font-medium text-neutral-900 dark:text-white">
-                          {user?.name}
-                        </Label>
-                      </div>
-                      <Description className="text-sm text-neutral-500 dark:text-neutral-400">
-                        {user?.email}
-                      </Description>
-                      <div className="flex items-center space-x-2 mt-2">
-                        {user?.plan === "free" && (
-                          <Button
-                            type="button"
-                            color="dark"
-                            className="px-3 py-2 text-sm font-medium bg-black/90 backdrop-blur-sm text-white rounded-lg border border-white/10 shadow-2xl transition-all duration-300 ease-out relative overflow-hidden group"
-                            onClick={() =>
-                              window.open(
-                                "https://ollama.com/upgrade",
-                                "_blank",
-                              )
-                            }
-                          >
-                            <div className="absolute inset-0 bg-gradient-to-r from-cyan-500/20 via-purple-500/20 to-green-500/20 opacity-60 group-hover:opacity-80 transition-opacity duration-300"></div>
-                            <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/5 to-transparent translate-x-[-100%] group-hover:translate-x-[100%] transition-transform duration-1000 ease-out"></div>
-                            <span className="relative z-10 flex items-center space-x-2">
-                              <span>Upgrade</span>
-                            </span>
-                          </Button>
-                        )}
-                        <Button
-                          type="button"
-                          color="white"
-                          className="px-3 py-2 text-sm"
-                          onClick={() =>
-                            window.open("https://ollama.com/settings", "_blank")
-                          }
-                        >
-                          Manage
-                        </Button>
-                        <Button
-                          type="button"
-                          color="zinc"
-                          className="px-3 py-2 text-sm"
-                          onClick={() => void handleDisconnectOllamaAccount()}
-                        >
-                          Sign out
-                        </Button>
-                      </div>
-                    </div>
-                    {user?.avatarurl && (
-                      <img
-                        src={user.avatarurl}
-                        alt={user?.name}
-                        className="h-10 w-10 rounded-full bg-neutral-200 dark:bg-neutral-700 flex-shrink-0"
-                        onError={(e) => {
-                          const target = e.target as HTMLImageElement;
-                          target.className = "hidden";
-                        }}
-                      />
-                    )}
-                  </div>
-                ) : (
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <Label>Ollama account</Label>
-                      <Description>Not connected</Description>
-                    </div>
-                    <Button
-                      type="button"
-                      color="white"
-                      onClick={handleConnectOllamaAccount}
-                      disabled={isRefreshing || isAwaitingConnection}
-                    >
-                      {isRefreshing || isAwaitingConnection ? (
-                        <AnimatedDots />
-                      ) : (
-                        "Sign In"
-                      )}
-                    </Button>
-                  </div>
-                )}
-              </Field>
-              {connectionError && (
-                <div className="mt-3 p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg">
-                  <Text className="text-sm text-red-600 dark:text-red-400">
-                    {connectionError}
-                  </Text>
-                </div>
-              )}
-            </div>
-          </div>
-          {/* Local Configuration */}
-          <div className="relative overflow-hidden rounded-xl bg-white dark:bg-neutral-800">
-            <div className="space-y-4 p-4">
+          <h2 className="settings-heading">General</h2>
+          <div className="settings-group">
+            <div className="divide-y divide-neutral-200 px-5 dark:divide-white/10 [&>*]:py-4">
               <Field>
                 <div className="flex items-start justify-between gap-4">
                   <div className="flex items-start space-x-3 flex-1">
@@ -573,6 +347,7 @@ export default function Settings() {
                   </div>
                   <div className="flex-shrink-0">
                     <Switch
+                      color="blue"
                       checked={!cloudDisabled}
                       disabled={cloudToggleDisabled}
                       onChange={(checked) => {
@@ -586,30 +361,43 @@ export default function Settings() {
                 </div>
               </Field>
 
-              {/* Auto Update */}
-              <Field>
-                <div className="flex items-start justify-between gap-4">
-                  <div className="flex items-start space-x-3 flex-1">
-                    <ArrowDownTrayIcon className="mt-1 h-5 w-5 flex-shrink-0 text-black dark:text-neutral-100" />
-                    <div>
-                      <Label>Auto-download updates</Label>
-                      <Description>
-                        {settings.AutoUpdateEnabled
-                          ? "Automatically download updates when available."
-                          : "Updates will not be downloaded automatically."}
-                      </Description>
-                    </div>
-                  </div>
-                  <div className="flex-shrink-0">
-                    <Switch
-                      checked={settings.AutoUpdateEnabled}
-                      onChange={(checked) =>
-                        handleChange("AutoUpdateEnabled", checked)
-                      }
-                    />
+              {window.OLLAMA_PREVIEW ? (
+                <div className="flex items-start gap-3">
+                  <ArrowDownTrayIcon className="mt-1 size-5 shrink-0" />
+                  <div>
+                    <p className="text-sm font-medium">Ollama Preview</p>
+                    <p className="mt-1 text-[13px] text-neutral-500 dark:text-neutral-400">
+                      This local build updates manually. When using an existing
+                      server, restart that server to apply its settings.
+                    </p>
                   </div>
                 </div>
-              </Field>
+              ) : (
+                <Field>
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex items-start space-x-3 flex-1">
+                      <ArrowDownTrayIcon className="mt-1 h-5 w-5 flex-shrink-0 text-black dark:text-neutral-100" />
+                      <div>
+                        <Label>Auto-download updates</Label>
+                        <Description>
+                          {settings.AutoUpdateEnabled
+                            ? "Automatically download updates when available."
+                            : "Updates will not be downloaded automatically."}
+                        </Description>
+                      </div>
+                    </div>
+                    <div className="flex-shrink-0">
+                      <Switch
+                        color="blue"
+                        checked={settings.AutoUpdateEnabled}
+                        onChange={(checked) =>
+                          handleChange("AutoUpdateEnabled", checked)
+                        }
+                      />
+                    </div>
+                  </div>
+                </Field>
+              )}
 
               {/* Expose Ollama */}
               <Field>
@@ -625,18 +413,22 @@ export default function Settings() {
                   </div>
                   <div className="flex-shrink-0">
                     <Switch
+                      color="blue"
                       checked={settings.Expose}
                       onChange={(checked) => handleChange("Expose", checked)}
                     />
                   </div>
                 </div>
               </Field>
-
-              {/* Model Directory */}
+            </div>
+          </div>
+          <h2 className="settings-heading">Local models</h2>
+          <div className="settings-group">
+            <div className="divide-y divide-neutral-200 px-5 dark:divide-white/10 [&>*]:py-4">
               <Field>
                 <div className="flex items-start space-x-3">
                   <FolderIcon className="mt-1 h-5 w-5 flex-shrink-0 text-black dark:text-neutral-100" />
-                  <div className="w-full">
+                  <div className="min-w-0 flex-1">
                     <Label>Model location</Label>
                     <Description>Location where models are stored.</Description>
                     <div className="mt-2 flex items-center space-x-2">
@@ -650,6 +442,7 @@ export default function Settings() {
                         color="white"
                         className="px-2"
                         onClick={async () => {
+                          setDirectoryError(false);
                           if (window.webview?.selectModelsDirectory) {
                             try {
                               const directory =
@@ -658,6 +451,7 @@ export default function Settings() {
                                 handleChange("Models", directory);
                               }
                             } catch (error) {
+                              setDirectoryError(true);
                               console.error(
                                 "Error selecting models directory:",
                                 error,
@@ -670,6 +464,14 @@ export default function Settings() {
                         Browse
                       </Button>
                     </div>
+                    {directoryError && (
+                      <p
+                        role="alert"
+                        className="mt-1 text-sm text-red-600 dark:text-red-300"
+                      >
+                        Couldn’t open the folder chooser. Try again.
+                      </p>
+                    )}
                   </div>
                 </div>
               </Field>
@@ -681,28 +483,33 @@ export default function Settings() {
                   <div className="w-full">
                     <Label>Context length</Label>
                     <Description>
-                      Context length determines how much of your conversation
-                      local LLMs can remember and use to generate responses.
+                      Default for local models. Click the percentage in chat to
+                      adjust a single model. Larger windows use more memory.
                     </Description>
                     <div className="mt-3">
                       <Slider
+                        label="Context length"
                         value={
                           settings.ContextLength || defaultContextLength || 0
                         }
                         onChange={(value) => {
                           handleChange("ContextLength", value);
                         }}
-                        disabled={!defaultContextLength}
-                        options={[
-                          { value: 4096, label: "4k" },
-                          { value: 8192, label: "8k" },
-                          { value: 16384, label: "16k" },
-                          { value: 32768, label: "32k" },
-                          { value: 65536, label: "64k" },
-                          { value: 131072, label: "128k" },
-                          { value: 262144, label: "256k" },
-                        ]}
+                        disabled={
+                          !settings.ContextLength && !defaultContextLength
+                        }
+                        options={contextOptions()}
                       />
+                      {updateSettingsMutation.isError &&
+                        updateSettingsMutation.variables.ContextLength !==
+                          settings.ContextLength && (
+                          <p
+                            role="alert"
+                            className="mt-1 text-sm text-red-600 dark:text-red-300"
+                          >
+                            Couldn’t save the context length. Try again.
+                          </p>
+                        )}
                     </div>
                   </div>
                 </div>
@@ -715,10 +522,7 @@ export default function Settings() {
               aria-labelledby="apps-settings-heading"
               className="space-y-2"
             >
-              <h2
-                id="apps-settings-heading"
-                className="px-1 text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500"
-              >
+              <h2 id="apps-settings-heading" className="settings-heading">
                 Apps
               </h2>
               <ClaudeDesktopModelsSettings
@@ -754,6 +558,7 @@ export default function Settings() {
                       </div>
                     </div>
                     <Switch
+                      color="blue"
                       checked={settings.Agent}
                       onChange={(checked) => handleChange("Agent", checked)}
                     />
@@ -773,6 +578,7 @@ export default function Settings() {
                       </div>
                     </div>
                     <Switch
+                      color="blue"
                       checked={settings.Tools}
                       onChange={(checked) => handleChange("Tools", checked)}
                     />
@@ -810,8 +616,8 @@ export default function Settings() {
         </fieldset>
 
         {/* Saved indicator */}
-        {(showSaved || restartMessage) && (
-          <div className="fixed bottom-4 left-1/2 transform -translate-x-1/2 transition-opacity duration-300 z-50">
+        {showSaved && (
+          <div className="settings-saved fixed bottom-4 left-1/2 -translate-x-1/2 z-50">
             <Badge
               color="green"
               className="!bg-green-500 !text-white dark:!bg-green-600"
@@ -821,6 +627,6 @@ export default function Settings() {
           </div>
         )}
       </div>
-    </main>
+    </div>
   );
 }

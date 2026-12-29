@@ -14,6 +14,7 @@ import {
 import { parseJsonlFromResponse } from "./util/jsonl-parsing";
 import { ollamaClient as ollama } from "./lib/ollama-client";
 import type { ModelResponse } from "ollama/browser";
+import { parseBalance, parseUsage, type UsageRange } from "./lib/cloudReports";
 import { API_BASE, OLLAMA_DOT_COM } from "./lib/config";
 import type {
   ClaudeDesktopStatus,
@@ -24,12 +25,46 @@ import type {
 declare module "@/gotypes" {
   interface Model {
     isCloud(): boolean;
+    capabilities?: string[];
+    size?: number;
+    chat?: boolean;
+    parameterSize?: string;
+    quantization?: string;
+    format?: string;
+    remote?: boolean;
   }
 }
 
 Model.prototype.isCloud = function (): boolean {
-  return this.model.endsWith("cloud");
+  return !!this.remote || isCloudName(this.model);
 };
+
+// Keep tagged names in sync with internal/modelref, including registries with a port.
+export function isCloudName(name: string) {
+  return /:(?:[^:/]+-)?cloud$/i.test(name.trim());
+}
+
+async function cloudReport(path: string, signal: AbortSignal) {
+  const response = await fetch(`${API_BASE}/api/${path}`, {
+    signal,
+    cache: "no-store",
+  });
+  if (response.status === 429)
+    throw new Error("Too many requests. Try again later.");
+  if (!response.ok) throw new Error("Cloud report unavailable");
+  return response.json();
+}
+
+export async function getCloudBalance(signal: AbortSignal) {
+  return parseBalance(await cloudReport("balance", signal));
+}
+
+export async function getCloudUsage(range: UsageRange, signal: AbortSignal) {
+  return parseUsage(
+    await cloudReport("usage?range=" + range + "&group_by=model", signal),
+    range,
+  );
+}
 
 export type CloudStatusSource = "env" | "config" | "both" | "none";
 export interface CloudStatusResponse {
@@ -52,7 +87,9 @@ export async function getIntegrationStatuses(): Promise<IntegrationStatuses> {
   if (!response.ok) {
     throw new Error(`Failed to fetch integration statuses: ${response.status}`);
   }
-  return response.json();
+  const statuses = await response.json();
+  if (!Array.isArray(statuses)) throw new Error("Invalid integration list");
+  return statuses;
 }
 
 async function getDesktopModelSettings<T>(
@@ -167,168 +204,210 @@ export async function disconnectUser(): Promise<void> {
 
 export async function getChats(): Promise<ChatsResponse> {
   const response = await fetch(`${API_BASE}/api/v1/chats`);
-  const data = await response.json();
-  return new ChatsResponse(data);
+  if (!response.ok) throw new Error("Couldn’t load chats");
+  const result = new ChatsResponse(await response.json());
+  result.chatInfos?.sort(
+    (a, b) =>
+      b.updatedAt.getTime() - a.updatedAt.getTime() || b.id.localeCompare(a.id),
+  );
+  return result;
 }
 
-export async function getChat(chatId: string): Promise<ChatResponse> {
-  const response = await fetch(`${API_BASE}/api/v1/chat/${chatId}`);
+export type ChatAttachment = {
+  id?: number;
+  filename: string;
+  size?: number;
+  data: Uint8Array;
+};
+
+function chatURL(chatId: string) {
+  return `${API_BASE}/api/v1/chat/${encodeURIComponent(chatId)}`;
+}
+
+export function attachmentURL(chatId: string, id?: number) {
+  if (!id || id < 1 || !Number.isSafeInteger(id) || !chatId || chatId === "new")
+    return;
+  return `${chatURL(chatId)}/media/${id}`;
+}
+
+export async function getChat(
+  chatId: string,
+  full = false,
+): Promise<ChatResponse> {
+  const response = await fetch(
+    chatURL(chatId) + (full ? "" : "?attachments=metadata"),
+    { cache: "no-store" },
+  );
+  if (!response.ok) throw new Error("Couldn’t load chat.");
   const data = await response.json();
   return new ChatResponse(data);
 }
 
-export async function getModels(query?: string): Promise<Model[]> {
-  try {
-    const { models: modelsResponse } = await ollama.list();
+type ModelTag = ModelResponse & {
+  remote_host?: string;
+  remote_model?: string;
+  capabilities?: string[];
+};
 
-    let models: Model[] = modelsResponse
-      .filter((m: ModelResponse) => {
-        const families = m.details?.families;
+function chatModel(tag: ModelTag, cloud = false) {
+  const name = tag.name.replace(/:latest$/, "");
+  const model = new Model({
+    model: name,
+    digest: tag.digest,
+    modified_at: tag.modified_at ? new Date(tag.modified_at) : undefined,
+  });
+  if (cloud && !model.isCloud())
+    model.model +=
+      name.lastIndexOf(":") > name.lastIndexOf("/") ? "-cloud" : ":cloud";
+  model.remote = !!(cloud || tag.remote_host || tag.remote_model);
+  model.size = tag.size;
+  model.chat = supportsChat(tag);
+  model.parameterSize = tag.details?.parameter_size;
+  model.quantization = tag.details?.quantization_level;
+  model.format = tag.details?.format;
+  model.capabilities = tag.capabilities;
+  return model;
+}
 
-        if (!families || families.length === 0) {
-          return true;
-        }
+function supportsChat(tag: ModelTag) {
+  if (tag.capabilities?.length) return tag.capabilities.includes("completion");
+  const families = tag.details?.families;
+  return (
+    !families?.length ||
+    !families.every((family) => family.toLowerCase().includes("bert"))
+  );
+}
 
-        const isBertOnly = families.every((family: string) =>
-          family.toLowerCase().includes("bert"),
-        );
+export async function getInstalledModels(): Promise<Model[]> {
+  const { models } = await ollama.list();
+  return models.map((tag) => chatModel(tag));
+}
 
-        return !isBertOnly;
-      })
-      .map((m: ModelResponse) => {
-        // Remove the latest tag from the returned model
-        const modelName = m.name.replace(/:latest$/, "");
+export async function getModels(): Promise<Model[]> {
+  return (await getInstalledModels()).filter((model) => model.chat !== false);
+}
 
-        return new Model({
-          model: modelName,
-          digest: m.digest,
-          modified_at: m.modified_at ? new Date(m.modified_at) : undefined,
-        });
-      });
-
-    // Filter by query if provided
-    if (query) {
-      const normalizedQuery = query.toLowerCase().trim();
-
-      const filteredModels = models.filter((m: Model) => {
-        return m.model.toLowerCase().startsWith(normalizedQuery);
-      });
-
-      let exactMatch = false;
-      for (const m of filteredModels) {
-        if (m.model.toLowerCase() === normalizedQuery) {
-          exactMatch = true;
-          break;
-        }
-      }
-
-      // Add query if it's in the registry and not already in the list
-      if (!exactMatch) {
-        const result = await getModelUpstreamInfo(new Model({ model: query }));
-        const existsUpstream = result.exists;
-        if (existsUpstream) {
-          filteredModels.push(new Model({ model: query }));
-        }
-      }
-
-      models = filteredModels;
-    }
-
-    return models;
-  } catch (err) {
-    throw new Error(`Failed to fetch models: ${err}`);
-  }
+export async function getCloudCatalog(): Promise<Model[]> {
+  const response = await fetch(`${API_BASE}/api/v1/models/cloud`);
+  if (!response.ok) throw new Error(`Cloud models returned ${response.status}`);
+  const { models } = (await response.json()) as { models?: ModelTag[] };
+  return (models ?? []).filter(supportsChat).map((tag) => chatModel(tag, true));
 }
 
 export async function getClaudeDesktopAvailableModels(
   includeCloudModels = false,
 ): Promise<Model[]> {
   try {
-    const [localResult, cloudResult] = await Promise.all([
-      ollama.list(),
+    const [local, cloud] = await Promise.all([
+      getModels(),
       includeCloudModels
-        ? fetch(`${API_BASE}/api/v1/models/cloud`)
-            .then(async (response) => {
-              if (!response.ok) {
-                throw new Error(`cloud model list returned ${response.status}`);
-              }
-              return (await response.json()) as { models?: ModelResponse[] };
-            })
-            .catch((error) => {
-              console.warn("Failed to fetch cloud models:", error);
-              return { models: [] };
-            })
-        : Promise.resolve({ models: [] as ModelResponse[] }),
+        ? getCloudCatalog().catch(() => [])
+        : Promise.resolve([]),
     ]);
-
-    const localModels = localResult.models.filter((model: ModelResponse) => {
-      const response = model as ModelResponse & {
-        remote_model?: string;
-        remote_host?: string;
-      };
-      const name = model.name.replace(/:latest$/, "");
-      return (
-        !response.remote_model &&
-        !response.remote_host &&
-        !name.endsWith("cloud")
-      );
-    });
-    const cloudModels = (cloudResult.models ?? []).map((model) => {
-      const name = model.name.replace(/:latest$/, "");
-      const tag = name.slice(name.lastIndexOf(":") + 1).toLowerCase();
-      const explicitCloud =
-        name.endsWith(":cloud") ||
-        (name.includes(":") && tag.endsWith("-cloud"));
-      return {
-        ...model,
-        name: explicitCloud ? name : `${name}:cloud`,
-      };
-    });
-
     const seen = new Set<string>();
-    return [...localModels, ...cloudModels]
-      .filter((model: ModelResponse) => {
-        const base = model.name
-          .replace(/:latest$/, "")
-          .replace(/:cloud$/, "");
-        if (!base || seen.has(base)) return false;
-
-        const families = model.details?.families;
-        const supported =
-          !families ||
-          families.length === 0 ||
-          !families.every((family: string) =>
-            family.toLowerCase().includes("bert"),
-          );
-        if (supported) seen.add(base);
-        return supported;
-      })
-      .map(
-        (model: ModelResponse) =>
-          new Model({
-            model: model.name.replace(/:latest$/, ""),
-            digest: model.digest,
-            modified_at: model.modified_at
-              ? new Date(model.modified_at)
-              : undefined,
-          }),
-      );
+    return [...local.filter((m) => !m.isCloud()), ...cloud].filter((m) => {
+      const base = isCloudName(m.model)
+        ? m.model.replace(/[:-]cloud$/i, "")
+        : m.model;
+      if (!base || seen.has(base)) return false;
+      seen.add(base);
+      return true;
+    });
   } catch (err) {
     throw new Error(`Failed to fetch Ollama models: ${err}`);
   }
 }
 
+export type ReasoningValue = string | boolean;
+export interface ModelPreferences {
+  contextLength?: number;
+  historyLimit?: number;
+  think?: ReasoningValue;
+}
+
+export async function modelPreferences(
+  model: string,
+  update?: ModelPreferences,
+): Promise<ModelPreferences> {
+  const params = new URLSearchParams({ model });
+  const response = await fetch(
+    `${API_BASE}/api/v1/models/preferences?${params}`,
+    {
+      cache: "no-store",
+      ...(update && {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(update),
+      }),
+    },
+  );
+  if (!response.ok)
+    throw new Error(
+      update
+        ? "Couldn’t save settings for this model."
+        : "Couldn’t load settings for this model.",
+    );
+  return response.json();
+}
+
+export interface ReasoningOptions {
+  values: ReasoningValue[];
+  default: ReasoningValue;
+}
+export interface ModelDetails extends ModelCapabilitiesResponse {
+  voices?: string[];
+  thinking?: ReasoningOptions;
+  contextLimit?: number;
+  maximum?: number;
+  architecture?: string;
+  remote?: boolean;
+}
+
+export type RunningModel = {
+  name: string;
+  size: number;
+  context_length: number;
+};
+
+export async function getRunningModels(
+  signal: AbortSignal,
+): Promise<RunningModel[]> {
+  const response = await fetch(`${API_BASE}/api/ps`, { signal });
+  if (!response.ok) throw new Error("Cannot check model memory");
+  const { models } = await response.json();
+  return Array.isArray(models) ? models : [];
+}
+
 export async function getModelCapabilities(
   modelName: string,
-): Promise<ModelCapabilitiesResponse> {
+): Promise<ModelDetails> {
   try {
-    const showResponse = await ollama.show({ model: modelName });
-
-    return new ModelCapabilitiesResponse({
-      capabilities: Array.isArray(showResponse.capabilities)
-        ? showResponse.capabilities
-        : [],
-    });
+    const details = (await ollama.show({ model: modelName })) as unknown as {
+      model_info?: Record<string, unknown>;
+      capabilities?: string[];
+      thinking?: ReasoningOptions;
+      voices?: string[];
+      serving_context_length?: number;
+      remote_host?: string;
+      remote_model?: string;
+    };
+    const info = details.model_info;
+    const architecture = String(info?.["general.architecture"] || "");
+    return Object.assign(
+      new ModelCapabilitiesResponse({
+        capabilities: Array.isArray(details.capabilities)
+          ? details.capabilities
+          : [],
+      }),
+      {
+        architecture,
+        thinking: details.thinking,
+        voices: Array.isArray(details.voices) ? details.voices : [],
+        contextLimit: details.serving_context_length,
+        maximum: Number(info?.[architecture + ".context_length"]) || undefined,
+        remote: !!(details.remote_host || details.remote_model),
+      },
+    );
   } catch (error) {
     // Model might not be downloaded yet, return empty capabilities
     console.error(`Failed to get capabilities for ${modelName}:`, error);
@@ -336,22 +415,58 @@ export async function getModelCapabilities(
   }
 }
 
-export type ChatEventUnion = ChatEvent | DownloadEvent | ErrorEvent;
+export interface EditReview {
+  id: string;
+  path: string;
+  before: string;
+  after: string;
+  create: boolean;
+}
+export interface SkillSummary {
+  name: string;
+  description: string;
+  bytes: number;
+}
+export async function listSkills(signal: AbortSignal): Promise<SkillSummary[]> {
+  const response = await fetch(`${API_BASE}/api/v1/skills`, { signal });
+  if (!response.ok) throw new Error("Unable to read skills");
+  const items = await response.json();
+  return Array.isArray(items) ? items : [];
+}
+
+export interface ProjectPreview {
+  name: string;
+  entries?: string[];
+  truncated?: boolean;
+}
+export interface ProjectAccess extends ProjectPreview {
+  id: string;
+  sharedModel?: string;
+  allowEdits: boolean;
+}
+export type ChatEventUnion =
+  | ChatEvent
+  | DownloadEvent
+  | ErrorEvent
+  | { eventName: "edit_review"; edit: EditReview };
 
 export async function* sendMessage(
   chatId: string,
   message: string,
   model: Model,
-  attachments?: Array<{ filename: string; data: Uint8Array }>,
+  attachments?: ChatAttachment[],
   signal?: AbortSignal,
   index?: number,
   webSearch?: boolean,
-  fileTools?: boolean,
+  project?: ProjectAccess,
   forceUpdate?: boolean,
   think?: boolean | string,
+  skill?: string,
+  shareContext?: boolean,
 ): AsyncGenerator<ChatEventUnion> {
   // Convert Uint8Array to base64 for JSON serialization
   const serializedAttachments = attachments?.map((att) => ({
+    id: att.id,
     filename: att.filename,
     data: uint8ArrayToBase64(att.data),
   }));
@@ -361,34 +476,38 @@ export async function* sendMessage(
     think !== undefined &&
     (typeof think === "boolean" || (typeof think === "string" && think !== ""));
 
-  const response = await fetch(`${API_BASE}/api/v1/chat/${chatId}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(
-      new ChatRequest({
-        model: model.model,
-        prompt: message,
-        ...(index !== undefined ? { index } : {}),
-        ...(serializedAttachments !== undefined
-          ? { attachments: serializedAttachments }
-          : {}),
-        // Always send web_search as a boolean value (default to false)
-        web_search: webSearch ?? false,
-        file_tools: fileTools ?? false,
-        ...(forceUpdate !== undefined ? { forceUpdate } : {}),
-        ...(shouldSendThink ? { think } : {}),
-      }),
-    ),
-    signal,
-  });
-
-  const events = parseJsonlFromResponse<
-    ChatEventUnion | { eventName?: undefined; error?: unknown }
-  >(response);
   let terminalEventReceived = false;
   try {
+    const response = await fetch(chatURL(chatId), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(
+        new ChatRequest({
+          model: model.model,
+          prompt: message,
+          ...(index !== undefined ? { index } : {}),
+          ...(serializedAttachments !== undefined
+            ? { attachments: serializedAttachments }
+            : {}),
+          // Always send web_search as a boolean value (default to false)
+          web_search: webSearch ?? false,
+          file_tools: !!project,
+          projectId: project?.id,
+          skill,
+          allowEdits: project?.allowEdits,
+          shareContext,
+          ...(forceUpdate !== undefined ? { forceUpdate } : {}),
+          ...(shouldSendThink ? { think } : {}),
+        }),
+      ),
+      signal,
+    });
+
+    const events = parseJsonlFromResponse<
+      ChatEventUnion | { eventName?: undefined; error?: unknown }
+    >(response);
     for await (const event of events) {
       if (!event.eventName && typeof event.error === "string") {
         if (terminalEventReceived) continue;
@@ -400,6 +519,9 @@ export async function* sendMessage(
       terminalEventReceived ||=
         event.eventName === "done" || event.eventName === "error";
       switch (event.eventName) {
+        case "edit_review":
+          yield event;
+          break;
         case "download":
           yield new DownloadEvent(event);
           break;
@@ -479,6 +601,37 @@ export async function updateCloudSetting(
   };
 }
 
+export type MessageMatches = Record<string, { index: number; excerpt: string }>;
+
+export async function searchMessages(
+  query: string,
+  signal: AbortSignal,
+): Promise<MessageMatches> {
+  const response = await fetch(`${API_BASE}/api/v1/chats/search`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query }),
+    signal,
+  });
+  if (!response.ok) throw new Error("Couldn’t search messages");
+  return response.json();
+}
+
+export async function setChatFavorite({
+  id,
+  favorite,
+}: {
+  id: string;
+  favorite: boolean;
+}) {
+  const response = await fetch(`${API_BASE}/api/v1/chat/${id}/favorite`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ favorite }),
+  });
+  if (!response.ok) throw new Error("Couldn’t update favorites");
+}
+
 export async function renameChat(chatId: string, title: string): Promise<void> {
   const response = await fetch(`${API_BASE}/api/v1/chat/${chatId}/rename`, {
     method: "PUT",
@@ -539,43 +692,12 @@ export async function getModelUpstreamInfo(
   }
 }
 
-export async function* pullModel(
-  modelName: string,
-  signal?: AbortSignal,
-): AsyncGenerator<{
-  status: string;
-  digest?: string;
-  total?: number;
-  completed?: number;
-  done?: boolean;
-}> {
-  const response = await fetch(`${API_BASE}/api/v1/models/pull`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ name: modelName }),
-    signal,
-  });
-
-  if (!response.ok) {
-    throw new Error(`Failed to pull model: ${response.statusText}`);
-  }
-
-  for await (const event of parseJsonlFromResponse<{
-    status: string;
-    digest?: string;
-    total?: number;
-    completed?: number;
-    done?: boolean;
-  }>(response)) {
-    yield event;
-  }
-}
+export { pullModel } from "./lib/modelLibrary";
 
 export interface ModelRecommendation {
   model: string;
   description: string;
+  thinking?: ReasoningOptions;
   context_length?: number;
   max_output_tokens?: number;
   vram_bytes?: number;

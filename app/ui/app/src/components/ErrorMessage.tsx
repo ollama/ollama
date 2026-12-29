@@ -1,7 +1,9 @@
+import { ExclamationCircleIcon, XMarkIcon } from "@heroicons/react/24/outline";
 import type { ErrorEvent } from "@/gotypes";
 
 interface ErrorMessageProps {
   error: ErrorEvent;
+  onDismiss?: () => void;
 }
 
 const renderWithLinks = (text: string) => {
@@ -42,32 +44,26 @@ const renderWithLinks = (text: string) => {
   });
 };
 
-export const ErrorMessage = ({ error }: ErrorMessageProps) => {
+export const ErrorMessage = ({ error, onDismiss }: ErrorMessageProps) => {
   return (
-    <div className="flex flex-col w-full text-neutral-800 dark:text-neutral-200 transition-colors mb-8">
-      <div className="flex items-center self-start relative">
-        {/* Circled X icon */}
-        <div className="flex-shrink-0 w-4 h-4 rounded-full border border-black dark:border-white flex items-center justify-center mr-3">
-          <svg
-            className="w-2.5 h-2.5 fill-current text-black dark:text-white"
-            viewBox="0 0 20 20"
-            fill="none"
-          >
-            <path
-              fillRule="evenodd"
-              d="M4.293 4.293a1 1 0 011.414 0L10 8.586l4.293-4.293a1 1 0 111.414 1.414L11.414 10l4.293 4.293a1 1 0 01-1.414 1.414L10 11.414l-4.293 4.293a1 1 0 01-1.414-1.414L8.586 10 4.293 5.707a1 1 0 010-1.414z"
-              clipRule="evenodd"
-            />
-          </svg>
-        </div>
-        <h3>Error</h3>
-      </div>
-
-      <div className="flex items-start ml-[1.8rem] mt-2">
-        <div className="text-sm text-neutral-500 dark:text-neutral-500 opacity-75 flex-1">
-          {renderWithLinks(error.error)}
-        </div>
-      </div>
+    <div
+      role="alert"
+      className="mb-3 flex w-full items-start gap-2 rounded-xl bg-red-500/[0.07] px-3 py-2.5 text-sm text-red-800 dark:text-red-200"
+    >
+      <ExclamationCircleIcon className="mt-0.5 size-4 shrink-0" />
+      <span className="min-w-0 [overflow-wrap:anywhere]">
+        {renderWithLinks(error.error)}
+      </span>
+      {onDismiss && (
+        <button
+          type="button"
+          className="ml-auto shrink-0 rounded-md p-0.5 hover:bg-neutral-500/10"
+          onClick={onDismiss}
+          aria-label="Dismiss error"
+        >
+          <XMarkIcon className="size-4" />
+        </button>
+      )}
     </div>
   );
 };

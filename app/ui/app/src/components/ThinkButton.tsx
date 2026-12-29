@@ -1,161 +1,100 @@
-import { forwardRef, useState, useRef, useEffect } from "react";
-import type { ThinkingLevel } from "./ChatForm";
+import { Transition } from "@headlessui/react";
+import {
+  LightBulbIcon,
+  ChevronDownIcon,
+  CheckIcon,
+} from "@heroicons/react/24/outline";
+import { useComposerMenu } from "@/hooks/useComposerMenu";
+import type { ReasoningOptions, ReasoningValue } from "@/api";
+import { reasoningLabel } from "@/lib/reasoning";
 
-const THINKING_LEVELS = {
-  LOW: "low",
-  MEDIUM: "medium",
-  HIGH: "high",
-} as const;
-
-const THINKING_LEVEL_LABELS = {
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-} as const;
-
-interface ThinkButtonProps {
-  mode: "think" | "thinkingLevel";
-  isVisible?: boolean;
-  isActive?: boolean;
-  currentLevel?: ThinkingLevel;
-  onToggle?: () => void;
-  onLevelChange?: (level: ThinkingLevel) => void;
-  onDropdownToggle?: (isOpen: boolean) => void;
+export interface ReasoningControl {
+  options: ReasoningOptions;
+  value: ReasoningValue;
+  onChange: (level?: ReasoningValue) => void;
+  customized: boolean;
 }
 
-export const ThinkButton = forwardRef<HTMLButtonElement, ThinkButtonProps>(
-  function ThinkButton(
-    {
-      mode,
-      isVisible,
-      isActive,
-      currentLevel,
-      onToggle,
-      onLevelChange,
-      onDropdownToggle,
-    },
-    ref,
-  ) {
-    const [isDropdownOpen, setIsDropdownOpen] = useState(false);
-    const dropdownRef = useRef<HTMLDivElement>(null);
-
-    useEffect(() => {
-      if (
-        ref &&
-        typeof ref === "object" &&
-        ref.current &&
-        mode === "thinkingLevel"
-      ) {
-        (ref.current as any).closeDropdown = () => setIsDropdownOpen(false);
+export function ReasoningButtons({
+  control,
+  onSelect,
+}: {
+  control: ReasoningControl;
+  onSelect?: () => void;
+}) {
+  const { options, value, onChange } = control;
+  return (
+    <div
+      role="group"
+      aria-label="Reasoning"
+      className={
+        onSelect
+          ? ""
+          : "flex flex-wrap gap-0.5 rounded-lg bg-neutral-500/10 p-0.5"
       }
-    }, [ref, mode]);
-
-    useEffect(() => {
-      if (mode !== "thinkingLevel" || !isDropdownOpen) return;
-
-      function handleClickOutside(event: MouseEvent) {
-        if (
-          dropdownRef.current &&
-          !dropdownRef.current.contains(event.target as Node)
-        ) {
-          setIsDropdownOpen(false);
-        }
-      }
-
-      document.addEventListener("mousedown", handleClickOutside);
-      return () =>
-        document.removeEventListener("mousedown", handleClickOutside);
-    }, [isDropdownOpen, mode]);
-
-    if (!isVisible) return null;
-
-    if (mode === "think") {
-      return (
+    >
+      {options.values.map((level) => (
         <button
-          ref={ref}
-          title={isActive ? "Disable think mode" : "Enable think mode"}
-          onClick={onToggle}
-          className={`select-none flex items-center justify-center rounded-full h-9 w-9 bg-white dark:bg-neutral-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer transition-all whitespace-nowrap border border-transparent ${
-            isActive
-              ? "text-[rgba(0,115,255,1)] dark:text-[rgba(70,155,255,1)]"
-              : "text-neutral-500 dark:text-neutral-400"
-          }`}
-        >
-          <svg
-            className="w-3 flex-none fill-current"
-            viewBox="0 0 11 19"
-            fill="none"
-            xmlns="http://www.w3.org/2000/svg"
-          >
-            <path d="M0 4.8125C0 7.8125 1.79688 8.55469 2.29688 13.7656C2.32812 14.0469 2.48438 14.2266 2.78125 14.2266H7.67188C7.97656 14.2266 8.13281 14.0469 8.16406 13.7656C8.66406 8.55469 10.4531 7.8125 10.4531 4.8125C10.4531 2.11719 8.14844 0 5.22656 0C2.30469 0 0 2.11719 0 4.8125ZM1.17969 4.8125C1.17969 2.70312 3.03125 1.17969 5.22656 1.17969C7.42188 1.17969 9.27344 2.70312 9.27344 4.8125C9.27344 7.05469 7.78906 7.58594 7.08594 13.0469H3.375C2.66406 7.58594 1.17969 7.05469 1.17969 4.8125ZM2.75781 15.9141H7.70312C7.96094 15.9141 8.15625 15.7109 8.15625 15.4531C8.15625 15.2031 7.96094 15 7.70312 15H2.75781C2.5 15 2.29688 15.2031 2.29688 15.4531C2.29688 15.7109 2.5 15.9141 2.75781 15.9141ZM5.22656 18.1797C6.4375 18.1797 7.44531 17.5859 7.52344 16.6875H2.9375C2.99219 17.5859 4.00781 18.1797 5.22656 18.1797Z" />
-          </svg>
-        </button>
-      );
-    }
-
-    // thinkingLevel mode
-    const displayLabel = currentLevel
-      ? THINKING_LEVEL_LABELS[currentLevel]
-      : "";
-    return (
-      <div className="relative" ref={dropdownRef}>
-        <button
-          ref={ref}
-          title={`Thinking level: ${displayLabel}`}
+          type="button"
+          className={
+            onSelect
+              ? "hover:bg-neutral-500/10"
+              : "min-h-7 min-w-12 flex-1 truncate rounded-md px-2 text-xs font-medium text-neutral-500 hover:text-neutral-950 aria-pressed:bg-white aria-pressed:text-neutral-950 aria-pressed:shadow-sm dark:text-neutral-400 dark:hover:text-white dark:aria-pressed:bg-neutral-600 dark:aria-pressed:text-white"
+          }
+          key={JSON.stringify(level)}
+          aria-pressed={level === value}
+          title={reasoningLabel(level)}
           onClick={() => {
-            const newState = !isDropdownOpen;
-            setIsDropdownOpen(newState);
-            onDropdownToggle?.(newState);
+            if (level !== value) onChange(level);
+            onSelect?.();
           }}
-          className={`select-none flex items-center justify-center gap-1 rounded-full h-9 px-3 bg-white dark:bg-neutral-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer transition-all whitespace-nowrap border border-transparent text-[rgba(0,115,255,1)] dark:text-[rgba(70,155,255,1)]`}
         >
-          <div className="justify-center items-center flex space-x-2">
-            <svg
-              className="w-3 flex-none fill-current"
-              viewBox="0 0 11 19"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <path d="M0 4.8125C0 7.8125 1.79688 8.55469 2.29688 13.7656C2.32812 14.0469 2.48438 14.2266 2.78125 14.2266H7.67188C7.97656 14.2266 8.13281 14.0469 8.16406 13.7656C8.66406 8.55469 10.4531 7.8125 10.4531 4.8125C10.4531 2.11719 8.14844 0 5.22656 0C2.30469 0 0 2.11719 0 4.8125ZM1.17969 4.8125C1.17969 2.70312 3.03125 1.17969 5.22656 1.17969C7.42188 1.17969 9.27344 2.70312 9.27344 4.8125C9.27344 7.05469 7.78906 7.58594 7.08594 13.0469H3.375C2.66406 7.58594 1.17969 7.05469 1.17969 4.8125ZM2.75781 15.9141H7.70312C7.96094 15.9141 8.15625 15.7109 8.15625 15.4531C8.15625 15.2031 7.96094 15 7.70312 15H2.75781C2.5 15 2.29688 15.2031 2.29688 15.4531C2.29688 15.7109 2.5 15.9141 2.75781 15.9141ZM5.22656 18.1797C6.4375 18.1797 7.44531 17.5859 7.52344 16.6875H2.9375C2.99219 17.5859 4.00781 18.1797 5.22656 18.1797Z" />
-            </svg>
-            <span className="text-sm">{displayLabel}</span>
-          </div>
-          <svg
-            className={`w-3 h-3`}
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-          >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth={2}
-              d="M19 9l-7 7-7-7"
-            />
-          </svg>
+          {reasoningLabel(level)}
+          {onSelect && level === value && <CheckIcon className="ml-auto" />}
         </button>
+      ))}
+    </div>
+  );
+}
 
-        {isDropdownOpen && (
-          <div className="absolute bottom-full mb-2 text-[15px] rounded-2xl overflow-hidden bg-white border border-neutral-100 text-neutral-800 shadow-xl shadow-black/5 backdrop-blur-lg dark:border-neutral-600/40 dark:bg-neutral-800 dark:text-white dark:ring-black/20 min-w-[120px]">
-            {Object.entries(THINKING_LEVELS).map(([, level]) => (
-              <button
-                key={level}
-                className={`w-full text-left px-3 py-2 cursor-pointer hover:bg-neutral-100 dark:hover:bg-neutral-700 transition-colors text-neutral-700 dark:text-neutral-300 ${
-                  currentLevel === level
-                    ? "bg-neutral-100 dark:bg-neutral-700/60"
-                    : ""
-                }`}
-                onClick={() => {
-                  onLevelChange?.(level);
-                  setIsDropdownOpen(false);
-                }}
-              >
-                {THINKING_LEVEL_LABELS[level]}
-              </button>
-            ))}
-          </div>
+export function ThinkButton({ control }: { control: ReasoningControl }) {
+  const { dropdownRef, isOpen, setIsOpen, menuProps } = useComposerMenu();
+  const label = reasoningLabel(control.value);
+  return (
+    <div ref={dropdownRef} className="relative">
+      <button
+        type="button"
+        title={`Reasoning · ${label}`}
+        aria-label={`Reasoning · ${label}`}
+        aria-expanded={isOpen}
+        className={`reasoning-control w-auto! h-9 gap-1.5 px-2 text-sm ${control.value === false ? "" : "text-blue-600 dark:text-blue-400"}`}
+        onClick={() => setIsOpen(!isOpen)}
+      >
+        <LightBulbIcon className="size-[18px]" />
+        <span className="max-w-20 truncate">{label}</span>
+        <ChevronDownIcon className="size-3" />
+      </button>
+      <Transition
+        {...menuProps}
+        className="composer-menu action-menu absolute w-44 overflow-y-auto"
+      >
+        <p className="px-2.5 py-2 text-xs font-medium text-neutral-500 dark:text-neutral-400">
+          Reasoning
+        </p>
+        <ReasoningButtons control={control} onSelect={() => setIsOpen(false)} />
+        {control.customized && (
+          <button
+            type="button"
+            className="border-t border-neutral-500/15 text-xs hover:bg-neutral-500/10"
+            onClick={() => {
+              control.onChange();
+              setIsOpen(false);
+            }}
+          >
+            Use default
+          </button>
         )}
-      </div>
-    );
-  },
-);
+      </Transition>
+    </div>
+  );
+}

@@ -40,7 +40,7 @@ export function useSettings({
   });
 
   // Update settings with useMutation
-  const updateSettingsMutation = useMutation({
+  const { mutateAsync } = useMutation({
     mutationFn: updateSettings,
     onSuccess: () => {
       // Invalidate the query to ensure fresh data
@@ -73,9 +73,9 @@ export function useSettings({
         ...updates,
       });
 
-      await updateSettingsMutation.mutateAsync(updatedSettings);
+      await mutateAsync(updatedSettings);
     },
-    [settingsData?.settings, updateSettingsMutation],
+    [settingsData?.settings, mutateAsync],
   );
 
   return useMemo(

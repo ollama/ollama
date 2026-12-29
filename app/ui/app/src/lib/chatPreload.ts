@@ -3,7 +3,7 @@ import {
   fetchHealth,
   getChats,
   getModelRecommendations,
-  getModels,
+  getInstalledModels,
 } from "@/api";
 
 type PrefetchClient = Pick<QueryClient, "prefetchQuery">;
@@ -20,7 +20,8 @@ export function preloadChatData(queryClient: PrefetchClient) {
     }),
     queryClient.prefetchQuery({
       queryKey: ["models", ""],
-      queryFn: () => getModels(""),
+      queryFn: getInstalledModels,
+      networkMode: "always",
       gcTime: 10 * 60 * 1000,
     }),
     queryClient.prefetchQuery({

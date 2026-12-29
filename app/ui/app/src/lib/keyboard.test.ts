@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { preventPageSelectAll } from "./keyboard";
+import { focusComposerFromPage, preventPageSelectAll } from "./keyboard";
 
 function keyboardEvent(overrides: Partial<KeyboardEvent> = {}): KeyboardEvent {
   return {
@@ -47,5 +47,34 @@ describe("preventPageSelectAll", () => {
     preventPageSelectAll(event);
 
     expect(event.preventDefault).not.toHaveBeenCalled();
+  });
+});
+
+describe("focusComposerFromPage", () => {
+  const page = { closest: () => null } as unknown as HTMLElement;
+  function textarea() {
+    return {
+      ownerDocument: { activeElement: page },
+      value: "draft 🎨",
+      focus: vi.fn(),
+      setSelectionRange: vi.fn(),
+    } as unknown as HTMLTextAreaElement;
+  }
+  it("appends the first keystroke or paste to a restored draft", () => {
+    const field = textarea();
+    focusComposerFromPage(field, page);
+    expect(field.focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(field.setSelectionRange).toHaveBeenCalledWith(8, 8);
+  });
+  it("preserves a selection and leaves other controls alone", () => {
+    const field = textarea();
+    focusComposerFromPage(field, {
+      closest: () => field,
+    } as unknown as HTMLElement);
+    focusComposerFromPage(field, { isContentEditable: true } as HTMLElement);
+    Object.assign(field.ownerDocument, { activeElement: field });
+    focusComposerFromPage(field, page);
+    expect(field.focus).not.toHaveBeenCalled();
+    expect(field.setSelectionRange).not.toHaveBeenCalled();
   });
 });

@@ -46,29 +46,6 @@ export default function Logo({
             fill="black"
           />
         </svg>
-        <style>{`
-          .eye {
-            transform-origin: center;
-            animation: blink 0.4s cubic-bezier(0.25, 0.46, 0.45, 0.94);
-            animation-delay: 2s;
-            animation-fill-mode: both;
-          }
-
-          @keyframes blink {
-            0%, 100% { 
-              transform: scaleY(1);
-            }
-            15% { 
-              transform: scaleY(0.4);
-            }
-            40% { 
-              transform: scaleY(0.01);
-            }
-            65% { 
-              transform: scaleY(0.4);
-            }
-          }
-        `}</style>
       </div>
     </div>
   );

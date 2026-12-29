@@ -1,6 +1,8 @@
 @import "tailwindcss";
 @plugin "@tailwindcss/typography";
 @import "katex/dist/katex.min.css";
+@import "./motion.css";
+@import "./models.css";
 
 @custom-variant dark {
   @media (prefers-color-scheme: dark) {
@@ -37,84 +39,358 @@
   }
 }
 
-/* messaging-style typing indicator animation */
-@keyframes typing {
-  0%,
-  60%,
-  100% {
+@layer components {
+  :is(.desktop-shell, .action-menu, .search-panel)
+    :is(button, a):focus-visible {
+    outline: 2px solid var(--color-blue-500);
+    outline-offset: -2px;
+  }
+
+  .sidebar-item {
+    @apply flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm text-neutral-800 hover:bg-black/5 dark:text-neutral-200 dark:hover:bg-white/5;
+  }
+  .sidebar-item[aria-current="page"] {
+    @apply bg-black/[.07] font-medium dark:bg-white/10;
+  }
+  .sidebar-item.new-chat {
+    @apply font-medium;
+  }
+  .sidebar-item kbd {
+    @apply font-sans text-xs font-normal text-neutral-500 dark:text-neutral-400;
+  }
+  .icon-button,
+  .composer-tools > button,
+  .composer-tools > div > button {
+    @apply flex size-9 items-center justify-center rounded-lg hover:bg-black/5 dark:hover:bg-white/10;
+  }
+  .composer-tools {
+    @apply items-center text-neutral-600 dark:text-neutral-300;
+  }
+  .window-button,
+  .mode-switch button {
+    @apply flex items-center justify-center size-8 rounded-[9px] disabled:opacity-40;
+  }
+  .window-button:enabled:hover {
+    @apply bg-neutral-500/10;
+  }
+  .window-button svg,
+  .mode-switch svg {
+    @apply size-5 stroke-[1.9];
+  }
+  .mode-switch button {
+    @apply w-9 text-neutral-600 dark:text-neutral-300;
+  }
+  .mode-switch button[aria-pressed="true"] {
+    @apply text-neutral-950 dark:text-white;
+  }
+  :is(.mode-switch, .model-tabs)::before {
+    content: "";
+    @apply absolute -z-10 bg-white;
+    @media (prefers-color-scheme: dark) {
+      background-color: #535355;
+    }
+  }
+  .mode-switch::before {
+    @apply inset-y-0 left-0 w-9 rounded-[9px] shadow-xs ring-1 ring-black/[.05];
+  }
+  .mode-switch[data-active="false"]::before {
     opacity: 0;
   }
-  30% {
-    opacity: 1;
+  .mode-switch[data-code="true"]::before {
+    transform: translateX(100%);
   }
-}
-
-@keyframes claude-connected-backdrop-in {
-  from {
+  .desktop-shell {
+    --history-width: min(
+      var(--drag-width, var(--sidebar-size, 264px)),
+      calc(100vw - 480px)
+    );
+    grid-template-columns: 0px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .history-panel {
+    position: relative;
+    width: var(--history-width);
+    grid-area: 1 / 1;
+    justify-self: end;
+    min-height: 0;
+  }
+  .history-panel[inert],
+  .history-shade[inert],
+  .header-shortcuts[inert] {
+    visibility: hidden;
+    pointer-events: none;
+  }
+  .history-shade[inert],
+  .header-shortcuts[inert] {
     opacity: 0;
   }
-}
-
-@keyframes claude-connected-dialog-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.98);
+  .desktop-header {
+    --toolbar-space: 13rem;
+    padding-left: var(--toolbar-space);
+  }
+  .desktop-header[data-traffic-lights="true"] {
+    --toolbar-space: 17.5rem;
+  }
+  @media (min-width: 820px) {
+    .desktop-shell[data-sidebar="open"] .desktop-header {
+      padding-left: max(
+        var(--toolbar-space),
+        calc(var(--history-width) + 1rem)
+      );
+    }
+    .header-shortcuts[inert] {
+      position: absolute;
+      right: 3.5rem;
+    }
+    .desktop-shell[data-sidebar="open"] {
+      grid-template-columns: var(--history-width) minmax(0, 1fr);
+    }
+  }
+  @media (max-width: 819px) {
+    .desktop-shell {
+      --history-width: min(
+        var(--sidebar-size, 264px),
+        320px,
+        calc(100vw - 44px)
+      );
+    }
+    .history-panel {
+      position: absolute;
+      inset: 0 auto 0 0;
+    }
+    .history-panel[inert] {
+      transform: translateX(-100%);
+    }
+  }
+  .panel-icon {
+    @apply flex size-8 shrink-0 items-center justify-center rounded-lg hover:bg-neutral-500/10 hover:text-neutral-950 data-open:bg-neutral-500/15 dark:hover:text-white;
+  }
+  .panel-icon[data-active="true"] {
+    @apply text-blue-600 dark:text-blue-400;
+  }
+  .panel-icon svg {
+    @apply size-[17px];
+  }
+  .history-form :is(input[type="text"], select) {
+    @apply block min-w-0 w-full truncate h-9 rounded-lg border border-neutral-300 bg-white px-2.5 text-sm font-normal text-neutral-900 outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 dark:border-neutral-600 dark:bg-neutral-900 dark:text-white;
+  }
+  .history-form label {
+    @apply text-[13px] font-medium text-neutral-700 dark:text-neutral-300;
+  }
+  .history-form label > :is(input[type="text"], select) {
+    @apply mt-1.5;
+  }
+  .history-primary {
+    @apply shrink-0 h-9 rounded-lg bg-blue-600 px-4 font-medium text-white hover:bg-blue-700 disabled:opacity-45;
+  }
+  .sidebar-resize {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: -5px;
+    width: 9px;
+    cursor: col-resize;
+    touch-action: none;
+    outline: none;
+  }
+  .sidebar-resize::before {
+    content: "";
+    position: absolute;
+    inset: 0 3px;
+  }
+  .sidebar-resize:hover::before,
+  .sidebar-resize:focus-visible::before,
+  [data-resizing] .sidebar-resize::before {
+    background-color: var(--color-blue-500);
+  }
+  .desktop-shell[data-resizing] {
+    cursor: col-resize;
+  }
+  .desktop-shell[data-resizing],
+  .desktop-shell[data-resizing] .select-text {
+    -webkit-user-select: none !important;
+    user-select: none !important;
+  }
+  .welcome-content {
+    padding-top: max(1rem, 50vh - 15.5rem);
+  }
+  .project-controls {
+    margin-bottom: 0.5rem;
+  }
+  .welcome-content .project-controls {
+    margin: 0.5rem auto 0;
+  }
+  .composer-menu {
+    max-width: calc(100vw - 24px);
+    overscroll-behavior: contain;
+  }
+  .composer-menu:not([data-side]) {
+    visibility: hidden;
+  }
+  .action-menu {
+    @apply z-50 rounded-xl border border-neutral-200 bg-white p-1 text-sm text-neutral-900 shadow-lg outline-none dark:border-white/10 dark:bg-neutral-800 dark:text-white;
+  }
+  .action-menu button {
+    @apply flex w-full items-center gap-2 rounded-lg px-2.5 py-2 data-focus:bg-neutral-100 dark:data-focus:bg-white/10;
+  }
+  .action-menu svg {
+    @apply size-4;
+  }
+  .context-progress {
+    appearance: none;
+    border: 0;
+    border-radius: 999px;
+    background: var(--color-neutral-200);
+    overflow: hidden;
+    @media (prefers-color-scheme: dark) {
+      background: var(--color-neutral-700);
+    }
+  }
+  .context-progress::-webkit-progress-bar {
+    background: transparent;
+  }
+  .context-progress::-webkit-progress-value {
+    border-radius: inherit;
+    background: var(--color-blue-500);
+  }
+  .context-progress::-moz-progress-bar {
+    border-radius: inherit;
+    background: var(--color-blue-500);
+  }
+  .settings-group {
+    @apply rounded-xl border border-neutral-200 dark:border-white/5 dark:bg-neutral-800;
+  }
+  .settings-heading {
+    @apply px-1 text-sm font-semibold;
+  }
+  .settings-group + :is(h2, section) {
+    @apply pt-4;
+  }
+  .composer {
+    container-type: inline-size;
+    box-shadow: 0 4px 14px rgb(0 0 0 / 4%);
+  }
+  @container (max-width: 555px) {
+    .composer-tools,
+    .composer-selection {
+      gap: 0;
+    }
+    .composer-tools .reasoning-control {
+      padding-inline: 5px;
+      gap: 3px;
+    }
+    .composer-row {
+      padding-inline: 9px;
+    }
+  }
+  @container (max-width: 480px) {
+    .reasoning-control > span,
+    .reasoning-control svg:last-child {
+      display: none;
+    }
+    .composer-tools .reasoning-control {
+      width: 36px !important;
+    }
+  }
+  @container (max-width: 390px) {
+    .meter-indicator {
+      display: none;
+    }
+    .composer-row .composer-tools > button,
+    .composer-row .composer-tools > div > button {
+      width: 30px !important;
+    }
+  }
+  .chat-turn:target {
+    border-radius: 12px;
   }
 }
 
-.claude-connected-backdrop {
-  animation: claude-connected-backdrop-in 280ms ease-in-out both;
+/* Streamdown's utility classes override the typography plugin in the components layer. */
+.assistant-message-content .prose {
+  line-height: 1.65;
+}
+.assistant-message-content .prose :is(p, ul, ol) {
+  margin-block: 0.65em;
+}
+.assistant-message-content .prose li {
+  margin-block: 0.12em;
+  padding-block: 0;
+}
+.assistant-message-content .prose li > p {
+  margin: 0;
+}
+.assistant-message-content .prose :is(ul, ol) {
+  padding-inline-start: 1.35em;
+  margin-inline-start: 0;
+}
+.assistant-message-content .prose pre {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.assistant-message-content .prose > :first-child,
+.assistant-message-content .prose > :first-child > :first-child {
+  margin-top: 0;
+}
+.assistant-message-content .prose > :last-child,
+.assistant-message-content .prose > :last-child > :last-child {
+  margin-bottom: 0;
 }
 
-.claude-connected-dialog {
-  animation: claude-connected-dialog-in 345ms cubic-bezier(0.4, 0, 0.2, 1) both;
-  will-change: opacity, transform;
-}
-
-.apps-copy-hint {
-  transition:
-    opacity 320ms ease-in-out,
-    transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.apps-copy-hint[data-closed] {
-  opacity: 0;
-  transform: translateX(16px);
-}
-
-.apps-copy-hint[data-leave] {
-  transition-duration: 400ms;
-  transition-timing-function: ease-in-out;
-}
-
-@keyframes apps-copy-card-flash {
-  0%,
-  100% {
-    opacity: 0;
+@media (max-height: 660px) {
+  .sidebar-destinations {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding-block: 0.375rem;
   }
-  25%,
-  50% {
-    opacity: 1;
+  .sidebar-destinations .sidebar-item {
+    gap: 0.375rem;
+    padding: 0.375rem;
+    font-size: 0.8125rem;
+  }
+  .sidebar-destinations .sidebar-item svg {
+    flex-shrink: 0;
+  }
+  .sidebar-start {
+    padding-bottom: 0.375rem;
+  }
+  .sidebar-account {
+    padding-block: 0.25rem;
+  }
+}
+@media (max-height: 580px) {
+  .usage-bars {
+    height: 48px;
+  }
+  .welcome-heading {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  .welcome-heading > div {
+    margin: 0;
+  }
+  .welcome-heading svg {
+    width: 36px;
+    height: 36px;
+  }
+  .welcome-heading h2 {
+    font-size: 22px;
   }
 }
 
-.apps-copy-card-feedback {
-  animation: apps-copy-card-flash 1800ms ease-in-out both;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .claude-connected-backdrop,
-  .claude-connected-dialog,
-  .apps-copy-card-feedback {
-    animation: none;
+@layer components {
+  .media-trigger {
+    @apply items-center justify-center align-middle enabled:hover:bg-neutral-500/10;
   }
-
-  .apps-copy-hint,
-  .apps-copy-hint[data-leave] {
-    transition: none;
-  }
-
-  .apps-copy-hint[data-closed] {
-    transform: none;
+  .media-image {
+    background-color: #e7e7e7;
+    background-image: repeating-conic-gradient(
+      #d5d5d5 0 25%,
+      transparent 0 50%
+    );
+    background-size: 16px 16px;
   }
 }

@@ -1,4 +1,7 @@
-import { Model } from "@/gotypes";
+import { mediaType } from "@/utils/imageUtils";
+import type { ImageData } from "@/types/webview";
+import { AUDIO_EXTENSIONS, importRecording } from "./audioImport";
+import type { Model } from "@/gotypes";
 // Shared file validation logic used by both FileUpload and native dialog selection
 
 export const TEXT_FILE_EXTENSIONS = [
@@ -43,6 +46,10 @@ export const TEXT_FILE_EXTENSIONS = [
 
 export const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp"];
 
+export function isAudioFile(filename: string) {
+  return mediaType(filename) === "audio/wav";
+}
+
 export interface FileValidationOptions {
   maxFileSize?: number; // in MB
   allowedExtensions?: string[];
@@ -62,7 +69,11 @@ export function validateFile(
 ): ValidationResult {
   const {
     maxFileSize = 10,
-    allowedExtensions = [...TEXT_FILE_EXTENSIONS, ...IMAGE_EXTENSIONS],
+    allowedExtensions = [
+      ...TEXT_FILE_EXTENSIONS,
+      ...IMAGE_EXTENSIONS,
+      ...AUDIO_EXTENSIONS,
+    ],
     customValidator,
   } = options;
 
@@ -88,6 +99,15 @@ export function validateFile(
   }
 
   return { valid: true };
+}
+
+export function desktopFile({ filename, dataURL }: ImageData) {
+  const split = dataURL.indexOf(",");
+  const type = dataURL.slice(5, dataURL.indexOf(";"));
+  const binary = atob(dataURL.slice(split + 1));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new File([bytes], filename, { type });
 }
 
 // Helper function to read file as Uint8Array
@@ -130,17 +150,25 @@ export async function processFiles(
     }
 
     try {
-      const fileBytes = await readFileAsBytes(file);
+      const prepared = await importRecording(file);
+      const fileBytes = await readFileAsBytes(prepared);
+      if (
+        isAudioFile(prepared.name) &&
+        (String.fromCharCode(...fileBytes.slice(0, 4)) !== "RIFF" ||
+          String.fromCharCode(...fileBytes.slice(8, 12)) !== "WAVE")
+      ) {
+        errors.push({ filename: file.name, error: "Invalid WAV file" });
+        continue;
+      }
       validFiles.push({
-        filename: file.name,
+        filename: prepared.name,
         data: fileBytes,
-        type: file.type || undefined,
+        type: prepared.type || undefined,
       });
     } catch (error) {
-      console.error(`Error reading file ${file.name}:`, error);
       errors.push({
         filename: file.name,
-        error: "Error reading file",
+        error: error instanceof Error ? error.message : "Error reading file",
       });
     }
   }

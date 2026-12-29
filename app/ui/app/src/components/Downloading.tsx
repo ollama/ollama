@@ -1,17 +1,4 @@
-const K = 1024;
-const SIZES = ["B", "KB", "MB", "GB", "TB"];
-
-function formatBytes(bytes: number, unit?: string): string {
-  let i: number;
-  if (unit) {
-    i = SIZES.indexOf(unit);
-  } else {
-    i = bytes === 0 ? 0 : Math.floor(Math.log(bytes) / Math.log(K));
-  }
-
-  const decimals = SIZES[i] === "GB" || SIZES[i] === "TB" ? 1 : 0;
-  return `${(bytes / Math.pow(K, i)).toFixed(decimals)} ${SIZES[i]}`;
-}
+import { formatBytes } from "@/lib/formatBytes";
 
 export default function Downloading({
   completed,
@@ -20,9 +7,8 @@ export default function Downloading({
   completed: number;
   total: number;
 }) {
-  const percentage = total > 0 ? (completed / total) * 100 : 0;
-  const unitIndex = total > 0 ? Math.floor(Math.log(total) / Math.log(K)) : 0;
-  const unit = SIZES[unitIndex];
+  const percentage =
+    total > 0 ? Math.min(100, Math.max(0, (completed / total) * 100)) : 0;
 
   return (
     <div className="my-4 rounded-xl max-w-xs">
@@ -40,14 +26,17 @@ export default function Downloading({
           <div className="ml-6">Downloading model</div>
         </div>
         <div className="text-sm text-neutral-500 dark:text-neutral-500 ml-6">
-          {`${formatBytes(completed, unit)} / ${formatBytes(total, unit)} (${Math.floor(percentage)}%)`}
+          {`${formatBytes(completed, total)} / ${formatBytes(total)} (${Math.floor(percentage)}%)`}
         </div>
       </div>
       <div className="relative h-1.5 bg-neutral-200 dark:bg-neutral-700 rounded-full overflow-hidden ml-6">
         <div
-          className="absolute left-0 top-0 h-full bg-neutral-700 dark:bg-neutral-500 rounded-full"
+          role="progressbar"
+          aria-label="Model download"
+          aria-valuenow={Math.floor(percentage)}
+          className="absolute inset-0 origin-left bg-blue-500 rounded-full motion-safe:transition-transform motion-safe:duration-150"
           style={{
-            width: `${percentage}%`,
+            transform: `scaleX(${percentage / 100})`,
           }}
         />
       </div>

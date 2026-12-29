@@ -4,6 +4,7 @@
 export class ChatInfo {
     id: string;
     title: string;
+    favorite: boolean;
     userExcerpt: string;
     createdAt: Date;
     updatedAt: Date;
@@ -12,6 +13,7 @@ export class ChatInfo {
         if ('string' === typeof source) source = JSON.parse(source);
         this.id = source["id"];
         this.title = source["title"];
+        this.favorite = source["favorite"];
         this.userExcerpt = source["userExcerpt"];
         this.createdAt = new Date(source["createdAt"]);
         this.updatedAt = new Date(source["updatedAt"]);
@@ -64,11 +66,13 @@ export class ToolFunction {
     }
 }
 export class ToolCall {
+    id?: string;
     type: string;
     function: ToolFunction;
 
     constructor(source: any = {}) {
         if ('string' === typeof source) source = JSON.parse(source);
+        this.id = source["id"];
         this.type = source["type"];
         this.function = this.convertValues(source["function"], ToolFunction);
     }
@@ -92,12 +96,16 @@ export class ToolCall {
 	}
 }
 export class File {
+    id?: number;
     filename: string;
+    size?: number;
     data: number[];
 
     constructor(source: any = {}) {
         if ('string' === typeof source) source = JSON.parse(source);
+        this.id = source["id"];
         this.filename = source["filename"];
+        this.size = source["size"];
         this.data = source["data"];
     }
 }
@@ -107,6 +115,11 @@ export class Message {
     thinking: string;
     stream: boolean;
     model?: string;
+    projectName?: string;
+    skillName?: string;
+    loadDurationMs?: number;
+    promptTokens?: number;
+    outputTokens?: number;
     attachments?: File[];
     tool_calls?: ToolCall[];
     tool_call?: ToolCall;
@@ -124,6 +137,11 @@ export class Message {
         this.thinking = source["thinking"];
         this.stream = source["stream"];
         this.model = source["model"];
+        this.projectName = source["projectName"];
+        this.skillName = source["skillName"];
+        this.loadDurationMs = source["loadDurationMs"];
+        this.promptTokens = source["promptTokens"];
+        this.outputTokens = source["outputTokens"];
         this.attachments = this.convertValues(source["attachments"], File);
         this.tool_calls = this.convertValues(source["tool_calls"], ToolCall);
         this.tool_call = this.convertValues(source["tool_call"], ToolCall);
@@ -324,7 +342,10 @@ export class ModelCapabilitiesResponse {
     }
 }
 export class ChatEvent {
-    eventName: "chat" | "thinking" | "assistant_with_tools" | "tool_call" | "tool" | "tool_result" | "done" | "chat_created";
+    eventName: "chat" | "thinking" | "assistant_with_tools" | "tool_call" | "tool" | "tool_result" | "done" | "chat_created" | "loading";
+    loadDurationMs?: number;
+    promptTokens?: number;
+    outputTokens?: number;
     content?: string;
     thinking?: string;
     thinkingTimeStart?: Date | undefined;
@@ -340,6 +361,9 @@ export class ChatEvent {
     constructor(source: any = {}) {
         if ('string' === typeof source) source = JSON.parse(source);
         this.eventName = source["eventName"];
+        this.loadDurationMs = source["loadDurationMs"];
+        this.promptTokens = source["promptTokens"];
+        this.outputTokens = source["outputTokens"];
         this.content = source["content"];
         this.thinking = source["thinking"];
         this.thinkingTimeStart = source["thinkingTimeStart"] && new Date(source["thinkingTimeStart"]);
@@ -418,6 +442,7 @@ export class Settings {
     OnboardingVersion: number;
     AutoUpdateEnabled: boolean;
     ClaudeDesktopUsed: boolean;
+    CodexDesktopUsed: boolean;
 
     constructor(source: any = {}) {
         if ('string' === typeof source) source = JSON.parse(source);
@@ -439,6 +464,7 @@ export class Settings {
         this.OnboardingVersion = source["OnboardingVersion"];
         this.AutoUpdateEnabled = source["AutoUpdateEnabled"];
         this.ClaudeDesktopUsed = source["ClaudeDesktopUsed"];
+        this.CodexDesktopUsed = source["CodexDesktopUsed"];
     }
 }
 export class SettingsResponse {
@@ -498,11 +524,13 @@ export class User {
     }
 }
 export class Attachment {
+    id?: number;
     filename: string;
     data?: string;
 
     constructor(source: any = {}) {
         if ('string' === typeof source) source = JSON.parse(source);
+        this.id = source["id"];
         this.filename = source["filename"];
         this.data = source["data"];
     }
@@ -514,6 +542,10 @@ export class ChatRequest {
     attachments?: Attachment[];
     web_search?: boolean;
     file_tools?: boolean;
+    projectId?: string;
+    skill?: string;
+    allowEdits?: boolean;
+    shareContext?: boolean;
     forceUpdate?: boolean;
     think?: any;
 
@@ -525,6 +557,10 @@ export class ChatRequest {
         this.attachments = this.convertValues(source["attachments"], Attachment);
         this.web_search = source["web_search"];
         this.file_tools = source["file_tools"];
+        this.projectId = source["projectId"];
+        this.skill = source["skill"];
+        this.allowEdits = source["allowEdits"];
+        this.shareContext = source["shareContext"];
         this.forceUpdate = source["forceUpdate"];
         this.think = source["think"];
     }

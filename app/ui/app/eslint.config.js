@@ -28,5 +28,10 @@ export default tseslint.config(
       ],
     },
   },
+  // tscriptify emits any for Go interface fields and constructor inputs.
+  {
+    files: ["codegen/gotypes.gen.ts"],
+    rules: { "@typescript-eslint/no-explicit-any": "off" },
+  },
   storybook.configs["flat/recommended"],
 );
