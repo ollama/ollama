@@ -6,10 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -203,6 +205,37 @@ func TestComposerVerticalCursorUsesDisplayColumns(t *testing.T) {
 		c.insertInputRunes([]rune(tc.input))
 		if !c.moveInputCursorVertical(-1) || c.inputCursor != tc.want {
 			t.Errorf("up in %q moved to rune %d, want %d", tc.input, c.inputCursor, tc.want)
+		}
+	}
+}
+
+// One character on the screen can be several runes.
+func TestComposerKeysTakeWholeCharacters(t *testing.T) {
+	for _, tc := range []struct{ character, backspace string }{
+		{"👍🏽", ""},
+		{"👨‍👩‍👧", ""},
+		{"🇮🇳", ""},
+		{"❤️", ""},
+		{"e\u0301", "e"}, // Backspace takes an accent or a vowel sign first.
+		{"कि", "क"},
+	} {
+		m := chatModel{ctx: t.Context()}
+		m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a" + tc.character + "b")})
+		var at []int
+		for _, key := range []tea.KeyType{tea.KeyLeft, tea.KeyLeft, tea.KeyRight, tea.KeyLeft, tea.KeyDelete} {
+			m.key(tea.KeyMsg{Type: key})
+			at = append(at, m.composer.inputCursor)
+		}
+		after := 1 + utf8.RuneCountInString(tc.character)
+		if want := []int{after, 1, after, 1, 1}; !slices.Equal(at, want) || string(m.composer.input) != "ab" {
+			t.Errorf("%q: the cursor went to %d, want %d, and delete left %q", tc.character, at, want, string(m.composer.input))
+		}
+
+		m.composer.reset()
+		m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a" + tc.character)})
+		m.key(tea.KeyMsg{Type: tea.KeyBackspace})
+		if got, want := string(m.composer.input), "a"+tc.backspace; got != want {
+			t.Errorf("%q: backspace left %q, want %q", tc.character, got, want)
 		}
 	}
 }
@@ -948,6 +981,10 @@ func TestCursor(t *testing.T) {
 		if got := c.box(newLayout(40, 20)); len(got) != 1 || got[0] != want {
 			t.Errorf("at %d: %q, want %q", at, got, want)
 		}
+	}
+	c = composer{draft: draft{input: []rune("👍🏽!"), inputCursorSet: true}}
+	if got := c.box(newLayout(40, 20)); len(got) != 1 || got[0] != ">>> \x1b[7m👍🏽\x1b[0m!" {
+		t.Errorf("on an emoji: %q", got)
 	}
 }
 

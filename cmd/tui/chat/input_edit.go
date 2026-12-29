@@ -230,6 +230,10 @@ func (m *composer) deleteInputBackward() {
 	start, end, ok := m.placeholderRangeForBackspace(cursor)
 	if !ok {
 		start, end = cursor-1, cursor
+		// An accent or a vowel sign goes by itself, the way it was typed.
+		if last := m.input[start]; !unicode.In(last, unicode.Mn, unicode.Mc) || unicode.Is(unicode.Variation_Selector, last) {
+			start, _ = inputCharacter(m.input, start)
+		}
 	}
 	m.deleteInputRange(start, end)
 }
@@ -253,7 +257,8 @@ func (m *composer) deleteInputForward() {
 	}
 	start, end, ok := m.placeholderRangeForForwardDelete(cursor)
 	if !ok {
-		start, end = cursor, cursor+1
+		start = cursor
+		_, end = inputCharacter(m.input, cursor)
 	}
 	m.deleteInputRange(start, end)
 }
@@ -439,7 +444,12 @@ func (m *composer) moveInputCursorHorizontal(delta int) bool {
 	if delta == 0 {
 		return false
 	}
-	cursor := clamp(m.normalizedInputCursor()+delta, 0, len(m.input))
+	cursor := m.normalizedInputCursor()
+	if delta < 0 {
+		cursor, _ = inputCharacter(m.input, max(0, cursor-1))
+	} else {
+		_, cursor = inputCharacter(m.input, cursor)
+	}
 	if cursor == m.normalizedInputCursor() {
 		return false
 	}
@@ -579,6 +589,21 @@ func inputRows(input []rune, width int) (rows []inputRow) {
 		at = end + 1
 	}
 	return rows
+}
+
+// inputCharacter is where the character at a place starts and ends. It can take several runes,
+// such as an emoji with a skin tone or a letter with an accent.
+func inputCharacter(input []rune, at int) (int, int) {
+	start, lineEnd := inputLineBounds(input, at)
+	for text := string(input[start:lineEnd]); text != ""; {
+		cluster, rest, _, _ := ansi.FirstGraphemeCluster(text, -1)
+		end := start + utf8.RuneCountInString(cluster)
+		if at < end {
+			return start, end
+		}
+		start, text = end, rest
+	}
+	return at, min(at+1, len(input))
 }
 
 func inputLineBounds(input []rune, cursor int) (int, int) {
