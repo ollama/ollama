@@ -20,6 +20,7 @@ import (
 
 	"github.com/ollama/ollama/app/logrotate"
 	"github.com/ollama/ollama/app/store"
+	"github.com/ollama/ollama/envconfig"
 )
 
 const restartDelay = time.Second
@@ -225,6 +226,26 @@ func (s *Server) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// A folder selected in Settings already existed when it was picked. Its
+// volume may mount after login. Don't start a second library elsewhere while
+// waiting. Quitting or changing the location cancels the wait.
+func waitForModels(ctx context.Context, path string) error {
+	for delay := time.Second; ; delay = min(2*delay, 5*time.Second) {
+		info, err := os.Stat(path)
+		if err == nil && info.IsDir() {
+			return nil
+		}
+		if delay == time.Second {
+			slog.Warn("waiting for models folder", "path", path, "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
 func (s *Server) cmd(ctx context.Context) (*exec.Cmd, error) {
 	settings, err := s.store.Settings()
 	if err != nil {
@@ -252,11 +273,13 @@ func (s *Server) cmd(ctx context.Context) (*exec.Cmd, error) {
 		env["OLLAMA_ORIGINS"] = "*"
 	}
 	if settings.Models != "" {
-		if _, err := os.Stat(settings.Models); err == nil {
-			env["OLLAMA_MODELS"] = settings.Models
-		} else {
-			slog.Warn("models path not accessible, using default", "path", settings.Models, "err", err)
+		// The server can create the default folder on first use.
+		if settings.Models != envconfig.Models() {
+			if err := waitForModels(ctx, settings.Models); err != nil {
+				return nil, err
+			}
 		}
+		env["OLLAMA_MODELS"] = settings.Models
 	}
 	if settings.ContextLength > 0 {
 		env["OLLAMA_CONTEXT_LENGTH"] = strconv.Itoa(settings.ContextLength)
