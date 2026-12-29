@@ -451,6 +451,14 @@ func (s *Store) SetChat(chat Chat, from int) error {
 	return s.db.saveChat(chat, from)
 }
 
+// UpdateChatMetadata leaves the original messages and attachments untouched.
+func (s *Store) UpdateChatMetadata(chat Chat) error {
+	if err := s.ensureDB(); err != nil {
+		return err
+	}
+	return s.db.updateChatMetadata(chat)
+}
+
 // SearchChats finds the chats where the person or a model said something, as it
 // was last said in each, in no order.
 func (s *Store) SearchChats(text string) ([]Found, error) {

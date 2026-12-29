@@ -361,7 +361,7 @@ func TestOpenFolder(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "note.txt"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cs := newChats(&Events{}, func(string) {}, nil, nil)
+	cs := newChats(&Events{}, nil, nil, nil)
 	turn := &turn{leave: func() {}}
 	v := &view{info: chat{ID: "a", Folder: ownFolder()}, conversation: conversation{turn: turn}}
 	cs.views["a"] = v

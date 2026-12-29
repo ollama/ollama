@@ -40,7 +40,7 @@ type history struct {
 	chats *chats
 
 	mu      sync.Mutex
-	pending map[string]bool
+	pending map[string]bool // true saves messages too, false just the chat metadata
 	timer   *time.Timer
 	// saving is held while chats are saved. saved are the messages of those in
 	// the middle of a reply as they were last saved.
@@ -55,11 +55,11 @@ func newHistory(st *store.Store) *history {
 	return &history{store: st, pending: make(map[string]bool), saved: make(map[string][]store.Message)}
 }
 
-// changed says a chat's transcript changed. It's saved soon after.
-func (h *history) changed(id string) {
+// A pending transcript save includes any later metadata changes.
+func (h *history) changed(id string, messages bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.pending[id] = true
+	h.pending[id] = h.pending[id] || messages
 	if h.timer == nil {
 		h.timer = time.AfterFunc(saveDelay, func() { h.flush() })
 	}
@@ -79,23 +79,29 @@ func (h *history) flush() bool {
 	h.pending, h.timer = make(map[string]bool), nil
 	h.mu.Unlock()
 	saved := true
-	for id := range ids {
-		c, blocks, ok := h.chats.kept(id)
+	for id, messages := range ids {
+		c, blocks, ok := h.chats.kept(id, messages)
 		if !ok {
 			continue
 		}
 		chat := toChat(c, blocks)
-		err := h.store.SetChat(chat, alike(h.saved[id], chat.Messages))
-		delete(h.saved, id)
+		var err error
+		if messages {
+			err = h.store.SetChat(chat, alike(h.saved[id], chat.Messages))
+			delete(h.saved, id)
+			if err == nil && c.Status == "working" {
+				h.saved[id] = chat.Messages
+			}
+		} else {
+			err = h.store.UpdateChatMetadata(chat)
+		}
 		if err != nil {
 			saved = false
 			slog.Warn("couldn't save a chat", "chat", id, "error", err)
 			// It goes with the next save, or as the app quits.
 			h.mu.Lock()
-			h.pending[id] = true
+			h.pending[id] = h.pending[id] || messages
 			h.mu.Unlock()
-		} else if c.Status == "working" {
-			h.saved[id] = chat.Messages
 		}
 	}
 	return saved
@@ -332,7 +338,7 @@ func toBlocks(messages []store.Message, web pages) []Block {
 					if json.Unmarshal(*raw, &r) == nil && r.State != "" {
 						b.State, b.Output, b.Patch = leftOff(r.State), r.Output, r.Patch
 					} else {
-						b.Output = clip(string(*raw))
+						b.Output = string(*raw)
 					}
 				} else {
 					calls = append(calls, len(blocks))
@@ -354,7 +360,7 @@ func toBlocks(messages []store.Message, web pages) []Block {
 			if m.ToolResult == nil && strings.HasPrefix(output, "Error: ") {
 				b.State = "failed"
 			}
-			b.Output = clip(output)
+			b.Output = output
 			web.name(b)
 		case "error":
 			b := Block{Kind: "error", Text: m.Content}
