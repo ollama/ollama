@@ -3,6 +3,7 @@ package discover
 import (
 	"context"
 	"log/slog"
+	"runtime"
 
 	"github.com/ollama/ollama/ml"
 )
@@ -19,10 +20,6 @@ const (
 )
 
 func filterOldCUDADriver(_ context.Context, devices []ml.DeviceInfo) []ml.DeviceInfo {
-	oldCUDA := func(dev ml.DeviceInfo) bool {
-		return dev.Library == "CUDA" && dev.ComputeMajor > 0 && dev.ComputeMajor < 7
-	}
-
 	hasCUDA := false
 	for _, dev := range devices {
 		if dev.Library == "CUDA" {
@@ -66,7 +63,7 @@ func filterOldCUDADriver(_ context.Context, devices []ml.DeviceInfo) []ml.Device
 				"device", dev.Description, "compute", dev.Compute(), "driver", driver, "required_driver", "550 or newer")
 			continue
 		}
-		if runtimeMayJITLegacyCompute && oldCUDA(dev) {
+		if runtimeMayJITLegacyCompute && jitOnlyCUDA(dev) {
 			slog.Warn("NVIDIA driver too old",
 				"device", dev.Description, "compute", dev.Compute(), "driver", driver, "required_driver", "570 or newer")
 			continue
@@ -74,6 +71,14 @@ func filterOldCUDADriver(_ context.Context, devices []ml.DeviceInfo) []ml.Device
 		filtered = append(filtered, dev)
 	}
 	return filtered
+}
+
+func jitOnlyCUDA(dev ml.DeviceInfo) bool {
+	newest := 5
+	if runtime.GOOS == "windows" {
+		newest = 6
+	}
+	return dev.Library == "CUDA" && dev.ComputeMajor > 0 && dev.ComputeMajor <= newest
 }
 
 func nvidiaDriverMajorFromDevices(devices []ml.DeviceInfo) int {

@@ -4,12 +4,18 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/ollama/ollama/ml"
 )
 
 func TestFilterOldCUDADriver(t *testing.T) {
+	wantLegacy := []string{"GPU-1", "GPU-2"}
+	if runtime.GOOS == "windows" {
+		wantLegacy = []string{"GPU-2"}
+	}
+
 	tests := []struct {
 		name       string
 		runtimeLib string
@@ -46,20 +52,27 @@ func TestFilterOldCUDADriver(t *testing.T) {
 			devices: []ml.DeviceInfo{
 				{
 					DeviceID:          ml.DeviceID{ID: "GPU-0", Library: "CUDA"},
+					Description:       "NVIDIA GTX 980",
+					ComputeMajor:      5,
+					ComputeMinor:      2,
+					NVIDIADriverMajor: 565,
+				},
+				{
+					DeviceID:          ml.DeviceID{ID: "GPU-1", Library: "CUDA"},
 					Description:       "NVIDIA GTX 1080 Ti",
 					ComputeMajor:      6,
 					ComputeMinor:      1,
 					NVIDIADriverMajor: 565,
 				},
 				{
-					DeviceID:          ml.DeviceID{ID: "GPU-1", Library: "CUDA"},
+					DeviceID:          ml.DeviceID{ID: "GPU-2", Library: "CUDA"},
 					Description:       "NVIDIA RTX 6000",
 					ComputeMajor:      7,
 					ComputeMinor:      5,
 					NVIDIADriverMajor: 565,
 				},
 			},
-			wantIDs: []string{"GPU-1"},
+			wantIDs: wantLegacy,
 		},
 		{
 			name:       "driver with full support keeps all CUDA devices",
