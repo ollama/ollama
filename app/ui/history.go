@@ -189,6 +189,23 @@ func sent(m store.Message) (s sending) {
 	return s
 }
 
+// filesOf are the files a kept message came with, without the small copies the page
+// shows.
+func filesOf(m store.Message, s sending) []Attached {
+	var files []Attached
+	for i, f := range m.Attachments {
+		a := Attached{Name: filepath.Base(f.Filename), data: f.Data}
+		if filepath.IsAbs(f.Filename) {
+			a.Path, a.sum = f.Filename, s.Sums[i]
+			if !isImage(f.Data) {
+				a.data, a.text = nil, string(f.Data)
+			}
+		}
+		files = append(files, a)
+	}
+	return files
+}
+
 func raw(v any) *json.RawMessage {
 	data, _ := json.Marshal(v)
 	r := json.RawMessage(data)
@@ -212,10 +229,7 @@ func toChat(c chat, blocks []Block) store.Chat {
 			for _, f := range b.Files {
 				data := f.data
 				if f.Path != "" {
-					data = []byte(f.text)
-				}
-				if len(data) == 0 {
-					data = thumbData(f.Thumb)
+					data = append(thumbData(f.Thumb), f.text...)
 				}
 				m.Attachments = append(m.Attachments, store.File{Filename: cmp.Or(f.Path, f.Name), Data: data})
 				s.Sums = append(s.Sums, f.sum)
@@ -281,18 +295,9 @@ func toBlocks(messages []store.Message, web pages) []Block {
 		case "user":
 			end()
 			s := sent(m)
-			b := Block{Kind: "user", Text: m.Content, told: s.Told, missed: s.Missed}
-			for i, f := range m.Attachments {
-				a := Attached{Name: filepath.Base(f.Filename), Thumb: keptThumb(f.Data)}
-				if filepath.IsAbs(f.Filename) {
-					a.Path, a.sum = f.Filename, s.Sums[i]
-					if a.Thumb == "" {
-						a.text = string(f.Data)
-					}
-				} else {
-					a.data = f.Data
-				}
-				b.Files = append(b.Files, a)
+			b := Block{Kind: "user", Text: m.Content, Files: filesOf(m, s), told: s.Told, missed: s.Missed}
+			for i := range b.Files {
+				b.Files[i].Thumb = keptThumb(b.Files[i].data)
 			}
 			add(b, at)
 		case "assistant":
@@ -487,29 +492,7 @@ func earlier(kept []store.Message) []api.Message {
 			if s.Missed {
 				continue
 			}
-			msg := api.Message{Role: "user"}
-			var files string
-			var paths []string
-			for i, f := range m.Attachments {
-				name, data, hasPath := filepath.Base(f.Filename), f.Data, filepath.IsAbs(f.Filename)
-				if hasPath && s.Told {
-					paths = append(paths, f.Filename)
-				}
-				if d, ok := unchanged(f.Filename, s.Sums[i]); ok && hasPath {
-					data = d
-				}
-				if isImage(data) {
-					msg.Images = append(msg.Images, data)
-				} else if hasPath && len(data) > 0 {
-					files += inline(name, string(data))
-				} else if text, ok := textOf(name, data); ok {
-					files += inline(name, text)
-				} else if !hasPath || !s.Told {
-					files += "\n[The user attached " + name + ", which can't be read.]"
-				}
-			}
-			msg.Content = withText(files, paths, m.Content)
-			messages = append(messages, msg)
+			messages = append(messages, forModel(m.Content, filesOf(m, s), s.Told))
 		case m.Role == "assistant" && len(m.ToolCalls) > 0:
 			for _, call := range m.ToolCalls {
 				messages = append(messages, called(call, fmt.Sprintf("kept_%d", len(messages)))...)

@@ -6,8 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "tsc --noEmit && prettier --check src index.html",
-    "format": "prettier --write src index.html"
+    "test": "tsc --noEmit && prettier --check src test index.html && node --test --test-force-exit test/drafts.test.js",
+    "format": "prettier --write src test index.html"
   },
   "dependencies": {
     "highlight.js": "~11.11.0",

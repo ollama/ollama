@@ -419,11 +419,12 @@ func TestStoppedEarly(t *testing.T) {
 	}
 }
 
-// TestTurnedOff checks what's turned off while a message waits for its model to
-// download doesn't come with its reply.
+// TestTurnedOff checks what's turned off while a message's files are read, or as it
+// waits for its model to download, doesn't come with its reply, and that outside
+// agent mode, the model isn't told where the files are, then or later.
 func TestTurnedOff(t *testing.T) {
 	var here atomic.Bool
-	tools := make(chan int, 1)
+	asked := make(chan api.ChatRequest, 1)
 	pulling, finish := make(chan bool), make(chan bool)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req api.ChatRequest
@@ -446,7 +447,7 @@ func TestTurnedOff(t *testing.T) {
 			fmt.Fprintln(w, `{"done":true}`)
 		case r.URL.Path == "/api/chat":
 			if req.Messages[0].Content != namePrompt {
-				tools <- len(req.Tools)
+				asked <- req
 			}
 			fmt.Fprintln(w, `{"message":{"role":"assistant","content":"Hello."},"done":true,"done_reason":"stop"}`)
 		}
@@ -456,7 +457,11 @@ func TestTurnedOff(t *testing.T) {
 	was := OllamaDotCom
 	OllamaDotCom = ts.URL
 	defer func() { OllamaDotCom = was }()
-	for _, off := range []bool{false, true} {
+	dir := t.TempDir()
+	put(t, filepath.Join(dir, "notes.txt"), "buy milk")
+	put(t, filepath.Join(dir, "data.zip"), "PK\x03\x04")
+	for _, when := range []string{"never", "as it downloads", "as its files are read"} {
+		off, early := when != "never", when == "as its files are read"
 		here.Store(false)
 		s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 		defer s.Close()
@@ -464,17 +469,47 @@ func TestTurnedOff(t *testing.T) {
 		p.WebSearch = true
 		handle[any](t, s, "prefs.set", map[string]any{"prefs": p})
 		c := handle[Summary](t, s, "chat.new", nil)
-		handle[any](t, s, "chat.send", map[string]string{"id": c.ID, "text": "hi"})
+		files := []upload{{Path: filepath.Join(dir, "notes.txt")}, {Path: filepath.Join(dir, "data.zip")}}
+		turnOff := func() {
+			if off {
+				p.Agent, p.WebSearch = false, false
+				handle[any](t, s, "prefs.set", map[string]any{"prefs": p})
+			}
+		}
+		if early {
+			// As if its files took a while to read.
+			was := s.prefs(t.Context())
+			attached, err := s.attach(true, files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			turnOff()
+			if err := s.chats.send(c.ID, message{"hi", attached}, was); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			handle[any](t, s, "chat.send", map[string]any{"id": c.ID, "text": "hi", "files": files})
+		}
 		<-pulling
-		if off {
-			p.Agent, p.WebSearch = false, false
-			handle[any](t, s, "prefs.set", map[string]any{"prefs": p})
+		if !early {
+			turnOff()
 		}
 		finish <- true
-		if n := <-tools; (n == 0) != off {
-			t.Errorf("turned off %v, the model has %d tools", off, n)
+		req := <-asked
+		if n := len(req.Tools); (n == 0) != off {
+			t.Errorf("turned off %s, the model has %d tools", when, n)
 		}
 		waitDone(t, s, c.ID)
+		block := handle[Snapshot](t, s, "chat.open", map[string]string{"id": c.ID}).Blocks[0].ID
+		later, err := s.chats.request(t.Context(), c.ID, block, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, msg := range []api.Message{req.Messages[len(req.Messages)-1], later.Messages[len(later.Messages)-1]} {
+			if !strings.Contains(msg.Content, "buy milk") || strings.Contains(msg.Content, dir) == off || strings.Contains(msg.Content, "data.zip, which can't be read") != off {
+				t.Errorf("turned off %s, the model gets %q", when, msg.Content)
+			}
+		}
 	}
 }
 

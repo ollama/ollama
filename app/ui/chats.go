@@ -214,6 +214,8 @@ type chats struct {
 
 	mu    sync.Mutex
 	views map[string]*view
+	// prefs are as last set.
+	prefs Prefs
 }
 
 // view is one chat.

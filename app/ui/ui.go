@@ -135,6 +135,7 @@ func New(ctx context.Context, client *api.Client, st *store.Store, host Host) (*
 		return err == nil && !disabled
 	}
 	s.chats = newChats(s.Events, s.history.changed, client, web)
+	s.chats.prefs = s.saved()
 	s.chats.ended = s.nameChat
 	s.chats.fetch = s.fetch
 	s.chats.signedOut = s.signedOut.Load
@@ -287,7 +288,10 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 	case "chat.delete":
 		return nil, s.remove(a.ID)
 	case "chat.restore":
-		return nil, s.restore(ctx, a.ID)
+		if err := s.restore(ctx, a.ID); err != nil {
+			return nil, err
+		}
+		return s.chats.takeBack(a.ID, ""), nil
 	case "prefs.set":
 		if err := s.setPrefs(a.Prefs); err != nil {
 			return nil, err
@@ -569,12 +573,11 @@ func (s *Server) send(ctx context.Context, id, text string, files []upload, mode
 	if _, err := s.open(id); err != nil {
 		return err
 	}
-	m, err := s.attach(p.Agent, files)
+	attached, err := s.attach(p.Agent, files)
 	if err != nil {
 		return err
 	}
-	m.text = text
-	return s.chats.send(id, m, p)
+	return s.chats.send(id, message{text, attached}, p)
 }
 
 // folderOf is the folder a chat works in.
@@ -594,9 +597,7 @@ func (s *Server) edit(ctx context.Context, id, block, text string) error {
 	if err != nil {
 		return err
 	}
-	m := withFiles(files)
-	m.text = text
-	return s.chats.edit(ctx, id, block, m, p)
+	return s.chats.edit(ctx, id, block, message{text, files}, p)
 }
 
 // State is what the page needs besides the chats: who the person is, the

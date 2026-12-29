@@ -611,15 +611,17 @@ func TestDelete(t *testing.T) {
 	}
 
 	// All of it is kept, even if some was saved as the model replied, and what the
-	// model hadn't got to still waits.
+	// model hadn't got to is given back.
 	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "keep going"})
 	waitFor(t, s, chat.ID, func(b Block) bool { return b.Text == "On and on" })
 	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "and this"})
 	s.history.flush()
 	handle[any](t, s, "chat.delete", id)
-	handle[any](t, s, "chat.restore", id)
-	if snap := handle[Snapshot](t, s, "chat.open", id); len(snap.Queued) != 1 {
-		t.Errorf("brought back, %d messages wait", len(snap.Queued))
+	if back := handle[[]Queued](t, s, "chat.restore", id); len(back) != 1 || back[0].Text != "and this" {
+		t.Errorf("given back %+v", back)
+	}
+	if snap := handle[Snapshot](t, s, "chat.open", id); len(snap.Queued) != 0 {
+		t.Errorf("brought back, %+v still waits", snap.Queued)
 	}
 	want := "user text end user tool end user text end user text end"
 	for _, when := range []string{"brought back", "after starting again"} {
@@ -863,7 +865,7 @@ func TestQuit(t *testing.T) {
 	// As if it was sent as the app quit, before the call heard.
 	s.chats.mu.Lock()
 	v := s.chats.views[chat.ID]
-	v.queue = append(v.queue, queued{id: "q", m: message{text: "not sent", files: "not sent"}, p: Prefs{Model: "fake"}})
+	v.queue = append(v.queue, queued{id: "q", m: message{"not sent", []Attached{{Name: "a.txt", text: "not sent"}}}, p: Prefs{Model: "fake"}})
 	s.chats.mu.Unlock()
 
 	asked := fake.last()

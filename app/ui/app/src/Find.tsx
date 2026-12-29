@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { focusComposer } from "./Composer";
+import { focusComposer } from "./store";
 import { IconButton } from "./ui";
 
 // Find is find in the page: a glass box at the window's top right that

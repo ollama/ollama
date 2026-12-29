@@ -83,7 +83,8 @@ func TestHistoryKeepsBlocks(t *testing.T) {
 }
 
 // TestHistorySettlesSteps checks that a step that was waiting or running as
-// the app went doesn't come back as if it still were.
+// the app went doesn't come back as if it still were, and that what builds before
+// this one kept of a message that was never sent doesn't at all.
 func TestHistorySettlesSteps(t *testing.T) {
 	st := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
 	defer st.Close()
@@ -92,12 +93,19 @@ func TestHistorySettlesSteps(t *testing.T) {
 		{Kind: "tool", Name: "write", State: "waiting"},
 		{Kind: "tool", Name: "bash", State: "running"},
 	}
-	if err := st.SetChat(toChat(chat{ID: "c1", Created: time.Now()}, blocks), 0); err != nil {
+	kept := toChat(chat{ID: "c1", Created: time.Now()}, blocks)
+	kept.Messages = append(kept.Messages, store.Message{Role: "cut"}, store.Message{
+		Role: "unsent", Content: "not sent", Attachments: []store.File{{Filename: "a.txt", Data: []byte("not sent")}},
+	})
+	if err := st.SetChat(kept, 0); err != nil {
 		t.Fatal(err)
 	}
 	_, back, said, err := newHistory(st).read("c1")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := blockKinds(back); got != "user tool tool end" {
+		t.Errorf("blocks = %s", got)
 	}
 	for _, b := range back {
 		if b.Kind == "tool" && b.State != "skipped" {
@@ -107,6 +115,9 @@ func TestHistorySettlesSteps(t *testing.T) {
 	for _, m := range said {
 		if m.Role == "tool" && m.Content != "skipped" {
 			t.Errorf("the model sees that %s is %q", m.ToolName, m.Content)
+		}
+		if strings.Contains(m.Content, "not sent") {
+			t.Errorf("the model sees %+v", m)
 		}
 	}
 }

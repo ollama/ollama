@@ -106,8 +106,6 @@ type turn struct {
 	// asked says that's all the turn is for.
 	notice string
 	asked  bool
-	// text is what its message says, which may name a skill.
-	text string
 	// tools and skills are those the model has, for the folder the chat works in.
 	// leave ends the run that has them, once the chat moves to another.
 	tools  *agent.Registry
@@ -133,30 +131,10 @@ type waiting struct {
 	scope   string
 }
 
-// message is what the person sent: text, the files it came with as the page shows
-// them, their paths, the images the model sees, and the files' text.
+// message is what the person sent.
 type message struct {
-	text   string
-	shown  []Attached
-	paths  []string
-	images []api.ImageData
-	files  string
-}
-
-// forModel is the message as the model gets it: in agent mode, where its
-// files are too, to work on them.
-func (m message) forModel(agentMode bool) api.Message {
-	var paths []string
-	if agentMode {
-		paths = m.paths
-	}
-	return api.Message{Role: "user", Content: withText(m.files, paths, m.text), Images: m.images}
-}
-
-// withText is what a message's files say and where they are, and then what the
-// person says. Before a long file, a small model forgets it.
-func withText(files string, paths []string, text string) string {
-	return strings.TrimSpace(files + attachedNote(paths) + "\n\n" + text)
+	text  string
+	files []Attached
 }
 
 // queued is a message sent while the chat worked, with the prefs it was
@@ -215,7 +193,7 @@ func (cs *chats) create(p Prefs, incognito bool) (Summary, error) {
 // they want instead.
 func (cs *chats) send(id string, m message, p Prefs) error {
 	m.text = strings.TrimSpace(m.text)
-	if m.text == "" && len(m.shown) == 0 {
+	if m.text == "" && len(m.files) == 0 {
 		return errors.New("the message is empty")
 	}
 	cs.mu.Lock()
@@ -224,6 +202,7 @@ func (cs *chats) send(id string, m message, p Prefs) error {
 	if v == nil {
 		return fmt.Errorf("no chat %q", id)
 	}
+	p = cs.latest(p)
 	if t := v.turn; t != nil {
 		v.next++
 		v.queue = append(v.queue, queued{id: "q" + strconv.Itoa(v.next), m: m, p: p})
@@ -278,23 +257,18 @@ func (v *view) newTurn(p Prefs) (context.Context, *turn) {
 	return ctx, v.turn
 }
 
-// start starts a turn on a message, with the news. The lock is held.
+// start starts a turn on a message. The lock is held.
 func (cs *chats) start(v *view, m message, p Prefs) {
 	history := slices.Clone(v.messages)
 	b := cs.ask(v, m, p, history, v.whited)
 	b.missed = true
-	user := m.forModel(p.Agent)
-	run, t := v.newTurn(p)
-	t.message, t.text = b.ID, m.text
+	ctx, t := v.newTurn(p)
+	t.message = b.ID
 	v.writing, v.note = "", ""
 	// A model may use a call's ID again in a later turn.
 	clear(v.calls)
-	if len(v.news) > 0 {
-		user.Content = strings.TrimSpace(user.Content + "\n\n" + inWords(v.news))
-		v.said[len(v.said)-1].news, v.news = v.news, nil
-	}
 	cs.changed(v)
-	go cs.run(run, v, t, v.info, user, slices.Clone(history))
+	go cs.run(ctx, v, t, v.info, m, slices.Clone(history))
 }
 
 // ask adds one of the person's messages to a chat, and returns its block. before
@@ -307,7 +281,7 @@ func (cs *chats) ask(v *view, m message, p Prefs, before []api.Message, whited b
 		v.naming = v.auto && !v.incognito
 		c.Title = cut(firstLine(m.text), 60)
 		if c.Title == "" {
-			c.Title = cut(attachedTitle(m.shown), 60)
+			c.Title = cut(attachedTitle(m.files), 60)
 		}
 	}
 	if c.First == "" {
@@ -315,7 +289,7 @@ func (cs *chats) ask(v *view, m message, p Prefs, before []api.Message, whited b
 	}
 	c.Archived = false
 	v.approvals.SetMode(mode(p.Mode))
-	b := cs.add(v, Block{Kind: "user", Text: m.text, Files: m.shown, told: p.Agent})
+	b := cs.add(v, Block{Kind: "user", Text: m.text, Files: m.files, told: p.Agent})
 	v.said = append(v.said, &said{block: b.ID, before: before, known: true, whited: whited})
 	c.Status, c.Answer, c.Updated = "working", "", time.Now()
 	cs.changed(v)
@@ -338,7 +312,9 @@ func (cs *chats) take(v *view, t *turn, messages []api.Message) []api.Message {
 			last.news, v.news = append(last.news, v.news...), nil
 		}
 		fits := func(q queued) bool {
-			return skillIn(t.skills, q.m.text) == "" && (t.sees || len(q.m.images) == 0) && q.p.Model == v.info.Model && q.p.Effort == v.info.Effort && q.p.Agent == t.p.Agent && q.p.WebSearch == t.p.WebSearch
+			same := q.p.Model == v.info.Model && q.p.Effort == v.info.Effort && q.p.Agent == t.p.Agent && q.p.WebSearch == t.p.WebSearch
+			sees := t.sees || !slices.ContainsFunc(q.m.files, func(f Attached) bool { return isImage(f.data) })
+			return same && sees && skillIn(t.skills, q.m.text) == ""
 		}
 		asked := false
 		for len(v.queue) > 0 && fits(v.queue[0]) {
@@ -349,7 +325,7 @@ func (cs *chats) take(v *view, t *turn, messages []api.Message) []api.Message {
 				asked = true
 			}
 			cs.ask(v, q.m, q.p, append(slices.Clone(messages), taken...), false)
-			taken = append(taken, q.m.forModel(q.p.Agent))
+			taken = append(taken, forModel(q.m.text, q.m.files, q.p.Agent))
 		}
 		if len(taken) > 0 {
 			t.answer.Reset()
@@ -373,7 +349,7 @@ func (v *view) queuedUp() []Queued {
 	list := []Queued{}
 	for _, q := range v.queue {
 		item := Queued{ID: q.id, Text: q.m.text}
-		for _, f := range q.m.shown {
+		for _, f := range q.m.files {
 			item.Files = append(item.Files, outgoing{Attached: f})
 		}
 		list = append(list, item)
@@ -398,7 +374,7 @@ func (cs *chats) takeBack(id, item string) []Queued {
 			continue
 		}
 		one := Queued{ID: q.id, Text: q.m.text}
-		for _, f := range q.m.shown {
+		for _, f := range q.m.files {
 			o := outgoing{Attached: f}
 			if f.Path == "" {
 				o.Data = base64.StdEncoding.EncodeToString(f.data)
@@ -470,7 +446,7 @@ func (cs *chats) sentFiles(id, block string) ([]Attached, error) {
 // Files stay as they are.
 func (cs *chats) edit(ctx context.Context, id, block string, m message, p Prefs) error {
 	m.text = strings.TrimSpace(m.text)
-	if m.text == "" && len(m.shown) == 0 {
+	if m.text == "" && len(m.files) == 0 {
 		return errors.New("the message is empty")
 	}
 	cs.mu.Lock()
@@ -517,7 +493,7 @@ func (cs *chats) edit(ctx context.Context, id, block string, m message, p Prefs)
 	}
 	v.used = 0
 	cs.replaced(v)
-	cs.start(v, m, p)
+	cs.start(v, m, cs.latest(p))
 	return nil
 }
 
@@ -553,18 +529,22 @@ func (cs *chats) move(v *view, folder string) {
 func (cs *chats) setPrefs(p Prefs) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	change := func(q *Prefs) {
-		q.Mode, q.Agent, q.WebSearch = p.Mode, q.Agent && p.Agent, q.WebSearch && p.WebSearch
-	}
+	cs.prefs = p
 	for _, v := range cs.views {
 		v.approvals.SetMode(mode(p.Mode))
 		for i := range v.queue {
-			change(&v.queue[i].p)
+			v.queue[i].p = cs.latest(v.queue[i].p)
 		}
 		if t := v.turn; t != nil && !t.ready {
-			change(&t.p)
+			t.p = cs.latest(t.p)
 		}
 	}
+}
+
+// latest is a message's prefs without what's been turned off since. The lock is held.
+func (cs *chats) latest(p Prefs) Prefs {
+	p.Mode, p.Agent, p.WebSearch = cs.prefs.Mode, p.Agent && cs.prefs.Agent, p.WebSearch && cs.prefs.WebSearch
+	return p
 }
 
 func mode(policy string) agent.ApprovalMode {
@@ -690,11 +670,10 @@ func (cs *chats) close() {
 }
 
 // run runs a turn to its end, and keeps what the model saw of it.
-func (cs *chats) run(ctx context.Context, v *view, t *turn, c chat, user api.Message, history []api.Message) {
+func (cs *chats) run(ctx context.Context, v *view, t *turn, c chat, m message, history []api.Message) {
 	cs.mu.Lock()
 	whited := v.whited
 	cs.mu.Unlock()
-	user.Images = onWhite(user.Images)
 	for i := range history {
 		if !whited {
 			history[i].Images = onWhite(history[i].Images)
@@ -703,7 +682,7 @@ func (cs *chats) run(ctx context.Context, v *view, t *turn, c chat, user api.Mes
 	var result *agent.RunResult
 	c, err := cs.branchOff(ctx, v, t, c)
 	if err == nil {
-		result, err = cs.agent(ctx, v, t, c, user, history)
+		result, err = cs.agent(ctx, v, t, c, m, history)
 	}
 	refused := err == nil && result != nil && result.Status == agent.RunStatusDenied
 	cs.mu.Lock()
@@ -869,7 +848,7 @@ func awaitOllama(ctx context.Context, client *api.Client) {
 
 // agent runs the agent on a turn's message. When the model moves the chat to another
 // folder, it's set up again, as that folder has instructions and skills of its own.
-func (cs *chats) agent(ctx context.Context, v *view, t *turn, c chat, user api.Message, history []api.Message) (*agent.RunResult, error) {
+func (cs *chats) agent(ctx context.Context, v *view, t *turn, c chat, m message, history []api.Message) (*agent.RunResult, error) {
 	early := time.AfterFunc(nameAfter, func() { cs.nameEarly(v, t) })
 	defer early.Stop()
 	awaitOllama(ctx, cs.client)
@@ -887,10 +866,20 @@ func (cs *chats) agent(ctx context.Context, v *view, t *turn, c chat, user api.M
 	if err != nil {
 		return nil, err
 	}
+	// It's ready, so agent mode is on or off for good.
+	user := forModel(m.text, m.files, t.p.Agent)
 	if len(user.Images) > 0 && !s.SupportsImages {
 		return nil, errUnseen
 	}
-	opts.Messages, opts.NewMessages, opts.SkillName = history, []api.Message{user}, skillIn(s.Skills, t.text)
+	user.Images = onWhite(user.Images)
+	cs.mu.Lock()
+	v.block(t.message).told = t.p.Agent
+	if len(v.news) > 0 {
+		user.Content = strings.TrimSpace(user.Content + "\n\n" + inWords(v.news))
+		v.said[len(v.said)-1].news, v.news = v.news, nil
+	}
+	cs.mu.Unlock()
+	opts.Messages, opts.NewMessages, opts.SkillName = history, []api.Message{user}, skillIn(s.Skills, m.text)
 	for {
 		result, err := cs.work(ctx, v, t, s, opts)
 		cs.mu.Lock()
@@ -1466,15 +1455,6 @@ func review(d *agent.ReviewDecision) *Review {
 		return nil
 	}
 	return &Review{Model: d.Model, Outcome: d.Outcome, Risk: d.Risk, Rationale: d.Rationale}
-}
-
-// attachedNote tells the model where a message's files are, so it can read
-// them as it needs.
-func attachedNote(paths []string) string {
-	if len(paths) == 0 {
-		return ""
-	}
-	return "\n\n<attached_files>\nThe user attached these files:\n" + strings.Join(paths, "\n") + "\n</attached_files>"
 }
 
 // attachedTitle names a message of only files, by their names.

@@ -14,13 +14,16 @@ import { ContextMenu, FolderButton, ModeMenu, ModelMenu } from "./Pickers";
 import { Picture } from "./Picture";
 import { Greeting, Hello, IncognitoNote } from "./Start";
 import {
+  addFiles,
   agentMode,
   changeLast,
   discard,
+  draft,
+  draftOf,
+  focusComposer,
   get,
   send,
   stop,
-  takeDraft,
   toast,
   unqueue,
   update,
@@ -28,16 +31,6 @@ import {
 } from "./store";
 import type { Attached, Outgoing, Queued } from "./types";
 import { FileTile, Icon, isCloud, modelName } from "./ui";
-
-// drafts are what's typed in each chat and not sent, while another's open. They
-// go when the app quits, and an incognito chat's when it does.
-type Draft = { text: string; files: Outgoing[] };
-const drafts = new Map<string, Draft>();
-
-// focusComposer puts the cursor in the message box.
-export function focusComposer() {
-  document.getElementById("composer")?.focus();
-}
 
 // Composer is the message box, a pill that floats over the chat's foot, with
 // + to add photos and files, and Send, or Stop while the chat works. A message
@@ -63,24 +56,9 @@ export function Composer({
   onSend(): void;
 }) {
   const open = useStore((s) => s.open);
-  const draft = useStore((s) => s.draft);
-  const [text, setText] = useState("");
-  const [files, setFiles] = useState<Outgoing[]>([]);
+  const { text, files } = useStore((s) => draftOf(s.open?.chat.id, s));
   const chat = open?.chat.id ?? "";
-  const typing = useRef({ text, files, incognito: false });
-  typing.current = { text, files, incognito: !!open?.chat.incognito };
-  useLayoutEffect(() => {
-    const was = drafts.get(chat);
-    setText(was?.text ?? "");
-    setFiles(was?.files ?? []);
-    const { incognito } = typing.current;
-    return () => {
-      const { text, files } = typing.current;
-      if (!incognito && (text || files.length))
-        drafts.set(chat, { text, files });
-      else drafts.delete(chat);
-    };
-  }, [chat]);
+  const setText = (text: string) => draft(chat, { text });
   const canAdd = useStore((s) => s.app?.host.files);
   const works = useStore(agentMode);
   const incognito = !!open?.chat.incognito;
@@ -92,17 +70,6 @@ export function Composer({
   const typed = text.trim() !== "" || files.length > 0;
   // Stop is Send's button while there's nothing to send.
   const stops = busy && !typed;
-  const add = (more: Outgoing[]) => {
-    setFiles((now) => [...now, ...more].slice(0, maxFiles));
-    box.current?.focus();
-  };
-  const pick = async () => {
-    try {
-      add(await call<Attached[]>("files.pick"));
-    } catch (err) {
-      toast(err);
-    }
-  };
 
   // A file dropped anywhere on the window is added, rather than opened in
   // place of the page. While files are over the window, the chat says
@@ -131,7 +98,7 @@ export function Composer({
       setOver(false);
       if (!files(e)) return;
       e.preventDefault();
-      dropped([...e.dataTransfer!.files]).then(add);
+      addFiles(dropped([...e.dataTransfer!.files]));
     };
     window.addEventListener("dragenter", enter);
     window.addEventListener("dragleave", leave);
@@ -144,28 +111,6 @@ export function Composer({
       window.removeEventListener("drop", drop);
     };
   }, []);
-
-  // A message that didn't go, or that was taken back, comes back to the box,
-  // ahead of what's typed since.
-  useEffect(() => {
-    if (!draft) return;
-    const { text, files = [] } = draft;
-    const before = (now: string) =>
-      [text, now].filter((t) => t.trim()).join("\n\n");
-    if (draft.chat !== chat) {
-      // It's for when that chat is open again.
-      const was = drafts.get(draft.chat) ?? { text: "", files: [] };
-      drafts.set(draft.chat, {
-        text: before(was.text),
-        files: [...files, ...was.files],
-      });
-    } else {
-      setText(before);
-      if (files.length) add(files);
-      box.current?.focus();
-    }
-    takeDraft();
-  }, [draft]);
 
   const { id, folder } = open?.chat ?? {};
   useEffect(() => {
@@ -212,11 +157,9 @@ export function Composer({
     if (!what.trim() && !files.length) return;
     const said = what.trim();
     if (commands.current?.ran(said)) return;
-    const attached = files;
-    setText("");
-    setFiles([]);
+    draft(chat, { text: "", files: [] });
     onSend();
-    send(said, attached);
+    send(said, files);
   };
 
   return (
@@ -278,7 +221,7 @@ export function Composer({
                   key={`${i}:${f.path ?? f.name}`}
                   file={f}
                   onRemove={() => {
-                    setFiles((now) => now.filter((_, j) => j !== i));
+                    draft(chat, { files: files.filter((_, j) => j !== i) });
                     box.current?.focus();
                   }}
                 />
@@ -291,7 +234,7 @@ export function Composer({
                 type="button"
                 title="Add photos and files"
                 aria-label="Add photos and files"
-                onClick={pick}
+                onClick={() => addFiles(call<Attached[]>("files.pick"))}
                 className="grid size-[34px] shrink-0 place-items-center rounded-full text-muted transition-colors hover:bg-glass-hover hover:text-ink"
               >
                 <Icon name="plus" size={17} weight="medium" />
@@ -320,7 +263,7 @@ export function Composer({
                 const files = [...e.clipboardData.files];
                 if (!files.length) return;
                 e.preventDefault();
-                dropped(files).then(add);
+                addFiles(dropped(files));
               }}
               onKeyDown={(e) => {
                 if (commands.current?.key(e)) return;
@@ -386,9 +329,6 @@ function DropView({ high }: { high?: boolean }) {
     </div>
   );
 }
-
-// A message comes with at most maxFiles files, as in Go.
-const maxFiles = 10;
 
 // maxData is how big a file pasted or dropped can be, as in Go.
 const maxData = 20 << 20;

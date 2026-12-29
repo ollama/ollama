@@ -9,12 +9,12 @@ import {
 } from "react";
 import { windows } from "./bridge";
 import { ChatMenu, RenameBox } from "./ChatTitle";
-import { focusComposer } from "./Composer";
 import { named } from "./Keys";
 import { Layer, Panel, Row as Item, Rule } from "./Menu";
 import { ease, useStretch } from "./motion";
 import { openFind } from "./Find";
 import {
+  focusComposer,
   get,
   lastAccount,
   listed,

@@ -20,9 +20,13 @@ import type {
   Summary,
 } from "./types";
 
-// The page's state: what's on screen, and nothing Go doesn't already know.
-// Go's events change it, and it can always be rebuilt from Go, so a reload
-// needs no special case. Components read it with useStore and change it
+// Draft is what's typed in a chat's message box, and the files added to it.
+type Draft = { text: string; files: Outgoing[] };
+const empty: Draft = { text: "", files: [] };
+
+// The page's state: what's on screen, and nothing Go doesn't already know but what
+// hasn't been sent yet. Go's events change it, and it can always be rebuilt from Go,
+// so a reload needs no special case. Components read it with useStore and change it
 // only through the actions below.
 export type State = {
   app: AppState | null;
@@ -68,8 +72,9 @@ export type State = {
   // seen is when each chat last changed while the person was looking at
   // it, so one that finished while they were elsewhere stands out.
   seen: Record<string, string>;
-  // draft is a message to put back in a chat's message box.
-  draft: { chat: string; text: string; files?: Outgoing[] } | null;
+  // drafts are what's in each chat's message box, by its ID. They go when the app
+  // quits, and an incognito chat's when it does.
+  drafts: Record<string, Draft>;
   // editing is the block of the message being changed, if one is.
   editing: string | null;
   // panel is what the panel beside a chat shows, or null while it's away,
@@ -118,7 +123,7 @@ let state: State = {
   toast: "",
   undo: null,
   seen: JSON.parse(seenBefore || "{}"),
-  draft: null,
+  drafts: {},
   editing: null,
   panel: null,
   reply: null,
@@ -534,6 +539,8 @@ export async function openChat(id: string, fromTrail = false) {
     for (const e of since) if (e.seq > snap.seq) apply(e);
     // An incognito chat goes once another's open.
     if (was?.incognito && was.id !== id) {
+      const { [was.id]: _, ...drafts } = state.drafts;
+      set({ drafts });
       call("chat.delete", { id: was.id }).catch(() => {});
     }
   } catch (err) {
@@ -652,15 +659,47 @@ export function discard(id: string, item: string) {
   call("chat.unqueue", { id, item }).catch(toast);
 }
 
-// putBack puts messages that didn't go back in their chat's message box.
-function putBack(
-  chat: string,
-  messages: { text: string; files?: Outgoing[] }[],
-) {
+// draftOf is what's in a chat's message box.
+export const draftOf = (id = "", s: State = state): Draft =>
+  s.drafts[id] ?? empty;
+
+// draft changes what's in a chat's message box.
+export function draft(id: string, to: Partial<Draft>) {
+  set({ drafts: { ...state.drafts, [id]: { ...draftOf(id), ...to } } });
+}
+
+// A message comes with at most maxFiles files, as in Go.
+const maxFiles = 10;
+
+// addFiles adds files to the message of the chat that's open now, whichever is by
+// the time they've been read.
+export async function addFiles(reading: Promise<Outgoing[]>) {
+  const id = state.open?.chat.id;
+  if (!id) return;
+  try {
+    const files = await reading;
+    draft(id, { files: [...draftOf(id).files, ...files].slice(0, maxFiles) });
+    focusComposer(id);
+  } catch (err) {
+    toast(err);
+  }
+}
+
+// putBack puts messages that didn't go back in their chat's message box, ahead of
+// what's typed since.
+function putBack(id: string, messages: { text: string; files?: Outgoing[] }[]) {
   if (!messages?.length) return;
-  const text = messages.map((m) => m.text).filter(Boolean);
-  const files = messages.flatMap((m) => m.files ?? []);
-  set({ draft: { chat, text: text.join("\n\n"), files } });
+  const all = [...messages, draftOf(id)];
+  draft(id, {
+    text: all.flatMap((m) => (m.text.trim() ? m.text : [])).join("\n\n"),
+    files: all.flatMap((m) => m.files ?? []),
+  });
+  focusComposer(id);
+}
+
+// focusComposer puts the cursor in the message box, if this chat is open.
+export function focusComposer(id = state.open?.chat.id) {
+  if (state.open?.chat.id === id) document.getElementById("composer")?.focus();
 }
 
 // startEditing opens a message to change it, or with null, closes it as it
@@ -806,12 +845,13 @@ export async function exportChat(id: string) {
   }
 }
 
-// remove deletes a chat, and offers it back for a moment.
+// remove deletes a chat, and offers it back for a moment. Messages its model hadn't
+// got to come back to the message box.
 export async function remove(id: string) {
   try {
     await call("chat.delete", { id });
     toast("Chat deleted", async () => {
-      await call("chat.restore", { id });
+      putBack(id, await call<Queued[]>("chat.restore", { id }));
       await openChat(id);
     });
   } catch (err) {
@@ -943,10 +983,6 @@ export const gigabytes = (n = 0) => {
   if (n < 1e9) return n ? `${Math.max(1, Math.round(n / 1e6))} MB` : "";
   return `${(n / 1e9).toFixed(n < 1e10 ? 1 : 0)} GB`;
 };
-
-export function takeDraft() {
-  set({ draft: null });
-}
 
 // show shows a page: the chat, one chat, a new one, an incognito one, Settings,
 // Models or Apps.

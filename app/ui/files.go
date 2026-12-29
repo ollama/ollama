@@ -37,30 +37,28 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
-// Attached is a file a message came with, as the page shows it: its name,
-// its path when it has one, and for an image, a small copy of it. History
-// keeps data, a file without a path, or of one with a path, the text the model
-// got, or an image's small copy and its sum, which tells if the one at the path
-// is still the one that was sent.
+// Attached is a file a message came with, as the page shows it: its name, its path
+// when it has one, and for an image, a small copy of it.
 type Attached struct {
 	Name  string `json:"name"`
 	Path  string `json:"path,omitempty"`
 	Thumb string `json:"thumb,omitempty"`
-	data  []byte
-	text  string
-	sum   string
+	// data is what's in it, and text what the model gets of a document. History
+	// keeps data for a file without a path. Of one with a path it keeps the text, or
+	// an image's small copy, which is its data from then on, and its sum, which tells
+	// if the one at the path is still the one that was sent.
+	data []byte
+	text string
+	sum  string
 }
 
-// sent is a file as it was when it was sent. An image that's changed or gone
-// since is as its small copy has it.
+// sent is what's in a file as it was when it was sent. An image from history that's
+// changed or gone since is as its small copy has it.
 func (f Attached) sent() []byte {
-	if f.Path == "" {
-		return f.data
-	}
 	if data, ok := unchanged(f.Path, f.sum); ok {
 		return data
 	}
-	return thumbData(f.Thumb)
+	return f.data
 }
 
 // unchanged reads the image at a path if it's the one that has a sum.
@@ -129,109 +127,121 @@ func (s *Server) pickFiles() ([]Attached, error) {
 // came with, or with no message, one the person chose, by its path. It's "" if
 // it isn't there anymore.
 func (s *Server) picture(id, block string, n int, path string) (string, error) {
-	var f Attached
+	var data []byte
 	if block != "" {
 		files, err := s.chats.sentFiles(id, block)
 		if err != nil || n < 0 || n >= len(files) {
 			return "", err
 		}
-		f = files[n]
-		f.data = f.sent()
+		data = files[n].sent()
 	} else {
 		s.mu.Lock()
 		chosen := s.chosen[path]
 		s.mu.Unlock()
 		if chosen {
-			f.data, _ = readFile(path)
+			data, _ = readFile(path)
 		}
 	}
-	if !isImage(f.data) {
+	if !isImage(data) {
 		return "", nil
 	}
-	return "data:" + http.DetectContentType(f.data) + ";base64," + base64.StdEncoding.EncodeToString(f.data), nil
+	return "data:" + http.DetectContentType(data) + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
-// attach turns what the page sent with a message into what the chat
-// shows and what the model gets: the images it sees, the text of PDFs, Word
-// documents and text files, and in agent mode, where the files are, to work on
-// them.
-func (s *Server) attach(agentMode bool, uploads []upload) (message, error) {
+// attach reads the files the page sent with a message. In agent mode it can come
+// with any file that has a path, to work on, and otherwise with those the model can
+// be shown: images, PDFs, Word documents and text files.
+func (s *Server) attach(agentMode bool, uploads []upload) ([]Attached, error) {
 	if len(uploads) > maxFiles {
-		return message{}, fmt.Errorf("you can add up to %d files", maxFiles)
+		return nil, fmt.Errorf("you can add up to %d files", maxFiles)
 	}
-	var m message
+	var files []Attached
 	for _, u := range uploads {
 		f := Attached{Name: u.Name, Path: u.Path}
-		var data []byte
 		switch {
 		case u.Data != "":
 			b, err := base64.StdEncoding.DecodeString(u.Data)
 			if err != nil {
-				return message{}, fmt.Errorf("%s couldn't be read", cmp.Or(u.Name, "The file"))
+				return nil, fmt.Errorf("%s couldn't be read", cmp.Or(u.Name, "The file"))
 			}
 			if len(b) > maxData {
-				return message{}, fmt.Errorf("%s is too big. Files can be up to %d MB", cmp.Or(u.Name, "The file"), maxData>>20)
+				return nil, fmt.Errorf("%s is too big. Files can be up to %d MB", cmp.Or(u.Name, "The file"), maxData>>20)
 			}
-			data, f.data = b, b
+			f.data = b
 		case u.Path != "":
 			info, err := os.Stat(u.Path)
 			if err != nil || !info.Mode().IsRegular() {
-				return message{}, fmt.Errorf("couldn't find %s", filepath.Base(u.Path))
+				return nil, fmt.Errorf("couldn't find %s", filepath.Base(u.Path))
 			}
 			f.Name = filepath.Base(u.Path)
-			data, _ = readFile(u.Path)
+			f.data, _ = readFile(u.Path)
 		default:
 			continue
 		}
 		if f.Name == "" {
 			f.Name = "Image"
 		}
-		// Other files are only where they are, for agent mode to work on.
-		if !m.add(f, data) {
+		if !f.look() {
 			if u.Path == "" {
-				return message{}, fmt.Errorf("use + to add %s", f.Name)
+				return nil, fmt.Errorf("use + to add %s", f.Name)
 			}
 			if !agentMode {
-				return message{}, fmt.Errorf("%s isn't a photo, PDF, Word or text file", f.Name)
+				return nil, fmt.Errorf("%s isn't a photo, PDF, Word or text file", f.Name)
 			}
 		}
+		files = append(files, f)
 	}
-	return m, nil
+	return files, nil
 }
 
-// add adds a file to a message, with what's in it. It reports false if the
-// model can't be shown it, only told where it is.
-func (m *message) add(f Attached, data []byte) bool {
-	ok := true
-	if isImage(data) {
-		m.images = append(m.images, data)
-		if f.Thumb == "" {
-			f.Thumb = thumbnail(data)
+// look sees what's in a file, and says if the model can be shown it, rather than
+// only told where it is.
+func (f *Attached) look() (ok bool) {
+	if isImage(f.data) {
+		f.Thumb = thumbnail(f.data)
+		if f.Path != "" {
+			f.sum = sum(f.data)
 		}
-		if f.Path != "" && f.sum == "" {
-			f.sum = sum(data)
-		}
-	} else {
-		if f.text == "" {
-			f.text, ok = textOf(f.Name, data)
-		}
-		if ok {
-			m.files += inline(f.Name, f.text)
-		}
+		return true
 	}
+	f.text, ok = textOf(f.Name, f.data)
 	if f.Path != "" {
-		m.paths = append(m.paths, f.Path)
+		f.data = nil
 	}
-	m.shown = append(m.shown, f)
 	return ok
 }
 
-// withFiles is a message with files another came with, as they were then.
-func withFiles(files []Attached) message {
-	var m message
+// forModel is a message as the model gets it: what its files say, and in agent mode,
+// where they are, to work on them, and then what the person says. Before a long
+// file, a small model forgets it.
+func forModel(text string, files []Attached, agentMode bool) api.Message {
+	m := api.Message{Role: "user"}
+	var said strings.Builder
+	var paths []string
 	for _, f := range files {
-		m.add(f, f.sent())
+		where := agentMode && f.Path != ""
+		if where {
+			paths = append(paths, f.Path)
+		}
+		data := f.sent()
+		if isImage(data) {
+			m.Images = append(m.Images, data)
+			continue
+		}
+		its, ok := f.text, f.text != ""
+		if !ok {
+			its, ok = textOf(f.Name, data)
+		}
+		if ok {
+			said.WriteString(inline(f.Name, its))
+		} else if !where {
+			said.WriteString("\n[The user attached " + f.Name + ", which can't be read.]")
+		}
 	}
+	if len(paths) > 0 {
+		said.WriteString("\n\n<attached_files>\nThe user attached these files:\n" + strings.Join(paths, "\n") + "\n</attached_files>")
+	}
+	m.Content = strings.TrimSpace(said.String() + "\n\n" + text)
 	return m
 }
 
@@ -579,9 +589,8 @@ func onWhite(images []api.ImageData) []api.ImageData {
 	return out
 }
 
-// thumbData is the image in a thumbnail's data URL, to keep: none, but
-// not nil, for a file that isn't an image, since the database keeps
-// something.
+// thumbData is the image in a thumbnail's data URL, or none, though not nil, for a
+// file that isn't an image.
 func thumbData(thumb string) []byte {
 	_, enc, _ := strings.Cut(thumb, ";base64,")
 	data, err := base64.StdEncoding.DecodeString(enc)
