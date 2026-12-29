@@ -10,7 +10,7 @@ package dialog
 import "C"
 
 import (
-	"strings"
+	"encoding/json"
 	"unsafe"
 )
 
@@ -44,5 +44,9 @@ func (b *FilesBuilder) browse() ([]string, error) {
 		return nil, ErrCancelled
 	}
 	defer C.free(unsafe.Pointer(paths))
-	return strings.Split(C.GoString(paths), "\n"), nil
+	var files []string
+	if err := json.Unmarshal([]byte(C.GoString(paths)), &files); err != nil {
+		return nil, err
+	}
+	return files, nil
 }

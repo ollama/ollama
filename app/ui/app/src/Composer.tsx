@@ -9,6 +9,12 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { call } from "./bridge";
+import {
+  checkFileCount,
+  droppedFiles,
+  pastedFiles,
+  pasteShortcut,
+} from "./files";
 import { Commands, listSkills, word, type Handle } from "./Commands";
 import { ContextMenu, FolderButton, ModeMenu, ModelMenu } from "./Pickers";
 import { Picture } from "./Picture";
@@ -100,7 +106,7 @@ export function Composer({
       setOver(false);
       if (!files(e)) return;
       e.preventDefault();
-      addFiles(dropped([...e.dataTransfer!.files]));
+      addFiles(droppedFiles(e.dataTransfer!).then(dropped));
     };
     window.addEventListener("dragenter", enter);
     window.addEventListener("dragleave", leave);
@@ -141,7 +147,7 @@ export function Composer({
   useEffect(() => {
     box.current?.focus();
     const type = (e: KeyboardEvent) => {
-      const paste = e.metaKey && !e.ctrlKey && !e.altKey && e.key === "v";
+      const paste = pasteShortcut(e);
       const key =
         !e.metaKey && !e.ctrlKey && e.key.length === 1 && e.key !== " ";
       const t = e.target as HTMLElement;
@@ -263,7 +269,7 @@ export function Composer({
               }}
               onSelect={(e) => setCursor(e.currentTarget.selectionStart)}
               onPaste={(e) => {
-                const files = [...e.clipboardData.files];
+                const files = pastedFiles(e.clipboardData);
                 if (!files.length) return;
                 e.preventDefault();
                 addFiles(dropped(files));
@@ -352,6 +358,7 @@ async function readable(f: File): Promise<boolean> {
 // Others have no path here, so for agent mode to work on them, they're added
 // with +.
 async function dropped(list: File[]): Promise<Outgoing[]> {
+  checkFileCount(list.length);
   const small = list.filter((f) => f.size <= maxData);
   const can = await Promise.all(small.map(readable));
   const files = small.filter((_, i) => can[i]);

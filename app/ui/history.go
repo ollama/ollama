@@ -156,7 +156,16 @@ func (h *history) read(id string) (chat, []Block, []api.Message, error) {
 			info.Updated = m.UpdatedAt
 		}
 	}
-	return info, toBlocks(c.Messages, visited(c)), earlier(c.Messages), nil
+	blocks := toBlocks(c.Messages, visited(c))
+	for _, b := range slices.Backward(blocks) {
+		if b.Kind == "user" {
+			if b.Model == info.Model {
+				info.Effort = b.effort
+			}
+			break
+		}
+	}
+	return info, blocks, earlier(c.Messages), nil
 }
 
 // remove deletes a kept chat, after any save under way. If it's brought back,
@@ -190,6 +199,7 @@ type ending struct {
 // told where the files are, the sum of each image that has a path, and whether
 // it never got the message.
 type sending struct {
+	Effort string   `json:"effort,omitempty"`
 	Told   bool     `json:"told,omitempty"`
 	Sums   []string `json:"sums,omitempty"`
 	Missed bool     `json:"missed,omitempty"`
@@ -239,7 +249,7 @@ func toChat(c chat, blocks []Block) store.Chat {
 		case "user":
 			// A file is kept by its path, with its text or an image's small
 			// copy, or else by its name, with the file itself.
-			s := sending{Told: b.told, Missed: b.missed}
+			s := sending{Effort: b.effort, Told: b.told, Missed: b.missed}
 			for _, f := range b.Files {
 				data := f.data
 				if f.Path != "" {
@@ -248,7 +258,7 @@ func toChat(c chat, blocks []Block) store.Chat {
 				m.Attachments = append(m.Attachments, store.File{Filename: cmp.Or(f.Path, f.Name), Data: data})
 				s.Sums = append(s.Sums, f.sum)
 			}
-			if len(b.Files) > 0 || b.missed {
+			if len(b.Files) > 0 || b.missed || b.effort != "" {
 				m.ToolResult = raw(s)
 			}
 		case "text":
@@ -309,7 +319,7 @@ func toBlocks(messages []store.Message, web pages) []Block {
 		case "user":
 			end()
 			s := sent(m)
-			b := Block{Kind: "user", Text: m.Content, Files: filesOf(m, s), Model: m.Model, told: s.Told, missed: s.Missed}
+			b := Block{Kind: "user", Text: m.Content, Files: filesOf(m, s), Model: m.Model, effort: s.Effort, told: s.Told, missed: s.Missed}
 			for i := range b.Files {
 				b.Files[i].Thumb = keptThumb(b.Files[i].data)
 			}

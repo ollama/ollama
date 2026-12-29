@@ -113,6 +113,17 @@ func TestReadsOldFiles(t *testing.T) {
 	}
 }
 
+func TestPickerRejectsOversizedBatch(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "chat.db"))
+	defer s.Close()
+	s.Host.PickFiles = func(string) ([]string, error) {
+		return make([]string, maxFiles+1), nil
+	}
+	if files, err := s.pickFiles(); err != errTooManyFiles || len(files) != 0 {
+		t.Fatalf("got %v, %v", files, err)
+	}
+}
+
 // TestFiles checks the files a message comes with: chosen ones say what
 // they are; a model that can't see isn't sent images; a model that can sees
 // them, reads the PDFs and text files, and hears where the files are; and
