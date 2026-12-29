@@ -9,6 +9,7 @@ import "C"
 import (
 	"archive/zip"
 	"compress/flate"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -97,6 +98,10 @@ func lockFile(f *os.File) error {
 		return errUpdateBusy
 	}
 	return err
+}
+
+func (u *Updater) startInstall(interactive bool) error {
+	return u.installPending(interactive)
 }
 
 func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
@@ -273,7 +278,7 @@ func lockBundleDir(path string) (*os.File, error) {
 	return os.OpenFile(path, unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_EXLOCK|unix.O_NONBLOCK, 0)
 }
 
-func cleanupInstallFiles() {
+func cleanupInstallFiles(_ context.Context) {
 	cleanupBundleDirs(BundlePath)
 }
 

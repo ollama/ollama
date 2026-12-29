@@ -173,7 +173,7 @@ func (u *Updater) install(interactive bool) error {
 	if done != nil {
 		<-done
 	}
-	return u.installPending(interactive)
+	return u.startInstall(interactive)
 }
 
 func (u *Updater) installPending(interactive bool) error {

@@ -1,0 +1,53 @@
+// Package inno runs an Ollama Inno Setup installer and interprets its result.
+package inno
+
+import (
+	"errors"
+	"fmt"
+	"os/exec"
+	"path/filepath"
+)
+
+func Command(installer, log string, interactive bool) *exec.Cmd {
+	args := []string{
+		"/SP-", "/NOCANCEL", "/NORESTART", "/NORESTARTAPPLICATIONS",
+		"/LOG=" + filepath.Base(log),
+		"/OLLAMAUPDATE=1", // The updater owns relaunch, including on failure.
+	}
+	if interactive {
+		args = append(args, "/SILENT")
+	} else {
+		args = append(args, "/VERYSILENT", "/SUPPRESSMSGBOXES")
+	}
+	cmd := exec.Command(installer, args...)
+	cmd.Dir = filepath.Dir(log)
+	return cmd
+}
+
+// Run waits for completion. See https://jrsoftware.org/ishelp/topic_setupexitcodes.htm.
+func Run(cmd *exec.Cmd) error {
+	err := cmd.Run()
+	if err == nil {
+		return nil
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return fmt.Errorf("run Inno Setup: %w", err)
+	}
+	reason := "unexpected failure"
+	switch exit.ExitCode() {
+	case 1:
+		reason = "initialization failed"
+	case 2, 5:
+		reason = "cancelled"
+	case 3, 7:
+		reason = "preparation failed"
+	case 4:
+		reason = "installation failed"
+	case 6:
+		reason = "terminated"
+	case 8:
+		reason = "restart required before installation"
+	}
+	return fmt.Errorf("Inno Setup %s: %w", reason, err)
+}

@@ -1,12 +1,12 @@
 package updater
 
 import (
+	"context"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -14,8 +14,6 @@ import (
 
 	"golang.org/x/sys/windows"
 )
-
-var runningInstaller string
 
 var (
 	crypt32              = windows.NewLazySystemDLL("crypt32.dll")
@@ -57,7 +55,6 @@ type OSVERSIONINFOEXW struct {
 
 func init() {
 	VerifyDownload = verifyDownload
-	Installer = "Ollama-darwin.zip"
 	localAppData := os.Getenv("LOCALAPPDATA")
 	appDataDir := filepath.Join(localAppData, "Ollama")
 
@@ -67,7 +64,6 @@ func init() {
 
 	UpgradeLogFile = filepath.Join(appDataDir, "upgrade.log")
 	Installer = "OllamaSetup.exe"
-	runningInstaller = filepath.Join(appDataDir, Installer)
 	UpgradeMarkerFile = filepath.Join(appDataDir, "upgraded")
 
 	loadOSVersion()
@@ -105,103 +101,30 @@ func lockFile(f *os.File) error {
 	return err
 }
 
-func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
-	bundle := stage.path()
-	if err := VerifyDownload(bundle); err != nil {
-		stage.discard()
-		slog.Warn("verification failure", "bundle", bundle, "error", err)
-		return fmt.Errorf("staged update verification failed: %w", err)
-	}
-
-	if !interactive && !u.automaticUpdatesEnabled() {
-		return errAutomaticUpdatesDisabled
-	}
-
-	// We move the installer to ensure we don't race with multiple apps starting in quick succession
-	if err := os.Rename(bundle, runningInstaller); err != nil {
-		return fmt.Errorf("unable to rename %s -> %s : %w", bundle, runningInstaller, err)
-	}
-
-	slog.Info("upgrade log file " + UpgradeLogFile)
-
-	// make the upgrade show progress, but non interactive
-	installArgs := []string{
-		"/CLOSEAPPLICATIONS",                    // Quit the tray app if it's still running
-		"/LOG=" + filepath.Base(UpgradeLogFile), // Only relative seems reliable, so set pwd
-		"/FORCECLOSEAPPLICATIONS",               // Force close the tray app - might be needed
-		"/SP",                                   // Skip the "This will install... Do you wish to continue" prompt
-		"/NOCANCEL",                             // Disable the ability to cancel upgrade mid-flight to avoid partially installed upgrades
-		"/SILENT",
-	}
-
-	if !interactive {
-		// Add flags to make it totally silent without GUI
-		installArgs = append(installArgs, "/VERYSILENT", "/SUPPRESSMSGBOXES")
-	}
-
-	slog.Info("starting upgrade", "installer", runningInstaller, "args", installArgs)
-	os.Chdir(filepath.Dir(UpgradeLogFile)) //nolint:errcheck
-	cmd := exec.Command(runningInstaller, installArgs...)
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("unable to start ollama app %w", err)
-	}
-
-	if cmd.Process != nil {
-		err := cmd.Process.Release()
-		if err != nil {
-			slog.Error(fmt.Sprintf("failed to release server process: %s", err))
+// Older updaters moved Setup out of the cache before launching it. The
+// installer can still be running when it starts the new app. Try again on
+// every launch, even after the upgrade marker has been consumed.
+func cleanupInstallFiles(ctx context.Context) {
+	path := filepath.Join(filepath.Dir(UpdateStageDir), Installer)
+	for attempt := 0; ; attempt++ {
+		err := os.Remove(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return
 		}
-	} else {
-		// TODO - some details about why it didn't start, or is this a pedantic error case?
-		return errors.New("installer process did not start")
+		if attempt == 10 || !(errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, os.ErrPermission)) {
+			slog.Warn("remove previous installer", "error", err)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
 	}
-
-	// If the install fails to upgrade the system, and leaves a functional
-	// app, this marker file will cause us to remove the staged upgrade
-	// bundle, which will prevent trying again until we download again.
-	// If this becomes looping a problem, we may need to look for failures
-	// in the upgrade log in DoPostUpgradeCleanup and then not download
-	// the same version again.
-	f, err := os.OpenFile(UpgradeMarkerFile, os.O_RDONLY|os.O_CREATE, 0o666)
-	if err != nil {
-		slog.Warn("unable to create marker file", "file", UpgradeMarkerFile, "error", err)
-	}
-	f.Close()
-
-	// TODO should we linger for a moment and check to make sure it's actually running by checking the pid?
-
-	stage.discard()
-	slog.Info("Installer started in background, exiting")
-
-	os.Exit(0)
-	// Not reached
-	return nil
 }
 
-func cleanupInstallFiles() {}
-
 func DoPostUpgradeCleanup() error {
-	cleanupPartialDownloads()
-	err := os.Remove(UpgradeMarkerFile)
-	if err != nil {
-		slog.Warn("unable to clean up marker file", "marker", UpgradeMarkerFile, "error", err)
-	}
-	err = os.Remove(runningInstaller)
-	if err != nil {
-		slog.Debug("failed to remove running installer on first attempt, backgrounding...", "installer", runningInstaller, "error", err)
-		go func() {
-			for range 10 {
-				time.Sleep(5 * time.Second)
-				if err := os.Remove(runningInstaller); err == nil {
-					slog.Debug("installer cleaned up")
-					return
-				}
-				slog.Debug("failed to remove running installer on background attempt", "installer", runningInstaller, "error", err)
-			}
-		}()
-	}
-	return nil
+	return os.Remove(UpgradeMarkerFile)
 }
 
 func verifyDownload(bundle string) error {

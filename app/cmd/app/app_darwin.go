@@ -87,7 +87,10 @@ func darwinShowPendingUpdate() {
 
 //export darwinStartHiddenTasks
 func darwinStartHiddenTasks() {
-	startHiddenTasks()
+	if startHiddenTasks() {
+		LaunchNewApp()
+		os.Exit(0)
+	}
 }
 
 func init() {
