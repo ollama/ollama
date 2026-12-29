@@ -13,7 +13,7 @@ import (
 
 func TestInstallBundle(t *testing.T) {
 	const binary = "Contents/MacOS/Ollama"
-	for _, test := range []string{"success", "corrupt archive", "invalid signature", "failed exchange", "read-only contents"} {
+	for _, test := range []string{"success", "symlink", "corrupt archive", "invalid signature", "failed exchange", "read-only contents"} {
 		t.Run(test, func(t *testing.T) {
 			dir := t.TempDir()
 			installed := filepath.Join(dir, "Ollama 2.app")
@@ -22,6 +22,13 @@ func TestInstallBundle(t *testing.T) {
 			}
 			if err := os.WriteFile(filepath.Join(installed, binary), []byte("old"), 0o755); err != nil {
 				t.Fatal(err)
+			}
+			entry := installed
+			if test == "symlink" {
+				entry = filepath.Join(t.TempDir(), "Ollama.app")
+				if err := os.Symlink(installed, entry); err != nil {
+					t.Fatal(err)
+				}
 			}
 			archive := filepath.Join(t.TempDir(), "update.zip")
 			if test == "corrupt archive" {
@@ -41,7 +48,7 @@ func TestInstallBundle(t *testing.T) {
 				}
 			}
 			verified := false
-			err := installBundle(archive, installed, false, func(candidate string) error {
+			err := installBundle(archive, entry, false, func(candidate string) error {
 				check(filepath.Join(installed, binary), "old")
 				check(filepath.Join(candidate, "Contents/Resources/link"), "new")
 				verified = true
@@ -65,10 +72,20 @@ func TestInstallBundle(t *testing.T) {
 				}
 				return nil
 			})
-			if (err == nil) != (test == "success") || verified != (test != "corrupt archive") {
+			success := test == "success" || test == "symlink"
+			if (err == nil) != success || verified != (test != "corrupt archive") {
 				t.Fatalf("installBundle error = %v, verified = %v", err, verified)
 			}
-			if test == "success" {
+			discard := test == "corrupt archive" || test == "invalid signature"
+			if errors.Is(err, errInvalidBundle) != discard {
+				t.Fatalf("expected discard=%v for install error %v", discard, err)
+			}
+			if test == "symlink" {
+				if target, err := os.Readlink(entry); err != nil || target != installed {
+					t.Fatalf("installation link changed: %q, %v", target, err)
+				}
+			}
+			if success {
 				check(filepath.Join(installed, binary), "new")
 			} else {
 				check(filepath.Join(installed, binary), "old")
@@ -77,6 +94,16 @@ func TestInstallBundle(t *testing.T) {
 				t.Fatalf("leftover staging files %v, %v", entries, err)
 			}
 		})
+	}
+}
+
+func TestRejectLinkOutsideAppBundle(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "Ollama.app")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveBundlePath(link); err == nil {
+		t.Fatal("accepted a link to a non-app directory")
 	}
 }
 
@@ -91,7 +118,14 @@ func TestAuthorizeOnlyInteractiveSystemReplacement(t *testing.T) {
 
 func TestCleanupBundleDirs(t *testing.T) {
 	parent := t.TempDir()
-	installed := filepath.Join(parent, "Ollama.app")
+	target := filepath.Join(parent, "Ollama.app")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installed := filepath.Join(t.TempDir(), "Ollama.app")
+	if err := os.Symlink(target, installed); err != nil {
+		t.Fatal(err)
+	}
 	makeDir := func(name string) string {
 		t.Helper()
 		path := filepath.Join(parent, name)
