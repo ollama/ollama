@@ -214,9 +214,10 @@ _build_macapp() {
     lipo -create -output dist/Ollama.app/Contents/MacOS/Ollama dist/darwin-app-amd64 dist/darwin-app-arm64
     rm -f dist/darwin-app-amd64 dist/darwin-app-arm64
 
-    # Create a mock Squirrel.framework bundle
+    # Keep the login item and legacy ShipIt paths without bundling a second GUI.
     mkdir -p dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/
-    cp -a dist/Ollama.app/Contents/MacOS/Ollama dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel
+    clang -Os -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 app/cmd/squirrel/main.c \
+        -o dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel
     ln -s ../Squirrel dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt
     cp -a ./app/cmd/squirrel/Info.plist dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/Info.plist
     ln -s A dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/Current
