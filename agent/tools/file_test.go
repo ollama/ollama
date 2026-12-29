@@ -791,6 +791,111 @@ func TestExternalReadApprovalIsBoundToTarget(t *testing.T) {
 	}
 }
 
+func TestRootRejectsDirectorySymlinkSwappedInAfterResolution(t *testing.T) {
+	for _, tc := range []struct {
+		name, subdir string
+		external     bool   // absolute path outside the working directory
+		write        bool   // missing directories may be created
+		exists       string // part of the target that exists before the swap
+		swap         string // directory replaced by a symlink, relative to base
+	}{
+		{"working directory", "", false, false, "notes", "notes"},
+		{"parent", "", true, false, "notes", "notes"},
+		{"ancestor", "nested", true, false, "notes/nested", "notes"},
+		{"planted directory", "nested", true, true, "notes", "notes/nested"},
+		{"missing parent", "nested", true, true, "", "notes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			notes := filepath.Join(base, "notes")
+			other := filepath.Join(base, "other")
+			for _, dir := range []string{filepath.Join(base, filepath.FromSlash(tc.exists)), filepath.Join(other, tc.subdir)} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			workingDir, path := t.TempDir(), filepath.Join(notes, tc.subdir, "file.txt")
+			if !tc.external {
+				workingDir, path = notes, "file.txt"
+			}
+			target, err := resolveToolPath(workingDir, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Replace a directory after resolution, before the handle is opened.
+			swap := filepath.Join(base, filepath.FromSlash(tc.swap))
+			if _, err := os.Lstat(swap); err == nil {
+				if err := os.Rename(swap, swap+"-original"); err != nil {
+					t.Fatal(err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(other, tc.subdir), swap); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			if root, _, err := target.openRoot(tc.write); err == nil {
+				root.Close()
+				t.Fatal("accepted a directory symlink introduced after resolution")
+			}
+		})
+	}
+}
+
+func TestApprovedExternalWriteRejectsDirectorySymlinkPlantedAfterApproval(t *testing.T) {
+	project, base := t.TempDir(), t.TempDir()
+	dir, other := filepath.Join(base, "notes"), filepath.Join(base, "other")
+	for _, d := range []string{dir, other} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "new", "notes.md")
+	write := &Write{}
+	args := map[string]any{"path": path, "content": "new notes"}
+	tc := agent.ToolContext{WorkingDir: project, ApprovedScope: write.ApprovalScopeIn(args, project)}
+	if err := os.Symlink(other, filepath.Join(dir, "new")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := write.Execute(t.Context(), tc, args); err == nil {
+		t.Fatal("write followed a directory symlink planted after approval")
+	}
+	if _, err := os.Stat(filepath.Join(other, "notes.md")); !os.IsNotExist(err) {
+		t.Fatalf("wrote through the symlink: %v", err)
+	}
+}
+
+func TestApprovedExternalFileToolsResolveMissingDirectories(t *testing.T) {
+	project, downloads := t.TempDir(), filepath.Join(t.TempDir(), "Downloads")
+	if err := os.Mkdir(downloads, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(downloads, "new", "notes.md")
+	for _, step := range []struct {
+		tool agent.Tool
+		args map[string]any
+		want string
+	}{
+		{&Write{}, map[string]any{"path": path, "content": "new notes"}, "Wrote 9 bytes to " + path},
+		{&Edit{}, map[string]any{"path": path, "old_text": "new", "new_text": "edited"}, "Updated " + path},
+		{&Read{}, map[string]any{"path": path}, "edited notes"},
+	} {
+		tc := agent.ToolContext{WorkingDir: project, ApprovedScope: step.tool.ApprovalScopeIn(step.args, project)}
+		result, err := step.tool.Execute(t.Context(), tc, step.args)
+		if err != nil {
+			t.Fatalf("%s: %v", step.tool.Name(), err)
+		}
+		if !strings.HasPrefix(result.Content, step.want) {
+			t.Fatalf("%s = %q, want prefix %q", step.tool.Name(), result.Content, step.want)
+		}
+	}
+	// Write created the approved directory, edit changed the file in place,
+	// and read returned the result.
+	if data, err := os.ReadFile(path); err != nil || string(data) != "edited notes" {
+		t.Fatalf("content = %q, %v", data, err)
+	}
+}
+
 func TestReadAllowsAbsolutePathThroughSymlinkedWorkingDir(t *testing.T) {
 	realDir := t.TempDir()
 	path := filepath.Join(realDir, "note.txt")

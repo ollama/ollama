@@ -3,6 +3,7 @@ package tools
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -168,7 +169,7 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if log != nil {
 		return readText(ctx, log, path, log.Size(), args)
 	}
-	root, rel, err := openFileRoot(toolCtx, r.Name(), path)
+	root, rel, err := openFileRoot(toolCtx, r.Name(), path, false)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
@@ -396,7 +397,7 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, err
 	}
 
-	root, rel, err := openFileRoot(toolCtx, e.Name(), path)
+	root, rel, err := openFileRoot(toolCtx, e.Name(), path, false)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
@@ -721,7 +722,9 @@ func (t fileTarget) scope(toolName string) string {
 
 // Recheck the approved action and path at execution, then use the same
 // directory handle for the entire operation, including atomic replacements.
-func openFileRoot(tc agent.ToolContext, toolName, path string) (*os.Root, string, error) {
+// create allows write to add the directories that were missing from an
+// external target when it was approved.
+func openFileRoot(tc agent.ToolContext, toolName, path string, create bool) (*os.Root, string, error) {
 	target, err := resolveToolPath(tc.WorkingDir, path)
 	if err != nil {
 		return nil, "", err
@@ -732,8 +735,96 @@ func openFileRoot(tc agent.ToolContext, toolName, path string) (*os.Root, string
 	if tc.ApprovedScope != "" && tc.ApprovedScope != target.scope(toolName) {
 		return nil, "", fmt.Errorf("file target changed after approval")
 	}
-	root, err := os.OpenRoot(target.root)
-	return root, target.rel, err
+	root, rel, err := target.openRoot(create)
+	if errors.Is(err, errTargetChanged) {
+		return nil, "", fmt.Errorf("%s changed while opening", path)
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("%s: %w", path, err)
+	}
+	return root, rel, nil
+}
+
+var errTargetChanged = errors.New("target changed while opening")
+
+// openRoot returns a handle that is bound to the checked target. The scope
+// comparison above trusted a canonical path, but os.OpenRoot would resolve
+// that name again and follow any symlink swapped into place since. Instead,
+// start at the volume root, which cannot be replaced, and open the canonical
+// path one component at a time through the parent's handle, confirming each
+// directory is the one just listed. A directory renamed after it was opened
+// keeps serving its files through the handle.
+func (t fileTarget) openRoot(create bool) (*os.Root, string, error) {
+	volume := filepath.VolumeName(t.root) + string(filepath.Separator)
+	root, err := os.OpenRoot(volume)
+	if err != nil {
+		return nil, "", err
+	}
+	if root, err = descendDirs(root, strings.TrimPrefix(t.root, volume), false); err != nil {
+		return nil, "", err
+	}
+	if !t.external {
+		return root, t.rel, nil
+	}
+	// External files are rooted at their closest existing parent. Walk the
+	// remaining directories too; write may create them.
+	if root, err = descendDirs(root, filepath.Dir(t.rel), create); err != nil {
+		return nil, "", err
+	}
+	return root, filepath.Base(t.rel), nil
+}
+
+// descendDirs takes ownership of root and returns the last open directory.
+func descendDirs(root *os.Root, path string, create bool) (*os.Root, error) {
+	if path == "" || path == "." {
+		return root, nil
+	}
+	for name := range strings.SplitSeq(path, string(filepath.Separator)) {
+		child, err := openChildDir(root, name, create)
+		root.Close()
+		if err != nil {
+			return nil, err
+		}
+		root = child
+	}
+	return root, nil
+}
+
+func openChildDir(parent *os.Root, name string, create bool) (*os.Root, error) {
+	before, err := parent.Lstat(name)
+	if create && os.IsNotExist(err) {
+		if err := parent.Mkdir(name, 0o755); err != nil {
+			return nil, err
+		}
+		before, err = parent.Lstat(name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// OpenRoot follows a symlink in its final component, so reject the link
+	// here rather than let the handle land in another directory.
+	if before.Mode()&os.ModeSymlink != 0 {
+		return nil, errTargetChanged
+	}
+	if !before.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", name)
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	// A symlink swapped in after Lstat can still lead elsewhere under parent.
+	// Check the opened handle before descending.
+	opened, err := child.Stat(".")
+	if err != nil {
+		child.Close()
+		return nil, err
+	}
+	if !os.SameFile(before, opened) {
+		child.Close()
+		return nil, errTargetChanged
+	}
+	return child, nil
 }
 
 func openRegularFile(root *os.Root, rel, path string) (*os.File, os.FileInfo, error) {

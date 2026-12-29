@@ -44,7 +44,7 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	root, rel, err := openFileRoot(tc, w.Name(), path)
+	root, rel, err := openFileRoot(tc, w.Name(), path, true)
 	if err != nil {
 		return result, err
 	}
