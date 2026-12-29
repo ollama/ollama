@@ -2993,6 +2993,9 @@ func prepareStructuredOutput(parser parsers.Parser, tagParser *thinkingparser.Pa
 	switch string(format) {
 	case "", `null`, `""`:
 	default:
+		if p, ok := parser.(interface{ SetStructuredOutput() }); ok {
+			p.SetStructuredOutput()
+		}
 		if p, ok := parser.(interface {
 			StructuredOutputFrames(string) *model.StructuredOutputFrames
 		}); ok {
