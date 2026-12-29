@@ -147,7 +147,7 @@ func (m *transcript) commitBlock() bool {
 	if line := a.lines[0]; isFence(line.text) && !line.half {
 		above := a.flow.above(mdCode, a.lines)
 		a.gap = a.flow.gap(above)
-		a.code = &codeText{language: markdownCodeFenceLanguage(strings.TrimSpace(line.text))}
+		a.code = newCodeText(line.text)
 		a.next(min(line.end()+1, len(a.text)), flow{any: a.flow.any, ends: above, block: true})
 		return true
 	}
@@ -319,7 +319,7 @@ func (m *transcript) commitCode() bool {
 	a := &m.live.answer
 	code, from, n, to := a.code, len(a.code.lines), 0, 0
 	for ; n < len(a.lines) && !a.lines[n].half && a.code != nil; n++ {
-		if line := a.lines[n]; isFence(line.text) {
+		if line := a.lines[n]; endsCode(line.text, code.fence) {
 			a.code = nil
 		} else if !line.blank() {
 			to = n + 1 // Empty lines wait for what follows them.
@@ -376,12 +376,10 @@ func (m *transcript) commitLines() {
 	var rows []string
 	for _, line := range a.lines[:n] {
 		rows = append(rows, line.text)
-		if !isFence(line.text) {
-			continue
-		}
-		if a.code == nil { // It can be formatted again before the code ends.
-			a.code = &codeText{language: markdownCodeFenceLanguage(strings.TrimSpace(line.text))}
-		} else {
+		switch {
+		case a.code == nil && isFence(line.text): // It can be formatted again before the code ends.
+			a.code = newCodeText(line.text)
+		case a.code != nil && endsCode(line.text, a.code.fence):
 			a.code = nil
 		}
 	}
@@ -496,8 +494,16 @@ func (a *liveAnswer) look(width, limit int) []mdBlock {
 	return a.layOut(r, lines, limit)
 }
 
-// isFence reports whether a line starts or ends a block of code.
+// isFence reports whether a line starts a block of code.
 func isFence(line string) bool { return strings.HasPrefix(strings.TrimSpace(line), "```") }
+
+// endsCode reports whether a line ends the block of code that another line started. Code
+// can have a block of its own in it, so it takes as many marks, and nothing after them.
+func endsCode(line, fence string) bool {
+	line, fence = strings.TrimSpace(line), strings.TrimSpace(fence)
+	marks := len(fence) - len(strings.TrimLeft(fence, "`"))
+	return len(line) >= marks && strings.Trim(line, "`") == ""
+}
 
 // addThinking goes on with a thought, or starts one.
 func (m *transcript) addThinking(text string) {

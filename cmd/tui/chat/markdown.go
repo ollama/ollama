@@ -201,7 +201,7 @@ func (r markdownRenderer) block(lines []mdLine, f flow) mdBlock {
 	all := false // More text could change every row.
 	switch b.kind {
 	case mdCode:
-		for b.lines < len(lines) && !isFence(lines[b.lines].text) {
+		for b.lines < len(lines) && !endsCode(lines[b.lines].text, line.text) {
 			b.lines++
 		}
 		code, language := slices.Clone(lines[1:b.lines]), markdownCodeFenceLanguage(strings.TrimSpace(line.text))
@@ -883,7 +883,7 @@ func (r markdownRenderer) listBlock(lines []mdLine, inside int) ([]rowAt, int) {
 	var inner []mdLine
 	for i, line := range lines { // They can be indented less.
 		inner = append(inner, line.skip(min(indent, indentOf(line.text))))
-		if i > 0 && (kind == mdCode && isFence(line.text) || kind == mdTable && !strings.Contains(line.text, "|")) {
+		if i > 0 && (kind == mdCode && endsCode(line.text, lines[0].text) || kind == mdTable && !strings.Contains(line.text, "|")) {
 			break
 		}
 	}
@@ -1025,7 +1025,7 @@ func (r markdownRenderer) codeRows(source []mdLine, colored string) (rows []rowA
 }
 
 func markdownCodeFenceLanguage(fence string) string {
-	info := strings.TrimSpace(strings.TrimPrefix(fence, "```"))
+	info := strings.TrimSpace(strings.TrimLeft(fence, "`"))
 	if info == "" {
 		return ""
 	}

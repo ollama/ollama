@@ -428,6 +428,29 @@ func TestWordWrapChangesInCode(t *testing.T) {
 	}
 }
 
+// A longer fence is for code that has fences of its own, such as a README.
+func TestCodeWithCodeInIt(t *testing.T) {
+	const start, end = "````md\n# Setup\n\n```sh\nnpm install\n", "```\n\nThen **start** it.\n````\n\n**Done**."
+	for _, tc := range []struct {
+		first            bool // word wrap at the start
+		start, end, want string
+	}{
+		{true, start, end, "    # Setup\n\n    ```sh\n    npm install\n    ```\n\n    Then **start** it.\n\nDone."},
+		{false, start, end, "````md\n# Setup\n\n```sh\nnpm install\n    ```\n\n    Then **start** it.\n\nDone."},
+		{true, "- a\n  ````\n  ```\n  ls\n", "  ```\n  ````\n- b", "• a\n\n      ```\n      ls\n      ```\n\n• b"},
+	} {
+		m := answering(t, 60, 40, tc.first)
+		stream(m, tc.start, 3, func(string) {})
+		m.state.WordWrap = true
+		stream(m, tc.end, 3, func(string) {})
+		m.transcript.flush(m.state)
+		m.transcript.print()
+		if got := strings.TrimSpace(m.transcript.shown()); got != strings.TrimSpace(tc.want) {
+			t.Errorf("wrap first %v:\n%s\n\nwant:\n%s", tc.first, got, tc.want)
+		}
+	}
+}
+
 // Drawing again only copies what's above once.
 func TestLongConversationStaysCheap(t *testing.T) {
 	m := answering(t, 80, 24, true)

@@ -23,6 +23,7 @@ func TestAnswersThatWentWrong(t *testing.T) {
 		"a block of code with nothing in it":   "x\n```\n```\n-",
 		"empty lines at the start of code":     "```\n\n\na\n```\nb",
 		"a fence with a bar in it":             "> |---|\n``````| x |\n-",
+		"code with a block of code in it":      "````md\na\n```sh\nb\n```\n\nc\n````\nd",
 		"a line ends a list":                   "- a\n---\n  - b\n1.",
 		"a carriage return at the end":         "a\r",
 		"half of a Windows line ending":        "a\r\nb\r\n\r\n- c\r\n",
