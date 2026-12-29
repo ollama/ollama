@@ -446,9 +446,10 @@ export const ClaudeDesktopModelsSettings = forwardRef<
   const assignedModels = mappings
     .map((route) => route.model)
     .filter((model): model is string => Boolean(model));
-  const hasInvalidMapping = assignedModels.some((name) => {
+  // Match the backend, which needs only one mapped model to be available.
+  const hasAvailableMapping = assignedModels.some((name) => {
     const model = catalogModels.find((candidate) => candidate.name === name);
-    return !model || !modelIsAvailable(model);
+    return model !== undefined && modelIsAvailable(model);
   });
   const busy = applying || resettingMappings || autoModeApplying;
 
@@ -513,8 +514,10 @@ export const ClaudeDesktopModelsSettings = forwardRef<
       setError("Choose at least one Ollama model for Claude.");
       return;
     }
-    if (hasDraftChanges && hasInvalidMapping) {
-      setError("Choose models available to your account and device.");
+    if (hasDraftChanges && !hasAvailableMapping) {
+      setError(
+        "Choose at least one model available to your account and device.",
+      );
       return;
     }
     if (operationInFlightRef.current) return;
@@ -683,7 +686,7 @@ export const ClaudeDesktopModelsSettings = forwardRef<
                 disabled={
                   busy ||
                   assignedModels.length === 0 ||
-                  (hasDraftChanges && hasInvalidMapping) ||
+                  (hasDraftChanges && !hasAvailableMapping) ||
                   (status.running && !hasDraftChanges)
                 }
                 className="flex-shrink-0"

@@ -394,6 +394,76 @@ describe("ClaudeDesktopModelsSettings interactions", () => {
     }
   });
 
+  it.each([
+    ["allows", "local-model", false],
+    ["blocks", "kimi-k3:cloud", true],
+  ])(
+    "%s applying a draft with other plan-gated routes when one route uses %s",
+    async (_, replacement, disabled) => {
+      const base = testStatus();
+      const gated = base.models.map((model) => ({
+        ...model,
+        availability: "unavailable" as const,
+        reason: "upgrade_required" as const,
+      }));
+      const summary = {
+        ...base,
+        mappings: [
+          { ...fableRoute, model: "glm-5.2:cloud" },
+          {
+            routeId: "claude-opus-5",
+            routeName: "Opus 5",
+            model: "glm-5.2:cloud",
+          },
+        ],
+        models: gated,
+      };
+      vi.mocked(getClaudeDesktopModelsSettings).mockResolvedValue(summary);
+      vi.mocked(getClaudeDesktopAvailableModels).mockResolvedValue([
+        new Model({ model: "local-model" }),
+      ]);
+      const apply = vi.fn().mockResolvedValue({
+        status: summary,
+        mappingsApplied: true,
+      });
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      vi.stubGlobal("window", {
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        applyClaudeDesktopMappings: apply,
+      });
+      let renderer: ReactTestRenderer | undefined;
+      try {
+        await act(async () => {
+          renderer = create(
+            <ClaudeDesktopModelsSettings initialStatus={summary} />,
+          );
+        });
+        await act(async () => pickerButton(renderer!).props.onClick());
+        await act(async () => {
+          renderer!.root
+            .findAllByProps({ role: "option" })
+            .find((option) => textContent(option).includes(replacement))!
+            .props.onClick();
+        });
+        expect(Boolean(actionButton(renderer!).props.disabled)).toBe(disabled);
+        if (!disabled) {
+          await act(async () => actionButton(renderer!).props.onClick());
+          expect(apply).toHaveBeenCalledWith(
+            {
+              "claude-fable-5": replacement,
+              "claude-opus-5": "glm-5.2:cloud",
+            },
+            false,
+          );
+        }
+      } finally {
+        await act(async () => renderer?.unmount());
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it("keeps the picker loading until the latest refresh finishes", async () => {
     let focusHandler: (() => void) | undefined;
     let finishFirst!: (status: ReturnType<typeof testStatus>) => void;
