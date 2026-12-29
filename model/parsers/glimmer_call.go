@@ -130,7 +130,13 @@ func (p *GlimmerParser) finishCall(text string) (bool, error) {
 	}
 	whole, err := p.parseCalls(text, readings...)
 	if err != nil && !p.cutOff {
-		whole, err = p.parseCalls(text[:glimmerMessageEnd(text)], glimmerGuess)
+		end := glimmerMessageEnd(text)
+		whole, err = p.parseCalls(text[:end], glimmerGuess)
+		if err != nil {
+			if _, failed := p.parseCalls(text[:end], glimmerRepair); failed == nil {
+				err = nil
+			}
+		}
 	}
 	if err == nil {
 		return true, nil
@@ -166,6 +172,7 @@ const (
 	glimmerNested   glimmerReading = iota // every call that it quotes ends
 	glimmerMessages                       // a quoted message can end inside a call
 	glimmerGuess                          // some other call doesn't end
+	glimmerRepair                         // a tool without parameters got half of one
 )
 
 // parseCalls reads the calls at the start of s, in the first way that works.
@@ -213,6 +220,9 @@ func (p *GlimmerParser) parseCallsAs(s string, reading glimmerReading) (whole []
 	if len(calls) == 0 || open > 0 {
 		return whole, errors.New("parse Glimmer call: unfinished " + glimmerCallsOpen)
 	}
+	if reading == glimmerRepair && !glimmerCallEnds(rest) {
+		return whole, errors.New("parse Glimmer call: text after half a parameter")
+	}
 
 	p.calls = append(p.calls, calls...)
 	p.callIndex += len(calls)
@@ -232,7 +242,14 @@ func (p *GlimmerParser) parseCall(s string, reading glimmerReading) (call api.To
 	}
 	call.Function.Name = p.toolName(name)
 	call.Function.Arguments = api.NewToolCallFunctionArguments()
-	schema := newGlimmerSchema(p.tools[call.Function.Name])
+	tool, declared := p.tools[call.Function.Name]
+	schema := newGlimmerSchema(tool)
+
+	if reading == glimmerRepair && declared && schema.takesNone() {
+		if after, ok := p.halfParam(rest, call.Function.Name); ok {
+			return call, after, nil
+		}
+	}
 
 	for {
 		rest = strings.TrimLeft(rest, glimmerSpace)
@@ -259,6 +276,25 @@ func (p *GlimmerParser) parseCall(s string, reading glimmerReading) (call api.To
 		call.Function.Arguments.Set(key, schema.value(key, glimmerUnescape(value[:n])))
 		rest = value[n+len(glimmerParamClose):]
 	}
+}
+
+// halfParam reads the end of a call that has only a part of a parameter: a closing
+// tag, or an opening tag with the name of the tool. The model can write that for a
+// tool without parameters. It returns what follows the call.
+func (p *GlimmerParser) halfParam(s, tool string) (rest string, ok bool) {
+	s = strings.TrimLeft(s, glimmerSpace)
+	if after, ok := strings.CutPrefix(s, glimmerParamClose); ok {
+		s = after
+	} else if after, ok := strings.CutPrefix(s, glimmerParamOpen); ok {
+		name, after, _ := glimmerAttribute(after, true)
+		if name == "" || p.toolName(name) != tool {
+			return "", false
+		}
+		s = after
+	} else {
+		return "", false
+	}
+	return strings.CutPrefix(strings.TrimLeft(s, glimmerSpace), glimmerInvokeClose)
 }
 
 // glimmerValueLen returns the length of the value at the start of s, or -1. It
@@ -446,6 +482,28 @@ func (g glimmerSchema) has(key string) (ok bool) {
 		ok = ok || found
 	})
 	return ok
+}
+
+// takesNone reports whether this is the plain schema of a tool without parameters:
+// an object whose properties are given and empty, and no keyword that could ask for one.
+func (g glimmerSchema) takesNone() bool {
+	for key, value := range g {
+		switch key {
+		case "type", "properties", "title", "description", "$schema":
+		case "additionalProperties":
+			if value != false {
+				return false
+			}
+		case "required":
+			if names, ok := value.([]any); !ok || len(names) > 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	properties, ok := g["properties"].(map[string]any)
+	return ok && len(properties) == 0 && g["type"] == "object"
 }
 
 // types returns the JSON types that a parameter can have, if the schema says. If

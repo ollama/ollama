@@ -40,6 +40,11 @@ func glimmerCall(name string, args ...string) string {
 	return " to=" + name + "<|message|>" + glimmerBlock(name, args...)
 }
 
+// glimmerHalf is a call without arguments that has only a part of a parameter.
+func glimmerHalf(name, part string) string {
+	return strings.Replace(glimmerCall(name), "</atem:invoke>", part+"\n</atem:invoke>", 1)
+}
+
 // glimmerJSON is what parseGlimmer returns for a call with strings.
 func glimmerJSON(name string, args ...string) string {
 	a := api.NewToolCallFunctionArguments()
@@ -210,6 +215,71 @@ func TestGlimmerParser(t *testing.T) {
 	}
 }
 
+// The model can write half a parameter in a call to a tool that has none.
+func TestGlimmerParserHalfParameter(t *testing.T) {
+	const closing, opening = "</atem:parameter>", `<atem:parameter name="look">`
+	const end = "\n</atem:invoke>\n</atem:function_calls>"
+	tools := glimmerTools(t, glimmerRead, glimmerEdit, `{"type":"function","function":{"name":"look","parameters":{"type":"object","properties":{}}}}`,
+		`{"type":"function","function":{"name":"aim","parameters":{"type":"object","required":["target"],"properties":{"target":{"type":"string"}}}}}`,
+		`{"type":"function","function":{"name":"turn","parameters":{"type":"object","required":["to"]}}}`,
+		`{"type":"function","function":{"name":"set","parameters":{"type":"object","properties":{},"additionalProperties":{"type":"string"}}}}`,
+		`{"type":"function","function":{"name":"wait","parameters":{"type":"object","properties":{},"additionalProperties":false}}}`,
+		`{"type":"function","function":{"name":"min","parameters":{"type":"object","properties":{},"minProperties":1}}}`,
+		`{"type":"function","function":{"name":"ref","parameters":{"type":"object","properties":{},"$ref":"#/$defs/a","$defs":{"a":{"required":["to"]}}}}}`,
+		`{"type":"function","function":{"name":"rest","parameters":{"type":"object","properties":{},"required":[]}}}`,
+		`{"type":"function","function":{"name":"stop"}}`)
+	readA := glimmerCall("read", "path", "a")
+	quoted := glimmerHalf("look", closing) + glimmerHalf("look", opening)
+	expected := func(name string) string {
+		return `parse Glimmer call to "` + name + `": expected a parameter or </atem:invoke>`
+	}
+	unfinished := func(name string) string {
+		return `parse Glimmer call to "` + name + `": unfinished parameter "look"`
+	}
+
+	for _, tt := range []struct {
+		name, input string
+		want        glimmerResult
+	}{
+		{"closing tag", glimmerHalf("look", closing) + "<|eot|>", glimmerResult{calls: []string{`look {}`}}},
+		{"opening tag", glimmerHalf("look", opening) + "<|eot|>", glimmerResult{calls: []string{`look {}`}}},
+		{"closing tag before another call", glimmerHalf("look", closing) + glimmerNext + readA, glimmerResult{calls: []string{`look {}`, `read {"path":"a"}`}}},
+		{"opening tag before another call", glimmerHalf("look", opening) + glimmerNext + readA, glimmerResult{calls: []string{`look {}`, `read {"path":"a"}`}}},
+		{"no other parameters allowed", glimmerHalf("wait", `<atem:parameter name="wait">`), glimmerResult{calls: []string{`wait {}`}}},
+		{"end of the call as a value", glimmerCall("look", "look", "</atem:invoke>"), glimmerResult{calls: []string{glimmerJSON("look", "look", "</atem:invoke>")}}},
+		{"end of a call in a value", glimmerCall("look", "look", end), glimmerResult{calls: []string{glimmerJSON("look", "look", end)}}},
+		{"repeated namespace", glimmerHalf("look.look", opening), glimmerResult{calls: []string{`look {}`}}},
+		{"repeated namespace in both", glimmerHalf("look.look", `<atem:parameter name="look.look">`), glimmerResult{calls: []string{`look {}`}}},
+		{"in an argument", glimmerCall("edit", "old", quoted, "new", "x"), glimmerResult{calls: []string{glimmerJSON("edit", "old", quoted, "new", "x")}}},
+
+		{"nothing required", glimmerHalf("rest", closing), glimmerResult{calls: []string{`rest {}`}}},
+		{"repeated parameter after the end of a call", glimmerCall("look", "look", end, "look", "a"), glimmerResult{err: `parse Glimmer call to "look": repeated parameter "look"`}},
+		{"text after the call", glimmerHalf("look", closing) + "a", glimmerResult{err: expected("look")}},
+
+		{"closing tag twice", glimmerHalf("look", closing+closing), glimmerResult{err: expected("look")}},
+		{"value", glimmerHalf("look", opening+"a"), glimmerResult{err: unfinished("look")}},
+		{"required parameter, closing tag", glimmerHalf("aim", closing), glimmerResult{err: expected("aim")}},
+		{"required parameter, opening tag", glimmerHalf("aim", opening), glimmerResult{err: unfinished("aim")}},
+		{"required parameter that isn't declared, closing tag", glimmerHalf("turn", closing), glimmerResult{err: expected("turn")}},
+		{"required parameter that isn't declared, opening tag", glimmerHalf("turn", opening), glimmerResult{err: unfinished("turn")}},
+		{"other parameters allowed", glimmerHalf("set", opening), glimmerResult{err: unfinished("set")}},
+		{"some parameter required", glimmerHalf("min", opening), glimmerResult{err: unfinished("min")}},
+		{"schema elsewhere", glimmerHalf("ref", closing), glimmerResult{err: expected("ref")}},
+		{"tool without a schema", glimmerHalf("stop", closing), glimmerResult{err: expected("stop")}},
+		{"another name", glimmerHalf("look", `<atem:parameter name="target">`), glimmerResult{err: `parse Glimmer call to "look": unfinished parameter "target"`}},
+		{"optional parameter", glimmerHalf("read", closing), glimmerResult{err: expected("read")}},
+		{"tool that isn't declared", glimmerHalf("Bash", closing), glimmerResult{err: expected("Bash")}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for i := range tt.input {
+				if got := parseGlimmer(tools, nil, tt.input[:i], tt.input[i:]); !reflect.DeepEqual(got, tt.want) {
+					t.Fatalf("split at %d:\ngot  %+v\nwant %+v", i, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
 func TestGlimmerParserWithoutToolsOrThinking(t *testing.T) {
 	input := " to=self<|message|>Hm." + glimmerNext + glimmerCall("read") + "<|eot|>"
 	if got := parseGlimmer(nil, nil, input); got.thinking != "Hm." || got.content != glimmerBlock("read") || len(got.calls) > 0 {
@@ -307,7 +377,8 @@ func FuzzGlimmerParser(f *testing.F) {
 	f.Add(" to=self<|message|>Hm.<|eom|><|start|>assistant to=user<|message|>`< |eot|>`<|eot|>", 20)
 	f.Add(glimmerCall("read", "path", glimmerBlock("read", "path", "a")+glimmerNext)+glimmerNext+glimmerCall("read"), 100)
 	f.Add("<|message|>```\n"+glimmerBlock("read")+"\n```\n<atem:function_calls></atem:function_calls>", 15)
-	tools := glimmerTools(f, glimmerRead)
+	f.Add(glimmerHalf("look", "</atem:parameter>")+glimmerNext+glimmerHalf("look", `<atem:parameter name="look">`)+glimmerNext+glimmerCall("read", "path", "a"), 90)
+	tools := glimmerTools(f, glimmerRead, `{"type":"function","function":{"name":"look","parameters":{"type":"object","properties":{}}}}`)
 	f.Fuzz(func(t *testing.T, input string, split int) {
 		if split < 0 || split > len(input) {
 			t.Skip()
