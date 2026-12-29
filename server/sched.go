@@ -1507,6 +1507,8 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 		return "adapters changed"
 	case !reflect.DeepEqual(loaded.ProjectorPaths, req.model.ProjectorPaths):
 		return "projectors changed"
+	case loaded.DraftPath != req.model.DraftPath || !reflect.DeepEqual(loaded.DraftShardPaths, req.model.DraftShardPaths):
+		return "draft model changed"
 	case !loaded.IsMLX() && !reflect.DeepEqual(optsExisting, optsNew):
 		return "runner options changed"
 	}
@@ -1895,3 +1897,4 @@ func (s *Scheduler) loadedModels() []loadedModel {
 	}
 	return models
 }
+	
