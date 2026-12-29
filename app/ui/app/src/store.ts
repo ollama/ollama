@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { call, on } from "./bridge";
+import { checkFileCount } from "./files";
 import { hold } from "./motion";
 import type {
   Found,
@@ -764,17 +765,16 @@ export function draft(id: string, to: Partial<Draft>) {
   set({ drafts: { ...state.drafts, [id]: { ...draftOf(id), ...to } } });
 }
 
-// A message comes with at most maxFiles files, as in Go.
-const maxFiles = 10;
-
-// addFiles adds files to the message of the chat that's open now, whichever is by
-// the time they've been read.
+// addFiles keeps a batch with the chat where it was added, even if another
+// chat opens before the files have been read.
 export async function addFiles(reading: Promise<Outgoing[]>) {
   const id = state.open?.chat.id;
   if (!id) return;
   try {
     const files = await reading;
-    draft(id, { files: [...draftOf(id).files, ...files].slice(0, maxFiles) });
+    const all = [...draftOf(id).files, ...files];
+    checkFileCount(all.length);
+    draft(id, { files: all });
     focusComposer(id);
   } catch (err) {
     toast(err);

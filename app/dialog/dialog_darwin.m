@@ -31,8 +31,7 @@ char *chooseFolder(const char *title, bool hidden) {
 }
 
 // chooseFiles shows an open panel for one or more files, on the main
-// thread, and returns their paths a line each, which the caller frees, or
-// NULL.
+// thread. Return a JSON array so that newlines in names survive.
 char *chooseFiles(const char *title) {
     __block char *paths = NULL;
     NSString *t = title != NULL && title[0] != 0 ? [NSString stringWithUTF8String:title] : nil;
@@ -55,7 +54,10 @@ char *chooseFiles(const char *title) {
           }
       }
       if (list.count > 0) {
-          paths = strdup([list componentsJoinedByString:@"\n"].fileSystemRepresentation);
+          NSData *data = [NSJSONSerialization dataWithJSONObject:list options:0 error:nil];
+          if (data != nil) {
+              paths = strndup(data.bytes, data.length);
+          }
       }
     };
     if ([NSThread isMainThread]) {

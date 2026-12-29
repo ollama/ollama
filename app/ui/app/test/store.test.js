@@ -50,6 +50,7 @@ const vite = await createServer({
 });
 after(() => vite.close());
 const page = await vite.ssrLoadModule("/src/store.ts");
+const files = await vite.ssrLoadModule("/src/files.ts");
 
 const photo = { name: "photo.png", data: "AAAA" };
 beforeEach(async () => {
@@ -466,6 +467,52 @@ test("Enter waits for the current search and ignores superseded results", async 
   page.search(null);
   pending.dismissed([{ id: "yellow", text: "dismissed" }]);
   assert.equal(await dismissed, undefined);
+});
+
+test("paste focuses the composer on Windows and Mac and prefers clipboard text", () => {
+  assert.ok(files.pasteShortcut({ ctrlKey: true, key: "v" }));
+  assert.ok(files.pasteShortcut({ metaKey: true, key: "v" }));
+  assert.ok(!files.pasteShortcut({ ctrlKey: true, altKey: true, key: "v" }));
+  const data = { files: [photo], getData: () => "some cells" };
+  assert.deepEqual(files.pastedFiles(data), []);
+  assert.deepEqual(files.pastedFiles({ ...data, getData: () => "" }), [photo]);
+});
+
+test("a drop reads every batch of a folder, skipping subfolders", async () => {
+  const entry = (name) => ({
+    isFile: true,
+    file: (resolve) => resolve({ name }),
+  });
+  const folder = {
+    isDirectory: true,
+    createReader() {
+      const batches = [
+        [entry("one"), { isDirectory: true }],
+        [entry("two")],
+        [],
+      ];
+      return { readEntries: (resolve) => resolve(batches.shift()) };
+    },
+  };
+  const items = [
+    { kind: "file", webkitGetAsEntry: () => folder },
+    { kind: "string" },
+    { kind: "file", getAsFile: () => photo },
+  ];
+  const reading = files.droppedFiles({ items });
+  items[2].getAsFile = () => null;
+  assert.deepEqual(await reading, [{ name: "one" }, { name: "two" }, photo]);
+  assert.deepEqual(await files.droppedFiles({ files: [photo] }), [photo]);
+});
+
+test("too many attachments warns and leaves the draft intact", async () => {
+  const draft = { text: "keep me", files: [photo] };
+  page.draft("a", draft);
+  await page.addFiles(Promise.resolve(Array(10).fill(photo)));
+  assert.match(page.get().toast, /up to 10 files/);
+  assert.deepEqual(page.draftOf("a"), draft);
+  await page.addFiles(Promise.resolve(Array(9).fill(photo)));
+  assert.equal(page.draftOf("a").files.length, 10);
 });
 
 test("files still being read when another chat opens go to the first", async () => {
