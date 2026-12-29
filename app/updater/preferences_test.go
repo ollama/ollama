@@ -102,7 +102,7 @@ func TestAutomaticUpdatePolicy(t *testing.T) {
 			if installed, err := u.InstallAtStartup(tc == "fast"); installed || err != nil || !IsUpdatePending() {
 				t.Fatalf("hidden startup installed = %v, err = %v", installed, err)
 			}
-			if err := u.Install(); err == nil || IsUpdatePending() {
+			if err := u.installPending(true); err == nil || IsUpdatePending() {
 				t.Fatalf("manual installation did not reach verification: %v", err)
 			}
 		})

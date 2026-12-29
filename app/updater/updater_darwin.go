@@ -102,6 +102,10 @@ func lockFile(f *os.File) error {
 	return err
 }
 
+func (u *Updater) startInstall(interactive bool) error {
+	return u.installPending(interactive)
+}
+
 func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 	bundle := stage.path()
 	if err := u.installBundle(bundle, BundlePath, interactive, macupdate.Verify); err != nil {
@@ -157,7 +161,7 @@ func (u *Updater) installBundle(archive, installed string, interactive bool, ver
 	return err
 }
 
-func cleanupInstallFiles() {
+func cleanupInstallFiles(_ context.Context) {
 	macupdate.CleanupBundleDirs(BundlePath)
 }
 

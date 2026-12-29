@@ -282,6 +282,16 @@ func main() {
 	<-done
 }
 
+// Keep the tray responsive while the helper verifies the installer.
+// Only ask the UI thread to quit once the helper is ready to take over.
+func prepareWindowsUpdate(prepare func() bool, requestQuit func()) {
+	go func() {
+		if prepare() {
+			requestQuit()
+		}
+	}()
+}
+
 func runInitialWindowsUI(
 	startHidden bool,
 	urlSchemeRequest string,
@@ -307,19 +317,17 @@ func showPendingUpdate() {
 	}
 }
 
-func startHiddenTasks() {
-	installed, err := appUpdater.InstallAtStartup(fastStartup)
+func startHiddenTasks() bool {
+	started, err := appUpdater.InstallAtStartup(fastStartup)
 	if err != nil {
 		slog.Info("unable to perform upgrade at startup", "error", err)
 	}
-	if !installed {
+	if !started {
 		// Offer manual installation when deferred or authorization is needed.
 		// A rejected download has already been removed.
 		showPendingUpdate()
-		return
 	}
-	LaunchNewApp()
-	os.Exit(0)
+	return started
 }
 
 func signedIn() bool {
