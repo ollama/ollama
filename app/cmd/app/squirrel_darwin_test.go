@@ -11,7 +11,7 @@ func TestSquirrel(t *testing.T) {
 	contents := filepath.Join(t.TempDir(), "Test Bundle.app", "Contents")
 	framework := filepath.Join(contents, "Frameworks", "Squirrel.framework", "Versions", "A")
 	for _, dir := range []string{filepath.Join(contents, "MacOS"), filepath.Join(framework, "Resources")} {
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -24,7 +24,7 @@ func TestSquirrel(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := filepath.Join(contents, "MacOS", "Ollama")
-	if err := os.WriteFile(app, []byte("#!/bin/sh\nprintf '[%s]' \"$@\"\n"), 0755); err != nil {
+	if err := os.WriteFile(app, []byte("#!/bin/sh\nprintf '[%s]' \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := exec.Command(helper, "background").CombinedOutput(); err != nil || string(out) != "[hidden]" {
