@@ -2166,7 +2166,7 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 
 		latest = response
 		sawThinking = sawThinking || response.Message.Thinking != ""
-		sawOutput = sawOutput || response.Message.Content != "" || len(response.Message.ToolCalls) > 0
+		sawOutput = sawOutput || strings.TrimSpace(response.Message.Content) != "" || len(response.Message.ToolCalls) > 0
 
 		role = response.Message.Role
 		if response.Message.Thinking != "" && !opts.HideThinking {
@@ -2272,7 +2272,7 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 		latest = response
 		content := response.Response
 		sawThinking = sawThinking || response.Thinking != ""
-		sawOutput = sawOutput || content != "" || len(response.ToolCalls) > 0
+		sawOutput = sawOutput || strings.TrimSpace(content) != "" || len(response.ToolCalls) > 0
 
 		if response.Response != "" || !opts.HideThinking {
 			p.StopAndClear()

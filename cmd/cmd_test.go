@@ -123,6 +123,7 @@ func TestThinkingLengthLimitWithoutAnswer(t *testing.T) {
 				warn                           bool
 			}{
 				{"thinking only at limit", "unfinished thought", "", "length", true},
+				{"whitespace only at limit", "unfinished thought", "\n \t", "length", true},
 				{"partial answer at limit", "thought", "partial answer", "length", false},
 				{"normal stop", "thought", "", "stop", false},
 				{"no thinking", "", "", "length", false},
@@ -172,7 +173,7 @@ func TestThinkingLengthLimitWithoutAnswer(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if got := strings.TrimSpace(out); got != tc.answer {
+					if got, want := strings.TrimSpace(out), strings.TrimSpace(tc.answer); got != want {
 						t.Errorf("answer = %q, want %q", got, tc.answer)
 					}
 					if got := strings.Contains(diagnostics.String(), "reached the length limit while thinking"); got != tc.warn {
