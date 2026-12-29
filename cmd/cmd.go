@@ -1909,7 +1909,6 @@ type generateContextKey string
 type runOptions struct {
 	Model            string
 	Runner           string
-	ParentModel      string
 	LoadedMessages   []api.Message
 	Prompt           string
 	Messages         []api.Message
@@ -1965,7 +1964,6 @@ func (r runOptions) Copy() runOptions {
 	return runOptions{
 		Model:            r.Model,
 		Runner:           r.Runner,
-		ParentModel:      r.ParentModel,
 		LoadedMessages:   loadedMessages,
 		Prompt:           r.Prompt,
 		Messages:         messages,
@@ -1987,7 +1985,6 @@ func (r runOptions) Copy() runOptions {
 }
 
 func applyShowResponseToRunOptions(opts *runOptions, info *api.ShowResponse) {
-	opts.ParentModel = info.Details.ParentModel
 	opts.LoadedMessages = slices.Clone(info.Messages)
 	opts.ThinkingControls = nil
 	if info.Thinking.Valid() {

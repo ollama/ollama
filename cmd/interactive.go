@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +16,6 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/tui"
 	"github.com/ollama/ollama/envconfig"
-	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/readline"
 	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
@@ -701,24 +699,16 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 	}
 }
 
+// NewCreateRequest returns the request that saves the current session as name.
+// It creates from the running model rather than its parent, so that the server
+// carries over everything the session did not change.
 func NewCreateRequest(name string, opts runOptions) *api.CreateRequest {
-	parentModel := opts.ParentModel
-
-	modelName := model.ParseName(parentModel)
-	if !modelName.IsValid() {
-		parentModel = ""
-	}
-
-	// Preserve explicit cloud intent for sessions started with `:cloud`.
-	// Cloud model metadata can return a source-less parent_model (for example
-	// "qwen3.5"), which would otherwise make `/save` create a local derivative.
-	if modelref.HasExplicitCloudSource(opts.Model) && !modelref.HasExplicitCloudSource(parentModel) {
-		parentModel = ""
-	}
-
 	req := &api.CreateRequest{
 		Model: name,
-		From:  cmp.Or(parentModel, opts.Model),
+		From:  opts.Model,
+		// Never nil: the session holds the complete list, and nil would bring
+		// back messages the user cleared.
+		Messages: append([]api.Message{}, slices.Concat(opts.LoadedMessages, opts.Messages)...),
 	}
 
 	if opts.System != "" {
@@ -727,12 +717,6 @@ func NewCreateRequest(name string, opts runOptions) *api.CreateRequest {
 
 	if len(opts.Options) > 0 {
 		req.Parameters = opts.Options
-	}
-
-	messages := slices.Clone(opts.LoadedMessages)
-	messages = append(messages, opts.Messages...)
-	if len(messages) > 0 {
-		req.Messages = messages
 	}
 
 	return req
