@@ -80,9 +80,14 @@ export function validateFile(
     }
   }
 
-  // File extension validation
+  // File extension validation — any file whose MIME type is text/* is
+  // accepted regardless of its extension, since text extensions cannot be
+  // exhaustively enumerated (#20535).
   if (!fileExtension || !allowedExtensions.includes(fileExtension)) {
-    return { valid: false, error: "File type not supported" };
+    const isText = file.type && file.type.startsWith("text/");
+    if (!isText) {
+      return { valid: false, error: "File type not supported" };
+    }
   }
 
   // File size validation

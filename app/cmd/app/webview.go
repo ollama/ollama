@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -295,19 +294,9 @@ func (w *Webview) Run(path string) unsafe.Pointer {
 					})
 				}
 
-				// Define allowed extensions for native dialog filtering
-				textExts := []string{
-					"pdf", "docx", "txt", "md", "csv", "json", "xml", "html", "htm",
-					"js", "jsx", "ts", "tsx", "py", "java", "cpp", "c", "cc", "cxx", "h", "m", "mm", "cs", "php", "rb",
-					"go", "rs", "swift", "kt", "scala", "sh", "bat", "yaml", "yml", "toml", "ini",
-					"cfg", "conf", "log", "rtf",
-				}
-				imageExts := []string{"png", "jpg", "jpeg", "webp"}
-				allowedExts := append(textExts, imageExts...)
-
-				// Use native multiple file selection with extension filtering
+				// No extension filtering in the native dialog: any file can be
+				// selected and the frontend validates by MIME type (#20535).
 				filenames, err := dialog.File().
-					Filter("Supported Files", allowedExts...).
 					Title("Select Files").
 					LoadMultiple()
 				if err != nil {
@@ -325,20 +314,6 @@ func (w *Webview) Run(path string) unsafe.Pointer {
 				maxFileSize := int64(10 * 1024 * 1024) // 10MB
 
 				for _, filename := range filenames {
-					// Check file extension (double-check after native dialog filtering)
-					ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(filename), "."))
-					validExt := false
-					for _, allowedExt := range allowedExts {
-						if ext == allowedExt {
-							validExt = true
-							break
-						}
-					}
-					if !validExt {
-						slog.Warn("file extension not allowed, skipping", "filename", filepath.Base(filename), "extension", ext)
-						continue
-					}
-
 					// Check file size before reading (pre-filter large files)
 					fileStat, err := os.Stat(filename)
 					if err != nil {

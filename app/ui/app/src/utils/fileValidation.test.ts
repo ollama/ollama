@@ -80,6 +80,15 @@ describe("fileValidation", () => {
       }
     });
 
+    it("should accept any text file regardless of extension", () => {
+      // Text files with uncommon extensions are accepted by MIME type (#20535)
+      for (const name of ["notes.weird", "script.zzz", "data.unknown"]) {
+        const file = createMockFile(name, 1024, "text/plain");
+        const result = validateFile(file, { hasVisionCapability: true });
+        expect(result.valid).toBe(true);
+      }
+    });
+
     it("should reject unsupported file types", () => {
       const file = createMockFile("test.xyz", 1024, "application/xyz");
       const result = validateFile(file, {
