@@ -7,8 +7,63 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
+
+func TestConcurrentFirstOpen(t *testing.T) {
+	s, cleanup := setupTestStore(t)
+	defer cleanup()
+	if err := os.WriteFile(legacyConfigPath, []byte(`{"id":"legacy-device"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// No reader should see the temporary ID generated before migration.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if id, err := s.ID(); err != nil {
+				t.Error(err)
+			} else if id != "legacy-device" {
+				t.Errorf("read device ID %q before migration finished", id)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestRetryFailedCloudMigration(t *testing.T) {
+	s, cleanup := setupTestStore(t)
+	defer cleanup()
+	home := t.TempDir()
+	setTestHome(t, home)
+	t.Setenv("OLLAMA_NO_CLOUD", "")
+
+	db, err := newDatabase(s.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.conn.Exec("UPDATE settings SET airplane_mode = 1")
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Prevent creation of server.json on the first attempt.
+	blocker := filepath.Join(home, ".ollama")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Settings(); err == nil {
+		t.Fatal("expected cloud migration to fail")
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if disabled, err := s.CloudDisabled(); err != nil || !disabled {
+		t.Fatalf("expected airplane mode to migrate on retry, disabled=%v, err=%v", disabled, err)
+	}
+}
 
 func TestConfigMigration(t *testing.T) {
 	tmpDir := t.TempDir()
