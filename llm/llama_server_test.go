@@ -2192,6 +2192,99 @@ func TestLlamaServerBatch(t *testing.T) {
 	}
 }
 
+func TestShouldCacheExperts(t *testing.T) {
+	_, f := writeTestGGUF(t, gguftest.KV{
+		"general.architecture":  "qwen3moe",
+		"qwen3moe.expert_count": uint32(128),
+	}, []*gguftest.Tensor{
+		testGGUFTensor("blk.0.ffn_down_exps.weight", gguf.TensorTypeF16, []uint64{2, 2, 128}),
+		testGGUFTensor("blk.0.ffn_gate_up_exps.weight", gguf.TensorTypeF16, []uint64{2, 4, 128}),
+		testGGUFTensor("blk.0.ffn_down_shexp.weight", gguf.TensorTypeF16, []uint64{128, 128}),
+	})
+	const cache = 2 << 30
+	type settings struct {
+		system ml.SystemInfo
+		gpus   []ml.DeviceInfo
+		opts   api.Options
+	}
+	defaults := func() settings {
+		return settings{
+			system: ml.SystemInfo{FreeMemory: f.FileSize() + cache + (4 << 30)},
+			gpus:   []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, TotalMemory: 1536}},
+			opts:   api.Options{Runner: api.Runner{NumGPU: -1, NumCtx: 16384}},
+		}
+	}
+	enabled := func(s settings) bool {
+		return shouldCacheExperts(s.system, s.gpus, f, s.opts, cache)
+	}
+	if !enabled(defaults()) {
+		t.Fatal("expected caching with room for half the routed weights")
+	}
+	for _, tt := range []struct {
+		name   string
+		change func(*settings)
+	}{
+		{"more VRAM", func(s *settings) { s.gpus[0].TotalMemory++ }},
+		{"unknown capacity", func(s *settings) { s.gpus[0].TotalMemory = 0 }},
+		{"busy", func(s *settings) { s.gpus[0].LoadedMemory = 1 }},
+		{"integrated", func(s *settings) { s.gpus[0].Integrated = true }},
+		{"other backend", func(s *settings) { s.gpus[0].Library = "ROCm" }},
+		{"multiple GPUs", func(s *settings) { s.gpus = append(s.gpus, s.gpus[0]) }},
+		{"no GPU", func(s *settings) { s.gpus = nil }},
+		{"low RAM", func(s *settings) { s.system.FreeMemory-- }},
+		{"CPU only", func(s *settings) { s.opts.NumGPU = 0 }},
+		{"explicit layers", func(s *settings) { s.opts.NumGPU = 3 }},
+		{"long context", func(s *settings) { s.opts.NumCtx = 32768 }},
+		{"load mode", func(s *settings) { s.opts.UseMMap = testBoolPtr(false) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := defaults()
+			tt.change(&s)
+			if enabled(s) {
+				t.Fatal("unexpected expert cache")
+			}
+		})
+	}
+	for _, key := range []string{
+		"LLAMA_ARG_FIT", "LLAMA_ARG_MOE_CACHE_FIT", "LLAMA_ARG_MOE_CACHE_MIB",
+		"LLAMA_ARG_MOE_CACHE_CPU_SHARE", "LLAMA_ARG_LOAD_MODE", "LLAMA_ARG_N_CPU_MOE",
+		"LLAMA_ARG_OVERRIDE_TENSOR",
+	} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "0")
+			if enabled(defaults()) {
+				t.Fatal("ignored explicit setting")
+			}
+		})
+	}
+}
+
+func TestMoECacheFitArgsAndRetry(t *testing.T) {
+	s := &llamaServerRunner{launch: llamaServerLaunchConfig{
+		config:      LlamaServerConfig{FitContext: true, fitMoECache: true},
+		opts:        api.Options{Runner: api.Runner{NumCtx: 4096}},
+		numParallel: 1,
+	}}
+	args := func() string {
+		return strings.Join(appendBatchArgs(appendFitArgs(nil, s.launch), s.launch), " ")
+	}
+	if got := args(); got != "--moe-cache-fit --moe-cache-cpu-share 0.8 --load-mode mmap -c 4096 -ub 1024" {
+		t.Fatalf("automatic context with cached experts: %s", got)
+	}
+	err := errors.New("could not allocate MoE cache")
+	if s.prepareLoadRetry(err) == "" || s.prepareLoadRetry(err) != "" {
+		t.Fatal("expected one retry without the automatic cache")
+	}
+	if got := args(); got != "--fit-ctx 4096 -ub 1024" {
+		t.Fatalf("ordinary fit on retry: %s", got)
+	}
+	s.launch.config.FitContext = false
+	s.launch.numParallel = 2
+	if got := args(); got != "-c 8192 -ub 1024" {
+		t.Fatalf("explicit parallel context: %s", got)
+	}
+}
+
 func TestAppendBatchArgs(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -3610,6 +3703,7 @@ func TestMemoryParsingRetry(t *testing.T) {
 	}
 	_, _ = io.WriteString(r.newLoadWriter(), "load_tensors: offloaded 11/11 layers to GPU\n"+
 		"load_tensors: CUDA0 model buffer size = 800 MiB\n"+
+		"impl: CUDA0 MoE cache size = 256 MiB for 400 MiB of host experts\n"+
 		"common_speculative_init_result: loading draft model 'draft.gguf'\n"+
 		"load_tensors: CUDA0 model buffer size = 100 MiB\n"+
 		"mtmd_backends: using CUDA1 backend\nmtmd_backends: using CUDA1 backend\n"+
@@ -3946,6 +4040,17 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
 		wantTotalMiB  float64
 		wantVRAMMiB   float64
 	}{
+		{
+			name: "all layers on GPU with cached experts in RAM",
+			lines: []string{
+				"load_tensors: offloaded 49/49 layers to GPU\n",
+				"load_tensors: CUDA0 model buffer size = 784 MiB\n",
+				"load_tensors: CPU_Mapped model buffer size = 16907 MiB\n",
+				"impl: CUDA0 MoE cache size = 3433 MiB for 16740 MiB of host experts, 80% of the misses on the CPU\n",
+			},
+			wantTotalMiB: 784 + 16907 + 3433,
+			wantVRAMMiB:  784 + 3433,
+		},
 		{
 			name:          "only the main model overlaps its mmap",
 			fileSizeBytes: 1000 << 20,

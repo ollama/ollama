@@ -126,6 +126,20 @@ if the smallest one doesn't fit. Ollama passes:
 Setting `LLAMA_ARG_FIT_TARGET` for `ollama serve` replaces all of this. With
 `LLAMA_ARG_FIT=off`, nothing measures what fits, so models get the smallest context.
 
+For text generation on one discrete CUDA GPU on Linux, Ollama can keep routed
+experts in RAM and cache frequently used ones on the GPU (`--moe-cache-fit`).
+Ollama tries this for a single request slot up to 16K tokens when the routed
+weights alone are at least twice the GPU's capacity and RAM can hold the
+mapped model, past prompts and another 4 GiB. Longer contexts leave less room
+for the cache. With more weights already on the GPU, moving experts over PCIe
+can slow generation. Explicit placement and load settings take precedence.
+
+llama-server sizes the expert cache before it fits the context. In this case
+the weights alone already force the minimum context, so Ollama passes that
+minimum as `-c` unless the user selected a length. It keeps the file mapped
+for fast reloads and computes 80% of cache misses on the CPU. If startup fails,
+Ollama retries once with the usual layer placement.
+
 llama-server counts draft models and the image or audio projector itself. It adds
 the projector to the target of the device with the same position in the list of all
 devices, so the GPUs have to come before the CPU in that list. That's why Ollama
