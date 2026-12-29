@@ -617,6 +617,10 @@
     overflow: hidden;
     overscroll-behavior: none;
   }
+  /* The Mac's own sidebar shows here (window_darwin.m). */
+  [data-glass] body {
+    background: none;
+  }
   textarea,
   input,
   select {

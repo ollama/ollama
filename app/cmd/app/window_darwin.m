@@ -152,6 +152,8 @@ static UNUserNotificationCenter *noticeCenter(void) {
                                   WKScriptMessageHandlerWithReply, WKURLSchemeHandler>
 @property(retain) NSWindow *window;
 @property(retain) PageView *page;
+// side is the system's sidebar, behind the page's.
+@property(retain) NSSplitViewController *side;
 // dev is Vite's dev server, when the page comes from there.
 @property(retain) NSURL *dev;
 @property(assign) BOOL loaded;
@@ -222,6 +224,25 @@ static NSAppearance *pageAppearance;
     // setting is new in macOS 15, so it's set by name.
     if ([config respondsToSelector:NSSelectorFromString(@"setWritingToolsBehavior:")]) {
         [config setValue:@(-1) forKey:@"writingToolsBehavior"];
+    }
+
+    // On macOS 27 the page's sidebar shows the system's own, whose glass
+    // catches the light around the window. It's as wide as the page's gets
+    // (400, at 110%), and the chat covers the rest.
+    if (@available(macOS 27.0, *)) {
+        NSViewController *empty = [[[NSViewController alloc] init] autorelease];
+        empty.view = [[[NSView alloc] init] autorelease];
+        self.side = [[[NSSplitViewController alloc] init] autorelease];
+        [self.side addSplitViewItem:[NSSplitViewItem sidebarWithViewController:empty]];
+        self.side.splitView.accessibilityElement = NO;
+        self.side.view.frame = NSMakeRect(0, 0, 440, NSHeight(window.contentView.bounds));
+        self.side.view.autoresizingMask = NSViewHeightSizable;
+        [window.contentView addSubview:self.side.view];
+        [config.userContentController
+            addUserScript:[[[WKUserScript alloc]
+                              initWithSource:@"document.documentElement.dataset.glass = ''"
+                               injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                            forMainFrameOnly:YES] autorelease]];
     }
 
     PageView *page = [[[PageView alloc] initWithFrame:window.contentView.bounds
