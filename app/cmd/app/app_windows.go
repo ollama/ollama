@@ -96,9 +96,14 @@ func quit() {
 	terminateUI()
 }
 
+func (app *appCallbacks) EndSession() {
+	// Windows can end the process as soon as WM_ENDSESSION returns.
+	closeChats()
+}
+
 func (app *appCallbacks) DoUpdate() {
 	// Replies under way are stopped and kept, before the server goes.
-	page.Close()
+	closeChats()
 
 	// Safeguard in case we have requests in flight that need to drain...
 	slog.Info("Waiting for server to shutdown")

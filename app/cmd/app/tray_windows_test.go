@@ -14,12 +14,27 @@ import (
 type fakeApp struct {
 	paths, urls []string
 	updates     int
+	endSessions int
 }
 
 func (a *fakeApp) UIRun(path string)          { a.paths = append(a.paths, path) }
 func (a *fakeApp) Quit()                      {}
+func (a *fakeApp) EndSession()                { a.endSessions++ }
 func (a *fakeApp) DoUpdate()                  { a.updates++ }
 func (a *fakeApp) HandleURLScheme(url string) { a.urls = append(a.urls, url) }
+
+func TestEndSession(t *testing.T) {
+	app := &fakeApp{}
+	tray := &trayIcon{app: app}
+	tray.wndProc(0, wmEndSession, 0, 0)
+	if app.endSessions != 0 {
+		t.Fatal("canceled logout closed chats")
+	}
+	tray.wndProc(0, wmEndSession, 1, 0)
+	if app.endSessions != 1 {
+		t.Fatal("confirmed logout returned without closing chats")
+	}
+}
 
 func TestMenuItems(t *testing.T) {
 	titles := func(items []menuItem) []string {

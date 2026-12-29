@@ -63,6 +63,8 @@ type trayApp interface {
 	// UIRun opens the app's window at a path, such as / or /settings.
 	UIRun(path string)
 	Quit()
+	// EndSession saves pending chats before Windows can end the process.
+	EndSession()
 	// DoUpdate restarts the app to install the update.
 	DoUpdate()
 	// HandleURLScheme opens an ollama:// URL another instance was given.
@@ -238,6 +240,7 @@ func (t *trayIcon) wndProc(hwnd windows.HWND, message uint32, wparam, lparam uin
 		return 0
 	case wmEndSession:
 		if wparam != 0 {
+			t.app.EndSession()
 			t.remove()
 		}
 		return 0
