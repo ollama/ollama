@@ -285,6 +285,24 @@ func TestLaunchCmdClaudeDesktop(t *testing.T) {
 	}
 }
 
+func TestClaudeDesktopDoesNotClaimOllamaPort(t *testing.T) {
+	for _, host := range []string{"127.0.0.1:11435", "0.0.0.0:11435", "localhost:11435", "127.0.0.1:011435"} {
+		t.Run(host, func(t *testing.T) {
+			setTestHome(t, t.TempDir())
+			withClaudeDesktopPlatform(t, "darwin")
+			t.Setenv("OLLAMA_HOST", host)
+			c := &ClaudeDesktop{models: []claudeDesktopModel{{Name: "claude-opus-5", Label: "qwen4"}}}
+			if err := c.ConfigureAutodiscovery(); err != nil {
+				t.Fatal(err)
+			}
+			claudeDesktopIsRunning = func(context.Context) (bool, error) { return true, nil }
+			if c.UsesOllamaGateway() {
+				t.Errorf("starting the old gateway on %s would conflict with OLLAMA_HOST=%s", ClaudeDesktopAppAddr, host)
+			}
+		})
+	}
+}
+
 // People who connected Claude Desktop with an earlier version of the app keep their
 // models when it moves to the server.
 func TestClaudeDesktopMoveToServer(t *testing.T) {

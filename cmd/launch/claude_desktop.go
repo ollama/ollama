@@ -133,12 +133,19 @@ func (c *ClaudeDesktop) AutodiscoveryConfigured() bool { return false }
 // earlier versions of the Ollama app ran. One that's open may still be after its settings
 // have moved to the server, as it reads them when it opens.
 func (c *ClaudeDesktop) UsesOllamaGateway() bool {
+	server := envconfig.ConnectableHost()
+	// Leave the port for Ollama. Otherwise the gateway can start first
+	// and forward requests back to itself.
+	_, port, _ := net.SplitHostPort(ClaudeDesktopAppAddr)
+	if strings.TrimLeft(server.Port(), "0") == port {
+		return false
+	}
 	targets, err := claudeDesktopTargetPaths()
 	if err != nil {
 		return false
 	}
 	return claudeDesktopTargetsUse(targets, ClaudeDesktopAppAddr) ||
-		claudeDesktopTargetsUse(targets, envconfig.ConnectableHost().Host) && c.Running()
+		claudeDesktopTargetsUse(targets, server.Host) && c.Running()
 }
 
 // MoveToServer points Claude Desktop at Ollama's server instead of that gateway, with the
