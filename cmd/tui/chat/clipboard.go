@@ -40,7 +40,7 @@ func writeSystemClipboard(ctx context.Context, text string) error {
 	case "darwin":
 		return runClipboardCommand(ctx, text, "pbcopy")
 	case "windows":
-		return runClipboardCommand(ctx, text, "clip")
+		return writeWindowsClipboard(ctx, text)
 	default:
 		for _, candidate := range []struct {
 			name string
