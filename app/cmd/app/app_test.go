@@ -6,6 +6,12 @@ import (
 	"testing"
 )
 
+func TestDesktopStoreRequiresStartup(t *testing.T) {
+	if appStore != nil {
+		t.Fatal("desktop tests must explicitly supply a temporary store")
+	}
+}
+
 func TestDispatchURLSchemeRequest(t *testing.T) {
 	tests := []struct {
 		name        string

@@ -140,6 +140,10 @@ func (u *Updater) checkForUpdate(ctx context.Context) (bool, UpdateResponse) {
 }
 
 func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateResponse) error {
+	return u.download(ctx, updateResp, false)
+}
+
+func (u *Updater) download(ctx context.Context, updateResp UpdateResponse, automatic bool) error {
 	// Limit inactivity, not the total time needed to transfer a large update.
 	downloadCtx, cancel := context.WithCancel(ctx)
 	u.cancelDownloadLock.Lock()
@@ -172,6 +176,12 @@ func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateRespo
 	}
 	defer lock.Close()
 
+	// Register cancellation before reading settings, so a concurrent toggle
+	// either cancels this context or is observed here.
+	if automatic && !u.automaticUpdatesEnabled() {
+		return errAutomaticUpdatesDisabled
+	}
+
 	// In case of slow downloads, continue the update check in the background.
 	// Drain the goroutine before returning: it reads package-level knobs
 	// (e.g. UpdateCheckInterval), which callers may mutate once we return.
@@ -196,7 +206,7 @@ func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateRespo
 		if err := downloadCtx.Err(); err != nil {
 			return err
 		}
-		err := u.downloadAttempt(downloadCtx, updateResp)
+		err := u.downloadAttempt(downloadCtx, updateResp, automatic)
 		if downloadCtx.Err() != nil {
 			return downloadCtx.Err()
 		}
@@ -293,7 +303,7 @@ func (r progressReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (u *Updater) downloadAttempt(ctx context.Context, release UpdateResponse) error {
+func (u *Updater) downloadAttempt(ctx context.Context, release UpdateResponse, automatic bool) error {
 	address := release.UpdateURL
 	headCtx, cancelHead := context.WithTimeout(ctx, 30*time.Second)
 	head, err := u.request(headCtx, http.MethodHead, address)
@@ -392,6 +402,9 @@ func (u *Updater) downloadAttempt(ctx context.Context, release UpdateResponse) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if automatic && !u.automaticUpdatesEnabled() {
+		return errAutomaticUpdatesDisabled
+	}
 	if err := stage.publish(); err != nil {
 		return err
 	}
@@ -446,6 +459,8 @@ func (u *Updater) CancelOngoingDownload() {
 
 // TriggerImmediateCheck signals the background checker to check for updates immediately
 func (u *Updater) TriggerImmediateCheck() {
+	u.cancelDownloadLock.Lock()
+	defer u.cancelDownloadLock.Unlock()
 	if u.checkNow != nil {
 		select {
 		case u.checkNow <- struct{}{}:
@@ -460,8 +475,10 @@ func (u *Updater) StartBackgroundUpdaterChecker(ctx context.Context, cb func(str
 }
 
 func (u *Updater) startBackgroundUpdaterChecker(ctx context.Context, cb func(string) error) <-chan struct{} {
+	u.cancelDownloadLock.Lock()
 	u.checkNow = make(chan struct{}, 1)
 	u.checkNow <- struct{}{} // Trigger first check after initial delay
+	u.cancelDownloadLock.Unlock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -496,26 +513,14 @@ func (u *Updater) startBackgroundUpdaterChecker(ctx context.Context, cb func(str
 				continue
 			}
 
-			// Update is available - check if auto-update is enabled for downloading
-			settings, err := u.Store.Settings()
-			if err != nil {
-				slog.Error("failed to load settings", "error", err)
+			err := u.download(ctx, resp, true)
+			if errors.Is(err, errAutomaticUpdatesDisabled) || errors.Is(err, context.Canceled) {
 				continue
 			}
-
-			if !settings.AutoUpdateEnabled {
-				// Auto-update disabled - don't download, just log
-				slog.Debug("update available but auto-update disabled", "version", resp.UpdateVersion)
-				continue
-			}
-
-			// Auto-update is enabled - download
-			err = u.DownloadNewRelease(ctx, resp)
 			if err != nil {
 				slog.Error("failed to download new release", "error", err)
 				continue
 			}
-
 			// Download successful - show tray notification
 			err = cb(resp.UpdateVersion)
 			if err != nil {

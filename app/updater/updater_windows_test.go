@@ -62,7 +62,7 @@ func TestDoUpgradeAtStartupRejectsUnsignedWindowsInstaller(t *testing.T) {
 	}
 
 	publishFixture(t, bundle)
-	err := DoUpgradeAtStartup()
+	_, err := preferenceUpdater(t, true).InstallAtStartup(false)
 	if err == nil || !strings.Contains(err.Error(), "signature verification failed") {
 		t.Fatalf("expected signature verification failure, got %v", err)
 	}

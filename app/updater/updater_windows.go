@@ -105,12 +105,16 @@ func lockFile(f *os.File) error {
 	return err
 }
 
-func install(stage *stagedUpdate, interactive bool) error {
+func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 	bundle := stage.path()
 	if err := VerifyDownload(bundle); err != nil {
 		stage.discard()
 		slog.Warn("verification failure", "bundle", bundle, "error", err)
 		return fmt.Errorf("staged update verification failed: %w", err)
+	}
+
+	if !interactive && !u.automaticUpdatesEnabled() {
+		return errAutomaticUpdatesDisabled
 	}
 
 	// We move the installer to ensure we don't race with multiple apps starting in quick succession

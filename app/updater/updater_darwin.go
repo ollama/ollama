@@ -99,9 +99,9 @@ func lockFile(f *os.File) error {
 	return err
 }
 
-func install(stage *stagedUpdate, interactive bool) error {
+func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 	bundle := stage.path()
-	if err := installBundle(bundle, BundlePath, interactive, verifyExtractedBundle); err != nil {
+	if err := u.installBundle(bundle, BundlePath, interactive, verifyExtractedBundle); err != nil {
 		if errors.Is(err, errInvalidBundle) || errors.Is(err, ErrUpdateObsolete) {
 			stage.discard()
 		}
@@ -134,7 +134,7 @@ func resolveBundlePath(path string) (string, error) {
 	return installed, nil
 }
 
-func installBundle(archive, installed string, interactive bool, verify func(string) error) error {
+func (u *Updater) installBundle(archive, installed string, interactive bool, verify func(string) error) error {
 	installed, err := resolveBundlePath(installed)
 	if err != nil {
 		return err
@@ -158,6 +158,9 @@ func installBundle(archive, installed string, interactive bool, verify func(stri
 		err = os.ErrPermission
 	} else {
 		err = withPreparedBundle(file, installed, verify, func(candidate string) error {
+			if !interactive && !u.automaticUpdatesEnabled() {
+				return errAutomaticUpdatesDisabled
+			}
 			// A writable parent can allow a swap even when cleanup would fail.
 			if err := unix.Access(filepath.Join(installed, "Contents"), unix.W_OK); errors.Is(err, os.ErrPermission) {
 				return err

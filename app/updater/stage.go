@@ -139,9 +139,21 @@ func (s stagedUpdate) discard() {
 	}
 }
 
-// Give a manual install priority over this instance's background download.
-// The file lock still excludes other processes.
+// A stale tray action must not interrupt a download with nothing ready.
 func (u *Updater) Install() error {
+	pending, err := readPending()
+	if err != nil {
+		return err
+	}
+	if pending == nil {
+		return errors.New("no pending update")
+	}
+	return u.install(true)
+}
+
+// Both manual and eligible startup installs take priority over a download.
+// Recheck the pending file under the stage lock after the download stops.
+func (u *Updater) install(interactive bool) error {
 	u.cancelDownloadLock.Lock()
 	if u.installing {
 		u.cancelDownloadLock.Unlock()
@@ -161,10 +173,10 @@ func (u *Updater) Install() error {
 	if done != nil {
 		<-done
 	}
-	return DoUpgrade(true)
+	return u.installPending(interactive)
 }
 
-func DoUpgrade(interactive bool) error {
+func (u *Updater) installPending(interactive bool) error {
 	lock, err := lockStage()
 	if err != nil {
 		return err
@@ -181,10 +193,8 @@ func DoUpgrade(interactive bool) error {
 		s.discard()
 		return fmt.Errorf("check staged update: %w", err)
 	}
-	return install(s, interactive)
+	return u.installPlatform(s, interactive)
 }
-
-func DoUpgradeAtStartup() error { return DoUpgrade(false) }
 
 func cleanupPartialDownloads() {
 	lock, err := lockStage()

@@ -112,7 +112,7 @@ func TestInstallBundle(t *testing.T) {
 				t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 			}
 			verified := false
-			err := installBundle(archive, entry, false, func(candidate string) error {
+			err := (&Updater{}).installBundle(archive, entry, true, func(candidate string) error {
 				check(filepath.Join(installed, binary), "old")
 				check(filepath.Join(candidate, "Contents/Resources/link"), "new")
 				verified = true
@@ -294,7 +294,7 @@ func TestDoUpgradeAtStartupRejectsInvalidSignature(t *testing.T) {
 		t.Fatal(err)
 	}
 	publishFixture(t, bundle)
-	if err := DoUpgradeAtStartup(); !errors.Is(err, errInvalidBundle) {
+	if _, err := preferenceUpdater(t, true).InstallAtStartup(false); !errors.Is(err, errInvalidBundle) {
 		t.Fatalf("rejected update would trigger a relaunch: %v", err)
 	}
 	for _, path := range []string{bundle, UpgradeMarkerFile} {
@@ -304,43 +304,57 @@ func TestDoUpgradeAtStartupRejectsInvalidSignature(t *testing.T) {
 	}
 }
 
-func TestManualInstallCancelsDownload(t *testing.T) {
-	setupUpdateTest(t)
-	oldPath := BundlePath
-	t.Cleanup(func() { BundlePath = oldPath })
-	BundlePath = filepath.Join(t.TempDir(), "Ollama.app")
-	if err := os.Mkdir(BundlePath, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(UpdateStageDir, "update-1", Installer)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// The ready archive is deliberately invalid. Reaching extraction proves
-	// the interactive installation acquired the lock and selected it.
-	if err := os.WriteFile(path, []byte("invalid archive"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	publishFixture(t, path)
-	started := make(chan struct{})
-	u := &Updater{client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.Method == http.MethodHead {
-			return response(200, ""), nil
-		}
-		close(started)
-		<-req.Context().Done()
-		return nil, req.Context().Err()
-	})}}
-	done := make(chan error, 1)
-	go func() {
-		done <- u.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: "https://example.invalid/new"})
-	}()
-	<-started
-	if err := u.Install(); !errors.Is(err, errInvalidBundle) {
-		t.Fatalf("manual install did not reach the pending archive: %v", err)
-	}
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("download was not canceled: %v", err)
+func TestInstallCancelsDownload(t *testing.T) {
+	for _, mode := range []string{"manual", "startup"} {
+		t.Run(mode, func(t *testing.T) {
+			setupUpdateTest(t)
+			oldPath := BundlePath
+			t.Cleanup(func() { BundlePath = oldPath })
+			BundlePath = filepath.Join(t.TempDir(), "Ollama.app")
+			if err := os.Mkdir(BundlePath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(UpdateStageDir, "update-1", Installer)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			// The ready archive is deliberately invalid. Reaching extraction proves
+			// the installation acquired the lock and selected it.
+			if err := os.WriteFile(path, []byte("invalid archive"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			publishFixture(t, path)
+			started := make(chan struct{})
+			u := preferenceUpdater(t, true)
+			u.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodHead {
+					return response(200, ""), nil
+				}
+				close(started)
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			})}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- u.DownloadNewRelease(ctx, UpdateResponse{UpdateURL: "https://example.invalid/new"})
+			}()
+			<-started
+			var err error
+			if mode == "startup" {
+				_, err = u.InstallAtStartup(false)
+			} else {
+				err = u.Install()
+			}
+			if !errors.Is(err, errInvalidBundle) {
+				cancel()
+				t.Errorf("install did not reach the pending archive: %v", err)
+			}
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("download was not canceled: %v", err)
+			}
+		})
 	}
 }
 

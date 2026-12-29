@@ -147,14 +147,6 @@ func osRun(shutdown func(), startHidden bool, urlSchemeRequest string) {
 	}
 	app.tray.Store(tray)
 
-	// Check for pending updates now that the tray is initialized.
-	// The platform-independent check in app.go fires before osRun,
-	// before the tray is up, so we must re-check here.
-	if updater.IsUpdatePending() {
-		slog.Debug("update pending on startup, showing tray notification")
-		UpdateAvailable("")
-	}
-
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 
@@ -183,6 +175,9 @@ func osRun(shutdown func(), startHidden bool, urlSchemeRequest string) {
 				startHidden = true
 			}
 		}
+	}
+	if !startHidden || urlSchemeRequest != "" {
+		showPendingUpdate()
 	}
 	runInitialWindowsUI(startHidden, urlSchemeRequest, startHiddenTasks, handleURLSchemeInCurrentInstance, openUI)
 
