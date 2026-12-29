@@ -12,11 +12,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/manifest"
@@ -148,17 +148,15 @@ func TestDownload(t *testing.T) {
 	clientDir := t.TempDir()
 
 	var progressCalls atomic.Int32
-	var lastCompleted, lastTotal atomic.Int64
+	var last []int64
 
 	err := Download(context.Background(), DownloadOptions{
-		Blobs:       []Blob{blob1, blob2, blob3},
-		BaseURL:     server.URL,
-		DestDir:     clientDir,
-		Concurrency: 2,
-		Progress: func(completed, total int64) {
+		Blobs:   []Blob{blob1, blob2, blob3},
+		BaseURL: server.URL,
+		DestDir: clientDir,
+		Progress: func(completed []int64) {
 			progressCalls.Add(1)
-			lastCompleted.Store(completed)
-			lastTotal.Store(total)
+			last = completed
 		},
 	})
 	if err != nil {
@@ -174,8 +172,8 @@ func TestDownload(t *testing.T) {
 	if progressCalls.Load() == 0 {
 		t.Error("Progress callback never called")
 	}
-	if lastTotal.Load() != blob1.Size+blob2.Size+blob3.Size {
-		t.Errorf("Wrong total: got %d, want %d", lastTotal.Load(), blob1.Size+blob2.Size+blob3.Size)
+	if want := []int64{blob1.Size, blob2.Size, blob3.Size}; !slices.Equal(last, want) {
+		t.Errorf("Wrong final progress: got %v, want %v", last, want)
 	}
 }
 
@@ -364,84 +362,6 @@ func TestDownloadSkipsExisting(t *testing.T) {
 	if requestCount.Load() != 0 {
 		t.Errorf("Made %d requests, expected 0 (blob should be skipped)", requestCount.Load())
 	}
-}
-
-func TestDownloadResumeProgressTotal(t *testing.T) {
-	t.Parallel()
-	// Test that when resuming a download with some blobs already present:
-	// 1. Total reflects ALL blob sizes (not just remaining)
-	// 2. Completed starts at the size of already-downloaded blobs
-	serverDir := t.TempDir()
-	blob1, data1 := createTestBlob(t, serverDir, 1000)
-	blob2, data2 := createTestBlob(t, serverDir, 2000)
-	blob3, data3 := createTestBlob(t, serverDir, 3000)
-
-	// Pre-populate client with blob1 and blob2 (simulating partial download)
-	clientDir := t.TempDir()
-	for _, b := range []struct {
-		blob Blob
-		data []byte
-	}{{blob1, data1}, {blob2, data2}} {
-		path := filepath.Join(clientDir, digestToPath(b.blob.Digest))
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, b.data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		digest := filepath.Base(r.URL.Path)
-		path := filepath.Join(serverDir, digestToPath(digest))
-		data, err := os.ReadFile(path)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
-		w.WriteHeader(http.StatusOK)
-		w.Write(data)
-	}))
-	defer server.Close()
-
-	var firstCompleted, firstTotal int64
-	var gotFirstProgress bool
-	var mu sync.Mutex
-
-	err := Download(context.Background(), DownloadOptions{
-		Blobs:       []Blob{blob1, blob2, blob3},
-		BaseURL:     server.URL,
-		DestDir:     clientDir,
-		Concurrency: 1,
-		Progress: func(completed, total int64) {
-			mu.Lock()
-			defer mu.Unlock()
-			if !gotFirstProgress {
-				firstCompleted = completed
-				firstTotal = total
-				gotFirstProgress = true
-			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("Download failed: %v", err)
-	}
-
-	// Total should be sum of ALL blobs, not just blob3
-	expectedTotal := blob1.Size + blob2.Size + blob3.Size
-	if firstTotal != expectedTotal {
-		t.Errorf("Total = %d, want %d (should include all blobs)", firstTotal, expectedTotal)
-	}
-
-	// First progress call should show already-completed bytes from blob1+blob2
-	expectedCompleted := blob1.Size + blob2.Size
-	if firstCompleted < expectedCompleted {
-		t.Errorf("First completed = %d, want >= %d (should include already-downloaded blobs)", firstCompleted, expectedCompleted)
-	}
-
-	// Verify blob3 was downloaded
-	verifyBlob(t, clientDir, blob3, data3)
 }
 
 func TestDownloadDigestMismatch(t *testing.T) {
@@ -923,13 +843,11 @@ func TestDownloadParallelism(t *testing.T) {
 	const (
 		concurrency    = 4
 		perBlobLatency = 100 * time.Millisecond
-		// Download issues two requests per blob: a resolve GET then the body GET.
-		requestsPerBlob = 2
 	)
 	// serialBaseline is the time a strictly serial run would take. 100ms is
 	// large enough that Windows' ~15ms timer granularity is a small fraction
 	// of each delay; the elapsed check only needs to beat this by a wide margin.
-	serialBaseline := time.Duration(numBlobs*requestsPerBlob) * perBlobLatency
+	serialBaseline := time.Duration(numBlobs) * perBlobLatency
 
 	for i := range numBlobs {
 		blobs[i], blobData[i] = createTestBlob(t, serverDir, 1024+i*100)
@@ -969,11 +887,10 @@ func TestDownloadParallelism(t *testing.T) {
 
 	start := time.Now()
 	err := Download(context.Background(), DownloadOptions{
-		Blobs:           blobs,
-		BaseURL:         server.URL,
-		DestDir:         clientDir,
-		Concurrency:     concurrency,
-		BodyConcurrency: concurrency,
+		Blobs:      blobs,
+		BaseURL:    server.URL,
+		DestDir:    clientDir,
+		MaxStreams: concurrency,
 	})
 	elapsed := time.Since(start)
 
@@ -987,8 +904,8 @@ func TestDownloadParallelism(t *testing.T) {
 	}
 
 	// Verify parallelism was used
-	if maxConcurrent.Load() < 2 {
-		t.Errorf("Max concurrent requests was %d, expected at least 2 for parallelism", maxConcurrent.Load())
+	if n := maxConcurrent.Load(); n < 2 || n > concurrency {
+		t.Errorf("Max concurrent requests was %d, expected 2 to %d", n, concurrency)
 	}
 
 	// Require finishing under 75% of the serial baseline so the check still
@@ -1083,74 +1000,6 @@ func TestUploadParallelism(t *testing.T) {
 }
 
 // ==================== Stall Detection Test ====================
-
-func TestDownloadStallDetection(t *testing.T) {
-	t.Parallel()
-	if testing.Short() {
-		t.Skip("Skipping stall detection test in short mode")
-	}
-
-	serverDir := t.TempDir()
-	blob, data := createTestBlob(t, serverDir, 10*1024) // 10KB
-
-	var requestCount atomic.Int32
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		count := requestCount.Add(1)
-
-		digest := filepath.Base(r.URL.Path)
-		path := filepath.Join(serverDir, digestToPath(digest))
-		data, err := os.ReadFile(path)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
-		w.WriteHeader(http.StatusOK)
-
-		// The first GET resolves the URL. Stall the body GET so the
-		// watchdog must cancel the request before the retry can start.
-		if count == 2 {
-			w.Write(data[:1024]) // Send first 1KB
-			if f, ok := w.(http.Flusher); ok {
-				f.Flush()
-			}
-			<-r.Context().Done()
-			return
-		}
-
-		// Subsequent requests: send full data
-		w.Write(data)
-	}))
-	defer func() {
-		server.CloseClientConnections()
-		server.Close()
-	}()
-
-	clientDir := t.TempDir()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	start := time.Now()
-	err := Download(ctx, DownloadOptions{
-		Blobs:        []Blob{blob},
-		BaseURL:      server.URL,
-		DestDir:      clientDir,
-		StallTimeout: 200 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("Download failed: %v", err)
-	}
-
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Errorf("download took %v, want stall recovery within 3s", elapsed)
-	}
-	if got := requestCount.Load(); got < 4 {
-		t.Fatalf("got %d requests, want resolve and body for both attempts", got)
-	}
-	verifyBlob(t, clientDir, blob, data)
-}
 
 // ==================== Context Cancellation Tests ====================
 
@@ -1298,18 +1147,14 @@ func TestProgressTracking(t *testing.T) {
 
 	clientDir := t.TempDir()
 
-	var progressHistory []struct{ completed, total int64 }
-	var mu sync.Mutex
+	var progressHistory []int64
 
 	err := Download(context.Background(), DownloadOptions{
-		Blobs:       []Blob{blob1, blob2},
-		BaseURL:     server.URL,
-		DestDir:     clientDir,
-		Concurrency: 1, // Sequential to make progress predictable
-		Progress: func(completed, total int64) {
-			mu.Lock()
-			progressHistory = append(progressHistory, struct{ completed, total int64 }{completed, total})
-			mu.Unlock()
+		Blobs:   []Blob{blob1, blob2},
+		BaseURL: server.URL,
+		DestDir: clientDir,
+		Progress: func(completed []int64) {
+			progressHistory = append(progressHistory, completed[0]+completed[1])
 		},
 	})
 	if err != nil {
@@ -1319,37 +1164,23 @@ func TestProgressTracking(t *testing.T) {
 	verifyBlob(t, clientDir, blob1, data1)
 	verifyBlob(t, clientDir, blob2, data2)
 
-	mu.Lock()
-	defer mu.Unlock()
-
 	if len(progressHistory) == 0 {
 		t.Fatal("No progress callbacks received")
 	}
 
-	// Total should always be sum of blob sizes
-	expectedTotal := blob1.Size + blob2.Size
-	for _, p := range progressHistory {
-		if p.total != expectedTotal {
-			t.Errorf("Total changed during download: got %d, want %d", p.total, expectedTotal)
-		}
-	}
-
 	// Completed should be monotonically increasing
 	var lastCompleted int64
-	for _, p := range progressHistory {
-		if p.completed < lastCompleted {
-			t.Errorf("Progress went backwards: %d -> %d", lastCompleted, p.completed)
+	for _, completed := range progressHistory {
+		if completed < lastCompleted {
+			t.Errorf("Progress went backwards: %d -> %d", lastCompleted, completed)
 		}
-		lastCompleted = p.completed
+		lastCompleted = completed
 	}
 
 	// Final completed should equal total
-	final := progressHistory[len(progressHistory)-1]
-	if final.completed != expectedTotal {
-		t.Errorf("Final completed %d != total %d", final.completed, expectedTotal)
+	if want := blob1.Size + blob2.Size; lastCompleted != want {
+		t.Errorf("Final completed %d != total %d", lastCompleted, want)
 	}
-
-	t.Logf("Progress tracked correctly: %d callbacks, final %d/%d", len(progressHistory), final.completed, final.total)
 }
 
 // ==================== Edge Cases ====================
@@ -1432,85 +1263,6 @@ func TestUploadRetryOnFailure(t *testing.T) {
 	if patchCount.Load() < 3 {
 		t.Errorf("Expected at least 3 PATCH attempts, got %d", patchCount.Load())
 	}
-}
-
-// TestProgressRollback verifies that progress is rolled back on retry
-func TestProgressRollback(t *testing.T) {
-	t.Parallel()
-	content := []byte("test content for rollback test")
-	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(content))
-	blob := Blob{Digest: digest, Size: int64(len(content))}
-
-	clientDir := t.TempDir()
-	path := filepath.Join(clientDir, digestToPath(digest))
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, content, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	var patchCount atomic.Int32
-	var progressValues []int64
-	var mu sync.Mutex
-	session := newChunkedSession()
-
-	var serverURL string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodHead:
-			http.NotFound(w, r)
-
-		case http.MethodPost:
-			w.Header().Set("Location", fmt.Sprintf("%s/v2/library/_/blobs/uploads/1", serverURL))
-			w.WriteHeader(http.StatusAccepted)
-
-		case http.MethodPatch:
-			// Read some bytes (so the client reports progress) before failing,
-			// to exercise the rollback-on-retry path.
-			count := patchCount.Add(1)
-			if count < 3 {
-				io.CopyN(io.Discard, r.Body, 10)
-				io.Copy(io.Discard, r.Body)
-				http.Error(w, "server error", http.StatusInternalServerError)
-				return
-			}
-			session.recordPatch(w, r)
-
-		case http.MethodPut:
-			w.WriteHeader(http.StatusCreated)
-		}
-	}))
-	defer server.Close()
-	serverURL = server.URL
-
-	err := Upload(context.Background(), UploadOptions{
-		Blobs:   []Blob{blob},
-		BaseURL: server.URL,
-		SrcDir:  clientDir,
-		Progress: func(completed, total int64) {
-			mu.Lock()
-			progressValues = append(progressValues, completed)
-			mu.Unlock()
-		},
-	})
-	if err != nil {
-		t.Fatalf("Upload with retry failed: %v", err)
-	}
-
-	// Check that progress was rolled back (should have negative values or drops)
-	mu.Lock()
-	defer mu.Unlock()
-
-	// Final progress should equal blob size
-	if len(progressValues) > 0 {
-		final := progressValues[len(progressValues)-1]
-		if final != blob.Size {
-			t.Errorf("Final progress %d != blob size %d", final, blob.Size)
-		}
-	}
-
-	t.Logf("Progress rollback test: %d progress callbacks", len(progressValues))
 }
 
 // TestUserAgentHeader verifies User-Agent header is set on requests
@@ -1735,10 +1487,9 @@ func BenchmarkDownloadThroughput(b *testing.B) {
 	for range b.N {
 		clientDir := b.TempDir()
 		err := Download(context.Background(), DownloadOptions{
-			Blobs:       []Blob{blob},
-			BaseURL:     server.URL,
-			DestDir:     clientDir,
-			Concurrency: 1,
+			Blobs:   []Blob{blob},
+			BaseURL: server.URL,
+			DestDir: clientDir,
 		})
 		if err != nil {
 			b.Fatal(err)
@@ -1802,434 +1553,17 @@ func BenchmarkUploadThroughput(b *testing.B) {
 	}
 }
 
-// ==================== Resume Tests ====================
-
-// The tests write separate files but can share the original full-size
-// payloads and their digests. Each byte pattern repeats every 256 bytes.
 func patternedBlob(stride int) (Blob, []byte) {
 	var pattern [256]byte
 	for i := range pattern {
 		pattern[i] = byte(i * stride)
 	}
-	const size = resumeThreshold + 1024
+	const size = 64<<20 + 1024
 	data := bytes.Repeat(pattern[:], (size+len(pattern)-1)/len(pattern))[:size]
 	return Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(data)), Size: int64(len(data))}, data
 }
 
-var (
-	resumeBlob        = sync.OnceValues(func() (Blob, []byte) { return patternedBlob(13) })
-	chunkedUploadBlob = sync.OnceValues(func() (Blob, []byte) { return patternedBlob(7) })
-)
-
-func TestResumeFromPartialFile(t *testing.T) {
-	t.Parallel()
-	blob, data := resumeBlob()
-	blobSize, digest := len(data), blob.Digest
-
-	var rangeHeader string
-	var mu sync.Mutex
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", blobSize))
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-
-		mu.Lock()
-		rangeHeader = r.Header.Get("Range")
-		mu.Unlock()
-
-		rng := r.Header.Get("Range")
-		if rng != "" {
-			// Parse "bytes=N-"
-			var start int64
-			fmt.Sscanf(rng, "bytes=%d-", &start)
-			if start > 0 && start < int64(blobSize) {
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, blobSize-1, blobSize))
-				w.WriteHeader(http.StatusPartialContent)
-				w.Write(data[start:])
-				return
-			}
-		}
-
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", blobSize))
-		w.WriteHeader(http.StatusOK)
-		w.Write(data)
-	}))
-	defer server.Close()
-
-	clientDir := t.TempDir()
-
-	// Pre-create a partial .tmp file (first half)
-	partialSize := blobSize / 2
-	dest := filepath.Join(clientDir, digestToPath(digest))
-	os.MkdirAll(filepath.Dir(dest), 0o755)
-	os.WriteFile(dest+".tmp", data[:partialSize], 0o644)
-
-	err := Download(context.Background(), DownloadOptions{
-		Blobs:   []Blob{blob},
-		BaseURL: server.URL,
-		DestDir: clientDir,
-	})
-	if err != nil {
-		t.Fatalf("Resume download failed: %v", err)
-	}
-
-	// Verify Range header was sent
-	mu.Lock()
-	if rangeHeader == "" {
-		t.Error("Expected Range header for resume, got none")
-	} else {
-		expected := fmt.Sprintf("bytes=%d-", partialSize)
-		if rangeHeader != expected {
-			t.Errorf("Range header = %q, want %q", rangeHeader, expected)
-		}
-	}
-	mu.Unlock()
-
-	// Verify final file is correct
-	finalData, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatalf("Failed to read final file: %v", err)
-	}
-	if len(finalData) != blobSize {
-		t.Errorf("Final file size = %d, want %d", len(finalData), blobSize)
-	}
-	finalHash := sha256.Sum256(finalData)
-	if fmt.Sprintf("sha256:%x", finalHash) != digest {
-		t.Error("Final file hash mismatch")
-	}
-}
-
-// Use fake time for the watchdog and retry backoff so both settings can
-// exercise the full retry budget.
-func TestDownloadStallGivesUp(t *testing.T) {
-	t.Parallel()
-	t.Run("short timeout", func(t *testing.T) {
-		testDownloadStallGivesUp(t, 20*time.Millisecond, 90*time.Second)
-	})
-	t.Run("default timeout", func(t *testing.T) {
-		testDownloadStallGivesUp(t, 0, 2*time.Minute)
-	})
-}
-
-func testDownloadStallGivesUp(t *testing.T, stallTimeout, limit time.Duration) {
-	t.Helper()
-	blob, data := createTestBlob(t, t.TempDir(), 4096)
-
-	synctest.Test(t, func(t *testing.T) {
-		var gets int
-		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			// Each attempt resolves the URL, then fetches the body. Stall only the latter.
-			gets++
-			body := io.NopCloser(bytes.NewReader(data))
-			if gets%2 == 0 {
-				reader, writer := io.Pipe()
-				context.AfterFunc(r.Context(), func() {
-					writer.CloseWithError(context.Cause(r.Context()))
-				})
-				body = reader
-			}
-			return &http.Response{
-				StatusCode:    http.StatusOK,
-				ContentLength: blob.Size,
-				Body:          body,
-			}, nil
-		})}
-
-		ctx, cancel := context.WithTimeout(t.Context(), limit)
-		defer cancel()
-		err := Download(ctx, DownloadOptions{
-			Blobs:        []Blob{blob},
-			BaseURL:      "https://registry.example.com",
-			Client:       client,
-			DestDir:      t.TempDir(),
-			StallTimeout: stallTimeout,
-		})
-		if !errors.Is(err, errMaxRetriesExceeded) || !errors.Is(err, errStalled) {
-			t.Fatalf("Download() = %v, want retry limit exceeded after stalls", err)
-		}
-		if gets <= 2 {
-			t.Fatal("Download did not retry the stalled request")
-		}
-	})
-}
-
-func TestResumeCorruptPartialFile(t *testing.T) {
-	t.Parallel()
-	blob, data := resumeBlob()
-	blobSize, digest := len(data), blob.Digest
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", blobSize))
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-
-		rng := r.Header.Get("Range")
-		if rng != "" {
-			var start int64
-			fmt.Sscanf(rng, "bytes=%d-", &start)
-			if start > 0 && start < int64(blobSize) {
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, blobSize-1, blobSize))
-				w.WriteHeader(http.StatusPartialContent)
-				w.Write(data[start:])
-				return
-			}
-		}
-
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", blobSize))
-		w.WriteHeader(http.StatusOK)
-		w.Write(data)
-	}))
-	defer server.Close()
-
-	clientDir := t.TempDir()
-
-	// Pre-create a partial .tmp file with CORRUPT data
-	partialSize := blobSize / 2
-	corruptData := bytes.Repeat([]byte{0xff}, partialSize)
-	dest := filepath.Join(clientDir, digestToPath(digest))
-	os.MkdirAll(filepath.Dir(dest), 0o755)
-	os.WriteFile(dest+".tmp", corruptData, 0o644)
-
-	err := Download(context.Background(), DownloadOptions{
-		Blobs:   []Blob{blob},
-		BaseURL: server.URL,
-		DestDir: clientDir,
-	})
-	// First attempt resumes with corrupt data → hash mismatch → retry.
-	// Retry should clean up .tmp and re-download fully.
-	if err != nil {
-		t.Fatalf("Download with corrupt partial file failed: %v", err)
-	}
-
-	// Verify final file is correct
-	finalData, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatalf("Failed to read final file: %v", err)
-	}
-	finalHash := sha256.Sum256(finalData)
-	if fmt.Sprintf("sha256:%x", finalHash) != digest {
-		t.Error("Final file hash mismatch after corrupt resume recovery")
-	}
-}
-
-func TestResumePartialFileLargerThanBlob(t *testing.T) {
-	t.Parallel()
-	blob, data := resumeBlob()
-	blobSize, digest := len(data), blob.Digest
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", blobSize))
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		w.Write(data)
-	}))
-	defer server.Close()
-
-	clientDir := t.TempDir()
-
-	// Pre-create .tmp file LARGER than expected blob
-	oversizedData := make([]byte, blobSize+1000)
-	dest := filepath.Join(clientDir, digestToPath(digest))
-	os.MkdirAll(filepath.Dir(dest), 0o755)
-	os.WriteFile(dest+".tmp", oversizedData, 0o644)
-
-	err := Download(context.Background(), DownloadOptions{
-		Blobs:   []Blob{blob},
-		BaseURL: server.URL,
-		DestDir: clientDir,
-	})
-	if err != nil {
-		t.Fatalf("Download with oversized .tmp failed: %v", err)
-	}
-
-	// Verify final file is correct
-	finalData, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatalf("Failed to read final file: %v", err)
-	}
-	finalHash := sha256.Sum256(finalData)
-	if fmt.Sprintf("sha256:%x", finalHash) != digest {
-		t.Error("Final file hash mismatch")
-	}
-}
-
-func TestResumeBelowThreshold(t *testing.T) {
-	t.Parallel()
-	// Blob below resume threshold should NOT attempt resume
-	blobSize := 1024 // Well below resumeThreshold
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte(i % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
-
-	var gotRange atomic.Bool
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", blobSize))
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		if r.Header.Get("Range") != "" {
-			gotRange.Store(true)
-		}
-		w.WriteHeader(http.StatusOK)
-		w.Write(data)
-	}))
-	defer server.Close()
-
-	clientDir := t.TempDir()
-
-	// Pre-create a partial .tmp file
-	dest := filepath.Join(clientDir, digestToPath(digest))
-	os.MkdirAll(filepath.Dir(dest), 0o755)
-	os.WriteFile(dest+".tmp", data[:blobSize/2], 0o644)
-
-	err := Download(context.Background(), DownloadOptions{
-		Blobs:   []Blob{blob},
-		BaseURL: server.URL,
-		DestDir: clientDir,
-	})
-	if err != nil {
-		t.Fatalf("Download failed: %v", err)
-	}
-
-	if gotRange.Load() {
-		t.Error("Range header sent for blob below resume threshold — should not attempt resume")
-	}
-
-	// Verify final file
-	finalData, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatalf("Failed to read final file: %v", err)
-	}
-	finalHash := sha256.Sum256(finalData)
-	if fmt.Sprintf("sha256:%x", finalHash) != digest {
-		t.Error("Final file hash mismatch")
-	}
-}
-
-func TestResumeServerDoesNotSupportRange(t *testing.T) {
-	t.Parallel()
-	blob, data := resumeBlob()
-	blobSize, digest := len(data), blob.Digest
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", blobSize))
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		// Ignore Range header — always return full content with 200
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", blobSize))
-		w.WriteHeader(http.StatusOK)
-		w.Write(data)
-	}))
-	defer server.Close()
-
-	clientDir := t.TempDir()
-
-	// Pre-create partial .tmp file
-	dest := filepath.Join(clientDir, digestToPath(digest))
-	os.MkdirAll(filepath.Dir(dest), 0o755)
-	os.WriteFile(dest+".tmp", data[:blobSize/2], 0o644)
-
-	err := Download(context.Background(), DownloadOptions{
-		Blobs:   []Blob{blob},
-		BaseURL: server.URL,
-		DestDir: clientDir,
-	})
-	if err != nil {
-		t.Fatalf("Download failed when server doesn't support Range: %v", err)
-	}
-
-	// Verify final file is correct
-	finalData, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatalf("Failed to read final file: %v", err)
-	}
-	finalHash := sha256.Sum256(finalData)
-	if fmt.Sprintf("sha256:%x", finalHash) != digest {
-		t.Error("Final file hash mismatch")
-	}
-}
-
-func TestResumePartialFileExactSize(t *testing.T) {
-	t.Parallel()
-	blob, data := resumeBlob()
-	blobSize, digest := len(data), blob.Digest
-
-	var requestCount atomic.Int32
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", blobSize))
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		requestCount.Add(1)
-
-		rng := r.Header.Get("Range")
-		if rng != "" {
-			var start int64
-			fmt.Sscanf(rng, "bytes=%d-", &start)
-			if start >= int64(blobSize) {
-				// Nothing to send
-				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
-				return
-			}
-			if start > 0 {
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, blobSize-1, blobSize))
-				w.WriteHeader(http.StatusPartialContent)
-				w.Write(data[start:])
-				return
-			}
-		}
-
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", blobSize))
-		w.WriteHeader(http.StatusOK)
-		w.Write(data)
-	}))
-	defer server.Close()
-
-	clientDir := t.TempDir()
-
-	// Pre-create .tmp file with exact correct content (full size)
-	// This simulates a download that completed but wasn't renamed
-	dest := filepath.Join(clientDir, digestToPath(digest))
-	os.MkdirAll(filepath.Dir(dest), 0o755)
-	os.WriteFile(dest+".tmp", data, 0o644)
-
-	err := Download(context.Background(), DownloadOptions{
-		Blobs:   []Blob{blob},
-		BaseURL: server.URL,
-		DestDir: clientDir,
-	})
-	if err != nil {
-		t.Fatalf("Download failed: %v", err)
-	}
-
-	// Verify final file is correct
-	finalData, err := os.ReadFile(dest)
-	if err != nil {
-		t.Fatalf("Failed to read final file: %v", err)
-	}
-	resumeHash := sha256.Sum256(finalData)
-	if fmt.Sprintf("sha256:%x", resumeHash) != digest {
-		t.Error("Final file hash mismatch")
-	}
-}
+var chunkedUploadBlob = sync.OnceValues(func() (Blob, []byte) { return patternedBlob(7) })
 
 // ==================== Chunked Upload Tests ====================
 
@@ -2594,7 +1928,7 @@ func multiPartTestHelper(t *testing.T, blobSize int, partSize int64, serverURL s
 	os.WriteFile(path, data, 0o644)
 
 	u := &uploader{
-		client:    defaultClient,
+		client:    checkedClient(serverURL, false),
 		baseURL:   serverURL,
 		srcDir:    clientDir,
 		userAgent: defaultUserAgent,

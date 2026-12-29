@@ -25,6 +25,10 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+const maxRetries = 6
+
+var errMaxRetriesExceeded = errors.New("max retries exceeded")
+
 var blobUploadManager sync.Map
 
 type blobUpload struct {

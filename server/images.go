@@ -41,6 +41,10 @@ import (
 // manifest yet. They become eligible for the normal mark-and-sweep pass later.
 const layerPruneGracePeriod = time.Hour
 
+// partialPruneGracePeriod is how long an interrupted download is kept for a
+// later pull to resume.
+const partialPruneGracePeriod = 7 * 24 * time.Hour
+
 var (
 	errCapabilities         = errors.New("does not support")
 	errCapabilityCompletion = errors.New("completion")
@@ -52,6 +56,7 @@ var (
 	errCapabilityThinking   = errors.New("thinking")
 	errCapabilityImage      = errors.New("image generation")
 	errInsecureProtocol     = errors.New("insecure protocol http")
+	errMaxRedirectsExceeded = errors.New("maximum redirects exceeded (10)")
 )
 
 type registryOptions struct {
@@ -59,8 +64,6 @@ type registryOptions struct {
 	Username string
 	Password string
 	Token    string
-
-	CheckRedirect func(req *http.Request, via []*http.Request) error
 }
 
 type Model struct {
@@ -1019,6 +1022,9 @@ func PruneLayers() error {
 		}
 
 		name := blob.Name()
+		if strings.Contains(name, "-partial") && time.Since(info.ModTime()) < partialPruneGracePeriod {
+			continue
+		}
 		name = strings.ReplaceAll(name, "-", ":")
 
 		_, err = manifest.BlobsPath(name)
@@ -1264,64 +1270,12 @@ func PullModel(ctx context.Context, name string, runner string, regOpts *registr
 		layers = append(layers, mf.Config)
 	}
 
-	// Use fast transfer for models with tensor layers (many small blobs)
-	if hasTensorLayers(layers) {
-		if err := pullWithTransfer(ctx, n, layers, manifestData, regOpts, fn); err != nil {
-			return err
-		}
-		writePullDowngradeAnchor(n, mf, manifestData, selectedChildDigest)
-		fn(api.ProgressResponse{Status: "success"})
-		return nil
+	if err := downloadLayers(ctx, n, layers, regOpts, fn); err != nil {
+		return err
 	}
-
-	skipVerify := make(map[string]bool)
-	for _, layer := range layers {
-		cacheHit, err := downloadBlob(ctx, downloadOpts{
-			n:       n,
-			digest:  layer.Digest,
-			regOpts: regOpts,
-			fn:      fn,
-		})
-		if err != nil {
-			return err
-		}
-		// If any download of a given digest was not a cache hit,
-		// always verify it. Without this guard, a config entry
-		// sharing a digest with a layer can overwrite the layer's
-		// false (needs verification) with true (cache hit), since
-		// the blob now exists on disk from the first download.
-		if existing, ok := skipVerify[layer.Digest]; !ok {
-			skipVerify[layer.Digest] = cacheHit
-		} else {
-			skipVerify[layer.Digest] = existing && cacheHit
-		}
-		delete(deleteMap, layer.Digest)
-	}
-
-	fn(api.ProgressResponse{Status: "verifying sha256 digest"})
-	for _, layer := range layers {
-		if skipVerify[layer.Digest] {
-			continue
-		}
-		if err := verifyBlob(layer.Digest); err != nil {
-			if errors.Is(err, errDigestMismatch) {
-				fp, err := manifest.BlobsPath(layer.Digest)
-				if err != nil {
-					return err
-				}
-				if err := os.Remove(fp); err != nil {
-					slog.Info("couldn't remove file with digest mismatch", "path", fp, "error", err)
-				}
-				removeGGUFMetadata(layer.Digest)
-			}
-			return err
-		}
-	}
-
 	for _, layer := range layers {
 		delete(deleteMap, layer.Digest)
 	}
-	delete(deleteMap, mf.Config.Digest)
 
 	fn(api.ProgressResponse{Status: "writing manifest"})
 
@@ -1386,7 +1340,7 @@ func checkModelRequires(ctx context.Context, n model.Name, mf *manifest.Manifest
 		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errDigestMismatch) {
 			return err
 		}
-		if err := downloadWithTransfer(ctx, n, []manifest.Layer{mf.Config}, regOpts, func(api.ProgressResponse) {}); err != nil {
+		if err := downloadLayers(ctx, n, []manifest.Layer{mf.Config}, regOpts, func(api.ProgressResponse) {}); err != nil {
 			slog.Debug("skipping requires check: config fetch failed", "model", n.DisplayShortest(), "error", err)
 			return nil
 		}
@@ -1452,7 +1406,7 @@ func pullSelectedManifest(ctx context.Context, n model.Name, parent *manifest.Ma
 	}
 
 	// The child manifest is metadata; model progress starts with its layers.
-	if err := downloadWithTransfer(ctx, n, []manifest.Layer{layer}, regOpts, func(api.ProgressResponse) {}); err != nil {
+	if err := downloadLayers(ctx, n, []manifest.Layer{layer}, regOpts, func(api.ProgressResponse) {}); err != nil {
 		return nil, "", err
 	}
 
@@ -1505,64 +1459,75 @@ func remoteBlobLayer(ctx context.Context, n model.Name, digest, mediaType string
 	}, nil
 }
 
-func downloadWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
-	blobs := make([]transfer.Blob, len(layers))
-	for i, layer := range layers {
-		blobs[i] = transfer.Blob{
-			Digest: layer.Digest,
-			Size:   layer.Size,
-		}
-	}
-
-	destDir, err := manifest.BlobsPath("")
+// downloadLayers fetches the layers that aren't on disk yet. It reports a model
+// made of many tensors as one download, and any other as one per layer, in
+// order.
+func downloadLayers(ctx context.Context, n model.Name, layers []manifest.Layer, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
+	dir, err := manifest.BlobsPath("")
 	if err != nil {
 		return err
 	}
-
 	base := n.BaseURL()
-	if base.Scheme != "http" && regOpts != nil && regOpts.Insecure {
+	if regOpts.Insecure {
 		base.Scheme = "http"
 	}
-	baseURL := base.String()
 
-	var totalSize int64
-	for _, blob := range blobs {
-		totalSize += blob.Size
+	var total int64
+	blobs := make([]transfer.Blob, len(layers))
+	for i, layer := range layers {
+		blobs[i] = transfer.Blob{Digest: layer.Digest, Size: layer.Size}
+		total += layer.Size
 	}
 
-	progress := func(completed, total int64) {
-		fn(api.ProgressResponse{
-			Status:    "pulling model",
-			Digest:    "sha256:model",
-			Total:     total,
-			Completed: completed,
-		})
+	verifying := false
+	progress := func(completed []int64) {
+		var sum int64
+		for _, c := range completed {
+			sum += c
+		}
+		if hasTensorLayers(layers) {
+			fn(api.ProgressResponse{Status: "pulling model", Digest: "sha256:model", Total: total, Completed: sum})
+		} else {
+			for i, layer := range layers {
+				fn(api.ProgressResponse{
+					Status:    fmt.Sprintf("pulling %s", layer.Digest[7:19]),
+					Digest:    layer.Digest,
+					Total:     layer.Size,
+					Completed: completed[i],
+				})
+				if completed[i] < layer.Size {
+					break
+				}
+			}
+		}
+		if sum == total && !verifying {
+			verifying = true
+			fn(api.ProgressResponse{Status: "verifying sha256 digest"})
+		}
 	}
 
-	getToken := func(ctx context.Context, challenge transfer.AuthChallenge) (string, error) {
-		return getAuthorizationToken(ctx, registryChallenge{
-			Realm:   challenge.Realm,
-			Service: challenge.Service,
-			Scope:   challenge.Scope,
-		}, base.Host)
+	var streams int
+	if envconfig.Var("OLLAMA_MAX_TRANSFER_STREAMS") != "" {
+		streams = max(1, int(envconfig.MaxTransferStreams()))
 	}
-
-	if err := transfer.Download(ctx, transfer.DownloadOptions{
+	return transfer.Download(ctx, transfer.DownloadOptions{
 		Blobs:             blobs,
-		BaseURL:           baseURL,
-		DestDir:           destDir,
+		BaseURL:           base.String(),
+		DestDir:           dir,
 		Repository:        n.DisplayNamespaceModel(),
-		BodyConcurrency:   max(1, int(envconfig.MaxTransferStreams())),
+		MaxStreams:        streams,
 		Progress:          progress,
 		Token:             regOpts.Token,
-		GetToken:          getToken,
-		Logger:            slog.Default(),
-		AllowPrivateHosts: regOpts != nil && regOpts.Insecure,
-	}); err != nil {
-		return err
-	}
-
-	return nil
+		UserAgent:         userAgent(),
+		AllowPrivateHosts: regOpts.Insecure,
+		GetToken: func(ctx context.Context, challenge transfer.AuthChallenge) (string, error) {
+			return getAuthorizationToken(ctx, registryChallenge{
+				Realm:   challenge.Realm,
+				Service: challenge.Service,
+				Scope:   challenge.Scope,
+			}, base.Host)
+		},
+	})
 }
 
 // writePullDowngradeAnchor writes a legacy manifest at the pulled name so a
@@ -1578,23 +1543,6 @@ func writePullDowngradeAnchor(n model.Name, mf *manifest.Manifest, manifestData 
 	if err := manifest.WriteLegacyAnchor(n, mf, manifestDigests...); err != nil {
 		slog.Warn("couldn't write downgrade anchor for pulled model", "model", n.DisplayShortest(), "error", err)
 	}
-}
-
-// pullWithTransfer uses the simplified x/transfer package for downloading blobs.
-func pullWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer, manifestData []byte, regOpts *registryOptions, fn func(api.ProgressResponse)) error {
-	if err := downloadWithTransfer(ctx, n, layers, regOpts, fn); err != nil {
-		return err
-	}
-
-	// Write manifest
-	fn(api.ProgressResponse{Status: "writing manifest"})
-
-	if err := manifest.WriteManifestData(n, manifestData); err != nil {
-		return err
-	}
-
-	slog.Debug("manifest written", "name", n.DisplayShortest(), "sha256", fmt.Sprintf("%x", sha256.Sum256(manifestData)), "size", len(manifestData))
-	return nil
 }
 
 // pushWithTransfer uses the simplified x/transfer package for uploading blobs and manifest.
@@ -1792,7 +1740,7 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 		}
 	}
 
-	req.Header.Set("User-Agent", fmt.Sprintf("ollama/%s (%s %s) Go/%s", version.Version, runtime.GOARCH, runtime.GOOS, runtime.Version()))
+	req.Header.Set("User-Agent", userAgent())
 
 	if s := req.Header.Get("Content-Length"); s != "" {
 		contentLength, err := strconv.ParseInt(s, 10, 64)
@@ -1803,28 +1751,21 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 		req.ContentLength = contentLength
 	}
 
-	var checkRedirect func(req *http.Request, via []*http.Request) error
-	if regOpts != nil {
-		checkRedirect = regOpts.CheckRedirect
-	}
-	if checkRedirect == nil {
-		insecure := regOpts != nil && regOpts.Insecure
-		// Default redirect policy: same-host only, so a registry can't steer
-		// manifest or blob requests at internal addresses. CDN-backed
-		// registries redirect among their own hosts, allowed via
-		// isAllowedHost. --insecure opts out for trusted LAN/local registries.
-		checkRedirect = func(req *http.Request, via []*http.Request) error {
-			if len(via) > 10 {
-				return errMaxRedirectsExceeded
-			}
-			if insecure || req.URL.Host == via[0].URL.Host {
-				return nil
-			}
-			if isAllowedHost(via[0].URL.Hostname()) && isAllowedHost(req.URL.Hostname()) {
-				return nil
-			}
-			return errBlockedRedirect
+	insecure := regOpts != nil && regOpts.Insecure
+	// Same-host redirects only, so a registry can't steer requests at internal
+	// addresses. CDN-backed registries redirect among their own hosts, allowed
+	// via isAllowedHost. --insecure opts out for trusted LAN/local registries.
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if len(via) > 10 {
+			return errMaxRedirectsExceeded
 		}
+		if insecure || req.URL.Host == via[0].URL.Host {
+			return nil
+		}
+		if isAllowedHost(via[0].URL.Hostname()) && isAllowedHost(req.URL.Hostname()) {
+			return nil
+		}
+		return errBlockedRedirect
 	}
 
 	c := &http.Client{
@@ -1836,6 +1777,10 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 		c.Transport = tr
 	}
 	return transfer.Do(c, req)
+}
+
+func userAgent() string {
+	return fmt.Sprintf("ollama/%s (%s %s) Go/%s", version.Version, runtime.GOARCH, runtime.GOOS, runtime.Version())
 }
 
 // getValue returns the value of key in a WWW-Authenticate challenge. The
@@ -1868,7 +1813,7 @@ func parseRegistryChallenge(authStr string) registryChallenge {
 	}
 }
 
-var errDigestMismatch = errors.New("digest mismatch, file must be downloaded again")
+var errDigestMismatch = transfer.ErrDigestMismatch
 
 func verifyBlob(digest string) error {
 	fp, err := manifest.BlobsPath(digest)

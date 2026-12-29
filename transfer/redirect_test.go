@@ -216,6 +216,28 @@ func TestCheckedDialerRejectsRebind(t *testing.T) {
 	}
 }
 
+// A host can have addresses that don't work here, as with IPv6 on many networks.
+func TestCheckedDialerTriesEveryAddress(t *testing.T) {
+	t.Parallel()
+	if ips, err := net.LookupHost("localhost"); err != nil || len(ips) < 2 {
+		t.Skipf("localhost only has %v (%v)", ips, err)
+	}
+	for _, addr := range []string{"127.0.0.1:0", "[::1]:0"} {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Skip(err)
+		}
+		defer l.Close()
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		conn, err := checkedDialer(&net.Dialer{Timeout: 2 * time.Second}, true)(t.Context(), "tcp", "localhost:"+port)
+		if err != nil {
+			t.Errorf("with a server on %s only: %v", l.Addr(), err)
+			continue
+		}
+		conn.Close()
+	}
+}
+
 func TestCheckedClientExemptsBaseHost(t *testing.T) {
 	t.Parallel()
 	// The registry base host is caller-directed, so it must be exempt from
@@ -419,30 +441,6 @@ func withProxy(t *testing.T, proxy *url.URL) {
 	orig := proxyFromEnvironment
 	proxyFromEnvironment = func(*http.Request) (*url.URL, error) { return proxy, nil }
 	t.Cleanup(func() { proxyFromEnvironment = orig })
-}
-
-func TestRedirectClientUsesProxy(t *testing.T) {
-	// Behind a proxy the CDN host is unreachable directly; the request
-	// must be handed to the proxy instead of dialed. .invalid never
-	// resolves locally, so success proves the request went via the proxy.
-	var gotHost atomic.Value
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotHost.Store(r.URL.Host)
-		fmt.Fprint(w, "blob")
-	}))
-	defer proxy.Close()
-	proxyURL, _ := url.Parse(proxy.URL)
-	withProxy(t, proxyURL)
-
-	client := NewRedirectClient("http://registry.example", false)
-	resp, err := client.Get("http://blobs.example.invalid/sha256-abc")
-	if err != nil {
-		t.Fatalf("download through proxy failed: %v", err)
-	}
-	defer resp.Body.Close()
-	if got := gotHost.Load(); got != "blobs.example.invalid" {
-		t.Errorf("proxy saw host %v, want blobs.example.invalid", got)
-	}
 }
 
 func TestConcurrentProxyAndDirectRequests(t *testing.T) {

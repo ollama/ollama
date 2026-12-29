@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -190,79 +191,38 @@ func ValidateRedirectTarget(ctx context.Context, loc *url.URL, baseURL string, a
 	return err
 }
 
-// checkedDialer resolves, validates, and dials a fixed IP so DNS rebinding
-// can't swap a private address in after validation.
+// checkedDialer refuses to connect to addresses that aren't public. It checks
+// the address of each connection, so DNS can't swap in another after a check.
 func checkedDialer(d *net.Dialer, allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	dial := d.DialContext
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-
-		dialHost := host
-		if ip := net.ParseIP(host); ip == nil {
-			ips, err := d.Resolver.LookupIP(ctx, "ip", host)
+	checked := *d
+	if !allowPrivate {
+		checked.ControlContext = func(_ context.Context, _, addr string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(addr)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			if len(ips) == 0 {
-				return nil, fmt.Errorf("no addresses for %s", host)
+			if ip := net.ParseIP(host); ip == nil || !isPublicIP(ip) {
+				return fmt.Errorf("%w: %s is not a public address", errRedirectNotAllowed, host)
 			}
-			for _, ip := range ips {
-				if !allowPrivate && !isPublicIP(ip) {
-					return nil, fmt.Errorf("%w: %s resolves to non-public %s", errRedirectNotAllowed, host, ip)
-				}
-			}
-			dialHost = ips[0].String()
-		} else if !allowPrivate && !isPublicIP(ip) {
-			return nil, fmt.Errorf("%w: %s is not a public address", errRedirectNotAllowed, ip)
+			return nil
 		}
-
-		conn, err := dial(ctx, network, net.JoinHostPort(dialHost, port))
-		if err != nil {
-			return nil, err
-		}
-		if tc, ok := conn.(*net.TCPConn); ok {
-			tc.SetKeepAlive(true)
-			tc.SetKeepAlivePeriod(3 * time.Minute)
-		}
-		return conn, nil
 	}
+	return checked.DialContext
 }
 
 // proxyFromEnvironment is http.ProxyFromEnvironment; tests replace it.
 var proxyFromEnvironment = http.ProxyFromEnvironment
-
-// NewRedirectClient returns a client for download URLs supplied by a registry.
-func NewRedirectClient(baseURL string, allowPrivate bool) *http.Client {
-	// Redirect destinations do not get the registry host's exemption.
-	client := newCheckedClient(baseURL, allowPrivate, false)
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		if err := ValidateRedirectScheme(req.URL, baseURL); err != nil {
-			return err
-		}
-		return ValidateRedirectTarget(req.Context(), req.URL, baseURL, allowPrivate)
-	}
-	return client
-}
 
 // checkedClient exempts the exact registry origin selected by the caller.
 func checkedClient(baseURL string, allowPrivate bool) *http.Client {
 	return newCheckedClient(baseURL, allowPrivate, true)
 }
 
-func newCheckedClient(baseURL string, allowPrivate, exemptBase bool) *http.Client {
-	var base *url.URL
-	if exemptBase {
-		base, _ = url.Parse(baseURL)
-	}
+func newCheckedClient(baseURL string, allowPrivate, http2 bool) *http.Client {
+	base, _ := url.Parse(baseURL)
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 3 * time.Minute}
 	rt := &checkedTransport{
-		baseURL: baseURL, base: base, allowPrivate: allowPrivate,
+		baseURL: baseURL, base: base, allowPrivate: allowPrivate, http2: http2,
 		proxyTransports: make(map[proxyTransportKey]*http.Transport),
 	}
 	rt.direct = newTransferTransport(nil, func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -270,7 +230,7 @@ func newCheckedClient(baseURL string, allowPrivate, exemptBase bool) *http.Clien
 			return dialer.DialContext(ctx, network, addr)
 		}
 		return checkedDialer(dialer, allowPrivate)(ctx, network, addr)
-	})
+	}, http2)
 	return &http.Client{
 		Transport: rt,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -311,11 +271,11 @@ func sameOrigin(a, b *url.URL) bool {
 	return strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
 }
 
-func newTransferTransport(proxy *url.URL, dial func(context.Context, string, string) (net.Conn, error)) *http.Transport {
+func newTransferTransport(proxy *url.URL, dial func(context.Context, string, string) (net.Conn, error), http2 bool) *http.Transport {
 	return &http.Transport{
 		Proxy: http.ProxyURL(proxy), DialContext: dial,
 		MaxIdleConns: 100, MaxIdleConnsPerHost: 100,
-		IdleConnTimeout: 90 * time.Second, ForceAttemptHTTP2: true,
+		IdleConnTimeout: 90 * time.Second, ForceAttemptHTTP2: http2,
 	}
 }
 
@@ -326,6 +286,7 @@ type checkedTransport struct {
 	baseURL         string
 	base            *url.URL
 	allowPrivate    bool
+	http2           bool
 	direct          *http.Transport
 	mu              sync.Mutex
 	proxyTransports map[proxyTransportKey]*http.Transport
@@ -366,7 +327,7 @@ func (t *checkedTransport) proxyTransport(key proxyTransportKey, proxy *url.URL)
 		}
 	}
 	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 3 * time.Minute}
-	tr := newTransferTransport(proxy, d.DialContext)
+	tr := newTransferTransport(proxy, d.DialContext, t.http2)
 	t.proxyTransports[key] = tr
 	return tr
 }

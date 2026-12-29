@@ -1564,19 +1564,24 @@ func (s *Server) PullHandler(c *gin.Context) {
 	go func() {
 		defer close(ch)
 		defer recoverStreamPanic(c.Request.Context(), ch)
-		fn := func(r api.ProgressResponse) {
-			ch <- r
+		ctx, cancel := context.WithCancel(c.Request.Context())
+		defer cancel()
+
+		// Nothing receives once the client has gone.
+		send := func(v any) {
+			select {
+			case ch <- v:
+			case <-ctx.Done():
+			}
 		}
+		fn := func(r api.ProgressResponse) { send(r) }
 
 		regOpts := &registryOptions{
 			Insecure: req.Insecure,
 		}
 
-		ctx, cancel := context.WithCancel(c.Request.Context())
-		defer cancel()
-
 		if err := PullModel(ctx, name.DisplayShortest(), runner, regOpts, fn); err != nil {
-			ch <- gin.H{"error": err.Error()}
+			send(gin.H{"error": err.Error()})
 			return
 		}
 

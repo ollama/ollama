@@ -12,6 +12,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -100,6 +103,158 @@ func TestPruneLayersSkipsRecentOrphans(t *testing.T) {
 	}
 	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
 		t.Fatalf("old orphan still exists: %v", err)
+	}
+}
+
+func TestPruneLayersKeepsRecentPartialDownloads(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	dir, err := manifest.BlobsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, age := range map[string]time.Duration{"recent": 6 * 24 * time.Hour, "stale": 8 * 24 * time.Hour} {
+		for _, suffix := range []string{"-partial", "-partial.json"} {
+			path := filepath.Join(dir, "sha256-"+name+suffix)
+			if err := os.WriteFile(path, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			when := time.Now().Add(-age)
+			if err := os.Chtimes(path, when, when); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := PruneLayers(); err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	files, _ := os.ReadDir(dir)
+	for _, f := range files {
+		kept = append(kept, f.Name())
+	}
+	if want := []string{"sha256-recent-partial", "sha256-recent-partial.json"}; !slices.Equal(kept, want) {
+		t.Errorf("kept %v, want %v", kept, want)
+	}
+}
+
+// A pull reports each layer in order, then the steps after, and one with
+// nothing to download says so.
+func TestPullModelProgress(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	blobs := make(map[string][]byte)
+	blob := func(mediaType, content string) manifest.Layer {
+		digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(content)))
+		blobs[digest] = []byte(content)
+		return manifest.Layer{MediaType: mediaType, Digest: digest, Size: int64(len(content))}
+	}
+	data, err := json.Marshal(manifest.Manifest{
+		SchemaVersion: 2,
+		MediaType:     manifest.MediaTypeManifest,
+		Config:        blob("application/vnd.docker.container.image.v1+json", "{}"),
+		Layers: []manifest.Layer{
+			blob("application/vnd.ollama.image.model", strings.Repeat("weights", 1000)),
+			blob("application/vnd.ollama.image.license", "license"),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			w.Write(data)
+		} else {
+			w.Write(blobs[path.Base(r.URL.Path)])
+		}
+	}))
+	defer ts.Close()
+
+	name := "http://" + strings.TrimPrefix(ts.URL, "http://") + "/test/model"
+	for i := range 2 {
+		var got []string
+		if err := PullModel(t.Context(), name, "", &registryOptions{Insecure: true}, func(r api.ProgressResponse) {
+			if r.Digest != "" && r.Completed < r.Total {
+				return
+			}
+			if len(got) == 0 || got[len(got)-1] != r.Status {
+				got = append(got, r.Status)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"pulling manifest"}
+		var m manifest.Manifest
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		for _, layer := range append(m.Layers, m.Config) {
+			want = append(want, "pulling "+layer.Digest[7:19])
+		}
+		want = append(want, "verifying sha256 digest", "writing manifest")
+		if i > 0 {
+			want = append(want, "removing unused layers") // the old manifest's own blob
+		}
+		want = append(want, "success")
+		if !slices.Equal(got, want) {
+			t.Errorf("got %q\nwant %q", got, want)
+		}
+	}
+}
+
+func TestPullModelPrunesReplacedTensors(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_NOPRUNE", "")
+	layer := func(s, mediaType string) manifest.Layer {
+		t.Helper()
+		l, err := manifest.NewLayer(strings.NewReader(s), mediaType)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	config := layer("{}", "application/vnd.ollama.image.config")
+	old := layer("old", manifest.MediaTypeImageTensor)
+	shared := layer("shared", manifest.MediaTypeImageTensor)
+	current := layer("new", manifest.MediaTypeImageTensor)
+	// A declared runner lets this exercise the tensor path without MLX.
+	data, err := json.Marshal(manifest.Manifest{
+		SchemaVersion: 2, MediaType: manifest.MediaTypeManifest, Runner: manifest.RunnerGGML,
+		Config: config, Layers: []manifest.Layer{current},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/manifests/") {
+			t.Errorf("unexpected cache miss for %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(data)
+	}))
+	defer ts.Close()
+	name := ts.URL + "/test/tensors"
+	if err := manifest.WriteManifest(model.ParseName(name), config, []manifest.Layer{old, shared}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.WriteManifest(model.ParseName("other"), config, []manifest.Layer{shared}); err != nil {
+		t.Fatal(err)
+	}
+	if err := PullModel(t.Context(), name, "", &registryOptions{Insecure: true}, func(api.ProgressResponse) {}); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []manifest.Layer{old, shared, current, config} {
+		p, err := manifest.BlobsPath(l.Digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = os.Stat(p)
+		if l.Digest == old.Digest {
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("replaced tensor should be gone, stat returned %v", err)
+			}
+		} else if err != nil {
+			t.Error(err)
+		}
 	}
 }
 
@@ -1334,15 +1489,13 @@ func TestPullModelManifest(t *testing.T) {
 }
 
 // TestPullModelDuplicateDigestVerifiesBlob pulls a manifest whose config and
-// layer share a digest. The registry redirects blob downloads via Location to
-// an "internal" path serving bytes that don't match the digest, so PullModel
-// must reject the pull with errDigestMismatch.
+// layer share a digest, from a registry that serves other bytes than the digest
+// promises. The pull must fail with errDigestMismatch and keep nothing.
 func TestPullModelDuplicateDigestVerifiesBlob(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
 	const bogusDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-	backendURL := ""
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/manifests/"):
@@ -1361,17 +1514,13 @@ func TestPullModelDuplicateDigestVerifiesBlob(t *testing.T) {
 					"size": 5
 				}]
 			}`, bogusDigest, bogusDigest)
-		case strings.Contains(r.URL.Path, "/internal/blobs/"):
-			w.Write([]byte("attacker-controlled-bytes"))
 		case strings.Contains(r.URL.Path, "/blobs/"):
-			w.Header().Set("Location", backendURL+"/internal"+r.URL.Path)
-			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("evil!"))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer ts.Close()
-	backendURL = ts.URL
 
 	u, err := url.Parse(ts.URL)
 	if err != nil {
@@ -1383,6 +1532,13 @@ func TestPullModelDuplicateDigestVerifiesBlob(t *testing.T) {
 	err = PullModel(t.Context(), n.String(), "", &registryOptions{Insecure: true}, func(api.ProgressResponse) {})
 	if !errors.Is(err, errDigestMismatch) {
 		t.Fatalf("PullModel = %v, want errDigestMismatch (unverified blob would persist)", err)
+	}
+	dir, err := manifest.BlobsPath("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("the pull kept %v (%v)", files, err)
 	}
 }
 
