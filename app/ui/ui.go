@@ -293,6 +293,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("GET /api/v1/inference-compute", handle(s.getInferenceCompute))
 	mux.Handle("POST /api/v1/model/upstream", handle(s.modelUpstream))
+	mux.Handle("POST /api/v1/update/check", handle(s.checkForUpdate))
 	mux.Handle("GET /api/v1/settings", handle(s.getSettings))
 	mux.Handle("POST /api/v1/settings", handle(s.settings))
 	mux.Handle("GET /api/v1/cloud", handle(s.getCloudSetting))
@@ -1614,6 +1615,34 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) error {
 	return json.NewEncoder(w).Encode(responses.SettingsResponse{
 		Settings: settings,
 	})
+}
+
+// checkForUpdate runs an update check now, for the Check for updates button in Settings.
+func (s *Server) checkForUpdate(w http.ResponseWriter, r *http.Request) error {
+	resp := responses.UpdateCheckResponse{
+		CurrentVersion:   version.Version,
+		UpdateDownloaded: updater.IsUpdatePending() || updater.UpdateDownloaded,
+	}
+	if !resp.UpdateDownloaded {
+		if s.Updater == nil {
+			return errors.New("update checks are not available")
+		}
+		available, update, err := s.Updater.CheckForUpdate(r.Context())
+		if err != nil {
+			return fmt.Errorf("unable to check for updates: %w", err)
+		}
+		resp.UpdateAvailable = available
+		resp.UpdateVersion = update.UpdateVersion
+		if available {
+			if settings, err := s.Store.Settings(); err == nil && settings.AutoUpdateEnabled {
+				// Let the background checker download it as usual.
+				s.Updater.TriggerImmediateCheck()
+			}
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	return json.NewEncoder(w).Encode(resp)
 }
 
 func (s *Server) cloudSetting(w http.ResponseWriter, r *http.Request) error {

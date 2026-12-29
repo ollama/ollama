@@ -24,6 +24,7 @@ import {
   ArrowDownTrayIcon,
   ArrowPathIcon,
 } from "@heroicons/react/20/solid";
+import AboutSettings from "@/components/AboutSettings";
 import { Settings as SettingsType } from "@/gotypes";
 import { isWindowsPlatform } from "@/lib/platform";
 import { settingsMutationScope } from "@/lib/settingsMutationScope";
@@ -781,6 +782,8 @@ export default function Settings() {
               </div>
             </div>
           )}
+
+          <AboutSettings autoUpdateEnabled={settings.AutoUpdateEnabled} />
 
           {/* Reset button */}
           <div className="flex items-center justify-between gap-4 px-4">

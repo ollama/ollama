@@ -97,6 +97,14 @@ type SettingsResponse struct {
 	Settings store.Settings `json:"settings"`
 }
 
+type UpdateCheckResponse struct {
+	CurrentVersion  string `json:"currentVersion"`
+	UpdateAvailable bool   `json:"updateAvailable"`
+	UpdateVersion   string `json:"updateVersion,omitempty"`
+	// UpdateDownloaded is true when an update is already staged and installs on restart.
+	UpdateDownloaded bool `json:"updateDownloaded"`
+}
+
 type HealthResponse struct {
 	Healthy bool `json:"healthy"`
 }

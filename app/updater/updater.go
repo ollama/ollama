@@ -51,11 +51,23 @@ type UpdateResponse struct {
 }
 
 func (u *Updater) checkForUpdate(ctx context.Context) (bool, UpdateResponse) {
+	available, updateResp, err := u.CheckForUpdate(ctx)
+	if err != nil {
+		slog.Warn(fmt.Sprintf("failed to check for update: %s", err))
+		return false, updateResp
+	}
+	return available, updateResp
+}
+
+// CheckForUpdate asks the update server whether a newer release is available.
+// Unlike the background checker, it reports why a check failed, so callers such
+// as the Settings page can tell "up to date" apart from "could not check".
+func (u *Updater) CheckForUpdate(ctx context.Context) (bool, UpdateResponse, error) {
 	var updateResp UpdateResponse
 
 	requestURL, err := url.Parse(UpdateCheckURLBase)
 	if err != nil {
-		return false, updateResp
+		return false, updateResp, err
 	}
 
 	query := requestURL.Query()
@@ -92,8 +104,7 @@ func (u *Updater) checkForUpdate(ctx context.Context) (bool, UpdateResponse) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
 	if err != nil {
-		slog.Warn(fmt.Sprintf("failed to check for update: %s", err))
-		return false, updateResp
+		return false, updateResp, err
 	}
 	if signature != "" {
 		req.Header.Set("Authorization", signature)
@@ -104,34 +115,32 @@ func (u *Updater) checkForUpdate(ctx context.Context) (bool, UpdateResponse) {
 	slog.Debug("checking for available update", "requestURL", requestURL, "User-Agent", ua)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		slog.Warn(fmt.Sprintf("failed to check for update: %s", err))
-		return false, updateResp
+		return false, updateResp, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNoContent {
 		slog.Debug("check update response 204 (current version is up to date)")
-		return false, updateResp
+		return false, updateResp, nil
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		slog.Warn(fmt.Sprintf("failed to read body response: %s", err))
+		return false, updateResp, fmt.Errorf("failed to read body response: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		slog.Info(fmt.Sprintf("check update error %d - %.96s", resp.StatusCode, string(body)))
-		return false, updateResp
+		return false, updateResp, fmt.Errorf("update server returned %d", resp.StatusCode)
 	}
 	err = json.Unmarshal(body, &updateResp)
 	if err != nil {
-		slog.Warn(fmt.Sprintf("malformed response checking for update: %s", err))
-		return false, updateResp
+		return false, updateResp, fmt.Errorf("malformed response checking for update: %w", err)
 	}
 	// Extract the version string from the URL in the github release artifact path
 	updateResp.UpdateVersion = path.Base(path.Dir(updateResp.UpdateURL))
 
 	slog.Info("New update available at " + updateResp.UpdateURL)
-	return true, updateResp
+	return true, updateResp, nil
 }
 
 func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateResponse) error {

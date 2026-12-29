@@ -1315,3 +1315,72 @@ func TestSettingsPreservesConcurrentCodexDesktopAcknowledgment(t *testing.T) {
 		t.Error("settings response returned a stale acknowledgment")
 	}
 }
+
+func TestHandleCheckForUpdate(t *testing.T) {
+	oldUpdateCheckURLBase := updater.UpdateCheckURLBase
+	t.Cleanup(func() { updater.UpdateCheckURLBase = oldUpdateCheckURLBase })
+
+	newServer := func(t *testing.T) *Server {
+		t.Helper()
+		testStore := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+		t.Cleanup(func() { testStore.Close() })
+		return &Server{Store: testStore, Updater: &updater.Updater{Store: testStore}, Restart: func() {}}
+	}
+	check := func(t *testing.T, server *Server) (responses.UpdateCheckResponse, error) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		err := server.checkForUpdate(rr, httptest.NewRequest("POST", "/api/v1/update/check", nil))
+		var resp responses.UpdateCheckResponse
+		if err == nil {
+			if decodeErr := json.NewDecoder(rr.Body).Decode(&resp); decodeErr != nil {
+				t.Fatalf("failed to decode response: %v", decodeErr)
+			}
+		}
+		return resp, err
+	}
+
+	t.Run("reports an available update", func(t *testing.T) {
+		var updateServer *httptest.Server
+		updateServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"url": "%s/v9.9.9/OllamaSetup.exe"}`, updateServer.URL)
+		}))
+		defer updateServer.Close()
+		updater.UpdateCheckURLBase = updateServer.URL + "/update.json"
+
+		resp, err := check(t, newServer(t))
+		if err != nil {
+			t.Fatalf("checkForUpdate() error = %v", err)
+		}
+		if !resp.UpdateAvailable || resp.UpdateVersion != "v9.9.9" || resp.CurrentVersion == "" {
+			t.Fatalf("unexpected response %+v", resp)
+		}
+	})
+
+	t.Run("reports up to date", func(t *testing.T) {
+		updateServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer updateServer.Close()
+		updater.UpdateCheckURLBase = updateServer.URL + "/update.json"
+
+		resp, err := check(t, newServer(t))
+		if err != nil {
+			t.Fatalf("checkForUpdate() error = %v", err)
+		}
+		if resp.UpdateAvailable || resp.UpdateVersion != "" {
+			t.Fatalf("unexpected response %+v", resp)
+		}
+	})
+
+	t.Run("returns an error when the check fails", func(t *testing.T) {
+		updateServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}))
+		defer updateServer.Close()
+		updater.UpdateCheckURLBase = updateServer.URL + "/update.json"
+
+		if _, err := check(t, newServer(t)); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+}
