@@ -57,6 +57,66 @@ beforeEach(async () => {
   await page.openChat("a");
 });
 
+test("a late settings refresh cannot undo an opt-out on the next edit", async (t) => {
+  t.after(() => {
+    delete go["ollama.get"];
+    delete go["ollama.set"];
+  });
+  for (const key of ["autoUpdate", "cloud", "expose"]) {
+    let saved = {
+      autoUpdate: true,
+      cloud: true,
+      expose: true,
+      contextLength: 0,
+    };
+    let finish;
+    const writes = [];
+    go["ollama.get"] = () => {
+      const old = saved;
+      return new Promise((resolve) => (finish = () => resolve(old)));
+    };
+    go["ollama.set"] = ({ ollama }) => {
+      writes.push(ollama);
+      return (saved = { ...saved, ...ollama });
+    };
+    page.keep("ollama", saved);
+    const stale = page.refresh("ollama");
+    await page.setOllama({ [key]: false });
+    finish();
+    assert.equal((await stale)[key], false);
+    await page.setOllama({ contextLength: 8192 });
+    assert.equal(saved[key], false);
+    assert.deepEqual(writes, [{ [key]: false }, { contextLength: 8192 }]);
+  }
+});
+
+test("server edits and reset run in order even after a failed write", async (t) => {
+  t.after(() => {
+    delete go["ollama.set"];
+    delete go["ollama.reset"];
+  });
+  const writes = [];
+  let fail;
+  go["ollama.set"] = ({ ollama }) => {
+    writes.push(ollama);
+    if (writes.length === 1) return new Promise((_, reject) => (fail = reject));
+    return ollama;
+  };
+  go["ollama.reset"] = () => {
+    writes.push("reset");
+    return {};
+  };
+  const first = page.setOllama({ cloud: false });
+  const second = page.setOllama({ cloud: true });
+  const reset = page.setOllama("reset");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(writes, [{ cloud: false }]);
+  fail(new Error("failed to save"));
+  await assert.rejects(first);
+  await Promise.all([second, reset]);
+  assert.deepEqual(writes, [{ cloud: false }, { cloud: true }, "reset"]);
+});
+
 test("changing approval mode only affects that chat, including with Shift+Tab", async (t) => {
   go["app.state"] = () => ({ prefs: { agent: true, model: "local" } });
   await page.refreshState();

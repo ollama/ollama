@@ -195,6 +195,16 @@ func (s *Server) ollama(ctx context.Context) (Ollama, error) {
 	if err != nil {
 		return Ollama{}, err
 	}
+	o := ollamaSettings(settings, disabled, source)
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	if info, err := logged(ctx); err == nil {
+		o.DefaultContextLength = info.DefaultContextLength
+	}
+	return o, nil
+}
+
+func ollamaSettings(settings store.Settings, disabled bool, source string) Ollama {
 	o := Ollama{
 		Cloud:         !disabled,
 		CloudLocked:   source == "env" || source == "both",
@@ -207,22 +217,30 @@ func (s *Server) ollama(ctx context.Context) (Ollama, error) {
 		o.Models = envconfig.Models()
 	}
 	o.ModelsDefault = o.Models == envconfig.Models()
-	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-	if info, err := logged(ctx); err == nil {
-		o.DefaultContextLength = info.DefaultContextLength
-	}
-	return o, nil
+	return o
 }
 
-// setOllama changes how Ollama runs. The server starts again for the
-// settings it reads only when it starts.
-func (s *Server) setOllama(o Ollama) error {
+// setOllama applies just the fields the person changed. A nil change resets
+// the server and update settings to their defaults.
+func (s *Server) setOllama(change json.RawMessage) error {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 	old, err := s.Store.Settings()
 	if err != nil {
 		return err
+	}
+	// Read both sources before saving. Otherwise a retry sees the new
+	// database values and skips the restart that never happened.
+	disabled, source, err := s.Store.CloudStatus()
+	if err != nil {
+		return err
+	}
+	o := Ollama{Cloud: true, AutoUpdate: true}
+	if change != nil {
+		o = ollamaSettings(old, disabled, source)
+		if err := decode(change, &o); err != nil {
+			return err
+		}
 	}
 	// A new place for models must be a folder. None is the default one.
 	o.Models = cmp.Or(o.Models, envconfig.Models())
@@ -239,35 +257,19 @@ func (s *Server) setOllama(o Ollama) error {
 	if err := s.Store.SetSettings(n); err != nil {
 		return err
 	}
-	disabled, source, err := s.Store.CloudStatus()
-	if err != nil {
-		return err
-	}
-	// OLLAMA_NO_CLOUD keeps cloud off whatever the setting says.
-	cloud := o.Cloud == disabled && source != "env" && source != "both"
-	if cloud {
-		if err := s.Store.SetCloudEnabled(o.Cloud); err != nil {
-			return err
-		}
+	// Apply the committed settings even if the separate cloud write fails.
+	restart := old.Expose != n.Expose || old.Models != n.Models || old.ContextLength != n.ContextLength
+	if o.Cloud == disabled && source != "env" && source != "both" {
+		err = s.Store.SetCloudEnabled(o.Cloud)
+		restart = restart || err == nil
 	}
 	if old.AutoUpdateEnabled != n.AutoUpdateEnabled && s.Host.AutoUpdate != nil {
 		s.Host.AutoUpdate(n.AutoUpdateEnabled)
 	}
-	if (cloud || old.Expose != n.Expose || old.Models != n.Models || old.ContextLength != n.ContextLength) && s.Host.RestartServer != nil {
+	if restart && s.Host.RestartServer != nil {
 		s.Host.RestartServer()
 	}
-	return nil
-}
-
-// reset puts how Ollama runs back as it was at first. The page resets the
-// models connected apps use, since an app may need to restart for it.
-func (s *Server) reset(ctx context.Context) error {
-	o, err := s.ollama(ctx)
-	if err != nil {
-		return err
-	}
-	o.Cloud, o.Expose, o.Models, o.ContextLength, o.AutoUpdate = true, false, "", 0, true
-	return s.setOllama(o)
+	return err
 }
 
 // onboarding reports whether the person still has onboarding to do.
