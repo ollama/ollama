@@ -1393,5 +1393,3 @@ func TestFormatParamsRejectsNonFiniteFloats(t *testing.T) {
 	require.Equal(t, float32(0.7), out["temperature"])
 }
 
-
-
