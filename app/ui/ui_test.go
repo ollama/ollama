@@ -1048,6 +1048,51 @@ func TestSettingsPreservesClaudeDesktopUsedWhenOmitted(t *testing.T) {
 	}
 }
 
+func TestSettingsPreservesCustomInstructionsWhenOmitted(t *testing.T) {
+	testStore := &store.Store{
+		DBPath: filepath.Join(t.TempDir(), "db.sqlite"),
+	}
+	defer testStore.Close()
+
+	settings, err := testStore.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.CustomInstructions = "Reply in Spanish."
+	if err := testStore.SetSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+
+	payload, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "CustomInstructions")
+	payload, err = json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := &Server{Store: testStore, Restart: func() {}}
+	req := httptest.NewRequest("POST", "/api/v1/settings", bytes.NewReader(payload))
+	rr := httptest.NewRecorder()
+	if err := server.settings(rr, req); err != nil {
+		t.Fatalf("settings() error = %v", err)
+	}
+
+	saved, err := testStore.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.CustomInstructions != "Reply in Spanish." {
+		t.Fatalf("CustomInstructions = %q, want it preserved", saved.CustomInstructions)
+	}
+}
+
 func TestSettingsToggleAutoUpdateOn_WithPendingUpdate_ShowsNotification(t *testing.T) {
 	testStore := &store.Store{
 		DBPath: filepath.Join(t.TempDir(), "db.sqlite"),
@@ -1313,5 +1358,92 @@ func TestSettingsPreservesConcurrentCodexDesktopAcknowledgment(t *testing.T) {
 	}
 	if !response.Settings.CodexDesktopUsed {
 		t.Error("settings response returned a stale acknowledgment")
+	}
+}
+
+func TestBuildChatRequestCustomInstructions(t *testing.T) {
+	user := store.NewMessage("user", "hi", nil)
+	system := store.NewMessage("system", "chat-specific prompt", nil)
+
+	tests := []struct {
+		name         string
+		messages     []store.Message
+		instructions string
+		want         []api.Message
+	}{
+		{
+			name:     "no instructions",
+			messages: []store.Message{user},
+			want:     []api.Message{{Role: "user", Content: "hi"}},
+		},
+		{
+			name:         "whitespace only instructions are ignored",
+			messages:     []store.Message{user},
+			instructions: "  \n\t ",
+			want:         []api.Message{{Role: "user", Content: "hi"}},
+		},
+		{
+			name:         "instructions become a leading system message",
+			messages:     []store.Message{user},
+			instructions: "  Be brief.\n",
+			want: []api.Message{
+				{Role: "system", Content: "Be brief."},
+				{Role: "user", Content: "hi"},
+			},
+		},
+		{
+			name:         "chat with its own system message keeps it",
+			messages:     []store.Message{system, user},
+			instructions: "Be brief.",
+			want: []api.Message{
+				{Role: "system", Content: "chat-specific prompt"},
+				{Role: "user", Content: "hi"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := &Server{}
+			req, err := server.buildChatRequest(&store.Chat{Messages: tt.messages}, "test-model", nil, nil, tt.instructions)
+			if err != nil {
+				t.Fatalf("buildChatRequest() error = %v", err)
+			}
+			if len(req.Messages) != len(tt.want) {
+				t.Fatalf("got %d messages, want %d: %+v", len(req.Messages), len(tt.want), req.Messages)
+			}
+			for i, want := range tt.want {
+				got := req.Messages[i]
+				if got.Role != want.Role || got.Content != want.Content {
+					t.Errorf("message %d = {%s %q}, want {%s %q}", i, got.Role, got.Content, want.Role, want.Content)
+				}
+			}
+		})
+	}
+}
+
+func TestHandlePostApiSettingsCustomInstructions(t *testing.T) {
+	testStore := &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}
+	defer testStore.Close()
+
+	body, err := json.Marshal(store.Settings{CustomInstructions: "Reply in Spanish."})
+	if err != nil {
+		t.Fatalf("failed to marshal test body: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/v1/settings", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+
+	server := &Server{Store: testStore, Restart: func() {}}
+	if err := server.settings(rr, req); err != nil {
+		t.Fatalf("settings() error = %v", err)
+	}
+
+	saved, err := testStore.Settings()
+	if err != nil {
+		t.Fatalf("failed to retrieve saved settings: %v", err)
+	}
+	if saved.CustomInstructions != "Reply in Spanish." {
+		t.Fatalf("CustomInstructions = %q, want %q", saved.CustomInstructions, "Reply in Spanish.")
 	}
 }

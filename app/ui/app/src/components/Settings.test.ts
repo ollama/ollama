@@ -233,4 +233,24 @@ describe("Settings defaults", () => {
     expect(updateSettings.mock.calls[1][0]).toBe(previousSettings);
     expect(onSaved).not.toHaveBeenCalled();
   });
+
+  it("keeps custom instructions when resetting to defaults", async () => {
+    const updateSettings = vi.fn().mockResolvedValue(undefined);
+
+    await applySettingsDefaults({
+      updateSettings,
+      updateCloud: vi.fn().mockResolvedValue(undefined),
+      resetChatGPTModels: vi.fn().mockResolvedValue(true),
+      resetClaudeMappings: vi.fn().mockResolvedValue(true),
+      currentSettings: currentSettings({
+        CustomInstructions: "Answer in British English.",
+      }),
+      cloudSource: "none",
+      onSaved: vi.fn(),
+    });
+
+    expect(updateSettings.mock.calls[0][0]).toMatchObject({
+      CustomInstructions: "Answer in British English.",
+    });
+  });
 });
