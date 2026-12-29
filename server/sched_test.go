@@ -1008,6 +1008,17 @@ func TestSchedNeedsReload(t *testing.T) {
 	req.opts.NumGPU = -1
 	resp = runner.needsReload(ctx, req)
 	require.False(t, resp)
+
+	req.model.DraftPath = "draft1.gguf"
+	resp = runner.needsReload(ctx, req)
+	require.True(t, resp)
+	req.model.DraftPath = runner.model.Load().DraftPath
+	req.model.DraftShardPaths = []string{"draft-shard1.gguf"}
+	resp = runner.needsReload(ctx, req)
+	require.True(t, resp)
+	req.model.DraftShardPaths = runner.model.Load().DraftShardPaths
+	resp = runner.needsReload(ctx, req)
+	require.False(t, resp)
 	runner.model.Load().ProjectorPaths = nil
 	req.model.ProjectorPaths = nil
 	req.model.ModelPath = "model.gguf"
