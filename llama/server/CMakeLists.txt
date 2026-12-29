@@ -532,6 +532,16 @@ if(OLLAMA_RUNNER_DIR)
 
         # Find the actual ggml-cuda target to get its runtime dependencies
         if(TARGET ggml-cuda)
+            # cudart64_12.dll omits the minor version, and ggml's ARCHS list
+            # doesn't distinguish machine code from PTX-only targets.
+            get_target_property(_cuda_archs ggml-cuda CUDA_ARCHITECTURES)
+            list(JOIN _cuda_archs "\",\"" _cuda_archs)
+            file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cuda.json"
+                "{\"major\":${CUDAToolkit_VERSION_MAJOR},\"minor\":${CUDAToolkit_VERSION_MINOR},"
+                "\"architectures\":[\"${_cuda_archs}\"]}\n")
+            install(FILES "${CMAKE_CURRENT_BINARY_DIR}/cuda.json"
+                DESTINATION "${_base_dest}/${OLLAMA_RUNNER_DIR}" COMPONENT llama-server)
+
             install(TARGETS ggml-cuda
                 RUNTIME_DEPENDENCIES
                     DIRECTORIES ${_cuda_redist_dir} ${CUDAToolkit_BIN_DIR} ${CUDAToolkit_LIBRARY_DIR}
