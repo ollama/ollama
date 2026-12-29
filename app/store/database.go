@@ -13,10 +13,9 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-// currentSchemaVersion defines the current database schema version. Versions
-// 20 to 24 were only in test builds.
+// currentSchemaVersion defines the current database schema version.
 // Increment this when making schema changes that require migrations.
-const currentSchemaVersion = 25
+const currentSchemaVersion = 20
 
 // database wraps the SQLite connection.
 // SQLite handles its own locking for concurrent access:
@@ -292,11 +291,11 @@ func (db *database) migrate() error {
 				return fmt.Errorf("migrate v18 to v19: %w", err)
 			}
 			version = 19
-		case 19, 20, 21, 22, 23, 24:
-			if err := db.migrateV19ToV25(); err != nil {
-				return fmt.Errorf("migrate v19 to v25: %w", err)
+		case 19:
+			if err := db.migrateV19ToV20(); err != nil {
+				return fmt.Errorf("migrate v19 to v20: %w", err)
 			}
-			version = 25
+			version = 20
 		default:
 			// If we have a version we don't recognize, just set it to current
 			// This might happen during development
@@ -608,9 +607,9 @@ func (db *database) migrateV18ToV19() error {
 	return err
 }
 
-// migrateV19ToV25 adds the app's settings and chat metadata and drops the
+// migrateV19ToV20 adds the app's settings and chat metadata and drops the
 // cached account. Existing chats start in Ask.
-func (db *database) migrateV19ToV25() error {
+func (db *database) migrateV19ToV20() error {
 	for _, column := range []string{
 		`settings ADD COLUMN appearance TEXT NOT NULL DEFAULT ''`,
 		`settings ADD COLUMN developer_mode BOOLEAN NOT NULL DEFAULT 0`,
@@ -623,7 +622,7 @@ func (db *database) migrateV19ToV25() error {
 			return fmt.Errorf("alter table %s: %w", column, err)
 		}
 	}
-	_, err := db.conn.Exec(`DROP TABLE IF EXISTS users; UPDATE settings SET schema_version = 25`)
+	_, err := db.conn.Exec(`DROP TABLE IF EXISTS users; UPDATE settings SET schema_version = 20`)
 	return err
 }
 
