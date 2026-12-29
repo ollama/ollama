@@ -10,6 +10,44 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+func TestNemotron3NanoRenderer_StandaloneThinkToggles(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		message  api.Message
+		think    *api.ThinkValue
+		expected string
+	}{
+		{
+			name:     "path does not enable thinking",
+			message:  api.Message{Role: "user", Content: "Fix src/thinking/plan.py and docs/think"},
+			think:    thinkFalse(),
+			expected: "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nFix src/thinking/plan.py and docs/think<|im_end|>\n<|im_start|>assistant\n<think></think>",
+		},
+		{
+			name:     "system paths do not disable thinking",
+			message:  api.Message{Role: "system", Content: "Read /no_think/config and src/no_think"},
+			think:    thinkTrue(),
+			expected: "<|im_start|>system\nRead /no_think/config and src/no_think<|im_end|>\n<|im_start|>assistant\n<think>\n",
+		},
+		{
+			name:     "remove only standalone toggles and preserve spacing",
+			message:  api.Message{Role: "user", Content: "src/think\t/no_think\n/thinker </think>"},
+			think:    thinkTrue(),
+			expected: "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nsrc/think\t\n/thinker </think><|im_end|>\n<|im_start|>assistant\n<think></think>",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := RenderWithRenderer("nemotron-3-nano", []api.Message{tt.message}, nil, tt.think)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tt.expected, got); diff != "" {
+				t.Fatalf("mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestNemotron3NanoRenderer_Images(t *testing.T) {
 	tests := []struct {
 		name     string
