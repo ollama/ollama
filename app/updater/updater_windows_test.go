@@ -17,7 +17,7 @@ func TestVerifyDownloadRejectsUnsignedWindowsInstaller(t *testing.T) {
 
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	UpdateStageDir = t.TempDir()
-	bundle := filepath.Join(UpdateStageDir, "etag", "OllamaSetup.exe")
+	bundle := filepath.Join(UpdateStageDir, "update-1", "OllamaSetup.exe")
 	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -25,7 +25,7 @@ func TestVerifyDownloadRejectsUnsignedWindowsInstaller(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := verifyDownload()
+	err := verifyDownload(bundle)
 	if err == nil || !strings.Contains(err.Error(), "signature verification failed") {
 		t.Fatalf("expected signature verification failure, got %v", err)
 	}
@@ -53,7 +53,7 @@ func TestDoUpgradeAtStartupRejectsUnsignedWindowsInstaller(t *testing.T) {
 	UpgradeMarkerFile = filepath.Join(runDir, "upgraded")
 	VerifyDownload = verifyDownload
 
-	bundle := filepath.Join(UpdateStageDir, "etag", "OllamaSetup.exe")
+	bundle := filepath.Join(UpdateStageDir, "update-1", "OllamaSetup.exe")
 	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -61,6 +61,7 @@ func TestDoUpgradeAtStartupRejectsUnsignedWindowsInstaller(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	publishFixture(t, bundle)
 	err := DoUpgradeAtStartup()
 	if err == nil || !strings.Contains(err.Error(), "signature verification failed") {
 		t.Fatalf("expected signature verification failure, got %v", err)

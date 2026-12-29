@@ -32,7 +32,6 @@ import (
 
 var (
 	UpdateCheckURLBase      = "https://ollama.com/api/update"
-	UpdateDownloaded        = false
 	UpdateCheckInterval     = 60 * 60 * time.Second
 	UpdateCheckInitialDelay = 3 * time.Second // 30 * time.Second
 
@@ -42,7 +41,7 @@ var (
 	Installer         string
 	UserAgentOS       string
 
-	VerifyDownload func() error
+	VerifyDownload func(string) error
 )
 
 // TODO - maybe move up to the API package?
@@ -144,19 +143,34 @@ func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateRespo
 	// Limit inactivity, not the total time needed to transfer a large update.
 	downloadCtx, cancel := context.WithCancel(ctx)
 	u.cancelDownloadLock.Lock()
+	if u.installing || u.downloadDone != nil {
+		u.cancelDownloadLock.Unlock()
+		cancel()
+		return errUpdateBusy
+	}
 	if until := u.retryAfter; time.Now().Before(until) {
 		u.cancelDownloadLock.Unlock()
 		cancel()
 		return fmt.Errorf("update download deferred until %s", until)
 	}
 	u.cancelDownload = cancel
+	u.downloadDone = make(chan struct{})
 	u.cancelDownloadLock.Unlock()
 	defer func() {
 		u.cancelDownloadLock.Lock()
 		u.cancelDownload = nil
+		close(u.downloadDone)
+		u.downloadDone = nil
 		u.cancelDownloadLock.Unlock()
 		cancel()
 	}()
+
+	// Signal completion only after releasing the stage for installation.
+	lock, err := lockStage()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 
 	// In case of slow downloads, continue the update check in the background.
 	// Drain the goroutine before returning: it reads package-level knobs
@@ -182,7 +196,7 @@ func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateRespo
 		if err := downloadCtx.Err(); err != nil {
 			return err
 		}
-		err := u.downloadAttempt(downloadCtx, updateResp.UpdateURL)
+		err := u.downloadAttempt(downloadCtx, updateResp)
 		if downloadCtx.Err() != nil {
 			return downloadCtx.Err()
 		}
@@ -279,7 +293,8 @@ func (r progressReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (u *Updater) downloadAttempt(ctx context.Context, address string) error {
+func (u *Updater) downloadAttempt(ctx context.Context, release UpdateResponse) error {
+	address := release.UpdateURL
 	headCtx, cancelHead := context.WithTimeout(ctx, 30*time.Second)
 	head, err := u.request(headCtx, http.MethodHead, address)
 	cancelHead()
@@ -287,22 +302,21 @@ func (u *Updater) downloadAttempt(ctx context.Context, address string) error {
 		return err
 	}
 	head.Body.Close()
-	filename := Installer
 	_, params, err := mime.ParseMediaType(head.Header.Get("Content-Disposition"))
 	if err == nil && params["filename"] != "" {
-		filename = params["filename"]
+		if _, err := safeUpdateFilename(params["filename"]); err != nil {
+			return err
+		}
 	}
 
-	stageFilename, err := updateStagePath(UpdateStageDir, head.Header.Get("ETag"), filename)
-	if err != nil {
-		return err
-	}
-	if _, err := os.Stat(stageFilename); err == nil {
-		UpdateDownloaded = true
+	// The regular check only needs metadata. Installation checks the
+	// contents again under the stage lock before using the file.
+	pending, _ := readPending()
+	if etag := head.Header.Get("ETag"); etag != "" && pending != nil &&
+		pending.UpdateResponse == release && pending.ETag == etag {
 		return nil
 	}
 
-	cleanupOldDownloads(UpdateStageDir)
 	transferCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	timer := time.AfterFunc(downloadIdleTimeout, func() { cancel(context.DeadlineExceeded) })
@@ -314,20 +328,24 @@ func (u *Updater) downloadAttempt(ctx context.Context, address string) error {
 	defer resp.Body.Close()
 	timer.Reset(downloadIdleTimeout)
 
-	stageFilename, err = updateStagePath(UpdateStageDir, resp.Header.Get("ETag"), filename)
+	dir, err := os.MkdirTemp(UpdateStageDir, "update-")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(stageFilename), 0o700); err != nil {
-		return err
-	}
-
-	fp, err := os.CreateTemp(filepath.Dir(stageFilename), "*.partial")
+	published := false
+	defer func() {
+		if !published {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	stage := stagedUpdate{UpdateResponse: release, FromVersion: version.Version, Dir: filepath.Base(dir), ETag: resp.Header.Get("ETag")}
+	partial := stage.path() + ".partial"
+	fp, err := os.OpenFile(partial, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(fp.Name())
-	n, copyErr := io.Copy(fp, progressReader{resp.Body, timer})
+	digest := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(fp, digest), progressReader{resp.Body, timer})
 	timer.Stop()
 	closeErr := fp.Close()
 	// Once bytes have arrived, leave a fresh download to the next check.
@@ -349,38 +367,23 @@ func (u *Updater) downloadAttempt(ctx context.Context, address string) error {
 	if resp.ContentLength >= 0 && n != resp.ContentLength {
 		return io.ErrUnexpectedEOF
 	}
-	if err := os.Rename(fp.Name(), stageFilename); err != nil {
-		return fmt.Errorf("stage payload: %w", err)
+	stage.Size = n
+	stage.SHA256 = hex.EncodeToString(digest.Sum(nil))
+	if err := os.Rename(partial, stage.path()); err != nil {
+		return err
 	}
-	if err := VerifyDownload(); err != nil {
-		_ = os.Remove(stageFilename)
+	if err := VerifyDownload(stage.path()); err != nil {
 		return fmt.Errorf("verify download: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		_ = os.Remove(stageFilename)
 		return err
 	}
-	UpdateDownloaded = true
+	if err := stage.publish(); err != nil {
+		return err
+	}
+	published = true
+	cleanupStage(&stage)
 	return nil
-}
-
-func updateStagePath(stageDir, etag, filename string) (string, error) {
-	filename, err := safeUpdateFilename(filename)
-	if err != nil {
-		return "", err
-	}
-
-	stageDir, err = filepath.Abs(stageDir)
-	if err != nil {
-		return "", fmt.Errorf("resolve update stage dir: %w", err)
-	}
-
-	stageFilename := filepath.Join(stageDir, updateStageETagDir(etag), filename)
-	if err := ensurePathInDir(stageDir, stageFilename); err != nil {
-		return "", err
-	}
-
-	return stageFilename, nil
 }
 
 func safeUpdateFilename(filename string) (string, error) {
@@ -397,68 +400,13 @@ func safeUpdateFilename(filename string) (string, error) {
 	return filename, nil
 }
 
-func updateStageETagDir(etag string) string {
-	etag = strings.Trim(strings.TrimSpace(etag), "\"")
-	if etag == "" {
-		slog.Debug("no etag detected, falling back to filename based dedup")
-		return "_"
-	}
-
-	sum := sha256.Sum256([]byte(etag))
-	return hex.EncodeToString(sum[:])
-}
-
-func ensurePathInDir(dir, name string) error {
-	rel, err := filepath.Rel(dir, name)
-	if err != nil {
-		return fmt.Errorf("resolve update staging path: %w", err)
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return fmt.Errorf("update staging path escapes stage dir: %s", name)
-	}
-	return nil
-}
-
-func cleanupOldDownloads(stageDir string) {
-	files, err := os.ReadDir(stageDir)
-	if err != nil && errors.Is(err, os.ErrNotExist) {
-		// Expected behavior on first run
-		return
-	} else if err != nil {
-		slog.Warn(fmt.Sprintf("failed to list stage dir: %s", err))
-		return
-	}
-	for _, file := range files {
-		fullname := filepath.Join(stageDir, file.Name())
-		slog.Debug("cleaning up old download: " + fullname)
-		err = os.RemoveAll(fullname)
-		if err != nil {
-			slog.Warn(fmt.Sprintf("failed to cleanup stale update download %s", err))
-		}
-	}
-}
-
-// cleanupPartialDownloads removes downloads left behind when the app was killed
-// before they finished. No download may be running.
-func cleanupPartialDownloads(stageDir string) {
-	files, err := filepath.Glob(filepath.Join(stageDir, "*", "*.partial"))
-	if err != nil {
-		slog.Warn("failed to look up partial update downloads", "error", err)
-		return
-	}
-	for _, file := range files {
-		slog.Debug("removing partial update download", "file", file)
-		if err := os.Remove(file); err != nil {
-			slog.Warn("failed to remove partial update download", "error", err)
-		}
-	}
-}
-
 type Updater struct {
 	client             *http.Client
 	Store              *store.Store
 	retryAfter         time.Time
 	cancelDownload     context.CancelFunc
+	downloadDone       chan struct{}
+	installing         bool
 	cancelDownloadLock sync.Mutex
 	checkNow           chan struct{}
 }
@@ -495,7 +443,7 @@ func (u *Updater) startBackgroundUpdaterChecker(ctx context.Context, cb func(str
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		cleanupPartialDownloads(UpdateStageDir)
+		cleanupPartialDownloads()
 		cleanupInstallFiles()
 		// Don't blast an update message immediately after startup
 		initialDelay := time.NewTimer(UpdateCheckInitialDelay)

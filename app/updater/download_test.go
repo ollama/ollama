@@ -50,7 +50,7 @@ func TestDownloadRetries(t *testing.T) {
 			setupUpdateTest(t)
 			synctest.Test(t, func(t *testing.T) {
 				var attempts, verified int
-				VerifyDownload = func() error {
+				VerifyDownload = func(string) error {
 					verified++
 					if tt.name == "verify" {
 						return errors.New("rejected")
@@ -98,8 +98,8 @@ func TestDownloadRetries(t *testing.T) {
 				})
 				u := &Updater{client: &http.Client{Transport: tr}}
 				err := u.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: "https://example.invalid/file"})
-				if (err == nil) != tt.success || attempts != tt.attempts || UpdateDownloaded != tt.success {
-					t.Fatalf("attempts = %d, downloaded = %v, err = %v", attempts, UpdateDownloaded, err)
+				if (err == nil) != tt.success || attempts != tt.attempts || IsUpdatePending() != tt.success {
+					t.Fatalf("attempts = %d, downloaded = %v, err = %v", attempts, IsUpdatePending(), err)
 				}
 				if (tt.name == "body" || tt.name == "partial stall" || tt.name == "headers") && !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("want timeout, got %v", err)
@@ -127,7 +127,7 @@ func TestDownloadRetryAfter(t *testing.T) {
 		t.Run(tc.method, func(t *testing.T) {
 			setupUpdateTest(t)
 			synctest.Test(t, func(t *testing.T) {
-				VerifyDownload = func() error { return nil }
+				VerifyDownload = func(string) error { return nil }
 				start := time.Now()
 				var calls int
 				u := &Updater{client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -193,7 +193,7 @@ func TestCancelDuringBackoff(t *testing.T) {
 
 func TestLongDownloadKeepsChecking(t *testing.T) {
 	setupUpdateTest(t)
-	VerifyDownload = func() error { return nil }
+	VerifyDownload = func(string) error { return nil }
 	UpdateCheckInterval = time.Hour
 	UpdateCheckURLBase = "https://example.invalid/api/update"
 	synctest.Test(t, func(t *testing.T) {
@@ -227,7 +227,7 @@ func TestLongDownloadKeepsChecking(t *testing.T) {
 		if err != nil || checks.Load() != 6 {
 			t.Fatalf("err = %v, checks = %d", err, checks.Load())
 		}
-		if _, err := os.Stat(getStagedUpdate()); err != nil {
+		if _, err := os.Stat(mustPending(t).path()); err != nil {
 			t.Fatal(err)
 		}
 	})

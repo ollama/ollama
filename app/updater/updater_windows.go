@@ -97,33 +97,18 @@ func loadOSVersion() {
 	}
 }
 
-func getStagedUpdate() string {
-	// When transitioning from old to new app, cleanup the update from the old staging dir
-	// This can eventually be removed once enough time has passed since the transition
-	cleanupOldDownloads(filepath.Join(os.Getenv("LOCALAPPDATA"), "Ollama", "updates"))
-
-	files, err := filepath.Glob(filepath.Join(UpdateStageDir, "*", "*.exe"))
-	if err != nil {
-		slog.Debug("failed to lookup downloads", "error", err)
-		return ""
+func lockFile(f *os.File) error {
+	err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return errUpdateBusy
 	}
-	if len(files) == 0 {
-		return ""
-	} else if len(files) > 1 {
-		// Shouldn't happen
-		slog.Warn("multiple update downloads found, using first one", "bundles", files)
-	}
-	return files[0]
+	return err
 }
 
-func DoUpgrade(interactive bool) error {
-	bundle := getStagedUpdate()
-	if bundle == "" {
-		return fmt.Errorf("failed to lookup downloads")
-	}
-
-	if err := VerifyDownload(); err != nil {
-		_ = os.Remove(bundle)
+func install(stage *stagedUpdate, interactive bool) error {
+	bundle := stage.path()
+	if err := VerifyDownload(bundle); err != nil {
+		stage.discard()
 		slog.Warn("verification failure", "bundle", bundle, "error", err)
 		return fmt.Errorf("staged update verification failed: %w", err)
 	}
@@ -182,6 +167,7 @@ func DoUpgrade(interactive bool) error {
 
 	// TODO should we linger for a moment and check to make sure it's actually running by checking the pid?
 
+	stage.discard()
 	slog.Info("Installer started in background, exiting")
 
 	os.Exit(0)
@@ -192,7 +178,7 @@ func DoUpgrade(interactive bool) error {
 func cleanupInstallFiles() {}
 
 func DoPostUpgradeCleanup() error {
-	cleanupOldDownloads(UpdateStageDir)
+	cleanupPartialDownloads()
 	err := os.Remove(UpgradeMarkerFile)
 	if err != nil {
 		slog.Warn("unable to clean up marker file", "marker", UpgradeMarkerFile, "error", err)
@@ -214,11 +200,7 @@ func DoPostUpgradeCleanup() error {
 	return nil
 }
 
-func verifyDownload() error {
-	bundle := getStagedUpdate()
-	if bundle == "" {
-		return fmt.Errorf("failed to lookup downloads")
-	}
+func verifyDownload(bundle string) error {
 	slog.Debug("verifying update", "bundle", bundle)
 
 	if err := verifyWindowsInstallerSignature(bundle); err != nil {
@@ -360,12 +342,4 @@ func cryptMsgClose(msg windows.Handle) error {
 		return syscall.EINVAL
 	}
 	return nil
-}
-
-func IsUpdatePending() bool {
-	return getStagedUpdate() != ""
-}
-
-func DoUpgradeAtStartup() error {
-	return DoUpgrade(false)
 }

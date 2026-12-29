@@ -2,8 +2,10 @@ package updater
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -186,6 +188,46 @@ func TestAuthorizeOnlyInteractiveSystemReplacement(t *testing.T) {
 	}
 }
 
+func TestManualReplacementBeforeInstall(t *testing.T) {
+	setupUpdateTest(t)
+	oldPath, oldMarker, oldInfo := BundlePath, UpgradeMarkerFile, runningBundle
+	t.Cleanup(func() { BundlePath, UpgradeMarkerFile, runningBundle = oldPath, oldMarker, oldInfo })
+	BundlePath = filepath.Join(t.TempDir(), "Ollama.app")
+	UpgradeMarkerFile = filepath.Join(t.TempDir(), "upgraded")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(os.Mkdir(BundlePath, 0o755))
+	info, err := os.Stat(BundlePath)
+	check(err)
+	runningBundle = info
+	archive := filepath.Join(UpdateStageDir, "update-1", Installer)
+	check(os.MkdirAll(filepath.Dir(archive), 0o700))
+	check(os.WriteFile(archive, []byte("must not be extracted"), 0o600))
+	publishFixture(t, archive)
+
+	check(os.Rename(BundlePath, BundlePath+".old"))
+	check(os.Mkdir(BundlePath, 0o755))
+	manual, err := os.Stat(BundlePath)
+	check(err)
+	if err := new(Updater).Install(); !errors.Is(err, ErrUpdateObsolete) {
+		t.Fatalf("expected obsolete download before extraction, got %v", err)
+	}
+	after, err := os.Stat(BundlePath)
+	check(err)
+	if !os.SameFile(manual, after) || IsUpdatePending() {
+		t.Fatal("manual installation replaced or stale offer retained")
+	}
+	for _, path := range []string{archive, UpgradeMarkerFile} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected %s: %v", path, err)
+		}
+	}
+}
+
 func TestCleanupBundleDirs(t *testing.T) {
 	parent := t.TempDir()
 	target := filepath.Join(parent, "Ollama.app")
@@ -244,13 +286,14 @@ func TestDoUpgradeAtStartupRejectsInvalidSignature(t *testing.T) {
 	if err := os.Mkdir(BundlePath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	bundle := filepath.Join(UpdateStageDir, "foo", Installer)
+	bundle := filepath.Join(UpdateStageDir, "update-1", Installer)
 	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := zipCreationHelper(bundle, []testPayload{{Name: "Ollama.app/Contents/MacOS/Ollama", Body: []byte("unsigned")}}); err != nil {
 		t.Fatal(err)
 	}
+	publishFixture(t, bundle)
 	if err := DoUpgradeAtStartup(); !errors.Is(err, errInvalidBundle) {
 		t.Fatalf("rejected update would trigger a relaunch: %v", err)
 	}
@@ -258,6 +301,46 @@ func TestDoUpgradeAtStartupRejectsInvalidSignature(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unexpected %s: %v", path, err)
 		}
+	}
+}
+
+func TestManualInstallCancelsDownload(t *testing.T) {
+	setupUpdateTest(t)
+	oldPath := BundlePath
+	t.Cleanup(func() { BundlePath = oldPath })
+	BundlePath = filepath.Join(t.TempDir(), "Ollama.app")
+	if err := os.Mkdir(BundlePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(UpdateStageDir, "update-1", Installer)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The ready archive is deliberately invalid. Reaching extraction proves
+	// the interactive installation acquired the lock and selected it.
+	if err := os.WriteFile(path, []byte("invalid archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	publishFixture(t, path)
+	started := make(chan struct{})
+	u := &Updater{client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodHead {
+			return response(200, ""), nil
+		}
+		close(started)
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})}}
+	done := make(chan error, 1)
+	go func() {
+		done <- u.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: "https://example.invalid/new"})
+	}()
+	<-started
+	if err := u.Install(); !errors.Is(err, errInvalidBundle) {
+		t.Fatalf("manual install did not reach the pending archive: %v", err)
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("download was not canceled: %v", err)
 	}
 }
 
@@ -359,7 +442,7 @@ func TestVerifyDownloadFailures(t *testing.T) {
 			if err := zipCreationHelper(bundle, tt.in); err != nil {
 				t.Fatal(err)
 			}
-			err := VerifyDownload()
+			err := VerifyDownload(bundle)
 			if err == nil || !strings.Contains(err.Error(), tt.expected) {
 				t.Fatalf("expected \"%s\" got %s", tt.expected, err)
 			}

@@ -70,7 +70,7 @@ func CloseChats() {
 
 //export StartUpdate
 func StartUpdate() {
-	if err := updater.DoUpgrade(true); err != nil {
+	if err := appUpdater.Install(); err != nil {
 		slog.Error("upgrade failed", "error", err)
 		return
 	}

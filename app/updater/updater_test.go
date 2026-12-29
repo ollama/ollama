@@ -22,8 +22,7 @@ import (
 	"github.com/ollama/ollama/app/store"
 )
 
-func TestUpdateStagePathRejectsUnsafeFilename(t *testing.T) {
-	stageDir := t.TempDir()
+func TestRejectUnsafeFilename(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
 		filename string
@@ -41,43 +40,22 @@ func TestUpdateStagePathRejectsUnsafeFilename(t *testing.T) {
 		{"colon", "Ollama:Setup.exe"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := updateStagePath(stageDir, "etag", tt.filename); err == nil {
+			if _, err := safeUpdateFilename(tt.filename); err == nil {
 				t.Fatal("expected unsafe filename to be rejected")
 			}
 		})
 	}
 }
 
-func TestUpdateStagePathHashesETag(t *testing.T) {
-	stageDir := t.TempDir()
-	stageFilename, err := updateStagePath(stageDir, `../escaped`, "OllamaSetup.exe")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	rel, err := filepath.Rel(stageDir, stageFilename)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		t.Fatalf("stage filename escaped stage dir: %s", stageFilename)
-	}
-	etagDir := filepath.Base(filepath.Dir(stageFilename))
-	if etagDir == ".." || etagDir == "escaped" || strings.ContainsAny(etagDir, `/\`) {
-		t.Fatalf("stage filename used raw etag path component: %s", stageFilename)
-	}
-}
-
 func setupUpdateTest(t *testing.T) {
 	t.Helper()
-	stage, installer, verify, downloaded := UpdateStageDir, Installer, VerifyDownload, UpdateDownloaded
+	stage, installer, verify := UpdateStageDir, Installer, VerifyDownload
 	initial, interval, base := UpdateCheckInitialDelay, UpdateCheckInterval, UpdateCheckURLBase
 	t.Cleanup(func() {
-		UpdateStageDir, Installer, VerifyDownload, UpdateDownloaded = stage, installer, verify, downloaded
+		UpdateStageDir, Installer, VerifyDownload = stage, installer, verify
 		UpdateCheckInitialDelay, UpdateCheckInterval, UpdateCheckURLBase = initial, interval, base
 	})
 	UpdateStageDir = t.TempDir()
-	UpdateDownloaded = false
 }
 
 func TestIsNewReleaseAvailable(t *testing.T) {
@@ -113,7 +91,7 @@ func TestIsNewReleaseAvailable(t *testing.T) {
 func TestDownloadNewReleaseRejectsUnsafeHeaderFilename(t *testing.T) {
 	setupUpdateTest(t)
 	Installer = "OllamaSetup.exe"
-	VerifyDownload = func() error {
+	VerifyDownload = func(string) error {
 		t.Fatal("verification should not run for rejected downloads")
 		return nil
 	}
@@ -147,7 +125,7 @@ func TestDownloadNewReleaseRejectsUnsafeHeaderFilename(t *testing.T) {
 func TestDownloadNewReleaseDoesNotUseRawETagAsPathComponent(t *testing.T) {
 	setupUpdateTest(t)
 	Installer = "OllamaSetup.exe"
-	VerifyDownload = func() error {
+	VerifyDownload = func(string) error {
 		return nil
 	}
 
@@ -170,14 +148,7 @@ func TestDownloadNewReleaseDoesNotUseRawETagAsPathComponent(t *testing.T) {
 		t.Fatal("download escaped update stage dir via etag")
 	}
 
-	entries, err := os.ReadDir(UpdateStageDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("expected one staged update dir, got %d", len(entries))
-	}
-	stageFilename := filepath.Join(UpdateStageDir, entries[0].Name(), Installer)
+	stageFilename := mustPending(t).path()
 	got, err := os.ReadFile(stageFilename)
 	if err != nil {
 		t.Fatal(err)
@@ -188,20 +159,8 @@ func TestDownloadNewReleaseDoesNotUseRawETagAsPathComponent(t *testing.T) {
 }
 
 func TestDownloadNewReleaseRemovesInterruptedDownload(t *testing.T) {
-	oldStageDir := UpdateStageDir
-	oldInstaller := Installer
-	oldVerifyDownload := VerifyDownload
-	oldUpdateDownloaded := UpdateDownloaded
-	defer func() {
-		UpdateStageDir = oldStageDir
-		Installer = oldInstaller
-		VerifyDownload = oldVerifyDownload
-		UpdateDownloaded = oldUpdateDownloaded
-	}()
-	UpdateStageDir = t.TempDir()
-	Installer = "OllamaSetup.exe"
-	UpdateDownloaded = false
-	VerifyDownload = func() error {
+	setupUpdateTest(t)
+	VerifyDownload = func(string) error {
 		t.Error("an interrupted download should not be verified")
 		return nil
 	}
@@ -220,8 +179,8 @@ func TestDownloadNewReleaseRemovesInterruptedDownload(t *testing.T) {
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("DownloadNewRelease error = %v, want %v", err, io.ErrUnexpectedEOF)
 	}
-	if UpdateDownloaded {
-		t.Fatal("UpdateDownloaded should be false after an interrupted download")
+	if IsUpdatePending() {
+		t.Fatal("IsUpdatePending should be false after an interrupted download")
 	}
 
 	files, err := filepath.Glob(filepath.Join(UpdateStageDir, "*", "*"))
@@ -271,7 +230,7 @@ func TestBackgroundCheckerSkipsAlreadyStagedETagDownload(t *testing.T) {
 	UpdateCheckInterval = 5 * time.Millisecond
 
 	var verifyCount atomic.Int32
-	VerifyDownload = func() error {
+	VerifyDownload = func(string) error {
 		verifyCount.Add(1)
 		return nil
 	}
@@ -348,10 +307,11 @@ func TestBackgroundCheckerSkipsAlreadyStagedETagDownload(t *testing.T) {
 	}
 	cancel()
 
-	stageFilename, err := updateStagePath(UpdateStageDir, getETag, Installer)
-	if err != nil {
-		t.Fatal(err)
+	stage := mustPending(t)
+	if stage.ETag != getETag {
+		t.Fatalf("stored ETag = %s, want %s", stage.ETag, getETag)
 	}
+	stageFilename := stage.path()
 	got, err := os.ReadFile(stageFilename)
 	if err != nil {
 		t.Fatal(err)
@@ -369,8 +329,8 @@ func TestBackgroundCheckerSkipsAlreadyStagedETagDownload(t *testing.T) {
 	if verifyCount.Load() != 1 {
 		t.Fatalf("verification count = %d, want 1", verifyCount.Load())
 	}
-	if !UpdateDownloaded {
-		t.Fatal("UpdateDownloaded should stay true for already staged update")
+	if !IsUpdatePending() {
+		t.Fatal("IsUpdatePending should stay true for already staged update")
 	}
 }
 
@@ -395,7 +355,7 @@ func TestBackgoundChecker(t *testing.T) {
 	defer cancel()
 	UpdateCheckInitialDelay = 5 * time.Millisecond
 	UpdateCheckInterval = 5 * time.Millisecond
-	VerifyDownload = func() error {
+	VerifyDownload = func(string) error {
 		verified = true
 		return nil
 	}
@@ -456,7 +416,7 @@ func TestAutoUpdateDisabledSkipsDownload(t *testing.T) {
 	defer cancel()
 	UpdateCheckInitialDelay = 5 * time.Millisecond
 	UpdateCheckInterval = 5 * time.Millisecond
-	VerifyDownload = func() error {
+	VerifyDownload = func(string) error {
 		return nil
 	}
 
@@ -553,8 +513,8 @@ func TestBackgroundCheckerRemovesPartialDownloads(t *testing.T) {
 	if _, err := os.Stat(partial); !os.IsNotExist(err) {
 		t.Errorf("partial download was not removed: %v", err)
 	}
-	if _, err := os.Stat(staged); err != nil {
-		t.Errorf("finished download should be kept: %v", err)
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Errorf("untracked legacy installer was not removed: %v", err)
 	}
 }
 
@@ -567,7 +527,7 @@ func TestAutoUpdateReenabledDownloadsUpdate(t *testing.T) {
 	defer cancel()
 	UpdateCheckInitialDelay = 5 * time.Millisecond
 	UpdateCheckInterval = 5 * time.Millisecond
-	VerifyDownload = func() error {
+	VerifyDownload = func(string) error {
 		return nil
 	}
 
@@ -643,7 +603,7 @@ func TestCancelOngoingDownload(t *testing.T) {
 	downloadCancelled := make(chan struct{})
 
 	ctx := t.Context()
-	VerifyDownload = func() error {
+	VerifyDownload = func(string) error {
 		return nil
 	}
 
@@ -719,7 +679,7 @@ func TestTriggerImmediateCheck(t *testing.T) {
 	// Set a very long interval so only TriggerImmediateCheck causes checks
 	UpdateCheckInitialDelay = 1 * time.Millisecond
 	UpdateCheckInterval = 1 * time.Hour
-	VerifyDownload = func() error {
+	VerifyDownload = func(string) error {
 		return nil
 	}
 

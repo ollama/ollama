@@ -91,21 +91,26 @@ func init() {
 	UpdateStageDir = filepath.Join(appDataDir, "updates")
 }
 
-func DoUpgrade(interactive bool) error {
-	bundle := getStagedUpdate()
-	if bundle == "" {
-		return errors.New("failed to lookup downloads")
+func lockFile(f *os.File) error {
+	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return errUpdateBusy
 	}
+	return err
+}
+
+func install(stage *stagedUpdate, interactive bool) error {
+	bundle := stage.path()
 	if err := installBundle(bundle, BundlePath, interactive, verifyExtractedBundle); err != nil {
 		if errors.Is(err, errInvalidBundle) || errors.Is(err, ErrUpdateObsolete) {
-			_ = os.Remove(bundle)
+			stage.discard()
 		}
 		return err
 	}
 	if err := os.WriteFile(UpgradeMarkerFile, nil, 0o600); err != nil {
 		slog.Warn("unable to create marker file", "file", UpgradeMarkerFile, "error", err)
 	}
-	cleanupOldDownloads(UpdateStageDir)
+	stage.discard()
 	return nil
 }
 
@@ -328,11 +333,7 @@ func DoPostUpgradeCleanup() error {
 
 var errInvalidBundle = errors.New("invalid update bundle")
 
-func verifyDownload() error {
-	bundle := getStagedUpdate()
-	if bundle == "" {
-		return errors.New("failed to lookup downloads")
-	}
+func verifyDownload(bundle string) error {
 	dir, err := os.MkdirTemp("", "ollama_update_verify")
 	if err != nil {
 		return err
@@ -458,29 +459,6 @@ func extractBundleFile(root *os.Root, f *zip.File, name string) error {
 		return fmt.Errorf("failed to extract file %s: %w", name, err)
 	}
 	return destFile.Close()
-}
-
-func DoUpgradeAtStartup() error {
-	return DoUpgrade(false)
-}
-
-func getStagedUpdate() string {
-	files, err := filepath.Glob(filepath.Join(UpdateStageDir, "*", "*.zip"))
-	if err != nil {
-		slog.Debug("failed to lookup downloads", "error", err)
-		return ""
-	}
-	if len(files) == 0 {
-		return ""
-	} else if len(files) > 1 {
-		// Shouldn't happen
-		slog.Warn("multiple update downloads found, using first one", "bundles", files)
-	}
-	return files[0]
-}
-
-func IsUpdatePending() bool {
-	return getStagedUpdate() != ""
 }
 
 func verifyExtractedBundle(path string) error {
