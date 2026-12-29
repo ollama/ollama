@@ -92,7 +92,7 @@ func main() {
 				// Skip optional steps like pending updates to start quickly for immediate use
 				fastStartup = true
 			case "-dev", "--dev":
-				// Development mode: use local dev server and enable CORS
+				// Load the page from Vite for hot reload.
 				devMode = true
 			}
 		}

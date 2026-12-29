@@ -453,7 +453,7 @@ jobs:
       - name: Install UI dependencies
         working-directory: ./app/ui/app
         run: npm ci --prefer-offline
-      - name: Check the UI's types and formatting
+      - name: Run UI tests
         if: ${{ startsWith(matrix.os, 'ubuntu') }}
         working-directory: ./app/ui/app
         run: npm test

@@ -260,8 +260,8 @@ func (s *Server) setOllama(o Ollama) error {
 	return err
 }
 
-// reset puts how Ollama runs back as it was at first. The page resets the
-// models connected apps use, since an app may need to restart for it.
+// reset restores the server and update settings. The page resets chat and
+// display preferences.
 func (s *Server) reset(ctx context.Context) error {
 	o, err := s.ollama(ctx)
 	if err != nil {
