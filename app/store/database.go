@@ -608,8 +608,8 @@ func (db *database) migrateV18ToV19() error {
 	return err
 }
 
-// migrateV19ToV25 adds the app's settings and chat metadata. Existing chats
-// start in Ask, even if a test build had Auto on for the whole app.
+// migrateV19ToV25 adds the app's settings and chat metadata and drops the
+// cached account. Existing chats start in Ask.
 func (db *database) migrateV19ToV25() error {
 	for _, column := range []string{
 		`settings ADD COLUMN appearance TEXT NOT NULL DEFAULT ''`,
@@ -623,7 +623,7 @@ func (db *database) migrateV19ToV25() error {
 			return fmt.Errorf("alter table %s: %w", column, err)
 		}
 	}
-	_, err := db.conn.Exec(`DROP TABLE IF EXISTS users; DROP TABLE IF EXISTS file_changes; UPDATE settings SET schema_version = 25`)
+	_, err := db.conn.Exec(`DROP TABLE IF EXISTS users; UPDATE settings SET schema_version = 25`)
 	return err
 }
 

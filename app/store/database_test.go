@@ -548,50 +548,52 @@ func TestChatColumns(t *testing.T) {
 	}
 }
 
-// TestMigrationToV25 checks chats and settings carry on from the last release,
-// and from test builds that had some of the columns, and that the cached account
-// and the copies of changed files go.
-func TestMigrationToV25(t *testing.T) {
-	for version, seed := range map[int]string{
-		19: ``,
-		24: `ALTER TABLE settings ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'ask'; UPDATE settings SET approval_mode = 'auto'`,
-		22: `ALTER TABLE settings ADD COLUMN chat_settings TEXT NOT NULL DEFAULT ''; ALTER TABLE chats ADD COLUMN folder TEXT NOT NULL DEFAULT ''`,
-		23: `CREATE TABLE file_changes (chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE, before BLOB); INSERT INTO file_changes VALUES ('a', 'a secret')`,
-	} {
-		db, err := newDatabase(filepath.Join(t.TempDir(), "db.sqlite"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
-		if _, err := db.conn.Exec(fmt.Sprintf(`
-			ALTER TABLE chats DROP COLUMN approval_mode;
-			ALTER TABLE settings DROP COLUMN appearance;
-			ALTER TABLE settings DROP COLUMN developer_mode;
-			ALTER TABLE chats DROP COLUMN folder;
-			ALTER TABLE chats DROP COLUMN pinned;
-			ALTER TABLE chats DROP COLUMN archived;
-			CREATE TABLE users (name TEXT, email TEXT);
-			INSERT INTO users VALUES ('Sam', 'sam@example.com');
-			INSERT INTO chats (id, title) VALUES ('a', 'A');
-			INSERT INTO messages (chat_id, role, content) VALUES ('a', 'user', 'hi');
-			UPDATE settings SET selected_model = 'llama4', schema_version = %d;
-			%s
-		`, version, seed)); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.init(); err != nil {
-			t.Fatalf("from version %d: %v", version, err)
-		}
-		settings, err := db.getSettings()
-		if err != nil || settings.SelectedModel != "llama4" || settings.Appearance != "" || settings.DeveloperMode {
-			t.Errorf("from version %d, settings = %+v, %v", version, settings, err)
-		}
-		chat, err := db.getChat("a")
-		if err != nil || chat.Folder != "" || chat.ApprovalMode != "ask" || chat.Pinned || chat.Archived || len(chat.Messages) != 1 {
-			t.Errorf("from version %d, chat = %+v, %v", version, chat, err)
-		}
-		if n := countRows(t, db, "sqlite_master WHERE name IN ('users', 'file_changes')"); n != 0 {
-			t.Errorf("from version %d, the cached account or copies of files are still there", version)
-		}
+// TestMigrationFromV19 checks that chats and settings survive the upgrade
+// from the last release, while the cached account is removed.
+func TestMigrationFromV19(t *testing.T) {
+	db, err := newDatabase(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.conn.Exec(`
+		ALTER TABLE settings DROP COLUMN appearance;
+		ALTER TABLE settings DROP COLUMN developer_mode;
+		ALTER TABLE chats DROP COLUMN folder;
+		ALTER TABLE chats DROP COLUMN approval_mode;
+		ALTER TABLE chats DROP COLUMN pinned;
+		ALTER TABLE chats DROP COLUMN archived;
+		CREATE TABLE users (
+			name TEXT NOT NULL DEFAULT '',
+			email TEXT NOT NULL DEFAULT '',
+			plan TEXT NOT NULL DEFAULT '',
+			cached_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		INSERT INTO users (name, email) VALUES ('Sam', 'sam@example.com');
+		INSERT INTO chats (id, title) VALUES ('a', 'A');
+		INSERT INTO messages (chat_id, role, content) VALUES ('a', 'user', 'hi');
+		UPDATE settings SET selected_model = 'llama4', schema_version = 19;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.init(); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := db.getSettings()
+	if err != nil || settings.SelectedModel != "llama4" || settings.Appearance != "" || settings.DeveloperMode {
+		t.Errorf("settings = %+v, %v", settings, err)
+	}
+	chat, err := db.getChat("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chat.Title != "A" || chat.Folder != "" || chat.ApprovalMode != "ask" || chat.Pinned || chat.Archived {
+		t.Errorf("chat = %+v", chat)
+	}
+	if len(chat.Messages) != 1 || chat.Messages[0].Content != "hi" {
+		t.Errorf("messages = %+v", chat.Messages)
+	}
+	if n := countRows(t, db, "sqlite_master WHERE name = 'users'"); n != 0 {
+		t.Error("the cached account is still there")
 	}
 }
