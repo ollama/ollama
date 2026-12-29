@@ -38,25 +38,6 @@ export function useName(chat?: Summary) {
   };
 }
 
-// Mark is Ollama's logo, size tall: a black line with a white fill, in dark
-// mode too, in no container and with nothing within half its width. It blinks
-// when the pointer comes to it.
-export function Mark({ size }: { size: number }) {
-  return (
-    <span
-      className="group/mark relative block w-fit shrink-0"
-      style={{ height: size }}
-    >
-      <img src="/ollama-head.svg" alt="" className="block h-full" />
-      <img
-        src="/ollama-eyes.svg"
-        alt=""
-        className="absolute inset-0 h-full origin-[50%_44%] group-hover/mark:animate-blink"
-      />
-    </span>
-  );
-}
-
 // Avatar is the person's picture on ollama.com, or their initial when they
 // have none or it won't load.
 export function Avatar({

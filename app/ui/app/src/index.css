@@ -265,19 +265,6 @@
   --animate-menu: menu 0.14s ease-out;
   --animate-spin: spin 0.8s linear infinite;
   --animate-typing: typing 1.3s cubic-bezier(0.4, 0, 0.5, 1) infinite both;
-  --animate-blink: blink 0.4s ease-in-out;
-
-  @keyframes blink {
-    15% {
-      transform: scaleY(0.4);
-    }
-    40% {
-      transform: scaleY(0.01);
-    }
-    65% {
-      transform: scaleY(0.4);
-    }
-  }
 
   @keyframes typing {
     0%,

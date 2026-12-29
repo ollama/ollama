@@ -9,7 +9,7 @@ import {
   useStore,
 } from "./store";
 import { Drawn } from "./icons";
-import { Mark, Pill } from "./ui";
+import { Pill } from "./ui";
 
 // Onboarding is the first run, over the whole window, in two steps: what
 // Ollama is, and an account if the person wants one. A chat comes next, with
@@ -46,7 +46,7 @@ export function Onboarding() {
       >
         {at === "hello" && (
           <>
-            <Mark size={48} />
+            <img src="/ollama.svg" alt="" className="h-12 w-fit" />
             <h1 className="mt-2 text-[26px] font-semibold">
               {name ? `Welcome to Ollama, ${name}` : "Welcome to Ollama"}
             </h1>
