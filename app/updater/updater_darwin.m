@@ -102,7 +102,7 @@ bool chownWithAuthorization(const char *user) {
         return NO;
     }
     const char *chownTool = "/usr/sbin/chown";
-    const char *chownArgs[] = {"-R", user, [SystemWidePath UTF8String], NULL};
+    const char *chownArgs[] = {"-h", user, [SystemWidePath UTF8String], NULL};
 
     FILE *pipe = NULL;
 #pragma clang diagnostic push
@@ -132,51 +132,33 @@ bool chownWithAuthorization(const char *user) {
     return true;
 }
 
-// nil if bundle is good, error string otherwise
-const char *verifyExtractedBundle(char *path) {
-    NSString *p = [NSString stringWithFormat:@"%s", path];
+// Require a Developer ID Application issued to Ollama. Both the signing
+// identifier and the signed Info.plist must name the desktop app.
+OSStatus verifyExtractedBundle(const char *path) {
+    CFStringRef requirement = CFSTR(
+        "anchor apple generic and "
+        "certificate 1[field.1.2.840.113635.100.6.2.6] exists and "
+        "certificate leaf[field.1.2.840.113635.100.6.1.13] exists and "
+        "certificate leaf[subject.OU] = \"3MU9H2V9Y9\" and "
+        "info[CFBundleExecutable] = \"Ollama\" and "
+        "info[CFBundlePackageType] = \"APPL\" and "
+        "((identifier \"com.electron.ollama\" and info[CFBundleIdentifier] = \"com.electron.ollama\") or "
+        "(identifier \"ai.ollama.ollama\" and info[CFBundleIdentifier] = \"ai.ollama.ollama\"))");
 
-    appLogDebug([NSString stringWithFormat:@"verifyExtractedBundle: %@", p]);
-    SecStaticCodeRef staticCode = NULL;
+    SecRequirementRef expected = NULL;
+    OSStatus status = SecRequirementCreateWithString(requirement, kSecCSDefaultFlags, &expected);
+    if (status != errSecSuccess)
+        return status;
 
-    OSStatus result = SecStaticCodeCreateWithPath(
-        CFURLCreateFromFileSystemRepresentation(
-            (__bridge CFAllocatorRef)(kCFAllocatorSystemDefault),
-            (const UInt8 *)path, strlen(path), kCFStringEncodingMacRoman),
-        kSecCSDefaultFlags, &staticCode);
-
-    if (result != noErr) {
-        NSString *failureReason =
-            CFBridgingRelease(SecCopyErrorMessageString(result, NULL));
-        appLogDebug([NSString
-            stringWithFormat:@"Failed to get static code for bundle: %@",
-                             failureReason]);
-        if (staticCode != NULL)
-            CFRelease(staticCode);
-        return [[NSString
-            stringWithFormat:@"Failed to get static code for bundle:  %@",
-                             failureReason] UTF8String];
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, strlen(path), true);
+    SecStaticCodeRef code = NULL;
+    status = SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, &code);
+    CFRelease(url);
+    if (status == errSecSuccess) {
+        status = SecStaticCodeCheckValidity(code, kSecCSCheckAllArchitectures |
+            kSecCSStrictValidate | kSecCSCheckNestedCode, expected);
+        CFRelease(code);
     }
-
-    CFErrorRef validityError = NULL;
-    result = SecStaticCodeCheckValidityWithErrors(
-        staticCode, kSecCSCheckAllArchitectures, NULL, &validityError);
-
-    if (result != noErr) {
-        NSString *failureReason =
-            CFBridgingRelease(SecCopyErrorMessageString(result, NULL));
-        appLogDebug([NSString
-            stringWithFormat:@"Signatures did not verify on bundle: %@",
-                             failureReason]);
-
-        // TODO - consider extracting additional details from validityError
-
-        if (validityError != NULL)
-            CFRelease(validityError);
-        return [[NSString
-            stringWithFormat:@"Signatures did not verify on bundle: %@",
-                             failureReason] UTF8String];
-    }
-    appLogDebug([NSString stringWithFormat:@"bundle passed verification"]);
-    return NULL;
+    CFRelease(expected);
+    return status;
 }
