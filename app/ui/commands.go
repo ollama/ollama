@@ -34,7 +34,7 @@ type commandTool struct {
 }
 
 // job is a command that's running. Closing stop stops it, and away sends
-// it to the background.
+// it to the background. ended is closed once it's over, and has been told.
 type job struct {
 	command             string
 	stop, away, ended   chan struct{}
@@ -81,9 +81,13 @@ func (c *commandTool) Execute(ctx context.Context, tc agent.ToolContext, args ma
 		args["command"] = look
 	}
 	go func() {
-		defer close(j.ended)
 		r, err := c.Bash.Execute(run, tc, args)
 		done <- ran{r, err}
+	}()
+	defer func() {
+		if !j.background {
+			close(j.ended)
+		}
 	}()
 	wait := time.NewTimer(foreground)
 	defer wait.Stop()
@@ -115,6 +119,7 @@ func (c *commandTool) Execute(ctx context.Context, tc agent.ToolContext, args ma
 	}
 	cs.mu.Unlock()
 	go func() {
+		defer close(j.ended)
 		var r ran
 		select {
 		case r = <-done:
@@ -162,11 +167,7 @@ func (cs *chats) finished(v *view, block string, j *job, r ran) {
 	if out := strings.TrimSpace(plain(r.r.Content)); out != "" {
 		note += " The end of what it printed:\n" + tail(out, 4000)
 	}
-	if v.turn != nil {
-		v.heard = append(v.heard, note)
-	} else {
-		v.news = append(v.news, note)
-	}
+	v.news = append(v.news, news{block, note})
 	// Its chat may have been deleted, and may be brought back.
 	if cs.views[v.info.ID] != v {
 		return
@@ -199,10 +200,15 @@ func (cs *chats) command(id, block string, stop bool) error {
 	return nil
 }
 
-// stopAll stops a chat's commands. The lock is held.
-func (v *view) stopAll() []chan struct{} {
+// stopCommands stops the commands that began in some of a chat's blocks, and
+// returns what says each has ended. The lock is held.
+func (v *view) stopCommands(blocks []Block) []chan struct{} {
 	var ended []chan struct{}
-	for _, j := range v.jobs {
+	for _, b := range blocks {
+		j := v.jobs[b.ID]
+		if j == nil {
+			continue
+		}
 		if !j.stopped {
 			j.stopped = true
 			close(j.stop)

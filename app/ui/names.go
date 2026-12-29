@@ -80,7 +80,7 @@ func (s *Server) nameChat(id string) {
 		return
 	}
 	if t := sentenceCase(cleanName(out.String()), said); t != "" && !strings.EqualFold(t, "none") {
-		s.chats.rename(id, t, false)
+		s.chats.rename(id, t, snap.Blocks[len(snap.Blocks)-1].ID)
 	}
 }
 

@@ -266,7 +266,7 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		if _, err := s.open(a.ID); err != nil {
 			return nil, err
 		}
-		s.chats.rename(a.ID, t, true)
+		s.chats.rename(a.ID, t, "")
 		return nil, nil
 	case "chat.export":
 		return s.export(a.ID)

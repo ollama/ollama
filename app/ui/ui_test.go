@@ -542,8 +542,19 @@ func TestNames(t *testing.T) {
 	if _, ok := s.chats.nameless(chat.ID); ok {
 		t.Error("its model names it again")
 	}
+	// A name that comes once the message it's for has been changed is late.
+	late := handle[Summary](t, s, "chat.new", nil).ID
+	handle[any](t, s, "chat.send", map[string]string{"id": late, "text": "hi"})
+	snap := waitDone(t, s, late)
+	handle[any](t, s, "chat.edit", map[string]string{"id": late, "block": snap.Blocks[0].ID, "text": "hello"})
+	waitDone(t, s, late)
+	s.chats.rename(late, "Saying hi", snap.Blocks[2].ID)
+	if got := title(late); got != "hello" {
+		t.Errorf("title = %q, want hello", got)
+	}
+
 	handle[any](t, s, "chat.rename", map[string]string{"id": chat.ID, "title": "Mine"})
-	s.chats.rename(chat.ID, "The model's", false)
+	s.chats.rename(chat.ID, "The model's", "b1")
 	if got := title(chat.ID); got != "Mine" {
 		t.Errorf("the person's title became %q", got)
 	}

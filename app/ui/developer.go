@@ -48,7 +48,7 @@ func (cs *chats) request(ctx context.Context, id, block string, p Prefs) (*api.C
 	v := cs.views[id]
 	at := -1
 	if v != nil {
-		at = slices.IndexFunc(v.blocks, func(b Block) bool { return b.ID == block })
+		at = v.at(block)
 	}
 	if at < 0 {
 		cs.mu.Unlock()

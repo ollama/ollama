@@ -369,7 +369,7 @@ func TestStoppedEarly(t *testing.T) {
 			mu.Unlock()
 			id := handle[Summary](t, s, "chat.new", nil).ID
 			s.chats.mu.Lock()
-			s.chats.views[id].news = []string{"A command ended."}
+			s.chats.views[id].news = []news{{text: "A command ended."}}
 			s.chats.mu.Unlock()
 			send := func(text, model string, files ...upload) {
 				handle[any](t, s, "chat.send", map[string]any{"id": id, "text": text, "model": model, "files": files})

@@ -407,16 +407,17 @@ func (cs *chats) summary(id string) (Summary, bool) {
 	return Summary{}, false
 }
 
-// rename names a chat, as the person says or else as its model does, which
-// doesn't change a name of theirs.
-func (cs *chats) rename(id, title string, person bool) {
+// rename names a chat, as the person says, or as its model does for what was said
+// up to a block, which doesn't change a name of theirs. If that block is gone, the
+// name is for what an edit replaced.
+func (cs *chats) rename(id, title, upTo string) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	v := cs.views[id]
-	if v == nil || !person && !v.auto {
+	if v == nil || upTo != "" && (!v.auto || v.block(upTo) == nil) {
 		return
 	}
-	v.auto = v.auto && !person
+	v.auto = v.auto && upTo != ""
 	v.titled, v.naming = true, false
 	v.info.Title = cut(firstLine(title), 60)
 	cs.changed(v)
@@ -553,11 +554,14 @@ func (cs *chats) tool(v *view, id, name string, args map[string]any, state strin
 	return b
 }
 
+// at is where a block is in a chat, or -1 if it isn't.
+func (v *view) at(id string) int {
+	return slices.IndexFunc(v.blocks, func(b Block) bool { return b.ID == id })
+}
+
 func (v *view) block(id string) *Block {
-	for i := range v.blocks {
-		if v.blocks[i].ID == id {
-			return &v.blocks[i]
-		}
+	if i := v.at(id); i >= 0 {
+		return &v.blocks[i]
 	}
 	return nil
 }
