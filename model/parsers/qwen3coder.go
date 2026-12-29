@@ -73,7 +73,7 @@ func (p *Qwen3CoderParser) Add(s string, done bool) (content string, thinking st
 				events = append(events, qwenEventContent{content: p.acc.String()})
 			}
 		case qwenParserState_CollectingToolContent:
-			events = append(events, qwenEventContent{content: toolOpenTag + p.acc.String()})
+			events = append(events, qwenEventContent{content: p.callSpace + toolOpenTag + p.acc.String()})
 		}
 		p.acc.Reset()
 		p.state = qwenParserState_LookingForToolStart
