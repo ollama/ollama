@@ -3005,6 +3005,20 @@ func prepareStructuredOutput(parser parsers.Parser, tagParser *thinkingparser.Pa
 	return thinkingCloseForCompletion(parser, tagParser), frames
 }
 
+// grammarForCompletion returns the parser's grammar for the response, when it has
+// one. A format already constrains the response, so it wins.
+func grammarForCompletion(parser parsers.Parser, format json.RawMessage) string {
+	switch string(format) {
+	case "", `null`, `""`:
+	default:
+		return ""
+	}
+	if p, ok := parser.(interface{ Grammar() string }); ok {
+		return p.Grammar()
+	}
+	return ""
+}
+
 func leadingBOSForModel(m *Model) string {
 	if m == nil || m.Config.Renderer == "" {
 		return ""
@@ -3486,6 +3500,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
+			Grammar:         grammarForCompletion(builtinParser, req.Format),
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {
 				return
