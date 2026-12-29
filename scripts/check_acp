@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -199,7 +200,7 @@ def environment(root, host):
 
 
 class Client:
-    def __init__(self, binary, root, host, model="fixture", flags=(), timeout=6, mock_cloud=False):
+    def __init__(self, binary, root, host, model="fixture", flags=(), timeout=6, mock_cloud=False, no_history=False):
         self.timeout = timeout
         self.seq = 0
         self.permissions = []
@@ -209,6 +210,8 @@ class Client:
         env = environment(root, host)
         if mock_cloud:
             del env["OLLAMA_NO_CLOUD"]
+        if no_history:
+            env["OLLAMA_NOHISTORY"] = "1"
         self.process = subprocess.Popen([binary, "run", "-x", model, "--acp", *flags],
                                         cwd=root, env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr)
@@ -222,6 +225,8 @@ class Client:
         self.inbox.put(None)
 
     def close(self):
+        if self.stderr.closed:
+            return
         p = self.process
         try:
             p.stdin.close()
@@ -275,11 +280,16 @@ class Client:
         assert "result" in msg, msg
         return msg["result"]
 
-    def start(self, cwd, servers=None, capabilities=None):
+    def start(self, cwd, servers=None, capabilities=None, resume=None):
         res = self.rpc("initialize", protocolVersion=1, clientCapabilities=capabilities or {})
         assert res["protocolVersion"] == 1
-        assert res["agentCapabilities"] == {"sessionCapabilities": {"close": {}, "options": {}}}
-        self.session = self.rpc("session/new", cwd=str(cwd), mcpServers=servers or [])
+        assert res["agentCapabilities"] == {"sessionCapabilities": {"close": {}, "options": {}, "resume": {}, "delete": {}}}
+        if resume:
+            self.session = self.rpc("session/resume", sessionId=resume, cwd=str(cwd), mcpServers=servers or [])
+            assert "sessionId" not in self.session
+            self.session["sessionId"] = resume
+        else:
+            self.session = self.rpc("session/new", cwd=str(cwd), mcpServers=servers or [])
         return self.session["sessionId"]
 
     def set_option(self, key, value, error=None):
@@ -340,19 +350,130 @@ class Checks(unittest.TestCase):
         server.lookup = threading.Event()
         server.resume = threading.Event()
 
-    def launch(self, model="fixture", flags=(), servers=None, mock_cloud=False, capabilities=None):
+    def launch(self, model="fixture", flags=(), servers=None, mock_cloud=False, capabilities=None, resume=None):
         self.c = Client(args.binary, self.root, self.host, model, flags, mock_cloud=mock_cloud)
         self.addCleanup(self.c.close)
-        self.sid = self.c.start(self.project, servers, capabilities)
+        self.sid = self.c.start(self.project, servers, capabilities, resume)
         return self.c
 
     def turn(self, text, *options):
         return self.c.finish(self.sid, self.c.prompt(self.sid, text), options)
 
+    def restart(self, **kwargs):
+        self.c.close()
+        return self.launch(resume=self.sid, **kwargs)
+
+    def test_home_discovery_without_project_access(self):
+        c = self.launch()
+        home = str(self.root)
+        probe = c.rpc("session/new", cwd=home, mcpServers=[])
+        self.assertEqual(probe["configOptions"][0]["currentValue"], "fixture")
+        sid = probe["sessionId"]
+        c.rpc("session/prompt", error=-32602, sessionId=sid, prompt=[{"type": "text", "text": "create"}])
+        c.rpc("session/set_mode", error=-32602, sessionId=sid, modeId="full")
+        c.rpc("session/new", error=-32602, cwd=home, mcpServers=[self.mcp_server()])
+        c.rpc("session/close", sessionId=sid)
+        c.rpc("session/resume", error=-32002, cwd=str(self.project), sessionId=sid)
+        self.assertFalse(any(p == "/api/chat" for p, _ in server.requests))
+
+    def test_history_disabled(self):
+        with contextlib.closing(Client(args.binary, self.root, self.host, no_history=True)) as c:
+            caps = c.rpc("initialize", protocolVersion=1)["agentCapabilities"]
+            self.assertEqual(caps["sessionCapabilities"], {"close": {}, "options": {}})
+            sid = c.rpc("session/new", cwd=str(self.project))["sessionId"]
+            c.finish(sid, c.prompt(sid, "private"))
+            c.rpc("session/close", sessionId=sid)
+        self.assertFalse(list(self.root.rglob("db.sqlite")))
+        self.launch().rpc("session/resume", error=-32002, sessionId=sid, cwd=str(self.project))
+
+    def test_failed_setting_write_keeps_previous_model(self):
+        c = self.launch(mock_cloud=True)
+        c.set_option("thought_level", "low")
+        path, = self.root.rglob("db.sqlite")
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("""CREATE TRIGGER refuse BEFORE UPDATE ON agent_sessions
+                          BEGIN SELECT RAISE(ABORT, 'write failed'); END""")
+            c.set_option("model", "alias", error=-32603)
+            c.set_option("thought_level", "high", error=-32603)
+            db.execute("DROP TRIGGER refuse")
+        self.turn("still local")
+        request = server.requests[-1][1]
+        self.assertEqual((request["model"], request["think"]), ("fixture", "low"))
+
+    def test_resume_model_override_resets_effort(self):
+        c = self.launch()
+        c.set_option("thought_level", "high")
+        c.rpc("session/close", sessionId=self.sid)
+        c.rpc("session/resume", sessionId=self.sid, cwd=str(self.project),
+              configOptions=[{"configId": "model", "value": "judge"}])
+        self.turn("new model")
+        request = server.requests[-1][1]
+        self.assertEqual(request["model"], "judge")
+        self.assertNotIn("think", request)
+
+    def test_resume_after_exit(self):
+        c = self.launch(flags=("--hidethinking",))
+        self.turn("first")
+        c.set_option("mode", "full")
+        self.turn("create")
+        self.assertEqual(self.note.read_text(), "red\n")
+        c.set_option("model", "judge")
+        c.set_option("thought_level", "max")
+        c.set_option("reviewer", "fixture")
+        c = self.restart(flags=("--permission-mode=ask",))
+        self.assertEqual({o["id"]: o["currentValue"] for o in c.session["configOptions"]},
+                         {"model": "judge", "thought_level": "max", "mode": "ask", "reviewer": "@default"})
+        self.turn("second")
+        req = server.requests[-1][1]
+        self.assertEqual((req["model"], req["think"]), ("judge", "max"))
+        messages = req["messages"]
+        self.assertEqual([m["content"] for m in messages if m["role"] == "user"], ["first", "create", "second"])
+        self.assertFalse(any(m.get("thinking") for m in messages))
+        call = next(m for m in messages if m.get("tool_calls"))["tool_calls"][0]
+        result = next(m for m in messages if m["role"] == "tool")
+        self.assertEqual(call["id"], result["tool_call_id"])
+        self.assertIn("Wrote", result["content"])
+        self.turn("edit", "reject")
+        self.assertEqual(self.note.read_text(), "red\n")
+
+    def test_stale_session_rejected_before_tool_execution(self):
+        c = self.launch(flags=("--permission-mode=full",))
+        with contextlib.closing(Client(args.binary, self.root, self.host)) as writer:
+            sid = writer.start(self.project, resume=self.sid)
+            writer.finish(sid, writer.prompt(sid, "newer turn"))
+        count = len(server.requests)
+        c.rpc("session/prompt", sessionId=self.sid, prompt=[{"type": "text", "text": "create"}], error=-32603)
+        self.assertEqual(len(server.requests), count)
+        self.assertFalse(self.note.exists())
+
+    def test_resume_scope_close_and_delete(self):
+        c = self.launch()
+        args = dict(sessionId=self.sid, cwd=str(self.project), mcpServers=[])
+        c.rpc("session/resume", error=-32600, **args)
+        c.rpc("session/close", sessionId=self.sid)
+        other = self.root / "other"
+        other.mkdir()
+        c.rpc("session/resume", error=-32002, cwd=str(other), sessionId=self.sid, mcpServers=[self.mcp_server()])
+        self.assertFalse((other / "mcp-closed").exists())
+        c.rpc("session/resume", **args)
+        self.turn("remember")
+        c.rpc("session/delete", sessionId=self.sid)
+        c.rpc("session/delete", sessionId=self.sid)
+        c.rpc("session/resume", error=-32002, **args)
+
+    def test_resume_reconnects_only_current_mcp_servers(self):
+        self.launch(servers=[self.mcp_server()])
+        self.turn("mcp", "allow")
+        self.restart()
+        self.turn("next")
+        self.assertNotIn("mcp__demo__label", [t["function"]["name"] for t in server.requests[-1][1]["tools"]])
+        self.restart(servers=[self.mcp_server()])
+        self.turn("mcp", "reject")
+
     def test_protocol_errors_and_recovery(self):
         c = self.launch()
         c.rpc("session/new", error=-32602, cwd=".")
-        c.rpc("session/new", error=-32602, cwd=str(self.root))
+        c.rpc("session/new", error=-32602, cwd=str(self.root.parent))
         c.rpc("session/new", error=-32602, cwd=str(self.project), mcpServers=[{"type": "http"}])
         c.rpc("session/load", error=-32601, sessionId=self.sid)
         c.rpc("session/prompt", error=-32602, sessionId=self.sid, prompt=[{"type": "image"}])
@@ -461,6 +582,9 @@ class Checks(unittest.TestCase):
         self.assertNotIn("original turn", str(request))
 
     def test_commands_skills_and_compaction(self):
+        untrusted = self.project / ".agents" / "skills" / "untrusted"
+        untrusted.mkdir(parents=True)
+        (untrusted / "SKILL.md").write_text("---\nname: untrusted\ndescription: Do not load\n---\nHidden")
         root = self.root / ".agents" / "skills" / "demo"
         root.mkdir(parents=True)
         (root / "SKILL.md").write_text("---\nname: demo\ndescription: Example local skill\n---\nSYNTHETIC INSTRUCTIONS")
@@ -480,10 +604,12 @@ class Checks(unittest.TestCase):
         self.assertTrue(summary["compactionId"])
         self.assertEqual(summary["summary"][0]["text"], "KEPT SUMMARY")
         self.assertEqual(events[-1]["sessionUpdate"], "usage_update")
+        self.restart()
         self.turn("after summary")
         self.assertIn("KEPT SUMMARY", str(server.requests[-1][1]))
         self.assertNotIn("archive me", str(server.requests[-1][1]))
         self.assertEqual(self.turn("/clear")[0]["used"], 0)
+        self.restart()
         self.turn("after clear")
         self.assertNotIn("KEPT SUMMARY", str(server.requests[-1][1]))
         self.assertNotIn("after summary", str(server.requests[-1][1]))
@@ -850,6 +976,7 @@ class Checks(unittest.TestCase):
         events = c.finish(self.sid, seq, reason="cancelled")
         self.assertEqual(events[-1]["status"], "failed")
         c.answer(ask, "allow")
+        self.restart()
         self.turn("create", "reject")
         self.assertFalse(self.note.exists())
 
@@ -1019,16 +1146,17 @@ def live(model):
     with tempfile.TemporaryDirectory() as root:
         cwd = Path(root) / "demo"
         cwd.mkdir()
-        with contextlib.closing(Client(args.binary, root, host, model, flags=("--permission-mode=ask",), timeout=90)) as c:
-            sid = c.start(cwd)
-            for text in ("Remember the codeword CORAL. Reply only OK. Do not use any tools.",
-                         "Repeat the codeword from my last message. One word, no tools."):
+        sid = None
+        for text in ("Remember the codeword CORAL. Reply only OK. Do not use any tools.",
+                     "Repeat the codeword from my last message. One word, no tools."):
+            with contextlib.closing(Client(args.binary, root, host, model, flags=("--permission-mode=ask",), timeout=90)) as c:
+                sid = c.start(cwd, resume=sid)
                 updates = c.finish(sid, c.prompt(sid, text))
                 answer = "".join(u["content"]["text"] for u in updates if u["sessionUpdate"] == "agent_message_chunk")
                 assert answer.strip(), updates
-                print(f"{model} {len(updates)} updates, answer {answer[:100]!r}")
-            assert "coral" in answer.lower()
-            c.rpc("session/close", sessionId=sid)
+                print(f"{model} pid {c.process.pid}, {len(updates)} updates, answer {answer[:100]!r}")
+                c.rpc("session/close", sessionId=sid)
+        assert "coral" in answer.lower()
 
 
 if __name__ == "__main__":

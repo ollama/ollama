@@ -165,6 +165,10 @@ func TestACPFlags(t *testing.T) {
 }
 
 func TestACPHandshake(t *testing.T) {
+	home := t.TempDir()
+	for _, key := range []string{"HOME", "USERPROFILE", "LOCALAPPDATA"} {
+		t.Setenv(key, home)
+	}
 	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:1")
 	var output bytes.Buffer
 	root := NewCLI()

@@ -8,9 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +20,8 @@ import (
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/types/model"
+	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/agentstore"
 	"github.com/ollama/ollama/version"
 )
 
@@ -56,7 +55,17 @@ func runACP(cmd *cobra.Command, name string) error {
 	}
 	hide, _ := cmd.Flags().GetBool("hidethinking")
 	reviewer, _ := cmd.Flags().GetString("review-model")
+	var store *agentstore.Store
+	if !envconfig.NoHistory() {
+		store, err = agentstore.Open()
+		if err != nil {
+			fmt.Fprintln(cmd.ErrOrStderr(), "ACP session history unavailable:", err)
+		} else {
+			defer store.Close()
+		}
+	}
 	a := &acpServer{
+		store:  store,
 		client: client, model: name, hideThinking: hide,
 		mode: runPermissionMode(cmd, true), reviewer: reviewer,
 		out:      json.NewEncoder(cmd.OutOrStdout()),
@@ -91,6 +100,7 @@ type acpClientCapabilities struct {
 }
 
 type acpServer struct {
+	store        *agentstore.Store
 	client       *api.Client
 	model        string
 	mode         string
@@ -109,12 +119,14 @@ type acpServer struct {
 }
 
 type acpSession struct {
-	id          string
-	task        taskSession
-	mcp         acpMCP
-	active      *acpTurn
-	models      []acpChoice
-	configuring bool
+	revision      int64
+	discoveryOnly bool
+	id            string
+	task          taskSession
+	mcp           acpMCP
+	active        *acpTurn
+	models        []acpChoice
+	configuring   bool
 }
 
 type acpTurn struct {
@@ -225,24 +237,36 @@ func (a *acpServer) dispatch(ctx context.Context, msg acpMessage) error {
 		}
 		a.initialized = true
 		a.caps = p.ClientCapabilities
+		capabilities := acpObject{"close": acpObject{}, "options": acpObject{}}
+		if a.store != nil {
+			capabilities["resume"] = acpObject{}
+			capabilities["delete"] = acpObject{}
+		}
 		return a.reply(msg.ID, acpObject{
 			"protocolVersion": 1, "authMethods": []any{},
 			"agentInfo":         acpObject{"name": "ollama", "version": version.Version},
-			"agentCapabilities": acpObject{"sessionCapabilities": acpObject{"close": acpObject{}, "options": acpObject{}}},
+			"agentCapabilities": acpObject{"sessionCapabilities": capabilities},
 		})
-	case "session/new", "session/options":
+	case "session/new", "session/options", "session/resume":
 		var p acpSetup
 		if json.Unmarshal(msg.Params, &p) != nil || !filepath.IsAbs(p.Cwd) || len(p.AdditionalDirectories) > 0 || p.SystemPrompt != nil {
 			return a.fail(msg.ID, -32602, "Expected one absolute working directory and optional stdio MCP servers")
 		}
-		if p.SessionID != "" {
+		if msg.Method == "session/resume" {
+			if p.SessionID == "" {
+				return a.fail(msg.ID, -32602, "Expected a sessionId")
+			}
+			if a.store == nil {
+				return a.fail(msg.ID, -32603, "Session history unavailable")
+			}
+		} else if p.SessionID != "" {
 			return a.unknownSession(msg.ID, p.SessionID)
 		}
-		a.workers.Go(func() { a.newSession(ctx, msg.ID, p, msg.Method == "session/options") })
+		a.workers.Go(func() { a.openSession(ctx, msg.ID, p, msg.Method == "session/options") })
 		return nil
 	case "session/set_config_option", "session/set_mode":
 		return a.setOption(ctx, msg)
-	case "session/prompt", "session/close":
+	case "session/prompt", "session/close", "session/delete":
 		var p struct {
 			SessionID string
 			Prompt    []acpBlock
@@ -250,78 +274,13 @@ func (a *acpServer) dispatch(ctx context.Context, msg acpMessage) error {
 		if json.Unmarshal(msg.Params, &p) != nil || p.SessionID == "" {
 			return a.fail(msg.ID, -32602, "Expected sessionId")
 		}
-		if msg.Method == "session/close" {
-			return a.closeSession(msg.ID, p.SessionID)
+		if msg.Method != "session/prompt" {
+			return a.closeSession(ctx, msg.ID, p.SessionID, msg.Method == "session/delete")
 		}
 		return a.prompt(ctx, msg.ID, p.SessionID, p.Prompt)
 	default:
 		return a.fail(msg.ID, -32601, "Method not found")
 	}
-}
-
-func (a *acpServer) newSession(ctx context.Context, id json.RawMessage, p acpSetup, preview bool) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	settings, err := p.settings()
-	if err != nil {
-		a.fail(id, -32602, err.Error())
-		return
-	}
-	dir, err := filepath.EvalSymlinks(p.Cwd)
-	if err != nil {
-		a.fail(id, -32602, "Working directory does not exist")
-		return
-	}
-	if st, err := os.Stat(dir); err != nil || !st.IsDir() || filepath.Dir(dir) == dir || inHome(dir) {
-		a.fail(id, -32602, "Choose a project directory other than your home or filesystem root")
-		return
-	}
-	info, err := a.client.Show(ctx, &api.ShowRequest{Model: a.model})
-	if err != nil {
-		a.fail(id, -32603, "Cannot open model: "+err.Error())
-		return
-	}
-	if !slices.Contains(info.Capabilities, model.CapabilityCompletion) {
-		a.fail(id, -32602, "ACP requires a chat model")
-		return
-	}
-	s := &acpSession{id: uuid.NewString(), task: taskSession{dir: dir, client: a.client}}
-	// The server already prepends the model's stored messages.
-	s.task.configureModel(a.model, info, false)
-	if err := s.configure(ctx, a, settings); err != nil {
-		a.fail(id, -32602, err.Error())
-		return
-	}
-	result := acpObject{"configOptions": s.options()}
-	if preview {
-		a.reply(id, result)
-		return
-	}
-	if err := s.mcp.connect(ctx, dir, p.MCPServers); err != nil {
-		s.close()
-		a.fail(id, -32602, err.Error())
-		return
-	}
-	if err := s.task.loadSkills(ctx, nil); err != nil {
-		s.close()
-		a.fail(id, -32602, err.Error())
-		return
-	}
-	// CLI setup skills are for configuring the editor, not for an active ACP session.
-	for _, skill := range s.task.skills.List() {
-		if skill.Path == "" {
-			s.task.skills.ExcludeNames([]string{skill.Name})
-		}
-	}
-	result["sessionId"] = s.id
-	if s.task.enabled() {
-		result["modes"] = s.modes()
-	}
-	a.mu.Lock()
-	a.sessions[s.id] = s
-	a.reply(id, result)
-	a.commands(s)
-	a.mu.Unlock()
 }
 
 func (a *acpServer) cancel(msg acpMessage) {
@@ -347,41 +306,15 @@ func (a *acpServer) cancel(msg acpMessage) {
 	}
 }
 
-func (a *acpServer) closeSession(id json.RawMessage, sessionID string) error {
-	a.mu.Lock()
-	s := a.sessions[sessionID]
-	delete(a.sessions, sessionID)
-	if s == nil {
-		a.mu.Unlock()
-		return a.reply(id, acpObject{})
-	}
-	t := s.active
-	a.mu.Unlock()
-	if t != nil {
-		t.cancel()
-	}
-	a.workers.Go(func() {
-		if t != nil {
-			<-t.done
-		}
-		s.close()
-		a.reply(id, acpObject{})
-	})
-	return nil
-}
-
-func (a *acpServer) unknownSession(id json.RawMessage, sessionID string) error {
-	return a.send(acpObject{"id": id, "error": acpObject{
-		"code": -32002, "message": "Session not found", "data": acpObject{"sessionId": sessionID},
-	}})
-}
-
 func (a *acpServer) prompt(ctx context.Context, id json.RawMessage, sessionID string, blocks []acpBlock) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s := a.sessions[sessionID]
 	if s == nil {
 		return a.unknownSession(id, sessionID)
+	}
+	if s.discoveryOnly {
+		return a.fail(id, -32602, "Open a project folder before sending a prompt")
 	}
 	if s.configuring {
 		return a.fail(id, -32600, "Wait for the configuration change to finish")

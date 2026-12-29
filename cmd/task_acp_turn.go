@@ -49,6 +49,23 @@ func acpPrompt(blocks []acpBlock) (string, error) {
 const acpAllocationWait = 4 * time.Millisecond
 
 func (t *acpTurn) run(ctx context.Context, text string) (string, error) {
+	if store := t.server.store; store != nil {
+		if err := store.Check(ctx, t.session.id, t.session.revision); err != nil {
+			if ctx.Err() != nil {
+				return "cancelled", nil
+			}
+			return "", err
+		}
+	}
+	reason, err := t.execute(ctx, text)
+	// Even a cancelled turn can contain completed tool calls. Checkpoint
+	// before acknowledging the turn or releasing it on close.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	return reason, errors.Join(err, t.server.saveSession(saveCtx, t.session))
+}
+
+func (t *acpTurn) execute(ctx context.Context, text string) (string, error) {
 	task := &t.session.task
 	if !task.cloud {
 		lookup, cancel := context.WithTimeout(ctx, acpAllocationWait)

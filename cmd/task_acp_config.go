@@ -173,6 +173,7 @@ func (s *acpSession) configure(ctx context.Context, a *acpServer, settings map[s
 	s.models = t.acpModels(ctx)
 	if value := settings["model"]; hasChoice(s.models, value) && value != s.models[0].Value {
 		if info, err := s.lookup(ctx, value); err == nil {
+			t.opts.Think = nil
 			t.configureModel(value, info, false)
 		}
 	}
@@ -282,6 +283,9 @@ func (a *acpServer) setOption(ctx context.Context, msg acpMessage) error {
 	if s == nil {
 		return a.unknownSession(msg.ID, p.SessionID)
 	}
+	if s.discoveryOnly {
+		return a.fail(msg.ID, -32602, "Open a project folder before changing settings")
+	}
 	if s.active != nil || s.configuring {
 		return a.fail(msg.ID, -32600, "Change settings between turns")
 	}
@@ -297,9 +301,12 @@ func (a *acpServer) setOption(ctx context.Context, msg acpMessage) error {
 			return a.reply(msg.ID, acpObject{})
 		}
 	case "thought_level":
+		previous := t.opts.Think
 		if !hasChoice(t.efforts(), value) || t.setThinkingEffort(value) != nil {
 			return a.fail(msg.ID, -32602, "Unsupported thinking effort")
 		}
+		a.saveOption(ctx, msg.ID, s, false, func() { t.opts.Think = previous })
+		return nil
 	case "reviewer", "model":
 		if p.ConfigID == "reviewer" {
 			if !t.enabled() {
@@ -328,21 +335,49 @@ func (a *acpServer) setOption(ctx context.Context, msg acpMessage) error {
 				a.fail(msg.ID, -32602, err.Error())
 				return
 			}
-			wasEnabled := t.enabled()
 			if p.ConfigID == "reviewer" {
 				t.override, t.overrideRemote = value, info.RemoteHost != "" || info.RemoteModel != ""
 			} else if value != agent.InteractiveModelID(t.opts.Model, false) {
+				wasEnabled := t.enabled()
+				model, previous, think := t.opts.Model, t.info, t.opts.Think
 				t.opts.Think = nil
 				t.configureModel(value, info, false)
+				a.saveOption(ctx, msg.ID, s, wasEnabled != t.enabled(), func() {
+					t.configureModel(model, previous, false)
+					t.opts.Think = think
+				})
+				return
 			}
 			a.reply(msg.ID, acpObject{"configOptions": s.options()})
-			if wasEnabled != t.enabled() {
-				a.commands(s)
-			}
 		})
 		return nil
 	default:
 		return a.fail(msg.ID, -32602, "Unknown config option")
 	}
 	return a.reply(msg.ID, acpObject{"configOptions": s.options()})
+}
+
+// Called with a.mu held. Keep disk I/O off the reader and release the session
+// only after its new settings have been checkpointed.
+func (a *acpServer) saveOption(ctx context.Context, id json.RawMessage, s *acpSession, commandsChanged bool, rollback func()) {
+	s.configuring = true
+	a.workers.Go(func() {
+		err := a.saveSession(ctx, s)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		s.configuring = false
+		if a.sessions[s.id] != s {
+			a.unknownSession(id, s.id)
+			return
+		}
+		if err != nil {
+			rollback()
+			a.fail(id, -32603, err.Error())
+			return
+		}
+		a.reply(id, acpObject{"configOptions": s.options()})
+		if commandsChanged {
+			a.commands(s)
+		}
+	})
 }
