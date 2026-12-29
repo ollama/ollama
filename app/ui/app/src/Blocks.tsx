@@ -14,6 +14,7 @@ import { Markdown } from "./Markdown";
 import { begun } from "./markup";
 import { Layer, panel } from "./Menu";
 import { Picture } from "./Picture";
+import { estimateDirection } from "./direction";
 import { changed } from "./motion";
 import { Counts, Diff, filesChanged } from "./Side";
 import {
@@ -407,7 +408,7 @@ function EditBox({ chat, block: b }: { chat: string; block: Block }) {
           field={
             <div
               ref={bubble}
-              dir="auto"
+              dir={estimateDirection(text) ?? "auto"}
               className="raised grid max-w-[560px] min-w-24 rounded-[20px] px-[15px] py-[7px] text-[15px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap text-ink"
             >
               {/* The text, unseen, gives the bubble its size. */}
@@ -471,7 +472,7 @@ function UserBubble({ children }: { children: string }) {
   return (
     <div
       ref={bubble}
-      dir="auto"
+      dir={estimateDirection(children) ?? "auto"}
       className="max-w-[560px] rounded-[20px] bg-bubble px-4 py-2 text-[15px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap text-ink select-text"
     >
       {children}
