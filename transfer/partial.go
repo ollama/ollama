@@ -170,6 +170,7 @@ func (d *downloader) verify(ctx context.Context, b *blob) error {
 	h := sha256.New()
 	buf := make([]byte, min(b.Size, bufferSize))
 	saved := time.Now()
+	var submitted int64
 
 	d.mu.Lock()
 	// A takeover can insert a part while we read. Check the length anew
@@ -204,6 +205,13 @@ func (d *downloader) verify(ctx context.Context, b *blob) error {
 			}
 			h.Write(buf[:n])
 			off += n
+			// Start writing each chunk once its bytes have been hashed.
+			if off-submitted >= chunkSize {
+				if err := startWriteback(b.file, submitted, off-submitted); err != nil {
+					return err
+				}
+				submitted = off
+			}
 			d.mu.Lock()
 		}
 	}

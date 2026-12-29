@@ -67,7 +67,7 @@ Use fresh directories for every timed job. Pin the manifest, file sizes and dige
 | Dedicated 10 GbE, Mac Studio and Linux NVMe | Pull a small embedding or decision model, a small GGUF, a 27B model and a 72B model. Check 17 large safetensors shards and one GGUF above 100 GB separately. |
 | 40/4 Mb/s and 5/1 Mb/s down/up | Use a small embedding model. Repeat with added latency, 1% loss and a 15-second outage. Keep traffic shaping local to the test. |
 | Shared connection | Start a second download or upload ten seconds into a large pull. Stop it after 30 seconds, then repeat with sustained contention. Measure both clients and recovery. |
-| Limited storage throughput | Use a disposable slow volume. Time the last network byte, end of hashing, file sync, rename and API return separately. |
+| Limited storage throughput | Use a disposable slow volume. Time the last network byte, end of hashing, file sync, rename and API return separately. On Linux, compare with and without range writeback on the same filesystem. Require a successful final sync in both builds. |
 
 Repeat with `OLLAMA_MAX_TRANSFER_STREAMS` unset and set to 1, 4, 16 and 64 on the server. Check the shared limit across shards and the HTTP/1.1 connection count. Require an observed average of 1 MiB/s per active stream before growing beyond 16. Keep the existing scheduler if a replacement loses on either real host or the slow link.
 
