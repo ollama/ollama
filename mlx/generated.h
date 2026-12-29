@@ -117,6 +117,7 @@
 #define mlx_disable_compile mlx_disable_compile_mlx_gen_orig_
 #define mlx_enable_compile mlx_enable_compile_mlx_gen_orig_
 #define mlx_set_compile_mode mlx_set_compile_mode_mlx_gen_orig_
+#define mlx_cuda_get_arch_list mlx_cuda_get_arch_list_mlx_gen_orig_
 #define mlx_cuda_is_available mlx_cuda_is_available_mlx_gen_orig_
 #define mlx_device_new mlx_device_new_mlx_gen_orig_
 #define mlx_device_new_type mlx_device_new_type_mlx_gen_orig_
@@ -149,8 +150,10 @@
 #define mlx_distributed_group_new mlx_distributed_group_new_mlx_gen_orig_
 #define mlx_distributed_group_free mlx_distributed_group_free_mlx_gen_orig_
 #define mlx_distributed_init mlx_distributed_init_mlx_gen_orig_
-#define mlx_distributed_group_rank mlx_distributed_group_rank_mlx_gen_orig_
-#define mlx_distributed_group_size mlx_distributed_group_size_mlx_gen_orig_
+#define mlx_distributed_init_with_all_gather mlx_distributed_init_with_all_gather_mlx_gen_orig_
+#define mlx_distributed_clear_backends mlx_distributed_clear_backends_mlx_gen_orig_
+#define mlx_distributed_group_get_rank mlx_distributed_group_get_rank_mlx_gen_orig_
+#define mlx_distributed_group_get_size mlx_distributed_group_get_size_mlx_gen_orig_
 #define mlx_distributed_group_split mlx_distributed_group_split_mlx_gen_orig_
 #define mlx_distributed_is_available mlx_distributed_is_available_mlx_gen_orig_
 #define mlx_set_error_handler mlx_set_error_handler_mlx_gen_orig_
@@ -301,6 +304,7 @@
 #define mlx_set_wired_limit mlx_set_wired_limit_mlx_gen_orig_
 #define mlx_metal_get_metallib_path mlx_metal_get_metallib_path_mlx_gen_orig_
 #define mlx_metal_is_available mlx_metal_is_available_mlx_gen_orig_
+#define mlx_metal_is_nax_available mlx_metal_is_nax_available_mlx_gen_orig_
 #define mlx_metal_set_metallib_path mlx_metal_set_metallib_path_mlx_gen_orig_
 #define mlx_metal_start_capture mlx_metal_start_capture_mlx_gen_orig_
 #define mlx_metal_stop_capture mlx_metal_stop_capture_mlx_gen_orig_
@@ -798,6 +802,7 @@
 #undef mlx_disable_compile
 #undef mlx_enable_compile
 #undef mlx_set_compile_mode
+#undef mlx_cuda_get_arch_list
 #undef mlx_cuda_is_available
 #undef mlx_device_new
 #undef mlx_device_new_type
@@ -830,8 +835,10 @@
 #undef mlx_distributed_group_new
 #undef mlx_distributed_group_free
 #undef mlx_distributed_init
-#undef mlx_distributed_group_rank
-#undef mlx_distributed_group_size
+#undef mlx_distributed_init_with_all_gather
+#undef mlx_distributed_clear_backends
+#undef mlx_distributed_group_get_rank
+#undef mlx_distributed_group_get_size
 #undef mlx_distributed_group_split
 #undef mlx_distributed_is_available
 #undef mlx_set_error_handler
@@ -982,6 +989,7 @@
 #undef mlx_set_wired_limit
 #undef mlx_metal_get_metallib_path
 #undef mlx_metal_is_available
+#undef mlx_metal_is_nax_available
 #undef mlx_metal_set_metallib_path
 #undef mlx_metal_start_capture
 #undef mlx_metal_stop_capture
@@ -1607,6 +1615,7 @@ extern int (*mlx_detail_compile_erase_)(const mlx_compile_cache cache, uintptr_t
 extern int (*mlx_disable_compile_)(void);
 extern int (*mlx_enable_compile_)(void);
 extern int (*mlx_set_compile_mode_)(mlx_compile_mode mode);
+extern int (*mlx_cuda_get_arch_list_)(mlx_vector_string* res);
 extern int (*mlx_cuda_is_available_)(bool* res);
 extern mlx_device (*mlx_device_new_)(void);
 extern mlx_device (*mlx_device_new_type_)(mlx_device_type type, int index);
@@ -1691,8 +1700,16 @@ extern int (*mlx_distributed_init_)(
     mlx_distributed_group* res,
     bool strict,
     const char* bk /* may be null */);
-extern int (*mlx_distributed_group_rank_)(mlx_distributed_group group);
-extern int (*mlx_distributed_group_size_)(mlx_distributed_group group);
+extern int (*mlx_distributed_init_with_all_gather_)(
+    mlx_distributed_group* res,
+    bool strict,
+    const char* bk,
+    mlx_distributed_all_gather_fn all_gather,
+    void* payload,
+    void (*dtor)(void*));
+extern int (*mlx_distributed_clear_backends_)(void);
+extern int (*mlx_distributed_group_get_rank_)(int* res, mlx_distributed_group group);
+extern int (*mlx_distributed_group_get_size_)(int* res, mlx_distributed_group group);
 extern int (*mlx_distributed_group_split_)(
     mlx_distributed_group* res,
     mlx_distributed_group group,
@@ -2252,6 +2269,7 @@ extern int (*mlx_set_memory_limit_)(size_t* res, size_t limit);
 extern int (*mlx_set_wired_limit_)(size_t* res, size_t limit);
 extern int (*mlx_metal_get_metallib_path_)(mlx_string* res);
 extern int (*mlx_metal_is_available_)(bool* res);
+extern int (*mlx_metal_is_nax_available_)(bool* res);
 extern int (*mlx_metal_set_metallib_path_)(const char* path);
 extern int (*mlx_metal_start_capture_)(const char* path);
 extern int (*mlx_metal_stop_capture_)(void);
@@ -3159,6 +3177,7 @@ extern int (*mlx_quantized_matmul_)(
     mlx_optional_int group_size,
     mlx_optional_int bits,
     const char* mode,
+    const mlx_array global_scale /* may be null */,
     const mlx_stream s);
 extern int (*mlx_radians_)(mlx_array* res, const mlx_array a, const mlx_stream s);
 extern int (*mlx_real_)(mlx_array* res, const mlx_array a, const mlx_stream s);
@@ -4428,6 +4447,9 @@ static inline int mlx_enable_compile(void) {
 static inline int mlx_set_compile_mode(mlx_compile_mode mode) {
     return mlx_set_compile_mode_(mode);
 }
+static inline int mlx_cuda_get_arch_list(mlx_vector_string* res) {
+    return mlx_cuda_get_arch_list_(res);
+}
 static inline int mlx_cuda_is_available(bool* res) {
     return mlx_cuda_is_available_(res);
 }
@@ -4576,11 +4598,23 @@ static inline int mlx_distributed_init(
     const char* bk /* may be null */) {
     return mlx_distributed_init_(res, strict, bk);
 }
-static inline int mlx_distributed_group_rank(mlx_distributed_group group) {
-    return mlx_distributed_group_rank_(group);
+static inline int mlx_distributed_init_with_all_gather(
+    mlx_distributed_group* res,
+    bool strict,
+    const char* bk,
+    mlx_distributed_all_gather_fn all_gather,
+    void* payload,
+    void (*dtor)(void*)) {
+    return mlx_distributed_init_with_all_gather_(res, strict, bk, all_gather, payload, dtor);
 }
-static inline int mlx_distributed_group_size(mlx_distributed_group group) {
-    return mlx_distributed_group_size_(group);
+static inline int mlx_distributed_clear_backends(void) {
+    return mlx_distributed_clear_backends_();
+}
+static inline int mlx_distributed_group_get_rank(int* res, mlx_distributed_group group) {
+    return mlx_distributed_group_get_rank_(res, group);
+}
+static inline int mlx_distributed_group_get_size(int* res, mlx_distributed_group group) {
+    return mlx_distributed_group_get_size_(res, group);
 }
 static inline int mlx_distributed_group_split(
     mlx_distributed_group* res,
@@ -5440,6 +5474,9 @@ static inline int mlx_metal_get_metallib_path(mlx_string* res) {
 }
 static inline int mlx_metal_is_available(bool* res) {
     return mlx_metal_is_available_(res);
+}
+static inline int mlx_metal_is_nax_available(bool* res) {
+    return mlx_metal_is_nax_available_(res);
 }
 static inline int mlx_metal_set_metallib_path(const char* path) {
     return mlx_metal_set_metallib_path_(path);
@@ -6700,8 +6737,9 @@ static inline int mlx_quantized_matmul(
     mlx_optional_int group_size,
     mlx_optional_int bits,
     const char* mode,
+    const mlx_array global_scale /* may be null */,
     const mlx_stream s) {
-    return mlx_quantized_matmul_(res, x, w, scales, biases, transpose, group_size, bits, mode, s);
+    return mlx_quantized_matmul_(res, x, w, scales, biases, transpose, group_size, bits, mode, global_scale, s);
 }
 static inline int mlx_radians(mlx_array* res, const mlx_array a, const mlx_stream s) {
     return mlx_radians_(res, a, s);

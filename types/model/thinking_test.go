@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 )
 
@@ -43,6 +44,34 @@ func TestThinkingDescriptor(t *testing.T) {
 				if thinking.Values[0] == "changed" {
 					t.Fatal("clone shares values")
 				}
+			}
+		})
+	}
+}
+
+// A model's disabled level names must each be one of its levels, advertised
+// beside false, and Clone copies them.
+func TestThinkingDisabled(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		thinking Thinking
+		valid    bool
+	}{
+		{"names beside false", Thinking{Values: []any{false, "off", "none", "high"}, Default: "high", Disabled: []string{"off", "none"}}, true},
+		{"name not advertised", Thinking{Values: []any{false, "off", "high"}, Default: "high", Disabled: []string{"off", "none"}}, false},
+		{"names without false", Thinking{Values: []any{"off", "high"}, Default: "high", Disabled: []string{"off"}}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.thinking.Valid(); got != tt.valid {
+				t.Fatalf("Valid() = %v, want %v", got, tt.valid)
+			}
+			clone := tt.thinking.Clone()
+			if !slices.Equal(clone.Disabled, tt.thinking.Disabled) {
+				t.Fatalf("Clone().Disabled = %v, want %v", clone.Disabled, tt.thinking.Disabled)
+			}
+			clone.Disabled[0] = "changed"
+			if tt.thinking.Disabled[0] == "changed" {
+				t.Fatal("clone shares disabled names")
 			}
 		})
 	}

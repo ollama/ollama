@@ -23,10 +23,13 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/internal/metrics"
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/ml"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/errtypes"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -155,7 +158,7 @@ func TestContextShiftPromptLimit(t *testing.T) {
 func TestLlamaServerCompletionSSEParsing(t *testing.T) {
 	// Simulate llama-server SSE streaming response
 	sseLines := []string{
-		`data: {"content":"Hello","stop":false,"timings":{"cache_n":2,"prompt_n":3,"prompt_ms":10.5,"predicted_n":1,"predicted_ms":9.1}}`,
+		`data: {"content":"Hello","stop":false,"error":null,"timings":{"cache_n":2,"prompt_n":3,"prompt_ms":10.5,"predicted_n":1,"predicted_ms":9.1}}`,
 		``,
 		`:`,
 		`data: {"content":" world","stop":false,"timings":{"cache_n":2,"prompt_n":3,"prompt_ms":10.5,"predicted_n":2,"predicted_ms":20.3}}`,
@@ -250,6 +253,105 @@ func TestLlamaServerCompletionSSEParsing(t *testing.T) {
 	}
 	if responses[2].EvalCount != 2 {
 		t.Errorf("EvalCount = %d, want 2", responses[2].EvalCount)
+	}
+}
+
+func TestLlamaServerStreamFailure(t *testing.T) {
+	streams := []struct {
+		name  string
+		path  string
+		chunk string
+	}{
+		{"completion", "/completion", `{"content":"partial","stop":false}`},
+		{"chat", "/v1/chat/completions", `{"choices":[{"delta":{"content":"partial"}}]}`},
+	}
+	cases := []struct {
+		name    string
+		event   string
+		wantErr string
+		cancel  bool
+	}{
+		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.", false},
+		{"string error", `{"error":"grammar stack is empty"}`, "grammar stack is empty", false},
+		{"missing final chunk", "", "llama-server stream ended without a final response", false},
+		{"canceled between events", "", "", true},
+	}
+
+	for _, stream := range streams {
+		for _, tc := range cases {
+			t.Run(stream.name+"/"+tc.name, func(t *testing.T) {
+				streamFinished := make(chan struct{})
+				mux := http.NewServeMux()
+				mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+					fmt.Fprint(w, `{"status":"ok"}`)
+				})
+				mux.HandleFunc(stream.path, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					if tc.cancel {
+						// Leave the separator pending so the next Scan must read the body.
+						fmt.Fprintf(w, "data: %s\n", stream.chunk)
+						w.(http.Flusher).Flush()
+						<-streamFinished
+						return
+					}
+					fmt.Fprintf(w, "data: %s\n\n", stream.chunk)
+					if tc.event != "" {
+						fmt.Fprintf(w, "data: %s\n\n", tc.event)
+					}
+				})
+				srv := httptest.NewServer(mux)
+				defer srv.Close()
+				defer close(streamFinished)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+
+				status := &StatusWriter{}
+				status.SetLastError("out of memory")
+				runner := &llamaServerRunner{
+					port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+					cmd:     fakeRunningCmd(),
+					sem:     semaphore.NewWeighted(1),
+					status:  status,
+					options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+				}
+
+				var content []string
+				var done bool
+				collect := func(text string, final bool) {
+					content = append(content, text)
+					done = done || final
+					if tc.cancel {
+						cancel()
+					}
+				}
+				var err error
+				if stream.name == "completion" {
+					err = runner.Completion(ctx, CompletionRequest{Prompt: "test"}, func(cr CompletionResponse) {
+						collect(cr.Content, cr.Done)
+					})
+				} else {
+					err = runner.Chat(ctx, ChatRequest{
+						Messages: []api.Message{{Role: "user", Content: "test"}},
+					}, func(cr ChatResponse) {
+						collect(cr.Message.Content, cr.Done)
+					})
+				}
+				wantErr := tc.wantErr
+				if tc.event != "" {
+					wantErr = "llama-server " + stream.name + " error: " + wantErr
+				}
+				if tc.cancel {
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("error = %v, want context.Canceled", err)
+					}
+				} else if err == nil || err.Error() != wantErr {
+					t.Fatalf("error = %v, want %q", err, wantErr)
+				}
+				if done || !slices.Equal(content, []string{"partial"}) {
+					t.Fatalf("content = %q, done = %t; want partial output without a final callback", content, done)
+				}
+			})
+		}
 	}
 }
 
@@ -653,6 +755,7 @@ func TestLlamaServerCompletionContextShiftAllowsPromptWithHeadroom(t *testing.T)
 		Prompt:   prompt,
 		Options:  &opts,
 		Truncate: true,
+		Shift:    true,
 	}, func(cr CompletionResponse) {})
 	if err != nil {
 		t.Fatalf("Completion error: %v", err)
@@ -724,6 +827,7 @@ func TestLlamaServerCompletionContextShiftTruncatesPromptOverContext(t *testing.
 		Prompt:   prompt,
 		Options:  &opts,
 		Truncate: true,
+		Shift:    true,
 	}, func(cr CompletionResponse) {})
 	if err != nil {
 		t.Fatalf("Completion error: %v", err)
@@ -816,6 +920,7 @@ func TestLlamaServerCompletionContextShiftAvoidsOneTokenHeadroomRegression(t *te
 		Prompt:   strings.Repeat("long prompt ", 500),
 		Options:  &opts,
 		Truncate: true,
+		Shift:    true,
 	}, func(cr CompletionResponse) {})
 	if err != nil {
 		t.Fatalf("Completion error: %v", err)
@@ -884,9 +989,9 @@ func TestLlamaServerCompletionWithMediaUsesRunnerMarker(t *testing.T) {
 
 	opts := api.DefaultOptions()
 	err := runner.Completion(t.Context(), CompletionRequest{
-		Prompt:  "look [img-7] now",
+		Prompt:  "look [img-8] and [img-7] now",
 		Options: &opts,
-		Media:   []MediaData{NewMediaData(7, []byte("media-bytes"))},
+		Media:   []MediaData{NewMediaData(7, []byte("seven")), NewMediaData(8, []byte("eight"))},
 	}, func(cr CompletionResponse) {})
 	if err != nil {
 		t.Fatalf("Completion error: %v", err)
@@ -896,18 +1001,20 @@ func TestLlamaServerCompletionWithMediaUsesRunnerMarker(t *testing.T) {
 	if !ok {
 		t.Fatalf("prompt = %T, want multimodal prompt object", capturedReq.Prompt)
 	}
-	if got, want := promptObj["prompt_string"], "look "+mediaMarker+" now"; got != want {
+	if got, want := promptObj["prompt_string"], "look "+mediaMarker+" and "+mediaMarker+" now"; got != want {
 		t.Fatalf("prompt_string = %q, want %q", got, want)
 	}
 	data, ok := promptObj["multimodal_data"].([]any)
 	if !ok {
 		t.Fatalf("multimodal_data = %T, want array", promptObj["multimodal_data"])
 	}
-	if len(data) != 1 {
-		t.Fatalf("multimodal_data len = %d, want 1", len(data))
+	if len(data) != 2 {
+		t.Fatalf("multimodal_data len = %d, want 2", len(data))
 	}
-	if got, want := data[0], base64.StdEncoding.EncodeToString([]byte("media-bytes")); got != want {
-		t.Fatalf("multimodal_data[0] = %q, want %q", got, want)
+	for i, media := range []string{"eight", "seven"} {
+		if got, want := data[i], base64.StdEncoding.EncodeToString([]byte(media)); got != want {
+			t.Fatalf("multimodal_data[%d] = %q, want %q", i, got, want)
+		}
 	}
 }
 
@@ -948,6 +1055,23 @@ func TestLlamaServerCompletionLengthStop(t *testing.T) {
 	}
 	if lastResp.DoneReason != DoneReasonLength {
 		t.Errorf("DoneReason = %v, want %v", lastResp.DoneReason, DoneReasonLength)
+	}
+}
+
+func TestLlamaServerContextError(t *testing.T) {
+	runner := &llamaServerRunner{}
+	for _, kind := range []string{"exceed_context_size_error", "invalid_request_error"} {
+		body := fmt.Sprintf(`{"error":{"type":%q,"message":"runner rejection","n_prompt_tokens":5010,"n_ctx":4096}}`, kind)
+		err := runner.generationError(http.StatusBadRequest, []byte(body))
+		var status api.StatusError
+		if !errors.As(err, &status) || status.StatusCode != 400 || status.ErrorMessage != "runner rejection" {
+			t.Fatalf("lost native error: %v", err)
+		}
+		var tooLong errtypes.PromptTooLongError
+		if ok := errors.As(err, &tooLong); ok != (kind == "exceed_context_size_error") ||
+			ok && (tooLong.PromptTokens != 5010 || tooLong.ContextLength != 4096) {
+			t.Fatalf("%s: unexpected overflow details: %+v", kind, tooLong)
+		}
 	}
 }
 
@@ -1126,7 +1250,8 @@ func TestLlamaServerWaitUntilRunningExtendsTimeoutOnOutputActivity(t *testing.T)
 
 	var activityCount atomic.Int32
 	var activityStarted atomic.Bool
-	var runner *llamaServerRunner
+	runner := &llamaServerRunner{cmd: fakeRunningCmd(), status: NewStatusWriter(io.Discard)}
+	output := runner.newLoadWriter()
 	done := make(chan struct{})
 	defer close(done)
 
@@ -1145,7 +1270,7 @@ func TestLlamaServerWaitUntilRunningExtendsTimeoutOnOutputActivity(t *testing.T)
 						return
 					case <-ticker.C:
 						activityCount.Add(1)
-						_, _ = runner.output.Write([]byte("."))
+						_, _ = output.Write([]byte("."))
 					}
 				}
 			}()
@@ -1163,11 +1288,7 @@ func TestLlamaServerWaitUntilRunningExtendsTimeoutOnOutputActivity(t *testing.T)
 	var portInt int
 	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
 
-	runner = &llamaServerRunner{
-		port: portInt,
-		cmd:  fakeRunningCmd(),
-	}
-	runner.output = &memoryParsingWriter{inner: io.Discard, runner: runner}
+	runner.port = portInt
 
 	if err := runner.WaitUntilRunning(t.Context()); err != nil {
 		t.Fatalf("WaitUntilRunning error: %v", err)
@@ -1175,9 +1296,13 @@ func TestLlamaServerWaitUntilRunningExtendsTimeoutOnOutputActivity(t *testing.T)
 }
 
 func TestLlamaServerCompletionRequestFormat(t *testing.T) {
+	const grammarError = "Failed to initialize samplers: failed to parse grammar"
 	tests := []struct {
 		name           string
 		format         string
+		toolGrammar    string
+		rejectFirst    string
+		wantAttempts   int
 		wantGrammar    bool
 		wantJsonSchema bool
 		wantErr        bool
@@ -1208,30 +1333,72 @@ func TestLlamaServerCompletionRequestFormat(t *testing.T) {
 			format:  `"xml"`,
 			wantErr: true,
 		},
+		{
+			name:        "automatic tool grammar",
+			toolGrammar: `root ::= "ok"`,
+			wantGrammar: true,
+		},
+		{
+			name:         "rejected tool grammar",
+			toolGrammar:  "bad grammar",
+			rejectFirst:  grammarError,
+			wantAttempts: 2,
+		},
+		{
+			name:         "rejected explicit format",
+			format:       `"json"`,
+			toolGrammar:  "unused",
+			rejectFirst:  grammarError,
+			wantAttempts: 1,
+			wantErr:      true,
+		},
+		{
+			name:         "unrelated request error",
+			toolGrammar:  `root ::= "ok"`,
+			rejectFirst:  "invalid prompt",
+			wantAttempts: 1,
+			wantErr:      true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var capturedReq llamaServerCompletionRequest
+			var attempts int
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/health" {
 					fmt.Fprint(w, `{"status":"ok"}`)
 					return
 				}
-				json.NewDecoder(r.Body).Decode(&capturedReq)
+				attempts++
+				capturedReq = llamaServerCompletionRequest{}
+				if err := json.NewDecoder(r.Body).Decode(&capturedReq); err != nil {
+					t.Error(err)
+				}
+				if capturedReq.Prompt != "test" {
+					t.Errorf("attempt %d changed the prompt to %v", attempts, capturedReq.Prompt)
+				}
+				if attempts == 1 && tt.rejectFirst != "" {
+					want := tt.toolGrammar
+					if tt.format == `"json"` {
+						want = grammarJSON
+					}
+					if capturedReq.Grammar != want {
+						t.Errorf("first grammar = %q, want %q", capturedReq.Grammar, want)
+					}
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprintf(w, `{"error":{"message":%q}}`, tt.rejectFirst)
+					return
+				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprintln(w, `data: {"content":"ok","stop":true,"timings":{"prompt_n":1,"prompt_ms":1,"predicted_n":1,"predicted_ms":1}}`)
 			}))
 			defer srv.Close()
 
-			parts := strings.Split(srv.URL, ":")
-			var portInt int
-			fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
-
 			runner := &llamaServerRunner{
-				port:    portInt,
-				cmd:     fakeRunningCmd(),
+				port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+				cmd:     &exec.Cmd{},
 				sem:     semaphore.NewWeighted(1),
 				options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 			}
@@ -1239,14 +1406,26 @@ func TestLlamaServerCompletionRequestFormat(t *testing.T) {
 			opts := api.DefaultOptions()
 			req := CompletionRequest{
 				Prompt:  "test",
+				Grammar: tt.toolGrammar,
 				Options: &opts,
 			}
 			if tt.format != "" {
 				req.Format = json.RawMessage(tt.format)
 			}
 
-			err := runner.Completion(t.Context(), req, func(cr CompletionResponse) {})
+			var done int
+			err := runner.Completion(t.Context(), req, func(cr CompletionResponse) {
+				if cr.Done {
+					done++
+				}
+			})
 
+			if tt.wantAttempts != 0 && attempts != tt.wantAttempts {
+				t.Fatalf("got %d attempts, want %d", attempts, tt.wantAttempts)
+			}
+			if (tt.wantErr && done != 0) || (!tt.wantErr && done != 1) {
+				t.Errorf("got %d completed responses, want error = %v", done, tt.wantErr)
+			}
 			if tt.wantErr {
 				if err == nil {
 					t.Fatal("expected error, got nil")
@@ -1583,7 +1762,7 @@ func TestLlamaServerCompletionBOSOwnership(t *testing.T) {
 	}
 }
 
-func TestQwenVLServerArgs(t *testing.T) {
+func TestImageTokenServerArgs(t *testing.T) {
 	tests := []struct {
 		name string
 		arch string
@@ -1610,6 +1789,11 @@ func TestQwenVLServerArgs(t *testing.T) {
 			want: []string{"--image-min-tokens", "1024"},
 		},
 		{
+			name: "embeddinggemma-2",
+			arch: "gemma-embedding2",
+			want: []string{"--image-min-tokens", "280", "--image-max-tokens", "280"},
+		},
+		{
 			name: "other model",
 			arch: "llama",
 			want: nil,
@@ -1618,8 +1802,8 @@ func TestQwenVLServerArgs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := qwenVLServerArgs(tt.arch); !slices.Equal(got, tt.want) {
-				t.Fatalf("qwenVLServerArgs(%q) = %v, want %v", tt.arch, got, tt.want)
+			if got := imageTokenServerArgs(tt.arch); !slices.Equal(got, tt.want) {
+				t.Fatalf("imageTokenServerArgs(%q) = %v, want %v", tt.arch, got, tt.want)
 			}
 		})
 	}
@@ -2152,15 +2336,23 @@ func TestAppendLoadModeArgs(t *testing.T) {
 
 	integratedCUDA := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, Integrated: true}}
 	integratedROCm := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "rocm"}, Integrated: true}}
+	integratedVulkan := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "Vulkan"}, Integrated: true}}
 	discreteCUDA := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}}}
+	discreteVulkan := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "Vulkan"}}}
 	integratedMetal := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "Metal"}, Integrated: true}}
 
 	// Direct I/O is only selected on Linux, so the expectation depends on the host.
 	dio := []string{"base"}
 	dioWithMMapOff := []string{"base", "--load-mode", "none"}
-	if runtime.GOOS == "linux" {
+	switch runtime.GOOS {
+	case "linux":
 		dio = []string{"base", "--load-mode", "dio"}
 		dioWithMMapOff = []string{"base", "--load-mode", "dio"}
+	case "windows":
+		// Windows iGPUs keep CPU-side weights out of pinned host memory,
+		// which shares the GPU's WDDM shared-memory budget.
+		dio = []string{"base", "--no-host"}
+		dioWithMMapOff = []string{"base", "--no-host", "--load-mode", "none"}
 	}
 
 	tests := []struct {
@@ -2204,6 +2396,24 @@ func TestAppendLoadModeArgs(t *testing.T) {
 			opts: api.DefaultOptions(),
 			gpus: integratedMetal,
 			want: []string{"base"},
+		},
+		{
+			name: "integrated vulkan selects mmap",
+			opts: api.DefaultOptions(),
+			gpus: integratedVulkan,
+			want: []string{"base", "--load-mode", "mmap"},
+		},
+		{
+			name: "discrete vulkan does not select mmap",
+			opts: api.DefaultOptions(),
+			gpus: discreteVulkan,
+			want: []string{"base"},
+		},
+		{
+			name: "vulkan mmap wins over disabled mmap",
+			opts: mmapOff,
+			gpus: integratedVulkan,
+			want: []string{"base", "--load-mode", "mmap"},
 		},
 		{
 			name: "discrete cuda does not select dio",
@@ -3087,6 +3297,25 @@ func TestMemoryParsingWriter(t *testing.T) {
 		wantTotal float64 // MiB
 	}{
 		{
+			name: "MTP adds its cache but shares compute",
+			lines: []string{
+				"load_tensors: MTL0_Mapped model buffer size = 900 MiB\n",
+				"llama_context: CPU output buffer size = 1 MiB\n",
+				"llama_kv_cache: MTL0 KV buffer size = 100 MiB\n",
+				"sched_reserve: MTL0 compute buffer size = 50 MiB\n",
+				"common_speculative_init_result: creating MTP draft context against the target model 'model.gguf'\n",
+				"llama_context: CPU output buffer size = 1 MiB\n",
+				"llama_kv_cache: MTL0 KV buffer size = 20 MiB\n",
+				"sched_new: sharing the compute buffers of the parent context\n",
+				"draft_sched_reserve: MTL0 compute buffer size = 55 MiB\n",
+				"srv    load_model: speculative decoding context initialized\n",
+				"srv  server_run_i: model loaded\n",
+				"draft_memory_update: MTL0 compute buffer size = 60 MiB\n",
+			},
+			wantGPU:   1080,
+			wantTotal: 1082,
+		},
+		{
 			name: "Metal + CPU",
 			lines: []string{
 				"llama_model_load_from_file_impl:        Metal model buffer size =  1234.56 MiB\n",
@@ -3139,39 +3368,43 @@ func TestMemoryParsingWriter(t *testing.T) {
 			wantTotal: 0,
 		},
 		{
-			name: "fit probe buffers are replaced by final load",
+			name: "new b12111 kinds: layer input + rotation",
 			lines: []string{
-				"load_tensors:        CUDA0 model buffer size =  1000.00 MiB\n",
-				"llama_kv_cache:      CUDA0 KV buffer size =  2000.00 MiB\n",
-				"sched_reserve:      CUDA0 compute buffer size =   300.00 MiB\n",
-				"sched_reserve:  CUDA_Host compute buffer size =   400.00 MiB\n",
-				"load_tensors:        CUDA0 model buffer size =  1100.00 MiB\n",
-				"llama_kv_cache:      CUDA0 KV buffer size =  2200.00 MiB\n",
-				"sched_reserve:      CUDA0 compute buffer size =   330.00 MiB\n",
-				"sched_reserve:  CUDA_Host compute buffer size =   440.00 MiB\n",
-				"alloc_compute_meta:  CUDA0 compute buffer size =    10.00 MiB\n",
-				"llama_memory_recurrent:      CUDA0 RS buffer size =    20.00 MiB\n",
+				"llama_context:         CUDA0 layer input buffer size =     4.00 MiB (16 layers)\n",
+				"init_rotation:         CUDA0 rotation buffer size =    23.04 MiB\n",
+				"init_rotation:     CUDA_Host rotation buffer size =     2.00 MiB\n",
 			},
-			wantGPU:   1100 + 2200 + 330 + 10 + 20,
-			wantTotal: 1100 + 2200 + 330 + 440 + 10 + 20,
+			wantGPU:   4.00 + 23.04,
+			wantTotal: 4.00 + 23.04 + 2.00,
 		},
 		{
-			name: "rc21 fit probe accounting",
+			name: "new b12257 kind: h_nextn",
 			lines: []string{
-				"load_tensors:          CPU model buffer size =     0.00 MiB\n",
-				"load_tensors:        CUDA0 model buffer size =     0.00 MiB\n",
-				"load_tensors:        CUDA1 model buffer size =     0.00 MiB\n",
-				"llama_context:  CUDA_Host  output buffer size =     0.95 MiB\n",
-				"llama_kv_cache:      CUDA0 KV buffer size =     0.00 MiB\n",
-				"llama_kv_cache:      CUDA1 KV buffer size =     0.00 MiB\n",
-				"llama_memory_recurrent:      CUDA0 RS buffer size =    90.40 MiB\n",
-				"llama_memory_recurrent:      CUDA1 RS buffer size =    59.23 MiB\n",
-				"sched_reserve:      CUDA0 compute buffer size =  9952.25 MiB\n",
-				"sched_reserve:      CUDA1 compute buffer size =  6436.28 MiB\n",
-				"sched_reserve:  CUDA_Host compute buffer size =  8272.31 MiB\n",
+				"h_nextn_dev_alloc:       MTL0 h_nextn buffer size =    16.01 MiB\n",
+			},
+			wantGPU:   16.01,
+			wantTotal: 16.01,
+		},
+		{
+			name: "LoRA adapters",
+			lines: []string{
+				"load_tensors:   CPU_Mapped model buffer size =   100.00 MiB\n",
+				"load_tensors:        CUDA0 model buffer size =   900.00 MiB\n",
+				"llama_adapter_lora_init_impl:        CPU LoRA buffer size =     2.00 MiB\n",
+				"llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =    30.00 MiB\n",
+				"llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =    20.00 MiB\n",
+				"llama_kv_cache:      CUDA0 KV buffer size =    50.00 MiB\n",
+			},
+			wantGPU:   900 + 30 + 20 + 50,
+			wantTotal: 100 + 900 + 2 + 30 + 20 + 50,
+		},
+		{
+			name: "dual CUDA with recurrent state",
+			lines: []string{
 				"load_tensors:          CPU model buffer size =   682.03 MiB\n",
 				"load_tensors:        CUDA0 model buffer size =  8171.01 MiB\n",
 				"load_tensors:        CUDA1 model buffer size =  6618.25 MiB\n",
+				"llama_context:  CUDA_Host  output buffer size =     0.95 MiB\n",
 				"llama_kv_cache:      CUDA0 KV buffer size =  9216.00 MiB\n",
 				"llama_kv_cache:      CUDA1 KV buffer size =  7168.00 MiB\n",
 				"llama_memory_recurrent:      CUDA0 RS buffer size =    90.40 MiB\n",
@@ -3227,6 +3460,256 @@ func TestMemoryParsingWriter(t *testing.T) {
 	}
 }
 
+func TestMemoryParsingDraft(t *testing.T) {
+	// The main model is partially offloaded. Both models have full and
+	// sliding-window KV buffers, but only the draft fits entirely on GPU.
+	const log = "using device CUDA0 (GPU) (pci) - 2000 MiB free\n" +
+		"using device CUDA1 (GPU) (pci) - 1500 MiB free\n" +
+		"load_tensors: offloaded 9/10 layers to GPU\n" +
+		"load_tensors: CPU_Mapped model buffer size = 10 MiB\n" +
+		"load_tensors: CUDA0 model buffer size = 800 MiB\n" +
+		"load_tensors: CUDA1 model buffer size = 500 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 60 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 20 MiB\n" +
+		"sched_reserve: CUDA0 compute buffer size = 50 MiB\n" +
+		"sched_reserve: CUDA1 compute buffer size = 25 MiB\n" +
+		"common_speculative_init_result: loading draft model 'draft.gguf'\n" +
+		"using device CUDA0 (GPU) (pci) - 1070 MiB free\n" +
+		"using device CUDA1 (GPU) (pci) - 975 MiB free\n" +
+		"load_tensors: offloaded 3/3 layers to GPU\n" +
+		"load_tensors: CUDA0 model buffer size = 100 MiB\n" +
+		"load_tensors: CUDA1 model buffer size = 50 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 8 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 2 MiB\n" +
+		"sched_new: sharing the compute buffers of the parent context\n" +
+		"sched_reserve: CUDA0 compute buffer size = 50 MiB\n" +
+		"sched_reserve: CUDA1 compute buffer size = 25 MiB\n" +
+		"mtmd_backends: using CUDA1 backend\n" +
+		"mtmd_context: CUDA1 compute buffer size = 5 MiB\n"
+	for _, chunk := range []int{1, 37, len(log)} {
+		t.Run(fmt.Sprintf("chunk=%d", chunk), func(t *testing.T) {
+			var out bytes.Buffer
+			r := &llamaServerRunner{
+				status: NewStatusWriter(&out),
+				launch: llamaServerLaunchConfig{mmprojMemory: 20 << 20},
+				gpus: []ml.DeviceInfo{
+					{DeviceID: ml.DeviceID{ID: "0"}, Name: "CUDA0", TotalMemory: 4096 << 20},
+					{DeviceID: ml.DeviceID{ID: "1"}, Name: "CUDA1", TotalMemory: 4096 << 20},
+				},
+			}
+			w := r.newLoadWriter()
+			for i := 0; i < len(log); i += chunk {
+				_, _ = w.Write([]byte(log[i:min(i+chunk, len(log))]))
+			}
+			if out.String() != log {
+				t.Fatal("changed the output sent to the status writer")
+			}
+			if r.gpuLayers != 9 || r.totalLayers != 10 {
+				t.Fatalf("offloaded %d/%d layers, want 9/10", r.gpuLayers, r.totalLayers)
+			}
+			if total, vram := r.MemorySize(); total != 1650<<20 || vram != 1640<<20 {
+				t.Fatalf("got total %d, VRAM %d MiB, want 1650, 1640", total>>20, vram>>20)
+			}
+			infos := r.GetDeviceInfos(t.Context())
+			for i, want := range []struct{ used, free uint64 }{{1040, 960}, {600, 900}} {
+				gpu := infos[i]
+				used := r.VRAMByGPU(gpu.DeviceID)
+				if used != want.used<<20 || gpu.FreeMemory != want.free<<20 {
+					t.Errorf("%s used/free = %d/%d MiB, want %d/%d", gpu.Name, used>>20, gpu.FreeMemory>>20, want.used, want.free)
+				}
+			}
+		})
+	}
+}
+
+func TestMemoryParsingWriterDraftModel(t *testing.T) {
+	// From a llama-server log with a separate draft model, with the draft's
+	// sizes changed so they differ from the main model's.
+	lines := []string{
+		"load_tensors: offloaded 25/25 layers to GPU\n",
+		"load_tensors:   CPU_Mapped model buffer size =   205.08 MiB\n",
+		"load_tensors:  MTL0_Mapped model buffer size =  1040.82 MiB\n",
+		"llama_kv_cache:       MTL0 KV buffer size =   384.00 MiB\n",
+		"sched_reserve:       MTL0 compute buffer size =   381.09 MiB\n",
+		"common_speculative_init_result: loading draft model '/models/draft.gguf'\n",
+		"load_tensors: offloaded 25/25 layers to GPU\n",
+		"load_tensors:   CPU_Mapped model buffer size =    50.00 MiB\n",
+		"load_tensors:  MTL0_Mapped model buffer size =   300.00 MiB\n",
+		"llama_kv_cache:       MTL0 KV buffer size =    96.00 MiB\n",
+		"sched_reserve:       MTL0 compute buffer size =   100.00 MiB\n",
+	}
+	gpuMiB := 1040.82 + 384 + 381.09 + 300 + 96 + 100
+	wantGPU := uint64(gpuMiB * 1024 * 1024)
+	wantTotal := uint64((gpuMiB + 205.08 + 50) * 1024 * 1024)
+
+	// Output can reach the writer in any chunking, so also send it at once.
+	for name, chunks := range map[string][]string{
+		"line by line": lines,
+		"one write":    {strings.Join(lines, "")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			runner := &llamaServerRunner{vramByDevice: make(map[string]uint64)}
+			w := &memoryParsingWriter{inner: io.Discard, runner: runner}
+			for _, chunk := range chunks {
+				w.Write([]byte(chunk))
+			}
+			near := func(got, want uint64) bool { return max(got, want)-min(got, want) <= 1024 }
+			if !near(runner.memGPU, wantGPU) {
+				t.Errorf("memGPU = %d, want %d", runner.memGPU, wantGPU)
+			}
+			if !near(runner.memTotal, wantTotal) {
+				t.Errorf("memTotal = %d, want %d", runner.memTotal, wantTotal)
+			}
+		})
+	}
+}
+
+func TestMemoryParsingDraftWithFullMainOffload(t *testing.T) {
+	const mainLog = "load_tensors: offloaded 10/10 layers to GPU\n" +
+		"load_tensors: CUDA0 model buffer size = 700 MiB\n" +
+		"sched_reserve: CUDA_Host compute buffer size = 12 MiB\n" +
+		"common_speculative_init_result: loading draft model 'draft.gguf'\n"
+	for _, tt := range []struct {
+		name, draft string
+		total, vram uint64
+	}{
+		{
+			name: "CPU draft",
+			draft: "load_tensors: offloaded 0/5 layers to GPU\n" +
+				"load_tensors: CPU_Mapped model buffer size = 300 MiB\n" +
+				"llama_kv_cache: CPU KV buffer size = 50 MiB\n",
+			total: 1050, vram: 700,
+		},
+		{
+			name: "partially offloaded draft",
+			draft: "load_tensors: offloaded 2/5 layers to GPU\n" +
+				"load_tensors: CPU model buffer size = 200 MiB\n" +
+				"load_tensors: CUDA0 model buffer size = 100 MiB\n" +
+				"draft_sched_reserve: CPU compute buffer size = 10 MiB\n",
+			total: 1010, vram: 800,
+		},
+		{
+			name: "GPU draft and projector",
+			draft: "load_tensors: offloaded 5/5 layers to GPU\n" +
+				"load_tensors: CPU_Mapped model buffer size = 30 MiB\n" +
+				"load_tensors: CUDA0 model buffer size = 300 MiB\n" +
+				"mtmd_backends: using CUDA0 backend\n" +
+				"mtmd_context: CPU compute buffer size = 8 MiB\n",
+			total: 1020, vram: 1020,
+		},
+		{
+			name: "released CPU draft with CPU projector",
+			draft: "load_tensors: offloaded 0/5 layers to GPU\n" +
+				"load_tensors: CPU model buffer size = 300 MiB\n" +
+				"mtmd_backends: using CPU backend\n" +
+				"mtmd_context: CPU compute buffer size = 80 MiB\n" +
+				"spec common_specu: no implementations specified for speculative decoding\n",
+			total: 800, vram: 700,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &llamaServerRunner{
+				status: NewStatusWriter(io.Discard),
+				launch: llamaServerLaunchConfig{mmprojMemory: 20 << 20},
+			}
+			_, _ = io.WriteString(r.newLoadWriter(), mainLog+tt.draft+"srv  server_run_i: model loaded\n")
+			if total, vram := r.MemorySize(); total != tt.total<<20 || vram != tt.vram<<20 {
+				t.Errorf("total/VRAM = %d/%d MiB, want %d/%d", total>>20, vram>>20, tt.total, tt.vram)
+			}
+		})
+	}
+}
+
+func TestMemoryParsingRetry(t *testing.T) {
+	r := &llamaServerRunner{
+		status: NewStatusWriter(io.Discard),
+		launch: llamaServerLaunchConfig{mmprojMemory: 20 << 20, modelLayers: 10},
+	}
+	_, _ = io.WriteString(r.newLoadWriter(), "load_tensors: offloaded 11/11 layers to GPU\n"+
+		"load_tensors: CUDA0 model buffer size = 800 MiB\n"+
+		"common_speculative_init_result: loading draft model 'draft.gguf'\n"+
+		"load_tensors: CUDA0 model buffer size = 100 MiB\n"+
+		"mtmd_backends: using CUDA1 backend\nmtmd_backends: using CUDA1 backend\n"+
+		"load_tensors: CUDA0 model buffer size = 999")
+	if got := r.vramByDevice["CUDA1"]; got != 20<<20 {
+		t.Fatalf("projector on GPU 1 = %d MiB, want 20", got>>20)
+	}
+	retry := r.newLoadWriter()
+	if r.gpuLayers != 0 || r.totalLayers != 10 {
+		t.Fatalf("stale layer counts after retry: %d/%d", r.gpuLayers, r.totalLayers)
+	}
+	_, _ = io.WriteString(retry, " MiB\nload_tensors: offloaded 10/10 layers to GPU\n"+
+		"load_tensors: CUDA0 model buffer size = 700 MiB\n"+
+		"sched_reserve: CUDA_Host compute buffer size = 12 MiB\n"+
+		"mtmd_backends: using CPU backend\n"+
+		"mtmd_context: CPU compute buffer size = 80 MiB\n")
+	if r.gpuLayers != 10 || r.totalLayers != 10 {
+		t.Fatalf("after retry offloaded %d/%d layers, want 10/10", r.gpuLayers, r.totalLayers)
+	}
+	if total, vram := r.MemorySize(); total != 800<<20 || vram != 700<<20 {
+		t.Fatalf("after retry got total %d, VRAM %d MiB, want 800, 700", total>>20, vram>>20)
+	}
+}
+
+func TestMemoryParsingReleasedDraft(t *testing.T) {
+	// llama-server loads the projector before deciding whether it can keep the draft.
+	const log = "load_tensors: CUDA0 model buffer size = 700 MiB\n" +
+		"sched_reserve: CUDA0 compute buffer size = 40 MiB\n" +
+		"common_speculative_init_result: loading draft model 'draft.gguf'\n" +
+		"load_tensors: CUDA0 model buffer size = 350 MiB\n" +
+		"llama_context: CPU output buffer size = 1 MiB\n" +
+		"llama_kv_cache: CUDA0 KV buffer size = 30 MiB\n" +
+		"draft_sched_reserve: CUDA0 compute buffer size = 10 MiB\n" +
+		"mtmd_backends: using CUDA0 backend\n" +
+		"mtmd_context: CUDA0 compute buffer size = 15 MiB\n" +
+		"reserve_output: CUDA0 output buffer size = 5 MiB\n"
+	for _, reason := range []string{
+		"spec common_specu: no implementations specified for speculative decoding",
+		"srv    load_model: speculative decoding not supported by this context",
+		"srv    load_model: failed to initialize speculative decoding context: incompatible models",
+	} {
+		r := &llamaServerRunner{
+			status: NewStatusWriter(io.Discard),
+			launch: llamaServerLaunchConfig{mmprojMemory: 20 << 20},
+		}
+		_, _ = io.WriteString(r.newLoadWriter(), log+reason+"\nsrv  server_run_i: model loaded\n")
+		if total, vram := r.MemorySize(); total != 780<<20 || vram != 780<<20 || r.vramByDevice["CUDA0"] != 780<<20 {
+			t.Errorf("%s: total/VRAM/CUDA0 = %d/%d/%d MiB, want 780 each", reason, total>>20, vram>>20, r.vramByDevice["CUDA0"]>>20)
+		}
+	}
+}
+
+func TestMemoryParsingSeparateDraftBuffers(t *testing.T) {
+	// Only the draft's cache is recreated. Its independent compute pool
+	// remains in use when the main model reserves its buffers again.
+	r := &llamaServerRunner{}
+	w := &memoryParsingWriter{inner: io.Discard, runner: r}
+	_, _ = io.WriteString(w, "load_tensors: CUDA0 model buffer size = 800 MiB\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 50 MiB\n"+
+		"sched_reserve: CUDA0 compute buffer size = 40 MiB\n"+
+		"common_speculative_init_result: loading draft model 'draft.gguf'\n"+
+		"load_tensors: CUDA0 model buffer size = 100 MiB\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 40 MiB\n"+
+		"sched_reserve: flash attention disabled, recreating the memory with transposed V\n"+
+		"llama_kv_cache: CUDA0 KV buffer size = 35 MiB\n"+
+		"draft_sched_reserve: CUDA0 compute buffer size = 10 MiB\n"+
+		"srv    load_model: speculative decoding context initialized\n"+
+		"srv  server_run_i: model loaded\n"+
+		"sched_reserve: CUDA0 compute buffer size = 42 MiB\n"+
+		"memory_update: CUDA0 compute buffer size = 45 MiB\n")
+	if _, vram := r.MemorySize(); vram != 1040<<20 {
+		t.Fatalf("got %d MiB, want 1040", vram>>20)
+	}
+	_, _ = io.WriteString(w, "draft_sched_reserve: CUDA0 compute buffer size = 12 MiB\n")
+	if _, vram := r.MemorySize(); vram != 1042<<20 {
+		t.Fatalf("after draft reservation got %d MiB, want 1042", vram>>20)
+	}
+	_, _ = io.WriteString(w, "draft_memory_update: CUDA0 compute buffer size = 15 MiB\n")
+	if _, vram := r.MemorySize(); vram != 1045<<20 {
+		t.Fatalf("after draft growth got %d MiB, want 1045", vram>>20)
+	}
+}
+
 func TestMemoryParsingWriterRecordsOutputActivityWithoutNewline(t *testing.T) {
 	runner := &llamaServerRunner{}
 	w := &memoryParsingWriter{inner: io.Discard, runner: runner}
@@ -3266,6 +3749,19 @@ func TestMemoryParsingPerDevice(t *testing.T) {
 		lines      []string
 		wantDevice map[string]uint64 // device name → expected MiB
 	}{
+		{
+			name: "DeepSeek V4 compressor state and MoE cache",
+			lines: []string{
+				"llama_dsv4_comp_state: CUDA0 DSV4 csa state buffer size = 100 MiB\n",
+				"sched_reserve: flash attention disabled, recreating the memory with transposed V\n",
+				"llama_kv_cache: CUDA0 KV buffer size = 64 MiB\n",
+				"llama_dsv4_comp_state: CUDA0 DSV4 csa state buffer size = 12 MiB\n",
+				"llama_dsv4_comp_state: CUDA0 DSV4 hca state buffer size = 48 MiB\n",
+				"llama_dsv4_comp_state: CUDA0 DSV4 lid state buffer size = 4 MiB\n",
+				"impl: CUDA1 MoE cache size = 256.00 MiB for 400.00 MiB of host experts, 0% of the misses on the CPU\n",
+			},
+			wantDevice: map[string]uint64{"CUDA0": 64 + 12 + 48 + 4, "CUDA1": 256},
+		},
 		{
 			name: "CUDA multi-GPU all buffer types",
 			lines: []string{
@@ -3468,6 +3964,19 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
 		wantVRAMMiB   float64
 	}{
 		{
+			name:          "only the main model overlaps its mmap",
+			fileSizeBytes: 1000 << 20,
+			lines: []string{
+				"load_tensors: CPU_Mapped model buffer size = 800 MiB\n",
+				"load_tensors: CUDA0 model buffer size = 400 MiB\n",
+				"load_tensors: CUDA0 model buffer size = 300 MiB\n",
+				"common_speculative_init_result: loading draft model 'draft.gguf'\n",
+				"load_tensors: CUDA0 model buffer size = 100 MiB\n",
+			},
+			wantTotalMiB: 1100,
+			wantVRAMMiB:  800,
+		},
+		{
 			// Numbers from https://github.com/ollama/ollama/issues/16637: a
 			// 13.26 GiB MoE GGUF offloaded 48/49 layers with mmap on. The
 			// CPU_Mapped buffer spans nearly the whole file because the first
@@ -3587,6 +4096,7 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				markModelFileSparse(f)
 				if err := f.Truncate(tt.fileSizeBytes); err != nil {
 					f.Close()
 					t.Fatal(err)
@@ -3626,8 +4136,8 @@ func TestVRAMByGPU(t *testing.T) {
 			"CUDA1": 2000 * 1024 * 1024,
 		},
 		gpus: []ml.DeviceInfo{
-			{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, Name: "CUDA0"},
-			{DeviceID: ml.DeviceID{ID: "1", Library: "CUDA"}, Name: "CUDA1"},
+			{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, Name: "CUDA1", FilterID: "1"},
+			{DeviceID: ml.DeviceID{ID: "1", Library: "CUDA"}, Name: "CUDA3", FilterID: "3"},
 		},
 	}
 
@@ -3685,8 +4195,8 @@ func TestGetDeviceInfosMinOfTwo(t *testing.T) {
 		},
 		gpus: []ml.DeviceInfo{
 			{
-				DeviceID:    ml.DeviceID{ID: "0", Library: "CUDA"},
-				Name:        "CUDA0",
+				DeviceID:    ml.DeviceID{ID: "1", Library: "CUDA"},
+				Name:        "CUDA1",             // The only visible GPU is CUDA0 in llama-server.
 				TotalMemory: 16000 * 1024 * 1024, // 16GB total
 			},
 		},
@@ -3743,7 +4253,7 @@ func TestIsGPUBuffer(t *testing.T) {
 		}
 	}
 	notGPU := []string{
-		"CPU", "BLAS", "CUDA_Host", "ROCm_Host", "Vulkan_Host",
+		"CPU", "BLAS", "AMX", "CUDA_Host", "ROCm_Host", "Vulkan_Host",
 		"CPU_Mapped", "CPU_REPACK",
 	}
 	for _, name := range notGPU {
@@ -3759,12 +4269,29 @@ func TestAccumulatedToolCallsRejectsInvalidArguments(t *testing.T) {
 			name:      "weather",
 			arguments: `{"city":`,
 		},
-	})
+	}, false)
 	if err == nil {
 		t.Fatal("expected invalid tool call arguments to return an error")
 	}
 	if !strings.Contains(err.Error(), "weather") {
 		t.Fatalf("expected function name in error, got %v", err)
+	}
+}
+
+func TestAccumulatedToolCallsAtLimit(t *testing.T) {
+	calls := map[int]*llamaServerToolCallAccumulator{
+		0: {name: "first", arguments: `{}`},
+		1: {name: "weather", arguments: `{"city":"San Fran`},
+		2: {name: "web_search"},
+	}
+	got, err := accumulatedToolCalls(calls, true)
+	if err != nil || len(got) != 1 || got[0].Function.Name != "first" {
+		t.Fatalf("expected only the complete call, got %v, %v", got, err)
+	}
+
+	calls[1].arguments = `{"city":!}`
+	if _, err := accumulatedToolCalls(calls, true); err == nil {
+		t.Fatal("expected malformed arguments to remain an error")
 	}
 }
 
@@ -3934,16 +4461,10 @@ func testGGUFTensor(name string, kind gguf.TensorType, shape []uint64) *gguftest
 	return tensor
 }
 
-// fakeRunningCmd returns an exec.Cmd that looks like it's still running
-// (ProcessState is nil, which is the case before Wait() completes).
-// Registers cleanup via t.Cleanup to prevent zombie processes.
+// fakeRunningCmd returns a command that looks like it is still running: its
+// ProcessState is nil until Wait returns. No process is started.
 func fakeRunningCmd() *exec.Cmd {
-	cmd := exec.Command("sleep", "3600")
-	cmd.Start()
-	// Note: cleanup happens when the test binary exits since we can't
-	// pass *testing.T here without changing all call sites. The OS will
-	// SIGKILL children when the test process exits.
-	return cmd
+	return &exec.Cmd{}
 }
 
 // TestLlamaServerCompletionThinkingFormat checks that a format on a thinking
@@ -4057,4 +4578,244 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
 	if got := conversions.Load(); got != 1 {
 		t.Errorf("json format converted a schema, %d conversions", got)
 	}
+}
+
+func TestNoShiftNumPredict(t *testing.T) {
+	tests := []struct {
+		name         string
+		numPredict   int
+		promptTokens int
+		want         int
+		wantErr      bool
+	}{
+		{name: "open-ended generation stops at the context limit", numPredict: -1, promptTokens: 3, want: 5},
+		{name: "budget larger than the remaining context is capped", numPredict: 100, promptTokens: 3, want: 5},
+		{name: "budget that fits is kept", numPredict: 2, promptTokens: 3, want: 2},
+		{name: "prompt leaving one token of room", numPredict: -1, promptTokens: 7, want: 1},
+		{name: "prompt filling the context is rejected", numPredict: -1, promptTokens: 8, wantErr: true},
+		{name: "prompt over the context is rejected", numPredict: -1, promptTokens: 9, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := noShiftNumPredict(tt.numPredict, 8, tt.promptTokens)
+			if tt.wantErr {
+				var tooLong errtypes.PromptTooLongError
+				if !errors.As(err, &tooLong) || tooLong.PromptTokens != tt.promptTokens || tooLong.ContextLength != 8 {
+					t.Fatalf("expected overflow counts for %d tokens in an 8 token window, got %#v", tt.promptTokens, err)
+				}
+				var serr api.StatusError
+				if !errors.As(err, &serr) || serr.StatusCode != http.StatusBadRequest || serr.ErrorMessage != promptTooLongMessage {
+					t.Fatalf("err = %v, want 400 %q", err, promptTooLongMessage)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("noShiftNumPredict = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func noShiftTestServer(t *testing.T, promptTokens int) (*llamaServerRunner, *int, *bool) {
+	t.Helper()
+
+	nPredict := -100
+	generated := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			fmt.Fprint(w, `{"status":"ok"}`)
+		case "/apply-template":
+			fmt.Fprint(w, `{"prompt":"rendered chat"}`)
+		case "/tokenize":
+			json.NewEncoder(w).Encode(map[string][]int{"tokens": make([]int, promptTokens)})
+		case "/completion":
+			var req llamaServerCompletionRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("invalid completion request body: %v", err)
+				return
+			}
+			generated, nPredict = true, req.NPredict
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"content":"ok","stop":true,"timings":{"prompt_n":1,"prompt_ms":1,"predicted_n":1,"predicted_ms":1}}`)
+		case "/v1/chat/completions":
+			var req struct {
+				NPredict int `json:"n_predict"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("invalid chat request body: %v", err)
+				return
+			}
+			generated, nPredict = true, req.NPredict
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"ok"}}]}`)
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"prompt_n":1,"prompt_ms":1,"predicted_n":1,"predicted_ms":1}}`)
+			fmt.Fprintln(w, `data: [DONE]`)
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	runner := &llamaServerRunner{
+		port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+		cmd:     fakeRunningCmd(),
+		sem:     semaphore.NewWeighted(1),
+		options: api.Options{Runner: api.Runner{NumCtx: 8}},
+		launch: llamaServerLaunchConfig{
+			config: LlamaServerConfig{ContextShift: true},
+		},
+	}
+	return runner, &nPredict, &generated
+}
+
+func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
+	type call func(r *llamaServerRunner, shift bool, opts *api.Options) error
+	calls := map[string]call{
+		"completion": func(r *llamaServerRunner, shift bool, opts *api.Options) error {
+			return r.Completion(t.Context(), CompletionRequest{Prompt: "hi", Options: opts, Truncate: true, Shift: shift}, func(CompletionResponse) {})
+		},
+		"chat": func(r *llamaServerRunner, shift bool, opts *api.Options) error {
+			return r.Chat(t.Context(), ChatRequest{Messages: []api.Message{{Role: "user", Content: "hi"}}, Options: opts, Shift: shift}, func(ChatResponse) {})
+		},
+	}
+
+	for name, run := range calls {
+		t.Run(name, func(t *testing.T) {
+			t.Run("shift false caps generation at the context limit", func(t *testing.T) {
+				runner, nPredict, _ := noShiftTestServer(t, 3)
+				opts := api.DefaultOptions()
+				if err := run(runner, false, &opts); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if *nPredict != 5 {
+					t.Fatalf("n_predict = %d, want 5", *nPredict)
+				}
+			})
+
+			t.Run("shift false rejects a prompt that fills the context", func(t *testing.T) {
+				runner, _, generated := noShiftTestServer(t, 8)
+				opts := api.DefaultOptions()
+				err := run(runner, false, &opts)
+				var serr api.StatusError
+				if !errors.As(err, &serr) || serr.StatusCode != http.StatusBadRequest {
+					t.Fatalf("err = %v, want 400 status error", err)
+				}
+				if *generated {
+					t.Fatal("generation request was sent for a prompt that does not fit")
+				}
+			})
+
+			t.Run("shift true is not capped", func(t *testing.T) {
+				runner, nPredict, _ := noShiftTestServer(t, 3)
+				opts := api.DefaultOptions()
+				if err := run(runner, true, &opts); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if want := boundedNumPredict(-1, 8); *nPredict != want {
+					t.Fatalf("n_predict = %d, want %d", *nPredict, want)
+				}
+			})
+
+			t.Run("shift false on a projector runner is not capped", func(t *testing.T) {
+				runner, nPredict, _ := noShiftTestServer(t, 3)
+				runner.launch.projectors = []string{"mmproj.gguf"}
+				opts := api.DefaultOptions()
+				if err := run(runner, false, &opts); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if want := boundedNumPredict(-1, 8); *nPredict != want {
+					t.Fatalf("n_predict = %d, want %d", *nPredict, want)
+				}
+			})
+		})
+	}
+}
+
+func TestLlamaServerPreservesNestedToolHistory(t *testing.T) {
+	for _, arguments := range []string{`{"query":"example"}`, `{"box":{"z":1,"a":2},"rows":[{"y":3,"b":4}]}`} {
+		t.Run(arguments, func(t *testing.T) {
+			var args api.ToolCallFunctionArguments
+			if err := json.Unmarshal([]byte(arguments), &args); err != nil {
+				t.Fatal(err)
+			}
+			m, err := llamaServerChatMessage(Message{Role: "assistant", ToolCalls: []api.ToolCall{{ID: "one", Function: api.ToolCallFunction{Name: "edit", Arguments: args}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := m["tool_calls"].([]llamaServerChatToolCall)
+			if len(got) != 1 || got[0].Function.Arguments != arguments {
+				t.Fatalf("prepared tool history = %#v, want %s", got, arguments)
+			}
+		})
+	}
+}
+
+func TestLlamaServerRejectsMediaWithTokenizedPrompt(t *testing.T) {
+	runner, _, generated := noShiftTestServer(t, 3)
+	opts := api.DefaultOptions()
+	err := runner.Completion(t.Context(), CompletionRequest{
+		Prompt: "[img-0] describe", Options: &opts, Shift: false,
+		Media: []MediaData{NewMediaData(0, []byte("image"))},
+	}, func(CompletionResponse) {})
+	var status api.StatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusBadRequest || *generated {
+		t.Fatalf("generated %v, error %v", *generated, err)
+	}
+}
+
+func TestLlamaServerCountsWaitingRequests(t *testing.T) {
+	finish := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
+		<-finish
+		fmt.Fprintln(w, `data: {"content":"","stop":true}`)
+	}))
+	defer srv.Close()
+	runner := &llamaServerRunner{
+		port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+		cmd:     fakeRunningCmd(),
+		sem:     semaphore.NewWeighted(1),
+		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+	}
+
+	var m metrics.Metrics
+	var g errgroup.Group
+	for range 2 {
+		g.Go(func() error {
+			ctx, req := m.Start(t.Context())
+			defer req.Finish(http.StatusOK)
+			return runner.Completion(ctx, CompletionRequest{Prompt: "test"}, func(CompletionResponse) {})
+		})
+	}
+	waitFor := func(want string) {
+		t.Helper()
+		var got strings.Builder
+		for range 5000 {
+			got.Reset()
+			if err := m.Write(&got); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(got.String(), want) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Errorf("never saw %q", want)
+	}
+	waitFor("ollama_requests_running 1\n")
+	waitFor("ollama_requests_waiting 1\n")
+	close(finish)
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("ollama_requests_running 0\n")
+	waitFor("ollama_requests_waiting 0\n")
 }

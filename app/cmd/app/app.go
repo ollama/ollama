@@ -76,12 +76,7 @@ func main() {
 				fmt.Println(version.Version)
 				os.Exit(0)
 			case "background":
-				// When running the process in this "background" mode, we spawn a
-				// child process for the main app.  This is necessary so the
-				// "Allow in the Background" setting in MacOS can be unchecked
-				// without breaking the main app.  Two copies of the app are
-				// present in the bundle, one for the main app and one for the
-				// background initiator.
+				// Retain the direct background command for older launchers.
 				fmt.Fprintln(os.Stdout, "starting in background")
 				runInBackground()
 				os.Exit(0)

@@ -11,13 +11,12 @@ import (
 	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/model"
-	"github.com/ollama/ollama/mlxrunner/model/clef"
 	"github.com/ollama/ollama/mlxrunner/model/qwen3_5"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
 
 // A small real backbone exercises both recurrent state and attention history.
-func prefillTestModel() *clef.Model {
+func prefillTestModel() *qwen3_5.Model {
 	seed := 0
 	weight := func(shape ...int) *mlx.Array {
 		n := 1
@@ -59,7 +58,7 @@ func prefillTestModel() *clef.Model {
 		}
 		m.Layers = append(m.Layers, layer)
 	}
-	return &clef.Model{Model: m}
+	return m
 }
 
 func TestPrefillPreservesHiddenStates(t *testing.T) {
@@ -74,10 +73,10 @@ func TestPrefillPreservesHiddenStates(t *testing.T) {
 					}
 					ids := mlx.FromValues(tokens, 1, n)
 					want := mlx.ScopedEval(func() []*mlx.Array {
-						h, _ := m.Model.Forward(&batch.Batch{InputIDs: ids, SeqOffsets: []int32{0}, SeqQueryLens: []int32{int32(n)}}, nil)
+						h, _ := m.Forward(&batch.Batch{InputIDs: ids, SeqOffsets: []int32{0}, SeqQueryLens: []int32{int32(n)}}, nil)
 						return []*mlx.Array{h}
 					})[0]
-					r := &Runner{Model: m}
+					r := newScoreTestRunner(m)
 					defer func() { r.scoreCache.close() }()
 					got, _, err := r.scoreHiddenRow(context.Background(), &model.PreparedRequest{Tokens: tokens}, nil)
 					if err != nil {
@@ -123,7 +122,7 @@ func TestPrefillCancellation(t *testing.T) {
 			embedding := &cancellingEmbedding{EmbeddingLayer: m.EmbedTokens}
 			m.EmbedTokens = embedding
 			prepared := &model.PreparedRequest{Tokens: make([]int32, 4097)}
-			r := &Runner{Model: m}
+			r := newScoreTestRunner(m)
 			defer func() { r.scoreCache.close() }()
 			want, _, err := r.scoreHiddenRow(context.Background(), prepared, nil)
 			if err != nil {
@@ -166,14 +165,14 @@ func TestPrefillCancellation(t *testing.T) {
 func TestScoreHiddenPrefixReuse(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		m := prefillTestModel()
-		r := &Runner{Model: m}
+		r := newScoreTestRunner(m)
 		defer func() { r.scoreCache.close() }()
 		original := slices.Repeat([]int32{1, 2, 3, 4}, 520)
 		branch := slices.Clone(original)
 		branch[1024] = 5
 		rows := [][]int32{original, branch, original[:1024], branch, original}
 		for _, tokens := range rows {
-			cold := &Runner{Model: m}
+			cold := newScoreTestRunner(m)
 			want, _, err := cold.scoreHiddenRow(context.Background(), &model.PreparedRequest{Tokens: tokens}, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -206,7 +205,7 @@ func TestScoreHiddenSharedStateSnapshot(t *testing.T) {
 		const shared = 1024
 		second[shared] = 5
 
-		cold := &Runner{Model: m}
+		cold := newScoreTestRunner(m)
 		want, _, err := cold.scoreHiddenRow(context.Background(), &model.PreparedRequest{Tokens: second}, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -214,7 +213,7 @@ func TestScoreHiddenSharedStateSnapshot(t *testing.T) {
 		wantValues := want.Floats()
 		cold.scoreCache.close()
 
-		r := &Runner{Model: m}
+		r := newScoreTestRunner(m)
 		defer func() { r.scoreCache.close() }()
 		if _, _, err := r.scoreHiddenRow(context.Background(), &model.PreparedRequest{Tokens: first, ScorePrefix: shared}, nil); err != nil {
 			t.Fatal(err)

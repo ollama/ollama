@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/ollama/ollama/mlx/quant"
 )
 
 // prequantPattern describes how one producer packs an already-quantized weight
@@ -20,8 +23,6 @@ import (
 // weight suffix. The fused blob is always named "<base>.weight", with
 // companions "<base>.weight.scale", ".bias", and ".global_scale".
 type prequantPattern struct {
-	name string
-
 	weightSuffix string   // source suffix identifying the weight (".weight" or ".weight_packed")
 	weightDtypes []string // accepted source dtypes; empty accepts any dtype
 	scaleDtypes  []string // accepted scale dtypes; empty accepts any dtype
@@ -46,14 +47,14 @@ type prequantPattern struct {
 // a ".weight" weight, but their scale companions (".scales" vs ".weight_scale")
 // are mutually exclusive, so the order between them does not matter.
 var prequantPatterns = []prequantPattern{
+	// MLX
 	{
-		name:         "mlx",
 		weightSuffix: ".weight",
 		scaleSuffix:  ".scales",
 		biasSuffix:   ".biases",
 	},
+	// Compressed Tensors NVFP4
 	{
-		name:             "compressed-tensors-nvfp4",
 		weightSuffix:     ".weight_packed",
 		repackWeight:     true,
 		scaleSuffix:      ".weight_scale",
@@ -64,18 +65,18 @@ var prequantPatterns = []prequantPattern{
 		forceQuantType:   "nvfp4",
 		defaultGroupSize: "16",
 	},
+	// ModelOpt MXFP8
 	{
-		name:             "modelopt-mxfp8",
 		weightSuffix:     ".weight",
 		weightDtypes:     []string{"F8_E4M3", "F8_E4M3FN"},
 		repackWeight:     true,
 		scaleSuffix:      ".weight_scale",
-		scaleDtypes:      []string{"U8"},
+		scaleDtypes:      []string{"U8", "F32"},
 		forceQuantType:   "mxfp8",
 		defaultGroupSize: "32",
 	},
+	// ModelOpt NVFP4
 	{
-		name:           "modelopt-nvfp4",
 		weightSuffix:   ".weight",
 		weightDtypes:   []string{"U8", "U32"},
 		repackWeight:   true,
@@ -94,7 +95,8 @@ var prequantPatterns = []prequantPattern{
 func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 	fused := make(map[string]BlobSpec)
 	consumed := make(map[string]bool)
-	for _, name := range sortedTensorNames(inv) {
+	names := sortedTensorNames(inv)
+	for _, name := range names {
 		spec, sources, ok := matchPrequant(name, inv)
 		if !ok {
 			continue
@@ -128,32 +130,41 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 		}
 	}
 
-	// Model Optimizer keeps Flint's publisher-native per-expert tensor names.
-	// As with float imports, the Ollama artifact needs one bank per projection.
-	// Stack its packed words and calibrated scales without requantizing them.
+	// The standard MLP expert namespace accepts a bank per projection.
+	// Other namespaces, such as ".moe.experts", can require indexed tensors.
 	expertGroups := make(map[string][]SourceTensor)
-	if slices.Contains(inv.Config.Architectures, "FlintForCausalLM") {
-		for _, name := range sortedTensorNames(inv) {
-			if group, ok := perExpertGroup(name); ok && strings.HasSuffix(name, ".weight") {
-				expertGroups[group] = append(expertGroups[group], inv.Tensors[name])
-			}
+	for _, name := range names {
+		if group, ok := perExpertGroup(name); ok && strings.HasSuffix(group, ".mlp.experts") {
+			expertGroups[group] = append(expertGroups[group], inv.Tensors[name])
 		}
 	}
 	var specs []BlobSpec
 	for _, group := range sortedKeys(expertGroups) {
 		experts := expertGroups[group]
-		quantized := 0
+		nvfp4, floating, recognized := 0, 0, 0
 		for _, weight := range experts {
-			if _, ok := fused[weight.Name]; ok {
-				quantized++
+			if spec, ok := fused[weight.Name]; ok {
+				recognized++
+				// Unlike MLX's ".scales", ModelOpt matches ".weight_scale".
+				if spec.Metadata["quant_type"] == "nvfp4" && inv.Has(weight.Name+"_scale") {
+					nvfp4++
+				}
+			} else if matchesDtype(weight.Dtype, []string{"BF16", "F16", "F32"}) {
+				floating++
+				recognized++
 			}
 		}
-		if quantized != 0 && quantized != len(experts) {
-			return nil, fmt.Errorf("prequantized expert group %s has %d of %d projections with scales", group, quantized, len(experts))
+		if nvfp4 != len(experts) && floating != len(experts) {
+			if nvfp4 != 0 && recognized != len(experts) {
+				return nil, fmt.Errorf("prequantized expert group %s is missing weight scales", group)
+			}
+			// A single stacked blob has common quantization metadata.
+			// Keep mixed-format experts in their existing per-tensor blobs.
+			continue
 		}
 		var groupSpecs []BlobSpec
 		var err error
-		if quantized == 0 {
+		if nvfp4 == 0 {
 			groupSpecs, err = planExpertGroup(group, experts, "", defaultQuantPolicy{})
 		} else {
 			groupSpecs, err = planPrequantExpertGroup(group, experts, fused)
@@ -167,7 +178,7 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 		}
 	}
 
-	for _, name := range sortedTensorNames(inv) {
+	for _, name := range names {
 		if consumed[name] {
 			continue
 		}
@@ -176,6 +187,13 @@ func planPrequantized(inv Inventory) ([]BlobSpec, error) {
 			continue
 		}
 		t := inv.Tensors[name]
+		// Neither half of a ModelOpt FP8 pair can pass through as a dense tensor.
+		if inv.Config.QuantizationConfig.QuantMethod == "modelopt" {
+			if strings.HasSuffix(name, ".weight") && isE4M3Dtype(t.Dtype) ||
+				strings.HasSuffix(name, ".weight_scale") && scalarF32(t) {
+				return nil, fmt.Errorf("unmatched ModelOpt FP8 tensor %s", name)
+			}
+		}
 		specs = append(specs, BlobSpec{Name: name, Tensors: []TensorSpec{{Name: name, Sources: []SourceTensor{t}}}})
 	}
 	return specs, nil
@@ -233,8 +251,11 @@ func planPrequantExpertGroup(group string, weights []SourceTensor, fused map[str
 			s, g := scale.Sources[0], global.Sources[0]
 			scaleIsU8 := s.Dtype == "U8" && scale.Transform == TransformNone
 			scaleIsFP8 := isE4M3Dtype(s.Dtype) && scale.Transform == TransformRelabelU8 && scale.OutDtype == "U8"
-			if (!scaleIsU8 && !scaleIsFP8) || len(s.Shape) != 2 || g.Dtype != "F32" || !slices.Equal(g.Shape, []int32{1}) ||
-				(index > 0 && (s.Dtype != scaleSources[0].Dtype || !slices.Equal(s.Shape, scaleSources[0].Shape) || !slices.Equal(g.Shape, globalSources[0].Shape))) {
+			// ModelOpt exports a scalar as either [] or [1]. Both have
+			// the same four F32 bytes in the stacked global-scale vector.
+			scalar := len(g.Shape) == 0 || slices.Equal(g.Shape, []int32{1})
+			if (!scaleIsU8 && !scaleIsFP8) || len(s.Shape) != 2 || g.Dtype != "F32" || !scalar ||
+				(index > 0 && (s.Dtype != scaleSources[0].Dtype || !slices.Equal(s.Shape, scaleSources[0].Shape))) {
 				return nil, fmt.Errorf("prequantized expert %s differs from the NVFP4 bank layout", weight.Name)
 			}
 			if bank.Metadata != nil && !maps.Equal(bank.Metadata, part.Metadata) {
@@ -251,11 +272,23 @@ func planPrequantExpertGroup(group string, weights []SourceTensor, fused map[str
 	return specs, nil
 }
 
+func scalarF32(s SourceTensor) bool {
+	return strings.EqualFold(s.Dtype, "F32") && (len(s.Shape) == 0 || slices.Equal(s.Shape, []int32{1}))
+}
+
 // matchPrequant returns the fused blob for a weight tensor if it matches a
 // prequantized producer, along with the source names it consumes. It returns
 // ok=false when name is not a prequantized weight (a companion or a plain
 // tensor).
 func matchPrequant(name string, inv Inventory) (BlobSpec, []string, bool) {
+	if isInkling2Architecture(inv.Config.Architecture()) {
+		if spec, ok := inkling2ExpertBank(name, inv); ok {
+			return spec, []string{name + "_scale"}, true
+		}
+		if spec, consumed, ok := inkling2Int8Blob(name, inv); ok {
+			return spec, consumed, true
+		}
+	}
 	for _, p := range prequantPatterns {
 		base, ok := strings.CutSuffix(name, p.weightSuffix)
 		if !ok {
@@ -286,13 +319,37 @@ func matchPrequant(name string, inv Inventory) (BlobSpec, []string, bool) {
 		}
 		tensors = append(tensors, weightTensor)
 
-		scaleTensor := TensorSpec{Name: outWeight + ".scale", Sources: []SourceTensor{scale}}
-		if p.scaleRelabelU8 && isE4M3Dtype(scale.Dtype) {
-			scaleTensor.Transform = TransformRelabelU8
-			scaleTensor.OutDtype = "U8"
+		metadata := prequantMetadata(inv, p.forceQuantType, p.defaultGroupSize)
+		scaleTensor := TensorSpec{Name: outWeight + ".scale"}
+		if p.forceQuantType == "mxfp8" && strings.EqualFold(scale.Dtype, "F32") {
+			// ModelOpt's per-tensor FP8 uses one global multiplier. Supply
+			// identity MXFP8 groups without rounding the E4M3 weights again.
+			groupSize, _, _ := quant.Params(p.forceQuantType)
+			shape := weight.Shape
+			if inv.Config.QuantizationConfig.QuantMethod != "modelopt" || !scalarF32(scale) || inv.Has(base+".weight_scale_2") ||
+				len(shape) != 2 || shape[0] <= 0 || shape[1] <= 0 || shape[1]%int32(groupSize) != 0 {
+				continue
+			}
+			if input, ok := inv.Tensors[base+".input_scale"]; ok && !scalarF32(input) {
+				continue
+			}
+			if input, ok := inv.Tensors[base+".input_global_scale"]; ok && !scalarF32(input) {
+				continue
+			}
+			p.globalSuffix = p.scaleSuffix
+			p.ignoreSuffixes = []string{".input_scale", ".input_global_scale"}
+			scaleTensor.Transform, scaleTensor.OutDtype = TransformUnitE8M0, "U8"
+			scaleTensor.OutShape = []int32{shape[0], shape[1] / int32(groupSize)}
+			metadata["group_size"] = strconv.Itoa(groupSize)
+		} else {
+			scaleTensor.Sources = []SourceTensor{scale}
+			if p.scaleRelabelU8 && isE4M3Dtype(scale.Dtype) {
+				scaleTensor.Transform = TransformRelabelU8
+				scaleTensor.OutDtype = "U8"
+			}
+			consumed = append(consumed, scaleSrc)
 		}
 		tensors = append(tensors, scaleTensor)
-		consumed = append(consumed, scaleSrc)
 
 		if p.biasSuffix != "" {
 			if biasSrc := base + p.biasSuffix; inv.Has(biasSrc) {
@@ -307,6 +364,8 @@ func matchPrequant(name string, inv Inventory) (BlobSpec, []string, bool) {
 				global := TensorSpec{Name: outWeight + ".global_scale", Sources: []SourceTensor{globalSource}, Transform: f32ScaleTransform(globalSource)}
 				if p.globalReciprocal {
 					global.Transform = TransformReciprocalF32
+				} else if scaleTensor.Transform == TransformUnitE8M0 {
+					global.Transform = transformFP8Multiplier
 				}
 				tensors = append(tensors, global)
 				consumed = append(consumed, gSrc)
@@ -319,7 +378,7 @@ func matchPrequant(name string, inv Inventory) (BlobSpec, []string, bool) {
 			}
 		}
 
-		return BlobSpec{Name: outWeight, Tensors: tensors, Metadata: prequantMetadata(inv, p)}, consumed, true
+		return BlobSpec{Name: outWeight, Tensors: tensors, Metadata: metadata}, consumed, true
 	}
 	return BlobSpec{}, nil, false
 }
@@ -348,17 +407,17 @@ func matchesDtype(dtype string, allowed []string) bool {
 // prequantMetadata builds the fused blob's metadata: the source config's quant
 // metadata, with the pattern's quant_type override and group_size default
 // applied. Returns nil when there is nothing to record.
-func prequantMetadata(inv Inventory, p prequantPattern) map[string]string {
+func prequantMetadata(inv Inventory, quantType, defaultGroupSize string) map[string]string {
 	md := make(map[string]string)
 	for k, v := range inv.Config.QuantMetadata() {
 		md[k] = v
 	}
-	if p.forceQuantType != "" {
-		md["quant_type"] = p.forceQuantType
+	if quantType != "" {
+		md["quant_type"] = quantType
 	}
-	if p.defaultGroupSize != "" {
+	if defaultGroupSize != "" {
 		if _, ok := md["group_size"]; !ok {
-			md["group_size"] = p.defaultGroupSize
+			md["group_size"] = defaultGroupSize
 		}
 	}
 	if len(md) == 0 {
