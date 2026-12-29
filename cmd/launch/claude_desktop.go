@@ -764,7 +764,10 @@ func writeClaudeDesktopGatewayProfile(path, baseURL, apiKey string, forceChooser
 	cfg["inferenceGatewayApiKey"] = apiKey
 	cfg["inferenceGatewayAuthScheme"] = "bearer"
 	cfg["deploymentDisplayName"] = claudeDesktopProfileName
-	cfg["chatTabEnabled"] = true
+	// desktopHome "standard" replaces the deprecated chatTabEnabled toggle
+	// (chatTabEnabled stops being accepted on December 17, 2026).
+	cfg["desktopHome"] = "standard"
+	delete(cfg, "chatTabEnabled")
 	if entries := claudeDesktopInferenceModels(models); len(entries) > 0 {
 		cfg["inferenceModels"] = entries
 	} else {
