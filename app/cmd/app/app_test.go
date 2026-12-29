@@ -3,8 +3,52 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/ollama/ollama/app/store"
 )
+
+func TestAutomaticUpgradeRequiresReadableSettings(t *testing.T) {
+	root := t.TempDir()
+	profile := filepath.Join(root, "profile")
+	st := &store.Store{DBPath: filepath.Join(profile, "db.sqlite")}
+	if err := st.SetSettings(store.Settings{AutoUpdateEnabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Make the profile temporarily inaccessible, then bring it back.
+	offline := filepath.Join(root, "offline")
+	if err := os.Rename(profile, offline); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st = &store.Store{DBPath: st.DBPath}
+	defer st.Close()
+	if automaticUpgradeEnabled(st) {
+		t.Error("automatic installation allowed with unreadable preferences")
+	}
+	if err := os.Remove(profile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(offline, profile); err != nil {
+		t.Fatal(err)
+	}
+	if automaticUpgradeEnabled(st) {
+		t.Error("ignored saved opt-out")
+	}
+	if err := st.SetSettings(store.Settings{AutoUpdateEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !automaticUpgradeEnabled(st) {
+		t.Error("automatic installation disabled after opt-in")
+	}
+}
 
 func TestDispatchURLSchemeRequest(t *testing.T) {
 	tests := []struct {
