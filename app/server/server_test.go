@@ -4,9 +4,11 @@ package server
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -72,12 +74,6 @@ func TestServerCmd(t *testing.T) {
 			dont:     []string{"OLLAMA_HOST=", "OLLAMA_ORIGINS="},
 		},
 		{
-			name:     "inaccessible_models",
-			settings: store.Settings{Models: "/nonexistent/external/drive/models"},
-			want:     []string{},
-			dont:     []string{"OLLAMA_MODELS="},
-		},
-		{
 			name: "all",
 			settings: store.Settings{
 				Expose:  true,
@@ -133,6 +129,44 @@ func TestServerCmd(t *testing.T) {
 				t.Error("expected non-nil cancel function")
 			}
 		})
+	}
+}
+
+func TestServerWaitsForModelsFolder(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("OLLAMA_MODELS", "")
+	st := &store.Store{DBPath: filepath.Join(dir, "db.sqlite")}
+	defer st.Close()
+	s := &Server{store: st}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	// On first launch the server itself creates the default folder.
+	if _, err := s.cmd(ctx); err != nil {
+		t.Fatal(err)
+	}
+	models := filepath.Join(dir, "volume", "models")
+	if err := st.SetSettings(store.Settings{Models: models}); err != nil {
+		t.Fatal(err)
+	}
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := s.cmd(stopped); !errors.Is(err, context.Canceled) {
+		t.Errorf("waiting for a missing folder after shutdown: %v", err)
+	}
+
+	mounted := make(chan error, 1)
+	time.AfterFunc(100*time.Millisecond, func() { mounted <- os.MkdirAll(models, 0o755) })
+	cmd, err := s.cmd(ctx)
+	if mountErr := <-mounted; mountErr != nil {
+		t.Fatal(mountErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(cmd.Env, "OLLAMA_MODELS="+models) {
+		t.Fatal("started without the saved models folder")
 	}
 }
 

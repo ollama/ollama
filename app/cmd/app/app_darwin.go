@@ -80,9 +80,16 @@ func StartUpdate() {
 	// not reached if upgrade works, the new app will kill this process
 }
 
-//export darwinStartHiddenTasks
-func darwinStartHiddenTasks() {
-	startHiddenTasks()
+//export darwinStartTasks
+func darwinStartTasks(hidden C.bool) {
+	if bool(hidden) {
+		startHiddenTasks()
+		return
+	}
+	if updater.IsUpdatePending() {
+		UpdateAvailable("")
+	}
+	openUI("/")
 }
 
 func init() {

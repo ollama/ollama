@@ -70,14 +70,14 @@ func TestUpdateStagePathHashesETag(t *testing.T) {
 
 func setupUpdateTest(t *testing.T) {
 	t.Helper()
-	stage, installer, verify, downloaded := UpdateStageDir, Installer, VerifyDownload, UpdateDownloaded
+	stage, installer, verify := UpdateStageDir, Installer, VerifyDownload
 	initial, interval, base := UpdateCheckInitialDelay, UpdateCheckInterval, UpdateCheckURLBase
 	t.Cleanup(func() {
-		UpdateStageDir, Installer, VerifyDownload, UpdateDownloaded = stage, installer, verify, downloaded
+		UpdateStageDir, Installer, VerifyDownload = stage, installer, verify
 		UpdateCheckInitialDelay, UpdateCheckInterval, UpdateCheckURLBase = initial, interval, base
 	})
 	UpdateStageDir = t.TempDir()
-	UpdateDownloaded = false
+	t.Setenv("LOCALAPPDATA", t.TempDir())
 }
 
 func TestIsNewReleaseAvailable(t *testing.T) {
@@ -188,19 +188,7 @@ func TestDownloadNewReleaseDoesNotUseRawETagAsPathComponent(t *testing.T) {
 }
 
 func TestDownloadNewReleaseRemovesInterruptedDownload(t *testing.T) {
-	oldStageDir := UpdateStageDir
-	oldInstaller := Installer
-	oldVerifyDownload := VerifyDownload
-	oldUpdateDownloaded := UpdateDownloaded
-	defer func() {
-		UpdateStageDir = oldStageDir
-		Installer = oldInstaller
-		VerifyDownload = oldVerifyDownload
-		UpdateDownloaded = oldUpdateDownloaded
-	}()
-	UpdateStageDir = t.TempDir()
-	Installer = "OllamaSetup.exe"
-	UpdateDownloaded = false
+	setupUpdateTest(t)
 	VerifyDownload = func() error {
 		t.Error("an interrupted download should not be verified")
 		return nil
@@ -220,8 +208,8 @@ func TestDownloadNewReleaseRemovesInterruptedDownload(t *testing.T) {
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("DownloadNewRelease error = %v, want %v", err, io.ErrUnexpectedEOF)
 	}
-	if UpdateDownloaded {
-		t.Fatal("UpdateDownloaded should be false after an interrupted download")
+	if IsUpdatePending() {
+		t.Fatal("interrupted download marked as pending")
 	}
 
 	files, err := filepath.Glob(filepath.Join(UpdateStageDir, "*", "*"))
@@ -266,7 +254,6 @@ func (u *Updater) waitDownloadIdle() {
 
 func TestBackgroundCheckerSkipsAlreadyStagedETagDownload(t *testing.T) {
 	setupUpdateTest(t)
-	Installer = "OllamaSetup.exe"
 	UpdateCheckInitialDelay = time.Millisecond
 	UpdateCheckInterval = 5 * time.Millisecond
 
@@ -289,7 +276,7 @@ func TestBackgroundCheckerSkipsAlreadyStagedETagDownload(t *testing.T) {
 				fmt.Sprintf(`{"version": "9.9.9", "url": "%s"}`,
 					server.URL+"/9.9.9/"+Installer)))
 		case "/9.9.9/" + Installer:
-			w.Header().Set("Content-Disposition", `attachment; filename="OllamaSetup.exe"`)
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, Installer))
 			switch r.Method {
 			case http.MethodHead:
 				etag := headETag
@@ -368,8 +355,8 @@ func TestBackgroundCheckerSkipsAlreadyStagedETagDownload(t *testing.T) {
 	if verifyCount.Load() != 1 {
 		t.Fatalf("verification count = %d, want 1", verifyCount.Load())
 	}
-	if !UpdateDownloaded {
-		t.Fatal("UpdateDownloaded should stay true for already staged update")
+	if !IsUpdatePending() {
+		t.Fatal("already staged update should still be pending")
 	}
 }
 

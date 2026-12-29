@@ -29,9 +29,12 @@ import (
 	"github.com/ollama/ollama/auth"
 )
 
+// ErrUpdateRejected means the staged download failed verification. It must
+// not be offered again as an interactive install.
+var ErrUpdateRejected = errors.New("staged update verification failed")
+
 var (
 	UpdateCheckURLBase      = "https://ollama.com/api/update"
-	UpdateDownloaded        = false
 	UpdateCheckInterval     = 60 * 60 * time.Second
 	UpdateCheckInitialDelay = 3 * time.Second // 30 * time.Second
 
@@ -196,7 +199,6 @@ func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateRespo
 	_, err = os.Stat(stageFilename)
 	if err == nil {
 		slog.Info("update already downloaded", "bundle", stageFilename)
-		UpdateDownloaded = true
 		return nil
 	}
 
@@ -249,7 +251,6 @@ func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateRespo
 		_ = os.Remove(stageFilename)
 		return fmt.Errorf("%s - %s", resp.Request.URL.String(), err)
 	}
-	UpdateDownloaded = true
 	return nil
 }
 

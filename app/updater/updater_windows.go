@@ -125,7 +125,7 @@ func DoUpgrade(interactive bool) error {
 	if err := VerifyDownload(); err != nil {
 		_ = os.Remove(bundle)
 		slog.Warn("verification failure", "bundle", bundle, "error", err)
-		return fmt.Errorf("staged update verification failed: %w", err)
+		return fmt.Errorf("%w: %w", ErrUpdateRejected, err)
 	}
 
 	// We move the installer to ensure we don't race with multiple apps starting in quick succession

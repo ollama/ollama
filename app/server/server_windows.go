@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -125,29 +124,4 @@ func commandLine(pid uint32) ([]string, error) {
 		return nil, err
 	}
 	return windows.DecomposeCommandLine(strings.ToLower(buf[0].String()))
-}
-
-// reapServers kills external ollama serve processes except our own.
-func reapServers() error {
-	processes, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return fmt.Errorf("failed to list processes: %w", err)
-	}
-	defer windows.CloseHandle(processes)
-
-	p := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
-	for err := windows.Process32First(processes, &p); err == nil; err = windows.Process32Next(processes, &p) {
-		pid := int(p.ProcessID)
-		if !strings.EqualFold(windows.UTF16ToString(p.ExeFile[:]), "ollama.exe") || pid == os.Getpid() || !ollamaServeProcess(pid) {
-			continue
-		}
-
-		cmd := exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		if err := cmd.Run(); err != nil {
-			slog.Warn("failed to kill ollama process", "pid", pid, "err", err)
-		}
-	}
-
-	return nil
 }
