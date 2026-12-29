@@ -932,17 +932,6 @@ function prepareApp {
         exit 1
     }
 
-    if (!(Get-Command tsc -ErrorAction SilentlyContinue)) {
-        Write-Output "Installing TypeScript compiler..."
-        npm install -g typescript
-    }
-    if (!(Get-Command tscriptify -ErrorAction SilentlyContinue)) {
-        Write-Output "Installing tscriptify..."
-        go install github.com/tkrajina/typescriptify-golang-structs/tscriptify@latest
-    }
-    if (!(Get-Command tscriptify -ErrorAction SilentlyContinue)) {
-        $env:PATH="$env:PATH;$(go env GOPATH)\bin"
-    }
 
     Push-Location app/ui/app
     npm install
