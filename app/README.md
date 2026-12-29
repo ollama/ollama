@@ -7,21 +7,26 @@
 
 ## Development
 
-The app is Go, a native window (WKWebView on macOS, WebView2 on Windows)
-and a React page in `ui/app`. [AGENTS.md](AGENTS.md) explains how they fit
-together and how to work on each.
-
 ### Desktop App
 
 ```bash
-npm --prefix ui/app install &&
-npm --prefix ui/app run build &&
+go generate ./... &&
 go run ./cmd/app
 ```
 
-### The page
+### UI Development
 
-To work on the page in any browser, with `src/dev/fake.ts` playing Go:
+#### Setup
+
+Install required tools:
+
+```bash
+go install github.com/tkrajina/typescriptify-golang-structs/tscriptify@latest
+```
+
+#### Develop UI (Development Mode)
+
+1. Start the React development server (with hot-reload):
 
 ```bash
 cd ui/app
@@ -29,16 +34,19 @@ npm install
 npm run dev
 ```
 
-To run it in the app with hot reload, start `npm run dev`, then in another
-terminal:
+2. In a separate terminal, run the Ollama app with the `-dev` flag:
 
 ```bash
+go generate ./... &&
 OLLAMA_DEBUG=1 go run ./cmd/app -dev
 ```
 
-`-dev` loads the page from Vite at http://localhost:5173 and keeps the
-app's database apart when `OLLAMA_APP_DB_PATH` is set. `OLLAMA_DEBUG=1`
-lets Safari's Web Inspector attach to the window.
+The `-dev` flag enables:
+
+- Loading the UI from the Vite dev server at http://localhost:5173
+- Fixed UI server port at http://127.0.0.1:3001 for API requests
+- CORS headers for cross-origin requests
+- Hot-reload support for UI development
 
 ## Build
 

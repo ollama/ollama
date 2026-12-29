@@ -7,33 +7,24 @@ ChatGPT Desktop includes Codex, OpenAI's desktop coding agent. Ollama adds compa
 
 ## Prerequisites
 
-- macOS or Windows
-- [ChatGPT Desktop](https://chatgpt.com/download)
 - Ollama v0.34.0 or newer
+
+If ChatGPT is not installed, Ollama offers to download it during setup.
 
 ## Connect ChatGPT
 
-```shell
-ollama launch chatgpt
-```
+1. Open the Ollama desktop app and select **Apps**.
+2. Toggle **ChatGPT (Desktop)** to On.
+3. Follow the setup prompts. If ChatGPT is already open, Ollama asks to restart it before the new models appear.
+4. Open the ChatGPT desktop app and use Codex mode.
 
-Choose a model. If ChatGPT is already open, Ollama asks to restart it before the new models appear. Then use Codex mode in ChatGPT.
+## Choose models
 
-## Switch models
-
-Choose any of your Ollama models in Codex's model picker. To change the one Codex starts with:
-
-```shell
-ollama launch chatgpt --model <model>
-```
+Open Ollama **Settings**, select **Apps**, then select ChatGPT. Choose up to five compatible local or cloud models and save your changes. Ollama asks to restart ChatGPT when a model change needs one.
 
 ## Disconnect ChatGPT
 
-```shell
-ollama launch chatgpt --restore
-```
-
-This restores ChatGPT's usual settings. If ChatGPT is open, Ollama asks to restart it.
+Open Ollama **Apps** and turn ChatGPT off. Ollama restores ChatGPT's connection settings and usual profile. If ChatGPT is open, Ollama asks to restart it so the change takes effect.
 
 ## Codex behavior and limits
 
@@ -45,4 +36,4 @@ This restores ChatGPT's usual settings. If ChatGPT is open, Ollama asks to resta
 ## Related integrations
 
 - Use Codex from a terminal with [Codex CLI](/integrations/codex).
-- Use a personal assistant with [Hermes Desktop](/integrations/hermes-desktop).
+- Connect other desktop apps from [Claude Desktop](/integrations/claude-desktop).
