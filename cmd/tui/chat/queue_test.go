@@ -52,7 +52,7 @@ func TestReplacementWaitsForFirstRequest(t *testing.T) {
 	if got := m.shown(); len(m.sent) != 1 || m.sent[0].id != 4 || strings.Contains(got, "Later answer") || !strings.Contains(got, "Describe again") {
 		t.Fatalf("replacement did not commit: %s", got)
 	}
-	if strings.Count(m.shown(), "Summarized the conversation") != 1 || m.transcript.tokens != 123 {
+	if strings.Count(m.shown(), "Compacted conversation") != 1 || m.transcript.tokens != 123 {
 		t.Fatalf("lost the preflight summary: %s", m.shown())
 	}
 	m.Update(m.turn.wait()())

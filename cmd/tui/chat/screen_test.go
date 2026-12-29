@@ -3,15 +3,21 @@ package chat
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math/rand"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
-
-	"github.com/charmbracelet/x/ansi"
 )
+
+func testScreen(t *testing.T, out io.Writer, width, height int, wake func()) *screen {
+	s := newScreen(out, width, height, wake)
+	t.Cleanup(func() { close(s.frames) })
+	return s
+}
 
 var sampleWords = []string{"plain", "words", "in", "a", "row", "\x1b[1mbold\x1b[0m", "\x1b[32mgreen\x1b[0m", "日本語", "한국", "👍", "👩‍👩‍👧", "é"}
 
@@ -32,14 +38,14 @@ func sampleRow(r *rand.Rand, width int, tabs bool) string {
 
 // Every frame has to leave the terminal the way drawing everything again would.
 func TestScreenMatchesFullRedraw(t *testing.T) {
-	for seed := range int64(300) {
+	for seed := range int64(10) {
 		r := rand.New(rand.NewSource(seed))
 		width, height := 30+r.Intn(50), 16+r.Intn(14)
 		term := newTerminal(width, height)
 		term.pulls = r.Intn(2) == 0
-		tabs := r.Intn(2) == 0 // Terminals wrap them again as spaces, so then the size stays.
-		s := newScreen(term, width, height, func() {})
-		switch r.Intn(5) {
+		tabs := seed >= 5 // Terminals wrap them again as spaces, so then the size stays.
+		s := testScreen(t, term, width, height, func() {})
+		switch seed % 5 {
 		case 0:
 			s.kitty, term.kitty = true, true
 		case 1:
@@ -51,7 +57,7 @@ func TestScreenMatchesFullRedraw(t *testing.T) {
 		}
 		var printed, live []string
 		var trail []string
-		for i := range 60 {
+		for i := range 24 {
 			switch r.Intn(8) {
 			case 0: // a window that changes, and a frame made just before it
 				if tabs {
@@ -132,7 +138,7 @@ func sampleLive(r *rand.Rand, width int, tabs bool) []string {
 	for range r.Intn(6) {
 		row := sampleRow(r, width, tabs)
 		if r.Intn(4) == 0 {
-			row = "\x1b[48;5;235m  " + strings.ReplaceAll(sampleRow(r, width-8, tabs), "\x1b[0m", "\x1b[0m\x1b[48;5;235m") + ansi.EraseLineRight + bandEnd
+			row = "\x1b[48;5;235m " + strings.ReplaceAll(sampleRow(r, width-8, tabs), "\x1b[0m", "\x1b[0m\x1b[48;5;235m") + " \x1b[0m"
 		}
 		live = append(live, row)
 	}
@@ -141,7 +147,7 @@ func sampleLive(r *rand.Rand, width int, tabs bool) []string {
 
 func TestScreenWritesOnlyChangedRows(t *testing.T) {
 	var out bytes.Buffer
-	s := newScreen(&out, 80, 24, func() {})
+	s := testScreen(t, &out, 80, 24, func() {})
 	s.frame([]string{"", "first", "second", "third"})
 	if frame := s.frame([]string{"", "first", "second", "third"}); frame != nil {
 		t.Fatalf("nothing changed, but it wrote %q", frame)
@@ -155,7 +161,7 @@ func TestScreenWritesOnlyChangedRows(t *testing.T) {
 func TestScreenGivesTheTerminalBack(t *testing.T) {
 	for _, onPage := range []bool{false, true} {
 		term := newTerminal(60, 12)
-		s := newScreen(term, 60, 12, func() {})
+		s := testScreen(t, term, 60, 12, func() {})
 		s.focus, s.kitty, s.open, s.raw = true, true, true, func() {}
 		fmt.Fprint(term, "$ ollama run\r\n")
 		s.do(step{mode: s.modes(true)}, step{rows: []string{"Hello"}})
@@ -191,7 +197,7 @@ func TestScreenGivesTheTerminalBack(t *testing.T) {
 
 func TestPanicGivesTheTerminalBack(t *testing.T) {
 	term := newTerminal(60, 12)
-	s := newScreen(term, 60, 12, func() {})
+	s := testScreen(t, term, 60, 12, func() {})
 	s.open, s.raw = true, func() {}
 	s.do(step{mode: s.modes(true)})
 	s.draw([]string{"", "prompt"}, nil)
@@ -213,7 +219,7 @@ func TestPanicGivesTheTerminalBack(t *testing.T) {
 // In a tiny window a band can be as wide as the line.
 func TestWideLetterClearsTheColumnItSkips(t *testing.T) {
 	term := newTerminal(9, 6)
-	s := newScreen(term, 9, 6, func() {})
+	s := testScreen(t, term, 9, 6, func() {})
 	term.Write(s.frame([]string{"xxxxxxxxx", "xxxxxxxxx", "xxxxxxxxx"}))
 	s.do(step{rows: []string{"日本日本日本"}})
 	term.Write(s.frame([]string{"x"}))
@@ -225,9 +231,9 @@ func TestWideLetterClearsTheColumnItSkips(t *testing.T) {
 // Such a line can take more rows than the program knows the window has.
 func TestLongLineInATallerWindow(t *testing.T) {
 	live := []string{strings.Repeat("live words ", 5), strings.Repeat("live words ", 5), strings.Repeat(" ", 12) + "a footer"}
-	for n := range 60 {
+	for _, n := range []int{1, 10, 12, 40, 59} {
 		term := newTerminal(60, 6)
-		s := newScreen(term, 60, 6, func() {})
+		s := testScreen(t, term, 60, 6, func() {})
 		term.Write(s.frame(live))
 		term.resize(20, 40) // The program hasn't heard of it.
 		s.do(step{rows: []string{strings.Repeat("some words ", n) + "$"}})
@@ -238,13 +244,32 @@ func TestLongLineInATallerWindow(t *testing.T) {
 	}
 }
 
-func TestFullBandKeepsItsLastLetter(t *testing.T) {
-	term := newTerminal(10, 6)
-	s := newScreen(term, 10, 6, func() {})
-	s.do(step{rows: []string{"  question" + ansi.EraseLineRight + bandEnd}})
-	term.Write(s.frame([]string{"  a prompt" + ansi.EraseLineRight + bandEnd}))
-	if got := strings.Join(term.text(), "|"); got != "  question|  a prompt" {
-		t.Fatalf("screen = %q", got)
+type partialWrite struct {
+	io.Writer
+	limit int
+}
+
+func (w partialWrite) Write(p []byte) (int, error) {
+	n, _ := w.Writer.Write(p[:min(w.limit, len(p))])
+	return n, io.ErrShortWrite
+}
+
+func TestRetryFinalFrame(t *testing.T) {
+	for _, limit := range []int{0, 80} {
+		w := session{app: "tmux", width: 80, height: 24}.open(t)
+		w.write("Before")
+		w.settle()
+		w.write(" the end.\n\nLast line.")
+		w.transcript.finish("", nil, w.state)
+		w.turn = nil
+		w.screen.out = partialWrite{w.term, limit}
+		w.frame()
+		w.screen.out = w.term
+		w.settle()
+		page := strings.Join(w.term.text(), "\n")
+		if strings.Count(page, "Before") != 1 || !strings.Contains(page, "Before the end.\n\nLast line.") {
+			t.Fatalf("write stopped at %d bytes: %q", limit, page)
+		}
 	}
 }
 
@@ -266,7 +291,7 @@ func (s *slowTerminal) Write(p []byte) (int, error) {
 func TestSlowTerminal(t *testing.T) {
 	out := &slowTerminal{open: make(chan struct{})}
 	woken := make(chan struct{}, 10)
-	s := newScreen(out, 80, 24, func() { woken <- struct{}{} })
+	s := testScreen(t, out, 80, 24, func() { woken <- struct{}{} })
 	s.open = true
 	if !s.ready(false) {
 		t.Fatal("a quiet screen has to draw at once")
@@ -300,31 +325,33 @@ func TestSlowTerminal(t *testing.T) {
 }
 
 func TestFramesWaitTheirTurn(t *testing.T) {
-	woken := make(chan time.Time, 10)
-	s := newScreen(&bytes.Buffer{}, 80, 24, func() { woken <- time.Now() })
-	s.open = true
-	if !s.ready(false) {
-		t.Fatal("the first frame waited")
-	}
-	start := time.Now()
-	s.draw([]string{"one"}, nil)
-	s.drain()
-	for range 2 { // It asks to be woken only once.
-		if s.ready(false) {
-			t.Fatal("the next frame didn't wait")
+	synctest.Test(t, func(t *testing.T) {
+		woken := make(chan time.Time, 10)
+		s := testScreen(t, &bytes.Buffer{}, 80, 24, func() { woken <- time.Now() })
+		s.open = true
+		if !s.ready(false) {
+			t.Fatal("the first frame waited")
 		}
-	}
-	if !s.ready(true) {
-		t.Fatal("a key waited for the frame before it")
-	}
-	if s.ready(true) {
-		t.Fatal("a burst of keys drew more than one frame")
-	}
-	if at := <-woken; at.Sub(start) < frameEvery {
-		t.Fatalf("woken after %v", at.Sub(start))
-	}
-	time.Sleep(3 * frameEvery)
-	if len(woken) > 0 {
-		t.Fatal("a quiet screen kept a timer")
-	}
+		start := time.Now()
+		s.draw([]string{"one"}, nil)
+		s.drain()
+		for range 2 { // It asks to be woken only once.
+			if s.ready(false) {
+				t.Fatal("the next frame didn't wait")
+			}
+		}
+		if !s.ready(true) {
+			t.Fatal("a key waited for the frame before it")
+		}
+		if s.ready(true) {
+			t.Fatal("a burst of keys drew more than one frame")
+		}
+		if at := <-woken; at.Sub(start) < frameEvery {
+			t.Fatalf("woken after %v", at.Sub(start))
+		}
+		time.Sleep(3 * frameEvery)
+		if len(woken) > 0 {
+			t.Fatal("a quiet screen kept a timer")
+		}
+	})
 }

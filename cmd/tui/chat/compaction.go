@@ -13,7 +13,7 @@ type Compaction struct {
 }
 
 func (c Compaction) apply(m *chatModel) tea.Cmd {
-	m.transcript.compacted(c, "Manual · /compact")
+	m.transcript.compacted(c, "Manual (/compact)")
 	return nil
 }
 
@@ -31,14 +31,14 @@ func (t *transcript) compacted(c Compaction, detail string) {
 		label = fmt.Sprintf(", %s to %s tokens", before, after)
 	}
 	if stats.KeptTurns == 1 {
-		detail += " · Last turn kept in full"
+		detail += ". Last turn kept in full"
 	} else if stats.KeptTurns > 1 {
-		detail += fmt.Sprintf(" · Last %d turns kept in full", stats.KeptTurns)
+		detail += fmt.Sprintf(". Last %d turns kept in full", stats.KeptTurns)
 	}
 	entry := newChatEntry(chatEntry{
 		role: "compaction_summary", content: agent.CompactionSummaryText(c.Summary), label: label, detail: detail,
 	})
-	t.add(block{step: &entry})
+	t.add(summaryBlock(entry))
 }
 
 func tokenEstimate(tokens int) string {

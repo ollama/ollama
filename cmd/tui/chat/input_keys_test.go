@@ -121,14 +121,18 @@ func TestLeaveWaitsForTheCursorAnswer(t *testing.T) {
 	m := &chatModel{input: &keyInput{}}
 	m.input.send = func(tea.Msg) {}
 	m.input.ask(true)
-	if m.leave(tea.Quit)() == tea.Quit() {
+	if m.leave(tea.Quit); m.depart() != nil {
 		t.Fatal("left with an answer on its way")
 	}
 	buf := []byte("\x1b[8;24;80t\x1b[12;1Rq")
 	if got := string(buf[:m.input.translate(buf)]); got != "q" {
 		t.Fatalf("typed %q", got)
 	}
-	if m.leave(tea.Quit)() != tea.Quit() {
+	m.transcript.asked = true // The program hasn't heard of it yet.
+	if m.depart() != nil {
+		t.Fatal("left before the answer was used")
+	}
+	if m.transcript.asked = false; m.depart() == nil {
 		t.Fatal("still waiting after the answer")
 	}
 }

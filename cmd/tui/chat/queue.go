@@ -28,7 +28,7 @@ func (m *chatModel) sendQueued() tea.Cmd {
 		q.input.Command = m.state.Commands.Resolve(q.input.Text)
 		if q.input.Command == nil {
 			name, _ := SplitCommand(q.input.Text)
-			m.notice = "No command " + name
+			m.notice = "No command " + name + "."
 			m.giveBack(true)
 			break
 		}
@@ -53,7 +53,7 @@ func (m *chatModel) giveBack(stop bool) {
 		m.composer.draft = merged(append(messages, m.composer.draft))
 	}
 	if stop && len(commands) > 0 {
-		m.notice = "Skipped " + countOf(len(commands), "queued command")
+		m.notice = "Skipped " + countOf(len(commands), "queued command") + "."
 		commands = nil
 	}
 	m.queued = commands
@@ -104,25 +104,11 @@ func merged(drafts []draft) (all draft) {
 	return all
 }
 
-// queuedRows wait in gray, already in the shape they'll have when they're sent.
-func (m *chatModel) queuedRows(width int) []string {
-	var rows, waiting []string
-	band := func() {
-		if len(waiting) > 0 {
-			rows = append(append(rows, messageBand(waiting, width)...), "")
-		}
-		waiting = nil
-	}
-	const note = "   after this answer"
+// queuedRows are what's sent once Ollama is done.
+func (m *chatModel) queuedRows(width int) (rows []string) {
 	for _, q := range m.queued {
-		text := strings.Join(strings.Fields(tui.TerminalText(string(q.draft.input))), " ")
-		if q.input.Command == nil {
-			waiting = append(waiting, gray.Render(ansi.Truncate(text, width-gutter, "…")))
-			continue
-		}
-		band()
-		rows = append(rows, hang([]string{ansi.Truncate(text, width-gutter-len(note), "…") + gray.Render(note)})[0], "")
+		text := "Next: " + strings.Join(strings.Fields(tui.TerminalText(string(q.draft.input))), " ")
+		rows = append(rows, gray.Render(ansi.Truncate(text, width, "…")))
 	}
-	band()
 	return rows
 }

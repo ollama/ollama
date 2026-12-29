@@ -77,7 +77,7 @@ func (r *redraw) rest(lines []string) (rest []string, half, ok bool) {
 // above is everything above the live view that can still be drawn again.
 func (m *transcript) above() (lines []string) {
 	for _, b := range m.blocks[:m.done] {
-		if lines = slices.Concat(lines, b.away, b.printed); b.past {
+		if lines = append(append(lines, b.away...), b.printed...); b.past {
 			lines = nil
 		}
 	}
@@ -94,9 +94,18 @@ func (m *transcript) asPrinted() func() {
 		}
 	}
 	return func() {
-		m.done = copy(m.blocks, blocks)
+		m.done = len(blocks)
+		for i, was := range blocks { // What they are can have changed since.
+			b := &m.blocks[i]
+			b.printed, b.ends, b.away, b.cut, b.from = was.printed, was.ends, was.away, was.cut, was.from
+		}
 		for i, printed := range parts {
 			if part := blocks[i].part; part != nil {
+				// Rewrapping a thought can move some of the printed text back
+				// into the live line. Take it back with the rows we're restoring.
+				if part.thought && printed > len(part.text) {
+					part.goOn(m.takeThought(printed - len(part.text)))
+				}
 				part.printed, part.end = printed, max(part.end, printed)
 				if part == m.live.answer.part {
 					m.live.answer.printed = part.end
@@ -104,7 +113,7 @@ func (m *transcript) asPrinted() func() {
 			}
 		}
 		// After a new size, it's drawn again once the window is still.
-		m.stale, m.faded, m.resized = stale && !resized, faded, resized
+		m.stale, m.faded, m.resized = m.stale || stale && !resized, faded, resized
 	}
 }
 
@@ -134,6 +143,7 @@ func (m *transcript) mend() {
 	m.broken = nil
 	if over := height(r.left[same:], m.size.columns); over <= m.room() {
 		m.replace(over, r.plan[same:])
+		m.steps[len(m.steps)-1].again = true
 		if r.over = over; m.onText {
 			r.over-- // The cursor's own row is cleared anyway.
 		}

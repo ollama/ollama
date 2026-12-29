@@ -3,7 +3,6 @@ package chat
 import (
 	"bytes"
 	"context"
-	"math"
 	"runtime"
 	"strconv"
 	"strings"
@@ -29,10 +28,7 @@ const (
 	answerTakes = 500 * time.Millisecond
 )
 
-var (
-	band     lipgloss.TerminalColor = lipgloss.AdaptiveColor{Light: "255", Dark: "235"}
-	bandText lipgloss.TerminalColor = lipgloss.NoColor{}
-)
+var bandText lipgloss.TerminalColor = lipgloss.NoColor{}
 
 type terminalColors struct {
 	back, text colorful.Color
@@ -43,22 +39,9 @@ func (c terminalColors) dark() bool {
 	return 0.299*c.back.R+0.587*c.back.G+0.114*c.back.B <= 0.5
 }
 
-// use makes the band a step away from the terminal's own background, so it shows
-// on any theme. The words on it name their color too, or they would vanish from
-// the bands already printed when the terminal changes.
+// use makes everything fit the terminal's background. The words on a band name their
+// color, or they would vanish from the bands already printed when the terminal changes.
 func (c terminalColors) use() {
-	to, amount := 0.0, 0.05
-	if c.dark() {
-		to, amount = 1, 0.13
-	}
-	mix := c.back
-	mix.R, mix.G, mix.B = mix.R+(to-mix.R)*amount, mix.G+(to-mix.G)*amount, mix.B+(to-mix.B)*amount
-	if lipgloss.ColorProfile() == termenv.TrueColor {
-		band = lipgloss.Color(mix.Hex())
-	} else {
-		gray := math.Round(((mix.R+mix.G+mix.B)/3*255 - 8) / 10)
-		band = lipgloss.Color(strconv.Itoa(232 + clamp(int(gray), 0, 23)))
-	}
 	bandText = lipgloss.NoColor{}
 	if c.named {
 		bandText = lipgloss.Color(c.text.Hex())
@@ -80,12 +63,6 @@ func readColors() (c terminalColors) {
 	}
 	c.use()
 	return c
-}
-
-// watching is what decides when to ask for the colors.
-type watching struct {
-	leaving bool // something else is about to read the terminal
-	changed time.Time
 }
 
 // themeMsg comes when the Mac or the terminal turned dark or light.
@@ -111,33 +88,18 @@ func watchTheme(ctx context.Context, changed func()) {
 // little later.
 func (m *chatModel) followTheme() tea.Cmd {
 	m.askForColors()
-	if time.Since(m.watching.changed) > themeTakes {
+	if time.Since(m.themeChanged) > themeTakes {
 		return nil
 	}
 	return tea.Tick(colorsEvery, func(time.Time) tea.Msg { return colorTick{} })
 }
 
 func (m *chatModel) askForColors() {
-	if m.input == nil || !m.screen.focus || m.watching.leaving || m.input.colorAnswers.waiting() {
+	if m.input == nil || !m.screen.focus || m.leaving != nil || m.gone || m.input.colorAnswers.waiting() {
 		return
 	}
 	m.input.asked.Store(time.Now().UnixNano())
 	m.transcript.steps = append(m.transcript.steps, step{mode: askColors})
-}
-
-// leave lets the last answer arrive first, or it would be typed into whatever
-// reads the terminal next.
-func (m *chatModel) leave(next tea.Cmd) tea.Cmd {
-	m.watching.leaving = true
-	if !m.input.waiting() {
-		return next
-	}
-	return tea.Sequence(func() tea.Msg {
-		for m.input.waiting() {
-			time.Sleep(5 * time.Millisecond)
-		}
-		return nil
-	}, next)
 }
 
 func (m *chatModel) recolor(c terminalColors) {

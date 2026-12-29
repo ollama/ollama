@@ -28,7 +28,7 @@ func TestPromptScreens(t *testing.T) {
 				t.Fatal("prompt should enter the full screen without capturing mouse drags")
 			}
 			view := stripChatANSI(m.shows())
-			if !strings.Contains(view, tc.title) || !strings.Contains(view, "enter/esc close") {
+			if !strings.Contains(view, tc.title) || !strings.Contains(view, "Esc to close") {
 				t.Fatalf("missing heading or close controls:\n%s", view)
 			}
 			m.key(tea.KeyMsg{Type: tea.KeyCtrlO})

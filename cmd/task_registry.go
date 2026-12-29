@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/agent"
@@ -47,7 +48,7 @@ func localAction(action chatui.ReplyAction) chatui.Local {
 func (t *taskSession) commands() chatui.Catalog {
 	// Resolve runs on the UI thread. Capture model capabilities and read-only
 	// command output here, while the session belongs to the worker.
-	efforts := t.thinkingArguments()
+	levels, usual := t.thinkingLevels()
 	setUsage := t.setUsage()
 	models := t.pickerNow("/model", pickModel, t.opts.Model)
 	model := func(name, arg string) chatui.Invocation {
@@ -68,9 +69,13 @@ func (t *taskSession) commands() chatui.Catalog {
 			clear.Opens = true // Its own line would be all that's left on screen.
 			return clear
 		})},
-		{Name: "/compact", Description: "Summarize older messages", Resolve: withoutArgs(work(t.commandCompact))},
-		{Name: "/think", Description: "Show thinking or set model effort", Arguments: efforts, Resolve: func(name, arg string) chatui.Invocation {
-			return chatui.ThinkingSettings(name, arg, efforts)
+		{Name: "/compact", Description: "Summarize older messages", Resolve: withoutArgs(func(name, arg string) chatui.Invocation {
+			compact := work(t.commandCompact)(name, arg).(chatui.Work)
+			compact.Doing = "Compacting"
+			return compact
+		})},
+		{Name: "/think", Description: "Set how much the model thinks", Arguments: levels, Resolve: func(name, arg string) chatui.Invocation {
+			return chatui.ThinkingLevel(name, arg, levels, usual)
 		}},
 		{Name: "/tools", Description: "Toggle tools", Arguments: []string{"on", "off"}, Resolve: work(t.commandTools)},
 		{Name: "/system", Description: "Show or toggle the built-in prompt", Arguments: []string{"on", "off"}, Resolve: inspectRequest(t.commandSystem)},
@@ -82,7 +87,7 @@ func (t *taskSession) commands() chatui.Catalog {
 		{Name: "/show", Description: "Show model details", Arguments: showFields, Resolve: t.showRoute()},
 		{Name: "/set", Description: "Change settings", Arguments: []string{
 			"system", "parameter", "format json", "noformat", "verbose", "quiet",
-			"history", "nohistory", "wordwrap", "nowordwrap", "think", "nothink", "tools on", "tools off",
+			"history", "nohistory", "wordwrap", "nowordwrap", "width 120", "width full", "think", "nothink", "tools on", "tools off",
 		}, Resolve: t.setRoute(setUsage)},
 		{Name: "/skills", Description: "List or import skills", Arguments: []string{"import codex", "import claude"}, Resolve: readOrWork(t.skillList(), t.commandSkills)},
 		{Name: "/web", Description: "Manage web tools", Arguments: []string{"on", "off"}, Resolve: readOrWork(textResult(webStatus(t.web)), t.commandWeb)},
@@ -104,7 +109,7 @@ func inspectRequest(handler taskHandler) taskResolver {
 		}
 		return chatui.Local{WhenIdle: &idle, Run: func(s chatui.Snapshot) chatui.Result {
 			if s.Request == nil {
-				return chatui.Result{Action: chatui.Notice("No active model request")}
+				return chatui.Result{Action: chatui.Notice("No active model request.")}
 			}
 			if name == "/system" {
 				var system string
@@ -128,9 +133,9 @@ const reviewerUsage = "/reviewer ask | auto | full | model <name> | default"
 func reviewerStatus(mode, effective agent.ApprovalMode, reviewer string, usage bool) string {
 	text := "Approval mode: " + effective.String()
 	if effective == agent.ApprovalModeAuto || usage && reviewer != "" {
-		text += " · reviewer " + reviewer
+		text += "   reviewer " + reviewer
 	} else if effective == agent.ApprovalModeReview && mode == agent.ApprovalModeAuto {
-		text += " · Auto resumes when a reviewer is available"
+		text += ". Auto resumes when a reviewer is available."
 	}
 	if usage {
 		if effective == agent.ApprovalModeReview {
@@ -155,19 +160,19 @@ func helpText(commands chatui.Catalog) string {
 	for _, key := range [][2]string{
 		{"@", "Add a file"},
 		{"↑ ↓", "Go through past prompts"},
-		{"shift+tab", "Switch between ask, auto and full"},
-		{"esc", "Stop the answer"},
-		{"esc twice", "Edit your last message"},
-		{"ctrl+j", "Start a new line"},
-		{"ctrl+o", "Show or hide output"},
-		{"ctrl+t", "Show or hide thinking"},
-		{"ctrl+g", "Write in your editor"},
-		{"ctrl+v", "Paste an image"},
-		{"ctrl+r", "Switch models"},
-		{"ctrl+z", "Pause, then fg to come back"},
-		{"ctrl+d twice", "Exit"},
+		{"Shift+Tab", "Switch between ask, auto and full"},
+		{"Esc", "Stop the answer"},
+		{"Esc twice", "Edit your last message"},
+		{"Ctrl+J", "Start a new line"},
+		{"Ctrl+O", "Open the full conversation, with output and thinking"},
+		{"Ctrl+T", "Show or hide thinking"},
+		{"Ctrl+G", "Write in your editor"},
+		{"Ctrl+V", "Paste an image"},
+		{"Ctrl+R", "Switch models"},
+		{"Ctrl+Z", "Pause, then fg to come back"},
+		{"Ctrl+D twice", "Exit"},
 	} {
-		if key[0] == "ctrl+z" && runtime.GOOS == "windows" {
+		if key[0] == "Ctrl+Z" && runtime.GOOS == "windows" {
 			continue
 		}
 		fmt.Fprintf(&b, "%-18s  %s\n", key[0], key[1])
@@ -213,7 +218,7 @@ func (t *taskSession) reviewerRoute() taskResolver {
 			return picker(t.reviewerPicker, reviewers, name+" model")
 		case "cycle":
 			if !enabled {
-				return localAction(chatui.Notice("Tools are off"))
+				return localAction(chatui.Notice("Tools are off."))
 			}
 			cycle := localAction(chatui.CyclePermissions{})
 			cycle.IdleOnly = true
@@ -277,16 +282,29 @@ func (t *taskSession) setRoute(setUsage string) taskResolver {
 	return func(name, arg string) chatui.Invocation {
 		key, value := chatui.SplitCommand(arg)
 		var change func(*chatui.Preferences)
+		var notice string
 		switch key {
 		case "verbose", "quiet":
-			change = func(p *chatui.Preferences) { p.Verbose = key == "verbose" }
+			on := key == "verbose"
+			change, notice = func(p *chatui.Preferences) { p.Verbose = on }, "Stats "+onOff(on)
 		case "history", "nohistory":
-			change = func(p *chatui.Preferences) { p.History = key == "history" }
+			on := key == "history"
+			change, notice = func(p *chatui.Preferences) { p.History = on }, "History "+onOff(on)
 		case "wordwrap", "nowordwrap":
-			change = func(p *chatui.Preferences) { p.WordWrap = key == "wordwrap" }
+			on := key == "wordwrap"
+			change, notice = func(p *chatui.Preferences) { p.WordWrap = on }, "Word wrap "+onOff(on)
+		case "width":
+			columns, err := strconv.Atoi(value)
+			notice = fmt.Sprintf("Width %d", columns)
+			if value == "full" {
+				columns, notice = chatui.FullWidth, "Full width"
+			} else if err != nil || columns < 20 {
+				return localAction(chatui.Notice("Use /set width 120, or /set width full."))
+			}
+			change, value = func(p *chatui.Preferences) { p.Width = columns }, ""
 		case "noformat", "nothink":
 			if value != "" {
-				return localAction(chatui.Notice("Use /set " + key + " without arguments"))
+				return localAction(chatui.Notice("Use /set " + key + " without arguments."))
 			}
 			return work(t.commandSet)(name, arg)
 		case "system", "parameter", "format", "think", "tools":
@@ -295,13 +313,20 @@ func (t *taskSession) setRoute(setUsage string) taskResolver {
 			return textResult(setUsage)
 		}
 		if value != "" {
-			return localAction(chatui.Notice("Use /set " + key + " without arguments"))
+			return localAction(chatui.Notice("Use /set " + key + " without arguments."))
 		}
 		return chatui.Local{Run: func(s chatui.Snapshot) chatui.Result {
 			change(&s.Preferences)
-			return chatui.Result{Action: chatui.DisplayChange{Preferences: s.Preferences, Notice: "Updated " + key}}
+			return chatui.Result{Action: chatui.DisplayChange{Preferences: s.Preferences, Notice: notice}}
 		}}
 	}
+}
+
+func onOff(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
 }
 
 func readOrWork(read chatui.Local, handler taskHandler) taskResolver {
@@ -317,7 +342,7 @@ func readOrWork(read chatui.Local, handler taskHandler) taskResolver {
 func withoutArgs(run taskResolver) taskResolver {
 	return func(name, arg string) chatui.Invocation {
 		if arg != "" {
-			return localAction(chatui.Notice("Use " + name + " without arguments"))
+			return localAction(chatui.Notice("Use " + name + " without arguments."))
 		}
 		return run(name, arg)
 	}

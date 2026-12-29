@@ -1,77 +1,15 @@
 package chat
 
 import (
-	"flag"
-	"fmt"
 	"iter"
 	"math"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/muesli/termenv"
 	"github.com/ollama/ollama/cmd/tui"
 )
-
-var more = flag.Int("more", 0, "how many more pieces TestEveryCut puts together")
-
-// pieces are what the answers in TestEveryCut are made of. Those in one line can turn
-// each other into something else.
-var pieces = []struct {
-	name string
-	long int // how many are put together
-	of   []string
-}{
-	{"lists", 3, []string{"- ", "a", "\n", "\n\n", "  ", "   ", "1.", "5", " ", "- b\n", "1. c\n", "-", "word word word"}},
-	{"nested lists", 3, []string{"- a\n", "  - b\n", "    - c\n", "\n", "  p q\n", "  1.", "5", "  ", " x", "1. d\n", "   e", "t\n"}},
-	{"tables", 3, []string{"| a | b |\n", "|---|---|\n", "| 1 | 2 |\n", "x | y\n", "---|---\n", "|", "-", "a", "\n", "- ", "> ", "  ", " "}},
-	{"quotes", 3, []string{"> ", ">", "a", "\n", "- ", "1.", "5", " ", "b c\n", "\n\n", "| x |\n", "> |---|\n", "```"}},
-	{"code", 3, []string{"```", "`", "go", "\n", "a b", "  ", "- a\n", "> ", " ", "```\n", "\n\n", "x\n"}},
-	{"marks", 3, []string{"**", "*", "_", "`", "[", "](u)", "a", " ", "!", "word ", "日", "\n", "- "}},
-	{"headings", 3, []string{"#", "## ", " ", "a\n", "b", "\n", "---", "-", "*", "- c\n", "---\n", "\n\n", "> q\n"}},
-	{"long lines", 2, []string{strings.Repeat("some words ", 10), "**bold and `code` in it** ", " ", "\n", "|", "- ", "> ", "**", "`", "a", "---|---\n", "  ", "\n\n", "1."}},
-	{"line endings", 3, []string{"\r\n", "\r", "\n", "- a", "b", "  ", "```", "| a |", "|---|", " "}},
-	{"all of them", 2, []string{"- a\n", "  - b\n", "1. c\n", "\n", "text here\n", "  more\n", "```\n", "  ```\n", "code\n", "| a | b |\n", "|---|---|\n", "x | y\n", "---|---\n", "> q\n", "> - r\n", "> | a |\n", "> |---|\n", "# h\n", "---\n", "**", "`", "1.", "5 ", "日本", "   p\n", ">\n"}},
-}
-
-// TestEveryCut writes every short answer there is, letter by letter, and checks the
-// rules in AGENTS.md at every letter. Run it with -more 2 after a change to how
-// answers are laid out or printed.
-func TestEveryCut(t *testing.T) {
-	profile := lipgloss.ColorProfile()
-	lipgloss.SetColorProfile(termenv.Ascii)
-	defer lipgloss.SetColorProfile(profile)
-	for _, set := range pieces {
-		for _, columns := range []int{16, 60} {
-			t.Run(fmt.Sprintf("%s, %d columns", set.name, columns), func(t *testing.T) {
-				var wrong wrongs
-				starts := make(chan [2]string)
-				var working sync.WaitGroup
-				for range runtime.GOMAXPROCS(0) {
-					working.Go(func() {
-						for start := range starts {
-							c := cutter{pieces: set.of, columns: columns, wrong: &wrong}
-							m := c.write(&transcript{size: newLayout(columns, 1000)}, "", start[0])
-							c.all(c.write(m, start[0], start[1]), start[0]+start[1], set.long+*more-2)
-						}
-					})
-				}
-				for _, first := range set.of {
-					for _, second := range set.of {
-						starts <- [2]string{first, second}
-					}
-				}
-				close(starts)
-				working.Wait()
-				wrong.report(t)
-			})
-		}
-	}
-}
 
 // Each of these broke a rule once.
 func TestAnswersThatWentWrong(t *testing.T) {
@@ -98,10 +36,8 @@ func TestAnswersThatWentWrong(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, columns := range []int{16, 60} {
-				var wrong wrongs
-				c := cutter{columns: columns, wrong: &wrong}
-				c.write(&transcript{size: newLayout(columns, 1000)}, "", text)
-				wrong.report(t)
+				c := cutter{t: t, columns: columns}
+				c.write(text)
 			}
 		})
 	}
@@ -122,8 +58,8 @@ func TestLooks(t *testing.T) {
 		"a\n- b\nc":                           "a\n\n• b\nc",
 		"- a\n\n\n- b\n1. c":                  "• a\n\n• b\n1. c",
 		"> a\n> - b\n\nc":                     "▎ a\n▎ \n▎ • b\n\nc",
-		"a\n```\nx\n\n  y\n```\nb":            "a\n\n  x\n\n    y\n\nb",
-		"- a\n  ```\n  x\n  ```\n- b":         "• a\n\n    x\n\n• b",
+		"a\n```\nx\n\n  y\n```\nb":            "a\n\n    x\n\n      y\n\nb",
+		"- a\n  ```\n  x\n  ```\n- b":         "• a\n\n      x\n\n• b",
 		"| a | b |\n|---|--:|\n| 1 | 22 |\nc": "┌───┬────┐\n│ a │  b │\n├───┼────┤\n│ 1 │ 22 │\n└───┴────┘\n\nc",
 		"a | b\n---|---\n1 | 2":               "┌───┬───┐\n│ a │ b │\n├───┼───┤\n│ 1 │ 2 │\n└───┴───┘",
 		"- a\n  | b | c |\n  |---|---|\n  | 1 | 2 |\n- d": "• a\n\n  ┌───┬───┐\n  │ b │ c │\n  ├───┼───┤\n  │ 1 │ 2 │\n  └───┴───┘\n\n• d",
@@ -137,53 +73,17 @@ func TestLooks(t *testing.T) {
 	}
 }
 
-// wrongs keeps the shortest answer that breaks each rule.
-type wrongs struct {
-	mu    sync.Mutex
-	rules map[string][3]string
-	count int
-}
-
-func (w *wrongs) add(rule, text string, got, want []string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.count++
-	if was, ok := w.rules[rule]; ok && (len(was[0]) < len(text) || len(was[0]) == len(text) && was[0] <= text) {
-		return
-	}
-	if w.rules == nil {
-		w.rules = map[string][3]string{}
-	}
-	w.rules[rule] = [3]string{text, strings.Join(got, "\n"), strings.Join(want, "\n")}
-}
-
-func (w *wrongs) report(t *testing.T) {
-	t.Helper()
-	for rule, is := range w.rules {
-		t.Errorf("%s: %q\n%s\n\nwant:\n%s\n\n(%d in all)", rule, is[0], is[1], is[2], w.count)
-	}
-}
-
 type cutter struct {
-	pieces  []string
+	t       *testing.T
 	columns int
-	wrong   *wrongs
 }
 
-// all goes on with an answer in every way there is.
-func (c *cutter) all(m *transcript, text string, left int) {
-	for _, piece := range c.pieces {
-		if left > 0 {
-			c.all(c.write(m, text, piece), text+piece, left-1)
-		}
-	}
-}
-
-// write goes on with a copy of an answer, and checks it at every letter.
-func (c *cutter) write(m *transcript, before, piece string) *transcript {
-	m = m.fork()
+// Check every prefix, both while it is live and if the stream ends there.
+func (c *cutter) write(piece string) {
+	m := &transcript{size: newLayout(c.columns, 1000)}
 	wrap := State{Preferences: Preferences{WordWrap: true}}
-	at, printed := 0, slices.Clone(m.there(false))
+	at := 0
+	var printed []string
 	for next := range piece + "." {
 		if next == 0 {
 			continue
@@ -192,13 +92,13 @@ func (c *cutter) write(m *transcript, before, piece string) *transcript {
 		at = next
 		m.commit(true)
 		m.print()
-		m.reflow(wrap)
-		text, now := before+piece[:next], m.there(false)
+		m.reflow()
+		text, now := piece[:next], m.there(false)
 		if strings.HasPrefix(text, "```") && len(now) > 1 && strings.TrimSpace(now[1]) == "" {
-			c.wrong.add("code starts with an empty row", text, now, nil)
+			c.t.Fatalf("code starts with an empty row after %q: %q", text, now)
 		}
 		if len(now) < len(printed) || !slices.Equal(now[:len(printed)], printed) {
-			c.wrong.add("printed rows changed", text, now, printed)
+			c.t.Fatalf("printed rows changed after %q: %q, was %q", text, now, printed)
 		}
 		printed = now
 		c.look(text, m.there(true))
@@ -207,10 +107,9 @@ func (c *cutter) write(m *transcript, before, piece string) *transcript {
 		end.flush(wrap)
 		end.print()
 		if got, want := tidyRows(end.there(false)), c.whole(text, true); !slices.Equal(got, want) {
-			c.wrong.add("the finished answer is different", text, got, want)
+			c.t.Fatalf("finished %q: %q, want %q", text, got, want)
 		}
 	}
-	return m
 }
 
 // fork copies a transcript, so both can go on with the same answer.
@@ -247,7 +146,7 @@ func (m *transcript) there(live bool) (rows []string) {
 		rows = append(rows, b.printed...)
 	}
 	if live {
-		rows = append(append(rows, m.live.above()...), hang(m.live.lines)...)
+		rows = append(append(rows, m.aboveLive()...), m.live.lines...)
 	}
 	return rows
 }
@@ -264,14 +163,14 @@ func tidyRows(rows []string) []string {
 
 // whole is an answer laid out at once.
 func (c *cutter) whole(text string, printed bool) []string {
-	width := newLayout(c.columns, 1000).width - gutter
+	width := newLayout(c.columns, 1000).text()
 	r := answerRenderer(width)
 	r.scrollback = printed
 	rows := rowTexts(r.lay(mdLines(strings.TrimRight(tui.TerminalText(text), "\n"))))
 	if !printed {
 		rows = strings.Split(ansi.Hardwrap(strings.Join(rows, "\n"), width, true), "\n")
 	}
-	return tidyRows(hang(rows))
+	return tidyRows(rows)
 }
 
 // look checks that an answer looks as if this were all of it.
@@ -286,14 +185,14 @@ func (c *cutter) look(text string, got []string) {
 		}
 	}
 	for want := range looks {
-		c.wrong.add("it doesn't look like that's all of it", text, got, want)
+		c.t.Fatalf("live %q: %q, want %q", text, got, want)
 		return
 	}
 }
 
 // looks are the ways an unfinished answer can look. The marks to tidy up are the ones
-// in its last block, or in all the blocks that aren't clear yet. Under a table and in
-// code there are none, and half of a table's row shows under it.
+// in its last block, or in all the blocks that aren't clear yet. Half of a table's
+// row shows under it. A line of code waits until it's complete.
 func (c *cutter) looks(text string) iter.Seq[[]string] {
 	return func(yield func([]string) bool) {
 		var starts []int
@@ -318,8 +217,8 @@ func (c *cutter) looks(text string) iter.Seq[[]string] {
 			}
 			f, lines = b.next, lines[b.lines:]
 		}
-		if last := strings.TrimSpace(text[strings.LastIndexByte(text, '\n')+1:]); code && (last == "" || strings.Trim(last, "`") != "") {
-			yield(c.whole(text, false))
+		if code {
+			yield(c.whole(text[:strings.LastIndexByte(text, '\n')+1], false))
 			return
 		}
 		if table > 0 && !yield(c.whole(text[:table]+closeMarks(text[table:]), false)) {

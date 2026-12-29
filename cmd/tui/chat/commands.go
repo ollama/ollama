@@ -79,7 +79,8 @@ type Local struct {
 
 type Work struct {
 	Run         func(context.Context) (Result, error)
-	Opens       bool // It shows something to look at, and prints nothing.
+	Opens       bool   // It shows something to look at, and prints nothing.
+	Doing       string // what it does, in a word, while it runs
 	BeforeStart ReplyAction
 }
 
@@ -103,8 +104,16 @@ type DisplayChange struct {
 }
 
 func (d DisplayChange) apply(m *chatModel) tea.Cmd {
-	m.transcript.show.thinking, m.transcript.stale = !d.HideThinking, m.state.HideThinking != d.HideThinking
 	m.state.Preferences = d.Preferences
+	t := &m.transcript
+	if on := !d.HideThinking && !m.state.SuppressThinking; on != t.thinking {
+		t.thinking, t.stale, t.live.held = on, true, false
+	}
+	before := m.layout.text()
+	m.layout.widest = d.Width
+	if t.size = m.layout; m.layout.text() != before {
+		t.resized, t.stale, t.live.held = true, true, false
+	}
 	m.confirm(d.Notice)
 	return nil
 }
@@ -146,7 +155,7 @@ func (ReviewerSelected) apply(m *chatModel) tea.Cmd {
 	mode := policy.EffectiveMode(m.state.Reviewer != "")
 	text := "Approval mode: " + mode.String()
 	if mode == agent.ApprovalModeAuto {
-		text += " · reviewer " + m.state.Reviewer
+		text += "   reviewer " + m.state.Reviewer
 	}
 	m.transcript.commandText(text)
 	return nil
@@ -163,9 +172,9 @@ type CopyAnswer struct{}
 
 func (CopyAnswer) apply(m *chatModel) tea.Cmd {
 	if m.transcript.lastAnswer == "" {
-		return Notice("No response to copy").apply(m)
+		return Notice("No response to copy.").apply(m)
 	}
-	return copyCountedCmd(m.ctx, m.transcript.lastAnswer)
+	return copyCmd(m.ctx, m.transcript.lastAnswer)
 }
 
 type Exit struct{}
@@ -189,7 +198,7 @@ func (m *chatModel) dispatch(in Input, fromComposer bool) tea.Cmd {
 		return m.dispatch(in, true)
 	}
 	if name, _ := SplitCommand(in.Text); in.Command == nil && mistyped(name) {
-		m.notice = "No command " + name
+		m.notice = "No command " + name + "."
 		return nil
 	}
 	var d draft
@@ -274,7 +283,7 @@ func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cm
 	// Above an answer that fills the screen, nobody would see it.
 	if m.turn != nil && result.Text != "" && m.transcript.rows+strings.Count(result.Text, "\n")+1 >= m.layout.height {
 		output := tui.TerminalText(result.Text)
-		return m.openPage(tui.TerminalText(text), "Command output", func(width int) []string {
+		return m.openPage(tui.TerminalText(text), func(width int) []string {
 			return strings.Split(ansi.Wrap(output, width, ""), "\n")
 		})
 	}

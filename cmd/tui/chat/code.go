@@ -67,6 +67,9 @@ func colorCode(language, source string) (string, bool) {
 // colorLines colors whole lines of a file, so a comment or a string that spans
 // some of them keeps its color.
 func colorLines(path string, lines []string) []string {
+	if len(lines) == 0 { // Joined, that's the same as one empty line.
+		return nil
+	}
 	source := strings.Join(lines, "\n") + "\n"
 	key := [2]string{path, source}
 	if colored, ok := codeCache[key]; ok {
@@ -133,12 +136,6 @@ func (c *codeText) rows(from, to int) (rows []rowAt) {
 		rows = append(rows, rowAt{text: c.colored[i], end: i + 1})
 	}
 	return rows
-}
-
-// last colors the line that isn't whole yet.
-func (c *codeText) last(line string) string {
-	colored, _ := colorCode(c.language, strings.ReplaceAll(line, "\t", "    "))
-	return colored
 }
 
 // liveCode keeps the colors of code inside a part of an answer that is laid out
