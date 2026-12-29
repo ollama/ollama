@@ -14,11 +14,16 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/openai"
 )
+
+func testIntPtr(v int) *int {
+	return &v
+}
 
 // testPropsMap creates a ToolPropertiesMap from a map (convenience function for tests)
 func testPropsMap(m map[string]api.ToolProperty) *api.ToolPropertiesMap {
@@ -276,6 +281,65 @@ func TestChatWriter_StreamSingleChunkPathStillEmitsOneChunk(t *testing.T) {
 	}
 	if finishChunk.Choices[0].FinishReason == nil || *finishChunk.Choices[0].FinishReason != "stop" {
 		t.Fatalf("expected finish reason %q, got %v", "stop", finishChunk.Choices[0].FinishReason)
+	}
+}
+
+func TestOpenAIStreamMidStreamErrorEmitsErrorAndDone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	writers := []struct {
+		name       string
+		newWriter  func(gin.ResponseWriter) io.Writer
+		firstChunk string
+	}{
+		{
+			name: "chat",
+			newWriter: func(w gin.ResponseWriter) io.Writer {
+				return &ChatWriter{stream: true, id: "chatcmpl-test", BaseWriter: BaseWriter{ResponseWriter: w}}
+			},
+			firstChunk: `{"model":"test-model","message":{"content":"partial"}}`,
+		},
+		{
+			name: "completion",
+			newWriter: func(w gin.ResponseWriter) io.Writer {
+				return &CompleteWriter{stream: true, id: "cmpl-test", BaseWriter: BaseWriter{ResponseWriter: w}}
+			},
+			firstChunk: `{"model":"test-model","response":"partial"}`,
+		},
+	}
+	cases := []struct {
+		name    string
+		payload string
+		message string
+	}{
+		{"message", `{"error":"generation failed"}`, "generation failed"},
+		{"empty message", `{"error":""}`, ""},
+	}
+	for _, writer := range writers {
+		for _, tc := range cases {
+			t.Run(writer.name+"/"+tc.name, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				context, _ := gin.CreateTestContext(recorder)
+				w := writer.newWriter(context.Writer)
+				if _, err := w.Write([]byte(writer.firstChunk)); err != nil {
+					t.Fatalf("write chunk: %v", err)
+				}
+				if _, err := w.Write([]byte(tc.payload)); err != nil {
+					t.Fatalf("write error payload: %v", err)
+				}
+
+				frames := sseDataFrames(recorder.Body.String())
+				if len(frames) != 3 || frames[2] != "[DONE]" {
+					t.Fatalf("expected content, error and [DONE], got %q", frames)
+				}
+				var errResp openai.ErrorResponse
+				if err := json.Unmarshal([]byte(frames[1]), &errResp); err != nil {
+					t.Fatalf("unmarshal error frame: %v", err)
+				}
+				if errResp.Error.Type != "api_error" || errResp.Error.Message != tc.message {
+					t.Fatalf("expected api_error with message %q, got %+v", tc.message, errResp.Error)
+				}
+			})
+		}
 	}
 }
 
@@ -683,8 +747,11 @@ func TestChatWriter_StreamMetricsTrailerSkipsEmptyContentChunk(t *testing.T) {
 		Done:       true,
 		DoneReason: "stop",
 		Metrics: api.Metrics{
-			PromptEvalCount: 3,
-			EvalCount:       1,
+			PromptEvalCount:       3,
+			PromptEvalCachedCount: testIntPtr(1),
+			PromptEvalDuration:    30 * time.Millisecond,
+			EvalCount:             1,
+			EvalDuration:          20 * time.Millisecond,
 		},
 	}
 	data, err = json.Marshal(trailer)
@@ -709,6 +776,15 @@ func TestChatWriter_StreamMetricsTrailerSkipsEmptyContentChunk(t *testing.T) {
 	}
 	if !strings.Contains(frames[2], `"choices":[]`) {
 		t.Fatalf("expected usage frame with empty choices, got %s", frames[2])
+	}
+	if !strings.Contains(frames[2], `"prompt_tokens_details":{"cached_tokens":1}`) {
+		t.Fatalf("expected usage frame with cached prompt tokens, got %s", frames[2])
+	}
+	if !strings.Contains(frames[2], `"timings":{"prompt_n":3,"prompt_ms":30`) {
+		t.Fatalf("expected usage frame to carry timings, got %s", frames[2])
+	}
+	if strings.Contains(strings.Join(frames[:2], ""), `"timings"`) {
+		t.Fatalf("expected timings only in the usage frame, got %s", recorder.Body.String())
 	}
 	if frames[3] != "[DONE]" {
 		t.Fatalf("expected final frame [DONE], got %q", frames[3])
@@ -838,11 +914,8 @@ func TestChatMiddleware(t *testing.T) {
 						Content: "Hello",
 					},
 				},
-				Options: map[string]any{
-					"temperature": 1.0,
-					"top_p":       1.0,
-				},
-				Stream: &False,
+				Options: map[string]any{},
+				Stream:  &False,
 			},
 		},
 		{
@@ -881,6 +954,21 @@ func TestChatMiddleware(t *testing.T) {
 				},
 				Format: json.RawMessage(`"json"`),
 				Stream: &True,
+			},
+		},
+		{
+			name: "max completion tokens takes precedence",
+			body: `{
+				"model": "test-model",
+				"messages": [{"role": "user", "content": "Hello"}],
+				"max_tokens": 999,
+				"max_completion_tokens": 1
+			}`,
+			req: api.ChatRequest{
+				Model:    "test-model",
+				Messages: []api.Message{{Role: "user", Content: "Hello"}},
+				Options:  map[string]any{"num_predict": 1.0},
+				Stream:   &False,
 			},
 		},
 		{
@@ -961,11 +1049,8 @@ func TestChatMiddleware(t *testing.T) {
 						},
 					},
 				},
-				Options: map[string]any{
-					"temperature": 1.0,
-					"top_p":       1.0,
-				},
-				Stream: &False,
+				Options: map[string]any{},
+				Stream:  &False,
 			},
 		},
 		{
@@ -1000,11 +1085,8 @@ func TestChatMiddleware(t *testing.T) {
 						},
 					},
 				},
-				Options: map[string]any{
-					"temperature": 1.0,
-					"top_p":       1.0,
-				},
-				Stream: &False,
+				Options: map[string]any{},
+				Stream:  &False,
 			},
 		},
 		{
@@ -1040,11 +1122,8 @@ func TestChatMiddleware(t *testing.T) {
 						},
 					},
 				},
-				Options: map[string]any{
-					"temperature": 1.0,
-					"top_p":       1.0,
-				},
-				Stream: &False,
+				Options: map[string]any{},
+				Stream:  &False,
 			},
 		},
 		{
@@ -1079,11 +1158,8 @@ func TestChatMiddleware(t *testing.T) {
 						},
 					},
 				},
-				Options: map[string]any{
-					"temperature": 1.0,
-					"top_p":       1.0,
-				},
-				Stream: &False,
+				Options: map[string]any{},
+				Stream:  &False,
 			},
 		},
 		{
@@ -1119,11 +1195,8 @@ func TestChatMiddleware(t *testing.T) {
 						},
 					},
 				},
-				Options: map[string]any{
-					"temperature": 1.0,
-					"top_p":       1.0,
-				},
-				Stream: &False,
+				Options: map[string]any{},
+				Stream:  &False,
 			},
 		},
 		{
@@ -1165,11 +1238,8 @@ func TestChatMiddleware(t *testing.T) {
 						ToolCallID: "id_abc",
 					},
 				},
-				Options: map[string]any{
-					"temperature": 1.0,
-					"top_p":       1.0,
-				},
-				Stream: &False,
+				Options: map[string]any{},
+				Stream:  &False,
 			},
 		},
 		{
@@ -1210,11 +1280,8 @@ func TestChatMiddleware(t *testing.T) {
 						ToolName: "get_current_weather",
 					},
 				},
-				Options: map[string]any{
-					"temperature": 1.0,
-					"top_p":       1.0,
-				},
-				Stream: &False,
+				Options: map[string]any{},
+				Stream:  &False,
 			},
 		},
 		{
@@ -1278,11 +1345,8 @@ func TestChatMiddleware(t *testing.T) {
 						},
 					},
 				},
-				Options: map[string]any{
-					"temperature": 1.0,
-					"top_p":       1.0,
-				},
-				Stream: &True,
+				Options: map[string]any{},
+				Stream:  &True,
 			},
 		},
 		{
@@ -1338,6 +1402,68 @@ func TestChatMiddleware(t *testing.T) {
 	}
 }
 
+func TestChatMiddlewareToolCallArguments(t *testing.T) {
+	var captured api.ChatRequest
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/v1/chat/completions", ChatMiddleware(), captureRequestMiddleware(&captured), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	for _, tc := range []struct {
+		name          string
+		function      string
+		wantArguments string
+	}{
+		{name: "empty string", function: `{"name":"list_items","arguments":""}`, wantArguments: "{}"},
+		{name: "whitespace", function: `{"name":"list_items","arguments":" \t\n"}`, wantArguments: "{}"},
+		{name: "object", function: `{"name":"list_items","arguments":"{\"limit\":2}"}`, wantArguments: `{"limit":2}`},
+		{name: "missing arguments", function: `{"name":"list_items"}`},
+		{name: "null arguments", function: `{"name":"list_items","arguments":null}`},
+		{name: "null function", function: `null`},
+		{name: "missing function"},
+		{name: "malformed arguments", function: `{"name":"list_items","arguments":"{"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			captured = api.ChatRequest{}
+			toolCall := `"id":"call_1","type":"function"`
+			if tc.function != "" {
+				toolCall += `,"function":` + tc.function
+			}
+			body := `{"model":"test-model","messages":[
+				{"role":"user","content":"List my items"},
+				{"role":"assistant","content":null,"tool_calls":[{` + toolCall + `}]},
+				{"role":"tool","tool_call_id":"call_1","content":"[]"}
+			]}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			resp := httptest.NewRecorder()
+			router.ServeHTTP(resp, req)
+
+			if tc.wantArguments == "" {
+				if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), `"message":"invalid tool call arguments"`) {
+					t.Fatalf("expected invalid tool call arguments (400), got %d: %s", resp.Code, resp.Body.String())
+				}
+				return
+			}
+			if resp.Code != http.StatusOK {
+				t.Fatalf("expected status 200, got %d: %s", resp.Code, resp.Body.String())
+			}
+			if len(captured.Messages) != 3 || len(captured.Messages[1].ToolCalls) != 1 {
+				t.Fatalf("expected a replayed tool call, got %+v", captured.Messages)
+			}
+			call := captured.Messages[1].ToolCalls[0]
+			if call.ID != "call_1" || call.Function.Name != "list_items" || call.Function.Arguments.String() != tc.wantArguments {
+				t.Fatalf("unexpected tool call: %+v", call)
+			}
+			result := captured.Messages[2]
+			if result.ToolCallID != call.ID || result.ToolName != call.Function.Name {
+				t.Fatalf("tool result did not match its call: %+v", result)
+			}
+		})
+	}
+}
+
 func TestCompletionsMiddleware(t *testing.T) {
 	type testCase struct {
 		name string
@@ -1362,11 +1488,8 @@ func TestCompletionsMiddleware(t *testing.T) {
 				Model:  "test-model",
 				Prompt: "Hello",
 				Options: map[string]any{
-					"frequency_penalty": 0.0,
-					"presence_penalty":  0.0,
-					"temperature":       0.8,
-					"top_p":             1.0,
-					"stop":              []any{"\n", "stop"},
+					"temperature": 0.8,
+					"stop":        []any{"\n", "stop"},
 				},
 				Suffix: "suffix",
 				Stream: &False,
@@ -1386,11 +1509,8 @@ func TestCompletionsMiddleware(t *testing.T) {
 				Model:  "test-model",
 				Prompt: "Hello",
 				Options: map[string]any{
-					"frequency_penalty": 0.0,
-					"presence_penalty":  0.0,
-					"temperature":       0.8,
-					"top_p":             1.0,
-					"stop":              []any{"\n", "stop"},
+					"temperature": 0.8,
+					"stop":        []any{"\n", "stop"},
 				},
 				Suffix: "suffix",
 				Stream: &True,
@@ -1411,11 +1531,8 @@ func TestCompletionsMiddleware(t *testing.T) {
 				Model:  "test-model",
 				Prompt: "Hello",
 				Options: map[string]any{
-					"frequency_penalty": 0.0,
-					"presence_penalty":  0.0,
-					"temperature":       0.8,
-					"top_p":             1.0,
-					"stop":              []any{"\n", "stop"},
+					"temperature": 0.8,
+					"stop":        []any{"\n", "stop"},
 				},
 				Suffix: "suffix",
 				Stream: &True,
@@ -1473,6 +1590,69 @@ func TestCompletionsMiddleware(t *testing.T) {
 
 			capturedRequest = nil
 		})
+	}
+}
+
+func TestSamplerOptionsPassThrough(t *testing.T) {
+	endpoints := []struct {
+		name       string
+		middleware gin.HandlerFunc
+		base       string
+		penalties  bool
+	}{
+		{"chat", ChatMiddleware(), `"model":"m","messages":[{"role":"user","content":"hi"}]`, true},
+		{"completions", CompletionsMiddleware(), `"model":"m","prompt":"hi"`, true},
+		{"responses", ResponsesMiddleware(), `"model":"m","input":"hi"`, false},
+	}
+
+	cases := []struct {
+		name      string
+		body      string
+		penalties bool
+		want      map[string]any
+	}{
+		{name: "omitted", want: map[string]any{}},
+		{name: "explicit", body: `,"temperature":0.3,"top_p":0.7`, want: map[string]any{"temperature": 0.3, "top_p": 0.7}},
+		{name: "explicit zero", body: `,"temperature":0,"top_p":0`, want: map[string]any{"temperature": 0.0, "top_p": 0.0}},
+		{name: "explicit zero penalties", body: `,"frequency_penalty":0,"presence_penalty":0`, penalties: true, want: map[string]any{"frequency_penalty": 0.0, "presence_penalty": 0.0}},
+	}
+
+	for _, ep := range endpoints {
+		for _, tc := range cases {
+			if tc.penalties && !ep.penalties {
+				continue
+			}
+			t.Run(ep.name+"/"+tc.name, func(t *testing.T) {
+				var captured struct {
+					Options map[string]any `json:"options"`
+				}
+
+				gin.SetMode(gin.TestMode)
+				router := gin.New()
+				router.Use(ep.middleware, captureRequestMiddleware(&captured))
+				router.Handle(http.MethodPost, "/", func(c *gin.Context) {
+					c.Status(http.StatusOK)
+				})
+
+				req, _ := http.NewRequest(http.MethodPost, "/", strings.NewReader("{"+ep.base+tc.body+"}"))
+				req.Header.Set("Content-Type", "application/json")
+				resp := httptest.NewRecorder()
+				router.ServeHTTP(resp, req)
+				if resp.Code != http.StatusOK {
+					t.Fatalf("status %d: %s", resp.Code, resp.Body.String())
+				}
+
+				got := map[string]any{}
+				for _, key := range []string{"temperature", "top_p", "frequency_penalty", "presence_penalty"} {
+					if v, ok := captured.Options[key]; ok {
+						got[key] = v
+					}
+				}
+				if diff := cmp.Diff(tc.want, got, cmpopts.EquateApprox(0, 1e-6)); diff != "" {
+					t.Errorf("sampler options mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
 	}
 }
 
@@ -1599,7 +1779,7 @@ func TestListMiddleware(t *testing.T) {
 			},
 			resp: `{
 				"object": "list",
-				"data": null
+				"data": []
 			}`,
 		},
 	}
@@ -1792,6 +1972,65 @@ func TestResponsesMiddlewareZstd(t *testing.T) {
 			}
 			if len(capturedRequest.Messages) != 1 || capturedRequest.Messages[0].Content != tt.wantMessage {
 				t.Fatalf("expected single user message %q, got %+v", tt.wantMessage, capturedRequest.Messages)
+			}
+		})
+	}
+}
+
+func TestOpenAIResponseIDs(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, tt := range []struct {
+		path       string
+		middleware gin.HandlerFunc
+		input      string
+		output     string
+		prefixes   []string
+	}{
+		{"/v1/chat/completions", ChatMiddleware(), `{"model":"test","messages":[{"role":"user","content":"Hello"}]}`, `{"message":{"role":"assistant","content":"Hi"},"done":true}`, []string{"chatcmpl-"}},
+		{"/v1/completions", CompletionsMiddleware(), `{"model":"test","prompt":"Hello"}`, `{"response":"Hi","done":true}`, []string{"cmpl-"}},
+		{"/v1/responses", ResponsesMiddleware(), `{"model":"test","input":"Hello"}`, `{"message":{"role":"assistant","content":"Hi"},"done":true}`, []string{"resp_", "msg_"}},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			router := gin.New()
+			router.POST(tt.path, tt.middleware, func(c *gin.Context) {
+				c.Data(http.StatusOK, "application/json", []byte(tt.output))
+			})
+			seen := make(map[string]bool)
+			for range 2 {
+				req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.input))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+				}
+				var response struct {
+					ID     string `json:"id"`
+					Output []struct {
+						ID string `json:"id"`
+					} `json:"output"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+					t.Fatal(err)
+				}
+				ids := []string{response.ID}
+				for _, item := range response.Output {
+					ids = append(ids, item.ID)
+				}
+				if len(ids) != len(tt.prefixes) {
+					t.Fatalf("got IDs %v, want prefixes %v", ids, tt.prefixes)
+				}
+				for i, id := range ids {
+					suffix, ok := strings.CutPrefix(id, tt.prefixes[i])
+					if !ok || !strings.ContainsAny(suffix, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") {
+						t.Fatalf("ID %q, want %q followed by random text", id, tt.prefixes[i])
+					}
+					if seen[id] {
+						t.Fatalf("duplicate ID %q", id)
+					}
+					seen[id] = true
+				}
 			}
 		})
 	}

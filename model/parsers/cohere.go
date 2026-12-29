@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/logutil"
 )
 
 // CohereParser parses output from Cohere North / Command A 2026 models
@@ -52,6 +53,13 @@ func (p *CohereParser) HasToolSupport() bool {
 
 func (p *CohereParser) HasThinkingSupport() bool {
 	return true
+}
+
+func (p *CohereParser) ThinkingClose() []string {
+	if p.state == cohereCollectingThinking {
+		return []string{cohereEndThinking}
+	}
+	return nil
 }
 
 func (p *CohereParser) PreservedTokens() []string {
@@ -270,10 +278,8 @@ func parseCohereActions(payload string) []api.ToolCall {
 	for _, obj := range scanJSONObjects(payload) {
 		var c cohereToolCall
 		if err := json.Unmarshal([]byte(obj), &c); err != nil {
-			if len(obj) > 200 {
-				obj = obj[:200] + "…"
-			}
-			slog.Warn("cohere action parsing failed", "error", err, "action", obj)
+			slog.Warn("cohere action parsing failed", "error", err)
+			logutil.Trace("cohere action parsing failed", "action", obj)
 			continue
 		}
 		calls = append(calls, c.toolCall())

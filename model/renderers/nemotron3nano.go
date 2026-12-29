@@ -9,9 +9,22 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
+	"github.com/ollama/ollama/types/model"
 )
 
-type Nemotron3NanoRenderer struct{}
+type nemotronVariant int
+
+const (
+	nemotron3Nano nemotronVariant = iota
+	nemotron35
+	nemotronCascade3
+)
+
+type Nemotron3NanoRenderer struct {
+	variant     nemotronVariant
+	imageLabels bool
+}
 
 func (r *Nemotron3NanoRenderer) LeadingBOS() string {
 	return ""
@@ -22,6 +35,7 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 	imageOffset := 0
 
 	enableThinking := r.resolveThinking(messages, thinkValue)
+	mediumEffort := r.variant == nemotron35 && thinkValue != nil && thinkValue.IsString() && thinkValue.String() == "medium"
 
 	// Extract system message if present
 	var systemMessage string
@@ -41,7 +55,6 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 		}
 	}
 
-	sb.WriteString("\n\n\n")
 	sb.WriteString("<|im_start|>system\n")
 	if systemMessage != "" {
 		sb.WriteString(systemMessage)
@@ -53,13 +66,14 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 		}
 		sb.WriteString(r.renderTools(tools))
 	}
-	sb.WriteString("<|im_end|>\n\n")
+	sb.WriteString("<|im_end|>\n")
 
 	for i, message := range loopMessages {
 		switch message.Role {
 		case "assistant":
 			content := r.buildContent(message)
-			shouldTruncate := i < lastUserIdx
+			// Cascade 3 retains reasoning from earlier turns, including tool calls.
+			shouldTruncate := r.variant != nemotronCascade3 && i < lastUserIdx
 
 			if len(message.ToolCalls) > 0 {
 				sb.WriteString("<|im_start|>assistant\n")
@@ -75,7 +89,13 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 
 		case "user", "system":
 			sb.WriteString("<|im_start|>" + message.Role + "\n")
-			sb.WriteString(r.renderMessageContent(message, imageOffset))
+			content := r.renderMessageContent(message, imageOffset)
+			if r.variant == nemotron3Nano {
+				content = strings.TrimSpace(stripThinkToggles(content))
+			} else if message.Role == "user" && i == lastUserIdx && mediumEffort {
+				content += "\n\n{reasoning effort: efficient}"
+			}
+			sb.WriteString(content)
 			imageOffset += len(message.Images)
 			sb.WriteString("<|im_end|>\n")
 
@@ -86,8 +106,13 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 			content := r.renderMessageContent(message, imageOffset)
 			imageOffset += len(message.Images)
 
-			if !prevWasTool {
-				sb.WriteString("<|im_start|>user\n")
+			// Consecutive tool responses share one message.
+			if i > 0 && !prevWasTool {
+				if r.variant == nemotronCascade3 {
+					sb.WriteString("<|im_start|>tool\n")
+				} else {
+					sb.WriteString("<|im_start|>user\n")
+				}
 			}
 			sb.WriteString("<tool_response>\n")
 			sb.WriteString(content)
@@ -102,13 +127,12 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 		}
 	}
 
-	sb.WriteString("\n")
-
 	// Add generation prompt
-	if enableThinking {
-		sb.WriteString("<|im_start|>assistant\n<think>\n")
-	} else {
-		sb.WriteString("<|im_start|>assistant\n<think></think>")
+	sb.WriteString("<|im_start|>assistant\n<think>")
+	if !enableThinking {
+		sb.WriteString("</think>")
+	} else if r.variant != nemotronCascade3 {
+		sb.WriteByte('\n')
 	}
 
 	return sb.String(), nil
@@ -174,7 +198,14 @@ func (r *Nemotron3NanoRenderer) renderTools(tools []api.Tool) string {
 
 func (r *Nemotron3NanoRenderer) buildContent(message api.Message) string {
 	content := nemotron3NanoRenderContent(message.Content)
-	if message.Thinking != "" {
+	if r.variant == nemotronCascade3 {
+		if thinking := strings.TrimSpace(message.Thinking); thinking != "" {
+			return "<think>" + thinking + "</think>" + strings.TrimSpace(content)
+		}
+	} else if message.Thinking != "" {
+		if r.variant == nemotron35 {
+			return "<think>\n" + message.Thinking + "</think>" + content
+		}
 		return "<think>\n" + message.Thinking + "\n</think>\n" + content
 	}
 	if !strings.Contains(content, "<think>") && !strings.Contains(content, "</think>") {
@@ -221,7 +252,7 @@ func (r *Nemotron3NanoRenderer) formatToolCallContent(content string, truncate b
 func (r *Nemotron3NanoRenderer) writeToolCalls(sb *strings.Builder, toolCalls []api.ToolCall) {
 	for _, tc := range toolCalls {
 		sb.WriteString("<tool_call>\n<function=" + tc.Function.Name + ">\n")
-		for name, value := range tc.Function.Arguments.All() {
+		for name, value := range toolargs.RenderValues(&tc.Function.Arguments) {
 			sb.WriteString("<parameter=" + name + ">\n" + r.formatArgValue(value) + "\n</parameter>\n")
 		}
 		sb.WriteString("</function>\n</tool_call>\n")
@@ -229,12 +260,35 @@ func (r *Nemotron3NanoRenderer) writeToolCalls(sb *strings.Builder, toolCalls []
 }
 
 func (r *Nemotron3NanoRenderer) formatArgValue(value any) string {
-	switch v := value.(type) {
-	case map[string]any, []any:
-		return r.pythonJSON(v)
-	default:
-		return fmt.Sprintf("%v", v)
+	return r.templateValue(value)
+}
+
+// templateValue prints a value the way the template does: JSON for mappings
+// and non-string sequences, Python's str() otherwise, so scalars render True,
+// False and None. Container-ness comes from the marshaled form because callers
+// may pass schema types rather than plain maps and slices.
+func (r *Nemotron3NanoRenderer) templateValue(value any) string {
+	if value == nil {
+		return "None"
 	}
+
+	b, err := json.Marshal(value)
+	if err != nil {
+		return "None"
+	}
+	if len(b) > 0 && (b[0] == '{' || b[0] == '[') {
+		return r.pythonJSON(value)
+	}
+
+	switch string(b) {
+	case "null":
+		return "None"
+	case "true":
+		return "True"
+	case "false":
+		return "False"
+	}
+	return fmt.Sprintf("%v", value)
 }
 
 func (r *Nemotron3NanoRenderer) renderMessageContent(message api.Message, imageOffset int) string {
@@ -242,9 +296,40 @@ func (r *Nemotron3NanoRenderer) renderMessageContent(message api.Message, imageO
 	if len(message.Images) == 0 {
 		return content
 	}
+	if r.imageLabels {
+		return nemotronSuperImageContent(content, len(message.Images), imageOffset)
+	}
 
 	content, _ = renderContentWithImageTags(content, len(message.Images), imageOffset)
 	return content
+}
+
+// The Super template numbers multiple images within each message. Explicit
+// <image> placeholders suppress automatic labels and retain their positions.
+func nemotronSuperImageContent(content string, count, offset int) string {
+	if strings.Contains(content, "<image>") {
+		for i := range count {
+			content = strings.Replace(content, "<image>", fmt.Sprintf("[img-%d]", offset+i), 1)
+		}
+		return content
+	}
+	var prefix strings.Builder
+	for i := range count {
+		tag := fmt.Sprintf("[img-%d]", offset+i)
+		label := ""
+		if count > 1 {
+			label = fmt.Sprintf("<image %d>", i+1)
+		}
+		switch {
+		case strings.Contains(content, tag):
+			content = strings.Replace(content, tag, label+tag, 1)
+		case strings.Contains(content, "[img]"):
+			content = strings.Replace(content, "[img]", label+tag, 1)
+		default:
+			prefix.WriteString(label + tag)
+		}
+	}
+	return prefix.String() + content
 }
 
 func nemotron3NanoRenderContent(content any) string {
@@ -282,6 +367,10 @@ func nemotron3NanoRenderContent(content any) string {
 
 func (r *Nemotron3NanoRenderer) resolveThinking(messages []api.Message, thinkValue *api.ThinkValue) bool {
 	enableThinking := thinkValue == nil || thinkValue.Bool()
+	// Only Nano 3 interprets inline /think and /no_think toggles.
+	if r.variant != nemotron3Nano {
+		return enableThinking
+	}
 	for _, message := range messages {
 		if message.Role != "user" && message.Role != "system" {
 			continue
@@ -298,11 +387,20 @@ func (r *Nemotron3NanoRenderer) resolveThinking(messages []api.Message, thinkVal
 
 func (r *Nemotron3NanoRenderer) sanitizeSystemMessage(content string) string {
 	system := nemotron3NanoRenderContent(content)
-	system = strings.ReplaceAll(system, "</think>", "<_end_think>")
-	system = strings.ReplaceAll(system, "/think", "")
-	system = strings.ReplaceAll(system, "/no_think", "")
-	system = strings.ReplaceAll(system, "<_end_think>", "</think>")
-	return system
+	if r.variant != nemotron3Nano {
+		return system
+	}
+	return stripThinkToggles(system)
+}
+
+// stripThinkToggles removes the inline /think and /no_think markers the
+// template deletes once they have been read, while preserving a genuine
+// </think> tag that would otherwise be caught by the /think match.
+func stripThinkToggles(s string) string {
+	s = strings.ReplaceAll(s, "</think>", "<_end_think>")
+	s = strings.ReplaceAll(s, "/think", "")
+	s = strings.ReplaceAll(s, "/no_think", "")
+	return strings.ReplaceAll(s, "<_end_think>", "</think>")
 }
 
 func (r *Nemotron3NanoRenderer) formatPropertyType(propertyType api.PropertyType) string {
@@ -329,14 +427,27 @@ func (r *Nemotron3NanoRenderer) renderToolPropertyExtraKeys(sb *strings.Builder,
 	if len(prop.Required) > 0 {
 		sb.WriteString("\n<required>" + r.pythonJSON(prop.Required) + "</required>")
 	}
+	r.renderExtraKeys(sb, prop.Extra)
 }
 
 func (r *Nemotron3NanoRenderer) renderToolParameterExtraKeys(sb *strings.Builder, params api.ToolFunctionParameters) {
 	if params.Defs != nil {
-		sb.WriteString("\n<$defs>" + r.pythonJSON(params.Defs) + "</$defs>")
+		sb.WriteString("\n<$defs>" + r.templateValue(params.Defs) + "</$defs>")
 	}
 	if params.Items != nil {
-		sb.WriteString("\n<items>" + r.pythonJSON(params.Items) + "</items>")
+		sb.WriteString("\n<items>" + r.templateValue(params.Items) + "</items>")
+	}
+	r.renderExtraKeys(sb, params.Extra)
+}
+
+func (r *Nemotron3NanoRenderer) renderExtraKeys(sb *strings.Builder, extra map[string]any) {
+	keys := make([]string, 0, len(extra))
+	for key := range extra {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		sb.WriteString("\n<" + key + ">" + r.templateValue(extra[key]) + "</" + key + ">")
 	}
 }
 
@@ -346,6 +457,8 @@ func (r *Nemotron3NanoRenderer) pythonJSON(v any) string {
 		return "null"
 	case string:
 		return strconv.Quote(value)
+	case json.Number:
+		return value.String()
 	case bool:
 		if value {
 			return "true"
@@ -425,6 +538,14 @@ func (r *Nemotron3NanoRenderer) pythonJSON(v any) string {
 		if len(value.Required) > 0 {
 			parts = append(parts, `"required": `+r.pythonJSON(value.Required))
 		}
+		keys := make([]string, 0, len(value.Extra))
+		for key := range value.Extra {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			parts = append(parts, strconv.Quote(key)+": "+r.pythonJSON(value.Extra[key]))
+		}
 		return "{" + strings.Join(parts, ", ") + "}"
 	default:
 		b, err := json.Marshal(value)
@@ -437,4 +558,12 @@ func (r *Nemotron3NanoRenderer) pythonJSON(v any) string {
 		}
 		return r.pythonJSON(generic)
 	}
+}
+
+func (r *Nemotron3NanoRenderer) Thinking() *model.Thinking {
+	values := []any{false, true}
+	if r.variant == nemotron35 {
+		values = append(values, "medium")
+	}
+	return &model.Thinking{Values: values, Default: true}
 }

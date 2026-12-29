@@ -4,6 +4,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"strings"
 	"sync"
@@ -11,6 +12,10 @@ import (
 
 	"golang.org/x/sys/windows"
 )
+
+func shellLogHint(start, end int64) string {
+	return fmt.Sprintf("Get-Content FILE | Select-Object -Skip %d -First %d or Select-String -Path FILE -Pattern 'pattern'", start-1, end-start+1)
+}
 
 var bashJobHandles sync.Map
 
@@ -26,7 +31,7 @@ func shellCommandDescription() string {
 	return "The PowerShell command to execute."
 }
 
-func newBashCommand(ctx context.Context, command, cwdPath string) *exec.Cmd {
+func newBashCommand(ctx context.Context, command string) *exec.Cmd {
 	return exec.CommandContext(
 		ctx,
 		"powershell.exe",
@@ -36,13 +41,12 @@ func newBashCommand(ctx context.Context, command, cwdPath string) *exec.Cmd {
 		"-ExecutionPolicy",
 		"Bypass",
 		"-Command",
-		powerShellCommandScript(command, cwdPath),
+		powerShellCommandScript(command),
 	)
 }
 
-func powerShellCommandScript(command, cwdPath string) string {
-	cwdPath = powerShellSingleQuote(cwdPath)
-	return strings.Join([]string{
+func powerShellCommandScript(command string) string {
+	lines := []string{
 		"$__ollama_status = 0",
 		". {",
 		"try {",
@@ -59,16 +63,10 @@ func powerShellCommandScript(command, cwdPath string) string {
 		"} catch {",
 		"  Write-Error $_",
 		"  $__ollama_status = 1",
-		"} finally {",
-		"  try { [System.IO.File]::WriteAllText(" + cwdPath + ", (Get-Location).ProviderPath, [System.Text.Encoding]::UTF8) } catch {}",
-		"}",
-		"} | Out-String -Stream -Width 4096",
-		"exit $__ollama_status",
-	}, "\n")
-}
-
-func powerShellSingleQuote(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+	}
+	lines = append(lines, "}")
+	lines = append(lines, "} | Out-String -Stream -Width 4096", "exit $__ollama_status")
+	return strings.Join(lines, "\n")
 }
 
 func runBashCommand(cmd *exec.Cmd) error {
