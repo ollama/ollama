@@ -34,6 +34,10 @@ type Session struct {
 	WorkingDir       string
 	Compactor        Compactor
 	SupportsImages   bool
+	// Interject returns messages the user sent since the run started, given the
+	// conversation so far. It is called between model rounds, and before the run
+	// finishes, which carries on if there are any.
+	Interject func(messages []api.Message) []api.Message
 }
 
 type RunOptions struct {
@@ -317,7 +321,37 @@ func (r *run) modelRequest(ctx context.Context) (*api.ChatRequest, error) {
 	return &req, nil
 }
 
+// interject adds messages the user sent during the run, and reports whether there were any.
+func (r *run) interject(answered bool) bool {
+	if r.session.Interject == nil {
+		return false
+	}
+	added := r.session.Interject(r.messages)
+	if len(added) == 0 {
+		return false
+	}
+	r.turnStart = len(r.messages)
+	for _, msg := range added {
+		r.messages = append(r.messages, sanitizeMessageForRun(msg))
+	}
+	// Work still under way is for the earlier messages too.
+	if answered {
+		r.opts.NewMessages = added
+	} else {
+		r.opts.NewMessages = append(slices.Clip(r.opts.NewMessages), added...)
+	}
+	// What's verified next is the work these ask for.
+	r.toolRounds, r.verifyAt = 0, 0
+	if answered {
+		r.executedTools = 0
+	}
+	return true
+}
+
 func (r *run) runModelStep(ctx context.Context) error {
+	if r.toolRounds > 0 {
+		r.interject(false)
+	}
 	opts := r.opts
 	meta := newEventMetadata(r.runID, opts)
 	req, err := r.modelRequest(ctx)
@@ -468,6 +502,11 @@ func (r *run) runCompactionStep(ctx context.Context) error {
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if r.interject(true) {
+			r.assistant = api.Message{}
+			r.phase = runPhaseModel
+			return nil
 		}
 		if r.shouldVerify() {
 			r.verifyAt = len(r.messages)

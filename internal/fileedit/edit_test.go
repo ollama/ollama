@@ -25,3 +25,20 @@ func TestPlanAppliesTheSameEditsWithinLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanKeepsLineEndings(t *testing.T) {
+	for _, tt := range []struct{ name, content, oldText, newText, want string }{
+		{"windows", "one\r\ntwo\r\nthree\r\n", "one\ntwo", "1\n2\n2b", "1\r\n2\r\n2b\r\nthree\r\n"},
+		{"windows, as the file has them", "one\r\ntwo\r\n", "one\r\ntwo", "1\r\n2", "1\r\n2\r\n"},
+		{"unix", "one\ntwo\n", "one\ntwo", "1\n2", "1\n2\n"},
+		{"both", "one\r\ntwo\nthree\r\n", "two\n", "2\n", "one\r\n2\nthree\r\n"},
+	} {
+		plan, err := Parse(map[string]any{"old_text": tt.oldText, "new_text": tt.newText})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _, err := plan.Apply("notes", tt.content, 1000); err != nil || got != tt.want {
+			t.Errorf("%s: got %q, %v, want %q", tt.name, got, err, tt.want)
+		}
+	}
+}

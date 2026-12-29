@@ -120,9 +120,12 @@ func sensitivePath(path string) bool {
 	return matchesPath(path, sensitivePathNames, sensitiveDirNames)
 }
 
+// worktreeDir is where Claude Code and the Ollama app keep whole checkouts, not
+// settings.
+var worktreeDir = regexp.MustCompile(`/\.(?:claude|ollama)/worktrees/([^/]+/)`)
+
 func protectedEdit(path string) bool {
-	// Claude Code keeps whole checkouts here, not settings.
-	path = strings.ReplaceAll(filepath.ToSlash(path), "/.claude/worktrees/", "/")
+	path = worktreeDir.ReplaceAllString(filepath.ToSlash(path), "/$1")
 	return matchesPath(path, protectedEditNames, protectedEditDirs)
 }
 
