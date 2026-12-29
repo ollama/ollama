@@ -287,7 +287,7 @@ func (cs *chats) ask(v *view, m message, p Prefs, before []api.Message, whited b
 	}
 	c.Archived = false
 	// Keep the model even if the app quits before its first reply.
-	b := cs.add(v, Block{Kind: "user", Text: m.text, Files: m.files, Model: p.Model, told: p.Agent})
+	b := cs.add(v, Block{Kind: "user", Text: m.text, Files: m.files, Model: p.Model, effort: p.Effort, told: p.Agent})
 	v.said = append(v.said, &said{block: b.ID, before: before, known: true, whited: whited})
 	c.Status, c.Answer, c.Updated = "working", "", time.Now()
 	cs.changed(v)
@@ -1056,16 +1056,13 @@ func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, a
 		ApprovalPrompter: reviewed{reviewer: agent.AutoReviewer{Client: cs.client, Model: reviewer}, cs: cs, v: k.v, t: k.t},
 	}
 	opts := agent.RunOptions{ChatID: c.ID, Model: name, SystemPrompt: show.System}
-	// The effort saved may be one for another model, which this one can't do.
-	if slices.Contains(offered(show).Levels, c.Effort) {
-		opts.Think = think(c.Effort)
-	}
 	usesTools := agent.SupportsTasks(show.Capabilities)
 	cs.mu.Lock()
 	k.t.ready = true
 	p := k.t.p
 	web := p.WebSearch && online && !k.v.noWeb
 	cs.mu.Unlock()
+	opts.Think = think(offered(show).choice(c.Effort, p.thinkEnabled))
 	if !usesTools || (!p.Agent && !web) {
 		s.DisableTools = true
 		return s, opts, nil

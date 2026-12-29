@@ -63,6 +63,8 @@ type Block struct {
 	// told says the model was told where a user block's files are, and missed
 	// that it hasn't got the message, and won't if its reply stops or fails first.
 	told, missed bool
+	// effort is the thinking choice sent with a user message.
+	effort string
 	// kept is how many of the person's latest messages the model still sees
 	// in full after a notice that the ones before were summarized, or noneKept.
 	kept *int
