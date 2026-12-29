@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -245,7 +246,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		} else {
 			t.refreshModels(installed)
 		}
-		state.InitialAllocation = t.allocationRefresh()
+		state.InitialAllocation = t.loadModel()
 		return chatui.Run(ctx, state, t.conversation.prompt, t.execute)
 	}
 	t.selectModel(ctx, opts.Model, info, true)
@@ -469,6 +470,21 @@ func (t *taskSession) trustFolder(ctx context.Context, human chatui.TrustPrompte
 	}
 	t.trusted, t.homePending = true, false
 	return true, nil
+}
+
+// loadModel loads the model while the person types. A message that comes first waits for it,
+// so the load doesn't stop then.
+func (t *taskSession) loadModel() chatui.SessionRefresh {
+	refresh := t.allocationRefresh()
+	if refresh == nil {
+		return nil
+	}
+	session, client := t.sessionCtx, t.client
+	load := &api.GenerateRequest{Model: t.opts.Model, Options: maps.Clone(t.opts.Options)}
+	return func(ctx context.Context) func() chatui.SessionState {
+		_ = client.Generate(session, load, func(api.GenerateResponse) error { return nil }) // The first message shows what's wrong.
+		return refresh(ctx)
+	}
 }
 
 func (t *taskSession) allocationRefresh() chatui.SessionRefresh {
