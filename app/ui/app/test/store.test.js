@@ -228,6 +228,45 @@ test("removing one model leaves its other names installed", async (t) => {
   assert.deepEqual(deleted, ["development"]);
 });
 
+test("Enter waits for the current search and ignores superseded results", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const id of ["yellow", "green"])
+    ollama.event({ type: "chat.changed", chat: chat(id) });
+  const pending = {};
+  go["chat.search"] = ({ text }) =>
+    new Promise((resolve) => (pending[text] = resolve));
+  const begin = async (query) => {
+    page.search(query);
+    t.mock.timers.tick(120);
+    await new Promise(setImmediate);
+  };
+  await begin("banana");
+  pending.banana([{ id: "yellow", text: "banana yellow" }]);
+  await new Promise(setImmediate);
+  assert.equal(page.listed()[0].id, "yellow");
+
+  page.search("banana green");
+  assert.deepEqual(page.listed(), []);
+  const enter = page.firstMatch();
+  t.mock.timers.tick(120);
+  await new Promise(setImmediate);
+  pending["banana green"]([{ id: "green", text: "banana green" }]);
+  assert.equal((await enter).id, "green");
+
+  await begin("earlier");
+  const stale = page.firstMatch();
+  await begin("later");
+  pending.later([]);
+  pending.earlier([{ id: "yellow", text: "earlier" }]);
+  assert.equal(await stale, undefined);
+  assert.deepEqual(page.listed(), []);
+  await begin("dismissed");
+  const dismissed = page.firstMatch();
+  page.search(null);
+  pending.dismissed([{ id: "yellow", text: "dismissed" }]);
+  assert.equal(await dismissed, undefined);
+});
+
 test("files still being read when another chat opens go to the first", async () => {
   let read;
   const added = page.addFiles(new Promise((r) => (read = r)));

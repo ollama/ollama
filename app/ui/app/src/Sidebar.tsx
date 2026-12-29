@@ -14,6 +14,7 @@ import { Layer, Panel, Row as Item, Rule } from "./Menu";
 import { ease, useStretch } from "./motion";
 import { openFind } from "./Find";
 import {
+  firstMatch,
   focusComposer,
   get,
   lastAccount,
@@ -193,7 +194,7 @@ export function Sidebar() {
             archived.map((chat) => (
               <Row key={chat.id} chat={chat} selected={chat.id === selected} />
             ))}
-          {search && found.length === 0 && !archived.length && (
+          {search && said && found.length === 0 && !archived.length && (
             <div className="px-2.5 py-1.5 text-[13px] leading-[18px] text-muted">
               Nothing found
             </div>
@@ -355,13 +356,16 @@ function Search({ query }: { query: string | null }) {
             onChange={(e) => setSearch(e.target.value)}
             onFocus={() => !on && setSearch("")}
             onBlur={() => !query?.trim() && on && setSearch(null)}
-            onKeyDown={(e) => {
+            onKeyDown={async (e) => {
               if (e.key === "Escape") {
                 setSearch(null);
                 focusComposer();
               }
-              const [first] = listed();
-              if (e.key === "Enter" && first) pick(first);
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                const first = await firstMatch();
+                if (first) pick(first);
+              }
             }}
             placeholder="Search"
             aria-label="Search chats"

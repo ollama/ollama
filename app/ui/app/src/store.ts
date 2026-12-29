@@ -52,8 +52,8 @@ export type State = {
   environment: boolean;
   // search is what its list is searched for, or null while it isn't.
   search: string | null;
-  // said is where it was said, in the chats found by more than their names.
-  said: Record<string, string>;
+  // said is where the text was found, or null while messages are searched.
+  said: Record<string, string> | null;
   // autoHere is the model on this computer that Auto was last found to work
   // with.
   autoHere: string;
@@ -1225,22 +1225,38 @@ export function changeLast() {
 
 // search searches the sidebar's list, opening it, or with null, stops. Chats
 // are found by name at once, and by what was said in them a moment later.
-let searches = 0;
+let searching: Promise<void> | undefined;
 export function search(query: string | null) {
   if (query !== null && !state.sidebar) toggleSidebar();
-  const n = ++searches;
   const text = query?.trim() ?? "";
-  set({ search: query, ...(text.length < 2 && { said: {} }) });
-  if (text.length < 2) return;
-  setTimeout(() => {
-    if (n !== searches) return;
-    call<Found[]>("chat.search", { text })
-      .then((found) => {
-        if (n !== searches) return;
+  if (text.length < 2) {
+    searching = undefined;
+    set({ search: query, said: {} });
+    return;
+  }
+  const current = () => searching === pending && state.search === query;
+  const pending = new Promise<void>((resolve) => setTimeout(resolve, 120)).then(
+    async () => {
+      if (!current()) return;
+      const found = await call<Found[]>("chat.search", { text }).catch(
+        () => [],
+      );
+      if (current())
         set({ said: Object.fromEntries(found.map((f) => [f.id, f.text])) });
-      })
-      .catch(() => {});
-  }, 120);
+    },
+  );
+  searching = pending;
+  set({ search: query, said: null });
+}
+
+// Return belongs to the query on screen when it was pressed. Typing more,
+// closing search or opening another chat cancels it.
+export async function firstMatch() {
+  const pending = searching;
+  const n = opens;
+  await pending;
+  if (pending === searching && n === opens && state.search !== null)
+    return listed()[0];
 }
 
 const named = (c: Summary, q: string) => c.title.toLowerCase().includes(q);
@@ -1249,7 +1265,7 @@ const named = (c: Summary, q: string) => c.title.toLowerCase().includes(q);
 // doesn't.
 export function saidIn(c: Summary, s: State = state): string {
   const q = s.search?.trim().toLowerCase();
-  return q && !named(c, q) ? (s.said[c.id] ?? "") : "";
+  return q && !named(c, q) ? (s.said?.[c.id] ?? "") : "";
 }
 
 // listed are the chats in the list's order: the pinned ones, then the rest,
@@ -1266,6 +1282,6 @@ export function listed({
     (q && !named(c, q) ? 2 : 0) +
     (c.pinned && !q ? 0 : 1);
   return chats
-    .filter((c) => (q ? named(c, q) || c.id in said : !c.archived))
+    .filter((c) => (q ? named(c, q) || (said && c.id in said) : !c.archived))
     .sort((a, b) => place(a) - place(b));
 }
