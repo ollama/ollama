@@ -805,7 +805,7 @@ func decodePythonString(s string) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("invalid escape: \\x%s", hex)
 			}
-			out.WriteByte(byte(val))
+			out.WriteRune(rune(val))
 			i += 2
 		case 'u':
 			// Unicode escape: \uXXXX (4 hex digits)
@@ -846,11 +846,11 @@ func decodePythonString(s string) (string, error) {
 				i = j
 			}
 			octStr := s[start : i+1]
-			val, err := strconv.ParseUint(octStr, 8, 8)
+			val, err := strconv.ParseUint(octStr, 8, 16)
 			if err != nil {
 				return "", fmt.Errorf("invalid escape: \\%s", octStr)
 			}
-			out.WriteByte(byte(val))
+			out.WriteRune(rune(val))
 		default:
 			// Unknown escape sequence; keep backslash and character as-is.
 			out.WriteByte('\\')

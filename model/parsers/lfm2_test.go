@@ -964,6 +964,48 @@ func TestLFM2Parser_parseToolCallsContent(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:    "escape_sequence_hex_utf8",
+			content: `say(text="caf\xe9")`,
+			expected: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "say",
+						Arguments: testArgs(map[string]any{
+							"text": "café",
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:    "escape_sequence_octal_utf8",
+			content: `say(text="\351")`,
+			expected: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "say",
+						Arguments: testArgs(map[string]any{
+							"text": "é",
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:    "escape_sequence_octal_wide",
+			content: `say(text="\400")`,
+			expected: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "say",
+						Arguments: testArgs(map[string]any{
+							"text": "\u0100",
+						}),
+					},
+				},
+			},
+		},
 		// Tests based on Liquid AI documentation examples
 		{
 			name:    "docs_example_candidate_status",
