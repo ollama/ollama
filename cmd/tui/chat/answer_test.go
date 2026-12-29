@@ -438,6 +438,7 @@ func TestCodeWithCodeInIt(t *testing.T) {
 		{true, start, end, "    # Setup\n\n    ```sh\n    npm install\n    ```\n\n    Then **start** it.\n\nDone."},
 		{false, start, end, "````md\n# Setup\n\n```sh\nnpm install\n    ```\n\n    Then **start** it.\n\nDone."},
 		{true, "- a\n  ````\n  ```\n  ls\n", "  ```\n  ````\n- b", "• a\n\n      ```\n      ls\n      ```\n\n• b"},
+		{true, "```md\n```sh\nls\n", "```\n\nb", "    ```sh\n    ls\n\nb"},
 	} {
 		m := answering(t, 60, 40, tc.first)
 		stream(m, tc.start, 3, func(string) {})
