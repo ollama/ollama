@@ -817,6 +817,13 @@ func (db *database) getChat(id string) (*Chat, error) {
 	return &chat, nil
 }
 
+func (db *database) updateChatMetadata(chat Chat) error {
+	_, err := db.conn.Exec(`
+		UPDATE chats SET title = ?, folder = ?, approval_mode = ?, pinned = ?, archived = ?
+		WHERE id = ?`, chat.Title, chat.Folder, cmp.Or(chat.ApprovalMode, "ask"), chat.Pinned, chat.Archived, chat.ID)
+	return err
+}
+
 // saveChat keeps a chat. from is its first message that may have changed since it
 // was last kept, and those before it stay as they are.
 func (db *database) saveChat(chat Chat, from int) error {

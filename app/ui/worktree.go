@@ -254,7 +254,7 @@ func (cs *chats) branchOff(ctx context.Context, v *view, t *turn, c chat) (chat,
 		v.worktree, v.from = false, c.Folder
 		v.info.Folder, c.Folder = folder, folder
 		cs.look(v)
-		cs.dirty(v)
+		cs.save(v, false)
 	}
 	if v.turn == t {
 		cs.changed(v)

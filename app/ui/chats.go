@@ -199,9 +199,8 @@ type chat struct {
 // snapshot and the seq it's current to always agree.
 type chats struct {
 	events *Events
-	// saved is told when a chat's transcript changes, so it's kept, and
-	// ended when a turn in it ends well.
-	saved func(id string)
+	// saved is told when a chat changes, and whether its messages changed too.
+	saved func(id string, messages bool)
 	ended func(id string)
 	// tell tells the person something while they're elsewhere.
 	tell func(Notice)
@@ -267,7 +266,7 @@ type view struct {
 	conversation
 }
 
-func newChats(events *Events, saved func(string), client *api.Client, web func() bool) *chats {
+func newChats(events *Events, saved func(string, bool), client *api.Client, web func() bool) *chats {
 	return &chats{events: events, saved: saved, client: client, web: web, views: make(map[string]*view), deleted: make(map[string]*view)}
 }
 
@@ -372,14 +371,16 @@ func (cs *chats) snapshot(id string) (Snapshot, bool) {
 	return Snapshot{Transcript: v.transcript(), Seq: cs.events.Seq()}, true
 }
 
-// kept returns what history keeps of a chat: its title, when it began, and its
-// blocks. Chats with nothing said yet aren't kept.
-func (cs *chats) kept(id string) (chat, []Block, bool) {
+// kept copies blocks only when saving messages. Empty chats aren't kept.
+func (cs *chats) kept(id string, messages bool) (chat, []Block, bool) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	v := cs.views[id]
 	if v == nil || v.incognito || !slices.ContainsFunc(v.blocks, func(b Block) bool { return b.Kind == "user" }) {
 		return chat{}, nil, false
+	}
+	if !messages {
+		return v.info, nil, true
 	}
 	return v.info, slices.Clone(v.blocks), true
 }
@@ -438,7 +439,7 @@ func (cs *chats) rename(id, title, upTo string) {
 	v.titled, v.naming = true, false
 	v.info.Title = cut(firstLine(title), 60)
 	cs.changed(v)
-	cs.dirty(v)
+	cs.save(v, false)
 }
 
 // mark pins or archives a chat, or undoes that. One that's archived isn't
@@ -455,7 +456,7 @@ func (cs *chats) mark(id string, pinned, archived bool) error {
 	}
 	v.info.Pinned, v.info.Archived = pinned && !archived, archived
 	cs.changed(v)
-	cs.dirty(v)
+	cs.save(v, false)
 	return nil
 }
 
@@ -509,7 +510,7 @@ func (cs *chats) stir() {
 
 // replaced tells the page a chat's blocks aren't the ones it had.
 func (cs *chats) replaced(v *view) {
-	cs.events.Emit("chat.replaced", map[string]any{"id": v.info.ID, "blocks": append([]Block{}, v.blocks...)})
+	cs.events.Emit("chat.replaced", map[string]any{"id": v.info.ID, "blocks": v.pageBlocks()})
 }
 
 // add appends a block and tells the page.
@@ -527,14 +528,18 @@ func (cs *chats) add(v *view, b Block) *Block {
 
 // emit tells the page a block's new state.
 func (cs *chats) emit(v *view, b *Block) {
-	cs.events.Emit("chat.block", map[string]any{"id": v.info.ID, "block": b})
+	cs.events.Emit("chat.block", map[string]any{"id": v.info.ID, "block": b.forPage()})
 	cs.dirty(v)
 }
 
 // dirty says a chat's transcript changed, so history keeps it.
 func (cs *chats) dirty(v *view) {
+	cs.save(v, true)
+}
+
+func (cs *chats) save(v *view, messages bool) {
 	if !v.incognito && cs.saved != nil {
-		cs.saved(v.info.ID)
+		cs.saved(v.info.ID, messages)
 	}
 }
 
@@ -611,7 +616,23 @@ func (v *view) summary() Summary {
 }
 
 func (v *view) transcript() Transcript {
-	return Transcript{Chat: v.summary(), Blocks: append([]Block{}, v.blocks...), Queued: v.queuedUp()}
+	return Transcript{Chat: v.summary(), Blocks: v.pageBlocks(), Queued: v.queuedUp()}
+}
+
+// Limit tool results only in the page's copy. History needs the full output.
+func (b Block) forPage() Block {
+	if b.Kind == "tool" {
+		b.Output = clip(b.Output)
+	}
+	return b
+}
+
+func (v *view) pageBlocks() []Block {
+	blocks := make([]Block, len(v.blocks))
+	for i := range v.blocks {
+		blocks[i] = v.blocks[i].forPage()
+	}
+	return blocks
 }
 
 // title is how a chat is named: its title, or its first message.
