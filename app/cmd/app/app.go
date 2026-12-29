@@ -29,7 +29,10 @@ import (
 	"github.com/ollama/ollama/app/version"
 )
 
-var appStore *store.Store
+var (
+	appStore   *store.Store
+	appUpdater *updater.Updater
+)
 
 const licensesFile = "LICENSES.txt"
 
@@ -211,7 +214,7 @@ func main() {
 		done <- osrv.Run(octx)
 	}()
 
-	upd := &updater.Updater{Store: st}
+	appUpdater = &updater.Updater{Store: st}
 
 	var login ui.LoginItem
 	if !devMode {
@@ -236,13 +239,13 @@ func main() {
 		},
 		AutoUpdate: func(on bool) {
 			if !on {
-				upd.CancelOngoingDownload()
+				appUpdater.CancelOngoingDownload()
 				return
 			}
-			if updater.IsUpdatePending() || updater.UpdateDownloaded {
+			if updater.IsUpdatePending() {
 				UpdateAvailable("")
 			} else {
-				upd.TriggerImmediateCheck()
+				appUpdater.TriggerImmediateCheck()
 			}
 		},
 		Update: func() error {
@@ -260,7 +263,7 @@ func main() {
 	}
 	go page.Events.Pump(sendToPage)
 
-	upd.StartBackgroundUpdaterChecker(ctx, UpdateAvailable)
+	appUpdater.StartBackgroundUpdaterChecker(ctx, UpdateAvailable)
 
 	// Check for pending updates on startup (show tray notification if update is ready)
 	if updater.IsUpdatePending() {

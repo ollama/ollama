@@ -29,12 +29,10 @@ func TestLiveAppUpdate(t *testing.T) {
 	defer cancel()
 
 	oldUpdateStageDir := UpdateStageDir
-	oldUpdateDownloaded := UpdateDownloaded
 	oldVerifyDownload := VerifyDownload
 	oldVersion := version.Version
 	defer func() {
 		UpdateStageDir = oldUpdateStageDir
-		UpdateDownloaded = oldUpdateDownloaded
 		VerifyDownload = oldVerifyDownload
 		version.Version = oldVersion
 	}()
@@ -53,11 +51,10 @@ func TestLiveAppUpdate(t *testing.T) {
 	}
 
 	UpdateStageDir = filepath.Join(t.TempDir(), "updates")
-	UpdateDownloaded = false
 	verifyCalled := false
-	VerifyDownload = func() error {
+	VerifyDownload = func(path string) error {
 		verifyCalled = true
-		return verifyDownload()
+		return verifyDownload(path)
 	}
 
 	updater := &Updater{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}}
@@ -76,7 +73,7 @@ func TestLiveAppUpdate(t *testing.T) {
 		t.Fatalf("download production update: %v", err)
 	}
 
-	staged := getStagedUpdate()
+	staged := mustPending(t).path()
 	if staged == "" {
 		t.Fatal("production update was not staged")
 	}
