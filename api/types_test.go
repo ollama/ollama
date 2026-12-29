@@ -1358,3 +1358,40 @@ func FuzzToolCallFunctionArgumentsReplay(f *testing.F) {
 		assert.Equal(t, string(wire), replay.String())
 	})
 }
+
+func TestOptionsFromMapOutOfRange(t *testing.T) {
+	for name, m := range map[string]map[string]any{
+		"num_ctx overflow":      {"num_ctx": 1e30},
+		"seed overflow":         {"seed": 9223372036854775808.0},
+		"seed NaN":              {"seed": math.NaN()},
+		"main_gpu Inf":          {"main_gpu": math.Inf(1)},
+		"temperature overflow":  {"temperature": 1e300},
+		"temperature NaN":       {"temperature": math.NaN()},
+		"top_p Inf":             {"top_p": math.Inf(1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var opts Options
+			err := opts.FromMap(m)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "is out of range")
+		})
+	}
+
+	var opts Options
+	require.NoError(t, opts.FromMap(map[string]any{"num_ctx": int64(4096), "temperature": 0.7}))
+	require.Equal(t, 4096, opts.NumCtx)
+}
+
+func TestFormatParamsRejectsNonFiniteFloats(t *testing.T) {
+	for _, v := range []string{"NaN", "+Inf", "-Inf", "Inf"} {
+		_, err := FormatParams(map[string][]string{"temperature": {v}})
+		require.Error(t, err, v)
+	}
+
+	out, err := FormatParams(map[string][]string{"temperature": {"0.7"}})
+	require.NoError(t, err)
+	require.Equal(t, float32(0.7), out["temperature"])
+}
+
+
+
