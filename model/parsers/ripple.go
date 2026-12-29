@@ -30,6 +30,7 @@ type RippleParser struct {
 	state      rippleState
 	buffer     string
 	callIndex  int
+	toolBuffer strings.Builder
 	toolScan   int
 	toolString bool
 	toolEscape bool
@@ -55,7 +56,17 @@ func (p *RippleParser) PreservedTokens() []string {
 }
 
 func (p *RippleParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
-	p.buffer += s
+	if p.state == rippleTool && p.buffer != "" && s != "" {
+		// toolEnd already scans incrementally. Keep the unfinished JSON
+		// between chunks without copying the entire prefix on every Add.
+		if p.toolBuffer.Len() == 0 {
+			p.toolBuffer.WriteString(p.buffer)
+		}
+		p.toolBuffer.WriteString(s)
+		p.buffer = p.toolBuffer.String()
+	} else {
+		p.buffer += s
+	}
 parse:
 	for p.buffer != "" {
 		switch p.state {
@@ -112,6 +123,7 @@ parse:
 			if i := p.toolEnd(); i >= 0 {
 				call, parseErr := parseRippleTool(p.buffer[:i])
 				p.buffer = p.buffer[i+len(rippleToolClose):]
+				p.toolBuffer.Reset()
 				p.state = rippleContent
 				if parseErr != nil {
 					return content, thinking, calls, parseErr
@@ -127,6 +139,7 @@ parse:
 		}
 	}
 	if done && p.state == rippleTool {
+		p.toolBuffer.Reset()
 		p.buffer = ""
 		p.state = rippleContent
 		return content, thinking, calls, fmt.Errorf("ripple: unterminated tool call")

@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -223,6 +224,33 @@ func TestRippleParserCapabilities(t *testing.T) {
 		}
 		if got := p.ThinkingClose(); len(got) != 0 {
 			t.Fatalf("generation prompt does not open reasoning: %v", got)
+		}
+	}
+}
+
+func BenchmarkRippleToolStream(b *testing.B) {
+	for _, size := range []int{4096, 16384, 65536} {
+		input := `<tool_call>{"name":"write","arguments":{"text":"` + strings.Repeat("a", size) + `"}}</tool_call>`
+		for _, chunk := range []int{16, len(input)} {
+			b.Run(fmt.Sprintf("args=%d/chunk=%d", size, chunk), func(b *testing.B) {
+				b.ReportAllocs()
+				b.SetBytes(int64(len(input)))
+				for b.Loop() {
+					var p RippleParser
+					count := 0
+					for start := 0; start < len(input); start += chunk {
+						end := min(start+chunk, len(input))
+						_, _, calls, err := p.Add(input[start:end], end == len(input))
+						if err != nil {
+							b.Fatal(err)
+						}
+						count += len(calls)
+					}
+					if count != 1 {
+						b.Fatalf("got %d calls, want 1", count)
+					}
+				}
+			})
 		}
 	}
 }
