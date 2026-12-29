@@ -1571,6 +1571,7 @@ func (s *llamaServerRunner) lastErrMsg() string {
 
 // llamaServerCompletionRequest is the request format for llama-server's POST /completion endpoint.
 type llamaServerCompletionRequest struct {
+	*reasoningBudget
 	Prompt          any             `json:"prompt"`
 	Stream          bool            `json:"stream"`
 	CachePrompt     bool            `json:"cache_prompt"`
@@ -1592,6 +1593,38 @@ type llamaServerCompletionRequest struct {
 	NProbs          int             `json:"n_probs,omitempty"`
 	PreservedTokens []string        `json:"preserved_tokens,omitempty"`
 	TimingsPerToken bool            `json:"timings_per_token,omitempty"`
+}
+
+// llama-server builds the forced token sequence when it reads the message
+// field, even when there is no message to prepend to the closing tag.
+type reasoningBudget struct {
+	Tokens    int32    `json:"reasoning_budget_tokens"`
+	Start     string   `json:"reasoning_budget_start_tag"`
+	End       []string `json:"reasoning_budget_end_tags"`
+	Message   string   `json:"reasoning_budget_message"`
+	Prefilled bool     `json:"reasoning_budget_prefilled,omitempty"`
+}
+
+func completionThinkingBudget(req CompletionRequest) *reasoningBudget {
+	if req.ThinkingBudget == nil || len(req.ThinkingClose) != 1 {
+		return nil
+	}
+
+	// Only arm the sampler for known parser delimiters. A rendered opener
+	// starts counting at the first generated token, without charging the prompt.
+	b := &reasoningBudget{Tokens: *req.ThinkingBudget, End: req.ThinkingClose}
+	prompt := strings.TrimSpace(req.Prompt)
+	switch req.ThinkingClose[0] {
+	case "</think>":
+		b.Start = "<think>"
+		b.Prefilled = strings.HasSuffix(prompt, b.Start)
+	case "<channel|>":
+		b.Start = "<|channel>thought\n"
+		b.Prefilled = strings.HasSuffix(prompt, strings.TrimSpace(b.Start))
+	default:
+		return nil
+	}
+	return b
 }
 
 // schemaGrammars caches the grammars llama-server derives from JSON schemas,
@@ -1836,6 +1869,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 
 	// Build the llama-server request
 	lsReq := llamaServerCompletionRequest{
+		reasoningBudget: completionThinkingBudget(req),
 		Prompt:          prompt,
 		Stream:          true,
 		CachePrompt:     true,
@@ -2522,6 +2556,10 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 	if req.Logprobs {
 		body["logprobs"] = true
 		body["top_logprobs"] = max(req.TopLogprobs, 1)
+	}
+	// Native chat derives its own delimiters from the chat template.
+	if req.ThinkingBudget != nil && (req.Think == nil || req.Think.Bool()) {
+		body["reasoning_budget_tokens"] = *req.ThinkingBudget
 	}
 	if kwargs := llamaServerChatTemplateKwargs(req.Think); kwargs != nil {
 		body["chat_template_kwargs"] = kwargs

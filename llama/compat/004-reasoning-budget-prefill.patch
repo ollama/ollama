@@ -1,0 +1,13 @@
+diff --git a/tools/server/server-schema.cpp b/tools/server/server-schema.cpp
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -360,5 +360,9 @@
+         ->set_desc("Token string marking the start of the reasoning budget section")
+         ->set_handler([&](field_eval_context & ctx, const json & data) {
+             GGML_ASSERT(ctx.vocab != nullptr);
+             ctx.params.sampling.reasoning_budget_start = common_tokenize(ctx.vocab, data.at("reasoning_budget_start_tag").get<std::string>(), false, true);
++            // Ollama may have already rendered the opening tag in the prompt.
++            if (json_value(data, "reasoning_budget_prefilled", false)) {
++                ctx.params.sampling.generation_prompt = data.at("reasoning_budget_start_tag").get<std::string>();
++            }
+         }));

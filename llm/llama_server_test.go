@@ -4435,6 +4435,11 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
 			NPredict       *int            `json:"n_predict"`
 			JsonSchema     json.RawMessage `json:"json_schema"`
 			Grammar        string          `json:"grammar"`
+			Budget         *int32          `json:"reasoning_budget_tokens"`
+			Start          string          `json:"reasoning_budget_start_tag"`
+			End            []string        `json:"reasoning_budget_end_tags"`
+			Message        *string         `json:"reasoning_budget_message"`
+			Prefilled      bool            `json:"reasoning_budget_prefilled"`
 			ResponseFields []string        `json:"response_fields"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
@@ -4454,6 +4459,13 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
 		}
 		if reqBody.JsonSchema != nil {
 			t.Errorf("completion carried schema %s", reqBody.JsonSchema)
+		}
+		if reqBody.Budget == nil || *reqBody.Budget != 3 || reqBody.Start != "<think>" || !reqBody.Prefilled ||
+			!reflect.DeepEqual(reqBody.End, []string{"</think>"}) || reqBody.Message == nil || *reqBody.Message != "" {
+			t.Errorf("unexpected reasoning parameters: %+v", reqBody)
+		}
+		if reqBody.NPredict == nil || *reqBody.NPredict != 100 {
+			t.Errorf("budget changed n_predict: %v", reqBody.NPredict)
 		}
 		grammars <- reqBody.Grammar
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -4478,11 +4490,13 @@ func TestLlamaServerCompletionThinkingFormat(t *testing.T) {
 	complete := func(format json.RawMessage) string {
 		var responses []CompletionResponse
 		opts := api.DefaultOptions()
+		opts.NumPredict = 100
 		err := runner.Completion(t.Context(), CompletionRequest{
-			Prompt:        "test prompt",
-			Format:        format,
-			ThinkingClose: []string{"</think>"},
-			Options:       &opts,
+			Prompt:         "test prompt<think>\n",
+			ThinkingBudget: new(int32(3)),
+			Format:         format,
+			ThinkingClose:  []string{"</think>"},
+			Options:        &opts,
 		}, func(cr CompletionResponse) {
 			responses = append(responses, cr)
 		})
@@ -4760,4 +4774,58 @@ func TestLlamaServerCountsWaitingRequests(t *testing.T) {
 	}
 	waitFor("ollama_requests_running 0\n")
 	waitFor("ollama_requests_waiting 0\n")
+}
+
+func TestCompletionThinkingBudget(t *testing.T) {
+	for _, tt := range []struct {
+		name, prompt, close string
+		budget              *int32
+		start               string
+		prefilled           bool
+	}{
+		{"omitted", "<think>\n", "</think>", nil, "", false},
+		{"disabled", "<think>\n\n</think>", "", new(int32(4)), "", false},
+		{"unknown", "assistant", "end", new(int32(4)), "", false},
+		{"prefilled", "assistant\n<think>\n", "</think>", new(int32(0)), "<think>", true},
+		{"generated", "assistant", "</think>", new(int32(17)), "<think>", false},
+		{"channel", "<|turn>model\n", "<channel|>", new(int32(4)), "<|channel>thought\n", false},
+		{"channel prefill", "<|channel>thought\n", "<channel|>", new(int32(4)), "<|channel>thought\n", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req := CompletionRequest{Prompt: tt.prompt, ThinkingBudget: tt.budget}
+			if tt.close != "" {
+				req.ThinkingClose = []string{tt.close}
+			}
+			got := completionThinkingBudget(req)
+			if tt.start == "" {
+				if got != nil {
+					t.Fatalf("unexpected budget %+v", got)
+				}
+				return
+			}
+			if got == nil || got.Start != tt.start || got.Prefilled != tt.prefilled || got.Tokens != *tt.budget || !reflect.DeepEqual(got.End, req.ThinkingClose) {
+				t.Fatalf("unexpected budget %+v", got)
+			}
+		})
+	}
+}
+
+func TestNativeChatThinkingBudget(t *testing.T) {
+	runner := &llamaServerRunner{}
+	req := ChatRequest{Think: &api.ThinkValue{Value: "low"}, Options: &api.Options{NumPredict: 512}, ThinkingBudget: new(int32(0))}
+	body, err := runner.llamaServerChatRequest(req, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body["reasoning_budget_tokens"] != int32(0) || body["n_predict"] != 512 || body["chat_template_kwargs"].(map[string]any)["reasoning_effort"] != "low" {
+		t.Fatalf("unexpected chat parameters: %v", body)
+	}
+	req.Think = &api.ThinkValue{Value: false}
+	body, err = runner.llamaServerChatRequest(req, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["reasoning_budget_tokens"]; ok {
+		t.Fatal("sent a budget with thinking disabled")
+	}
 }
