@@ -3,10 +3,64 @@
 package ui
 
 import (
+	"database/sql"
+	"encoding/json"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/ollama/ollama/app/store"
 )
+
+func TestConcurrentSettingsChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db.sqlite")
+	s := newServer(t, path)
+	defer s.Close()
+	o, err := s.ollama(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.ContextLength = 8192
+
+	// Hold the writer so overlapping requests can read the same old row.
+	db, err := sql.Open("sqlite3", path+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	done := make(chan error, 4)
+	go func() { done <- s.setPrefs(json.RawMessage(`{"agent":false}`)) }()
+	go func() { done <- s.setPrefs(json.RawMessage(`{"appearance":"dark"}`)) }()
+	go func() { done <- s.setOllama(o) }()
+	go func() { done <- s.finishOnboarding() }()
+	time.Sleep(100 * time.Millisecond)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	got, err := s.Store.Settings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Agent || got.Appearance != "dark" || got.ContextLength != 8192 || got.OnboardingVersion != store.CurrentOnboardingVersion {
+		t.Errorf("lost settings change: %+v", got)
+	}
+	s.chats.mu.Lock()
+	defer s.chats.mu.Unlock()
+	if p := s.chats.prefs; p.Agent || p.Appearance != "dark" {
+		t.Errorf("chat preferences = %+v", p)
+	}
+}
 
 // TestRestarts checks Ollama starts again only for what it reads as it starts.
 func TestRestarts(t *testing.T) {

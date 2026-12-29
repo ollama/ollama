@@ -107,6 +107,10 @@ func here(c catalog.Catalog) string {
 // saved reads the saved prefs, leaving the model empty if none is saved.
 func (s *Server) saved() Prefs {
 	settings, _ := s.Store.Settings()
+	return savedPrefs(settings)
+}
+
+func savedPrefs(settings store.Settings) Prefs {
 	return Prefs{
 		Model: settings.SelectedModel, Effort: settings.ThinkLevel,
 		WebSearch: settings.WebSearchEnabled, Agent: settings.Agent,
@@ -131,7 +135,13 @@ func isFolder(path string) bool {
 // use them. One it doesn't is as it was saved, such as the model, which may not be
 // the one in use.
 func (s *Server) setPrefs(change json.RawMessage) error {
-	old := s.saved()
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	settings, err := s.Store.Settings()
+	if err != nil {
+		return err
+	}
+	old := savedPrefs(settings)
 	p := old
 	if err := decode(change, &p); err != nil {
 		return err
@@ -141,10 +151,6 @@ func (s *Server) setPrefs(change json.RawMessage) error {
 	}
 	if p.Appearance != "" && p.Appearance != "light" && p.Appearance != "dark" {
 		return errors.New("choose light or dark")
-	}
-	settings, err := s.Store.Settings()
-	if err != nil {
-		return err
 	}
 	settings.SelectedModel, settings.ThinkLevel = p.Model, p.Effort
 	settings.WebSearchEnabled, settings.Agent = p.WebSearch, p.Agent
@@ -212,6 +218,8 @@ func (s *Server) ollama(ctx context.Context) (Ollama, error) {
 // setOllama changes how Ollama runs. The server starts again for the
 // settings it reads only when it starts.
 func (s *Server) setOllama(o Ollama) error {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
 	old, err := s.Store.Settings()
 	if err != nil {
 		return err
@@ -271,6 +279,8 @@ func (s *Server) onboarding() bool {
 // finishOnboarding records that the person finished onboarding, which the
 // CLI sees too.
 func (s *Server) finishOnboarding() error {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
 	settings, err := s.Store.Settings()
 	if err != nil {
 		return err

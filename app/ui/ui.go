@@ -98,6 +98,10 @@ type Server struct {
 	// naming has chats named one at a time.
 	naming sync.Mutex
 
+	// Page calls run concurrently. Each settings change reads and replaces
+	// the same row, then applies it to the chats and host in that order.
+	settingsMu sync.Mutex
+
 	mu sync.Mutex
 	// page is the page the app asked to show, until the page asks.
 	page string
