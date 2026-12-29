@@ -21,6 +21,7 @@ import (
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/types/model"
 	"github.com/ollama/ollama/version"
+	"golang.org/x/sync/singleflight"
 )
 
 /*
@@ -52,9 +53,12 @@ invalidation cases for this iteration.
 */
 
 const (
-	modelShowCloudFetchTimeout         = 3 * time.Second
+	modelShowFetchTimeout              = 3 * time.Second
 	modelShowCloudReadRefreshCooldown  = 5 * time.Second
 	modelShowCloudHydrationConcurrency = 4
+	remoteThinkingTTL                  = time.Minute
+	remoteThinkingMissTTL              = 5 * time.Second
+	remoteThinkingCacheLimit           = 256
 )
 
 var errModelShowNoCloud = errors.New("cloud disabled")
@@ -71,6 +75,9 @@ type modelShowCache struct {
 
 	cloudRefreshing           map[modelShowCloudKey]bool
 	cloudNextReadRefreshAfter map[modelShowCloudKey]time.Time
+
+	remoteThinking        map[remoteThinkingKey]remoteThinkingEntry
+	remoteThinkingFetches singleflight.Group
 
 	once         sync.Once
 	client       *http.Client
@@ -104,14 +111,80 @@ type modelShowCloudKey struct {
 	Verbose bool
 }
 
+// An empty host identifies the signed cloud lookup.
+type remoteThinkingKey struct {
+	Host  string
+	Model string
+}
+
+type remoteThinkingEntry struct {
+	thinking *model.Thinking
+	expires  time.Time
+}
+
 func newModelShowCache() *modelShowCache {
 	return &modelShowCache{
 		local:                     make(map[modelShowLocalKey]modelShowLocalEntry),
 		cloud:                     make(map[modelShowCloudKey]*api.ShowResponse),
 		cloudRefreshing:           make(map[modelShowCloudKey]bool),
 		cloudNextReadRefreshAfter: make(map[modelShowCloudKey]time.Time),
+		remoteThinking:            make(map[remoteThinkingKey]remoteThinkingEntry),
 		client:                    http.DefaultClient,
 		getModelInfo:              GetModelInfo,
+	}
+}
+
+// getRemoteThinking shares discovery between requests and briefly remembers
+// failures so optional metadata lookups cannot stall every inference request.
+func (c *modelShowCache) getRemoteThinking(ctx context.Context, key remoteThinkingKey, fetch func(context.Context) (*model.Thinking, error)) *model.Thinking {
+	read := func() (*model.Thinking, bool) {
+		c.mu.RLock()
+		entry, ok := c.remoteThinking[key]
+		c.mu.RUnlock()
+		if !ok || !time.Now().Before(entry.expires) {
+			return nil, false
+		}
+		return entry.thinking.Clone(), true
+	}
+	if thinking, ok := read(); ok {
+		return thinking
+	}
+	result := c.remoteThinkingFetches.DoChan(key.Host+"\x00"+key.Model, func() (any, error) {
+		if thinking, ok := read(); ok {
+			return thinking, nil
+		}
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), modelShowFetchTimeout)
+		defer cancel()
+		thinking, err := fetch(fetchCtx)
+		ttl := remoteThinkingTTL
+		if err != nil {
+			slog.Debug("could not look up remote thinking levels", "model", key.Model, "error", err)
+		}
+		if err != nil || !thinking.Valid() {
+			thinking = nil
+			ttl = remoteThinkingMissTTL
+		}
+		now := time.Now()
+		c.mu.Lock()
+		if _, present := c.remoteThinking[key]; !present && len(c.remoteThinking) >= remoteThinkingCacheLimit {
+			var oldest remoteThinkingKey
+			var expires time.Time
+			for candidate, entry := range c.remoteThinking {
+				if expires.IsZero() || entry.expires.Before(expires) {
+					oldest, expires = candidate, entry.expires
+				}
+			}
+			delete(c.remoteThinking, oldest)
+		}
+		c.remoteThinking[key] = remoteThinkingEntry{thinking: thinking.Clone(), expires: now.Add(ttl)}
+		c.mu.Unlock()
+		return thinking, nil
+	})
+	select {
+	case fetched := <-result:
+		return fetched.Val.(*model.Thinking).Clone()
+	case <-ctx.Done():
+		return nil
 	}
 }
 
@@ -409,7 +482,7 @@ func (c *modelShowCache) fetchCloudShow(ctx context.Context, modelName string, v
 // signing and client-version behavior but uses an internal timeout because
 // hydration and refreshes must not hang indefinitely.
 func (c *modelShowCache) doCloudJSON(ctx context.Context, method, path string, payload any, out any) error {
-	reqCtx, cancel := context.WithTimeout(ctx, modelShowCloudFetchTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, modelShowFetchTimeout)
 	defer cancel()
 
 	baseURL, err := url.Parse(cloudProxyBaseURL)

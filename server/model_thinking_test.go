@@ -428,4 +428,32 @@ func TestThinkingHarmonyDiscoveryPreservesInference(t *testing.T) {
 			}
 		})
 	}
+
+	routes, err := s.GenerateRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		effort    string
+		streaming bool
+	}{
+		{"low", false},
+		{"high", true},
+	} {
+		t.Run("anthropic/enabled/"+tt.effort, func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"thinking-harmony","max_tokens":64,"stream":%t,"messages":[{"role":"user","content":"hello"}],"thinking":{"type":"enabled","budget_tokens":1024},"output_config":{"effort":%q}}`, tt.streaming, tt.effort)
+			mock.CompletionRequest = llm.CompletionRequest{}
+			w := NewRecorder()
+			routes.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", w.Code, w.Body.String())
+			}
+			if !strings.Contains(mock.CompletionRequest.Prompt, "Reasoning: "+tt.effort+" ") {
+				t.Fatalf("expected reasoning %s: %s", tt.effort, mock.CompletionRequest.Prompt)
+			}
+			if tt.streaming && !strings.Contains(w.Body.String(), "event: message_stop") {
+				t.Fatalf("missing completion event: %s", w.Body.String())
+			}
+		})
+	}
 }
