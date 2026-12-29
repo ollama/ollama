@@ -99,6 +99,25 @@ test("undoing a deletion gives back what was still waiting", async () => {
   });
 });
 
+test("a deletion is final only when its Undo offer ends", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const forgotten = [];
+  go["chat.forget"] = ({ id }) => forgotten.push(id);
+  await page.remove("a");
+  await page.undo();
+  t.mock.timers.tick(7000);
+  assert.deepEqual(forgotten, []);
+
+  await page.remove("a");
+  assert.deepEqual(forgotten, []);
+  await page.remove("b");
+  await new Promise(setImmediate);
+  assert.deepEqual(forgotten, ["a"]);
+  t.mock.timers.tick(7000);
+  await new Promise(setImmediate);
+  assert.deepEqual(forgotten, ["a", "b"]);
+});
+
 test("an incognito chat's unsent message goes with it", async () => {
   await page.openChat("ghost");
   page.draft("ghost", { text: "a secret", files: [photo] });

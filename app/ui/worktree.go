@@ -12,21 +12,19 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 )
 
 // A new chat in a Git repository can work in a worktree of its own: a copy of
 // the last commit on a new branch, so what it does leaves the person's folder,
-// and other chats', alone. It's made with the chat's first message. Once no
-// chat has it, it goes when the app next starts, unless there's something in
-// it that isn't committed; a branch with commits of its own always stays.
+// and other chats', alone. It's made with the chat's first message. Only
+// deleting that chat can remove it, once the chance to undo has passed.
 
 // branchPrefix begins the branches of chats' worktrees.
 const branchPrefix = "ollama/"
 
 // worktrees is where chats' worktrees are. Each has a file by it, with the
-// same name and .json, that says which folder it was made from.
+// same name and .json, that says which chat made it and from which folder.
 func worktrees() string {
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".ollama", "worktrees")
@@ -34,41 +32,47 @@ func worktrees() string {
 
 type origin struct {
 	Folder string `json:"folder"`
+	Chat   string `json:"chat"`
 }
 
 // madeFrom is the top of the chats' worktree a folder is in, and the folder
 // that was made from, or "" if it isn't in one.
 func madeFrom(folder string) (top, from string) {
+	top, o := worktreeOf(folder)
+	return top, o.Folder
+}
+
+func worktreeOf(folder string) (string, origin) {
 	rel, err := filepath.Rel(worktrees(), folder)
 	if err != nil || rel == "." || !filepath.IsLocal(rel) {
-		return "", ""
+		return "", origin{}
 	}
 	name, _, _ := strings.Cut(rel, string(filepath.Separator))
-	top = filepath.Join(worktrees(), name)
+	top := filepath.Join(worktrees(), name)
 	var o origin
 	if data, err := os.ReadFile(top + ".json"); err != nil || json.Unmarshal(data, &o) != nil {
-		return "", ""
+		return "", origin{}
 	}
-	return top, o.Folder
+	return top, o
 }
 
 // newWorktree makes a worktree of the repository a folder is in, named for
 // what it's for, and returns the same folder in it.
-func newWorktree(ctx context.Context, folder, title string) (string, error) {
-	repo, err := branchable(ctx, folder)
+func newWorktree(ctx context.Context, c chat) (string, error) {
+	repo, err := branchable(ctx, c.Folder)
 	if err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(worktrees(), 0o755); err != nil {
 		return "", err
 	}
-	data, err := json.Marshal(origin{Folder: folder})
+	data, err := json.Marshal(origin{Folder: c.Folder, Chat: c.ID})
 	if err != nil {
 		return "", err
 	}
 	var top, branch string
 	for n := 1; ; n++ {
-		name := slug(title)
+		name := slug(c.Title)
 		if n > 1 {
 			name = fmt.Sprintf("%s-%d", name, n)
 		}
@@ -81,6 +85,10 @@ func newWorktree(ctx context.Context, folder, title string) (string, error) {
 			return "", err
 		}
 		_, taken := os.Lstat(top)
+		if taken != nil && !errors.Is(taken, fs.ErrNotExist) {
+			os.Remove(top + ".json")
+			return "", taken
+		}
 		_, unknown := git(ctx, repo, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
 		if taken != nil && unknown != nil {
 			break
@@ -92,15 +100,13 @@ func newWorktree(ctx context.Context, folder, title string) (string, error) {
 		return "", err
 	}
 	if _, err := git(ctx, repo, "worktree", "add", "--quiet", top, branch); err != nil {
-		// What there is of it goes: neither it nor its branch was there before.
-		ctx := context.WithoutCancel(ctx)
-		os.RemoveAll(top)
+		// Leave a failed checkout to Git. Something else may have taken the
+		// path since we checked it.
+		git(context.WithoutCancel(ctx), repo, "branch", "--quiet", "-d", branch)
 		os.Remove(top + ".json")
-		git(ctx, repo, "worktree", "prune")
-		git(ctx, repo, "branch", "--quiet", "-D", branch)
 		return "", err
 	}
-	if rel, err := filepath.Rel(repo, folder); err == nil && isFolder(filepath.Join(top, rel)) {
+	if rel, err := filepath.Rel(repo, c.Folder); err == nil && isFolder(filepath.Join(top, rel)) {
 		return filepath.Join(top, rel), nil
 	}
 	return top, nil
@@ -135,40 +141,76 @@ func slug(title string) string {
 	return cmp.Or(strings.TrimRight(s[:min(len(s), 40)], "-"), "chat")
 }
 
-// sweep removes the worktrees no chat has anymore. Git keeps one with
-// anything uncommitted in it, and a branch whose commits are nowhere else.
-func sweep(ctx context.Context, folders func() ([]string, error)) {
-	// The worktrees come first: one made meanwhile has a chat that's not in
-	// folders yet.
-	made, _ := filepath.Glob(filepath.Join(worktrees(), "*.json"))
-	if len(made) == 0 || gitPath() == "" {
+// removeWorktree only removes a deleted chat's own clean worktree. Another
+// chat may have picked a folder in it, even without sending a message yet.
+func (s *Server) removeWorktree(ctx context.Context, v *view) {
+	s.chats.mu.Lock()
+	c := v.info
+	busy := len(v.jobs) > 0
+	if v.turn != nil {
+		select {
+		case <-v.turn.done:
+		default:
+			busy = true
+		}
+	}
+	s.chats.mu.Unlock()
+	top, o := worktreeOf(c.Folder)
+	if busy || o.Chat == "" || o.Chat != c.ID || gitPath() == "" {
 		return
 	}
-	used, err := folders()
+	if info, err := os.Lstat(top); err != nil || !info.IsDir() {
+		return
+	}
+	if info, err := os.Lstat(filepath.Join(top, ".git")); err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	repo, on := repoOf(o.Folder), branch(top)
+	name, ok := strings.CutPrefix(on, branchPrefix)
+	if repo == "" || !ok || filepath.Base(top) != filepath.Base(repo)+"-"+name {
+		return
+	}
+	// Git will happily remove ignored files along with the worktree.
+	status, err := git(ctx, top, "status", "--porcelain", "--ignored", "--untracked-files=normal", "--ignore-submodules=dirty")
+	if err != nil || status != "" || s.worktreeInUse(top) {
+		return
+	}
+	if _, err := git(ctx, repo, "worktree", "remove", top); err != nil {
+		slog.Debug("kept a worktree", "path", top, "error", err)
+		return
+	}
+	// -d keeps a branch with unmerged commits. Never prune other worktrees.
+	git(ctx, repo, "branch", "--quiet", "-d", on)
+	os.Remove(top + ".json")
+}
+
+func (s *Server) worktreeInUse(top string) bool {
+	inside := func(folder string) bool {
+		rel, err := filepath.Rel(top, folder)
+		return err == nil && filepath.IsLocal(rel)
+	}
+	kept, err := s.Store.Chats()
 	if err != nil {
-		return
+		return true
 	}
-	for _, file := range made {
-		top, from := madeFrom(strings.TrimSuffix(file, ".json"))
-		if from == "" || slices.ContainsFunc(used, func(f string) bool { t, _ := madeFrom(f); return t == top }) {
-			continue
+	for _, c := range kept {
+		if inside(c.Folder) {
+			return true
 		}
-		repo, on := repoOf(from), branch(top)
-		if repo == "" {
-			continue
-		}
-		if isFolder(top) {
-			if _, err := git(ctx, repo, "worktree", "remove", top); err != nil {
-				slog.Debug("kept a worktree", "path", top, "error", err)
-				continue
-			}
-		}
-		git(ctx, repo, "worktree", "prune")
-		if strings.HasPrefix(on, branchPrefix) {
-			git(ctx, repo, "branch", "--quiet", "-d", on)
-		}
-		os.Remove(file)
 	}
+	s.chats.mu.Lock()
+	defer s.chats.mu.Unlock()
+	for _, v := range s.chats.views {
+		if inside(v.info.Folder) {
+			return true
+		}
+	}
+	for _, v := range s.chats.deleted {
+		if inside(v.info.Folder) {
+			return true
+		}
+	}
+	return false
 }
 
 // setWorktree has a new chat work in a worktree of its own, or not.
@@ -204,7 +246,7 @@ func (cs *chats) branchOff(ctx context.Context, v *view, t *turn, c chat) (chat,
 	v.note = "Making a worktree"
 	cs.changed(v)
 	cs.mu.Unlock()
-	folder, err := newWorktree(ctx, c.Folder, c.Title)
+	folder, err := newWorktree(ctx, c)
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	v.note = ""

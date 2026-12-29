@@ -253,6 +253,9 @@ func (cs *chats) look(v *view) {
 		on, gone := branch(folder), folder != ownFolder() && !isFolder(folder)
 		cs.mu.Lock()
 		defer cs.mu.Unlock()
+		if cs.views[v.info.ID] != v {
+			return
+		}
 		if v.gone != gone {
 			v.gone = gone
 			cs.changed(v)

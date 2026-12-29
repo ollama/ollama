@@ -126,7 +126,7 @@ func TestBackground(t *testing.T) {
 	handle[any](t, s, "chat.approve", map[string]any{"id": chat.ID, "block": b.ID, "allow": true})
 	waitDone(t, s, chat.ID)
 	handle[any](t, s, "chat.delete", map[string]string{"id": chat.ID})
-	for deadline := time.Now().Add(10 * time.Second); s.chats.jobsIn(s.deleted) > 0 && time.Now().Before(deadline); {
+	for deadline := time.Now().Add(10 * time.Second); s.chats.jobsIn(s.chats.deleted[chat.ID]) > 0 && time.Now().Before(deadline); {
 		time.Sleep(10 * time.Millisecond)
 	}
 	handle[any](t, s, "chat.restore", map[string]string{"id": chat.ID})

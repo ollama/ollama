@@ -216,6 +216,9 @@ type chats struct {
 
 	mu    sync.Mutex
 	views map[string]*view
+	// deleted holds a chat until the page takes back its deletion or lets
+	// the offer to undo it expire.
+	deleted map[string]*view
 	// prefs are as last set.
 	prefs Prefs
 }
@@ -261,7 +264,7 @@ type view struct {
 }
 
 func newChats(events *Events, saved func(string), client *api.Client, web func() bool) *chats {
-	return &chats{events: events, saved: saved, client: client, web: web, views: make(map[string]*view)}
+	return &chats{events: events, saved: saved, client: client, web: web, views: make(map[string]*view), deleted: make(map[string]*view)}
 }
 
 // finish closes a reply, with the files it changed.

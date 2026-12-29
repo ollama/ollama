@@ -625,6 +625,21 @@ func (cs *chats) remove(id string) *view {
 	return v
 }
 
+func (cs *chats) rememberDeleted(v *view) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.deleted[v.info.ID] = v
+}
+
+// takeDeleted lets either Undo or the end of its offer claim a deletion.
+func (cs *chats) takeDeleted(id string) *view {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	v := cs.deleted[id]
+	delete(cs.deleted, id)
+	return v
+}
+
 // restore brings back a chat that was removed, as it was, once the reply that
 // removing it stopped has ended.
 func (cs *chats) restore(ctx context.Context, v *view) error {

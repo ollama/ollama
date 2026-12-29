@@ -309,16 +309,27 @@ export function showThinking(on: boolean) {
   call("window.view", { thinking: on }).catch(() => {});
 }
 
-// toast shows a short message, such as what went wrong, for a moment.
+// A replacement toast ends the previous offer to undo just as a timeout does.
 let toastTimer = 0;
-export function toast(message: unknown, undo: State["undo"] = null) {
+let expire: (() => void) | undefined;
+export function toast(
+  message: unknown,
+  undo: State["undo"] = null,
+  onExpire?: () => void,
+) {
   const said = message instanceof Error ? message.message : String(message);
   // Go's errors start small. A file's name stays as it is.
   const text = said.replace(/^[a-z](?=[a-z]*[ '])/, (c) => c.toUpperCase());
-  set({ toast: text, undo });
   clearTimeout(toastTimer);
+  expire?.();
+  expire = onExpire;
+  set({ toast: text, undo });
   toastTimer = window.setTimeout(
-    () => set({ toast: "", undo: null }),
+    () => {
+      expire = undefined;
+      set({ toast: "", undo: null });
+      onExpire?.();
+    },
     undo ? 7000 : 4000,
   );
 }
@@ -849,10 +860,14 @@ export async function exportChat(id: string) {
 export async function remove(id: string) {
   try {
     await call("chat.delete", { id });
-    toast("Chat deleted", async () => {
-      putBack(id, await call<Queued[]>("chat.restore", { id }));
-      await openChat(id);
-    });
+    toast(
+      "Chat deleted",
+      async () => {
+        putBack(id, await call<Queued[]>("chat.restore", { id }));
+        await openChat(id);
+      },
+      () => void call("chat.forget", { id }).catch(() => {}),
+    );
   } catch (err) {
     toast(err);
   }
@@ -861,6 +876,8 @@ export async function remove(id: string) {
 export async function undo() {
   const back = state.undo;
   if (!back) return;
+  clearTimeout(toastTimer);
+  expire = undefined;
   set({ toast: "", undo: null });
   try {
     await back();

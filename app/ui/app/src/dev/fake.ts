@@ -544,6 +544,7 @@ export function fake(emit: (e: Event) => void) {
       chats.delete(a.id);
       event({ type: "chat.deleted", id: a.id });
     },
+    "chat.forget": () => null,
     "chat.restore": (a) => {
       const c = talks.find((t) => t.chat.id === a.id) ?? sample;
       chats.set(a.id, c);

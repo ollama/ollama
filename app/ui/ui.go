@@ -111,8 +111,6 @@ type Server struct {
 	// plan is the person's plan on ollama.com as last heard. A new one may
 	// come with the web.
 	plan string
-	// deleted is the last chat deleted, until it can't be brought back.
-	deleted *view
 	// pulls are the models downloading.
 	pulls map[string]*pull
 	// chosen are the files the person chose to add, by their paths.
@@ -147,14 +145,6 @@ func New(ctx context.Context, client *api.Client, st *store.Store, host Host) (*
 		host.Appearance(s.saved().Appearance)
 	}
 	s.history.chats = s.chats
-	go sweep(ctx, func() ([]string, error) {
-		kept, err := st.Chats()
-		var folders []string
-		for _, c := range kept {
-			folders = append(folders, c.Folder)
-		}
-		return folders, err
-	})
 	return s, nil
 }
 
@@ -286,7 +276,12 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		}
 		return nil, s.chats.mark(a.ID, a.Pinned, a.Archived)
 	case "chat.delete":
-		return nil, s.remove(a.ID)
+		return nil, s.remove(ctx, a.ID)
+	case "chat.forget":
+		if v := s.chats.takeDeleted(a.ID); v != nil {
+			s.removeWorktree(ctx, v)
+		}
+		return nil, nil
 	case "chat.restore":
 		if err := s.restore(ctx, a.ID); err != nil {
 			return nil, err
@@ -509,35 +504,34 @@ func (s *Server) open(id string) (Snapshot, error) {
 
 // remove deletes a chat, and holds on to it in case the person wants it
 // back. An incognito chat was never kept, and is gone.
-func (s *Server) remove(id string) error {
+func (s *Server) remove(ctx context.Context, id string) error {
 	if _, err := s.open(id); err != nil {
 		return err
 	}
 	v := s.chats.remove(id)
-	if v == nil || v.incognito {
+	if v == nil {
 		return nil
 	}
-	s.mu.Lock()
-	s.deleted = v
-	s.mu.Unlock()
-	return s.history.remove(id)
+	if v.incognito {
+		s.removeWorktree(ctx, v)
+		return nil
+	}
+	if err := s.history.remove(id); err != nil {
+		return errors.Join(err, s.chats.restore(ctx, v))
+	}
+	s.chats.rememberDeleted(v)
+	return nil
 }
 
-// restore brings back the last chat deleted.
+// restore brings back a deleted chat while the page offers Undo.
 func (s *Server) restore(ctx context.Context, id string) error {
-	s.mu.Lock()
-	v := s.deleted
-	if v == nil || v.info.ID != id {
-		s.mu.Unlock()
+	v := s.chats.takeDeleted(id)
+	if v == nil {
 		return fmt.Errorf("no deleted chat %q", id)
 	}
-	s.deleted = nil
-	s.mu.Unlock()
 	err := s.chats.restore(ctx, v)
 	if err != nil {
-		s.mu.Lock()
-		s.deleted = v
-		s.mu.Unlock()
+		s.chats.rememberDeleted(v)
 	}
 	return err
 }

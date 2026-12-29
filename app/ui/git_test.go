@@ -144,7 +144,7 @@ func TestGitRunsNothing(t *testing.T) {
 				t.Errorf("changed = %+v, %v", files, err)
 			}
 			filesIn(t.Context(), root)
-			if _, err := newWorktree(t.Context(), root, name); err != nil {
+			if _, err := newWorktree(t.Context(), chat{Folder: root, Title: name}); err != nil {
 				t.Error(err)
 			}
 			if _, err := os.Stat(ran); err == nil {
