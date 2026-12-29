@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -51,6 +52,8 @@ type UpdateResponse struct {
 }
 
 func (u *Updater) checkForUpdate(ctx context.Context) (bool, UpdateResponse) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	var updateResp UpdateResponse
 
 	requestURL, err := url.Parse(UpdateCheckURLBase)
@@ -67,7 +70,7 @@ func (u *Updater) checkForUpdate(ctx context.Context) (bool, UpdateResponse) {
 
 	// The original macOS app used to use the device ID
 	// to check for updates so include it if present
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" && u.Store != nil {
 		if id, err := u.Store.ID(); err == nil && id != "" {
 			query.Add("id", id)
 		}
@@ -102,7 +105,7 @@ func (u *Updater) checkForUpdate(ctx context.Context) (bool, UpdateResponse) {
 	req.Header.Set("User-Agent", ua)
 
 	slog.Debug("checking for available update", "requestURL", requestURL, "User-Agent", ua)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := u.httpClient().Do(req)
 	if err != nil {
 		slog.Warn(fmt.Sprintf("failed to check for update: %s", err))
 		return false, updateResp
@@ -113,9 +116,10 @@ func (u *Updater) checkForUpdate(ctx context.Context) (bool, UpdateResponse) {
 		slog.Debug("check update response 204 (current version is up to date)")
 		return false, updateResp
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		slog.Warn(fmt.Sprintf("failed to read body response: %s", err))
+		slog.Warn("failed to read update response", "error", err)
+		return false, updateResp
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -137,9 +141,14 @@ func (u *Updater) checkForUpdate(ctx context.Context) (bool, UpdateResponse) {
 }
 
 func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateResponse) error {
-	// Create a cancellable context for this download
+	// Limit inactivity, not the total time needed to transfer a large update.
 	downloadCtx, cancel := context.WithCancel(ctx)
 	u.cancelDownloadLock.Lock()
+	if until := u.retryAfter; time.Now().Before(until) {
+		u.cancelDownloadLock.Unlock()
+		cancel()
+		return fmt.Errorf("update download deferred until %s", until)
+	}
 	u.cancelDownload = cancel
 	u.cancelDownloadLock.Unlock()
 	defer func() {
@@ -148,12 +157,6 @@ func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateRespo
 		u.cancelDownloadLock.Unlock()
 		cancel()
 	}()
-
-	// Do a head first to check etag info
-	req, err := http.NewRequestWithContext(downloadCtx, http.MethodHead, updateResp.UpdateURL, nil)
-	if err != nil {
-		return err
-	}
 
 	// In case of slow downloads, continue the update check in the background.
 	// Drain the goroutine before returning: it reads package-level knobs
@@ -175,81 +178,187 @@ func (u *Updater) DownloadNewRelease(ctx context.Context, updateResp UpdateRespo
 		bgwg.Wait()
 	}()
 
-	resp, err := http.DefaultClient.Do(req)
+	for attempt := 1; ; attempt++ {
+		if err := downloadCtx.Err(); err != nil {
+			return err
+		}
+		err := u.downloadAttempt(downloadCtx, updateResp.UpdateURL)
+		if downloadCtx.Err() != nil {
+			return downloadCtx.Err()
+		}
+		var transient *transferError
+		if attempt == 2 || !errors.As(err, &transient) {
+			return err
+		}
+		slog.Debug("retrying update download", "attempt", attempt, "error", err)
+		select {
+		case <-downloadCtx.Done():
+			return downloadCtx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (u *Updater) httpClient() *http.Client {
+	if u.client != nil {
+		return u.client
+	}
+	return http.DefaultClient
+}
+
+// Only network failures and transient server responses are retried. Local
+// file, verification and cancellation errors should return immediately.
+type transferError struct{ error }
+
+func (e *transferError) Unwrap() error { return e.error }
+
+func connectionError(err error) error {
+	var op *net.OpError
+	if errors.As(err, &op) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) {
+		return &transferError{err}
+	}
+	return err
+}
+
+func retryAfter(value string) time.Time {
+	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+		return time.Now().Add(time.Duration(seconds) * time.Second)
+	}
+	when, _ := http.ParseTime(value)
+	return when
+}
+
+func (u *Updater) request(ctx context.Context, method, address string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, address, nil)
 	if err != nil {
-		return fmt.Errorf("error checking update: %w", err)
+		return nil, err
 	}
-	resp.Body.Close()
+	resp, err := u.httpClient().Do(req)
+	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			err = cause
+		}
+		return nil, connectionError(err)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status attempting to download update %d", resp.StatusCode)
+		resp.Body.Close()
+		err := fmt.Errorf("update %s returned HTTP %d", method, resp.StatusCode)
+		switch resp.StatusCode {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			// Leave server-directed delays to the regular check loop. A long
+			// Retry-After must not tie up the downloader or delay heartbeats.
+			if until := retryAfter(resp.Header.Get("Retry-After")); until.After(time.Now()) {
+				u.cancelDownloadLock.Lock()
+				u.retryAfter = until
+				u.cancelDownloadLock.Unlock()
+				return nil, err
+			}
+			return nil, &transferError{err}
+		}
+		return nil, err
 	}
+	return resp, nil
+}
+
+const downloadIdleTimeout = 90 * time.Second
+
+// Bound the wait for headers and each read, without timing out a large
+// transfer that is still making progress.
+type progressReader struct {
+	io.Reader
+	timer *time.Timer
+}
+
+func (r progressReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.timer.Reset(downloadIdleTimeout)
+	}
+	return n, err
+}
+
+func (u *Updater) downloadAttempt(ctx context.Context, address string) error {
+	headCtx, cancelHead := context.WithTimeout(ctx, 30*time.Second)
+	head, err := u.request(headCtx, http.MethodHead, address)
+	cancelHead()
+	if err != nil {
+		return err
+	}
+	head.Body.Close()
 	filename := Installer
-	_, params, err := mime.ParseMediaType(resp.Header.Get("content-disposition"))
+	_, params, err := mime.ParseMediaType(head.Header.Get("Content-Disposition"))
 	if err == nil && params["filename"] != "" {
 		filename = params["filename"]
 	}
 
-	stageFilename, err := updateStagePath(UpdateStageDir, resp.Header.Get("etag"), filename)
+	stageFilename, err := updateStagePath(UpdateStageDir, head.Header.Get("ETag"), filename)
 	if err != nil {
 		return err
 	}
-
-	// Check to see if we already have it downloaded
-	_, err = os.Stat(stageFilename)
-	if err == nil {
-		slog.Info("update already downloaded", "bundle", stageFilename)
+	if _, err := os.Stat(stageFilename); err == nil {
 		UpdateDownloaded = true
 		return nil
 	}
 
 	cleanupOldDownloads(UpdateStageDir)
-
-	req.Method = http.MethodGet
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("error checking update: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status attempting to download update %d", resp.StatusCode)
-	}
-
-	stageFilename, err = updateStagePath(UpdateStageDir, resp.Header.Get("etag"), filename)
+	transferCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	timer := time.AfterFunc(downloadIdleTimeout, func() { cancel(context.DeadlineExceeded) })
+	defer timer.Stop()
+	resp, err := u.request(transferCtx, http.MethodGet, address)
 	if err != nil {
 		return err
 	}
+	defer resp.Body.Close()
+	timer.Reset(downloadIdleTimeout)
 
-	_, err = os.Stat(filepath.Dir(stageFilename))
-	if errors.Is(err, os.ErrNotExist) {
-		if err := os.MkdirAll(filepath.Dir(stageFilename), 0o755); err != nil {
-			return fmt.Errorf("create ollama dir %s: %v", filepath.Dir(stageFilename), err)
-		}
-	}
-
-	// Stream to disk, the installer is too large to hold in memory. It only gets
-	// its final name once complete, so getStagedUpdate never picks up a partial
-	// download.
-	partialFilename := stageFilename + ".partial"
-	fp, err := os.OpenFile(partialFilename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	stageFilename, err = updateStagePath(UpdateStageDir, resp.Header.Get("ETag"), filename)
 	if err != nil {
-		return fmt.Errorf("write payload %s: %w", partialFilename, err)
+		return err
 	}
-	defer os.Remove(partialFilename) // no-op once renamed
-	if _, err := io.Copy(fp, resp.Body); err != nil {
-		_ = fp.Close()
-		return fmt.Errorf("write payload %s: %w", partialFilename, err)
+	if err := os.MkdirAll(filepath.Dir(stageFilename), 0o700); err != nil {
+		return err
 	}
-	if err := fp.Close(); err != nil {
-		return fmt.Errorf("close payload %s: %w", partialFilename, err)
-	}
-	if err := os.Rename(partialFilename, stageFilename); err != nil {
-		return fmt.Errorf("stage payload %s: %w", stageFilename, err)
-	}
-	slog.Info("new update downloaded " + stageFilename)
 
+	fp, err := os.CreateTemp(filepath.Dir(stageFilename), "*.partial")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(fp.Name())
+	n, copyErr := io.Copy(fp, progressReader{resp.Body, timer})
+	timer.Stop()
+	closeErr := fp.Close()
+	// Once bytes have arrived, leave a fresh download to the next check.
+	if cause := context.Cause(transferCtx); cause != nil {
+		copyErr = cause
+	}
+	if copyErr != nil {
+		if n == 0 {
+			copyErr = connectionError(copyErr)
+		}
+		return fmt.Errorf("download update: %w", copyErr)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if n == 0 {
+		return &transferError{io.ErrUnexpectedEOF}
+	}
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		return io.ErrUnexpectedEOF
+	}
+	if err := os.Rename(fp.Name(), stageFilename); err != nil {
+		return fmt.Errorf("stage payload: %w", err)
+	}
 	if err := VerifyDownload(); err != nil {
 		_ = os.Remove(stageFilename)
-		return fmt.Errorf("%s - %s", resp.Request.URL.String(), err)
+		return fmt.Errorf("verify download: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(stageFilename)
+		return err
 	}
 	UpdateDownloaded = true
 	return nil
@@ -346,7 +455,9 @@ func cleanupPartialDownloads(stageDir string) {
 }
 
 type Updater struct {
+	client             *http.Client
 	Store              *store.Store
+	retryAfter         time.Time
 	cancelDownload     context.CancelFunc
 	cancelDownloadLock sync.Mutex
 	checkNow           chan struct{}

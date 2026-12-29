@@ -509,7 +509,7 @@ func TestAutoUpdateDisabledSkipsDownload(t *testing.T) {
 }
 
 func TestBackgroundCheckerRemovesPartialDownloads(t *testing.T) {
-	UpdateStageDir = t.TempDir()
+	setupUpdateTest(t)
 	UpdateCheckInitialDelay = 5 * time.Millisecond
 	UpdateCheckInterval = 5 * time.Millisecond
 
