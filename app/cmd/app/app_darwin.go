@@ -1391,6 +1391,10 @@ func prepareClaudeDesktopConnection() error {
 		return errors.New("Claude Desktop is not installed")
 	}
 	if err := startClaudeAppProxy(); err != nil {
+		// A failed first attempt must still expose Claude's Settings recovery UI.
+		if markErr := markClaudeDesktopIntegrationUsed(); markErr != nil {
+			slog.Warn("failed to record Claude Desktop connection attempt", "error", markErr)
+		}
 		return err
 	}
 	autoMode, err := effectiveClaudeDesktopAutoMode(activeClaudeDesktopModels())
