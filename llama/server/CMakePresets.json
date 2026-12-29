@@ -96,7 +96,7 @@
       }
     },
     {
-      "name": "llama_cuda_v13_linux",
+      "name": "llama_cuda_v13_linux_amd64",
       "inherits": ["llama_cuda_v13_base"],
       "binaryDir": "${sourceDir}/../../build/llama-server-cuda_v13",
       "cacheVariables": {
@@ -254,8 +254,8 @@
       "targets": ["ggml-cuda"]
     },
     {
-      "name": "llama_cuda_v13_linux",
-      "configurePreset": "llama_cuda_v13_linux",
+      "name": "llama_cuda_v13_linux_amd64",
+      "configurePreset": "llama_cuda_v13_linux_amd64",
       "targets": ["ggml-cuda"]
     },
     {

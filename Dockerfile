@@ -115,12 +115,13 @@ FROM scratch AS publish-llama-server-cuda_v12
 COPY --from=llama-server-cuda_v12 dist/lib/ollama /lib/ollama/
 
 FROM cuda-13-deps AS llama-server-cuda_v13
+ARG TARGETARCH
 COPY LLAMA_CPP_VERSION .
 COPY llama/server llama/server
 COPY llama/compat llama/compat
 COPY cmake cmake
 RUN --mount=type=cache,target=/root/.ccache \
-    cmake -S llama/server --preset llama_cuda_v13_linux$([ "$(uname -m)" = "aarch64" ] && echo "_arm64") \
+    cmake -S llama/server --preset "llama_cuda_v13_linux_${TARGETARCH}" \
         && cmake --build build/llama-server-cuda_v13 -- -l $(nproc) \
         && cmake --install build/llama-server-cuda_v13 --component llama-server --strip
 
