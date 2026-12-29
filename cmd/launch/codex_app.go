@@ -660,11 +660,6 @@ func (c *CodexApp) Run(_ string, _ []LaunchModel, args []string) error {
 	return codexAppLaunchOrRestart("Restart ChatGPT to add Ollama models?", nil)
 }
 
-// Installed reports whether ChatGPT can be opened on this host.
-func (c *CodexApp) Installed() bool {
-	return codexAppInstalled()
-}
-
 // OllamaConfigured reports whether the regular ChatGPT profile has the
 // additive Ollama catalog and loopback router enabled.
 func (c *CodexApp) OllamaConfigured() bool {
@@ -678,86 +673,6 @@ func (c *CodexApp) OllamaConfigured() bool {
 		}
 	}
 	return c.CurrentModel() != ""
-}
-
-// RestorePending recognizes saved restore state and abandoned Ollama catalogs,
-// including legacy connections that do not have a restore record.
-func (c *CodexApp) RestorePending() bool {
-	if _, err := os.Lstat(codexAppRestoreStatePath()); !os.IsNotExist(err) {
-		return true
-	}
-	configPath, err := codexConfigPath()
-	if err != nil {
-		return false
-	}
-	if data, err := os.ReadFile(configPath); err == nil && codexAppRootReferencesCatalog(string(data)) {
-		return false
-	}
-	for _, path := range []string{
-		codexAppModelCatalogPathForConfig(configPath),
-		codexAppRoutingCatalogPathForConfig(configPath),
-	} {
-		if _, err := os.Lstat(path); !os.IsNotExist(err) {
-			return true
-		}
-	}
-	return false
-}
-
-// Running reports whether the user's regular ChatGPT app is open.
-func (c *CodexApp) Running() bool {
-	return codexAppIsRunning(context.Background())
-}
-
-// UseOllamaFromDesktop adds Ollama models to the regular ChatGPT profile.
-// Its startup-only catalog requires a confirmed restart when running.
-func (c *CodexApp) UseOllamaFromDesktop(primary string, models []LaunchModel, restartConfirmed bool) error {
-	return c.updateOllamaModelsFromDesktop(primary, models, true, restartConfirmed)
-}
-
-// UpdateOllamaModelsFromDesktop changes the Ollama catalog without opening a
-// stopped ChatGPT app. A running app still restarts after confirmation.
-func (c *CodexApp) UpdateOllamaModelsFromDesktop(primary string, models []LaunchModel, restartConfirmed bool) error {
-	return c.updateOllamaModelsFromDesktop(primary, models, false, restartConfirmed)
-}
-
-func (c *CodexApp) updateOllamaModelsFromDesktop(primary string, models []LaunchModel, openWhenStopped, restartConfirmed bool) error {
-	if err := codexAppSupported(); err != nil {
-		return err
-	}
-	ctx, stop := codexAppExitContext(codexAppExitTimeout, nil)
-	defer stop()
-	installed := codexAppInstalledContext(ctx)
-	if err := codexAppExitContextError(ctx); err != nil {
-		return err
-	}
-	if !installed {
-		return fmt.Errorf("ChatGPT is not installed")
-	}
-	if err := codexAppRouterHealth(); err != nil {
-		return err
-	}
-	// Check before cleanup so cancellation is a no-op; check again when applying the profile.
-	legacyRunning, legacyErr := codexAppProfileIsRunning(ctx)
-	running := codexAppIsRunning(ctx) || legacyRunning
-	if err := codexAppExitContextError(ctx); err != nil {
-		return err
-	}
-	if running && !restartConfirmed {
-		return ErrCodexAppRestartConfirmationRequired
-	}
-	if err := codexAppStatusError(ctx, legacyErr); err != nil {
-		return err
-	}
-	if _, err := stopLegacyCodexAppOllamaProfile(ctx, restartConfirmed); err != nil {
-		return err
-	}
-	return codexAppApplyProfileChange(ctx, func() error {
-		if err := resetCodexAppRegularProfileRequestCount(); err != nil {
-			return err
-		}
-		return c.ConfigureWithModels(primary, models)
-	}, openWhenStopped, restartConfirmed)
 }
 
 func defaultCodexAppRouterHealth() error {
@@ -792,12 +707,6 @@ func defaultCodexAppRouterHealth() error {
 		return errors.New("ChatGPT router is not ready; restart Ollama and try again")
 	}
 	return nil
-}
-
-// RestoreFromDesktop removes the additive Ollama catalog and restores the
-// prior base URL and model settings. A stopped ChatGPT app remains stopped.
-func (c *CodexApp) RestoreFromDesktop(restartConfirmed bool) error {
-	return c.restore(restartConfirmed, nil, codexAppExitTimeout)
 }
 
 func (c *CodexApp) restore(restartConfirmed bool, cancel <-chan struct{}, exitTimeout time.Duration) error {
@@ -837,31 +746,7 @@ func (c *CodexApp) restore(restartConfirmed bool, cancel <-chan struct{}, exitTi
 			return codexAppChangeAndReopen(restoreCodexAppProfile, func() error { return codexAppOpenApp(nil) })
 		}
 	}
-	return codexAppApplyProfileChange(ctx, restoreCodexAppProfile, false, restartConfirmed)
-}
-
-// RestartFromDesktop repairs and restarts the saved profile without requiring live inventory.
-func (c *CodexApp) RestartFromDesktop(restartConfirmed bool) error {
-	if err := codexAppSupported(); err != nil {
-		return err
-	}
-	ctx, stop := codexAppExitContext(codexAppExitTimeout, nil)
-	defer stop()
-	installed := codexAppInstalledContext(ctx)
-	if err := codexAppExitContextError(ctx); err != nil {
-		return err
-	}
-	if !installed {
-		return errors.New("ChatGPT is not installed")
-	}
-	if !c.OllamaConfigured() {
-		return errors.New("ChatGPT is not configured to use Ollama")
-	}
-	return codexAppApplyProfileChange(ctx, repairCodexAppCatalogAuthVisibility, true, restartConfirmed)
-}
-
-func (c *CodexApp) OllamaRequestCount() uint64 {
-	return codexAppRegularProfileRequestCount()
+	return codexAppApplyProfileChange(ctx, restoreCodexAppProfile, restartConfirmed)
 }
 
 func stopLegacyCodexAppOllamaProfile(ctx context.Context, restartConfirmed bool) (bool, error) {
@@ -1133,65 +1018,6 @@ func codexAppCatalogEntryWithAPISupport(entry json.RawMessage, supported bool) (
 		fields["supported_in_api"] = json.RawMessage("false")
 	}
 	return json.Marshal(fields)
-}
-
-// Repair legacy visibility using the routing catalog without contacting Ollama.
-func repairCodexAppCatalogAuthVisibility() error {
-	configPath, err := codexConfigPath()
-	if err != nil {
-		return fmt.Errorf("find ChatGPT configuration: %w", err)
-	}
-	routingModels, err := codexAppRoutingModels()
-	if err != nil {
-		return fmt.Errorf("read ChatGPT Ollama routing catalog: %w", err)
-	}
-	routed := make(map[string]bool, len(routingModels))
-	for _, model := range routingModels {
-		routed[codexAppCatalogModelKey(model)] = true
-	}
-
-	catalogPath := codexAppModelCatalogPathForConfig(configPath)
-	data, err := os.ReadFile(catalogPath)
-	if err != nil {
-		return fmt.Errorf("read ChatGPT model catalog: %w", err)
-	}
-	catalog, err := parseCodexAppModelCatalog(data)
-	if err != nil {
-		return fmt.Errorf("parse ChatGPT model catalog: %w", err)
-	}
-	changed := false
-	for i, entry := range catalog.Models {
-		slug, err := codexAppRawCatalogSlug(entry)
-		if err != nil {
-			return fmt.Errorf("parse ChatGPT model: %w", err)
-		}
-		want := routed[codexAppCatalogModelKey(slug)]
-		var metadata struct {
-			SupportedInAPI *bool `json:"supported_in_api"`
-		}
-		if err := json.Unmarshal(entry, &metadata); err != nil {
-			return fmt.Errorf("parse ChatGPT model %q: %w", slug, err)
-		}
-		if metadata.SupportedInAPI != nil && *metadata.SupportedInAPI == want {
-			continue
-		}
-		catalog.Models[i], err = codexAppCatalogEntryWithAPISupport(entry, want)
-		if err != nil {
-			return fmt.Errorf("update ChatGPT model %q: %w", slug, err)
-		}
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-	data, err = json.MarshalIndent(catalog, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode ChatGPT model catalog: %w", err)
-	}
-	if err := fileutil.WriteWithBackup(catalogPath, append(data, '\n'), codexAppIntegrationName); err != nil {
-		return fmt.Errorf("update ChatGPT model catalog: %w", err)
-	}
-	return nil
 }
 
 func codexAppOllamaPriorityStart(nativeCatalog codexAppRawModelCatalog, ollamaModelCount int) int {
@@ -1672,7 +1498,10 @@ func defaultCodexAppCodexExecutable() (string, error) {
 	if appPath != "" {
 		switch codexAppGOOS {
 		case "darwin":
-			candidates = append(candidates, filepath.Join(appPath, "Contents", "Resources", "codex"))
+			candidates = append(candidates,
+				filepath.Join(appPath, "Contents", "Resources", "codex-cli", "bin", "codex"),
+				filepath.Join(appPath, "Contents", "Resources", "codex"),
+			)
 		case "windows":
 			appDir := filepath.Dir(appPath)
 			candidates = append(candidates,
@@ -1886,7 +1715,7 @@ func codexAppLaunchOrRestart(prompt string, launchArgs []string) error {
 	return codexAppOpenAfterRestart(restartAppID, restartAppPath, launchArgs)
 }
 
-func codexAppApplyProfileChange(ctx context.Context, change func() error, openWhenStopped, restartConfirmed bool) error {
+func codexAppApplyProfileChange(ctx context.Context, change func() error, restartConfirmed bool) error {
 	if err := codexAppExitContextError(ctx); err != nil {
 		return err
 	}
@@ -1895,13 +1724,7 @@ func codexAppApplyProfileChange(ctx context.Context, change func() error, openWh
 		return err
 	}
 	if !running {
-		if err := change(); err != nil {
-			return err
-		}
-		if openWhenStopped {
-			return codexAppOpenApp(nil)
-		}
-		return nil
+		return change()
 	}
 	if !restartConfirmed {
 		return ErrCodexAppRestartConfirmationRequired
@@ -2293,7 +2116,7 @@ func codexAppDarwinOpenArgs(path string) []string {
 func defaultCodexAppOpenAppPath(path string) error {
 	switch codexAppGOOS {
 	case "windows":
-		return exec.Command("powershell.exe", "-NoProfile", "-Command", "Start-Process -FilePath "+quotePowerShellString(path)).Run()
+		return powerShell(context.Background(), "Start-Process -FilePath "+quotePowerShellString(path)).Run()
 	case "darwin":
 		cmd := exec.Command("open", codexAppDarwinOpenArgs(path)...)
 		cmd.Stdout = os.Stdout
@@ -2305,13 +2128,13 @@ func defaultCodexAppOpenAppPath(path string) error {
 }
 
 func defaultCodexAppOpenStartAppID(appID string) error {
-	return exec.Command("powershell.exe", "-NoProfile", "-Command", "Start-Process "+quotePowerShellString(`shell:AppsFolder\`+appID)).Run()
+	return powerShell(context.Background(), "Start-Process "+quotePowerShellString(`shell:AppsFolder\`+appID)).Run()
 }
 
 func defaultCodexAppQuitApp(ctx context.Context) error {
 	if codexAppGOOS == "windows" {
 		script := `Get-Process ChatGPT,Codex -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { [void]$_.CloseMainWindow() }`
-		return exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", script).Run()
+		return powerShell(ctx, script).Run()
 	}
 
 	scriptErr := exec.CommandContext(ctx, "osascript", "-e", `tell application "ChatGPT" to quit`).Run()
@@ -2371,7 +2194,7 @@ func codexAppMatchingProcessIDs(ctx context.Context) []int {
 
 func codexAppWindowsMatchingProcessIDs(ctx context.Context) []int {
 	script := fmt.Sprintf(`$current = %d; Get-CimInstance Win32_Process -Filter "Name = 'Codex.exe' OR Name = 'codex.exe' OR Name = 'ChatGPT.exe' OR Name = 'chatgpt.exe'" | Where-Object { $_.ProcessId -ne $current -and ((($_.Name -ieq 'Codex.exe' -or $_.Name -ieq 'ChatGPT.exe') -and (($null -eq $_.CommandLine) -or ($_.CommandLine -notlike '* --type=*'))) -or ((($_.Name -ieq 'codex.exe') -or ($_.Name -ieq 'chatgpt.exe')) -and ($_.CommandLine -like '*app-server*'))) } | Select-Object -ExpandProperty ProcessId`, os.Getpid())
-	out, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", script).Output()
+	out, err := powerShell(ctx, script).Output()
 	if err != nil {
 		return nil
 	}
@@ -2391,7 +2214,7 @@ func defaultCodexAppRunningAppPath(ctx context.Context) string {
 		return ""
 	}
 	script := `(Get-Process ChatGPT,Codex -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path } | Select-Object -First 1 -ExpandProperty Path)`
-	out, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", script).Output()
+	out, err := powerShell(ctx, script).Output()
 	if err != nil {
 		return ""
 	}
@@ -2403,7 +2226,7 @@ func defaultCodexAppStartAppID(ctx context.Context) string {
 		return ""
 	}
 	script := `(Get-StartApps | Where-Object { $_.Name -eq 'ChatGPT' -or $_.Name -like 'ChatGPT*' -or $_.Name -eq 'Codex' -or $_.Name -like 'Codex*' } | Select-Object -First 1 -ExpandProperty AppID)`
-	out, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", script).Output()
+	out, err := powerShell(ctx, script).Output()
 	if err != nil {
 		return ""
 	}

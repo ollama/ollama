@@ -43,6 +43,9 @@ type Catalog struct {
 	Others []Model `json:"others"`
 }
 
+// Smallest is the memory that the smallest recommended model needs.
+const Smallest = 4 * format.GigaByte
+
 // recommended are the models the app recommends: those in Ollama's cloud, then
 // those that run here, with the memory each needs.
 var recommended = []api.ModelRecommendation{
@@ -55,7 +58,7 @@ var recommended = []api.ModelRecommendation{
 	{Model: "inkling-2-mini", VRAMBytes: 22 * format.GigaByte},
 	{Model: "gemma4:12b", VRAMBytes: 11 * format.GigaByte},
 	{Model: "gemma4:e4b", VRAMBytes: 7 * format.GigaByte},
-	{Model: "gemma4:e2b", VRAMBytes: 4 * format.GigaByte},
+	{Model: "gemma4:e2b", VRAMBytes: Smallest},
 }
 
 // starters are the models to start with, best first: the first that fits. The
@@ -143,6 +146,10 @@ func Build(installed []api.ListModelResponse, recommended []api.ModelRecommendat
 			m.Name, m.Cloud, m.Installed, m.Size = Label(name), false, true, h.Size
 		case m.Cloud:
 			m.Installed = here
+		case here:
+			// A remote alias already owns this local name. List it
+			// with the other installed models, never as a local download.
+			continue
 		case !Fits(m.Size, room.Bytes):
 			// Too big here: its cloud version, if it has one.
 			cloudName, ok := cloud[name]
