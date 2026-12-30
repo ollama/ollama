@@ -1,4 +1,7 @@
 import type { Element, ElementContent, Root, RootContent } from "hast";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
+import { visit } from "unist-util-visit";
 
 type Direction = "ltr" | "rtl";
 
@@ -33,13 +36,22 @@ export function estimateDirection(text: string): Direction | undefined {
   return rtl / total > RTL_THRESHOLD ? "rtl" : "ltr";
 }
 
-const MESSAGE_CODE =
-  /(^ {0,3}(?:```|~~~)[\s\S]*?(?:^ {0,3}(?:```|~~~)[^\n]*$|$(?![\s\S]))|`[^`\n]*`)/gm;
+const messageParser = unified().use(remarkParse);
 
 // Sent and edited messages show the original text, including the backticks.
-// Count only the words outside code, as we do for a rendered reply.
+// Let Markdown match the delimiters, but keep the raw text outside the code.
 export function messageDirection(text: string) {
-  return estimateDirection(text.replace(MESSAGE_CODE, " ")) ?? "auto";
+  if (RTL_LETTER.test(text) && /`|~~~/.test(text)) {
+    let prose = "";
+    let from = 0;
+    visit(messageParser.parse(text), ["code", "inlineCode"], (node) => {
+      const { start, end } = node.position!;
+      prose += text.slice(from, start.offset) + " ";
+      from = end.offset!;
+    });
+    text = prose + text.slice(from);
+  }
+  return estimateDirection(text) ?? "auto";
 }
 
 function isMath(node: Element): boolean {
@@ -102,6 +114,7 @@ function setDirection(
 
   for (const child of node.children)
     setDirection(child, listDirection, direction ?? inherited);
+  return direction;
 }
 
 /**
@@ -111,6 +124,9 @@ function setDirection(
  */
 export default function rehypeTextDirection() {
   return (tree: Root) => {
-    for (const child of tree.children) setDirection(child);
+    // A top-level numeric table follows the last block with a direction.
+    let preceding: Direction | undefined;
+    for (const child of tree.children)
+      preceding = setDirection(child, undefined, preceding) ?? preceding;
   };
 }

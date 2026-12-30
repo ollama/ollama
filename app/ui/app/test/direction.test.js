@@ -55,6 +55,20 @@ test("commands in sent messages are shown but don't determine direction", () => 
   }
 });
 
+test("sent messages ignore code spans with matching runs of backticks", () => {
+  for (const [text, direction] of [
+    ["شغّل ``ollama run``", "rtl"],
+    ["شغّل ```echo `hello` world```", "rtl"],
+    ["Run ``echo `مرحبا` بالعالم``", "ltr"],
+    ["شغّل ``ollama run`", "ltr"],
+  ]) {
+    const sent = renderToStaticMarkup(createElement(Sent, { text }));
+    assert.ok(sent.includes(`dir="${direction}"`), sent);
+    assert.ok(sent.includes(text));
+    assert.ok(render(text).includes(`<p dir="${direction}">`), text);
+  }
+});
+
 test("each block in a streaming reply has its own direction", () => {
   const html = render(
     "Here is the translation:\n\n## العنوان\n\nمرحبا بالعالم",
@@ -102,6 +116,17 @@ test("numeric tables use the surrounding direction for column spacing", () => {
   );
   assert.match(html, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
   assert.match(html, /<td>4<\/td><td>5<\/td><td>6<\/td>/);
+});
+
+test("top-level numeric tables follow the preceding paragraph", () => {
+  const table = "| 1 | 2 | 3 |\n|---|---|---|\n| 4 | 5 | 6 |";
+  const text = `Here are the results.\n\nهذه هي النتائج\n\n${table}\n\nIn English\n\n${table}`;
+  const html = render(text);
+  assert.match(html, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
+  assert.match(html, /<div class="table-wrap" dir="ltr"><table dir="ltr">/);
+  // A long reply can split into separately rendered pieces as it streams.
+  const long = render("النتائج ".repeat(150) + "\n\n" + table, true);
+  assert.match(long, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
 });
 
 test("code stays left-to-right and doesn't affect surrounding text", () => {

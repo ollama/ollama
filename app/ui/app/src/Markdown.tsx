@@ -157,8 +157,10 @@ export function pieces(text: string): string[] {
   let empty = false;
   for (let at = 0, end; (end = text.indexOf("\n", at)) >= 0; at = end + 1) {
     const line = text.slice(at, end);
-    // One in a list may go on with it.
-    const starts = empty && /^(?![-*+](\s|$)|\d+[.)])\S/.test(line);
+    // A list may continue. Keep a table with its introduction so a table
+    // of numbers can follow the direction of the preceding paragraph.
+    const starts =
+      empty && !line.includes("|") && /^(?![-*+](\s|$)|\d+[.)])\S/.test(line);
     if (starts && !fence && !formula && at - from >= enough) {
       out.push(text.slice(from, at));
       from = at;
