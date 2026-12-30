@@ -221,7 +221,9 @@ func TestAttentionCachesHistoryOnce(t *testing.T) {
 				b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, length), SeqOffsets: []int32{int32(start)}, SeqQueryLens: []int32{int32(length)}}
 				input := mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 1, length, width), 1)
 				layer.attend(input, mlx.FromValues(positions, 1, length), b, tc.state, []*sparseState{{}})
+				// The runner evaluates both slots at every step.
 				k, v := tc.state.State()[0], tc.state.State()[1]
+				mlx.Eval(k, v)
 				if keys := k.Dim(1) * k.Dim(2); v.NumBytes() == 0 || v.NumBytes() > keys {
 					t.Errorf("%s cache at offset %d: V slot holds %d bytes for %d keys (K holds %d), want 1 per key",
 						tc.name, tc.state.Offset(), v.NumBytes(), keys, k.NumBytes())
