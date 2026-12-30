@@ -198,7 +198,7 @@ func TestHandleExistingInstanceSkipsDevelopmentBuild(t *testing.T) {
 		return false
 	}
 
-	if !handleExistingInstance(false) {
+	if !handleExistingInstance(false, false) {
 		t.Fatal("development instance did not continue startup")
 	}
 	if called {
@@ -217,9 +217,30 @@ func TestHandleExistingInstanceReturnsBarrierResult(t *testing.T) {
 	isApp = true
 	for _, want := range []bool{true, false} {
 		killOtherInstances = func() bool { return want }
-		if got := handleExistingInstance(false); got != want {
+		if got := handleExistingInstance(false, false); got != want {
 			t.Fatalf("handleExistingInstance() = %v, want %v", got, want)
 		}
+	}
+}
+
+func TestLoginLaunchLeavesRunningAppAlone(t *testing.T) {
+	oldIsApp, find, kill := isApp, findOtherInstances, killOtherInstances
+	t.Cleanup(func() {
+		isApp, findOtherInstances, killOtherInstances = oldIsApp, find, kill
+	})
+	isApp = true
+	killOtherInstances = func() bool {
+		t.Fatal("login launch attempted to take over the running app")
+		return false
+	}
+	var running []appProcessIdentity
+	findOtherInstances = func() ([]appProcessIdentity, error) { return running, nil }
+	if !handleExistingInstance(true, true) {
+		t.Fatal("login launch stopped with no running app")
+	}
+	running = []appProcessIdentity{{pid: 42}}
+	if handleExistingInstance(true, true) {
+		t.Fatal("login launch continued with an app already running")
 	}
 }
 

@@ -111,6 +111,44 @@ test("switching between update controls cannot restart the app twice", async (t)
   assert.equal(page.get().restarting, false);
 });
 
+test("startup saves only the login item and checks the OS accepted it", async (t) => {
+  t.after(() => delete go["startup.set"]);
+  const changes = [];
+  go["startup.set"] = ({ enabled }) => {
+    changes.push(enabled);
+    return { enabled: false, locked: enabled };
+  };
+  const from = asked.length;
+  assert.equal(await page.setStartAtLogin(false), true);
+  assert.equal(await page.setStartAtLogin(true), false);
+  assert.deepEqual(changes, [false, true]);
+  assert.deepEqual(asked.slice(from), ["startup.set", "startup.set"]);
+});
+
+test("reset checks startup again after a pending read", async (t) => {
+  t.after(() => {
+    delete go["startup.get"];
+    delete go["ollama.reset"];
+  });
+  let finish;
+  go["startup.get"] = () => new Promise((resolve) => (finish = resolve));
+  go["ollama.reset"] = () => {
+    go["startup.get"] = () => ({ enabled: true });
+    return {};
+  };
+  const from = asked.length;
+  const stale = page.refresh("startup");
+  const reset = page.setOllama("reset");
+  await new Promise((resolve) => setImmediate(resolve));
+  finish({ enabled: false });
+  await Promise.all([stale, reset]);
+  assert.deepEqual(asked.slice(from), [
+    "startup.get",
+    "ollama.reset",
+    "startup.get",
+  ]);
+});
+
 test("a late settings refresh cannot undo an opt-out on the next edit", async (t) => {
   t.after(() => {
     delete go["ollama.get"];

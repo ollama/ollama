@@ -10,6 +10,7 @@ import type {
   AppUpdate,
   Block,
   Event,
+  LoginStatus,
   Model,
   Models,
   Ollama,
@@ -410,12 +411,14 @@ export async function boot() {
 // loads it as it starts.
 const loaders = {
   ollama: () => call<Ollama>("ollama.get"),
+  startup: () => call<LoginStatus | null>("startup.get"),
   models: () => call<Models>("model.list"),
   here: () => call<Model[]>("model.here"),
   apps: () => call<Launched[]>("apps.list"),
 };
 type Kept = {
   ollama: Ollama;
+  startup: LoginStatus | null;
   models: Models;
   here: Model[];
   apps: Launched[];
@@ -496,6 +499,11 @@ export async function setOllama(change: Partial<Ollama> | "reset") {
     throw err;
   } finally {
     if (writing === write) writing = undefined;
+    if (change === "reset") {
+      // A shared read from before the reset can still see startup turned off.
+      await looking.startup?.catch(() => {});
+      await refresh("startup").catch(() => {});
+    }
   }
 }
 
@@ -516,8 +524,22 @@ export function useKept<K extends keyof Kept>(
   return [value, error];
 }
 
+export async function setStartAtLogin(enabled: boolean) {
+  try {
+    const status = await call<LoginStatus>("startup.set", { enabled });
+    // A check from when Settings opened can still have the previous value.
+    await looking.startup?.catch(() => {});
+    keep("startup", status);
+    return status.enabled === enabled;
+  } catch (err) {
+    toast(err);
+    refresh("startup").catch(() => {});
+    return false;
+  }
+}
+
 async function prefetch() {
-  const keys: (keyof Kept)[] = ["ollama", "apps"];
+  const keys: (keyof Kept)[] = ["ollama", "startup", "apps"];
   for (const key of keys) refresh(key).catch(() => {});
   refreshAccount();
   // Until it's up there's no telling who's signed in.
@@ -606,6 +628,7 @@ export async function refreshAccount() {
 window.addEventListener("focus", () => {
   refreshAccount();
   refresh("models").catch(() => {});
+  if (state.page === "settings") refresh("startup").catch(() => {});
   if (state.page === "chat" && state.open?.blocks.length)
     call("chat.look", { id: state.open.chat.id }).catch(() => {});
 });

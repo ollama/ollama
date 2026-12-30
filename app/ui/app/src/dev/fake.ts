@@ -493,6 +493,7 @@ export function fake(emit: (e: Event) => void) {
       ? { current: "0.40.0", version: q.get("update")! }
       : undefined,
   };
+  let startAtLogin = true;
   const settings = {
     cloud: true,
     expose: false,
@@ -695,7 +696,15 @@ export function fake(emit: (e: Event) => void) {
       Object.assign(state, { prefs: { ...state.prefs, ...a.prefs } }),
     "ollama.get": () => settings,
     "ollama.set": (a) => Object.assign(settings, a.ollama),
-    "ollama.reset": () => Object.assign(settings, { contextLength: 0 }),
+    "ollama.reset": () => {
+      startAtLogin = true;
+      return Object.assign(settings, { contextLength: 0 });
+    },
+    "startup.get": () => ({ enabled: startAtLogin }),
+    "startup.set": ({ enabled }) => {
+      startAtLogin = enabled;
+      return { enabled };
+    },
     "folder.pick": () => ({ path: "/Users/alex/Documents" }),
     "onboarding.finish": () => (state.onboarding = false),
     "model.list": () => ({ models }),

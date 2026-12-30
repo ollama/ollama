@@ -198,6 +198,9 @@ export type AppState = {
   update?: AppUpdate;
 };
 
+// The operating system can require the person to allow startup there.
+export type LoginStatus = { enabled: boolean; locked?: boolean };
+
 // Ollama is how Ollama runs: today's settings.
 export type Ollama = {
   cloud: boolean;

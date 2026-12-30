@@ -72,6 +72,8 @@ type Host struct {
 	RestartServer func()
 	// AutoUpdate turns downloading updates on or off.
 	AutoUpdate func(on bool)
+	// LoginItem controls starting Ollama in the background at login.
+	LoginItem LoginItem
 	// Update installs the update that's downloaded, and starts the app
 	// again.
 	Update func() error
@@ -149,6 +151,9 @@ func New(ctx context.Context, client *api.Client, st *store.Store, host Host) (*
 	if host.Appearance != nil {
 		host.Appearance(s.saved().Appearance)
 	}
+	if err := s.setupLoginItem(); err != nil {
+		slog.Warn("unable to set up startup at login", "error", err)
+	}
 	s.history.chats = s.chats
 	return s, nil
 }
@@ -181,8 +186,9 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		// is looking at it.
 		Look bool `json:"look"`
 		// Prefs are those to change.
-		Prefs  json.RawMessage `json:"prefs"`
-		Ollama json.RawMessage `json:"ollama"`
+		Prefs   json.RawMessage `json:"prefs"`
+		Ollama  json.RawMessage `json:"ollama"`
+		Enabled *bool           `json:"enabled"`
 		// API is whose API to write a request for.
 		API string `json:"api"`
 		// N is which of a message's files.
@@ -316,6 +322,22 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 			return nil, err
 		}
 		return s.ollama(ctx)
+	case "startup.set":
+		if s.Host.LoginItem == nil || a.Enabled == nil {
+			return nil, errors.New("can't change startup at login")
+		}
+		// A reset also writes the login item.
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
+		if err := s.setStartAtLogin(*a.Enabled); err != nil {
+			return nil, err
+		}
+		fallthrough
+	case "startup.get":
+		if s.Host.LoginItem == nil {
+			return nil, nil
+		}
+		return s.Host.LoginItem.Status()
 	case "folder.pick":
 		if s.Host.PickFolder == nil {
 			return nil, errors.New("type the folder's path")
