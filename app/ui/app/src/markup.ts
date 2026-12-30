@@ -1,4 +1,4 @@
-import type { PhrasingContent, Root } from "mdast";
+import type { Link, PhrasingContent, Root } from "mdast";
 import type {} from "micromark-extension-math";
 import { markdownLineEnding } from "micromark-util-character";
 import type {
@@ -50,7 +50,12 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
       tree = unified().use(remarkParse).use(plugins(text, live)).parse(text);
     }
     const end = text.trimEnd().length;
-    visit(tree, (node, _, parent) => {
+    visit(tree, (node, index, parent) => {
+      if (node.type === "link" && parent && index !== undefined) {
+        const tail = splitComma(node);
+        if (tail)
+          parent.children.splice(index + 1, 0, { type: "text", value: tail });
+      }
       if (node.type === "inlineMath") {
         const { start, end } = node.position!;
         const at = start.offset!;
@@ -86,6 +91,30 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
     return tree;
   };
 };
+
+const autolinks = unified().use(remarkParse).use(remarkGfm);
+
+function splitComma(link: Link) {
+  if (!link.url.endsWith("،")) return;
+  // Only a bare URL starts at its label. Respect explicit links and <URLs>.
+  const label = link.children[0];
+  if (
+    label?.type !== "text" ||
+    label.position?.start.offset !== link.position?.start.offset
+  )
+    return;
+
+  // Let GFM find the boundary as it would for an ASCII comma. This keeps
+  // balanced parentheses in a URL but leaves the closing ")" of "(url)،" out.
+  const block = autolinks.parse(link.url.replaceAll("،", ",")).children[0];
+  const bare = block?.type === "paragraph" && block.children[0];
+  if (!bare || bare.type !== "link") return;
+  const tail = link.url.slice(bare.url.length);
+  if (!tail) return;
+  link.url = link.url.slice(0, bare.url.length);
+  label.value = label.value.slice(0, -tail.length);
+  return tail;
+}
 
 // Extend an open bold or struck span over the remaining inline nodes.
 function tidy(children: PhrasingContent[], text: string) {

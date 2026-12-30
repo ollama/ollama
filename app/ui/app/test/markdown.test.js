@@ -34,6 +34,41 @@ const formulas = (html) =>
 const url = "https://example.org/$file$/index";
 const href = 'href="' + url + '"';
 
+test("a trailing Arabic comma stays outside a bare URL", () => {
+  for (const live of [true, false]) {
+    for (const [address, prefix, suffix] of [
+      ["https://example.org", "", "،"],
+      ["https://example.org/docs?id=12", "(", ")،"],
+      ["https://example.org/wiki/Plan_(A)", "(", ")،"],
+      ["www.example.org/docs", "", "،"],
+    ]) {
+      const dest = address.startsWith("www.") ? "http://" + address : address;
+      assert.equal(
+        render(`راجع ${prefix}${address}${suffix} ثم تابع`, live),
+        `<p>راجع ${prefix}<a href="${dest}">${address}</a>${suffix} ثم تابع</p>`,
+      );
+    }
+  }
+});
+
+test("commas in URL data, explicit links and code stay intact", () => {
+  const path = "https://example.org/a";
+  for (const live of [true, false]) {
+    assert.equal(
+      render(`${path}،b،`, live),
+      `<p><a href="${path}%D8%8Cb">${path}،b</a>،</p>`,
+    );
+    assert.equal(
+      render(`[docs](${path}،) <${path}،> \`${path}،\``, live),
+      `<p><a href="${path}%D8%8C">docs</a> <a href="${path}%D8%8C">${path}،</a> <code>${path}،</code></p>`,
+    );
+    assert.equal(
+      render(`See ${path}%D8%8C, then ${path},b.`, live),
+      `<p>See <a href="${path}%D8%8C">${path}%D8%8C</a>, then <a href="${path},b">${path},b</a>.</p>`,
+    );
+  }
+});
+
 test("brackets, URLs and email addresses inside TeX stay in the formula", () => {
   for (const tex of [
     "T[f](x)",
