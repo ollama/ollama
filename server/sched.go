@@ -452,7 +452,13 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 						runner.expireTimer.Stop()
 						runner.expireTimer = nil
 					}
-					s.expiredCh <- runner
+					// This loop also drains expiredCh, so it cannot wait to send.
+					go func() {
+						select {
+						case s.expiredCh <- runner:
+						case <-ctx.Done():
+						}
+					}()
 				} else if runner.expireTimer == nil {
 					slog.Debug("runner with non-zero duration has gone idle, adding timer", "runner", runner, "duration", runner.sessionDuration)
 					runner.expireTimer = time.AfterFunc(runner.sessionDuration, func() {
