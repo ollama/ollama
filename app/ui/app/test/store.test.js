@@ -721,6 +721,34 @@ test("math can appear in a link label without changing its destination", () => {
   }
 });
 
+test("brackets and arguments in a formula stay together", () => {
+  const link = "[docs](https://example.org/$file$/index)";
+  for (const live of [false, true]) {
+    for (const [source, tex] of [
+      ["\\(\\mathcal{F}[f](\\xi)\\)", "\\mathcal{F}[f](\\xi)"],
+      ["$T[f](x)$", "T[f](x)"],
+      ["\\(E[X](t)\\)", "E[X](t)"],
+      ["$T[f](x) + T[g](y)$", "T[f](x) + T[g](y)"],
+    ]) {
+      assert.equal(
+        markup(source + " and " + link, live),
+        "$$" + tex + "$$ and " + link,
+      );
+    }
+    assert.equal(
+      markup("\\(\\mathcal{F}[f](\\xi)\\)", live),
+      "\n$$\n\\mathcal{F}[f](\\xi)\n$$\n",
+    );
+    assert.equal(markup("$T[f](x)$", live), "$$T[f](x)$$");
+    const definition = "\n\n[x]: https://example.org/$file$";
+    assert.equal(
+      markup("$T[f][x]$" + definition, live),
+      "$$T[f][x]$$" + definition,
+    );
+  }
+  assert.equal(markup("Given $T[f](x)", true), "Given ");
+});
+
 test("opening a chat asks for nothing to be done in it", async () => {
   asked.length = 0;
   await page.openChat("b");

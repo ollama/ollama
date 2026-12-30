@@ -29,9 +29,19 @@ export function markup(text: string, live: boolean): string {
     kept.push(s);
     return `\uE000${kept.length - 1}\uE001`;
   };
+  const restore = (s: string) =>
+    s.replace(/\uE000(\d+)\uE001/g, (_, n: string) => kept[Number(n)]);
+  // Escape the marker itself when it occurs in the reply.
+  const plain = (s: string) => s.replace(/\uE000/g, keep);
+  let pending = "";
   const prose = (s: string, last: boolean) => {
-    const rendered = math(s, live && last);
-    return live ? rendered.replace(/\$\$[\s\S]*?\$\$|\uE000/g, keep) : rendered;
+    const rendered = math(pending + plain(s), live && last);
+    pending = "";
+    // A formula can contain a saved link destination. Restore it before
+    // setting the whole formula aside for streaming cleanup.
+    return live
+      ? rendered.replace(/\$\$[\s\S]*?\$\$/g, (tex) => keep(restore(tex)))
+      : rendered;
   };
   let out = "";
   let from = 0;
@@ -51,10 +61,16 @@ export function markup(text: string, live: boolean): string {
       if (!literal.has(token.type)) continue;
       const start = token.start.offset;
       if (start < from) continue;
-      out += prose(text.slice(from, start), false);
+      const before = text.slice(from, start);
       from = token.end.offset;
       const value = text.slice(start, from);
-      out += live ? keep(value) : value;
+      // Markdown reads [f](x) in $T[f](x)$ as a link. Hide its destination
+      // without separating the opening and closing formula delimiters.
+      if (token.type === "resource" || token.type === "reference") {
+        pending += plain(before) + keep(value);
+        continue;
+      }
+      out += prose(before, false) + keep(value);
       if (token.type === "codeFenced" || token.type === "codeIndented") {
         afterCode = out.length;
       }
@@ -72,9 +88,8 @@ export function markup(text: string, live: boolean): string {
   } else {
     out += prose(text.slice(from), true);
   }
-  if (!live) return out;
-  const shown = out.slice(0, afterCode) + tidy(out.slice(afterCode));
-  return shown.replace(/\uE000(\d+)\uE001/g, (_, n: string) => kept[Number(n)]);
+  if (live) out = out.slice(0, afterCode) + tidy(out.slice(afterCode));
+  return restore(out);
 }
 
 // begun says a reply streaming in has something to show yet.
