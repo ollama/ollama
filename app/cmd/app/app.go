@@ -31,7 +31,7 @@ import (
 
 var appStore *store.Store
 
-const thirdPartyNotices = "THIRD_PARTY_NOTICES.txt"
+const licensesFile = "LICENSES.txt"
 
 // A session ending and a normal Quit can overlap. Both must wait for the
 // same final save before the process goes away.

@@ -20,7 +20,6 @@ set(notices "Ollama third-party notices\n\nDesktop UI\n==========\n\n${ui}\n")
 # Include extensions such as JSON_LICENSE.MIT and METAL_CPP_LICENSE.txt.
 file(GLOB licenses LIST_DIRECTORIES FALSE RELATIVE "${OUTPUT_DIR}"
     "${OUTPUT_DIR}/*_LICENSE*" "${OUTPUT_DIR}/*_NOTICE*" "${OUTPUT_DIR}/*_COPYING*")
-list(REMOVE_ITEM licenses "THIRD_PARTY_NOTICES.txt")
 foreach(required IN ITEMS GO_LICENSE LLAMA_CPP_LICENSE LLAMA_CPP_VENDORS_LICENSE CPP_HTTPLIB_LICENSE)
     if(NOT required IN_LIST licenses)
         message(FATAL_ERROR "Missing ${required} in ${OUTPUT_DIR}")
@@ -35,4 +34,4 @@ foreach(license IN LISTS licenses)
         "================================================================================\n"
         "${contents}\n")
 endforeach()
-file(WRITE "${OUTPUT_DIR}/THIRD_PARTY_NOTICES.txt" "${notices}")
+file(WRITE "${OUTPUT_DIR}/LICENSES.txt" "${notices}")

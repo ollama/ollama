@@ -455,7 +455,7 @@ func LaunchNewApp() {
 }
 
 func openLicenses() error {
-	path := filepath.Join(filepath.Dir(ollamaPath), thirdPartyNotices)
+	path := filepath.Join(filepath.Dir(ollamaPath), licensesFile)
 	return exec.Command("/usr/bin/open", path).Run()
 }
 

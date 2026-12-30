@@ -240,7 +240,7 @@ func LaunchNewApp() {
 }
 
 func openLicenses() error {
-	path, err := windows.UTF16PtrFromString(filepath.Join(appPath, "lib", "ollama", thirdPartyNotices))
+	path, err := windows.UTF16PtrFromString(filepath.Join(appPath, "lib", "ollama", licensesFile))
 	if err != nil {
 		return err
 	}
