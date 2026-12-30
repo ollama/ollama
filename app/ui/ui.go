@@ -70,7 +70,7 @@ type Host struct {
 	// RestartServer starts the Ollama server again, for the settings it
 	// reads only when it starts.
 	RestartServer func()
-	// AutoUpdate turns downloading updates on or off.
+	// AutoUpdate runs after a change to automatic downloads or the update channel.
 	AutoUpdate func(on bool)
 	// LoginItem controls starting Ollama in the background at login.
 	LoginItem LoginItem

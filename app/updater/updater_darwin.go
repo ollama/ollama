@@ -99,7 +99,7 @@ func (u *Updater) startInstall(interactive bool) error {
 
 func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 	bundle := stage.path()
-	if err := u.installBundle(bundle, u.bundlePath, interactive, verifyExtractedBundle); err != nil {
+	if err := u.installBundle(bundle, u.bundlePath, stage.Release, interactive, verifyExtractedBundle); err != nil {
 		if errors.Is(err, errInvalidBundle) || errors.Is(err, ErrUpdateObsolete) {
 			stage.discard()
 		}
@@ -130,7 +130,7 @@ func resolveBundlePath(path string) (string, error) {
 	return installed, nil
 }
 
-func (u *Updater) installBundle(archive, installed string, interactive bool, verify func(string) error) error {
+func (u *Updater) installBundle(archive, installed string, release Release, interactive bool, verify func(string) error) error {
 	installed, err := resolveBundlePath(installed)
 	if err != nil {
 		return err
@@ -154,7 +154,7 @@ func (u *Updater) installBundle(archive, installed string, interactive bool, ver
 		err = os.ErrPermission
 	} else {
 		err = withPreparedBundle(file, installed, verify, func(candidate string) error {
-			if !interactive && !u.automaticUpdatesEnabled() {
+			if !u.allows(release, interactive) {
 				return errAutomaticUpdatesDisabled
 			}
 			// A writable parent can allow a swap even when cleanup would fail.

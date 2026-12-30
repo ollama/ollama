@@ -227,7 +227,8 @@ type Ollama struct {
 	ContextLength        int `json:"contextLength"`
 	DefaultContextLength int `json:"defaultContextLength,omitempty"`
 	// AutoUpdate downloads updates when they're out.
-	AutoUpdate bool `json:"autoUpdate"`
+	AutoUpdate     bool `json:"autoUpdate"`
+	PreviewUpdates bool `json:"previewUpdates"`
 }
 
 // ollama returns how Ollama runs.
@@ -251,12 +252,13 @@ func (s *Server) ollama(ctx context.Context) (Ollama, error) {
 
 func ollamaSettings(settings store.Settings, disabled bool, source string) Ollama {
 	o := Ollama{
-		Cloud:         !disabled,
-		CloudLocked:   source == "env" || source == "both",
-		Expose:        settings.Expose,
-		Models:        settings.Models,
-		ContextLength: settings.ContextLength,
-		AutoUpdate:    settings.AutoUpdateEnabled,
+		Cloud:          !disabled,
+		CloudLocked:    source == "env" || source == "both",
+		Expose:         settings.Expose,
+		Models:         settings.Models,
+		ContextLength:  settings.ContextLength,
+		AutoUpdate:     settings.AutoUpdateEnabled,
+		PreviewUpdates: settings.PreviewUpdates,
 	}
 	if o.Models == "" {
 		o.Models = envconfig.Models()
@@ -299,6 +301,7 @@ func (s *Server) setOllama(change json.RawMessage) error {
 	}
 	n := old
 	n.Expose, n.Models, n.ContextLength, n.AutoUpdateEnabled = o.Expose, o.Models, o.ContextLength, o.AutoUpdate
+	n.PreviewUpdates = o.PreviewUpdates
 	if err := s.Store.SetSettings(n); err != nil {
 		return err
 	}
@@ -308,7 +311,7 @@ func (s *Server) setOllama(change json.RawMessage) error {
 		err = s.Store.SetCloudEnabled(o.Cloud)
 		restart = restart || err == nil
 	}
-	if old.AutoUpdateEnabled != n.AutoUpdateEnabled && s.Host.AutoUpdate != nil {
+	if (old.AutoUpdateEnabled != n.AutoUpdateEnabled || old.PreviewUpdates != n.PreviewUpdates) && s.Host.AutoUpdate != nil {
 		s.Host.AutoUpdate(n.AutoUpdateEnabled)
 	}
 	if restart && s.Host.RestartServer != nil {

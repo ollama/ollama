@@ -56,6 +56,15 @@ func (c *updateController) offer(version string) {
 	c.show(c.state, c.version)
 }
 
+func (c *updateController) clearObsolete() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state == ui.UpdateReady && !c.pending() {
+		c.state, c.version = ui.UpdateNone, ""
+		c.show(c.state, c.version)
+	}
+}
+
 func (c *updateController) start() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

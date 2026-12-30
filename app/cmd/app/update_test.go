@@ -16,6 +16,25 @@ import (
 	"github.com/ollama/ollama/app/updater"
 )
 
+func TestClearObsoleteOffer(t *testing.T) {
+	pending := true
+	var state ui.UpdateState
+	c := updateController{
+		pending: func() bool { return pending },
+		show:    func(s ui.UpdateState, _ string) { state = s },
+	}
+	c.offer("v2-rc1")
+	c.clearObsolete()
+	if state != ui.UpdateReady {
+		t.Fatal("lost a valid offer")
+	}
+	pending = false
+	c.clearObsolete()
+	if state != ui.UpdateNone || c.version != "" {
+		t.Fatal("kept a preview offer after opting out")
+	}
+}
+
 func TestManualUpdate(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string

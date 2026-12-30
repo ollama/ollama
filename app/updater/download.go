@@ -64,7 +64,7 @@ func (u *Updater) Download(ctx context.Context, release Release) error {
 
 	// Register cancellation before reading settings, so a concurrent toggle
 	// either cancels this context or is observed here.
-	if !u.automaticUpdatesEnabled() {
+	if !u.allows(release, false) {
 		return errAutomaticUpdatesDisabled
 	}
 
@@ -264,7 +264,7 @@ func (u *Updater) downloadAttempt(ctx context.Context, release Release) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !u.automaticUpdatesEnabled() {
+	if !u.allows(release, false) {
 		return errAutomaticUpdatesDisabled
 	}
 	if err := stage.publish(); err != nil {

@@ -225,11 +225,14 @@ func main() {
 				done <- osrv.Run(octx)
 			}()
 		},
-		AutoUpdate: func(bool) { appUpdater.PreferencesChanged() },
-		Update:     desktopUpdate.start,
-		Notify:     notify,
-		Reveal:     reveal,
-		Awake:      keepAwake,
+		AutoUpdate: func(bool) {
+			appUpdater.PreferencesChanged()
+			desktopUpdate.clearObsolete()
+		},
+		Update: desktopUpdate.start,
+		Notify: notify,
+		Reveal: reveal,
+		Awake:  keepAwake,
 	})
 	if err != nil {
 		slog.Error("failed to start the chats", "error", err)

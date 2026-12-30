@@ -559,6 +559,7 @@ func TestMigrationFromV19(t *testing.T) {
 	if _, err := db.conn.Exec(`
 		ALTER TABLE settings DROP COLUMN appearance;
 		ALTER TABLE settings DROP COLUMN developer_mode;
+		ALTER TABLE settings DROP COLUMN preview_updates;
 		ALTER TABLE chats DROP COLUMN folder;
 		ALTER TABLE chats DROP COLUMN approval_mode;
 		ALTER TABLE chats DROP COLUMN pinned;
@@ -580,7 +581,7 @@ func TestMigrationFromV19(t *testing.T) {
 		t.Fatal(err)
 	}
 	settings, err := db.getSettings()
-	if err != nil || settings.SelectedModel != "llama4" || settings.Appearance != "" || settings.DeveloperMode {
+	if err != nil || settings.SelectedModel != "llama4" || settings.Appearance != "" || settings.DeveloperMode || settings.PreviewUpdates {
 		t.Errorf("settings = %+v, %v", settings, err)
 	}
 	chat, err := db.getChat("a")

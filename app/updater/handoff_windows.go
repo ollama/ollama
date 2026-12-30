@@ -193,7 +193,7 @@ func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent win
 	if err := inno.CheckRunning(); err != nil {
 		return false, err
 	}
-	if !interactive && !u.automaticUpdatesEnabled() {
+	if !u.allows(stage.Release, interactive) {
 		return false, errAutomaticUpdatesDisabled
 	}
 	cmd := inno.Command(stage.path(), u.upgradeLogFile(), interactive)

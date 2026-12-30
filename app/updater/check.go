@@ -33,6 +33,12 @@ func (u *Updater) Check(ctx context.Context) (*Release, error) {
 	query.Set("os", runtime.GOOS)
 	query.Set("arch", runtime.GOARCH)
 	query.Set("version", u.version)
+	preview := u.preferences().PreviewUpdates
+	if preview {
+		query.Set("channel", "preview")
+	} else {
+		query.Set("channel", "stable")
+	}
 	query.Set("ts", strconv.FormatInt(time.Now().Unix(), 10))
 	if runtime.GOOS == "darwin" && u.store != nil {
 		if id, err := u.store.ID(); err == nil && id != "" {
@@ -87,5 +93,6 @@ func (u *Updater) Check(ctx context.Context) (*Release, error) {
 	if r.Version == "" {
 		r.Version = path.Base(path.Dir(artifact.Path))
 	}
+	r.Preview = preview
 	return &r, nil
 }

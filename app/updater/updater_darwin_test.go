@@ -74,7 +74,7 @@ func TestInstallBundle(t *testing.T) {
 	for _, test := range []string{
 		"success", "symlink", "newer installed", "same version", "corrupt archive",
 		"invalid signature", "failed exchange", "read-only contents", "protected parent",
-		"disabled during verification", "window during verification",
+		"disabled during verification", "channel changed", "window during verification",
 	} {
 		t.Run(test, func(t *testing.T) {
 			dir := t.TempDir()
@@ -137,13 +137,15 @@ func TestInstallBundle(t *testing.T) {
 			}
 			u := testUpdater(t)
 			verified := false
-			err := u.installBundle(archive, entry, false, func(candidate string) error {
+			err := u.installBundle(archive, entry, testRelease(), false, func(candidate string) error {
 				check(filepath.Join(installed, binary), "old")
 				check(filepath.Join(candidate, "Contents/Resources/link"), "new")
 				verified = true
 				switch test {
 				case "invalid signature":
 					return errors.New("signature rejected")
+				case "channel changed":
+					u.store = testStore{enabled: true, preview: true}
 				case "disabled during verification":
 					u.store = testStore{enabled: false}
 				case "window during verification":
@@ -182,7 +184,7 @@ func TestInstallBundle(t *testing.T) {
 				t.Fatalf("expected invalid=%v for install error %v", invalid, err)
 			}
 			discard := invalid || errors.Is(err, ErrUpdateObsolete)
-			if test == "disabled during verification" && !errors.Is(err, errAutomaticUpdatesDisabled) {
+			if (test == "disabled during verification" || test == "channel changed") && !errors.Is(err, errAutomaticUpdatesDisabled) {
 				t.Fatalf("did not recheck preference before swapping: %v", err)
 			}
 			if test == "window during verification" && !errors.Is(err, errWindowOpened) {
@@ -200,7 +202,7 @@ func TestInstallBundle(t *testing.T) {
 				check(filepath.Join(installed, binary), "old")
 			}
 			if !success && !discard {
-				// A deferred update must still work from the menu using the same ZIP.
+				// A deferred update is still available from the menu on the same channel.
 				if test == "protected parent" {
 					if err := os.Chmod(dir, 0o755); err != nil {
 						t.Fatal(err)
@@ -211,14 +213,20 @@ func TestInstallBundle(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if err := u.installBundle(archive, entry, true, func(candidate string) error {
+				err := u.installBundle(archive, entry, testRelease(), true, func(candidate string) error {
 					check(filepath.Join(candidate, binary), "new")
 					return nil
-				}); err != nil {
+				})
+				if test == "channel changed" {
+					if !errors.Is(err, errAutomaticUpdatesDisabled) {
+						t.Fatalf("manual retry on another channel: %v", err)
+					}
+					check(filepath.Join(installed, binary), "old")
+				} else if err != nil {
 					t.Fatalf("manual retry: %v", err)
 				}
 			}
-			if !discard {
+			if !discard && test != "channel changed" {
 				check(filepath.Join(installed, binary), "new")
 			}
 			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
