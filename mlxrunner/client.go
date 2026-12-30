@@ -283,10 +283,7 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 	resp, err := c.client.Do(httpReq)
 	ready()
 	if err != nil {
-		if errMsg := c.status.LastError(); errMsg != "" {
-			return fmt.Errorf("mlx runner failed: %s", errMsg)
-		}
-		return err
+		return c.transportError(ctx, err)
 	}
 	defer resp.Body.Close()
 
@@ -330,16 +327,23 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		return c.transportError(ctx, err)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := scanner.Err(); err != nil {
-		if errMsg := c.status.LastError(); errMsg != "" {
-			return fmt.Errorf("mlx runner failed: %s", errMsg)
-		}
-		return err
-	}
 	return fmt.Errorf("mlx runner stream ended without a final response: %w", io.ErrUnexpectedEOF)
+}
+
+func (c *Client) transportError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errMsg := c.status.LastError(); errMsg != "" {
+		return fmt.Errorf("mlx runner failed: %s", errMsg)
+	}
+	return err
 }
 
 func (c *Client) Chat(ctx context.Context, req llm.ChatRequest, fn func(llm.ChatResponse)) error {

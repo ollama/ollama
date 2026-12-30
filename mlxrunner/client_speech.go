@@ -28,12 +28,7 @@ func (c *Client) Speech(ctx context.Context, input llm.SpeechRequest, fn func([]
 	req.Header.Set("Content-Type", "application/json")
 	res, err := c.client.Do(req)
 	if err != nil {
-		if c.status != nil {
-			if errMsg := c.status.LastError(); errMsg != "" {
-				return fmt.Errorf("mlx runner failed: %s", errMsg)
-			}
-		}
-		return err
+		return c.transportError(ctx, err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
