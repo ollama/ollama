@@ -96,18 +96,20 @@ func (p *DeepSeekV41Parser) Add(chunk string, done bool) (content, thinking stri
 			at := strings.Index(p.buffer, deepseek41CallsClose)
 			if at < 0 {
 				if done {
+					p.buffer = ""
+					p.state = deepseek41Content
 					return content, thinking, calls, fmt.Errorf("incomplete DeepSeek V4.1 tool call block")
 				}
 				return content, thinking, calls, nil
 			}
 			parsed, parseErr := parseDeepSeek41Calls(p.buffer[:at], p.callIndex)
+			p.buffer = p.buffer[at+len(deepseek41CallsClose):]
+			p.state = deepseek41Content
 			if parseErr != nil {
 				return content, thinking, calls, parseErr
 			}
 			calls = append(calls, parsed...)
 			p.callIndex += len(parsed)
-			p.buffer = p.buffer[at+len(deepseek41CallsClose):]
-			p.state = deepseek41Content
 			continue
 		}
 	}

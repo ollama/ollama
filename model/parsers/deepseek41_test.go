@@ -113,3 +113,24 @@ func TestDeepSeekV41ParserByteByByte(t *testing.T) {
 		t.Fatalf("parsed = content %q, thinking %q, calls %+v", content, thinking, calls)
 	}
 }
+
+func TestDeepSeekV41ParserRecoversAfterMalformedOrIncompleteBlock(t *testing.T) {
+	p := &DeepSeekV41Parser{}
+	p.Init(nil, nil, &api.ThinkValue{Value: false})
+	if _, _, _, err := p.Add("<｜DSML｜ calls>bad</｜DSML｜ calls>", false); err == nil {
+		t.Fatal("expected error for malformed tool call block")
+	}
+	content, thinking, calls, err := p.Add("after", true)
+	if err != nil || content != "after" || thinking != "" || len(calls) != 0 {
+		t.Fatalf("after malformed block = %q, %q, %+v, %v", content, thinking, calls, err)
+	}
+
+	p.Init(nil, nil, &api.ThinkValue{Value: false})
+	if _, _, _, err := p.Add("<｜DSML｜ calls>unterminated", true); err == nil {
+		t.Fatal("expected error for incomplete tool call block")
+	}
+	content, thinking, calls, err = p.Add("fresh", true)
+	if err != nil || content != "fresh" || thinking != "" || len(calls) != 0 {
+		t.Fatalf("after incomplete block = %q, %q, %+v, %v", content, thinking, calls, err)
+	}
+}
