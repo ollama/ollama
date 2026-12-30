@@ -24,15 +24,26 @@ const TEXT_BLOCKS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6"]);
 const LISTS = new Set(["ul", "ol"]);
 
 export function estimateDirection(text: string): Direction | undefined {
+  if (!RTL_LETTER.test(text)) return LETTER.test(text) ? "ltr" : undefined;
+
+  // In a translation request the quoted words can be in a different language.
+  // Count them only if there's no prose outside the quotes.
+  const outside = text.replace(/"[^"\n]*"|“[^“”\n]*”|«[^«»\n]*»/g, " ");
+  if (LETTER.test(outside)) text = outside;
+
+  let first: Direction | undefined;
   let rtl = 0;
   let total = 0;
   for (const word of text.split(/\s+/)) {
     const letter = word.match(LETTER)?.[0];
     if (!letter) continue;
+    const right = RTL_LETTER.test(letter);
+    first ??= right ? "rtl" : "ltr";
     total++;
-    if (RTL_LETTER.test(letter)) rtl++;
+    if (right) rtl++;
   }
-  if (total === 0) return undefined;
+  // With just one word in each script, follow the first, as in "Translate مرحبا".
+  if (total <= 2) return first;
   return rtl / total > RTL_THRESHOLD ? "rtl" : "ltr";
 }
 
@@ -99,16 +110,23 @@ function setDirection(
     // a list still follow their own words.
     listDirection ??= estimateDirection(proseText(node));
     direction = listDirection;
+  } else if (tagName === "table") {
+    // Translated cells can outnumber the words in the header as rows arrive.
+    // Keep the header's column order and let numeric tables follow the prose.
+    const header = node.children.find(
+      (child) => child.type === "element" && child.tagName === "thead",
+    );
+    direction =
+      (header && estimateDirection(proseText(header))) ??
+      estimateDirection(proseText(node)) ??
+      inherited;
   } else if (
     TEXT_BLOCKS.has(tagName) ||
     tagName === "blockquote" ||
-    tagName === "table" ||
     tagName === "td" ||
     tagName === "th"
   ) {
     direction = estimateDirection(proseText(node));
-    // The column spacing uses the table's dir even when it only has numbers.
-    if (tagName === "table") direction ??= inherited;
   }
   if (direction) node.properties.dir = direction;
 

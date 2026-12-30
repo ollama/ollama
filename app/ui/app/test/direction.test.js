@@ -42,6 +42,34 @@ test("sent messages use the same direction as replies", () => {
   assert.match(render(text), /<p dir="rtl">/);
 });
 
+test("translation prompts follow the surrounding language", () => {
+  for (const [text, direction] of [
+    ["Translate مرحبا", "ltr"],
+    ["Translate “صباح الخير”", "ltr"],
+    ['What does "איך קוראים לך" mean?', "ltr"],
+    ["ترجم Hello", "rtl"],
+    ['ترجم "Good morning"', "rtl"],
+    ["“مرحبا بالعالم”", "rtl"],
+  ]) {
+    const sent = renderToStaticMarkup(createElement(Sent, { text }));
+    assert.ok(sent.includes(`dir="${direction}"`), sent);
+    assert.ok(render(text).includes(`<p dir="${direction}">`), text);
+  }
+});
+
+test("translation rows don't reverse the column order as a table grows", () => {
+  const table = "| Button | Translation |\n|---|---|\n| Save | حفظ |";
+  for (const text of [table, table + "\n| Open | فتح ملف جديد |"]) {
+    const html = render(text, true);
+    assert.match(html, /<div class="table-wrap" dir="ltr"><table dir="ltr">/);
+    assert.match(html, /<td dir="ltr">Save<\/td><td dir="rtl">حفظ<\/td>/);
+  }
+  const rtl = render(
+    "| الزر | الترجمة |\n|---|---|\n| افتح | Open a file from disk |",
+  );
+  assert.match(rtl, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
+});
+
 test("commands in sent messages are shown but don't determine direction", () => {
   for (const [text, direction] of [
     ["شغّل `ollama run gemma3 --verbose`", "rtl"],
