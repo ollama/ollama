@@ -73,7 +73,7 @@ export function Settings() {
     setResetting(true);
     try {
       await setOllama("reset");
-      showThinking(false);
+      showThinking(true);
       const first = {
         agent: false,
         webSearch: false,

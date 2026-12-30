@@ -142,7 +142,7 @@ let state: State = {
   reply: null,
   wide: false,
   keys: false,
-  thinking: localStorage.getItem(thinkingKey) === "shown",
+  thinking: localStorage.getItem(thinkingKey) !== "hidden",
 };
 
 const subscribers = new Set<() => void>();
