@@ -12,7 +12,7 @@ import (
 	"github.com/ollama/ollama/mlx/quant"
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/nn"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 
 	"github.com/ollama/ollama/mlxrunner/model"
 )

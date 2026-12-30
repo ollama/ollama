@@ -621,7 +621,7 @@ func TestChatPromptGlimmer15ImageLookalikes(t *testing.T) {
 	if err != nil || len(media) != 3 {
 		t.Fatalf("media = %v, err = %v", media, err)
 	}
-	for i, marker := range []string{"[img-0]", "[img-1] explain [img-file]", "[img-2]"} {
+	for i, marker := range []string{"[img-0]", "[img-1]explain [img-file]", "[img-2]"} {
 		if start := strings.Index(prompt, marker); start < 0 || !slices.Equal(media[i].TagOffsets, []int{start}) {
 			t.Errorf("image %d offsets %v, want [%d] in %q", i, media[i].TagOffsets, start, prompt)
 		}

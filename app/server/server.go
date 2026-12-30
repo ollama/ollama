@@ -301,7 +301,6 @@ func openRotatingLog() (io.WriteCloser, error) {
 // Attempt to retrieve inference compute information from the server
 // log.  Set ctx to timeout to control how long to wait for the logs to appear
 func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
-	info := &InferenceInfo{}
 	computeMarker := regexp.MustCompile(`inference compute.*library=`)
 	defaultCtxMarker := regexp.MustCompile(`vram-based default context`)
 	defaultCtxRegex := regexp.MustCompile(`default_num_ctx=(\d+)`)
@@ -368,6 +367,7 @@ func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
 			continue
 		}
 		defer file.Close()
+		info := &InferenceInfo{}
 		scanner := bufio.NewScanner(file)
 		for scanner.Scan() {
 			line := scanner.Text()

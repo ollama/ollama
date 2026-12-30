@@ -26,11 +26,13 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
+	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -127,6 +129,7 @@ type CompletionRequest struct {
 	Segments     []llm.PromptSegment `json:",omitempty"` // Prompt split into markup and message content
 	Media        []llm.MediaData
 	Format       json.RawMessage
+	ToolGrammar  string `json:",omitempty"`
 	Options      api.Options
 	Logprobs     bool
 	TopLogprobs  int
@@ -257,6 +260,9 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		TopLogprobs:  req.TopLogprobs,
 		JSONDocument: req.JSONDocument,
 	}
+	if creq.Format == nil && !req.JSONDocument {
+		creq.ToolGrammar = req.Grammar
+	}
 	if req.Options != nil {
 		creq.Options = *req.Options
 	}
@@ -273,7 +279,9 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
+	ready := metrics.FromContext(ctx).Wait()
 	resp, err := c.client.Do(httpReq)
+	ready()
 	if err != nil {
 		if errMsg := c.status.LastError(); errMsg != "" {
 			return fmt.Errorf("mlx runner failed: %s", errMsg)
@@ -284,6 +292,10 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
+		var tooLong errtypes.PromptTooLongError
+		if resp.StatusCode == http.StatusBadRequest && json.Unmarshal(respBody, &tooLong) == nil && tooLong.Valid() {
+			return tooLong
+		}
 		return api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(respBody))}
 	}
 
@@ -732,6 +744,12 @@ func (c *Client) currentMemory() uint64 {
 // MemorySize implements llm.LlamaServer.
 func (c *Client) MemorySize() (total, vram uint64) {
 	mem := c.currentMemory()
+	return mem, mem
+}
+
+// LastMemorySize returns the memory from the last health check.
+func (c *Client) LastMemorySize() (total, vram uint64) {
+	mem := c.memory.Load()
 	return mem, mem
 }
 
