@@ -21,6 +21,7 @@ import (
 
 const (
 	defaultStreams = 64
+	largeDownload  = 16 << 30
 	checkpoint     = 2 * time.Second
 
 	// Requests beyond the first few have to be worth it: on a slow link, more
@@ -62,6 +63,7 @@ func Download(ctx context.Context, opts DownloadOptions) error {
 	entries := make([]*blob, len(opts.Blobs))
 	byDigest := make(map[string]*blob)
 	var missing []*blob
+	var pending int64
 	for i, e := range opts.Blobs {
 		b := byDigest[e.Digest]
 		if b == nil {
@@ -71,6 +73,7 @@ func Download(ctx context.Context, opts DownloadOptions) error {
 				b.received.Store(b.Size)
 			} else {
 				missing = append(missing, b)
+				pending += b.Size
 			}
 		}
 		if e.Size < 0 || e.Size != b.Size {
@@ -99,7 +102,7 @@ func Download(ctx context.Context, opts DownloadOptions) error {
 		token:   opts.Token,
 		streams: cmp.Or(max(0, opts.MaxStreams), defaultStreams),
 	}
-	d.client = d.downloadClient()
+	d.client = d.downloadClient(pending)
 	defer d.client.CloseIdleConnections()
 	d.idle.L = &d.mu
 	ctx, d.cancel = context.WithCancelCause(ctx)
@@ -287,7 +290,7 @@ func (d *downloader) take(ctx context.Context) (context.Context, *part) {
 	for ctx.Err() == nil {
 		var p *part
 		if n := len(d.active); n < fewStreams || d.speed >= float64(n*streamRate) {
-			// Every other worker could have started two more parts since.
+			// Let each worker get at least two regular chunks ahead.
 			p = d.takeOver(2 * int64(d.streams) * chunkSize)
 			if p == nil {
 				p = d.takeNext()

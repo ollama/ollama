@@ -88,10 +88,16 @@ func (b *blob) open() error {
 	setSparse(f)
 	b.file = f
 
+	// Double the range only if this file alone can still give the
+	// default pool eight waves of work. Keep smaller shards fine-grained.
+	size := chunkSize
+	if b.Size >= largeDownload {
+		size *= 2
+	}
 	var off, have int64
 	for _, w := range append(written, [2]int64{b.Size, b.Size}) {
-		for ; off < w[0]; off += chunkSize {
-			b.parts = append(b.parts, &part{b: b, start: off, off: off, claimed: off, end: min(off+chunkSize, w[0])})
+		for ; off < w[0]; off += size {
+			b.parts = append(b.parts, &part{b: b, start: off, off: off, claimed: off, end: min(off+size, w[0])})
 		}
 		if off = w[1]; w[0] < w[1] {
 			b.parts = append(b.parts, &part{b: b, start: w[0], off: w[1], claimed: w[1], end: w[1], resumed: true})

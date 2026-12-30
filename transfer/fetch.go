@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"time"
 )
@@ -338,9 +339,18 @@ func (d *downloader) refreshToken(ctx context.Context, challenge AuthChallenge, 
 // downloadClient returns a client that follows the redirects a registry is
 // allowed to make, without passing on its credentials. It doesn't use HTTP/2,
 // which would put every request on one connection to share its speed.
-func (d *downloader) downloadClient() *http.Client {
+func (d *downloader) downloadClient(pending int64) *http.Client {
 	base := d.base.String()
-	client := *cmp.Or(d.opts.Client, newCheckedClient(base, d.opts.AllowPrivateHosts, false))
+	var client http.Client
+	if d.opts.Client != nil {
+		client = *d.opts.Client
+	} else {
+		tr := newCheckedTransport(base, d.opts.AllowPrivateHosts, false)
+		if runtime.GOOS == "darwin" && d.streams >= defaultStreams && pending >= largeDownload {
+			tr.limitRangeBuffers()
+		}
+		client.Transport = tr
+	}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
@@ -352,4 +362,31 @@ func (d *downloader) downloadClient() *http.Client {
 		return ValidateRedirectTarget(req.Context(), req.URL, base, d.opts.AllowPrivateHosts)
 	}
 	return &client
+}
+
+// With many streams, independently growing macOS receive windows
+// can leave gaps in dozens of ranges at once. Keep the registry,
+// proxies and caller-provided transports on their normal settings.
+func (tr *checkedTransport) limitRangeBuffers() {
+	dial := tr.direct.DialContext
+	tr.direct.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		start := time.Now()
+		conn, err := dial(ctx, network, addr)
+		if tcp, ok := conn.(*net.TCPConn); ok && err == nil && !sameOriginAddr(tr.base, addr) {
+			if n := rangeReadBuffer(time.Since(start)); n > 0 {
+				_ = tcp.SetReadBuffer(n)
+			}
+		}
+		return conn, err
+	}
+}
+
+// At 10 Gb/s split over 64 connections each stream needs about 20 KiB
+// per millisecond of round trip. Allow some headroom. Dial time includes
+// DNS, so leave unusually long dials to the OS.
+func rangeReadBuffer(dial time.Duration) int {
+	if dial > 100*time.Millisecond {
+		return 0
+	}
+	return max(256<<10, int(dial.Milliseconds())*(24<<10))
 }

@@ -215,10 +215,15 @@ var proxyFromEnvironment = http.ProxyFromEnvironment
 
 // checkedClient exempts the exact registry origin selected by the caller.
 func checkedClient(baseURL string, allowPrivate bool) *http.Client {
-	return newCheckedClient(baseURL, allowPrivate, true)
+	return &http.Client{
+		Transport: newCheckedTransport(baseURL, allowPrivate, true),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
-func newCheckedClient(baseURL string, allowPrivate, http2 bool) *http.Client {
+func newCheckedTransport(baseURL string, allowPrivate, http2 bool) *checkedTransport {
 	base, _ := url.Parse(baseURL)
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 3 * time.Minute}
 	rt := &checkedTransport{
@@ -231,12 +236,7 @@ func newCheckedClient(baseURL string, allowPrivate, http2 bool) *http.Client {
 		}
 		return checkedDialer(dialer, allowPrivate)(ctx, network, addr)
 	}, http2)
-	return &http.Client{
-		Transport: rt,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	return rt
 }
 
 func sameOriginAddr(base *url.URL, addr string) bool {

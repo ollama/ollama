@@ -24,6 +24,8 @@ Use [the transfer fixtures](download_test.go) for deterministic faults. Use [the
 | Cached storage URL returns 429 or 503 | `TestDownloadBusyStorage` checks the first Retry-After and a single registry lookup. `TestDownloadRetries` covers both forms of Retry-After. Check cancellation during the wait. |
 | Expired storage URL | `TestDownloadExpiredLink` covers 400, 401 and 403. Time the affected request from rejection to the fresh response. A registry authentication challenge has its own token refresh path. |
 | Several large files | `TestDownloadShards` checks overlapping progress with an early gap and a shared request limit. `TestTakeNext` covers unequal part counts and saved ranges. |
+| Range size changes | `TestLargeBlobParts` covers the 16 GiB boundary. `TestLargeBlobResumesSmallerParts` checks for holes in the new layout around a saved 16 MiB range. Repeat a stopped pull with some shards already cached. Count each distinct missing blob once. |
+| macOS receive buffers | Run `TestRangeReadBuffer` and `TestLargeDownloadPreservesClient`. Check a long path, a proxy, a custom transport and a small stream limit. A socket hint must never fail a pull. |
 | The first part stalls | `TestDownloadResume` blocks the first range. Later ranges must appear in the checkpoint. Restart from a stale checkpoint, fetch the holes and rehash the saved bytes. |
 | Uniformly slow link, slow peer or outage | Run `TestDownloadSlowLink`, `TestDownloadSlowConnections`, `TestDownloadStallWithOneStream` and `TestDownloadOutage`. Count extra requests and duplicate bytes separately. No request may assume a link rate before a sizable request has finished. |
 | Corrupt or replaced file | Run `TestDownloadResumeCorrupt`, `TestDownloadOversizedPartial`, `TestDownloadIgnoresBadRecords` and `TestDownloadReplacedPartial`. Never install a different file, invalid digest or trailing bytes. |
@@ -65,10 +67,17 @@ Use fresh directories for every timed job. Pin the manifest, file sizes and dige
 | Profile | Workloads and checks |
 | --- | --- |
 | Dedicated 10 GbE, Mac Studio and Linux NVMe | Pull a small embedding or decision model, a small GGUF, a 27B model and a 72B model. Check 17 large safetensors shards and one GGUF above 100 GB separately. |
-| 40/4 Mb/s and 5/1 Mb/s down/up | Use a small embedding model. Repeat with added latency, 1% loss and a 15-second outage. Keep traffic shaping local to the test. |
+| 5/1, 40/4, 100/20, 300/50 and 1000/200 Mb/s down/up | Use a small reranker or embedding model at the slow end, then 0.5B GGUF and safetensors files. Share both rate limits across the client's connections. Repeat with added latency, 1% loss and a 15-second outage. Keep traffic shaping local to the test. |
+| Physical Wi-Fi | Bind only the test sockets to the wireless interface. Record the interface byte counts before and after each trial, including for Xet, and reject results that bypass the link. Run a separate test for changing networks. |
 | Shared connection | Start a second download or upload ten seconds into a large pull. Stop it after 30 seconds, then repeat with sustained contention. Measure both clients and recovery. |
 | Limited storage throughput | Use a disposable slow volume. Time the last network byte, end of hashing, file sync, rename and API return separately. On Linux, compare with and without range writeback on the same filesystem. Require a successful final sync in both builds. |
 
 Repeat with `OLLAMA_MAX_TRANSFER_STREAMS` unset and set to 1, 4, 16 and 64 on the server. Check the shared limit across shards and the HTTP/1.1 connection count. Require an observed average of 1 MiB/s per active stream before growing beyond 16. Keep the existing scheduler if a replacement loses on either real host or the slow link.
 
 Report each trial, median and range. Separate transfer-library timings from full API installs. For comparisons with Hugging Face Xet and aria2, use identical output files and fresh client caches. Record what each timer includes and audit all outputs. A performance gain cannot justify weaker verification, skipped syncs, lost resume data or failed cancellations.
+
+For 72B, time the registry request through a successful `/api/pull` response. Use a separate pair of runs on the same pinned Hub file for an Xet comparison. Equal file sizes do not imply equal digests. For each 10 GbE host, compare the 17 shards and the single 100 GB file against the previous Ollama build as well. A win over Xet can hide a regression against Ollama.
+
+Verify that a file of 16 GiB or more starts with 32 MiB requests. Individual 4 GB shards still start with 16 MiB requests even when the model exceeds 16 GiB. On macOS the receive buffer decision uses the total uncached size across all distinct files. Check both paths with fewer than 64 streams, with the default pool, and through an HTTPS proxy.
+
+If run times drift, repeat each comparison back to back in both orders. Record free disk space before each pull, write throughput, time spent waiting for I/O and the number of range takeovers. Keep these pairs visible alongside the full series. Separate canceled tuning probes and trials with extra instrumentation from the production timings.

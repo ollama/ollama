@@ -218,6 +218,60 @@ func checkFiles(t *testing.T, dir string, datas ...[]byte) {
 	}
 }
 
+func TestLargeBlobParts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int64
+		want int64
+	}{
+		{"below", largeDownload - 1, chunkSize},
+		{"at", largeDownload, 2 * chunkSize},
+		{"tail", largeDownload + 1, 2 * chunkSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &blob{Blob: Blob{Size: tc.size}, path: filepath.Join(t.TempDir(), "weights")}
+			if err := b.open(); err != nil {
+				t.Fatal(err)
+			}
+			defer b.file.Close()
+			var off int64
+			for _, p := range b.parts {
+				if p.start != off || p.end != min(off+tc.want, tc.size) {
+					t.Fatalf("unexpected range [%d, %d) at %d", p.start, p.end, off)
+				}
+				off = p.end
+			}
+			if off != tc.size {
+				t.Fatalf("covered %d of %d bytes", off, tc.size)
+			}
+		})
+	}
+}
+
+func TestLargeBlobResumesSmallerParts(t *testing.T) {
+	b := &blob{Blob: Blob{Size: largeDownload}, path: filepath.Join(t.TempDir(), "weights")}
+	// A checkpoint made by the old downloader can split a new, larger range.
+	if err := os.WriteFile(b.partial(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(b.partial(), 2*chunkSize); err != nil {
+		t.Fatal(err)
+	}
+	b.save([][2]int64{{chunkSize, 2 * chunkSize}})
+	if err := b.open(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.file.Close()
+	d := &downloader{queue: []*blob{b}}
+	first, second := d.takeNext(), d.takeNext()
+	if first.start != 0 || first.end != chunkSize || second.start != 2*chunkSize || second.end != 4*chunkSize {
+		t.Fatalf("got [%d, %d) and [%d, %d)", first.start, first.end, second.start, second.end)
+	}
+	if b.received.Load() != chunkSize {
+		t.Fatalf("reused %d bytes", b.received.Load())
+	}
+}
+
 func TestDownloadSizes(t *testing.T) {
 	smallChunks(t)
 	synctest.Test(t, func(t *testing.T) {
@@ -1051,6 +1105,32 @@ func TestTakeOver(t *testing.T) {
 	}
 }
 
+func TestRangeReadBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		dial time.Duration
+		want int
+	}{
+		{3 * time.Millisecond, 256 << 10},
+		{25 * time.Millisecond, 600 << 10},
+		{120 * time.Millisecond, 0},
+	} {
+		if got := rangeReadBuffer(tc.dial); got != tc.want {
+			t.Errorf("dial %v: got %d bytes, want %d", tc.dial, got, tc.want)
+		}
+	}
+}
+
+func TestLargeDownloadPreservesClient(t *testing.T) {
+	tr := &http.Transport{}
+	c := &http.Client{Transport: tr, Timeout: time.Minute}
+	base, _ := url.Parse("https://" + testRegistry)
+	d := &downloader{opts: DownloadOptions{Client: c}, base: base, streams: defaultStreams}
+	got := d.downloadClient(largeDownload)
+	if got.Transport != tr || got.Timeout != c.Timeout || c.CheckRedirect != nil || tr.DialContext != nil {
+		t.Fatal("changed the caller's HTTP client or transport")
+	}
+}
+
 func TestDownloadUsesManyConnections(t *testing.T) {
 	smallChunks(t)
 	data := testData(1, 32*chunkSize)
@@ -1069,7 +1149,7 @@ func TestDownloadUsesManyConnections(t *testing.T) {
 
 	d := &downloader{opts: DownloadOptions{AllowPrivateHosts: true}}
 	d.base, _ = url.Parse(server.URL)
-	client := d.downloadClient()
+	client := d.downloadClient(0)
 	client.Transport.(*checkedTransport).direct.TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig
 	opts := DownloadOptions{Blobs: []Blob{testBlob(data)}, BaseURL: server.URL, DestDir: t.TempDir(), Client: client}
 	if err := Download(t.Context(), opts); err != nil {
