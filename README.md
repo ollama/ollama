@@ -329,6 +329,7 @@ console.log(response.message.content);
 - [Lunary](https://lunary.ai/docs/integrations/ollama) - LLM observability with analytics and PII masking
 - [Langfuse](https://langfuse.com/docs/integrations/ollama) - Open source LLM observability
 - [HoneyHive](https://docs.honeyhive.ai/integrations/ollama) - AI observability and evaluation for agents
+- [LangWatch](https://langwatch.ai/docs/integration/go/integrations/ollama) - Open source tracing, evaluation, and testing for LLM apps and agents
 - [MLflow Tracing](https://mlflow.org/docs/latest/llms/tracing/index.html#automatic-tracing) - Open source LLM observability
 
 ### Database & Embeddings
