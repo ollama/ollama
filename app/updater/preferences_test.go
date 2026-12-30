@@ -52,6 +52,53 @@ func TestPreferenceChangeCancelsActiveDownload(t *testing.T) {
 	})
 }
 
+// The canceled request may still own the stage when the user turns updates
+// back on. The new check must wait for that request to finish.
+func TestReenableWhileDownloadStops(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := testUpdater(t)
+		u.verify = func(string) error { return nil }
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		var checks, gets, notifications int
+		u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/update" {
+				checks++
+				return response(200, `{"url":"https://example.invalid/v2/update"}`), nil
+			}
+			if r.Method == http.MethodGet {
+				gets++
+				if gets == 1 {
+					<-r.Context().Done()
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+					return nil, r.Context().Err()
+				}
+			}
+			return response(200, "complete"), nil
+		})
+		go u.Run(ctx, func(string) error { notifications++; return nil })
+		u.PreferencesChanged()
+		synctest.Wait()
+		u.store = testStore{enabled: false}
+		u.PreferencesChanged()
+		u.store = testStore{enabled: true}
+		u.PreferencesChanged()
+		synctest.Wait()
+		if checks != 1 || gets != 1 || notifications != 0 {
+			t.Fatalf("while stopping: checks=%d gets=%d notifications=%d", checks, gets, notifications)
+		}
+		close(release)
+		synctest.Wait()
+		if checks != 2 || gets != 2 || notifications != 1 || !hasPending(t, u) {
+			t.Fatalf("after re-enabling: checks=%d gets=%d notifications=%d", checks, gets, notifications)
+		}
+	})
+}
+
 func TestAutomaticUpdatePolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
