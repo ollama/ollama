@@ -13,9 +13,50 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func versionPlist(version string) []byte {
+	return []byte("<plist version=\"1.0\"><dict><key>CFBundleVersion</key><string>" + version + "</string></dict></plist>")
+}
+
+func TestBundleVersion(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, version string) string {
+		t.Helper()
+		path := filepath.Join(dir, name+".app")
+		if err := os.MkdirAll(filepath.Join(path, "Contents"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "Contents", "Info.plist"), versionPlist(version), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	// Reuse both paths throughout to catch cached bundle metadata.
+	for _, tc := range []struct {
+		old, next string
+		want      error
+	}{
+		{"0.40.25-rc2", "0.40.25-rc10", nil},
+		{"0.40.25-rc10", "0.40.25-rc2", ErrUpdateObsolete},
+		{"0.40.25-rc10", "0.40.25", nil},
+		{"0.40.25", "0.40.25-rc10", ErrUpdateObsolete},
+		{"v0.40.25", "0.40.25", ErrUpdateObsolete},
+		{"0.41.0-rc0", "0.40.25-rc0", ErrUpdateObsolete},
+		{"0.40.25", "bad", errInvalidBundle},
+	} {
+		err := checkBundleVersion(write("next", tc.next), write("old", tc.old))
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%s -> %s: %v, want %v", tc.old, tc.next, err, tc.want)
+		}
+	}
+	if err := checkBundleVersion(write("next", "1.0.0"), write("old", "")); err == nil || errors.Is(err, errInvalidBundle) {
+		t.Fatalf("unreadable installed version must leave the update for retry: %v", err)
+	}
+}
+
 func TestInstallBundle(t *testing.T) {
 	const binary = "Contents/MacOS/Ollama"
-	for _, test := range []string{"success", "symlink", "corrupt archive", "invalid signature", "failed exchange", "read-only contents", "protected parent"} {
+	for _, test := range []string{"success", "symlink", "newer installed", "same version", "corrupt archive", "invalid signature", "failed exchange", "read-only contents", "protected parent"} {
 		t.Run(test, func(t *testing.T) {
 			dir := t.TempDir()
 			installed := filepath.Join(dir, "Ollama 2.app")
@@ -23,6 +64,15 @@ func TestInstallBundle(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(installed, binary), []byte("old"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			version := "1.0.0"
+			if test == "newer installed" {
+				version = "3.0.0"
+			} else if test == "same version" {
+				version = "2.0.0"
+			}
+			if err := os.WriteFile(filepath.Join(installed, "Contents/Info.plist"), versionPlist(version), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			entry := installed
@@ -38,6 +88,7 @@ func TestInstallBundle(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else if err := zipCreationHelper(archive, []testPayload{
+				{Name: "Ollama.app/Contents/Info.plist", Body: versionPlist("2.0.0"), Mode: 0o644},
 				{Name: "Ollama.app/" + binary, Body: []byte("new"), Mode: 0o755},
 				{Name: "Ollama.app/Contents/Resources/link", Body: []byte("../MacOS/Ollama"), Mode: os.ModeSymlink},
 			}); err != nil {
@@ -89,6 +140,9 @@ func TestInstallBundle(t *testing.T) {
 			}
 			if test == "protected parent" && !mayAuthorizeReplacement(SystemWidePath, true, err) {
 				t.Fatalf("staging failure did not qualify for authorization: %v", err)
+			}
+			if errors.Is(err, ErrUpdateObsolete) != (test == "newer installed" || test == "same version") {
+				t.Fatalf("obsolete result: %v", err)
 			}
 			discard := test == "corrupt archive" || test == "invalid signature"
 			if errors.Is(err, errInvalidBundle) != discard {

@@ -13,7 +13,7 @@ import (
 
 func TestAuthorizedInstall(t *testing.T) {
 	const binary = "Contents/MacOS/Ollama"
-	for _, tc := range []string{"success", "invalid signature", "replaced during prompt", "replaced during verification", "cancelled", "helper exit"} {
+	for _, tc := range []string{"success", "downgrade", "invalid signature", "replaced during prompt", "replaced during verification", "cancelled", "helper exit"} {
 		t.Run(tc, func(t *testing.T) {
 			check := func(err error) {
 				t.Helper()
@@ -25,6 +25,11 @@ func TestAuthorizedInstall(t *testing.T) {
 			installed := filepath.Join(parent, updateArchiveRoot)
 			create := func(version string) {
 				check(os.MkdirAll(filepath.Join(installed, "Contents/MacOS"), 0o755))
+				build := "1.0.0"
+				if tc == "downgrade" {
+					build = "3.0.0"
+				}
+				check(os.WriteFile(filepath.Join(installed, "Contents/Info.plist"), versionPlist(build), 0o644))
 				check(os.WriteFile(filepath.Join(installed, binary), []byte(version), 0o755))
 			}
 			create("old")
@@ -32,6 +37,7 @@ func TestAuthorizedInstall(t *testing.T) {
 			check(err)
 			archive := filepath.Join(t.TempDir(), "update.zip")
 			check(zipCreationHelper(archive, []testPayload{
+				{Name: "Ollama.app/Contents/Info.plist", Body: versionPlist("2.0.0"), Mode: 0o644},
 				{Name: "Ollama.app/" + binary, Body: []byte("new"), Mode: 0o755},
 				{Name: "Ollama.app/Contents/link", Body: []byte("MacOS/Ollama"), Mode: os.ModeSymlink},
 			}))
@@ -86,6 +92,9 @@ func TestAuthorizedInstall(t *testing.T) {
 				}
 				if errors.Is(err, errInvalidBundle) != (tc == "invalid signature") {
 					t.Fatalf("wrong failure classification: %v", err)
+				}
+				if errors.Is(err, ErrUpdateObsolete) != (tc == "downgrade" || tc == "replaced during prompt" || tc == "replaced during verification") {
+					t.Fatalf("wrong obsolete result: %v", err)
 				}
 				if verified != (tc != "replaced during prompt" && tc != "helper exit") {
 					t.Fatalf("verification called = %t", verified)

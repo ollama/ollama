@@ -137,6 +137,16 @@ OSStatus submitUpdateHelper(const char *socketPath) {
     }
 }
 
+// NSBundle caches Info.plist. Read the file again in case Finder replaced the app.
+char *readBundleVersion(const char *path) {
+    @autoreleasepool {
+        NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:url error:NULL];
+        id version = info[@"CFBundleVersion"];
+        return [version isKindOfClass:NSString.class] ? strdup([version UTF8String]) : NULL;
+    }
+}
+
 // Require a Developer ID Application issued to Ollama. Both the signing
 // identifier and the signed Info.plist must name the desktop app.
 OSStatus verifyExtractedBundle(const char *path) {

@@ -91,6 +91,8 @@ func sendUpdate(conn *net.UnixConn, archive *os.File, original os.FileInfo) erro
 	switch string(reply) {
 	case "ok":
 		return nil
+	case "obsolete":
+		return ErrUpdateObsolete
 	case "invalid":
 		return errInvalidBundle
 	case "":
@@ -124,6 +126,8 @@ func installFromDesktop(conn *net.UnixConn, installed string, verify func(string
 	switch {
 	case err == nil:
 		_, err = io.WriteString(conn, "ok")
+	case errors.Is(err, ErrUpdateObsolete):
+		_, _ = io.WriteString(conn, "obsolete")
 	case errors.Is(err, errInvalidBundle):
 		_, _ = io.WriteString(conn, "invalid")
 	default:
@@ -157,7 +161,7 @@ func receiveUpdate(conn *net.UnixConn, installed string, verify func(string) err
 		return err
 	}
 	if !original.IsDir() || bundleFileID(original) != string(id[:n]) {
-		return errors.New("installed application changed during authorization")
+		return ErrUpdateObsolete
 	}
 
 	// Only change ownership of the verified copy inside the private staging
