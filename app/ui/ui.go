@@ -31,6 +31,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
 	"github.com/ollama/ollama/app/store"
+	"github.com/ollama/ollama/app/version"
 )
 
 //go:embed all:app/dist
@@ -106,7 +107,7 @@ type Server struct {
 	// page is the page the app asked to show, until the page asks.
 	page string
 	// update is set once an update is ready to install.
-	update bool
+	update *Update
 	// signedOut is set while ollama.com last said the person isn't signed
 	// in, as the page last asked.
 	signedOut atomic.Bool
@@ -628,12 +629,18 @@ type State struct {
 	Prefs    Prefs `json:"prefs"`
 	CloudOff bool  `json:"cloudOff,omitempty"`
 	// Folder is where new chats work.
-	Folder     string `json:"folder"`
-	Onboarding bool   `json:"onboarding"`
-	Page       string `json:"page"`
-	Host       Can    `json:"host"`
-	// Update says an update is ready to install.
-	Update bool `json:"update"`
+	Folder     string  `json:"folder"`
+	Onboarding bool    `json:"onboarding"`
+	Page       string  `json:"page"`
+	Host       Can     `json:"host"`
+	Update     *Update `json:"update,omitempty"`
+}
+
+// Update is ready to install. Its version can be unknown at startup, until
+// the updater checks again.
+type Update struct {
+	Current string `json:"current"`
+	Version string `json:"version"`
 }
 
 type User struct {
@@ -681,11 +688,14 @@ func (s *Server) Show(page string) {
 }
 
 // UpdateReady tells the page an update is ready to install.
-func (s *Server) UpdateReady() {
+func (s *Server) UpdateReady(ver string) {
 	s.mu.Lock()
-	s.update = true
-	s.mu.Unlock()
-	s.Events.Emit("app.update", map[string]any{"ready": true})
+	defer s.mu.Unlock()
+	if ver == "" && s.update != nil {
+		return
+	}
+	s.update = &Update{Current: version.Version, Version: strings.TrimPrefix(ver, "v")}
+	s.Events.Emit("app.update", map[string]any{"update": s.update})
 }
 
 // pull is a model as it downloads.

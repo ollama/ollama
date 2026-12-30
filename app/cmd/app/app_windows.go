@@ -132,7 +132,7 @@ func (app *appCallbacks) HandleURLScheme(urlScheme string) {
 func UpdateAvailable(ver string) error {
 	// The page offers the update too, as on macOS.
 	if page != nil {
-		page.UpdateReady()
+		page.UpdateReady(ver)
 	}
 	t := app.tray.Load()
 	if t == nil {
