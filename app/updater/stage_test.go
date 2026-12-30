@@ -68,9 +68,10 @@ func TestDiscardUpdateFromPreviousInstallation(t *testing.T) {
 
 func TestOnlyVerifiedDownloadsBecomePending(t *testing.T) {
 	setupUpdateTest(t)
+	etag := "same"
 	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		resp := response(200, r.URL.Path)
-		resp.Header.Set("ETag", "same")
+		resp.Header.Set("ETag", etag)
 		return resp, nil
 	})
 	u := &Updater{client: &http.Client{Transport: tr}}
@@ -110,6 +111,7 @@ func TestOnlyVerifiedDownloadsBecomePending(t *testing.T) {
 		t.Fatalf("failed download displaced prior update: %v", err)
 	}
 	reject = false
+	etag = "corrected"
 	if err := download("v2"); err != nil {
 		t.Fatal(err)
 	}
@@ -120,6 +122,49 @@ func TestOnlyVerifiedDownloadsBecomePending(t *testing.T) {
 	if _, err := os.Stat(previous); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("previous download still present: %v", err)
 	}
+}
+
+func TestRejectedDownload(t *testing.T) {
+	setupUpdateTest(t)
+	var rejected error = errors.New("invalid signature")
+	VerifyDownload = func(string) error { return rejected }
+	gets := 0
+	etag := "original"
+	u := &Updater{client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			gets++
+		}
+		resp := response(200, "payload")
+		resp.Header.Set("ETag", etag)
+		return resp, nil
+	})}}
+	release := UpdateResponse{UpdateURL: "https://example.invalid/download", UpdateVersion: "1.0"}
+	check := func(want int) {
+		t.Helper()
+		if err := u.DownloadNewRelease(t.Context(), release); !errors.Is(err, rejected) || IsUpdatePending() {
+			t.Fatalf("unexpected verification result: %v", err)
+		}
+		if gets != want {
+			t.Fatalf("GET count = %d, want %d", gets, want)
+		}
+	}
+	for range 5 {
+		check(1)
+	}
+	release.UpdateVersion = "2.0"
+	check(2)
+	release.UpdateURL += "-other"
+	check(3)
+	etag = "changed"
+	check(4)
+	check(4)
+	etag = ""
+	check(5)
+	check(6)
+	etag = "valid"
+	rejected = &os.PathError{Op: "open", Path: "update", Err: os.ErrPermission}
+	check(7)
+	check(8)
 }
 
 func TestPendingSurvivesRestartAndRejectsChanges(t *testing.T) {
