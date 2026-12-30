@@ -59,7 +59,7 @@ func TestBundleVersion(t *testing.T) {
 
 func TestInstallBundle(t *testing.T) {
 	const binary = "Contents/MacOS/Ollama"
-	for _, test := range []string{"success", "symlink", "newer installed", "same version", "corrupt archive", "invalid signature", "failed exchange", "read-only contents", "protected parent"} {
+	for _, test := range []string{"success", "symlink", "newer installed", "same version", "corrupt archive", "invalid signature", "failed exchange", "read-only contents", "protected parent", "disabled during verification"} {
 		t.Run(test, func(t *testing.T) {
 			dir := t.TempDir()
 			installed := filepath.Join(dir, "Ollama 2.app")
@@ -119,14 +119,17 @@ func TestInstallBundle(t *testing.T) {
 				}
 				t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 			}
+			u := testUpdater(t)
 			verified := false
-			err := (&Updater{}).installBundle(archive, entry, true, func(candidate string) error {
+			err := u.installBundle(archive, entry, false, func(candidate string) error {
 				check(filepath.Join(installed, binary), "old")
 				check(filepath.Join(candidate, "Contents/Resources/link"), "new")
 				verified = true
 				switch test {
 				case "invalid signature":
 					return errors.New("signature rejected")
+				case "disabled during verification":
+					u.store = testStore{enabled: false}
 				case "read-only contents":
 					if os.Geteuid() == 0 {
 						t.Skip("root can write read-only directories")
@@ -154,19 +157,43 @@ func TestInstallBundle(t *testing.T) {
 			if errors.Is(err, ErrUpdateObsolete) != (test == "newer installed" || test == "same version") {
 				t.Fatalf("obsolete result: %v", err)
 			}
-			discard := test == "corrupt archive" || test == "invalid signature"
-			if errors.Is(err, errInvalidBundle) != discard {
-				t.Fatalf("expected discard=%v for install error %v", discard, err)
+			invalid := test == "corrupt archive" || test == "invalid signature"
+			if errors.Is(err, errInvalidBundle) != invalid {
+				t.Fatalf("expected invalid=%v for install error %v", invalid, err)
+			}
+			discard := invalid || errors.Is(err, ErrUpdateObsolete)
+			if test == "disabled during verification" && !errors.Is(err, errAutomaticUpdatesDisabled) {
+				t.Fatalf("did not recheck preference before swapping: %v", err)
 			}
 			if test == "symlink" {
 				if target, err := os.Readlink(entry); err != nil || target != installed {
 					t.Fatalf("installation link changed: %q, %v", target, err)
 				}
 			}
-			if success {
-				check(filepath.Join(installed, binary), "new")
-			} else {
+			if !success {
 				check(filepath.Join(installed, binary), "old")
+			}
+			if !success && !discard {
+				// A deferred update must still work from the menu using the same ZIP.
+				if test == "protected parent" {
+					if err := os.Chmod(dir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if test == "read-only contents" {
+					if err := os.Chmod(filepath.Join(installed, "Contents"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := u.installBundle(archive, entry, true, func(candidate string) error {
+					check(filepath.Join(candidate, binary), "new")
+					return nil
+				}); err != nil {
+					t.Fatalf("manual retry: %v", err)
+				}
+			}
+			if !discard {
+				check(filepath.Join(installed, binary), "new")
 			}
 			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
 				t.Fatalf("leftover staging files %v, %v", entries, err)

@@ -92,18 +92,25 @@ func TestFinishInstall(t *testing.T) {
 	}
 }
 
-func TestCleanupRunningInstaller(t *testing.T) {
-	u := testUpdater(t)
+// Keep Setup open without delete sharing, as a running installer would.
+func runningInstaller(t *testing.T, u *Updater) *os.File {
+	t.Helper()
 	path := filepath.Join(filepath.Dir(u.stageDir), installerName)
 	if err := os.WriteFile(path, []byte("setup"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Hold the file open without delete sharing, as a running Setup would.
 	setup, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer setup.Close()
+	t.Cleanup(func() { setup.Close() })
+	return setup
+}
+
+func TestCleanupRunningInstaller(t *testing.T) {
+	u := testUpdater(t)
+	setup := runningInstaller(t, u)
+	path := setup.Name()
 	synctest.Test(t, func(t *testing.T) {
 		go u.cleanupInstallFiles(t.Context())
 		synctest.Wait()
@@ -119,6 +126,47 @@ func TestCleanupRunningInstaller(t *testing.T) {
 			t.Fatalf("previous installer still present after Setup exited: %v", err)
 		}
 	})
+}
+
+func TestCleanupLockedInstallerOnNextLaunch(t *testing.T) {
+	for _, when := range []string{"app quit", "retry limit"} {
+		t.Run(when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				u := testUpdater(t)
+				setup := runningInstaller(t, u)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start := time.Now()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					u.cleanupInstallFiles(ctx)
+				}()
+				synctest.Wait()
+				want := 50 * time.Second
+				if when == "app quit" {
+					cancel()
+					want = 0
+				}
+				<-done
+				if elapsed := time.Since(start); elapsed != want {
+					t.Fatalf("cleanup took %v, want %v", elapsed, want)
+				}
+				if err := setup.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(setup.Name()); err != nil {
+					t.Fatal(err)
+				}
+				restarted := testUpdater(t)
+				restarted.stageDir = u.stageDir
+				restarted.cleanupInstallFiles(t.Context())
+				if _, err := os.Stat(setup.Name()); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("installer after restart: %v", err)
+				}
+			})
+		})
+	}
 }
 
 func TestHelperAcknowledgment(t *testing.T) {
