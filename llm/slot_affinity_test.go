@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -68,20 +69,15 @@ func TestCompletionSlotAffinity(t *testing.T) {
 				if string(req.Slot) != step.want {
 					t.Errorf("prompt %q: id_slot = %q, want %q", step.prompt, req.Slot, step.want)
 				}
+				// llama-server only reports the assigned slot in the final chunk.
+				fmt.Fprintln(w, `data: {"id_slot":-1,"content":"partial"}`)
 				if step.reply == "interrupted" {
-					fmt.Fprintln(w, `data: {"id_slot":1,"content":"partial"}`)
 					return
 				}
 				fmt.Fprintf(w, "data: {\"stop\":true,\"id_slot\":%s}\n\n", step.reply)
 			}))
 			defer srv.Close()
-			runner := &llamaServerRunner{
-				port:    srv.Listener.Addr().(*net.TCPAddr).Port,
-				cmd:     fakeRunningCmd(),
-				sem:     semaphore.NewWeighted(int64(tt.parallel)),
-				launch:  llamaServerLaunchConfig{numParallel: tt.parallel},
-				options: api.Options{Runner: api.Runner{NumCtx: 2048}},
-			}
+			runner := newSlotTestRunner(srv, tt.parallel)
 			for _, step := range tt.steps {
 				steps <- step
 				err := runner.Completion(t.Context(), CompletionRequest{Prompt: step.prompt}, func(CompletionResponse) {})
@@ -134,5 +130,213 @@ func TestSlotAffinityLateCompletion(t *testing.T) {
 	}
 	if a.take("new follow-up") == nil {
 		t.Fatal("missing current slot")
+	}
+}
+
+func newSlotTestRunner(srv *httptest.Server, parallel int) *llamaServerRunner {
+	return &llamaServerRunner{
+		port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+		cmd:     fakeRunningCmd(),
+		sem:     semaphore.NewWeighted(int64(parallel)),
+		launch:  llamaServerLaunchConfig{numParallel: parallel},
+		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+	}
+}
+
+func TestCompletionSlotAffinityUnpinnedInFlight(t *testing.T) {
+	const (
+		aFirst = "chat A: hello"
+		aNext  = aFirst + "\nassistant: hi\nuser: follow up"
+		aMore  = aNext + "\nassistant: ok\nuser: more"
+		bFirst = "chat B: unrelated"
+		bNext  = bFirst + "\nassistant: hi\nuser: follow up"
+	)
+	startedB := make(chan struct{})
+	releaseB := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseB) }) }
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
+		var req struct {
+			Prompt string          `json:"prompt"`
+			Slot   json.RawMessage `json:"id_slot"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		partial := func() {
+			fmt.Fprint(w, "data: {\"content\":\"partial\",\"id_slot\":-1}\n\n")
+			w.(http.Flusher).Flush()
+		}
+		final := func(slot string) {
+			fmt.Fprintf(w, "data: {\"stop\":true,\"id_slot\":%s}\n\n", slot)
+		}
+		switch req.Prompt {
+		case aFirst:
+			if string(req.Slot) != "" {
+				t.Errorf("first A: id_slot = %q, want none", req.Slot)
+			}
+			partial()
+			final("0")
+		case bFirst:
+			if string(req.Slot) != "" {
+				t.Errorf("unpinned B: id_slot = %q, want none", req.Slot)
+			}
+			partial()
+			close(startedB)
+			<-releaseB
+			final("0")
+		case aNext:
+			if string(req.Slot) != "" {
+				t.Errorf("A follow-up while B streams: id_slot = %q, want none", req.Slot)
+			}
+			partial()
+			final("1")
+		case aMore:
+			if string(req.Slot) != "1" {
+				t.Errorf("second A follow-up: id_slot = %q, want 1", req.Slot)
+			}
+			partial()
+			final("1")
+		case bNext:
+			if string(req.Slot) != "0" {
+				t.Errorf("B follow-up: id_slot = %q, want 0", req.Slot)
+			}
+			partial()
+			final("0")
+		default:
+			t.Errorf("unexpected prompt %q", req.Prompt)
+		}
+	}))
+	defer srv.Close()
+	defer release()
+	runner := newSlotTestRunner(srv, 2)
+	complete := func(prompt string) error {
+		return runner.Completion(t.Context(), CompletionRequest{Prompt: prompt}, func(CompletionResponse) {})
+	}
+
+	if err := complete(aFirst); err != nil {
+		t.Fatal(err)
+	}
+	doneB := make(chan error, 1)
+	go func() { doneB <- complete(bFirst) }()
+	select {
+	case <-startedB:
+	case err := <-doneB:
+		t.Fatalf("B ended before streaming: %v", err)
+	}
+
+	// B is still streaming on slot 0. A follow-up must not request busy slot 0.
+	if err := complete(aNext); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := <-doneB; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := complete(aMore); err != nil {
+		t.Fatal(err)
+	}
+	if err := complete(bNext); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCompletionSlotAffinityOverlappingUnpinned(t *testing.T) {
+	const (
+		first      = "conversation zero"
+		second     = "conversation one"
+		firstNext  = first + "\nassistant: hi\nuser: again"
+		secondNext = second + "\nassistant: hi\nuser: again"
+	)
+	arrived := make(chan string, 2)
+	releaseAll := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseAll) }) }
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
+		var req struct {
+			Prompt string          `json:"prompt"`
+			Slot   json.RawMessage `json:"id_slot"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		partial := func() {
+			fmt.Fprint(w, "data: {\"content\":\"partial\",\"id_slot\":-1}\n\n")
+			w.(http.Flusher).Flush()
+		}
+		final := func(slot string) {
+			fmt.Fprintf(w, "data: {\"stop\":true,\"id_slot\":%s}\n\n", slot)
+		}
+		switch req.Prompt {
+		case first, second:
+			if string(req.Slot) != "" {
+				t.Errorf("prompt %q: id_slot = %q, want none", req.Prompt, req.Slot)
+			}
+			partial()
+			arrived <- req.Prompt
+			<-releaseAll
+			if req.Prompt == first {
+				final("0")
+			} else {
+				final("1")
+			}
+		case firstNext:
+			if string(req.Slot) != "0" {
+				t.Errorf("first follow-up: id_slot = %q, want 0", req.Slot)
+			}
+			partial()
+			final("0")
+		case secondNext:
+			if string(req.Slot) != "1" {
+				t.Errorf("second follow-up: id_slot = %q, want 1", req.Slot)
+			}
+			partial()
+			final("1")
+		default:
+			t.Errorf("unexpected prompt %q", req.Prompt)
+		}
+	}))
+	defer srv.Close()
+	defer release()
+	runner := newSlotTestRunner(srv, 2)
+	complete := func(prompt string) error {
+		return runner.Completion(t.Context(), CompletionRequest{Prompt: prompt}, func(CompletionResponse) {})
+	}
+
+	errs := make(chan error, 2)
+	go func() { errs <- complete(first) }()
+	go func() { errs <- complete(second) }()
+	for range 2 {
+		select {
+		case <-arrived:
+		case err := <-errs:
+			t.Fatalf("request ended before streaming: %v", err)
+		}
+	}
+	release()
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := complete(firstNext); err != nil {
+		t.Fatal(err)
+	}
+	if err := complete(secondNext); err != nil {
+		t.Fatal(err)
 	}
 }

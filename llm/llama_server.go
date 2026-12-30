@@ -1929,8 +1929,15 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	// A follow-up can arrive before llama-server releases the previous slot.
 	// An explicit slot lets it defer briefly instead of prefilling on a cold slot.
 	parallel := s.launch.numParallel
-	if parallel > 1 && len(req.Media) == 0 {
-		lsReq.SlotID = s.affinity.take(req.Prompt)
+	var unpinned *unpinnedSlot
+	if parallel > 1 {
+		if len(req.Media) == 0 {
+			lsReq.SlotID = s.affinity.take(req.Prompt)
+		}
+		if lsReq.SlotID == nil {
+			unpinned = s.affinity.beginUnpinned()
+			defer unpinned.done()
+		}
 	}
 	res, err := s.postCompletion(ctx, lsReq)
 	// If llama-server can't parse the tool grammar, try once more without it.
@@ -1986,6 +1993,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 
 			if parallel > 1 && slot == nil && lsResp.SlotID >= 0 {
 				slot = s.affinity.observe(lsResp.SlotID, parallel)
+				if slot != nil {
+					unpinned.assigned()
+				}
 			}
 
 			// Token repeat detection
