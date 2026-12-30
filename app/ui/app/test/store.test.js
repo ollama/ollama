@@ -51,7 +51,7 @@ const vite = await createServer({
 after(() => vite.close());
 const page = await vite.ssrLoadModule("/src/store.ts");
 const files = await vite.ssrLoadModule("/src/files.ts");
-const { math } = await vite.ssrLoadModule("/src/math.ts");
+const { markup } = await vite.ssrLoadModule("/src/markup.ts");
 
 const photo = { name: "photo.png", data: "AAAA" };
 beforeEach(async () => {
@@ -626,21 +626,94 @@ test("math leaves nested fences in a Markdown example alone", () => {
     "````",
   ].join("\n");
   for (const live of [true, false]) {
-    assert.equal(math(code + "\n\nThen $y$.", live), code + "\n\nThen $$y$$.");
+    assert.equal(
+      markup(code + "\n\nThen $y$.", live),
+      code + "\n\nThen $$y$$.",
+    );
   }
 });
 
 test("math resumes only after a matching fence on its own line", () => {
   for (const inner of ["```", "~~~js", "    ~~~"]) {
     const code = ["~~~md", inner, "$x$", "  ~~~~  "].join("\n");
-    assert.equal(math(code + "\nThen \\(y\\).", false), code + "\nThen $$y$$.");
+    assert.equal(
+      markup(code + "\nThen \\(y\\).", false),
+      code + "\nThen $$y$$.",
+    );
   }
 });
 
 test("a shorter fence cannot end a streaming example", () => {
   const code = "````md\n```\n$unfinished";
-  assert.equal(math(code, true), code);
-  assert.equal(math("Use `$x$` for $y$.", true), "Use `$x$` for $$y$$.");
+  assert.equal(markup(code, true), code);
+  assert.equal(markup("Use `$x$` for $y$.", true), "Use `$x$` for $$y$$.");
+});
+
+test("math skips code in quotes, lists and indented blocks", () => {
+  for (const code of [
+    '> ```sh\n> echo "$HOME/${USER}"\n> ```',
+    '- ```js\n  const pattern = "$x$";\n  ```',
+    "    sed 's/\\(.*\\)/\\1/' file",
+  ]) {
+    for (const live of [true, false]) {
+      assert.equal(
+        markup(code + "\n\nThen $y$.", live),
+        code + "\n\nThen $$y$$.",
+      );
+    }
+  }
+});
+
+test("inline code can contain formulas, backticks and line breaks", () => {
+  for (const code of ["``$x$``", "``a`b``", "`echo\n$x$`"]) {
+    for (const live of [true, false]) {
+      assert.equal(markup(code + " then $y$.", live), code + " then $$y$$.");
+    }
+  }
+});
+
+test("a streaming code span keeps its contents until the closing ticks arrive", () => {
+  for (const ticks of ["`", "``"]) {
+    for (const value of ["$x$", "[label](", "x ** 2"]) {
+      const text = "Use " + ticks + value + ticks;
+      for (let i = 1; i <= ticks.length; i++) {
+        assert.equal(markup(text.slice(0, -i), true), text);
+      }
+    }
+  }
+});
+
+test("an interval keeps its opening bracket", () => {
+  const text = "The interval is [0, 1).";
+  assert.equal(markup(text, false), text);
+  assert.equal(markup(text, true), text);
+  assert.equal(markup("Open with [", false), "Open with [");
+});
+
+test("a link example in code cannot swallow the rest of the reply", () => {
+  const text = "Type `[label](` then enter a URL.";
+  for (const live of [true, false]) assert.equal(markup(text, live), text);
+  assert.equal(markup("See [docs](https://exa", true), "See docs");
+});
+
+test("a nested fence keeps streaming code out of Markdown cleanup", () => {
+  for (const intro of ["", "Example:\n\n"]) {
+    const code = intro + "````md\n```py\nx ** 2";
+    assert.equal(markup(code, true), code);
+    assert.equal(markup(code + "\nvalues = [1", true), code + "\nvalues = [1");
+    const closed = code + "\n```\n````\n\n";
+    assert.equal(markup(closed + "**Next", true), closed + "**Next**");
+  }
+});
+
+test("math can appear in a link label without changing its destination", () => {
+  const url = "https://example.org/$file$/index";
+  for (const live of [true, false]) {
+    assert.equal(markup(`[See $x$](${url})`, live), `[See $$x$$](${url})`);
+    for (const text of [url, `<${url}>`, `[docs][d]\n\n[d]: ${url}`]) {
+      assert.equal(markup(text, live), text);
+    }
+  }
 });
 
 test("opening a chat asks for nothing to be done in it", async () => {
