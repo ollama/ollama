@@ -105,6 +105,7 @@ RUN --mount=type=cache,target=/root/.ccache \
     cmake -S llama/server --preset cpu \
         && cmake --build build/llama-server-cpu -- -l $(nproc) \
         && cmake --install build/llama-server-cpu --component llama-server --strip \
+        && cmake -DPAYLOAD_DIR=dist/lib/ollama -DLICENSE_DIR=dist/licenses -P cmake/stage_licenses.cmake \
         && for lib in \
             /usr/lib64/libgomp.so* \
             /usr/lib64/libomp.so* \
@@ -115,6 +116,7 @@ RUN --mount=type=cache,target=/root/.ccache \
 
 FROM scratch AS publish-llama-server-cpu
 COPY --from=llama-server-cpu dist/lib/ollama /lib/ollama/
+COPY --from=llama-server-cpu dist/licenses /licenses/
 
 FROM cuda-12-deps AS llama-server-cuda_v12
 COPY LLAMA_CPP_VERSION .
@@ -250,10 +252,12 @@ RUN --mount=type=cache,target=/root/.ccache \
         export OLLAMA_MLX_C_SOURCE=/tmp/local-mlx-c; \
     fi \
     && cmake -S . -B build/mlx_cuda_v13 -DOLLAMA_MLX_BACKENDS=cuda_v13 -DBLAS_INCLUDE_DIRS=/usr/include/openblas -DLAPACK_INCLUDE_DIRS=/usr/include/openblas -DCMAKE_CUDA_FLAGS="-t ${OLLAMA_MLX_NVCC_THREADS}" ${MLX_CUDA_RAM_MB:+-DMLX_CUDA_RAM_MB=${MLX_CUDA_RAM_MB}} -DOLLAMA_PAYLOAD_INSTALL_PREFIX=/go/src/github.com/ollama/ollama/dist \
-        && cmake --build build/mlx_cuda_v13 --target ollama-mlx-cuda_v13 -- -l $(nproc) ${OLLAMA_MLX_BUILD_JOBS:+-j ${OLLAMA_MLX_BUILD_JOBS}}
+        && cmake --build build/mlx_cuda_v13 --target ollama-mlx-cuda_v13 -- -l $(nproc) ${OLLAMA_MLX_BUILD_JOBS:+-j ${OLLAMA_MLX_BUILD_JOBS}} \
+        && cmake -DPAYLOAD_DIR=dist/lib/ollama -DLICENSE_DIR=dist/licenses -P cmake/stage_licenses.cmake
 
 FROM scratch AS publish-mlx
 COPY --from=mlx /go/src/github.com/ollama/ollama/dist/lib/ollama /lib/ollama/
+COPY --from=mlx /go/src/github.com/ollama/ollama/dist/licenses /licenses/
 
 #
 # Go build
@@ -284,7 +288,20 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 
 FROM scratch AS publish-go
 COPY --from=build /bin/ollama /bin/ollama
-COPY --from=build /go/src/github.com/ollama/ollama/build/go-license/lib/ollama/GO_LICENSE /lib/ollama/GO_LICENSE
+COPY --from=build /go/src/github.com/ollama/ollama/build/go-license/lib/ollama/GO_LICENSE /licenses/GO_LICENSE
+
+# Collect only the notices for this flavor without copying the GPU runtimes.
+FROM build AS base-licenses
+COPY --from=llama-server-cpu /dist/licenses/ build/go-license/lib/ollama/
+
+FROM base-licenses AS amd64-licenses
+COPY --from=mlx /go/src/github.com/ollama/ollama/dist/licenses/ build/go-license/lib/ollama/
+
+FROM base-licenses AS arm64-licenses
+FROM base-licenses AS rocm-licenses
+
+FROM ${FLAVOR}-licenses AS licenses
+RUN cmake -DLICENSE_DIR=build/go-license/lib/ollama -DOUTPUT_DIR=/out -P cmake/generate_licenses.cmake
 
 #
 # Assembly stages — combine llama-server variants + GPU runtime libs
@@ -316,11 +333,11 @@ COPY --from=arm64 /lib/ollama /lib/ollama/
 
 FROM ${TARGETARCH}-archive AS archive
 COPY --from=build /bin/ollama /bin/ollama
-COPY --from=build /go/src/github.com/ollama/ollama/build/go-license/lib/ollama/GO_LICENSE /lib/ollama/GO_LICENSE
+COPY --from=licenses /out/LICENSES.txt /lib/ollama/LICENSES.txt
 
 FROM ${FLAVOR} AS image-archive
 COPY --from=build /bin/ollama /bin/ollama
-COPY --from=build /go/src/github.com/ollama/ollama/build/go-license/lib/ollama/GO_LICENSE /lib/ollama/GO_LICENSE
+COPY --from=licenses /out/LICENSES.txt /lib/ollama/LICENSES.txt
 
 FROM ubuntu:24.04
 ARG APT_MIRROR=http://archive.ubuntu.com/ubuntu

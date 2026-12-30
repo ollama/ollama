@@ -1024,27 +1024,39 @@ function sign {
     }
 }
 
+function packageLicenses([switch]$Desktop) {
+    $options = @()
+    if ($Desktop) { $options += "-DAPP_LICENSE=dist/APP_LICENSE" }
+    foreach ($arch in "amd64", "arm64") {
+        if (!(Test-Path "dist/windows-${arch}/ollama.exe")) { continue }
+        $licenses = "dist/licenses/windows-${arch}"
+        # The optional MLX zip is extracted over the base package. Keep its
+        # notices in the base file so the overlay never overwrites it.
+        foreach ($package in "windows-${arch}", "windows-${arch}-mlx") {
+            & cmake "-DPAYLOAD_DIR=dist/$package/lib/ollama" "-DLICENSE_DIR=$licenses" -P cmake/stage_licenses.cmake
+            if ($LASTEXITCODE -ne 0) { exit($LASTEXITCODE) }
+        }
+        & cmake "-DOUTPUT_DIR=dist/windows-${arch}/lib/ollama" "-DLICENSE_DIR=$licenses" `
+            "-DTARGETS=windows/${arch}" @options -P cmake/generate_licenses.cmake
+        if ($LASTEXITCODE -ne 0) { exit($LASTEXITCODE) }
+    }
+}
+
 function installer {
     if ($null -eq ${script:INNO_SETUP_DIR}) {
         Write-Output "ERROR: missing Inno Setup installation directory - install from https://jrsoftware.org/isdl.php"
         exit 1
     }
-    foreach ($arch in "amd64", "arm64") {
-        if (Test-Path "dist/windows-${arch}/ollama.exe") {
-            & cmake "-DOUTPUT_DIR=dist/windows-${arch}/lib/ollama" -DAPP_LICENSE=dist/APP_LICENSE `
-                "-DTARGETS=windows/${arch}" -P cmake/generate_app_license.cmake
-            if ($LASTEXITCODE -ne 0) { exit($LASTEXITCODE) }
-        }
-    }
-
+    packageLicenses -Desktop
     Write-Output "Building Ollama Installer"
-    cd "${script:SRC_DIR}\app"
+    Push-Location "${script:SRC_DIR}\app"
     $env:PKG_VERSION=$script:PKG_VERSION
     if ("${env:KEY_CONTAINER}") {
         & "${script:INNO_SETUP_DIR}\ISCC.exe" /DARCH=$script:TARGET_ARCH /SMySignTool="${script:SignTool} sign /fd sha256 /t http://timestamp.digicert.com /f ${script:OLLAMA_CERT} /csp `$qGoogle Cloud KMS Provider`$q /kc ${env:KEY_CONTAINER} `$f" .\ollama.iss
     } else {
         & "${script:INNO_SETUP_DIR}\ISCC.exe" /DARCH=$script:TARGET_ARCH .\ollama.iss
     }
+    Pop-Location
     if ($LASTEXITCODE -ne 0) { exit($LASTEXITCODE)}
 }
 
@@ -1229,6 +1241,7 @@ function restoreComponents($mainDir, $stagingDir) {
 }
 
 function zip {
+    packageLicenses
     $jobs = @()
     $distDir = "${script:SRC_DIR}\dist"
     $amd64Dir = "${distDir}\windows-amd64"
