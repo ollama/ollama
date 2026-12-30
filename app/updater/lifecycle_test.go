@@ -13,7 +13,62 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/ollama/ollama/app/store"
 )
+
+func TestInstallerChannel(t *testing.T) {
+	t.Setenv("OLLAMA_CHANNEL", "")
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "install-preview")
+	db := filepath.Join(dir, "db.sqlite")
+	launch := func(want string, optOut bool) {
+		t.Helper()
+		st := &store.Store{DBPath: db}
+		defer st.Close()
+		u := testUpdater(t)
+		u.store = st
+		u.version = "1.0.0-rc1"
+		u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if got := r.URL.Query().Get("channel"); got != want {
+				t.Fatalf("first check sent %q, want %q", got, want)
+			}
+			return response(204, ""), nil
+		})
+		if _, err := u.Check(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("installer marker was not consumed: %v", err)
+		}
+		if optOut {
+			settings, err := st.Settings()
+			if err != nil {
+				t.Fatal(err)
+			}
+			settings.PreviewUpdates = false
+			if err := st.SetSettings(settings); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launch("preview", false)
+	launch("preview", true) // Restart without an installer or environment.
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launch("stable", false) // A reinstall cannot undo the opt-out.
+
+	// Launching a downloaded RC directly does not enroll a new profile.
+	t.Setenv("OLLAMA_CHANNEL", "preview")
+	dir = t.TempDir()
+	db, marker = filepath.Join(dir, "db.sqlite"), filepath.Join(dir, "install-preview")
+	launch("stable", false)
+}
 
 // Exercise the check loop and the on-disk handoff across launches. All
 // timer waits in these lifecycle tests use synctest's virtual clock.

@@ -165,6 +165,24 @@ Root: HKCU; Subkey: "Software\Classes\ollama\shell\open\command"; ValueType: str
 
 [Code]
 
+{ Pass the choice to the first launch only after Setup has installed the app. }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  DataDir, Marker: String;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  DataDir := ExpandConstant('{localappdata}\Ollama');
+  Marker := DataDir + '\install-preview';
+  if (ExpandConstant('{param:OLLAMAPREVIEW|0}') = '1') and
+     not FileExists(DataDir + '\db.sqlite') then
+  begin
+    if not ForceDirectories(DataDir) or not SaveStringToFile(Marker, '', False) then
+      Log('Could not save the preview preference');
+  end
+  else if FileExists(Marker) then
+    DeleteFile(Marker);
+end;
+
 function ShouldLaunchApp(): Boolean;
 begin
   { Only the new updater waits for Setup and relaunches the app itself. }

@@ -453,6 +453,9 @@ jobs:
       - name: Install UI dependencies
         working-directory: ./app/ui/app
         run: npm ci --prefer-offline
+      - name: Test desktop installer scripts
+        if: runner.os == 'Linux'
+        run: python3 -B scripts/install_test.py
       - name: Run UI tests
         if: ${{ startsWith(matrix.os, 'ubuntu') }}
         working-directory: ./app/ui/app

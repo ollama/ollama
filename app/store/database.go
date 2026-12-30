@@ -7,6 +7,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -28,6 +31,11 @@ type database struct {
 }
 
 func newDatabase(dbPath string) (*database, error) {
+	// The installers leave this one-shot marker only for an explicit
+	// preview install. A reinstall must never override a saved choice.
+	_, statErr := os.Stat(dbPath)
+	preview := os.Remove(filepath.Join(filepath.Dir(dbPath), "install-preview")) == nil && os.IsNotExist(statErr)
+
 	// Open database connection. What's deleted is wiped, or it stays in the file.
 	conn, err := sql.Open("sqlite3", dbPath+"?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000&_txlock=immediate&_secure_delete=on")
 	if err != nil {
@@ -46,6 +54,12 @@ func newDatabase(dbPath string) (*database, error) {
 	if err := db.init(); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("initialize database: %w", err)
+	}
+
+	if preview {
+		if _, err := db.conn.Exec("UPDATE settings SET preview_updates = 1 WHERE device_id = ''"); err != nil {
+			slog.Warn("could not save installer update preference", "error", err)
+		}
 	}
 
 	return db, nil

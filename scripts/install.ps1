@@ -28,7 +28,7 @@
     Environment variables:
 
         OLLAMA_VERSION       Target version (overrides OLLAMA_CHANNEL)
-        OLLAMA_CHANNEL       Release channel: stable or preview (default: stable)
+        OLLAMA_CHANNEL       Stable or preview. Fresh preview installs also receive preview updates.
         OLLAMA_INSTALL_DIR   Custom install directory
         OLLAMA_UNINSTALL     Set to 1 to uninstall Ollama
         OLLAMA_DEBUG         Enable verbose output
@@ -282,6 +282,9 @@ function Invoke-Install {
 
     # Build installer arguments
     $installerArgs = "/VERYSILENT /NORESTART /SUPPRESSMSGBOXES"
+    if (-not $Version -and $Channel -eq "preview") {
+        $installerArgs += " /OLLAMAPREVIEW=1"
+    }
     if ($InstallDir) {
         $installerArgs += " /DIR=`"$InstallDir`""
     }
