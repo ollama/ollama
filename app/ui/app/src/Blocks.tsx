@@ -72,17 +72,10 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
     if (landed.has(`${id}:${b.id}`)) shown.current.ids.add(b.id);
   }
   const last = blocks[blocks.length - 1];
-  // What already says Ollama is at work: words coming in, its thinking, if
-  // that shows, once it's long enough to say so, a call's line as it runs, or
-  // a call waiting on the person. With none of those, the dots do, and when
-  // the words stop for a while, as it writes a file, say. Between one call
-  // and the next they wait a moment, so they don't blink.
+  // Show the dots when there's no visible thinking, text or call to show
+  // that Ollama is working, or when the words stop for a while. Between
+  // calls the dots wait a moment so they don't blink.
   const thinking = useStore((s) => s.thinking);
-  const thinkingLong = useAfter(
-    last?.time,
-    thinkingWait,
-    working && thinking && last?.kind === "thinking",
-  );
   const words = last?.kind === "text" ? (last.text ?? "") : "";
   const came = useRef({ words, at: Date.now() });
   if (came.current.words !== words) came.current = { words, at: Date.now() };
@@ -98,7 +91,7 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
   const busy =
     !!last &&
     ((begun(words) && !quiet) ||
-      (last.kind === "thinking" && thinkingLong) ||
+      (last.kind === "thinking" && thinking) ||
       running ||
       (between && !rested) ||
       ((last.kind === "notice" || last.kind === "tool") &&
@@ -156,7 +149,7 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
   blocks.forEach((b, at) => {
     const step =
       (b.kind === "tool" && b.state !== "waiting") ||
-      (b.kind === "thinking" && !thinking && !(working && b === last));
+      (b.kind === "thinking" && !thinking);
     const prev = items[items.length - 1];
     if (step && prev?.steps) prev.blocks.push(b);
     else items.push({ at, blocks: [b], steps: step });
@@ -1295,11 +1288,10 @@ function ProblemCard({
   );
 }
 
-// Thinking is what a thinking model thinks before it answers. While it
-// thinks, a line says so, shimmering, with the seconds so far, once it has
-// thought for a second: a short thought doesn't flash a line that goes
-// at once. After, it says how long it thought. Either opens to show the
-// thinking itself. With Show thinking off, there's none of it.
+const stepButton =
+  "inline-flex max-w-full items-center gap-1.5 text-[15px] leading-6 text-muted hover:enabled:text-ink disabled:opacity-100";
+
+// Thinking opens like a tool step. Only developer mode shows the time.
 function Thinking({
   text,
   from = 0,
@@ -1312,28 +1304,27 @@ function Thinking({
   live?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const now = useNow(!!live);
-  const long = useAfter(from, thinkingWait, !!live);
-  // Hidden, thinking takes no room: the dots say the model is at work.
-  const shown = useStore((s) => s.thinking);
-  if (!shown || (live ? !long : !text.trim())) return null;
-  const secs = from
-    ? Math.max(0, Math.round(((live ? now : (until ?? from)) - from) / 1000))
-    : 0;
+  const developer = useStore((s) => !!s.app?.prefs.developer);
+  const now = useNow(developer && !!live);
+  if (!live && !text.trim()) return null;
+  const secs =
+    developer && from
+      ? Math.max(0, Math.round(((live ? now : (until ?? from)) - from) / 1000))
+      : 0;
   const label = live ? "Thinking" : secs ? `Thought for ${secs}s` : "Thought";
   return (
-    <div className="flex flex-col items-start gap-2.5">
+    <div className="flex flex-col items-start gap-2">
       <div className="flex items-center gap-2.5 text-[13px] text-muted">
         <button
           type="button"
           aria-expanded={open}
           onClick={() => setOpen(!open)}
-          className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line px-3 hover:text-ink"
+          className={stepButton}
         >
           <span className={live ? "shimmer" : ""}>{label}</span>
           <Icon
             name={open ? "chevron.down" : "chevron.right"}
-            size={8}
+            size={9}
             weight="semibold"
           />
         </button>
@@ -1348,10 +1339,8 @@ function Thinking({
   );
 }
 
-// thinkingWait is how long a model thinks before a line says so, and
-// quietWait how long its words stop before the dots do. A slow model's come
+// quietWait is how long words stop before the dots show. A slow model's come
 // more often than that. stepWait is how long after a call they wait.
-const thinkingWait = 1000;
 const quietWait = 1500;
 const stepWait = 250;
 
@@ -1398,7 +1387,7 @@ const Steps = memo(function Steps({ blocks }: { blocks: Block[] }) {
         disabled={!more}
         aria-expanded={more ? open : undefined}
         onClick={() => setOpen(!open)}
-        className="inline-flex max-w-full items-center gap-1.5 text-[15px] leading-6 text-muted hover:enabled:text-ink disabled:opacity-100"
+        className={stepButton}
       >
         <span className={`truncate ${chips}`}>
           {now ? (

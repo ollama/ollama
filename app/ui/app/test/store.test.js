@@ -58,6 +58,15 @@ beforeEach(async () => {
   await page.openChat("a");
 });
 
+test("thinking is shown by default and respects an explicit opt-out", async (t) => {
+  assert.equal(page.get().thinking, true);
+  t.mock.method(localStorage, "getItem", (key) =>
+    key === "thinking" ? "hidden" : null,
+  );
+  const hidden = await vite.ssrLoadModule("/src/store.ts?hidden");
+  assert.equal(hidden.get().thinking, false);
+});
+
 test("the sidebar shows the update banner three minor versions behind", () => {
   const prompt = (current, version) =>
     page.updatePrompt({ app: { update: { current, version } } });
