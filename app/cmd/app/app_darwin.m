@@ -515,9 +515,12 @@ static NSImage *ollamaApplicationIcon(void) {
     UInt32 seed;
     CFArrayRef currentItems = LSSharedFileListCopySnapshot(loginItems, &seed);
 
+    // Mounting an unrelated network share here can block the main thread at launch.
+    const LSSharedFileListResolutionFlags flags =
+        kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes;
     for (id item in (__bridge NSArray *)currentItems) {
         CFURLRef itemURL = NULL;
-        if (LSSharedFileListItemResolve((LSSharedFileListItemRef)item, 0,
+        if (LSSharedFileListItemResolve((LSSharedFileListItemRef)item, flags,
                                         &itemURL, NULL) == noErr) {
             CFStringRef loginPath = CFURLCopyFileSystemPath(itemURL, kCFURLPOSIXPathStyle);
             // Compare the prefix to match against "keep existing" flow, e.g. // "/Applications/Ollama.app" vs "/Applications/Ollama 2.app"
