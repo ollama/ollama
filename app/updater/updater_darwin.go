@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -437,9 +438,31 @@ func alreadyMoved() string {
 			continue
 		}
 
+		bundle := filepath.Dir(filepath.Dir(filepath.Dir(installedAppPath)))
 		if os.SameFile(self, app) {
-			return filepath.Dir(filepath.Dir(filepath.Dir(installedAppPath)))
+			return bundle
+		}
+
+		// App Translocation preserves the inode but changes the device ID.
+		// Inodes can repeat on unrelated volumes, so check the mount source.
+		if self.Sys().(*syscall.Stat_t).Ino != app.Sys().(*syscall.Stat_t).Ino {
+			continue
+		}
+		var mount unix.Statfs_t
+		if unix.Statfs(exe, &mount) == nil && translocatedFrom(exe, bundle, &mount) {
+			return bundle
 		}
 	}
 	return ""
+}
+
+func translocatedFrom(exe, bundle string, mount *unix.Statfs_t) bool {
+	if mount.Flags&unix.MNT_RDONLY == 0 ||
+		unix.ByteSliceToString(mount.Fstypename[:]) != "nullfs" ||
+		unix.ByteSliceToString(mount.Mntfromname[:]) != bundle {
+		return false
+	}
+	root := unix.ByteSliceToString(mount.Mntonname[:])
+	return filepath.Base(filepath.Dir(root)) == "AppTranslocation" &&
+		exe == filepath.Join(root, "d", filepath.Base(bundle), "Contents", "MacOS", "Ollama")
 }
