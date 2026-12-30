@@ -96,42 +96,45 @@ AuthorizationRef getAppInstallAuthorization() {
         @"systemApplication");
 }
 
-bool chownWithAuthorization(const char *user) {
-    AuthorizationRef authRef = getAppInstallAuthorization();
-    if (authRef == NULL) {
-        return NO;
-    }
-    const char *chownTool = "/usr/sbin/chown";
-    // The old bundle must be removable after the swap. Do not follow
-    // symlinks or cross mount points during the ownership change.
-    const char *chownArgs[] = {"-R", "-P", "-x", user, [SystemWidePath UTF8String], NULL};
+// Submit a one-time installer only when the user chose Restart to update.
+// No daemon plist or persistent authorization is installed.
+OSStatus submitUpdateHelper(const char *socketPath) {
+    @autoreleasepool {
+        AuthorizationItem right = {kSMRightModifySystemDaemons, 0, NULL, 0};
+        AuthorizationRights rights = {1, &right};
+        const char *prompt = "Ollama needs administrator approval to install this update.";
+        AuthorizationItem item = {kAuthorizationEnvironmentPrompt, strlen(prompt), (void *)prompt, 0};
+        AuthorizationEnvironment environment = {1, &item};
+        AuthorizationRef auth = NULL;
+        OSStatus status = AuthorizationCreate(&rights, &environment,
+            kAuthorizationFlagInteractionAllowed | kAuthorizationFlagExtendRights, &auth);
+        if (status != errAuthorizationSuccess)
+            return status;
 
-    FILE *pipe = NULL;
+        // Check the installed bundle, including its nested helper, after the prompt.
+        status = verifyExtractedBundle(SystemWidePath.fileSystemRepresentation);
+        if (status == errSecSuccess) {
+            NSString *helper = [SystemWidePath stringByAppendingPathComponent:@"Contents/Helpers/OllamaUpdate"];
+            NSDictionary *job = @{
+                @"Label": @"com.ollama.ollama.update",
+                @"ProgramArguments": @[helper, @(socketPath), @(getpid()).stringValue],
+                @"RunAtLoad": @YES,
+                @"LaunchOnlyOnce": @YES,
+                @"EnvironmentVariables": @{@"HOME": @"/var/root"}
+            };
+            CFErrorRef error = NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    OSStatus err = AuthorizationExecuteWithPrivileges(
-        authRef, chownTool, kAuthorizationFlagDefaults,
-        (char *const *)chownArgs, &pipe);
+            if (!SMJobSubmit(kSMDomainSystemLaunchd, (__bridge CFDictionaryRef)job, auth, &error)) {
+                status = error ? (OSStatus)CFErrorGetCode(error) : errAuthorizationInternal;
+                if (error)
+                    CFRelease(error);
+            }
 #pragma clang diagnostic pop
-
-    if (err != errAuthorizationSuccess) {
-        appLogInfo([NSString
-            stringWithFormat:@"Failed to update ownership of %@  Status = %d",
-                             SystemWidePath, err]);
-        AuthorizationFree(authRef, kAuthorizationFlagDestroyRights);
-        return NO;
+        }
+        AuthorizationFree(auth, kAuthorizationFlagDestroyRights);
+        return status;
     }
-
-    // wait for the command to finish
-    while (pipe && !feof(pipe)) {
-        fgetc(pipe);
-    }
-    if (pipe) {
-        fclose(pipe);
-    }
-    appLogDebug([NSString stringWithFormat:@"XXX finished chown"]);
-    AuthorizationFree(authRef, kAuthorizationFlagDestroyRights);
-    return true;
 }
 
 // Require a Developer ID Application issued to Ollama. Both the signing

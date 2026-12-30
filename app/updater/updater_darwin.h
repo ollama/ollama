@@ -13,4 +13,4 @@ AuthorizationRef getAuthorization(NSString *authorizationPrompt,
 AuthorizationRef getAppInstallAuthorization();
 
 OSStatus verifyExtractedBundle(const char *path);
-bool chownWithAuthorization(const char *user);
+OSStatus submitUpdateHelper(const char *socketPath);

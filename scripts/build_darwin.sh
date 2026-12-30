@@ -213,6 +213,14 @@ _build_macapp() {
     lipo -create -output dist/Ollama.app/Contents/MacOS/Ollama dist/darwin-app-amd64 dist/darwin-app-arm64
     rm -f dist/darwin-app-amd64 dist/darwin-app-arm64
 
+    # A separate, one-shot installer for protected copies in /Applications.
+    mkdir -p dist/Ollama.app/Contents/Helpers
+    for arch in amd64 arm64; do
+        GOARCH=$arch CGO_ENABLED=1 GOOS=darwin go build -o "dist/darwin-update-$arch" -ldflags="-s -w" ./app/cmd/ollama-update
+    done
+    lipo -create -output dist/Ollama.app/Contents/Helpers/OllamaUpdate dist/darwin-update-amd64 dist/darwin-update-arm64
+    rm -f dist/darwin-update-amd64 dist/darwin-update-arm64
+
     # Keep the login item and legacy ShipIt paths without bundling a second GUI.
     mkdir -p dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/
     clang -Os -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 app/cmd/squirrel/main.c \
@@ -237,15 +245,18 @@ _build_macapp() {
     fi
     chmod a+x dist/Ollama.app/Contents/Resources/ollama
 
-    # Sign
+    # Sign nested code first so the app signature preserves the helper's identifier.
     if [ -n "$APPLE_IDENTITY" ]; then
+        codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier com.electron.ollama --options=runtime dist/Ollama.app/Contents/Frameworks/Squirrel.framework
+        codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier com.ollama.ollama.update --options=runtime dist/Ollama.app/Contents/Helpers/OllamaUpdate
         codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier ai.ollama.ollama --options=runtime dist/Ollama.app/Contents/Resources/ollama
         codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier ai.ollama.ollama --options=runtime dist/Ollama.app/Contents/Resources/llama-server
         for lib in dist/Ollama.app/Contents/Resources/*.so dist/Ollama.app/Contents/Resources/*.dylib dist/Ollama.app/Contents/Resources/*.metallib dist/Ollama.app/Contents/Resources/mlx_metal_v*/*.dylib dist/Ollama.app/Contents/Resources/mlx_metal_v*/*.metallib dist/Ollama.app/Contents/Resources/mlx_metal_v*/*.so; do
             [ -f "$lib" ] || continue
             codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier ai.ollama.ollama --options=runtime "$lib"
         done
-        codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier com.electron.ollama --deep --options=runtime dist/Ollama.app
+        codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier com.electron.ollama --options=runtime dist/Ollama.app
+        codesign --verify --deep --strict --all-architectures dist/Ollama.app
     fi
 
     rm -f dist/Ollama-darwin.zip

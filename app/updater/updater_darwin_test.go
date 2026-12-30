@@ -15,7 +15,7 @@ import (
 
 func TestInstallBundle(t *testing.T) {
 	const binary = "Contents/MacOS/Ollama"
-	for _, test := range []string{"success", "symlink", "corrupt archive", "invalid signature", "failed exchange", "read-only contents"} {
+	for _, test := range []string{"success", "symlink", "corrupt archive", "invalid signature", "failed exchange", "read-only contents", "protected parent"} {
 		t.Run(test, func(t *testing.T) {
 			dir := t.TempDir()
 			installed := filepath.Join(dir, "Ollama 2.app")
@@ -49,6 +49,15 @@ func TestInstallBundle(t *testing.T) {
 					t.Fatalf("read %s = %q, %v, want %q", path, data, err, want)
 				}
 			}
+			if test == "protected parent" {
+				if os.Geteuid() == 0 {
+					t.Skip("root can write read-only directories")
+				}
+				if err := os.Chmod(dir, 0o555); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+			}
 			verified := false
 			err := installBundle(archive, entry, false, func(candidate string) error {
 				check(filepath.Join(installed, binary), "old")
@@ -75,8 +84,11 @@ func TestInstallBundle(t *testing.T) {
 				return nil
 			})
 			success := test == "success" || test == "symlink"
-			if (err == nil) != success || verified != (test != "corrupt archive") {
+			if (err == nil) != success || verified != (test != "corrupt archive" && test != "protected parent") {
 				t.Fatalf("installBundle error = %v, verified = %v", err, verified)
+			}
+			if test == "protected parent" && !mayAuthorizeReplacement(SystemWidePath, true, err) {
+				t.Fatalf("staging failure did not qualify for authorization: %v", err)
 			}
 			discard := test == "corrupt archive" || test == "invalid signature"
 			if errors.Is(err, errInvalidBundle) != discard {
@@ -113,6 +125,8 @@ func TestAuthorizeOnlyInteractiveSystemReplacement(t *testing.T) {
 	if !mayAuthorizeReplacement(SystemWidePath, true, os.ErrPermission) ||
 		mayAuthorizeReplacement(SystemWidePath, false, os.ErrPermission) ||
 		mayAuthorizeReplacement("/Applications/Ollama 2.app", true, os.ErrPermission) ||
+		mayAuthorizeReplacement(SystemWidePath, true, unix.EROFS) ||
+		mayAuthorizeReplacement(SystemWidePath, true, errors.Join(errInvalidBundle, os.ErrPermission)) ||
 		mayAuthorizeReplacement(SystemWidePath, true, os.ErrNotExist) {
 		t.Fatal("unexpected authorization decision")
 	}
