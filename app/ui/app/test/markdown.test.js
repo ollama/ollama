@@ -167,12 +167,46 @@ test("prices and shell variables stay literal while unfinished math waits", () =
   }
 });
 
-test("an absolute value in a table stays in its cell", () => {
-  const table = "| Symbol | Description |\n| --- | --- |\n| $|x|$ | Norm |";
+test("a bar in a formula never adds a column to a table header or row", () => {
+  for (const header of ["Symbol", "$P(A|B)$"]) {
+    const table =
+      "| " + header + " | Description |\n| --- | --- |\n| $|x|$ | Norm |";
+    for (const live of [true, false]) {
+      const html = render(table, live);
+      assert.ok(html.startsWith("<table><thead><tr><th>"));
+      assert.ok(html.includes("<th>Description</th>"));
+      assert.ok(html.endsWith("<td>Norm</td></tr></tbody></table>"));
+      const math = formulas(html);
+      assert.equal(math.at(-1), "\\vert{}x\\vert{}");
+      if (header !== "Symbol") assert.equal(math[0], "P(A\\vert{}B)");
+    }
+  }
+});
+
+test("a formula on its own line keeps display style next to prose", () => {
   for (const live of [true, false]) {
-    const html = render(table, live);
-    assert.deepEqual(formulas(html), ["\\vert{}x\\vert{}"]);
-    assert.ok(html.endsWith("<td>Norm</td></tr></tbody></table>"));
+    for (const math of ["$$x^2$$", "\\(x^2\\)"]) {
+      assert.match(
+        render("Before\n" + math + "\nAfter", live),
+        /class="katex-display"/,
+      );
+      for (const source of [
+        "Before " + math + " after",
+        "1. " + math,
+        "> " + math,
+      ]) {
+        assert.doesNotMatch(render(source, live), /class="katex-display"/);
+      }
+    }
+  }
+});
+
+test("a math block in a quote appears as soon as its fence closes", () => {
+  for (const prefix of ["> ", "> > "]) {
+    const open = prefix + "$$\n" + prefix + "x^2\n" + prefix + "$";
+    assert.deepEqual(formulas(render(open, true)), []);
+    assert.deepEqual(formulas(render(open + "$", true)), ["x^2"]);
+    assert.equal(render(open + "$", true), render(open + "$"));
   }
 });
 
@@ -188,6 +222,8 @@ test("streaming cleanup only touches the unfinished paragraph", () => {
   assert.equal(render("Use `", true), "<p>Use</p>");
   assert.equal(render("Use **bold", true), "<p>Use <strong>bold</strong></p>");
   assert.equal(render("Use **bold"), "<p>Use **bold</p>");
+  assert.equal(render("\\*\\*bold", true), "<p>**bold</p>");
+  assert.equal(render("- [ ] first\n- [x] ", true), render("- [ ] first"));
   assert.equal(
     render("~~was `x`", true),
     "<p><del>was <code>x</code></del></p>",

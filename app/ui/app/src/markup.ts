@@ -24,6 +24,16 @@ export function plugins(text: string, live: boolean): PluggableList {
 const reply: Plugin<[string, boolean], Root> = function (text, live) {
   const split: RegExpExecArray[] = [];
   this.data("micromarkExtensions")!.push(syntax(text, live, split));
+  // Let remark-math distinguish a closing fence from an opener, even
+  // inside a list or quote where the raw line starts with other markers.
+  let openMath = false;
+  this.data("fromMarkdownExtensions")!.push({
+    enter: {
+      mathFlowFence() {
+        openMath = !this.data.mathFlowInside;
+      },
+    },
+  });
   return (tree) => {
     // Markdown reads blocks first. If a table divider or list marker split
     // a formula, retry this piece with the bar or line break written as TeX.
@@ -42,23 +52,33 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
     const end = text.trimEnd().length;
     visit(tree, (node, _, parent) => {
       if (node.type === "inlineMath") {
-        const at = node.position!.start.offset!;
+        const { start, end } = node.position!;
+        const at = start.offset!;
         const mark = text.slice(at, at + 2);
+        // One paragraph can span several lines. A list marker or quote
+        // prefix on the same line keeps the formula inline.
         const alone =
-          parent?.type === "paragraph" && parent.children.length === 1;
+          !text.slice(at - start.column + 1, at).trim() &&
+          /^[ \t]*(?:\r?\n|$)/.test(text.slice(end.offset));
         if (mark === "\\[" || (alone && (mark === "$$" || mark === "\\("))) {
           node.data!.hProperties = { className: ["math-display"] };
         }
       }
       // Only the last block can be unfinished, including inside a quote or list.
       if (!live || !parent || (node.position?.end.offset ?? 0) < end) return;
-      if (node.type === "paragraph") tidy(node.children);
-      if (node.type === "math" && !/\n[ \t]*\${2,}\s*$/.test(text))
-        parent.children.pop();
+      if (node.type === "math" && openMath) parent.children.pop();
+      if (node.type === "listItem") {
+        const first = node.children[0];
+        if (
+          !first ||
+          (first.type === "paragraph" &&
+            /^\[[ xX]\]\s*$/.test(text.slice(first.position!.start.offset)))
+        )
+          parent.children.pop();
+      }
+      if (node.type === "paragraph") tidy(node.children, text);
       if (
-        (node.type === "listItem" ||
-          node.type === "heading" ||
-          node.type === "paragraph") &&
+        (node.type === "heading" || node.type === "paragraph") &&
         !node.children.length
       )
         parent.children.pop();
@@ -68,17 +88,19 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
 };
 
 // Extend an open bold or struck span over the remaining inline nodes.
-function tidy(children: PhrasingContent[]) {
+function tidy(children: PhrasingContent[], text: string) {
   for (let i = children.length - 1; i >= 0; i--) {
     const part = children[i];
     if (part.type !== "text") continue;
-    if (children.length === 1 && !begun(part.value)) {
+    const { start, end } = part.position!;
+    const raw = text.slice(start.offset, end.offset);
+    if (children.length === 1 && !begun(raw)) {
       children.pop();
       return;
     }
-    const open = /(\*\*|~~)(\S.*)?$/.exec(part.value);
-    if (!open) continue;
-    part.value = part.value.slice(0, open.index);
+    const open = /(?<!\\)(\*\*|~~)(\S.*)?$/.exec(raw);
+    if (!open || !part.value.endsWith(open[0])) continue;
+    part.value = part.value.slice(0, -open[0].length);
     const rest = children.splice(i + 1);
     if (open[2]) rest.unshift({ type: "text", value: open[2] });
     const type = open[1] === "**" ? "strong" : "delete";
@@ -109,6 +131,8 @@ function syntax(
   live: boolean,
   split: RegExpExecArray[],
 ): Extension {
+  // A pipe in a header can prevent GFM from recognizing the table at all.
+  const table = /^[ \t>]*(?:\|[ \t]*:?-+|:?-+:?[ \t]*\|)/m.test(source);
   const dollar =
     /(?<![\\$\w])\$(?![\s$])((?:\\.|[^$\\\n])+?)(?<!\s)\$(?![\w$])/dy;
   const parens = /\\\(\s*(\S.*?)(?<!\s)\s*\\\)/dsy;
@@ -162,14 +186,15 @@ function syntax(
             at >= from && at < to ? content[type] : "mathTextSequence";
           if (token && (done || next !== token)) effects.exit(token);
           if (done) {
-            if (at < end && !/^\r?\n?$/.test(source.slice(at))) {
-              if (
-                outer === "mathText" &&
-                /^[ \t]*(?:\||\r?\n[ \t]*[+-]\s)/.test(source.slice(at))
-              )
-                split.push(match);
-              return nok(code);
-            }
+            const cut = at < end && !/^\r?\n?$/.test(source.slice(at));
+            if (
+              outer === "mathText" &&
+              (cut
+                ? /^[ \t]*(?:\||\r?\n[ \t]*[+-]\s)/.test(source.slice(at))
+                : table && /(?<!\\)\|/.test(match[1]))
+            )
+              split.push(match);
+            if (cut) return nok(code);
             effects.exit(outer);
             return ok(code);
           }
