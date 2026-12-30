@@ -485,14 +485,17 @@ func LaunchIntegration(ctx context.Context, req IntegrationLaunchRequest) error 
 	if req.Restore {
 		return restoreIntegration(name, runner, req)
 	}
-	if pi, ok := runner.(*Pi); ok {
+	if _, ok := runner.(*Pi); ok {
 		restorePolicy := withLaunchConfirmPolicy(policy.confirmPolicy())
 		defer restorePolicy()
-		if req.ConfigureOnly {
-			_, err := preparePi(req)
+		bin, err := preparePi(req)
+		if err != nil || req.ConfigureOnly {
 			return err
 		}
-		return pi.Run(req.ModelOverride, nil, req.ExtraArgs)
+		if err := ensurePiModel(ctx, req, policy.missingModelPolicy()); err != nil {
+			return err
+		}
+		return runPi(bin, req.ModelOverride, req.ExtraArgs)
 	}
 	if openCode, ok := runner.(*OpenCode); ok && !req.ConfigureOnly {
 		binary, err := selectOpenCodeProfileBinary(ctx)

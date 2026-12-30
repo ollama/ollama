@@ -7,13 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/envconfig"
 	"golang.org/x/mod/semver"
 	"golang.org/x/term"
 )
@@ -33,20 +37,61 @@ const (
 func (p *Pi) String() string { return "Pi" }
 
 func (p *Pi) Run(model string, _ []LaunchModel, args []string) error {
-	forward := piLaunchArgs(model, args)
 	bin, err := preparePi(IntegrationLaunchRequest{ExtraArgs: args})
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(bin, forward...)
+	return runPi(bin, model, args)
+}
+
+func runPi(bin, model string, args []string) error {
+	cmd := exec.Command(bin, piLaunchArgs(model, args)...)
 	cmd.Env = append(os.Environ(), "OLLAMA_LAUNCH_PI=1")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }
 
+func ensurePiModel(ctx context.Context, req IntegrationLaunchRequest, policy missingModelPolicy) error {
+	model := strings.TrimPrefix(req.ModelOverride, "ollama/")
+	if model == "" || strings.HasPrefix(model, "cloud/") || isCloudModelName(model) || piHasModelArg(req.ExtraArgs) {
+		return nil
+	}
+
+	host := envconfig.Host()
+	httpClient := http.DefaultClient
+	offline := piOffline(req.ExtraArgs)
+	if offline {
+		// Pi's offline catalog is limited to loopback and rejects redirects.
+		if !strings.EqualFold(host.Hostname(), "localhost") && !net.ParseIP(host.Hostname()).IsLoopback() {
+			return nil
+		}
+		httpClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}}
+	}
+	client := api.NewClient(host, httpClient)
+
+	// Pi can start without the daemon. Only a confirmed miss needs action here.
+	showCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	_, err := client.Show(showCtx, &api.ShowRequest{Model: model})
+	cancel()
+	var status api.StatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusNotFound {
+		return ctx.Err()
+	}
+	if offline {
+		return fmt.Errorf("model %q is not installed and cannot be downloaded offline; run 'ollama pull %s' online first", model, model)
+	}
+	return pullMissingModelWithPolicy(ctx, client, model, policy)
+}
+
+func piOffline(args []string) bool {
+	env := strings.ToLower(os.Getenv("PI_OFFLINE"))
+	return slices.Contains(args, "--offline") || env == "1" || env == "true" || env == "yes"
+}
+
 func preparePi(req IntegrationLaunchRequest) (string, error) {
-	offlineEnv := strings.ToLower(os.Getenv("PI_OFFLINE"))
-	offline := slices.Contains(req.ExtraArgs, "--offline") || offlineEnv == "1" || offlineEnv == "true" || offlineEnv == "yes"
+	offline := piOffline(req.ExtraArgs)
 	if offline {
 		if _, err := exec.LookPath("pi"); err != nil {
 			return "", fmt.Errorf("Pi is missing and offline setup was requested; install Pi online first")
@@ -116,15 +161,19 @@ func piLaunchArgs(model string, args []string) []string {
 		return args
 	}
 	model = "ollama/" + strings.TrimPrefix(model, "ollama/")
-	nativeArgs := args
-	if end := slices.Index(args, "--"); end >= 0 {
-		nativeArgs = args[:end]
-	}
-	if idx := slices.Index(nativeArgs, "--model"); idx >= 0 && idx+1 < len(nativeArgs) {
+	if piHasModelArg(args) {
 		return args
 	}
 	// Pi treats a qualified model ID as a hint unless the provider is explicit.
 	return append([]string{"--provider", "ollama", "--model", model}, args...)
+}
+
+func piHasModelArg(args []string) bool {
+	if end := slices.Index(args, "--"); end >= 0 {
+		args = args[:end]
+	}
+	idx := slices.Index(args, "--model")
+	return idx >= 0 && idx+1 < len(args)
 }
 
 //go:embed pi_setup.mjs
