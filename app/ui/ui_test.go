@@ -30,6 +30,7 @@ import (
 	"github.com/ollama/ollama/app/catalog"
 	"github.com/ollama/ollama/app/server"
 	"github.com/ollama/ollama/app/store"
+	"github.com/ollama/ollama/app/version"
 )
 
 // model plays Ollama's server: every reply is "Hello from the model.", and
@@ -262,6 +263,42 @@ func blockKinds(blocks []Block) string {
 		k = append(k, b.Kind)
 	}
 	return strings.Join(k, " ")
+}
+
+func TestUpdateReady(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	update := func() *Update { return handle[State](t, s, "app.state", nil).Update }
+	if got := update(); got != nil {
+		t.Fatalf("unexpected update at startup: %+v", got)
+	}
+
+	// A staged installer can be found before the version check returns.
+	s.UpdateReady("")
+	if got := update(); got == nil || got.Version != "" {
+		t.Fatalf("expected an update with unknown version, got %+v", got)
+	}
+	seq := s.Events.Seq()
+	s.UpdateReady("v0.40.4")
+	events, _, cancel := s.Events.Subscribe(seq)
+	defer cancel()
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want one", len(events))
+	}
+	var event struct {
+		Type   string
+		Update Update
+	}
+	if err := json.Unmarshal(events[0].JSON, &event); err != nil {
+		t.Fatal(err)
+	}
+	want := Update{Current: version.Version, Version: "0.40.4"}
+	if event.Type != "app.update" || event.Update != want {
+		t.Errorf("unexpected event: %s", events[0].JSON)
+	}
+	s.UpdateReady("")
+	if got := update(); got == nil || *got != want {
+		t.Errorf("update after another startup notification = %+v, want %+v", got, want)
+	}
 }
 
 // TestChatRoundTrip sends a message through Handle, as the page does, and

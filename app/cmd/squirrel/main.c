@@ -12,8 +12,9 @@ extern char **environ;
 // Keep the login item a separate executable so disabling it in System
 // Settings doesn't prevent a user from launching the app normally.
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "background") == 0) {
-        argv[1] = "hidden";
+    int login = argc == 2 && strcmp(argv[1], "background") == 0;
+    if (login) {
+        argv[1] = "--login";
     } else if (argc < 3 || strcmp(argv[1], "___launch___") != 0) {
         return 2;
     }
@@ -31,8 +32,21 @@ int main(int argc, char **argv) {
     strlcpy(resolved + len - strlen(suffix), "/MacOS/Ollama", sizeof(suffix));
     argv[0] = resolved;
 
+    // Unregistering the agent stops its process group. Keep the current
+    // app and its server running when the person turns off Start at login.
+    posix_spawnattr_t attr;
+    int error = posix_spawnattr_init(&attr);
+    if (error)
+        errx(1, "cannot initialize spawn attributes: %s", strerror(error));
+    if (login) {
+        error = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+        if (error)
+            errx(1, "cannot set process group: %s", strerror(error));
+    }
+
     pid_t pid;
-    int error = posix_spawn(&pid, resolved, NULL, NULL, argv, environ);
+    error = posix_spawn(&pid, resolved, NULL, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
     if (error)
         errx(1, "cannot launch Ollama: %s", strerror(error));
 

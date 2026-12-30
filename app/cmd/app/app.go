@@ -44,20 +44,15 @@ var (
 	devMode     = false
 )
 
-type appMove int
-
-const (
-	CannotMove appMove = iota
-	UserDeclinedMove
-	MoveCompleted
-	AlreadyMoved
-	LoginSession
-	PermissionDenied
-	MoveError
-)
+type launchOptions struct {
+	startHidden bool
+	atLogin     bool
+	allowMove   bool
+}
 
 func main() {
 	startHidden := false
+	atLogin := false
 	var urlSchemeRequest string
 	if len(os.Args) > 1 {
 		for _, arg := range os.Args {
@@ -79,6 +74,10 @@ func main() {
 				fmt.Fprintln(os.Stdout, "starting in background")
 				runInBackground()
 				os.Exit(0)
+			case "--login":
+				// Squirrel launches the app both at login and when the
+				// launch agent is first enabled.
+				atLogin, startHidden = true, true
 			case "hidden", "-j", "--hide":
 				// startHidden suppresses the UI on startup, and can be triggered multiple ways
 				// On windows, path based via login startup detection
@@ -148,7 +147,7 @@ func main() {
 
 	// Detect if this is a first start after an upgrade, in
 	// which case we need to do some cleanup
-	var skipMove bool
+	skipMove := atLogin
 	if _, err := os.Stat(updater.UpgradeMarkerFile); err == nil {
 		slog.Debug("first start after upgrade")
 		err = updater.DoPostUpgradeCleanup()
@@ -161,15 +160,11 @@ func main() {
 		startHidden = true
 	}
 
-	if !skipMove && !fastStartup {
-		if maybeMoveAndRestart() == MoveCompleted {
-			return
-		}
-	}
-
-	// Check if another instance is already running
-	// On Windows, focus the existing instance; on other platforms, kill it
-	if !handleExistingInstance(startHidden) {
+	if !prepareLaunch(launchOptions{
+		startHidden: startHidden,
+		atLogin:     atLogin,
+		allowMove:   !skipMove && !fastStartup,
+	}) {
 		return
 	}
 
@@ -218,12 +213,17 @@ func main() {
 
 	upd := &updater.Updater{Store: st}
 
+	var login ui.LoginItem
+	if !devMode {
+		login = systemLoginItem()
+	}
 	var restarting sync.Mutex
 	page, err = ui.New(ctx, ui.NewClient(), st, ui.Host{
 		PickFolder: pickFolder,
 		PickFiles:  pickFiles,
 		SaveFile:   saveFile,
 		Appearance: setAppearance,
+		LoginItem:  login,
 		RestartServer: func() {
 			restarting.Lock()
 			defer restarting.Unlock()
@@ -275,18 +275,6 @@ func main() {
 		}
 	}
 
-	hasCompletedFirstRun, err := st.HasCompletedFirstRun()
-	if err != nil {
-		slog.Error("failed to load has completed first run", "error", err)
-	}
-
-	if !hasCompletedFirstRun {
-		err = st.SetHasCompletedFirstRun(true)
-		if err != nil {
-			slog.Error("failed to set has completed first run", "error", err)
-		}
-	}
-
 	// capture SIGINT and SIGTERM signals and gracefully shutdown the app
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
@@ -304,7 +292,7 @@ func main() {
 		slog.Debug("no URL scheme request to handle")
 	}
 
-	osRun(cancel, hasCompletedFirstRun, startHidden, urlSchemeRequest)
+	osRun(cancel, startHidden, urlSchemeRequest)
 
 	slog.Info("stopping the chats")
 	closeChats()

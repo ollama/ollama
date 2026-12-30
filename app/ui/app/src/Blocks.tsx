@@ -10,7 +10,8 @@ import {
 } from "react";
 import { Guard } from "./Guard";
 import { named } from "./Keys";
-import { Markdown, begun } from "./Markdown";
+import { Markdown } from "./Markdown";
+import { begun } from "./markup";
 import { Layer, panel } from "./Menu";
 import { Picture } from "./Picture";
 import { changed } from "./motion";
