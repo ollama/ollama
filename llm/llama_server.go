@@ -149,7 +149,7 @@ type llamaServerRunner struct {
 	memModelFileBacked uint64 // model weight bytes whose buffers mirror the on-disk file (mmap views + direct device copies); excludes repacked copies like CPU_REPACK
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
-	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
+	splitLayers        bool   // some weights of GPU layers are in system memory
 	requireFull        bool   // stop loading when doesNotFit is set
 	doesNotFit         atomic.Bool
 	status             *StatusWriter
@@ -518,12 +518,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		"--no-webui",
 		"--offline",
 	}
-	if launch.config.FitContext {
-		params = append(params, "--fit-ctx", strconv.Itoa(launch.opts.NumCtx))
-	} else {
-		// llama-server splits this between the parallel requests.
-		params = append(params, "-c", strconv.Itoa(launch.opts.NumCtx*launch.numParallel))
-	}
+	params = appendFitArgs(params, launch)
 	// The questions of a decision request share their prompt only while they
 	// run in parallel slots. Their prompts rarely repeat across requests, and
 	// at trace verbosity llama-server logs its whole prompt cache after each one.
@@ -751,6 +746,69 @@ func appendLlamaServerLogArgs(params []string) []string {
 		"--no-log-prefix",
 		"--no-log-timestamps",
 	)
+}
+
+// When most experts have to stay in RAM, llama-server can cache the
+// frequently used ones on the GPU instead of offloading a fixed set of layers.
+func shouldCacheExperts(system ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, opts api.Options, cacheRAM uint64) bool {
+	if len(gpus) != 1 || f.KV().Uint("expert_count") == 0 {
+		return false
+	}
+	if opts.NumGPU != -1 || opts.UseMMap != nil || FitDisabled() {
+		return false
+	}
+	// Larger contexts can leave too little VRAM for a useful cache.
+	// At 32K, Qwen3 30B was slower on a 6 GiB card. Both automatic
+	// context minimums (4K and 16K) benefit on that card.
+	if opts.NumCtx > 16384 {
+		return false
+	}
+	gpu := gpus[0]
+	if gpu.Library != "CUDA" || gpu.Integrated || gpu.TotalMemory == 0 || gpu.LoadedMemory > 0 {
+		return false
+	}
+	// Leave room for all the mapped weights, past prompts and the same
+	// 4 GiB of headroom as common_moe_cache_fit.
+	if cacheRAM == 0 || cacheRAM > DefaultCacheRAM {
+		cacheRAM = DefaultCacheRAM
+	}
+	if system.FreeMemory < f.FileSize() || system.FreeMemory-f.FileSize() < cacheRAM+(4<<30) {
+		return false
+	}
+	for _, key := range []string{
+		"LLAMA_ARG_MOE_CACHE_FIT", "LLAMA_ARG_MOE_CACHE_MIB", "LLAMA_ARG_MOE_CACHE_CPU_SHARE",
+		"LLAMA_ARG_CPU_MOE", "LLAMA_ARG_N_CPU_MOE", "LLAMA_ARG_N_CPU_FFN", "LLAMA_ARG_OVERRIDE_TENSOR",
+		"LLAMA_ARG_N_GPU_LAYERS", "LLAMA_ARG_LOAD_MODE", "LLAMA_ARG_CACHE_RAM",
+		"LLAMA_ARG_CTX_SIZE", "LLAMA_ARG_FIT_CTX",
+	} {
+		if _, set := os.LookupEnv(key); set {
+			return false
+		}
+	}
+	// Once more than half the experts fit, the extra transfers can cost
+	// more than the cache saves. Compare routed weights with total VRAM
+	// so a busy GPU doesn't change the decision.
+	var experts uint64
+	for _, tensor := range f.Tensors().Items("blk.") {
+		if strings.HasSuffix(tensor.Name, "_exps.weight") || strings.HasSuffix(tensor.Name, "_chexps.weight") {
+			experts += uint64(tensor.NumBytes())
+		}
+	}
+	return gpu.TotalMemory <= experts/2
+}
+
+func appendFitArgs(params []string, launch llamaServerLaunchConfig) []string {
+	if launch.config.fitMoECache {
+		// The cache is sized before --fit reduces the context. With weights
+		// this large --fit would already use the minimum context.
+		// Keep the file mapped for fast reloads. Computing most misses
+		// on the CPU reduces transfers over PCIe.
+		params = append(params, "--moe-cache-fit", "--moe-cache-cpu-share", "0.8", "--load-mode", "mmap")
+	} else if launch.config.FitContext {
+		return append(params, "--fit-ctx", strconv.Itoa(launch.opts.NumCtx))
+	}
+	// llama-server splits this between the parallel requests.
+	return append(params, "-c", strconv.Itoa(launch.opts.NumCtx*launch.numParallel))
 }
 
 func appendBatchArgs(params []string, launch llamaServerLaunchConfig) []string {
@@ -1139,6 +1197,10 @@ func NewLlamaServerRunner(
 		extraEnvs:    cloneStringMap(serverEnvs),
 	}
 
+	if len(projectors) > 0 || len(adapters) > 0 || draftType != "" || isEmbedding || launch.decision {
+		launch.config.fitMoECache = false
+	}
+
 	s := &llamaServerRunner{
 		client:        newLlamaServerHTTPClient(),
 		status:        NewStatusWriter(os.Stderr),
@@ -1243,15 +1305,22 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	s.requireFull = requireFull
 
 	if err := s.WaitUntilRunning(ctx); err != nil {
-		retried, retryErr := s.retryWithMMProjCPUOffload(err)
-		if retryErr != nil {
-			return nil, retryErr
-		}
-		if !retried {
+		if ctx.Err() != nil || errors.Is(err, ErrLoadRequiredFull) {
 			return nil, err
 		}
+		retry := s.prepareLoadRetry(err)
+		if retry == "" {
+			return nil, err
+		}
+		slog.Warn("llama-server startup failed, retrying "+retry, "model", s.modelPath, "error", err)
+		if stopErr := s.stopProcess(); stopErr != nil {
+			return nil, fmt.Errorf("llama-server startup failed: %w; error stopping failed process: %v", err, stopErr)
+		}
+		if startErr := s.startProcess(); startErr != nil {
+			return nil, fmt.Errorf("llama-server startup failed: %w; error retrying %s: %v", err, retry, startErr)
+		}
 		if err := s.WaitUntilRunning(ctx); err != nil {
-			return nil, fmt.Errorf("llama-server startup failed after projector CPU offload retry: %w", err)
+			return nil, fmt.Errorf("llama-server startup failed after retrying %s: %w", retry, err)
 		}
 	}
 	if err := s.removeSplitDirs(); err != nil {
@@ -1328,22 +1397,19 @@ func (s *llamaServerRunner) fittedContextLength(ctx context.Context) (int, error
 	return props.Settings.NumCtx, nil
 }
 
-func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, error) {
-	if !s.shouldRetryMMProjCPUOffload(loadErr) {
-		return false, nil
+func (s *llamaServerRunner) prepareLoadRetry(err error) string {
+	switch {
+	case s.launch.config.fitMoECache:
+		// A cache allocation or an unsupported backend must not prevent
+		// the same model from loading with ordinary layer placement.
+		s.launch.config.fitMoECache = false
+		return "without the MoE cache"
+	case s.shouldRetryMMProjCPUOffload(err):
+		s.mmprojOffloadOOMRetried = true
+		s.launch.forceNoMMProjOffload = true
+		return "with the projector on CPU"
 	}
-
-	slog.Warn("llama-server startup failed with projector GPU offload; retrying with projector CPU offload", "model", s.modelPath, "error", loadErr)
-	s.mmprojOffloadOOMRetried = true
-	s.launch.forceNoMMProjOffload = true
-
-	if err := s.stopProcess(); err != nil {
-		return false, fmt.Errorf("llama-server startup failed before projector CPU offload retry: %w; error stopping failed process: %v", loadErr, err)
-	}
-	if err := s.startProcess(); err != nil {
-		return false, fmt.Errorf("llama-server startup failed before projector CPU offload retry: %w; error starting retry: %v", loadErr, err)
-	}
-	return true, nil
+	return ""
 }
 
 func (s *llamaServerRunner) shouldRetryMMProjCPUOffload(err error) bool {
@@ -1360,7 +1426,7 @@ func (s *llamaServerRunner) shouldRetryMMProjCPUOffload(err error) bool {
 	return !disabled
 }
 
-// Each process starts with fresh accounting, including a retry with the projector on CPU.
+// Each process starts with fresh accounting, including a load retry.
 func (s *llamaServerRunner) newLoadWriter() *memoryParsingWriter {
 	s.memoryMu.Lock()
 	defer s.memoryMu.Unlock()
@@ -1369,7 +1435,7 @@ func (s *llamaServerRunner) newLoadWriter() *memoryParsingWriter {
 	s.memAuxCPU = 0
 	s.memModelFileBacked, s.memCPUMappedModel = 0, 0
 	s.totalLayers = s.launch.modelLayers
-	s.gpuLayers, s.gpuLayerOverflow = 0, 0
+	s.gpuLayers, s.splitLayers = 0, false
 	s.doesNotFit.Store(false)
 	s.vramByDevice = nil
 	s.systemFreeAtLoad = make(map[string]uint64)
@@ -3162,7 +3228,7 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	memCPUMappedModel := s.memCPUMappedModel
 	totalLayers := s.totalLayers
 	gpuLayers := s.gpuLayers
-	gpuLayerOverflow := s.gpuLayerOverflow
+	splitLayers := s.splitLayers
 	s.memoryMu.RUnlock()
 
 	if memTotal > 0 {
@@ -3180,7 +3246,7 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 				total -= min(memCPUMappedModel, memModelFileBacked-modelSize)
 			}
 		}
-		if totalLayers > 0 && gpuLayers >= totalLayers && gpuLayerOverflow == 0 {
+		if totalLayers > 0 && gpuLayers >= totalLayers && !splitLayers {
 			total = vram + memAuxCPU
 		}
 		return total, vram
@@ -3367,8 +3433,8 @@ func (w *memoryParsingWriter) parsePlacementLocked(line string) {
 		s.doesNotFit.Store(true)
 	}
 	if m := fitOverflowingLayersRegex.FindStringSubmatch(line); m != nil {
-		if overflowing, err := strconv.Atoi(m[1]); err == nil {
-			s.gpuLayerOverflow += overflowing
+		if overflowing, err := strconv.Atoi(m[1]); err == nil && overflowing > 0 {
+			s.splitLayers = true
 		}
 	}
 }
@@ -3382,6 +3448,10 @@ func (w *memoryParsingWriter) recordBufferLocked(key memoryBufferKey, size uint6
 		key.kind = "KV"
 	}
 	switch key.kind {
+	case "MoE cache":
+		// llama-server can report every layer on GPU while the experts
+		// backing the cache are in RAM, without logging a fit overflow.
+		w.runner.splitLayers = true
 	case "model", "LoRA", "KV", "rotation", "RS":
 		// Weight shards, adapters, and separate full and sliding-window caches coexist.
 		key.draft = w.loadingDraft

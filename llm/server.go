@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -97,6 +98,7 @@ type LlamaServerConfig struct {
 	ManifestDigest       string
 	DraftModelPath       string
 	DraftModelShardPaths []string
+	fitMoECache          bool
 }
 
 // IsLlamaCPP reports whether the server is backed by the llama.cpp
@@ -128,6 +130,9 @@ func NewLlamaServer(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath st
 	}
 
 	kvct := strings.ToLower(envconfig.KvCacheType())
+	if runtime.GOOS == "linux" && numParallel == 1 {
+		config.fitMoECache = shouldCacheExperts(systemInfo, gpus, f, opts, config.MaxCacheRAM)
+	}
 	return NewLlamaServerRunner(gpus, modelPath, f, adapters, projectors, opts, numParallel, kvct, config)
 }
 
