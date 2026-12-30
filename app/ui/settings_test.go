@@ -264,6 +264,30 @@ func TestSettingsNotifyAutoUpdateAfterSave(t *testing.T) {
 	}
 }
 
+func TestPreviewUpdates(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	var changes []bool
+	s.Host.AutoUpdate = func(enabled bool) {
+		saved, err := s.Store.Settings()
+		if err != nil || !enabled {
+			t.Fatalf("auto update = %v, err = %v", enabled, err)
+		}
+		changes = append(changes, saved.PreviewUpdates)
+	}
+	if handle[Ollama](t, s, "ollama.get", nil).PreviewUpdates {
+		t.Fatal("fresh install opted into previews")
+	}
+	for _, change := range []map[string]bool{{"previewUpdates": true}, {"previewUpdates": true}, {"expose": true}} {
+		if !handle[Ollama](t, s, "ollama.set", map[string]any{"ollama": change}).PreviewUpdates {
+			t.Fatal("preview preference lost")
+		}
+	}
+	if handle[Ollama](t, s, "ollama.reset", nil).PreviewUpdates || len(changes) != 2 || !changes[0] || changes[1] {
+		t.Fatalf("saved preview preferences = %v, want [true false]", changes)
+	}
+}
+
 func TestRetrySettingsAfterConfigReadFailure(t *testing.T) {
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()

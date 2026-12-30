@@ -216,6 +216,7 @@ export type Ollama = {
   contextLength: number;
   defaultContextLength?: number;
   autoUpdate: boolean;
+  previewUpdates: boolean;
 };
 
 // Model is one of the model menu's (catalog.Model).

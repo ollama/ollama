@@ -15,7 +15,7 @@ import (
 
 // currentSchemaVersion defines the current database schema version.
 // Increment this when making schema changes that require migrations.
-const currentSchemaVersion = 20
+const currentSchemaVersion = 21
 
 // database wraps the SQLite connection.
 // SQLite handles its own locking for concurrent access:
@@ -90,6 +90,7 @@ func (db *database) init() error {
 		cloud_setting_migrated BOOLEAN NOT NULL DEFAULT 0,
 		remote TEXT NOT NULL DEFAULT '', -- deprecated
 		auto_update_enabled BOOLEAN NOT NULL DEFAULT 1,
+		preview_updates BOOLEAN NOT NULL DEFAULT 0,
 		claude_desktop_used BOOLEAN NOT NULL DEFAULT 0,
 		codex_desktop_used BOOLEAN NOT NULL DEFAULT 0,
 		appearance TEXT NOT NULL DEFAULT '',
@@ -296,6 +297,11 @@ func (db *database) migrate() error {
 				return fmt.Errorf("migrate v19 to v20: %w", err)
 			}
 			version = 20
+		case 20:
+			if err := db.migrateV20ToV21(); err != nil {
+				return fmt.Errorf("migrate v20 to v21: %w", err)
+			}
+			version = 21
 		default:
 			// If we have a version we don't recognize, just set it to current
 			// This might happen during development
@@ -624,6 +630,13 @@ func (db *database) migrateV19ToV20() error {
 	}
 	_, err := db.conn.Exec(`DROP TABLE IF EXISTS users; UPDATE settings SET schema_version = 20`)
 	return err
+}
+
+func (db *database) migrateV20ToV21() error {
+	if _, err := db.conn.Exec("ALTER TABLE settings ADD COLUMN preview_updates BOOLEAN NOT NULL DEFAULT 0"); err != nil && !duplicateColumnError(err) {
+		return err
+	}
+	return db.setSchemaVersion(21)
 }
 
 // cleanupOrphanedData removes orphaned records that may exist due to the foreign key bug
@@ -1203,9 +1216,9 @@ func (db *database) getSettings() (Settings, error) {
 	var s Settings
 
 	err := db.conn.QueryRow(`
-		SELECT expose, survey, browser, models, agent, tools, working_dir, context_length, turbo_enabled, websearch_enabled, selected_model, sidebar_open, last_home_view, onboarding_version, think_enabled, think_level, auto_update_enabled, appearance, developer_mode
+		SELECT expose, survey, browser, models, agent, tools, working_dir, context_length, turbo_enabled, websearch_enabled, selected_model, sidebar_open, last_home_view, onboarding_version, think_enabled, think_level, auto_update_enabled, preview_updates, appearance, developer_mode
 		FROM settings
-	`).Scan(&s.Expose, &s.Survey, &s.Browser, &s.Models, &s.Agent, &s.Tools, &s.WorkingDir, &s.ContextLength, &s.TurboEnabled, &s.WebSearchEnabled, &s.SelectedModel, &s.SidebarOpen, &s.LastHomeView, &s.OnboardingVersion, &s.ThinkEnabled, &s.ThinkLevel, &s.AutoUpdateEnabled, &s.Appearance, &s.DeveloperMode)
+	`).Scan(&s.Expose, &s.Survey, &s.Browser, &s.Models, &s.Agent, &s.Tools, &s.WorkingDir, &s.ContextLength, &s.TurboEnabled, &s.WebSearchEnabled, &s.SelectedModel, &s.SidebarOpen, &s.LastHomeView, &s.OnboardingVersion, &s.ThinkEnabled, &s.ThinkLevel, &s.AutoUpdateEnabled, &s.PreviewUpdates, &s.Appearance, &s.DeveloperMode)
 	if err != nil {
 		return Settings{}, fmt.Errorf("get settings: %w", err)
 	}
@@ -1221,8 +1234,8 @@ func (db *database) setSettings(s Settings) error {
 
 	_, err := db.conn.Exec(`
 		UPDATE settings
-		SET expose = ?, survey = ?, browser = ?, models = ?, agent = ?, tools = ?, working_dir = ?, context_length = ?, turbo_enabled = ?, websearch_enabled = ?, selected_model = ?, sidebar_open = ?, last_home_view = ?, onboarding_version = MAX(onboarding_version, ?), think_enabled = ?, think_level = ?, auto_update_enabled = ?, appearance = ?, developer_mode = ?
-	`, s.Expose, s.Survey, s.Browser, s.Models, s.Agent, s.Tools, s.WorkingDir, s.ContextLength, s.TurboEnabled, s.WebSearchEnabled, s.SelectedModel, s.SidebarOpen, lastHomeView, s.OnboardingVersion, s.ThinkEnabled, s.ThinkLevel, s.AutoUpdateEnabled, s.Appearance, s.DeveloperMode)
+		SET expose = ?, survey = ?, browser = ?, models = ?, agent = ?, tools = ?, working_dir = ?, context_length = ?, turbo_enabled = ?, websearch_enabled = ?, selected_model = ?, sidebar_open = ?, last_home_view = ?, onboarding_version = MAX(onboarding_version, ?), think_enabled = ?, think_level = ?, auto_update_enabled = ?, preview_updates = ?, appearance = ?, developer_mode = ?
+	`, s.Expose, s.Survey, s.Browser, s.Models, s.Agent, s.Tools, s.WorkingDir, s.ContextLength, s.TurboEnabled, s.WebSearchEnabled, s.SelectedModel, s.SidebarOpen, lastHomeView, s.OnboardingVersion, s.ThinkEnabled, s.ThinkLevel, s.AutoUpdateEnabled, s.PreviewUpdates, s.Appearance, s.DeveloperMode)
 	if err != nil {
 		return fmt.Errorf("set settings: %w", err)
 	}

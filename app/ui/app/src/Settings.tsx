@@ -179,6 +179,20 @@ export function Settings() {
                 }
               />
             )}
+            {app?.host.updates && (
+              <Row
+                icon="sparkle"
+                label="Preview releases"
+                detail="Get early updates that may be less stable."
+                control={
+                  <Switch
+                    label="Preview releases"
+                    checked={o.previewUpdates}
+                    onChange={(previewUpdates) => change({ previewUpdates })}
+                  />
+                }
+              />
+            )}
             <Row
               icon="wifi"
               label="Share with other devices"

@@ -137,6 +137,90 @@ func TestAutomaticUpdatePolicy(t *testing.T) {
 	}
 }
 
+func TestChangeChannelDuringDownload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		u := testUpdater(t)
+		u.store = testStore{enabled: true, preview: true}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var checks []string
+		var downloading, canceled bool
+		u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/api/update" {
+				checks = append(checks, r.URL.Query().Get("channel"))
+				if len(checks) == 1 {
+					return response(200, `{"url":"https://example.invalid/v2-rc1/update"}`), nil
+				}
+				return response(204, ""), nil
+			}
+			if r.Method == http.MethodGet {
+				downloading = true
+				<-r.Context().Done()
+				canceled = true
+				return nil, r.Context().Err()
+			}
+			return response(200, ""), nil
+		})
+		go u.Run(ctx, func(string) error { t.Error("offered stale preview"); return nil })
+		u.PreferencesChanged()
+		synctest.Wait()
+		if !downloading {
+			t.Fatal("preview did not start")
+		}
+		u.store = testStore{enabled: true}
+		u.PreferencesChanged()
+		synctest.Wait()
+		if !canceled || len(checks) != 2 || checks[0] != "preview" || checks[1] != "stable" {
+			t.Fatalf("cancelled=%v checks=%v", canceled, checks)
+		}
+	})
+}
+
+func TestPreviewOptOut(t *testing.T) {
+	u := testUpdater(t)
+	preview := testStore{enabled: true, preview: true}
+	stable := testStore{enabled: true}
+	r := testRelease()
+	r.Preview = true
+	// An old check can finish after the channel change.
+	if err := u.Download(t.Context(), r); !errors.Is(err, errAutomaticUpdatesDisabled) {
+		t.Fatalf("accepted stale check: %v", err)
+	}
+	u.store = preview
+	u.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return response(200, "preview"), nil
+	})
+	u.verify = func(string) error {
+		u.store = stable
+		u.PreferencesChanged()
+		return nil
+	}
+	if err := u.Download(t.Context(), r); !errors.Is(err, context.Canceled) || hasPending(t, u) {
+		t.Fatalf("opted out during verification: %v", err)
+	}
+
+	u.store = preview
+	u.verify = func(string) error { return nil }
+	if err := u.Download(t.Context(), r); err != nil || !hasPending(t, u) {
+		t.Fatalf("staging preview: %v", err)
+	}
+	// Simulate an exit after saving the preference but before cleanup.
+	restarted := testUpdater(t)
+	restarted.stageDir = u.stageDir
+	if started, err := restarted.InstallAtStartup(false); started || err != nil || hasPending(t, restarted) {
+		t.Fatalf("stale preview on hidden startup: %v, %v", started, err)
+	}
+	if err := restarted.Install(); err == nil {
+		t.Fatal("stale preview available for manual install")
+	}
+	restarted.PreferencesChanged()
+	restarted.store = preview
+	restarted.PreferencesChanged()
+	if hasPending(t, restarted) {
+		t.Fatal("opting back in reused an obsolete offer")
+	}
+}
+
 func TestDisableDuringVerification(t *testing.T) {
 	u := testUpdater(t)
 	u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {

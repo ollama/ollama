@@ -142,6 +142,9 @@ type Settings struct {
 	// AutoUpdateEnabled indicates if automatic updates should be downloaded
 	AutoUpdateEnabled bool
 
+	// PreviewUpdates opts in to release candidates.
+	PreviewUpdates bool
+
 	// Appearance is light or dark, or empty to match the system.
 	Appearance string
 

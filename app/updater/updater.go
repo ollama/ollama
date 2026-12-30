@@ -21,6 +21,8 @@ import (
 type Release struct {
 	URL     string `json:"url"`
 	Version string `json:"version"`
+	// Preview records the local channel used to request this release.
+	Preview bool `json:"preview,omitempty"`
 }
 
 type updateStore interface {

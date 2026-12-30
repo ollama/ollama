@@ -22,11 +22,12 @@ import (
 
 type testStore struct {
 	enabled bool
+	preview bool
 	err     error
 }
 
 func (s testStore) Settings() (store.Settings, error) {
-	return store.Settings{AutoUpdateEnabled: s.enabled}, s.err
+	return store.Settings{AutoUpdateEnabled: s.enabled, PreviewUpdates: s.preview}, s.err
 }
 func (s testStore) ID() (string, error) { return "test-device", nil }
 
@@ -70,7 +71,7 @@ func TestCheck(t *testing.T) {
 	u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		q := r.URL.Query()
 		if r.Method != "GET" || r.URL.Path != "/api/update" || q.Get("nonce") == "" || q.Get("ts") == "" ||
-			q.Get("os") != runtime.GOOS || q.Get("arch") != runtime.GOARCH || q.Get("version") != u.version {
+			q.Get("os") != runtime.GOOS || q.Get("arch") != runtime.GOARCH || q.Get("version") != u.version || q.Get("channel") != "stable" {
 			t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
 		}
 		if (q.Get("id") == "test-device") != (runtime.GOOS == "darwin") {
@@ -84,6 +85,41 @@ func TestCheck(t *testing.T) {
 	})
 	if got, err := u.Check(t.Context()); err != nil || got == nil || *got != testRelease() {
 		t.Fatalf("release = %v, err = %v", got, err)
+	}
+}
+
+func TestCheckChannel(t *testing.T) {
+	u := testUpdater(t)
+	for _, tc := range []struct {
+		store   testStore
+		channel string
+	}{
+		{testStore{enabled: true, preview: true}, "preview"},
+		{testStore{enabled: true}, "stable"},
+		{testStore{preview: true}, "preview"}, // Heartbeat with downloads off.
+		{testStore{enabled: true, preview: true, err: errors.New("unreadable")}, "stable"},
+	} {
+		u.store = tc.store
+		var signed string
+		u.sign = func(_ context.Context, data []byte) (string, error) {
+			signed = string(data)
+			return "test-signature", nil
+		}
+		u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Query().Get("channel") != tc.channel || signed != "GET,"+r.URL.RequestURI() {
+				t.Fatalf("wanted signed %s check, got %q", tc.channel, signed)
+			}
+			return response(200, `{"url":"https://example.invalid/v2/update","preview":true}`), nil
+		})
+		got, err := u.Check(t.Context())
+		if err != nil || got == nil || got.Preview != (tc.channel == "preview") {
+			t.Fatalf("%s check = %+v, %v", tc.channel, got, err)
+		}
+		if !tc.store.enabled || tc.store.err != nil {
+			if err := u.Download(t.Context(), *got); !errors.Is(err, errAutomaticUpdatesDisabled) {
+				t.Fatalf("unexpected download: %v", err)
+			}
+		}
 	}
 }
 

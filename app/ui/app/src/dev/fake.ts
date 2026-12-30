@@ -502,6 +502,7 @@ export function fake(emit: (e: Event) => void) {
     contextLength: 0,
     defaultContextLength: 32768,
     autoUpdate: true,
+    previewUpdates: false,
   };
 
   const ops: Record<string, (a: Record<string, any>) => unknown> = {

@@ -112,7 +112,7 @@ func (u *Updater) readPending() (*stagedUpdate, error) {
 	// A manual install may have superseded this download. Only the build
 	// that staged it may offer or install it. Startup cleanup holds the
 	// lock when removing obsolete records and their files.
-	if s.FromVersion == "" || s.FromVersion != u.version {
+	if s.FromVersion == "" || s.FromVersion != u.version || !u.allows(s.Release, true) {
 		return nil, nil
 	}
 	dir, err := os.Lstat(filepath.Join(u.stageDir, s.Dir))

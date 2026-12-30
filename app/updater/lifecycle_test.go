@@ -25,6 +25,11 @@ func TestUpdateAcrossRestarts(t *testing.T) {
 			switch r.URL.Path {
 			case "/api/update":
 				checks++
+				if checks == 1 {
+					return response(200, fmt.Sprintf(`{"url":%q,"version":"v2"}`, testRelease().URL)), nil
+				}
+				// The server rolled back to URL-only responses. Reuse the
+				// staged file when the derived tag and ETag still match.
 				return response(200, fmt.Sprintf(`{"url":%q}`, testRelease().URL)), nil
 			case "/v2/" + installerName:
 				redirect := response(307, "")

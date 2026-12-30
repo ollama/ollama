@@ -183,9 +183,10 @@ test("a late settings refresh cannot undo an opt-out on the next edit", async (t
     delete go["ollama.get"];
     delete go["ollama.set"];
   });
-  for (const key of ["autoUpdate", "cloud", "expose"]) {
+  for (const key of ["autoUpdate", "previewUpdates", "cloud", "expose"]) {
     let saved = {
       autoUpdate: true,
+      previewUpdates: true,
       cloud: true,
       expose: true,
       contextLength: 0,
