@@ -60,17 +60,31 @@ func loadFullAttention(linears model.LinearFactory, tensors map[string]*mlx.Arra
 	return a, nil
 }
 
+// project computes one forward's query/gate, key, value and indexer
+// projections, which all read x: one rows launch when every weight is MXFP8,
+// or per weight otherwise.
+func (a *fullAttention) project(x *mlx.Array) (qg, k, v, index *mlx.Array) {
+	slots := [4]*mxfp8RowsSlot{
+		rowsSlot(a.QProj, 0, 0),
+		rowsSlot(a.KProj, 1, 0),
+		rowsSlot(a.VProj, 2, 0),
+		rowsSlot(a.Indexer.QKProj, 3, 0),
+	}
+	if outs := projectMulti(x, slots); outs != nil {
+		return outs[0], outs[1], outs[2], outs[3]
+	}
+	return mxfp8Project(a.QProj, x), mxfp8Project(a.KProj, x), mxfp8Project(a.VProj, x), mxfp8Project(a.Indexer.QKProj, x)
+}
+
 func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Layer, rope ropeTables, cfg *Config) *mlx.Array {
 	dims := x.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
 
-	qgFlat := a.QProj.Forward(x)
+	qgFlat, kFlat, vFlat, indexFlat := a.project(x)
 	qg := mlx.Reshape(qgFlat, B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
 	gate := qg.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(int(cfg.HeadDim), mlx.End))
 	gate = mlx.Reshape(gate, B, L, cfg.NumAttentionHeads*cfg.HeadDim)
 
-	kFlat, vFlat := a.KProj.Forward(x), a.VProj.Forward(x)
-	indexFlat := a.Indexer.QKProj.Forward(x)
 	var q, k, v, indexQ, rawIndexK *mlx.Array
 	if p, ok := qsaPrep(qgFlat, kFlat, vFlat, indexFlat, rope.cos, rope.sin, a.QNorm.Weight, a.KNorm.Weight, a.Indexer.QNorm.Weight, cfg); ok {
 		q, k, v, indexQ, rawIndexK = p.q, p.k, p.v, p.indexQ, p.indexK
@@ -96,11 +110,11 @@ func (a *fullAttention) Forward(x *mlx.Array, b *batch.Batch, c, side cache.Laye
 		out = a.attend(b, q, indexQ, mainHistory, indexHistory, cfg)
 	}
 	if gated := qsaGate(out, qgFlat); gated != nil {
-		return a.OProj.Forward(gated)
+		return mxfp8Project(a.OProj, gated)
 	}
 	out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, cfg.NumAttentionHeads*cfg.HeadDim)
 	out = mlx.Mul(out, mlx.Sigmoid(gate))
-	return a.OProj.Forward(out)
+	return mxfp8Project(a.OProj, out)
 }
 
 // attend uses each request's own sparse-selection budget and history length.

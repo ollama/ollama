@@ -257,12 +257,3 @@ func (t *Array) Floats() []float32 {
 	}
 	return readRowMajor[float32](t)
 }
-
-func (t *Array) Save(name string) error {
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
-	if err := mlxError(C.mlx_save(cName, t.ctx)); err != nil {
-		return fmt.Errorf("failed to save array to %s: %w", name, err)
-	}
-	return nil
-}

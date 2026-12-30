@@ -17,7 +17,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/sample"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 // packedSchedulingModel declares packed rows, so its rounds can share one
@@ -85,10 +85,10 @@ func runRaggedVerify(t *mlxtest.T, m model.Model, tok *tokenizer.Tokenizer, case
 	}
 	var outcomes []draftOutcome
 	if shared {
-		outcomes = r.acceptDrafts(rounds)
+		outcomes = r.acceptDrafts(rounds, 0)
 	} else {
 		for _, round := range rounds {
-			outcomes = append(outcomes, r.acceptDrafts([]draftRound{round})...)
+			outcomes = append(outcomes, r.acceptDrafts([]draftRound{round}, 0)...)
 		}
 	}
 	out := make([]raggedOutcome, len(rounds))

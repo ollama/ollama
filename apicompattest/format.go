@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"strings"
 )
@@ -112,9 +113,15 @@ func canonicalJSON(raw string) (string, error) {
 	if strings.TrimSpace(raw) == "" {
 		raw = "{}"
 	}
+	// The checker must not round large IDs or overflow valid JSON numbers.
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
 	var value any
-	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+	if err := dec.Decode(&value); err != nil {
 		return "", err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return "", errors.New("trailing data after JSON value")
 	}
 	encoded, err := json.Marshal(value)
 	return string(encoded), err

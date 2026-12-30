@@ -73,7 +73,7 @@ func TestStageSafetensorsSourceFilesRejectsOversizedMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, name := range []string{"config.json", "joint_head_config.json"} {
+	for _, name := range []string{"config.json", "joint_head_config.json", "params.json", "tekken.json", "consolidated.safetensors.index.json"} {
 		t.Run(name, func(t *testing.T) {
 			dir, cleanup, err := stageSafetensorsSourceFiles(t.Context(), map[string]string{name: digest})
 			if cleanup != nil {

@@ -10,6 +10,30 @@ import (
 	"github.com/ollama/ollama/mlxrunner/model"
 )
 
+func TestHyperConnectionInjectWidth(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		const streams, hidden = 4, 8
+		cfg := &Config{HCCount: streams, HiddenSize: hidden}
+		tensors := map[string]*mlx.Array{
+			"hc.hc_norm.weight":               mlx.Zeros(mlx.DTypeBFloat16, streams, hidden),
+			"hc.input_mix_weight_down.weight": mlx.Zeros(mlx.DTypeBFloat16, 1, streams*hidden),
+			"hc.input_mix_weight_up.weight":   mlx.Zeros(mlx.DTypeBFloat16, streams*hidden, 1),
+		}
+		linears := model.NewLinearFactory(tensors, 0, 0, "", nil)
+		for _, outputs := range []int{1, streams + 1, streams} {
+			tensors["hc.block_inject_weight.weight"] = mlx.Zeros(mlx.DTypeBFloat16, outputs, streams*hidden)
+			h, err := loadHyperConnection(linears, tensors, "hc", true, cfg)
+			if outputs == streams {
+				if err != nil || h.PackedInput == nil {
+					t.Fatalf("expected packed projection for %d streams, got %v", streams, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "hc.block_inject_weight") {
+				t.Errorf("%d outputs for %d streams, want block_inject_weight error, got %v", outputs, streams, err)
+			}
+		}
+	})
+}
+
 func TestSparseMoEGlobalScales(t *testing.T) {
 	mlxtest.SkipHeavy(t)
 	const experts, hidden, intermediate = 3, 64, 32

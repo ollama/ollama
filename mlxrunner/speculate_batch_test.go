@@ -43,7 +43,7 @@ func TestAcceptDraftBatch(t *testing.T) {
 			}
 		}
 		m.batches = nil
-		outcomes := r.acceptDrafts(rounds)
+		outcomes := r.acceptDrafts(rounds, 0)
 		if !slices.Equal(m.batches, []int{3}) {
 			t.Fatalf("target forwards = %v, want one three-row forward", m.batches)
 		}
@@ -84,7 +84,7 @@ func TestAcceptDraftBatchRejectsMismatchedLengths(t *testing.T) {
 				candidates: &draftCandidates{tokens: mlx.Zeros(mlx.DTypeInt32, 1, i+1)},
 			}
 		}
-		for i, out := range r.acceptDrafts(rounds) {
+		for i, out := range r.acceptDrafts(rounds, 0) {
 			if out.err == nil || positions[i] != 0 || rounds[i].s.spec.targets[0].Offset() != 0 {
 				t.Fatalf("row %d: error %v position %d", i, out.err, positions[i])
 			}
@@ -130,7 +130,7 @@ func TestAcceptDraftBatchGrammarFailureIsolated(t *testing.T) {
 			}
 		}
 		rounds[0].grammar = g
-		out := r.acceptDrafts(rounds)
+		out := r.acceptDrafts(rounds, 0)
 		if out[0].err == nil || len(out[0].results) != 0 || positions[0] != 0 {
 			t.Fatalf("failed row: %+v position %d cache offset %d", out[0], positions[0], rounds[0].s.spec.targets[0].Offset())
 		}
@@ -195,7 +195,7 @@ func TestAcceptDraftBatchGrammarFailureRecurrent(t *testing.T) {
 			}
 		}
 		rounds[0].grammar = g
-		out := r.acceptDrafts(rounds)
+		out := r.acceptDrafts(rounds, 0)
 		if m.deferredWrites != 1 {
 			t.Fatalf("deferred GDN writes = %d, want one shared forward", m.deferredWrites)
 		}
@@ -255,10 +255,10 @@ func TestAcceptDraftBatchPreservesSampling(t *testing.T) {
 			}
 			var outcomes []draftOutcome
 			if shared {
-				outcomes = r.acceptDrafts(rounds)
+				outcomes = r.acceptDrafts(rounds, 0)
 			} else {
 				for _, round := range rounds {
-					outcomes = append(outcomes, r.acceptDrafts([]draftRound{round})...)
+					outcomes = append(outcomes, r.acceptDrafts([]draftRound{round}, 0)...)
 				}
 			}
 			results := make([]result, len(rounds))
@@ -310,7 +310,7 @@ func TestAcceptDraftBatchMaterializesParkedState(t *testing.T) {
 					candidates: &draftCandidates{tokens: mlx.FromValues(drafts, 1, len(drafts)), dist: r.Sampler.Distribution(i, oneHotLogits(drafts), nil)},
 				}
 			}
-			for i, out := range r.acceptDrafts(rounds) {
+			for i, out := range r.acceptDrafts(rounds, 0) {
 				if out.err != nil || out.accepted != 2 || positions[i] != 3 {
 					t.Fatalf("row %d: error %v accepted %d position %d", i, out.err, out.accepted, positions[i])
 				}
@@ -384,7 +384,7 @@ func TestAcceptDraftBatchOwnsRetainedFeatures(t *testing.T) {
 							candidates: &draftCandidates{tokens: mlx.FromValues(ids, 1, drafts), dist: r.Sampler.Distribution(i, oneHotLogits(ids), nil)},
 						}
 					}
-					for i, out := range r.acceptDrafts(rounds) {
+					for i, out := range r.acceptDrafts(rounds, 0) {
 						if out.err != nil || out.accepted != drafts || positions[i] != drafts+1 {
 							t.Fatalf("row %d: error %v accepted %d position %d", i, out.err, out.accepted, positions[i])
 						}

@@ -21,6 +21,7 @@ import (
 	"github.com/ollama/ollama/auth"
 	"github.com/ollama/ollama/envconfig"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/openai"
 	"github.com/ollama/ollama/version"
 )
@@ -29,6 +30,7 @@ const (
 	defaultCloudProxyBaseURL       = "https://ollama.com:443"
 	defaultCloudProxySigningHost   = "ollama.com"
 	cloudProxyBaseURLEnv           = "OLLAMA_CLOUD_BASE_URL"
+	cloudProxyCopyErrorKey         = "cloud_proxy_copy_error"
 	cloudWebSearchOrchestrationKey = "cloud_web_search_orchestration"
 	cloudProxyClientVersionHeader  = "X-Ollama-Client-Version"
 
@@ -178,6 +180,7 @@ func proxyCloudRequest(c *gin.Context, body []byte, disabledOperation string) {
 }
 
 func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disabledOperation string) {
+	metrics.FromContext(c.Request.Context()).Discard()
 	if disabled, _ := internalcloud.Status(); disabled {
 		c.JSON(http.StatusForbidden, gin.H{"error": internalcloud.DisabledError(disabledOperation)})
 		return
@@ -200,7 +203,7 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 		return
 	}
 
-	copyProxyRequestHeaders(outReq.Header, c.Request.Header)
+	copyProxyHeaders(outReq.Header, c.Request.Header)
 	transformChat := path == "/api/chat" && c.GetBool(cloudWebSearchOrchestrationKey)
 	if transformChat {
 		// Let net/http negotiate and decode gzip. Client encodings describe the
@@ -235,7 +238,7 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 		resp.Header.Del("Content-Type")
 		resp.Header.Del("Content-Length")
 	}
-	copyProxyResponseHeaders(c.Writer.Header(), resp.Header)
+	copyProxyHeaders(c.Writer.Header(), resp.Header)
 	if transformChat {
 		c.Writer.Header().Del("Content-Encoding")
 		if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
@@ -275,10 +278,27 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 			"request_context_err", ctxErr,
 			"error", err,
 		)
-		if transformChat && ctxErr == nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read cloud response: " + err.Error()})
+		if ctxErr != nil {
+			return
 		}
-		return
+		err = fmt.Errorf("failed to read cloud response: %w", err)
+		if !transformChat {
+			if c.Writer.Written() {
+				c.Set(cloudProxyCopyErrorKey, err)
+				return
+			}
+			// The JSON error body replaces the upstream representation.
+			c.Writer.Header().Del("Content-Encoding")
+			c.Header("Content-Type", "application/json")
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+	}
+}
+
+func abortInterruptedCloudResponse(c *gin.Context) {
+	c.Next()
+	if c.GetError(cloudProxyCopyErrorKey) != nil {
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -491,21 +511,7 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func copyProxyRequestHeaders(dst, src http.Header) {
-	connectionTokens := connectionHeaderTokens(src)
-	for key, values := range src {
-		if isHopByHopHeader(key) || isConnectionTokenHeader(key, connectionTokens) {
-			continue
-		}
-
-		dst.Del(key)
-		for _, value := range values {
-			dst.Add(key, value)
-		}
-	}
-}
-
-func copyProxyResponseHeaders(dst, src http.Header) {
+func copyProxyHeaders(dst, src http.Header) {
 	connectionTokens := connectionHeaderTokens(src)
 	for key, values := range src {
 		if isHopByHopHeader(key) || isConnectionTokenHeader(key, connectionTokens) {

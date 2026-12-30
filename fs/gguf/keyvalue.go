@@ -90,12 +90,6 @@ func (v Value) Float() float64 {
 	return value[float64](v, reflect.Float32, reflect.Float64)
 }
 
-// FloatOK converts a float value to float64 and reports whether the underlying
-// type was a float.
-func (v Value) FloatOK() (float64, bool) {
-	return valueOK[float64](v, reflect.Float32, reflect.Float64)
-}
-
 // Floats returns Value as a float slice. If it is not a float slice, it returns nil.
 func (v Value) Floats() (f64s []float64) {
 	return values[float64](v, reflect.Float32, reflect.Float64)

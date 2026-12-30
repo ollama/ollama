@@ -44,6 +44,24 @@ var _ interface {
 	sourceJSON(string) (json.RawMessage, bool)
 } = State{}
 
+// KeepNumbers swaps decoded numbers, and the arrays and objects that may hold
+// some, for the JSON they came from, so encoding args again doesn't round them.
+// Use it before changing any of those values in place.
+func KeepNumbers(args interface {
+	arguments
+	Set(string, any)
+},
+) {
+	for key, value := range args.All() {
+		switch value.(type) {
+		case float64, map[string]any, []any:
+			if raw, ok := args.sourceJSON(key); ok {
+				args.Set(key, raw)
+			}
+		}
+	}
+}
+
 // RenderValues returns renderer values with the original spelling of JSON numbers.
 // Programmatically supplied numbers keep their Go types.
 func RenderValues(args arguments) iter.Seq2[string, any] {

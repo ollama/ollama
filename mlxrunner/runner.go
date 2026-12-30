@@ -24,7 +24,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/model"
 	_ "github.com/ollama/ollama/mlxrunner/model/architectures"
 	"github.com/ollama/ollama/mlxrunner/sample"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 // request is a short-lived struct that carries a completion request through
@@ -491,7 +491,7 @@ func (r *Runner) Run(ctx context.Context, stop <-chan struct{}, host, port strin
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 
-	g.Go(func() error { return r.runBatchRequests(ctx, stop) })
+	g.Go(func() error { return (&batchScheduler{r: r}).run(ctx, stop) })
 
 	g.Go(func() error {
 		slog.Info("Starting HTTP server", "host", host, "port", port)
