@@ -1362,3 +1362,68 @@ func TestFindArguments(t *testing.T) {
 		})
 	}
 }
+
+func TestParserRawControlCharactersInArguments(t *testing.T) {
+	tmpl := template.Must(template.New("qwen").Parse("{{if .ToolCalls}}<tool_call>{{range .ToolCalls}}{\"name\": \"{{.Function.Name}}\", \"arguments\": {{.Function.Arguments}}}{{end}}</tool_call>{{end}}"))
+	tools := []api.Tool{
+		{
+			Type: "function",
+			Function: api.ToolFunction{
+				Name: "add",
+				Parameters: api.ToolFunctionParameters{
+					Type: "object",
+					Properties: testPropsMap(map[string]api.ToolProperty{
+						"a": {Type: api.PropertyType{"string"}},
+						"b": {Type: api.PropertyType{"string"}},
+					}),
+				},
+			},
+		},
+	}
+
+	want := []api.ToolCall{
+		{
+			Function: api.ToolCallFunction{
+				Name:      "add",
+				Arguments: testArgs(map[string]any{"a": "1\n2", "b": "3\t4"}),
+			},
+		},
+	}
+
+	cases := []struct {
+		name  string
+		input string
+		want  []api.ToolCall
+	}{
+		{
+			name:  "raw",
+			input: "<tool_call>{\"name\": \"add\", \"arguments\": {\"a\": \"1\n2\", \"b\": \"3\t4\"}}</tool_call>",
+			want:  want,
+		},
+		{
+			name:  "escaped",
+			input: "<tool_call>{\"name\": \"add\", \"arguments\": {\"a\": \"1\\n2\", \"b\": \"3\\t4\"}}</tool_call>",
+			want:  want,
+		},
+		{
+			name:  "invalid",
+			input: "<tool_call>{\"name\": \"add\", \"arguments\": {\"a\": \"1\n2\", \"b\": }}</tool_call>",
+		},
+	}
+
+	for _, tc := range cases {
+		for split := 0; split <= len(tc.input); split++ {
+			parser := NewParser(tmpl, tools)
+
+			var got []api.ToolCall
+			calls, _ := parser.Add(tc.input[:split])
+			got = append(got, calls...)
+			calls, _ = parser.Add(tc.input[split:])
+			got = append(got, calls...)
+
+			if diff := cmp.Diff(tc.want, got, argsComparer); diff != "" {
+				t.Errorf("%s split %d: mismatch (-want +got):\n%s", tc.name, split, diff)
+			}
+		}
+	}
+}
