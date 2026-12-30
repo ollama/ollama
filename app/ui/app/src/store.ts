@@ -93,6 +93,8 @@ export type State = {
   // thinking says the chat shows what a model thought, which the View menu
   // and Settings turn on and off.
   thinking: boolean;
+  // recommendations says the model menu suggests local models to download.
+  recommendations: boolean;
 };
 
 const sidebarKey = "sidebar";
@@ -101,6 +103,7 @@ const environmentKey = "environment-open";
 export const sidebarSize = { usual: 256, min: 240, max: 400 };
 const seenKey = "seen";
 const thinkingKey = "thinking";
+const recommendationsKey = "recommendations";
 const accountKey = "account";
 const seenBefore = localStorage.getItem(seenKey);
 
@@ -136,6 +139,7 @@ let state: State = {
   wide: false,
   keys: false,
   thinking: localStorage.getItem(thinkingKey) === "shown",
+  recommendations: localStorage.getItem(recommendationsKey) !== "hidden",
 };
 
 const subscribers = new Set<() => void>();
@@ -312,6 +316,12 @@ export function showThinking(on: boolean) {
   hold();
   set({ thinking: on });
   call("window.view", { thinking: on }).catch(() => {});
+}
+
+// showRecommendations shows or hides local models to download in the model menu.
+export function showRecommendations(on: boolean) {
+  localStorage.setItem(recommendationsKey, on ? "shown" : "hidden");
+  set({ recommendations: on });
 }
 
 // A replacement toast ends the previous offer to undo just as a timeout does.
@@ -1090,6 +1100,33 @@ export const catalogName = (name = "") => name.replace(/:local$/i, "");
 
 export const isCloud = (name = "") =>
   cloudTag(name) || !!kept.models?.models.find((m) => m.name === name)?.cloud;
+
+// menuModels are the models the model menu offers. With recommendations off,
+// local models to download go from the shortlist and an empty search, except
+// the one in use and those downloading. Searching still finds them.
+export function menuModels(
+  models: Model[],
+  {
+    recommendations,
+    pulls,
+    selected = "",
+    query = "",
+  }: Pick<State, "recommendations" | "pulls"> & {
+    selected?: string;
+    query?: string;
+  },
+): Model[] {
+  if (recommendations || query.trim()) return models;
+  const short = (name: string) => catalogName(name).replace(/:latest$/, "");
+  const inUse = short(selected);
+  return models.filter(
+    (m) =>
+      m.cloud ||
+      m.installed ||
+      (!!inUse && short(m.name) === inUse) ||
+      (!!pulls[m.name] && !pulls[m.name].done),
+  );
+}
 
 // A typed command has no menu row to show which source would be used.
 // Match the source it requested even if the registry returns only one.

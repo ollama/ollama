@@ -17,6 +17,7 @@ import {
   catalogName,
   cloudTag,
   lookUp,
+  menuModels,
   pickEffort,
   pickFolder,
   pickModel,
@@ -118,6 +119,7 @@ const percent = (p: Pull) =>
 export function ModelMenu() {
   const model = catalogName(useStore(selectedModel));
   const pulls = useStore((s) => s.pulls);
+  const recommendations = useStore((s) => s.recommendations);
   const [list] = useKept("models");
   const chats = useStore((s) => s.chats);
   const [open, setOpen] = useState(false);
@@ -158,7 +160,8 @@ export function ModelMenu() {
   // models, but for the one in use.
   const all = useModels();
   const out = useStore(signedOut);
-  const offered = all.filter((m) => !out || !m.cloud || m.name === model);
+  const shown = menuModels(all, { recommendations, pulls, selected: model });
+  const offered = shown.filter((m) => !out || !m.cloud || m.name === model);
   const last: string[] = [];
   const use = (name = "") => {
     name = catalogName(name).replace(/:latest$/, "");
@@ -288,7 +291,12 @@ export function ModelMenu() {
                 ))}
               {sub === "more" && (
                 <MoreModels
-                  models={all}
+                  models={menuModels(all, {
+                    recommendations,
+                    pulls,
+                    selected: model,
+                    query,
+                  })}
                   query={query}
                   onQuery={setQuery}
                   onPick={choose}
