@@ -152,7 +152,13 @@ func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 	})
 }
 
-var errRejectedInstaller = errors.New("staged update verification failed")
+var (
+	errRejectedInstaller = errors.New("staged update verification failed")
+	// These failures happen after the helper has acknowledged readiness.
+	// The original desktop process is gone and cannot report them.
+	ErrSetupFailed    = errors.New("setup failed")
+	ErrRelaunchFailed = errors.New("could not restart Ollama")
+)
 
 // runInstaller reports whether the app exited and needs to be relaunched.
 func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent windows.Handle) (bool, error) {
@@ -203,5 +209,15 @@ func finishInstall(stage *stagedUpdate, result error, relaunch func() error) err
 		// Another installer owns relaunch.
 		return result
 	}
-	return errors.Join(result, relaunch())
+	if err := relaunch(); err != nil {
+		if result == nil {
+			// Leave the next explicit launch visible.
+			_ = os.Remove(UpgradeMarkerFile)
+		}
+		return errors.Join(ErrRelaunchFailed, result, err)
+	}
+	if result != nil {
+		return errors.Join(ErrSetupFailed, result)
+	}
+	return nil
 }

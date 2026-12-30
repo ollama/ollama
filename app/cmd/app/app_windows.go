@@ -33,6 +33,14 @@ var (
 func init() {
 	if len(os.Args) == 3 && os.Args[1] == updater.HelperFlag {
 		if err := updater.RunHelper(os.Args[2]); err != nil {
+			if os.Args[2] == "true" {
+				switch {
+				case errors.Is(err, updater.ErrRelaunchFailed):
+					showUpdateError("Ollama couldn’t restart. Open Ollama again.")
+				case errors.Is(err, updater.ErrSetupFailed):
+					showUpdateError("Setup couldn’t finish installing the update. You can try again from the tray.")
+				}
+			}
 			fmt.Fprintln(os.Stdout, err)
 			os.Exit(1)
 		}
@@ -102,6 +110,12 @@ func quit() {
 func (app *appCallbacks) EndSession() {
 	// Windows can end the process as soon as WM_ENDSESSION returns.
 	closeChats()
+}
+
+func showUpdateError(message string) {
+	text, _ := windows.UTF16PtrFromString(message)
+	title, _ := windows.UTF16PtrFromString("Ollama update")
+	_, _ = windows.MessageBox(0, text, title, mbIconWarning|mbSetForeground)
 }
 
 func (app *appCallbacks) DoUpdate() {
