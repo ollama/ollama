@@ -91,6 +91,17 @@ if [ "$OS" = "Darwin" ]; then
             sudo ln -sf "/Applications/Ollama.app/Contents/Resources/ollama" "/usr/local/bin/ollama"
     fi
 
+    # Finder may start the app later without the installer's environment.
+    # Only an explicit preview download can opt a fresh installation in.
+    if [ -n "${HOME:-}" ]; then
+        APP_DATA="$HOME/Library/Application Support/Ollama"
+        if [ "$DOWNLOAD_PARAM" = "?channel=preview" ] && [ ! -e "$APP_DATA/db.sqlite" ]; then
+            mkdir -p "$APP_DATA" && touch "$APP_DATA/install-preview" || warning "Could not save the preview preference."
+        else
+            rm -f "$APP_DATA/install-preview" || warning "Could not clear the preview preference."
+        fi
+    fi
+
     if [ -z "${OLLAMA_NO_START:-}" ]; then
         status "Starting Ollama..."
         open "/Applications/Ollama.app" --args hidden
