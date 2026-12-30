@@ -142,7 +142,6 @@ test("a message the parser can't read still has a direction", () => {
 });
 
 test("a table doesn't join the text before it in a long reply", () => {
-  // Drawn together, the bar in the formula would be taken for the table's.
   const formula = "\\[\\begin{array}{c|c} a & b \\end{array}\\]\n\n";
   const table = "| Name | Value |\n|---|---|\n| one | 1 |";
   const text = formula + "Some prose. ".repeat(100) + "\n\n" + table;

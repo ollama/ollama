@@ -217,10 +217,39 @@ test("a bar in a formula never adds a column to a table header or row", () => {
       assert.ok(html.includes("<th>Description</th>"));
       assert.ok(html.endsWith("<td>Norm</td></tr></tbody></table>"));
       const math = formulas(html);
-      assert.equal(math.at(-1), "\\vert{}x\\vert{}");
-      if (header !== "Symbol") assert.equal(math[0], "P(A\\vert{}B)");
+      assert.equal(math.at(-1), "|x|");
+      if (header !== "Symbol") assert.equal(math[0], "P(A|B)");
     }
   }
+});
+
+test("a formula is drawn as written in a table, near one or in a list", () => {
+  const table = "| Name | Value |\n|---|---|\n| one | 1 |";
+  for (const tex of [
+    "\\begin{array}{|c|c|} a & b \\end{array}",
+    "\\left|x\\right|",
+    "\\text{a|b}",
+  ]) {
+    for (const math of ["$" + tex + "$", "\\[" + tex + "\\]"]) {
+      for (const text of [
+        math + "\n\n" + table,
+        math + "\n" + table,
+        table.replace("Name", math),
+        table.replace("one", math),
+      ]) {
+        for (const live of [true, false]) {
+          const html = render(text, live);
+          assert.deepEqual(formulas(html), [tex.replace("&", "&amp;")]);
+          assert.match(html, /<table>/);
+          assert.doesNotMatch(html, /katex-error/);
+        }
+      }
+    }
+  }
+  const cut = render(
+    "\\[\n\\begin{array}{c|c}\na & b \\\\\n- c & d\n\\end{array}\n\\]",
+  );
+  assert.doesNotMatch(cut, /katex-error|<ul>/);
 });
 
 test("a formula on its own line keeps display style next to prose", () => {

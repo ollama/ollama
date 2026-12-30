@@ -25,6 +25,9 @@ export function parseMarkup(text: string, live: boolean) {
   return unified().use(remarkParse).use(plugins(text, live)).parse(text);
 }
 
+// A letter that looks like a bar.
+const BAR = "\u01C0";
+
 const reply: Plugin<[string, boolean], Root> = function (text, live) {
   const split: RegExpExecArray[] = [];
   this.data("micromarkExtensions")!.push(syntax(text, live, split));
@@ -40,11 +43,12 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
   });
   return (tree) => {
     // Markdown reads blocks first. If a table divider or list marker split
-    // a formula, retry this piece with the bar or line break written as TeX.
+    // a formula, retry this piece without the line break and with letters for
+    // the bars, then put the bars back.
     if (split.length) {
       for (const match of split.reverse()) {
         const tex = match[0]
-          .replace(/(?<!\\)\|/g, "\\vert{}")
+          .replace(/(?<!\\)\|/g, BAR)
           .replace(/\r?\n[ \t]*(?=[+-]\s)/g, " ");
         text =
           text.slice(0, match.index) +
@@ -52,6 +56,10 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
           text.slice(match.index + match[0].length);
       }
       tree = parseMarkup(text, live);
+      visit(tree, "inlineMath", (node) => {
+        node.value = node.value.replaceAll(BAR, "|");
+        node.data!.hChildren = [{ type: "text", value: node.value }];
+      });
     }
     const end = text.trimEnd().length;
     visit(tree, (node, index, parent) => {
