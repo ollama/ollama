@@ -34,6 +34,23 @@ func setAutomatic(t *testing.T, u *Updater, enabled bool) {
 	}
 }
 
+func TestWindowAndStartupRestart(t *testing.T) {
+	u := new(Updater)
+	if !u.WindowOpening() {
+		t.Fatal("could not open the window during startup")
+	}
+	if !u.WindowOpening() {
+		t.Fatal("could not reopen the window")
+	}
+	if u.beginStartupRestart() {
+		t.Fatal("opening the window must defer automatic restart for the session")
+	}
+	u = new(Updater)
+	if !u.beginStartupRestart() || u.WindowOpening() {
+		t.Fatal("opened a chat after restart committed")
+	}
+}
+
 func TestPreferenceChangeCancelsActiveDownload(t *testing.T) {
 	setupUpdateTest(t)
 	u := preferenceUpdater(t, true)
@@ -64,15 +81,18 @@ func TestPreferenceChangeCancelsActiveDownload(t *testing.T) {
 }
 
 func TestAutomaticUpdatePolicy(t *testing.T) {
-	for _, tc := range []string{"disabled", "unreadable", "fast"} {
+	for _, tc := range []string{"disabled", "unreadable", "fast", "window"} {
 		t.Run(tc, func(t *testing.T) {
 			setupUpdateTest(t)
-			u := preferenceUpdater(t, tc == "fast")
+			u := preferenceUpdater(t, tc == "fast" || tc == "window")
+			if tc == "window" {
+				u.WindowOpening()
+			}
 			if tc == "unreadable" {
 				u.Store = &store.Store{DBPath: t.TempDir()} // A directory cannot be a database.
 				defer u.Store.Close()
 			}
-			if tc != "fast" {
+			if tc == "disabled" || tc == "unreadable" {
 				if err := u.download(t.Context(), UpdateResponse{}, true); !errors.Is(err, errAutomaticUpdatesDisabled) {
 					t.Fatalf("automatic download returned %v", err)
 				}

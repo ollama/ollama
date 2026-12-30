@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ollama/ollama/app/store"
@@ -428,6 +429,7 @@ type rejectedDownload struct {
 }
 
 type Updater struct {
+	startup            atomic.Uint32
 	client             *http.Client
 	Store              *store.Store
 	rejected           *rejectedDownload
