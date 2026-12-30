@@ -42,6 +42,19 @@ test("sent messages use the same direction as replies", () => {
   assert.match(render(text), /<p dir="rtl">/);
 });
 
+test("commands in sent messages are shown but don't determine direction", () => {
+  for (const [text, direction] of [
+    ["شغّل `ollama run gemma3 --verbose`", "rtl"],
+    ["شغّل\n\n```sh\nollama run gemma3 --verbose\n```", "rtl"],
+    ["~~~sh\nollama run gemma3 --verbose\n~~~\nشغّل", "rtl"],
+    ["Run `echo مرحبا بالعالم`", "ltr"],
+  ]) {
+    const html = renderToStaticMarkup(createElement(Sent, { text }));
+    assert.ok(html.includes(`dir="${direction}"`), html);
+    assert.ok(html.includes(text));
+  }
+});
+
 test("each block in a streaming reply has its own direction", () => {
   const html = render(
     "Here is the translation:\n\n## العنوان\n\nمرحبا بالعالم",
@@ -60,6 +73,20 @@ test("nested lists keep the parent list's direction", () => {
   assert.doesNotMatch(html, /dir="ltr"/);
 });
 
+test("quotes and paragraphs inside a list have their own direction", () => {
+  const arabic = render(
+    "1. استخدم الخطوات التالية لبدء التشغيل:\n\n   > Hello, world!\n\n2. شغّل البرنامج.",
+  );
+  assert.match(arabic, /<ol dir="rtl">/);
+  assert.match(arabic, /<blockquote dir="ltr">\s*<p dir="ltr">Hello, world!/);
+
+  const english = render(
+    "1. The original text goes here.\n\n   الترجمة العربية هنا.\n\n2. Save the result.",
+  );
+  assert.match(english, /<ol dir="ltr">/);
+  assert.match(english, /<p dir="rtl">الترجمة العربية هنا\./);
+});
+
 test("a table can contain cells that read the other way", () => {
   const html = render(
     "| البند | القيمة |\n|---|---|\n| البريد | a@example.com |",
@@ -67,6 +94,14 @@ test("a table can contain cells that read the other way", () => {
   assert.match(html, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
   assert.match(html, /<td dir="rtl">البريد<\/td>/);
   assert.match(html, /<td dir="ltr">.*a@example\.com/);
+});
+
+test("numeric tables use the surrounding direction for column spacing", () => {
+  const html = render(
+    "> هذه قائمة الأرقام\n>\n> | 1 | 2 | 3 |\n> |---|---|---|\n> | 4 | 5 | 6 |",
+  );
+  assert.match(html, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
+  assert.match(html, /<td>4<\/td><td>5<\/td><td>6<\/td>/);
 });
 
 test("code stays left-to-right and doesn't affect surrounding text", () => {
@@ -83,4 +118,16 @@ test("formulas stay left-to-right and don't affect surrounding text", () => {
   const html = render("المعادلة هي $$x + y = z$$");
   assert.match(html, /<p dir="rtl">/);
   assert.match(html, /<span class="katex" dir="ltr">/);
+});
+
+test("a formula KaTeX can't render is still left-to-right", () => {
+  const html = render("المعادلة هي $$\\frac{a + b + c + d$$");
+  assert.match(html, /<p dir="rtl">/);
+  assert.match(html, /<span class="katex-error"[^>]* dir="ltr">/);
+});
+
+test("direction includes the image description displayed in place of an image", () => {
+  const html = render("![مثال باللغة العربية](example.png) USB");
+  assert.match(html, /<p dir="rtl"><span>مثال باللغة العربية<\/span> USB/);
+  assert.doesNotMatch(html, /<img|example\.png/);
 });

@@ -33,9 +33,21 @@ export function estimateDirection(text: string): Direction | undefined {
   return rtl / total > RTL_THRESHOLD ? "rtl" : "ltr";
 }
 
+const MESSAGE_CODE =
+  /(^ {0,3}(?:```|~~~)[\s\S]*?(?:^ {0,3}(?:```|~~~)[^\n]*$|$(?![\s\S]))|`[^`\n]*`)/gm;
+
+// Sent and edited messages show the original text, including the backticks.
+// Count only the words outside code, as we do for a rendered reply.
+export function messageDirection(text: string) {
+  return estimateDirection(text.replace(MESSAGE_CODE, " ")) ?? "auto";
+}
+
 function isMath(node: Element): boolean {
-  const className = node.properties?.className;
-  return Array.isArray(className) && className.includes("katex");
+  const classes = node.properties.className;
+  return (
+    Array.isArray(classes) &&
+    (classes.includes("katex") || classes.includes("katex-error"))
+  );
 }
 
 // Code and math are always left-to-right and say nothing about the language
@@ -47,6 +59,8 @@ function isAlwaysLtr(node: Element): boolean {
 function proseText(node: RootContent | ElementContent): string {
   if (node.type === "text") return node.value;
   if (node.type !== "element" || isAlwaysLtr(node)) return " ";
+  // Markdown displays the description in place of the image.
+  if (node.tagName === "img") return node.properties.alt ?? "";
   const text = node.children.map(proseText).join("");
   // Keep words in neighboring blocks (e.g. table cells) apart
   return TEXT_BLOCKS.has(node.tagName) || /^(li|td|th)$/.test(node.tagName)
@@ -57,6 +71,7 @@ function proseText(node: RootContent | ElementContent): string {
 function setDirection(
   node: RootContent | ElementContent,
   listDirection?: Direction,
+  inherited?: Direction,
 ) {
   if (node.type !== "element") return;
 
@@ -66,21 +81,27 @@ function setDirection(
   }
 
   const { tagName } = node;
+  let direction: Direction | undefined;
   if (LISTS.has(tagName)) {
-    // A list shares one direction, so that its markers line up
+    // Nested lists share a marker direction. Paragraphs and quotes inside
+    // a list still follow their own words.
     listDirection ??= estimateDirection(proseText(node));
-    if (listDirection) node.properties.dir = listDirection;
+    direction = listDirection;
   } else if (
+    TEXT_BLOCKS.has(tagName) ||
+    tagName === "blockquote" ||
     tagName === "table" ||
     tagName === "td" ||
-    tagName === "th" ||
-    (!listDirection && (TEXT_BLOCKS.has(tagName) || tagName === "blockquote"))
+    tagName === "th"
   ) {
-    const direction = estimateDirection(proseText(node));
-    if (direction) node.properties.dir = direction;
+    direction = estimateDirection(proseText(node));
+    // The column spacing uses the table's dir even when it only has numbers.
+    if (tagName === "table") direction ??= inherited;
   }
+  if (direction) node.properties.dir = direction;
 
-  for (const child of node.children) setDirection(child, listDirection);
+  for (const child of node.children)
+    setDirection(child, listDirection, direction ?? inherited);
 }
 
 /**
