@@ -377,7 +377,7 @@ export const drag = {
   },
 };
 
-const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+export const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 export { isCloud } from "./store";
 
@@ -412,9 +412,13 @@ export function tokens(n: number, k = 1000): string {
 
 // elapsed formats the time between two block timestamps, when known.
 export function elapsed(from?: number, until?: number): string {
-  if (!from || !until || until <= from) return "";
-  if (until - from < 1000) return "<1s";
-  const seconds = Math.round((until - from) / 1000);
+  return from && until ? duration(until - from) : "";
+}
+
+export function duration(ms: number): string {
+  if (ms <= 0) return "";
+  if (ms < 1000) return "<1s";
+  const seconds = Math.round(ms / 1000);
   const h = Math.floor(seconds / 3600);
   const m = Math.floor(seconds / 60) % 60;
   const s = seconds % 60;
