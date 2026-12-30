@@ -48,6 +48,20 @@ func (h *KVHistory) withMLAValues(valueDim int) *KVHistory {
 	return NewKVHistory(h.k, v, h.applier)
 }
 
+// WithValueWidth returns the history with V narrowed to its first width
+// columns, for caches that store extra per-key data after each value.
+func (h *KVHistory) WithValueWidth(width int) *KVHistory {
+	if h.rows != nil {
+		rows := make([]*KVHistory, len(h.rows))
+		for i, row := range h.rows {
+			rows[i] = row.WithValueWidth(width)
+		}
+		return NewRowKVHistory(rows)
+	}
+	v := h.v.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(), mlx.Slice(0, width))
+	return NewKVHistory(h.k, v, h.applier)
+}
+
 // WithKV supplies explicit K/V tensors for the no-cache path. kLens
 // gives per-row real key extents — pass b.SeqQueryLens for self-
 // attention, or the caller's own extents for cross-attention.
@@ -309,6 +323,12 @@ func NewKVHistory(k, v *mlx.Array, applier MaskApplier) *KVHistory {
 // Callers must not modify rows after construction.
 func NewRowKVHistory(rows []*KVHistory) *KVHistory {
 	return &KVHistory{rows: rows}
+}
+
+// AsType returns a single sequence's keys and values in dtype for an attention
+// operation. It preserves the cache mask and leaves its backing storage intact.
+func (h *KVHistory) AsType(dtype mlx.DType) *KVHistory {
+	return NewKVHistory(h.K().AsType(dtype), h.V().AsType(dtype), h.applier)
 }
 
 // Rows returns the borrowed single-request histories, or nil for a shared

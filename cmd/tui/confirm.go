@@ -83,7 +83,7 @@ func (m confirmModel) View() string {
 		noBtn = confirmActiveStyle.Render(" " + noLabel + " ")
 	}
 
-	s := selectorTitleStyle.Render(m.prompt) + "\n\n"
+	s := selectorTitleStyle.Width(m.width).Render(m.prompt) + "\n\n"
 	s += "  " + yesBtn + "  " + noBtn + "\n\n"
 	s += selectorHelpStyle.Render("←/→ navigate • enter confirm • esc cancel")
 
@@ -93,14 +93,8 @@ func (m confirmModel) View() string {
 	return s
 }
 
-// RunConfirm shows a bubbletea yes/no confirmation prompt.
-// Returns true if the user confirmed, false if cancelled.
-func RunConfirm(prompt string) (bool, error) {
-	return RunConfirmWithOptions(prompt, ConfirmOptions{})
-}
-
 // RunConfirmWithOptions shows a bubbletea yes/no confirmation prompt with
-// optional custom button labels.
+// optional custom button labels. It returns true if the user confirmed.
 func RunConfirmWithOptions(prompt string, options ConfirmOptions) (bool, error) {
 	yesLabel := options.YesLabel
 	if yesLabel == "" {

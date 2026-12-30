@@ -2,6 +2,7 @@ package gemma4
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/ollama/ollama/mlx"
@@ -105,6 +106,111 @@ func TestAttentionIndependentCacheRows(t *testing.T) {
 						if delta := math.Abs(float64(a[j] - b[j])); math.IsNaN(delta) || math.IsInf(float64(a[j]), 0) || math.IsInf(float64(b[j]), 0) || delta > tolerance {
 							t.Fatalf("rows %v donor=%v element %d = %g, want %g", rows, i == 1, j, a[j], b[j])
 						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestAssistantIndependentCacheRows(t *testing.T) {
+	for _, ordered := range []bool{false, true} {
+		name := "full-vocabulary"
+		if ordered {
+			name = "ordered-vocabulary"
+		}
+		mlxtest.RunSubtest(t, name, func(t *mlxtest.T) {
+			cfg := *tinyMoEConfig()
+			cfg.FullRopeDims, cfg.SlidingRopeDims = 8, 8
+			cfg.FullRopeBase, cfg.SlidingRopeBase = 10000, 10000
+			cfg.SlidingWindow, cfg.VocabSize = 4, 16
+			cfg.EmbedScale = 4
+			weight := func(rows, cols int) *mlx.Array {
+				v := make([]float32, rows*cols)
+				for i := range v {
+					v[i] = float32((i*13)%31-15) * .02
+				}
+				return mlx.FromValues(v, rows, cols).AsType(mlx.DTypeBFloat16)
+			}
+			ones := func(n int) *mlx.Array { return mlx.AddScalar(mlx.Zeros(mlx.DTypeBFloat16, n), 1) }
+			embed := nn.NewEmbedding(weight(16, 16))
+			m := &AssistantModel{
+				AssistantConfig: &AssistantConfig{TextConfig: cfg, BackboneHiddenSize: 16, UseOrderedEmbeddings: ordered, NumCentroids: 4, CentroidIntermediateTopK: 2},
+				target:          &Model{EmbedTokens: embed, TextConfig: &cfg},
+				PreProjection:   nn.NewLinear(weight(16, 32), nil), PostProjection: nn.NewLinear(weight(16, 16), nil),
+				EmbedTokens: embed, LMHead: embed.AsLinear(), Centroids: nn.NewLinear(weight(4, 16), nil), NormScaled: ones(16),
+				TokenOrdering: mlx.FromValues([]int32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 16),
+			}
+			for _, sliding := range []bool{true, false} {
+				m.Layers = append(m.Layers, &AssistantLayer{
+					IsSliding:       sliding,
+					InputNormScaled: ones(16), PostAttnNormScaled: ones(16), PreFFNormScaled: ones(16), PostFFNormScaled: ones(16),
+					Attention: &AssistantAttention{QProj: nn.NewLinear(weight(16, 16), nil), OProj: nn.NewLinear(weight(16, 16), nil), QNormScaled: ones(8)},
+					MLP:       &MLP{GateProj: nn.NewLinear(weight(24, 16), nil), UpProj: nn.NewLinear(weight(24, 16), nil), DownProj: nn.NewLinear(weight(16, 24), nil)},
+				})
+			}
+			owners := make([][]cache.Cache, 3)
+			for row, n := range []int{3, 9, 6} {
+				owners[row] = []cache.Cache{cache.NewRotatingKVCache(4), cache.NewKVCache()}
+				for _, c := range owners[row] {
+					defer c.Free()
+					b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, n), SeqOffsets: []int32{0}, SeqQueryLens: []int32{int32(n)}}
+					k := weight(n, 8).Reshape(1, 1, n, 8)
+					c.(cache.Attention).Update(b, k, mlx.MulScalar(k, float32(row+1)))
+					mlx.Eval(c.State()...)
+				}
+			}
+			run := func(rows []int) []*mlx.Array {
+				b := &batch.Batch{}
+				var ids []int32
+				var hidden []*mlx.Array
+				bundles := make([][]cache.Cache, len(rows))
+				for i, row := range rows {
+					ids = append(ids, int32(row+1))
+					hidden = append(hidden, mlx.MulScalar(weight(1, 16).Reshape(1, 1, 16), float32(row+1)))
+					// The independent row is the old assistant's authoritative anchor.
+					b.SeqOffsets = append(b.SeqOffsets, int32(owners[row][1].Offset()-1))
+					b.SeqQueryLens = append(b.SeqQueryLens, 1)
+					bundles[i] = owners[row]
+				}
+				b.InputIDs, b.Hidden = mlx.FromValues(ids, len(rows), 1), mlx.Concatenate(hidden, 0)
+				layers, err := cache.Batch(bundles)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h, a := m.Forward(b, layers, nil)
+				return []*mlx.Array{h, a, m.Unembed(h)}
+			}
+			for _, rows := range [][]int{{0, 1, 2}, {2, 0}, {1}, {1, 2, 0}} {
+				got := run(rows)
+				parts := make([][]*mlx.Array, 3)
+				for _, row := range rows {
+					for i, a := range run([]int{row}) {
+						parts[i] = append(parts[i], a)
+					}
+				}
+				for i, a := range got {
+					w := mlx.Concatenate(parts[i], 0)
+					if !slices.Equal(a.Dims(), w.Dims()) || a.DType() != w.DType() {
+						t.Fatalf("rows %v output %d: got %v/%v, want %v/%v", rows, i, a.Dims(), a.DType(), w.Dims(), w.DType())
+					}
+					a, w = a.AsType(mlx.DTypeFloat32), w.AsType(mlx.DTypeFloat32)
+					mlx.Eval(a, w)
+					av, wv := a.Floats(), w.Floats()
+					if len(av) == 0 || len(av) != len(wv) {
+						t.Fatal("invalid comparison shape")
+					}
+					for j, v := range wv {
+						if math.IsNaN(float64(av[j])) || math.IsNaN(float64(v)) || math.IsInf(float64(av[j]), 0) || math.IsInf(float64(v), 0) || math.Abs(float64(av[j]-v)) > .02*math.Max(1, math.Abs(float64(v))) {
+							t.Fatalf("rows%v output%d element%d got%g want%g", rows, i, j, av[j], v)
+						}
+					}
+				}
+			}
+			for row, n := range []int{3, 9, 6} {
+				for _, c := range owners[row] {
+					if c.Offset() != n {
+						t.Fatalf("assistant changed target row%d offset to%d", row, c.Offset())
 					}
 				}
 			}

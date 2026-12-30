@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/transfer"
+	"github.com/ollama/ollama/types/model"
 )
 
 func TestDownloadChunkRedirects(t *testing.T) {
@@ -247,6 +249,29 @@ func TestDownloadChunkReturnsWhenTransferCompletes(t *testing.T) {
 	}
 }
 
+func TestTransferErrorsNameOnlyTheHost(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(server.Close)
+
+	signedURL, err := url.Parse(server.URL + "/blob?X-Amz-Signature=secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	download := &blobDownload{Name: filepath.Join(t.TempDir(), "blob")}
+	part := &blobDownloadPart{Size: 1, blobDownload: download}
+	downloadErr := download.downloadChunk(t.Context(), server.Client(), signedURL, io.Discard, part)
+	_, uploadErr := makeRequest(t.Context(), http.MethodPut, signedURL, nil, nil, &registryOptions{}) //nolint:bodyclose
+
+	for name, err := range map[string]error{"download": downloadErr, "upload": uploadErr} {
+		if err == nil || !strings.Contains(err.Error(), `"`+server.URL+`"`) {
+			t.Errorf("%s error = %v, want only the host", name, err)
+		}
+	}
+}
+
 func TestDownloadChunkDetectsStallBeforeFirstByte(t *testing.T) {
 	requestStarted := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -288,5 +313,34 @@ func TestDownloadChunkDetectsStallBeforeFirstByte(t *testing.T) {
 	}
 	if elapsed >= 5*downloadStallTimeout {
 		t.Fatalf("downloadChunk() detected the stall after %v, want less than %v", elapsed, 5*downloadStallTimeout)
+	}
+}
+
+func TestDownloadBlobPanicInPrepareReleasesDigest(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	n := model.ParseName(u.Host + "/library/m:latest")
+	n.ProtocolScheme = "http"
+	digest := "sha256:" + strings.Repeat("1", 64)
+
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = downloadBlob(t.Context(), downloadOpts{
+			n:      n,
+			digest: digest,
+			regOpts: &registryOptions{Insecure: true, CheckRedirect: func(*http.Request, []*http.Request) error {
+				panic("boom")
+			}},
+			fn: func(api.ProgressResponse) {},
+		})
+	}()
+
+	if _, ok := blobDownloadManager.Load(digest); ok {
+		t.Fatal("digest still registered after Prepare panicked; later pulls of it would hang")
 	}
 }

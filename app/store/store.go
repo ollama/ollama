@@ -6,6 +6,7 @@
 package store
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -17,19 +18,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ollama/ollama/app/types/not"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/internal/onboarding"
 )
 
 type File struct {
 	Filename string `json:"filename"`
 	Data     []byte `json:"data"`
-}
-
-type User struct {
-	Name     string    `json:"name"`
-	Email    string    `json:"email"`
-	Plan     string    `json:"plan"`
-	CachedAt time.Time `json:"cachedAt"`
 }
 
 type Message struct {
@@ -45,46 +40,8 @@ type Message struct {
 	ToolResult        *json.RawMessage `json:"tool_result,omitempty"`
 	CreatedAt         time.Time        `json:"created_at"`
 	UpdatedAt         time.Time        `json:"updated_at"`
-	ThinkingTimeStart *time.Time       `json:"thinkingTimeStart,omitempty" ts_type:"Date | undefined" ts_transform:"__VALUE__ && new Date(__VALUE__)"`
-	ThinkingTimeEnd   *time.Time       `json:"thinkingTimeEnd,omitempty" ts_type:"Date | undefined" ts_transform:"__VALUE__ && new Date(__VALUE__)"`
-}
-
-// MessageOptions contains optional parameters for creating a Message
-type MessageOptions struct {
-	Model             string
-	Attachments       []File
-	Stream            bool
-	Thinking          string
-	ToolCalls         []ToolCall
-	ToolCall          *ToolCall
-	ToolResult        *json.RawMessage
-	ThinkingTimeStart *time.Time
-	ThinkingTimeEnd   *time.Time
-}
-
-// NewMessage creates a new Message with the given options
-func NewMessage(role, content string, opts *MessageOptions) Message {
-	now := time.Now()
-	msg := Message{
-		Role:      role,
-		Content:   content,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-
-	if opts != nil {
-		msg.Model = opts.Model
-		msg.Attachments = opts.Attachments
-		msg.Stream = opts.Stream
-		msg.Thinking = opts.Thinking
-		msg.ToolCalls = opts.ToolCalls
-		msg.ToolCall = opts.ToolCall
-		msg.ToolResult = opts.ToolResult
-		msg.ThinkingTimeStart = opts.ThinkingTimeStart
-		msg.ThinkingTimeEnd = opts.ThinkingTimeEnd
-	}
-
-	return msg
+	ThinkingTimeStart *time.Time       `json:"thinkingTimeStart,omitempty"`
+	ThinkingTimeEnd   *time.Time       `json:"thinkingTimeEnd,omitempty"`
 }
 
 type ToolCall struct {
@@ -105,20 +62,28 @@ type Model struct {
 }
 
 type Chat struct {
-	ID           string          `json:"id"`
-	Messages     []Message       `json:"messages"`
-	Title        string          `json:"title"`
-	CreatedAt    time.Time       `json:"created_at"`
-	BrowserState json.RawMessage `json:"browser_state,omitempty" ts_type:"BrowserStateData"`
+	ID        string    `json:"id"`
+	Messages  []Message `json:"messages"`
+	Title     string    `json:"title"`
+	CreatedAt time.Time `json:"created_at"`
+	// UpdatedAt is when it last changed, in the list of chats.
+	UpdatedAt    time.Time       `json:"updated_at"`
+	BrowserState json.RawMessage `json:"browser_state,omitempty"`
+	// Folder is the folder the chat works in, if it has one.
+	Folder string `json:"folder,omitempty"`
+	// Model is the model of its last reply, in the list of chats.
+	Model string `json:"model,omitempty"`
+	// ApprovalMode is how this chat reviews tool calls, either ask or auto.
+	ApprovalMode string `json:"approvalMode,omitempty"`
+	// Pinned chats stay at the top of the list, and Archived ones are out of it.
+	Pinned   bool `json:"pinned,omitempty"`
+	Archived bool `json:"archived,omitempty"`
 }
 
-// NewChat creates a new Chat with the ID, with CreatedAt timestamp initialized
-func NewChat(id string) *Chat {
-	return &Chat{
-		ID:        id,
-		Messages:  []Message{},
-		CreatedAt: time.Now(),
-	}
+// Found is a chat where some text was said, and the text around it.
+type Found struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
 }
 
 type Settings struct {
@@ -177,15 +142,13 @@ type Settings struct {
 	// AutoUpdateEnabled indicates if automatic updates should be downloaded
 	AutoUpdateEnabled bool
 
-	// ClaudeDesktopUsed records whether Claude Desktop has ever been connected through Ollama.
-	ClaudeDesktopUsed bool
+	// Appearance is light or dark, or empty to match the system.
+	Appearance string
 
-	// CodexDesktopUsed records whether ChatGPT has successfully connected through Ollama.
-	// Only MarkCodexDesktopUsed updates it; SetSettings preserves the stored value.
-	CodexDesktopUsed bool
+	// DeveloperMode shows the API request behind each reply.
+	DeveloperMode bool
 }
 
-// Keep in sync with CURRENT_ONBOARDING_VERSION in app/ui/app/src/lib/onboarding.ts.
 const CurrentOnboardingVersion = onboarding.CurrentVersion
 
 type Store struct {
@@ -398,18 +361,7 @@ func (s *Store) Settings() (Settings, error) {
 		return Settings{}, fmt.Errorf("load shared onboarding state: %w", err)
 	}
 
-	// Set default models directory if not set
-	if settings.Models == "" {
-		dir := os.Getenv("OLLAMA_MODELS")
-		if dir != "" {
-			settings.Models = dir
-		} else {
-			home, err := os.UserHomeDir()
-			if err == nil {
-				settings.Models = filepath.Join(home, ".ollama", "models")
-			}
-		}
-	}
+	settings.Models = cmp.Or(settings.Models, envconfig.Models())
 
 	if settings.LastHomeView == "" {
 		settings.LastHomeView = "chat"
@@ -423,6 +375,10 @@ func (s *Store) SetSettings(settings Settings) error {
 		return err
 	}
 
+	// The default place for models is kept as none, so it follows OLLAMA_MODELS.
+	if settings.Models == envconfig.Models() {
+		settings.Models = ""
+	}
 	if err := s.db.setSettings(settings); err != nil {
 		return err
 	}
@@ -464,13 +420,6 @@ func (s *Store) syncOnboarding(settings *Settings) error {
 	return nil
 }
 
-func (s *Store) MarkCodexDesktopUsed() error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-	return s.db.markCodexDesktopUsed()
-}
-
 func (s *Store) Chats() ([]Chat, error) {
 	if err := s.ensureDB(); err != nil {
 		return nil, err
@@ -480,15 +429,11 @@ func (s *Store) Chats() ([]Chat, error) {
 }
 
 func (s *Store) Chat(id string) (*Chat, error) {
-	return s.ChatWithOptions(id, true)
-}
-
-func (s *Store) ChatWithOptions(id string, loadAttachmentData bool) (*Chat, error) {
 	if err := s.ensureDB(); err != nil {
 		return nil, err
 	}
 
-	chat, err := s.db.getChatWithOptions(id, loadAttachmentData)
+	chat, err := s.db.getChat(id)
 	if err != nil {
 		return nil, fmt.Errorf("%w: chat %s", not.Found, id)
 	}
@@ -496,12 +441,31 @@ func (s *Store) ChatWithOptions(id string, loadAttachmentData bool) (*Chat, erro
 	return chat, nil
 }
 
-func (s *Store) SetChat(chat Chat) error {
+// SetChat keeps a chat. from is its first message that may have changed since it
+// was last kept, so what's before it isn't written again.
+func (s *Store) SetChat(chat Chat, from int) error {
 	if err := s.ensureDB(); err != nil {
 		return err
 	}
 
-	return s.db.saveChat(chat)
+	return s.db.saveChat(chat, from)
+}
+
+// UpdateChatMetadata leaves the original messages and attachments untouched.
+func (s *Store) UpdateChatMetadata(chat Chat) error {
+	if err := s.ensureDB(); err != nil {
+		return err
+	}
+	return s.db.updateChatMetadata(chat)
+}
+
+// SearchChats finds the chats where the person or a model said something, as it
+// was last said in each, in no order.
+func (s *Store) SearchChats(text string) ([]Found, error) {
+	if err := s.ensureDB(); err != nil {
+		return nil, err
+	}
+	return s.db.searchChats(text)
 }
 
 func (s *Store) DeleteChat(id string) error {
@@ -514,8 +478,9 @@ func (s *Store) DeleteChat(id string) error {
 		return fmt.Errorf("%w: chat %s", not.Found, id)
 	}
 
-	// Also delete associated images
-	chatImgDir := filepath.Join(s.ImgDir(), id)
+	// Also delete the images the Ollama app kept for the chat.
+	dbPath := cmp.Or(s.DBPath, defaultDBPath)
+	chatImgDir := filepath.Join(filepath.Dir(dbPath), "cache", "images", id)
 	if err := os.RemoveAll(chatImgDir); err != nil {
 		// Log error but don't fail the deletion
 		slog.Warn("failed to delete chat images", "chat_id", id, "error", err)
@@ -538,55 +503,6 @@ func (s *Store) SetWindowSize(width, height int) error {
 	}
 
 	return s.db.setWindowSize(width, height)
-}
-
-func (s *Store) UpdateLastMessage(chatID string, message Message) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.updateLastMessage(chatID, message)
-}
-
-func (s *Store) AppendMessage(chatID string, message Message) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.appendMessage(chatID, message)
-}
-
-func (s *Store) UpdateChatBrowserState(chatID string, state json.RawMessage) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.updateChatBrowserState(chatID, state)
-}
-
-func (s *Store) User() (*User, error) {
-	if err := s.ensureDB(); err != nil {
-		return nil, err
-	}
-
-	return s.db.getUser()
-}
-
-func (s *Store) SetUser(user User) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	user.CachedAt = time.Now()
-	return s.db.setUser(user)
-}
-
-func (s *Store) ClearUser() error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.clearUser()
 }
 
 func (s *Store) Close() error {

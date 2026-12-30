@@ -59,6 +59,8 @@ func rendererForName(name string) Renderer {
 		return constructor()
 	}
 	switch name {
+	case "inkling2":
+		return &inkling2Renderer{useImgTags: RenderImgTags}
 	case "ripple":
 		return &RippleRenderer{}
 	case "qwen3-coder":
@@ -70,6 +72,8 @@ func rendererForName(name string) Renderer {
 	case "qwen3-vl-thinking":
 		renderer := &Qwen3VLRenderer{isThinking: true, useImgTags: RenderImgTags}
 		return renderer
+	case "molmoweb2":
+		return &Qwen35Renderer{variant: qwen35RendererMolmoWeb2, emitEmptyThinkOnNoThink: true, useImgTags: RenderImgTags}
 	case "qwen3.5", "tev1":
 		renderer := &Qwen35Renderer{isThinking: true, emitEmptyThinkOnNoThink: true, useImgTags: RenderImgTags}
 		return renderer
@@ -77,14 +81,22 @@ func rendererForName(name string) Renderer {
 		return &mimoRenderer{useImgTags: RenderImgTags}
 	case "qwen3.8", "d3":
 		return newQwen38Renderer()
+	case "qwen4":
+		return &qwen4Renderer{useImgTags: RenderImgTags}
 	case "ornith":
 		return newOrnithRenderer()
 	case "cogito":
 		renderer := &CogitoRenderer{isThinking: true}
 		return renderer
 	case "deepseek3.1":
-		renderer := &DeepSeek3Renderer{IsThinking: true, Variant: Deepseek31}
+		renderer := &DeepSeek3Renderer{IsThinking: true}
 		return renderer
+	case "deepseek-v41":
+		return &DeepSeekV41Renderer{}
+	case "nemochonk":
+		return &NemoChonkRenderer{}
+	case "molmo3":
+		return &Molmo3Renderer{useImgTags: RenderImgTags}
 	case "olmo3":
 		renderer := &Olmo3Renderer{UseExtendedSystemMessage: false}
 		return renderer
@@ -102,9 +114,11 @@ func rendererForName(name string) Renderer {
 	case "nemotron-3-nano":
 		return &Nemotron3NanoRenderer{}
 	case "nemotron-3.5-nano":
-		return &Nemotron3NanoRenderer{v35: true}
+		return &Nemotron3NanoRenderer{variant: nemotron35}
 	case "nemotron-3.5-super":
-		return &Nemotron3NanoRenderer{v35: true, imageLabels: true}
+		return &Nemotron3NanoRenderer{variant: nemotron35, imageLabels: true}
+	case "nemotron-cascade-3":
+		return &Nemotron3NanoRenderer{variant: nemotronCascade3}
 	case "gemma4", "gemma4-small":
 		return &Gemma4Renderer{useImgTags: RenderImgTags}
 	case "gemma4-large":
@@ -113,6 +127,10 @@ func rendererForName(name string) Renderer {
 		return &Gemma4Renderer{useImgTags: RenderImgTags, contentBeforeToolCalls: true}
 	case "functiongemma":
 		return &FunctionGemmaRenderer{}
+	case "glm-5.3":
+		return &glm53Renderer{}
+	case "glm-5.3-flash":
+		return &glm53Renderer{vision: true, imageTags: RenderImgTags}
 	case "glm-4.7":
 		return &GLM47Renderer{}
 	case "flint":
@@ -137,6 +155,8 @@ func rendererForName(name string) Renderer {
 		return &CohereRenderer{}
 	case "glimmer":
 		return &GlimmerRenderer{useImgTags: RenderImgTags}
+	case "glimmer-1.5":
+		return &GlimmerRenderer{useImgTags: RenderImgTags, v15: true}
 	default:
 		return nil
 	}

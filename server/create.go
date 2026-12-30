@@ -157,7 +157,7 @@ func (s *Server) CreateHandler(c *gin.Context) {
 			}
 		}
 		defer close(ch)
-		defer recoverCreatePanic(send)
+		defer recoverStreamPanic(reqCtx, ch)
 
 		fn := func(resp api.ProgressResponse) {
 			send(resp)
@@ -253,6 +253,12 @@ func (s *Server) CreateHandler(c *gin.Context) {
 				if requestConfig.Parser != "" {
 					config.Parser = requestConfig.Parser
 				}
+				if baseConfig.ModelFormat == "safetensors" {
+					if err := create.ValidateDecisionOverrides(baseConfig.Renderer, config.Renderer, config.Parser); err != nil {
+						send(gin.H{"error": err.Error(), "status": http.StatusBadRequest})
+						return
+					}
+				}
 				if requestConfig.Requires != "" {
 					config.Requires = requestConfig.Requires
 				}
@@ -334,10 +340,15 @@ func (s *Server) CreateHandler(c *gin.Context) {
 	streamResponse(c, ch)
 }
 
-func recoverCreatePanic(send func(any) bool) {
+// recoverStreamPanic reports a panic in a streaming handler's goroutine as an
+// error. gin only recovers panics in the handler goroutine itself.
+func recoverStreamPanic(ctx context.Context, ch chan<- any) {
 	if r := recover(); r != nil {
-		slog.Error("panic in create background goroutine", "panic", r, "stack", string(debug.Stack()))
-		send(gin.H{"error": "internal server error"})
+		slog.Error("panic in streaming handler", "panic", r, "stack", string(debug.Stack()))
+		select {
+		case ch <- gin.H{"error": "internal server error"}:
+		case <-ctx.Done():
+		}
 	}
 }
 
@@ -485,7 +496,7 @@ func stageSafetensorsSourceFiles(ctx context.Context, files map[string]string) (
 
 func isSafetensorsMetadataFile(filePath string) bool {
 	switch path.Base(filePath) {
-	case "config.json", "rl_agent_config.json", "joint_head_config.json", "decision_config.json", "joint_config.json", "generation_config.json", "model.safetensors.index.json", "tokenizer_config.json", "chat_template.jinja":
+	case "config.json", "rl_agent_config.json", "joint_head_config.json", "decision_config.json", "decision.json", "joint_config.json", "generation_config.json", "model.safetensors.index.json", "consolidated.safetensors.index.json", "params.json", "tekken.json", "tokenizer_config.json", "chat_template.jinja", "tiktoken.model":
 		return true
 	default:
 		return false
@@ -883,7 +894,13 @@ func createModel(ctx context.Context, r api.CreateRequest, name model.Name, base
 						config.Renderer = cmp.Or(config.Renderer, "laguna")
 						config.Parser = cmp.Or(config.Parser, "laguna")
 					case "nemotron_h", "nemotron_h_moe", "nemotron_h_omni":
-						config.Renderer = cmp.Or(config.Renderer, "nemotron-3-nano")
+						// Cascade 3 shares Nano's architecture and output syntax, but
+						// its template gives tool results their own role.
+						renderer := "nemotron-3-nano"
+						if arch == "nemotron_h_moe" && strings.Contains(layer.GGUF.ChatTemplate(), "render_tool_as_user") {
+							renderer = "nemotron-cascade-3"
+						}
+						config.Renderer = cmp.Or(config.Renderer, renderer)
 						config.Parser = cmp.Or(config.Parser, "nemotron-3-nano")
 					}
 				}

@@ -94,6 +94,9 @@ func (c *KVCache) appendKV(keys, values *mlx.Array) (*mlx.Array, *mlx.Array) {
 // View returns the current cache contents as attention history without writing.
 func (c *KVCache) View(_ *batch.Batch) *nn.KVHistory {
 	state := c.State()
+	if len(state) == 0 {
+		return nn.NewKVHistory(nil, nil, nil)
+	}
 	return nn.NewKVHistory(state[0], state[1], nil)
 }
 
@@ -151,6 +154,19 @@ func (s *kvSnapshot) Size() int {
 	// Lazy snapshots own no extra memory: the range still lives in the
 	// issuing cache's buffer.
 	return 0
+}
+
+func (s *kvSnapshot) pendingBytes() int {
+	if s.cache == nil || s.keys != nil {
+		return 0
+	}
+	c := s.cache
+	// A one-head slice is contiguous and can retain the full backing buffer.
+	// Its next overwrite may therefore copy the whole live buffer.
+	if c.keys.Dim(0)*c.keys.Dim(1) == 1 {
+		return c.keys.NumBytes() + c.values.NumBytes()
+	}
+	return (c.keys.NumBytes() + c.values.NumBytes()) / c.keys.Dim(2) * (s.toOffset - s.fromOffset)
 }
 
 func (s *kvSnapshot) SetMaterializeHook(fn func(delta int)) { s.onMaterialize = fn }

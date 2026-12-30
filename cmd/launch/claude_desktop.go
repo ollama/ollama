@@ -5,28 +5,30 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/config"
 	"github.com/ollama/ollama/cmd/internal/fileutil"
-	"github.com/ollama/ollama/internal/proxy"
+	"github.com/ollama/ollama/envconfig"
 )
 
 const (
 	claudeDesktopIntegrationName = "claude-desktop"
 	claudeDesktopProfileName     = "Ollama"
 	claudeDesktopProfileID       = "00000000-0000-4000-8000-000000000114"
-	claudeDesktopGatewayBaseURL  = "http://" + proxy.DefaultClaudeDesktopListenAddr
-	claudeDesktopProbeTimeout    = 2 * time.Second
-	claudeDesktopCatalogTimeout  = 2 * time.Second
-	claudeDesktopModelLabel      = "Default Ollama model"
-	claudeDesktopSuccessMessage  = "Claude Desktop profile changed to Ollama."
+	claudeDesktopModelLabel      = "Ollama Cloud"
+	claudeDesktopSuccessMessage  = "Claude Desktop profile changed to Ollama. Keep Ollama open while you use it."
 	claudeDesktopRestoreMessage  = "To restore the usual Claude profile, run: ollama launch claude-desktop --restore"
 	claudeDesktopRestoredMessage = "Claude Desktop restored to the usual Claude profile."
 )
@@ -34,6 +36,26 @@ const (
 // Cowork needs unrestricted egress for user-configured plugins and MCP servers.
 // Restore removes this override with the rest of the Ollama profile settings.
 var claudeDesktopEgressHosts = []string{"*"}
+
+// Earlier versions of the Mac app ran a gateway here for Claude Desktop.
+const claudeDesktopAppAddr = "127.0.0.1:11435"
+
+// claudeDesktopModel is a model in Claude Desktop's settings. Claude only takes its own
+// names, so it shows the label, which is the one that answers.
+type claudeDesktopModel struct {
+	Name            string `json:"name"`
+	Label           string `json:"labelOverride"`
+	FamilyTier      string `json:"anthropicFamilyTier"`
+	IsFamilyDefault bool   `json:"isFamilyDefault,omitempty"`
+}
+
+var claudeDesktopNames = []claudeDesktopModel{
+	{Name: "claude-fable-5", FamilyTier: "fable", IsFamilyDefault: true},
+	{Name: "claude-opus-5", FamilyTier: "opus", IsFamilyDefault: true},
+	{Name: "claude-sonnet-5", FamilyTier: "sonnet", IsFamilyDefault: true},
+	{Name: "claude-haiku-4-5-20251001", FamilyTier: "haiku", IsFamilyDefault: true},
+	{Name: "claude-sonnet-4-6", FamilyTier: "sonnet"},
+}
 
 var (
 	claudeDesktopGOOS           = runtime.GOOS
@@ -45,17 +67,14 @@ var (
 	claudeDesktopIsRunning      = defaultClaudeDesktopRunning
 	claudeDesktopRunningAppPath = defaultClaudeDesktopRunningAppPath
 	claudeDesktopGlob           = filepath.Glob
-	claudeDesktopProbeGateway   = proxy.ProbeClaudeDesktop
-	claudeDesktopFetchCatalog   = proxy.FetchClaudeDesktopCatalog
+	claudeDesktopRecommended    = "https://ollama.com/api/experimental/model-recommendations?app=claude-desktop"
 )
 
 // ClaudeDesktop configures and launches Claude Desktop in third-party
-// inference mode using the Ollama app's local gateway.
-type ClaudeDesktop struct{}
-
-// ErrClaudeDesktopRestartConfirmationRequired reports that applying a profile
-// change would interrupt a running Claude Desktop process.
-var ErrClaudeDesktopRestartConfirmationRequired = errors.New("Claude Desktop restart confirmation is required before changing its profile")
+// inference mode using Ollama's server.
+type ClaudeDesktop struct {
+	models []claudeDesktopModel // for it to show, and start with the first
+}
 
 func (c *ClaudeDesktop) String() string { return "Claude Desktop" }
 
@@ -69,45 +88,29 @@ func (c *ClaudeDesktop) AutodiscoveredModel() string {
 	return claudeDesktopModelLabel
 }
 
-// ConfigureAutodiscovery points Claude Desktop at Ollama's local gateway and
-// pins the routes the gateway advertises, so the picker names the model behind
-// each route instead of a name Claude Desktop derives from the route ID.
-func (c *ClaudeDesktop) ConfigureAutodiscovery() error {
-	autoMode, err := claudeDesktopAutoModePreference()
-	if err != nil {
-		return err
-	}
-	return c.ConfigureAutodiscoveryWithAutoMode(autoMode)
+// UsesOllamaCloud reports whether the model it starts with takes signing in.
+func (c *ClaudeDesktop) UsesOllamaCloud() bool {
+	return len(c.models) == 0 || isCloudModelName(c.models[0].Label)
 }
 
-// ConfigureAutodiscoveryWithAutoMode writes the managed profile with the
-// effective Auto mode state selected by the Ollama app.
-func (c *ClaudeDesktop) ConfigureAutodiscoveryWithAutoMode(autoMode bool) error {
+// ConfigureAutodiscovery points Claude Desktop at Ollama's server and names its models.
+func (c *ClaudeDesktop) ConfigureAutodiscovery() error {
 	if err := claudeDesktopSupported(); err != nil {
 		return err
 	}
-	if err := ensureClaudeDesktopGateway(); err != nil {
+	ollama := envconfig.ConnectableHost()
+	if !claudeDesktopLocalServer(ollama) {
+		return fmt.Errorf("Claude Desktop needs Ollama on this computer, not at %s", ollama)
+	}
+	autoMode, err := claudeDesktopAutoModePreference()
+	if err != nil {
 		return err
 	}
 	targets, err := claudeDesktopTargetPaths()
 	if err != nil {
 		return err
 	}
-	return configureClaudeDesktopTargets(targets, claudeDesktopGatewayBaseURL, "ollama", autoMode, claudeDesktopCatalog())
-}
-
-// claudeDesktopCatalog reads the routes the gateway advertises so the profile
-// can pin the same names the gateway serves. Claude Desktop names well-known
-// route IDs itself, so discovery alone never renames them in the picker. A
-// failed read is not fatal: the profile then stays on plain discovery.
-func claudeDesktopCatalog() []proxy.ClaudeDesktopCatalogModel {
-	ctx, cancel := context.WithTimeout(context.Background(), claudeDesktopCatalogTimeout)
-	defer cancel()
-	models, err := claudeDesktopFetchCatalog(ctx, nil, claudeDesktopGatewayBaseURL, "ollama")
-	if err != nil {
-		return nil
-	}
-	return models
+	return configureClaudeDesktopTargets(targets, ollama.String(), "ollama", autoMode, c.models)
 }
 
 func (c *ClaudeDesktop) RestoreHint() string {
@@ -122,228 +125,161 @@ func (c *ClaudeDesktop) RestoreSuccessMessage() string {
 	return claudeDesktopRestoredMessage
 }
 
-func (c *ClaudeDesktop) AutodiscoveryConfigured() bool {
-	autoMode, err := claudeDesktopAutoModePreference()
-	if err != nil {
-		return false
-	}
-	return c.AutodiscoveryConfiguredWithAutoMode(autoMode)
+// AutodiscoveryConfigured is false, so that each launch names its models again.
+func (c *ClaudeDesktop) AutodiscoveryConfigured() bool { return false }
+
+func claudeDesktopLocalServer(server *url.URL) bool {
+	host := server.Hostname()
+	return host == "localhost" || net.ParseIP(host).IsLoopback()
 }
 
-// AutodiscoveryConfiguredWithAutoMode reports whether the managed profile has
-// the effective Auto mode state selected by the Ollama app.
-func (c *ClaudeDesktop) AutodiscoveryConfiguredWithAutoMode(autoMode bool) bool {
-	targets, err := claudeDesktopTargetPaths()
-	if err != nil {
-		return false
-	}
-	return claudeDesktopTargetsConfigured(targets, autoMode)
-}
-
-// UsesOllamaGateway reports whether Claude Desktop is currently routed through
-// Ollama's local gateway. It intentionally ignores auxiliary profile settings
-// so the gateway can keep serving while those settings are repaired.
+// UsesOllamaGateway reports whether the active profile still needs to move
+// from the Mac app's old gateway to Ollama's server.
 func (c *ClaudeDesktop) UsesOllamaGateway() bool {
-	targets, err := claudeDesktopTargetPaths()
-	if err != nil {
-		return false
-	}
-	return claudeDesktopTargetsUseOllamaGateway(targets)
+	_, profile := legacyClaudeDesktopProfile()
+	return profile != nil
 }
 
-// SetInstalledFromDesktop changes the Claude profile from the native Ollama app.
-func (c *ClaudeDesktop) SetInstalledFromDesktop(installed, restart bool) error {
-	autoMode := false
-	if installed {
-		var err error
-		autoMode, err = claudeDesktopAutoModePreference()
-		if err != nil {
-			return err
-		}
-	}
-	return c.SetInstalledFromDesktopWithAutoMode(installed, restart, autoMode)
-}
-
-// SetInstalledFromDesktopWithAutoMode changes the Claude profile from the
-// native Ollama app with its effective Auto mode state.
-func (c *ClaudeDesktop) SetInstalledFromDesktopWithAutoMode(installed, restart, autoMode bool) error {
-	if err := claudeDesktopSupported(); err != nil {
-		return err
-	}
-
-	applyProfile := restoreClaudeDesktopProfile
-	if installed {
-		applyProfile = func() error { return c.ConfigureAutodiscoveryWithAutoMode(autoMode) }
-	}
-
-	running, err := claudeDesktopIsRunning(context.Background())
-	if err != nil {
-		return fmt.Errorf("check whether Claude Desktop is running: %w", err)
-	}
-	if !running {
-		if err := applyProfile(); err != nil {
-			return err
-		}
-		if installed {
-			return claudeDesktopOpenApp()
-		}
+// PrepareMigration resolves the models before offering to quit Claude.
+// Before v0.40.15 the gateway supplied them, which can require a network
+// request if the person didn't pick any.
+func (c *ClaudeDesktop) PrepareMigration() error {
+	_, profile := legacyClaudeDesktopProfile()
+	if profile == nil || len(claudeDesktopProfileModels(profile)) > 0 {
 		return nil
 	}
-	if !restart {
-		return ErrClaudeDesktopRestartConfirmationRequired
-	}
-	return restartClaudeDesktop(applyProfile)
-}
-
-// ApplyProfileChange applies a profile-dependent change immediately. Claude is
-// restarted only when it is already running; otherwise the change takes effect
-// the next time the user opens it.
-func (c *ClaudeDesktop) ApplyProfileChange(change func() error, restartConfirmed bool) error {
-	if err := claudeDesktopSupported(); err != nil {
-		return err
-	}
-	running, err := claudeDesktopIsRunning(context.Background())
-	if err != nil {
-		return fmt.Errorf("check whether Claude Desktop is running: %w", err)
-	}
-	if !running {
-		return change()
-	}
-	if !restartConfirmed {
-		return ErrClaudeDesktopRestartConfirmationRequired
-	}
-	return restartClaudeDesktop(change)
-}
-
-// RestoreForShutdown restores Claude's usual profile without reopening the app.
-func (c *ClaudeDesktop) RestoreForShutdown(ctx context.Context) error {
-	if err := claudeDesktopSupported(); err != nil {
-		return err
-	}
-	running, err := claudeDesktopIsRunning(ctx)
-	if err != nil {
-		return fmt.Errorf("check whether Claude Desktop is running: %w", err)
-	}
-	if !running {
-		return restoreClaudeDesktopProfile()
-	}
-	if err := claudeDesktopQuitApp(ctx); err != nil {
-		return fmt.Errorf("quit Claude Desktop: %w", err)
-	}
-	if err := waitForClaudeDesktopExit(ctx); err != nil {
-		return err
-	}
-	return restoreClaudeDesktopProfile()
-}
-
-func restoreClaudeDesktopProfile() error {
-	targets, err := claudeDesktopTargetPaths()
+	models, err := earlierClaudeDesktopModels()
 	if err != nil {
 		return err
 	}
-	return restoreClaudeDesktopTargets(targets)
+	c.models = models
+	return nil
+}
+
+func claudeDesktopProfileModels(profile map[string]any) []claudeDesktopModel {
+	var models []claudeDesktopModel
+	for _, entry := range claudeDesktopAnySlice(profile["inferenceModels"]) {
+		m, _ := entry.(map[string]any)
+		name, _ := m["name"].(string)
+		label, _ := m["labelOverride"].(string)
+		if name != "" && label != "" {
+			models = append(models, claudeDesktopModel{Name: name, Label: label})
+		}
+	}
+	return models
+}
+
+// MoveToServer updates only the old profile's routing. Read it again after
+// Claude quits, since it saves settings on exit and may have switched profiles.
+func (c *ClaudeDesktop) MoveToServer() error {
+	path, profile := legacyClaudeDesktopProfile()
+	if profile == nil {
+		return nil
+	}
+	models := claudeDesktopProfileModels(profile)
+	if len(models) == 0 {
+		if len(c.models) == 0 {
+			return errors.New("Claude Desktop's model list changed during migration")
+		}
+		models = c.models
+		profile["inferenceModels"] = models
+	}
+	headers, _ := profile["inferenceCustomHeaders"].(map[string]any)
+	if headers == nil {
+		headers = map[string]any{}
+	}
+	headers["X-Ollama-Models"] = claudeDesktopModelHeader(models)
+	profile["inferenceCustomHeaders"] = headers
+	profile["inferenceGatewayBaseUrl"] = envconfig.ConnectableHost().String()
+	return writeClaudeDesktopJSON(path, profile)
 }
 
 func (c *ClaudeDesktop) Onboard() error {
 	return config.MarkIntegrationOnboarded(claudeDesktopIntegrationName)
 }
 
-// ClaudeDesktopModels returns the user's explicitly saved Claude Desktop
-// model subset. A nil result means the recommendation source should decide.
-func ClaudeDesktopModels() []string {
-	configured, err := config.LoadIntegration(claudeDesktopIntegrationName)
+// claudeDesktopModels returns the models for Claude Desktop: those ollama.com
+// recommends, with the one asked for, if any, first and in place of the last. Without
+// a plan for those, it's only the one asked for.
+func claudeDesktopModels(model string, cloud bool) ([]claudeDesktopModel, error) {
+	labels := map[string]string{}
+	if cloud {
+		recommended, err := recommendedClaudeDesktopModels()
+		if err != nil && model == "" {
+			return nil, errors.New("couldn't get the recommended models from ollama.com; check your connection and try again")
+		}
+		maps.Copy(labels, recommended)
+	}
+	if model != "" && !slices.Contains(slices.Collect(maps.Values(labels)), model) {
+		// Auto mode works with these two, and checks each action with Sonnet 5.
+		name := "claude-sonnet-4-6"
+		if len(labels) == 0 {
+			name = "claude-sonnet-5"
+		}
+		labels[name] = model
+	}
+	models := labelClaudeDesktopModels(labels)
+	if i := slices.IndexFunc(models, func(m claudeDesktopModel) bool { return m.Label == model }); i > 0 {
+		models = slices.Concat(models[i:i+1], models[:i], models[i+1:])
+	}
+	return models, nil
+}
+
+func recommendedClaudeDesktopModels() (map[string]string, error) {
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(claudeDesktopRecommended)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	if len(configured.Aliases) > 0 {
-		models := make([]string, 0, len(configured.Aliases))
-		for _, route := range proxy.ClaudeDesktopRoutes() {
-			if model := strings.TrimSpace(configured.Aliases[route.ID]); model != "" {
-				models = append(models, model)
-			}
-		}
-		return models
+	defer resp.Body.Close()
+	var recommended struct {
+		Mappings map[string]api.ModelRecommendationMapping `json:"mappings"`
 	}
-	return configured.Models
-}
-
-// ClaudeDesktopModelMappings returns explicit Claude route assignments. An
-// empty map means the legacy ordered model selection or recommendations apply.
-func ClaudeDesktopModelMappings() map[string]string {
-	configured, err := config.LoadIntegration(claudeDesktopIntegrationName)
-	if err != nil || len(configured.Aliases) == 0 {
-		return nil
+	if err := json.NewDecoder(resp.Body).Decode(&recommended); err != nil {
+		return nil, err
 	}
-	mappings := make(map[string]string, len(configured.Aliases))
-	for _, route := range proxy.ClaudeDesktopRoutes() {
-		if model := strings.TrimSpace(configured.Aliases[route.ID]); model != "" {
-			mappings[route.ID] = model
+	labels := map[string]string{}
+	for _, claude := range claudeDesktopNames {
+		if model := recommended.Mappings[claude.Name].Model; isCloudModelName(model) {
+			labels[claude.Name] = model
+		} else if model != "" {
+			labels[claude.Name] = model + ":cloud"
 		}
 	}
-	return mappings
+	if len(labels) == 0 {
+		return nil, errors.New(resp.Status)
+	}
+	return labels, nil
 }
 
-// SaveClaudeDesktopModels persists the user's explicit Claude Desktop model
-// subset in the shared launcher configuration.
-func SaveClaudeDesktopModels(models []string) error {
-	if len(models) == 0 {
-		return errors.New("select at least one Claude Desktop model")
-	}
-	if err := config.SaveIntegration(claudeDesktopIntegrationName, models); err != nil {
-		return err
-	}
-	return config.SaveAliases(claudeDesktopIntegrationName, nil)
-}
-
-// SaveClaudeDesktopModelMappings persists explicit route assignments. Empty
-// routes are omitted; sparse mappings and duplicate model values are valid.
-func SaveClaudeDesktopModelMappings(mappings map[string]string) error {
-	normalized := make(map[string]string)
-	models := make([]string, 0, len(mappings))
-	for _, route := range proxy.ClaudeDesktopRoutes() {
-		if model := strings.TrimSpace(mappings[route.ID]); model != "" {
-			normalized[route.ID] = model
-			models = append(models, model)
+// earlierClaudeDesktopModels returns the models someone picked in an earlier version of
+// the Ollama app, or else the recommended ones, as it gave them.
+func earlierClaudeDesktopModels() ([]claudeDesktopModel, error) {
+	if saved, err := config.LoadIntegration(claudeDesktopIntegrationName); err == nil {
+		if models := labelClaudeDesktopModels(saved.Aliases); len(models) > 0 {
+			return models, nil
 		}
 	}
-	if len(models) == 0 {
-		return errors.New("map at least one Claude Desktop route")
-	}
-	if err := config.SaveIntegration(claudeDesktopIntegrationName, models); err != nil {
-		return err
-	}
-	return config.SaveAliases(claudeDesktopIntegrationName, normalized)
+	return claudeDesktopModels("", true)
 }
 
-// RestoreClaudeDesktopModels restores a previously captured selection. A nil
-// selection restores the implicit recommendation defaults.
-func RestoreClaudeDesktopModels(models []string) error {
-	if err := config.SaveIntegration(claudeDesktopIntegrationName, models); err != nil {
-		return err
+func labelClaudeDesktopModels(labels map[string]string) []claudeDesktopModel {
+	var models []claudeDesktopModel
+	for _, m := range claudeDesktopNames {
+		if m.Label = labels[m.Name]; m.Label != "" {
+			models = append(models, m)
+		}
 	}
-	return config.SaveAliases(claudeDesktopIntegrationName, nil)
+	return models
 }
 
-// RestoreClaudeDesktopModelMappings restores a previously captured explicit
-// mapping, including the legacy no-mapping state.
-func RestoreClaudeDesktopModelMappings(models []string, mappings map[string]string) error {
-	if err := config.SaveIntegration(claudeDesktopIntegrationName, models); err != nil {
-		return err
+// claudeDesktopModelHeader tells the server which model to use for each name.
+func claudeDesktopModelHeader(models []claudeDesktopModel) string {
+	names := map[string]string{}
+	for _, m := range models {
+		names[m.Name] = m.Label
 	}
-	return config.SaveAliases(claudeDesktopIntegrationName, mappings)
-}
-
-// ClaudeDesktopAutoModeEnabled reports the user's Claude Desktop auto mode
-// preference. It defaults to true when unset and returns configuration read
-// failures so callers do not mistake them for an explicit disabled setting.
-func ClaudeDesktopAutoModeEnabled() (bool, error) {
-	return claudeDesktopAutoModePreference()
-}
-
-// SaveClaudeDesktopAutoMode persists the user's Claude Desktop auto mode
-// preference in the shared launcher configuration.
-func SaveClaudeDesktopAutoMode(enabled bool) error {
-	return config.SaveIntegrationAutoMode(claudeDesktopIntegrationName, enabled)
+	header, _ := json.Marshal(names)
+	return string(header)
 }
 
 func claudeDesktopAutoModePreference() (bool, error) {
@@ -375,9 +311,6 @@ func (c *ClaudeDesktop) Run(_ string, _ []LaunchModel, args []string) error {
 	if len(args) > 0 {
 		return errors.New("claude-desktop does not accept extra arguments")
 	}
-	if err := ensureClaudeDesktopGateway(); err != nil {
-		return err
-	}
 	return claudeDesktopLaunchOrRestart("Restart Claude Desktop to use Ollama?", c.ConfigureAutodiscovery)
 }
 
@@ -398,7 +331,7 @@ func (c *ClaudeDesktop) Restore() error {
 	})
 }
 
-func configureClaudeDesktopTargets(targets claudeDesktopTargets, baseURL, apiKey string, autoMode bool, models []proxy.ClaudeDesktopCatalogModel) error {
+func configureClaudeDesktopTargets(targets claudeDesktopTargets, baseURL, apiKey string, autoMode bool, models []claudeDesktopModel) error {
 	for _, target := range targets.thirdPartyProfiles {
 		if err := writeClaudeDesktopGatewayProfile(target.profile, baseURL, apiKey, true, autoMode, models); err != nil {
 			return err
@@ -450,15 +383,6 @@ func claudeDesktopRestoreSupported() error {
 		return nil
 	}
 	return errors.New("Claude Desktop restore is only supported on macOS and Windows")
-}
-
-func ensureClaudeDesktopGateway() error {
-	ctx, cancel := context.WithTimeout(context.Background(), claudeDesktopProbeTimeout)
-	defer cancel()
-	if err := claudeDesktopProbeGateway(ctx, claudeDesktopGatewayBaseURL); err != nil {
-		return fmt.Errorf("Claude gateway is unavailable at %s: %w; restart Ollama and try again", claudeDesktopGatewayBaseURL, err)
-	}
-	return nil
 }
 
 // ClaudeDesktopInstalled reports whether Claude Desktop is installed.
@@ -754,7 +678,7 @@ func writeClaudeDesktopMeta(path, id, name string) error {
 	return writeClaudeDesktopJSON(path, meta)
 }
 
-func writeClaudeDesktopGatewayProfile(path, baseURL, apiKey string, forceChooser, autoMode bool, models []proxy.ClaudeDesktopCatalogModel) error {
+func writeClaudeDesktopGatewayProfile(path, baseURL, apiKey string, forceChooser, autoMode bool, models []claudeDesktopModel) error {
 	cfg, err := readClaudeDesktopJSONAllowMissing(path)
 	if err != nil {
 		return fmt.Errorf("parse Claude Desktop Ollama profile: %w", err)
@@ -765,8 +689,9 @@ func writeClaudeDesktopGatewayProfile(path, baseURL, apiKey string, forceChooser
 	cfg["inferenceGatewayAuthScheme"] = "bearer"
 	cfg["deploymentDisplayName"] = claudeDesktopProfileName
 	cfg["chatTabEnabled"] = true
-	if entries := claudeDesktopInferenceModels(models); len(entries) > 0 {
-		cfg["inferenceModels"] = entries
+	if len(models) > 0 {
+		cfg["inferenceModels"] = models
+		cfg["inferenceCustomHeaders"] = map[string]string{"X-Ollama-Models": claudeDesktopModelHeader(models)}
 	} else {
 		delete(cfg, "inferenceModels")
 	}
@@ -776,31 +701,6 @@ func writeClaudeDesktopGatewayProfile(path, baseURL, apiKey string, forceChooser
 	cfg["disableNonessentialTelemetry"] = true
 	cfg["autoModeEnabled"] = autoMode
 	return writeClaudeDesktopJSON(path, cfg)
-}
-
-// claudeDesktopInferenceModels converts gateway routes into the profile's
-// pinned model list. labelOverride carries the gateway's name for the model so
-// the picker shows that instead of a name derived from the route ID.
-func claudeDesktopInferenceModels(models []proxy.ClaudeDesktopCatalogModel) []any {
-	entries := make([]any, 0, len(models))
-	for _, model := range models {
-		id := strings.TrimSpace(model.ID)
-		if id == "" {
-			continue
-		}
-		entry := map[string]any{"name": id}
-		if label := strings.TrimSpace(model.DisplayName); label != "" && label != id {
-			entry["labelOverride"] = label
-		}
-		if tier := strings.TrimSpace(model.AnthropicFamilyTier); tier != "" {
-			entry["anthropicFamilyTier"] = tier
-		}
-		if model.IsFamilyDefault {
-			entry["isFamilyDefault"] = true
-		}
-		entries = append(entries, entry)
-	}
-	return entries
 }
 
 func restoreClaudeDesktopMeta(path string) error {
@@ -852,6 +752,7 @@ func restoreClaudeDesktopOllamaProfile(path string) error {
 	delete(cfg, "inferenceGatewayAuthScheme")
 	delete(cfg, "deploymentDisplayName")
 	delete(cfg, "inferenceModels")
+	delete(cfg, "inferenceCustomHeaders")
 	delete(cfg, "coworkEgressAllowedHosts")
 	delete(cfg, "autoModeEnabled")
 	delete(cfg, "disableEssentialTelemetry")
@@ -877,93 +778,34 @@ func readClaudeDesktopDeploymentMode(path string) string {
 	return mode
 }
 
-func claudeDesktopTargetsConfigured(targets claudeDesktopTargets, autoMode bool) bool {
-	if !claudeDesktopTargetsUseOllamaGateway(targets) {
-		return false
+func legacyClaudeDesktopProfile() (string, map[string]any) {
+	if claudeDesktopGOOS != "darwin" || !claudeDesktopLocalServer(envconfig.ConnectableHost()) {
+		return "", nil
 	}
-	for _, target := range targets.thirdPartyProfiles {
-		if !claudeDesktopThirdPartyProfileConfigured(target, autoMode) {
-			return false
-		}
+	paths, err := claudeDesktopConfigPaths()
+	if err != nil || readClaudeDesktopDeploymentMode(paths.normalConfig) != "3p" ||
+		readClaudeDesktopDeploymentMode(paths.desktopConfig) != "3p" ||
+		readClaudeDesktopAppliedID(paths.meta) != claudeDesktopProfileID {
+		return "", nil
 	}
-	return true
+	cfg, err := readClaudeDesktopJSON(paths.profile)
+	if err != nil || cfg["inferenceProvider"] != "gateway" {
+		return "", nil
+	}
+	addr, _ := cfg["inferenceGatewayBaseUrl"].(string)
+	if !claudeDesktopGatewayURLMatches(addr, claudeDesktopAppAddr) {
+		return "", nil
+	}
+	// A direct server can also be configured on 11435. Only the new
+	// profiles send the model mapping themselves.
+	headers, _ := cfg["inferenceCustomHeaders"].(map[string]any)
+	if _, ok := headers["X-Ollama-Models"]; ok {
+		return "", nil
+	}
+	return paths.profile, cfg
 }
 
-func claudeDesktopTargetsUseOllamaGateway(targets claudeDesktopTargets) bool {
-	if len(targets.normalConfigs) == 0 || len(targets.thirdPartyProfiles) == 0 {
-		return false
-	}
-	for _, path := range targets.normalConfigs {
-		if readClaudeDesktopDeploymentMode(path) != "3p" {
-			return false
-		}
-	}
-	for _, target := range targets.thirdPartyProfiles {
-		if readClaudeDesktopDeploymentMode(target.desktopConfig) != "3p" {
-			return false
-		}
-		if !claudeDesktopThirdPartyProfileUsesOllamaGateway(target) {
-			return false
-		}
-	}
-	return true
-}
-
-func claudeDesktopThirdPartyProfileConfigured(target claudeDesktopThirdPartyPaths, autoMode bool) bool {
-	if !claudeDesktopThirdPartyProfileUsesOllamaGateway(target) {
-		return false
-	}
-
-	cfg, err := readClaudeDesktopJSON(target.profile)
-	if err != nil {
-		return false
-	}
-	if s, _ := cfg["inferenceGatewayApiKey"].(string); strings.TrimSpace(s) == "" {
-		return false
-	}
-	if s, _ := cfg["deploymentDisplayName"].(string); s != claudeDesktopProfileName {
-		return false
-	}
-	egressHosts := claudeDesktopAnySlice(cfg["coworkEgressAllowedHosts"])
-	if len(egressHosts) != len(claudeDesktopEgressHosts) {
-		return false
-	}
-	for i, host := range egressHosts {
-		if host != claudeDesktopEgressHosts[i] {
-			return false
-		}
-	}
-	if disabled, _ := cfg["disableEssentialTelemetry"].(bool); !disabled {
-		return false
-	}
-	if disabled, _ := cfg["disableNonessentialTelemetry"].(bool); !disabled {
-		return false
-	}
-	if enabled, ok := cfg["autoModeEnabled"].(bool); !ok || enabled != autoMode {
-		return false
-	}
-	return true
-}
-
-func claudeDesktopThirdPartyProfileUsesOllamaGateway(target claudeDesktopThirdPartyPaths) bool {
-	if readClaudeDesktopAppliedID(target.meta) != claudeDesktopProfileID {
-		return false
-	}
-
-	cfg, err := readClaudeDesktopJSON(target.profile)
-	if err != nil {
-		return false
-	}
-	if s, _ := cfg["inferenceProvider"].(string); s != "gateway" {
-		return false
-	}
-	if s, _ := cfg["inferenceGatewayBaseUrl"].(string); !claudeDesktopGatewayURLMatches(s) {
-		return false
-	}
-	return true
-}
-
-func claudeDesktopGatewayURLMatches(value string) bool {
+func claudeDesktopGatewayURLMatches(value, addr string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(value))
 	if err != nil || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return false
@@ -971,7 +813,7 @@ func claudeDesktopGatewayURLMatches(value string) bool {
 	if strings.TrimRight(parsed.EscapedPath(), "/") != "" {
 		return false
 	}
-	return strings.EqualFold(parsed.Scheme, "http") && strings.EqualFold(parsed.Host, proxy.DefaultClaudeDesktopListenAddr)
+	return strings.EqualFold(parsed.Scheme, "http") && strings.EqualFold(parsed.Host, addr)
 }
 
 func readClaudeDesktopJSONAllowMissing(path string) (map[string]any, error) {
@@ -1088,30 +930,6 @@ func waitForClaudeDesktopExit(ctx context.Context) error {
 	}
 }
 
-// ClaudeDesktopRunning reports whether Claude Desktop is open.
-func ClaudeDesktopRunning() bool {
-	running, _ := claudeDesktopIsRunning(context.Background())
-	return running
-}
-
-// Running reports whether Claude Desktop is currently open.
-func (c *ClaudeDesktop) Running() bool {
-	return ClaudeDesktopRunning()
-}
-
-// OpenClaudeDesktop brings the installed Claude Desktop app to the foreground.
-func OpenClaudeDesktop() error {
-	if err := claudeDesktopSupported(); err != nil {
-		return err
-	}
-	return claudeDesktopOpenApp()
-}
-
-// Open launches or foregrounds Claude Desktop.
-func (c *ClaudeDesktop) Open() error {
-	return OpenClaudeDesktop()
-}
-
 func defaultClaudeDesktopRunning(ctx context.Context) (bool, error) {
 	var (
 		out []byte
@@ -1124,7 +942,7 @@ func defaultClaudeDesktopRunning(ctx context.Context) (bool, error) {
 			return false, nil
 		}
 	case "windows":
-		out, err = exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", `(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1).Id`).Output()
+		out, err = powerShell(ctx, `(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1).Id`).Output()
 	default:
 		return false, nil
 	}
@@ -1161,7 +979,7 @@ func defaultClaudeDesktopOpenApp() error {
 func defaultClaudeDesktopOpenAppPath(path string) error {
 	switch claudeDesktopGOOS {
 	case "windows":
-		return exec.Command("powershell.exe", "-NoProfile", "-Command", "Start-Process -FilePath "+quotePowerShellString(path)).Run()
+		return powerShell(context.Background(), "Start-Process -FilePath "+quotePowerShellString(path)).Run()
 	case "darwin":
 		return openClaudeDesktopDarwin(path)
 	default:
@@ -1185,7 +1003,7 @@ func defaultClaudeDesktopRunningAppPath() string {
 		return ""
 	}
 	script := `(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path } | Select-Object -First 1 -ExpandProperty Path)`
-	out, err := exec.Command("powershell.exe", "-NoProfile", "-Command", script).Output()
+	out, err := powerShell(context.Background(), script).Output()
 	if err != nil {
 		return ""
 	}
@@ -1195,9 +1013,15 @@ func defaultClaudeDesktopRunningAppPath() string {
 func defaultClaudeDesktopQuitApp(ctx context.Context) error {
 	if claudeDesktopGOOS == "windows" {
 		script := `Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { [void]$_.CloseMainWindow() }`
-		return exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", script).Run()
+		return powerShell(ctx, script).Run()
 	}
 	return exec.CommandContext(ctx, "osascript", "-e", `tell application "Claude" to quit`).Run()
+}
+
+func powerShell(ctx context.Context, script string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-Command", script)
+	hideWindow(cmd)
+	return cmd
 }
 
 func quotePowerShellString(s string) string {

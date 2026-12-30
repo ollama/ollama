@@ -624,9 +624,7 @@ EOS
 fi
 exit 0
 `, installLog, filepath.Dir(opencodePath), opencodePath, opencodePath)
-		if err := os.WriteFile(filepath.Join(tmpDir, "bash"), []byte(bashScript), 0o755); err != nil {
-			t.Fatalf("failed to write fake bash: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpDir, "bash"), bashScript)
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil
@@ -672,9 +670,7 @@ EOS
 /bin/chmod +x %q
 exit 0
 `, installLog, filepath.Dir(opencodePath), opencodePath, opencodePath)
-		if err := os.WriteFile(filepath.Join(tmpDir, "npm"), []byte(npmScript), 0o755); err != nil {
-			t.Fatalf("failed to write fake npm: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpDir, "npm"), npmScript)
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil
@@ -707,9 +703,7 @@ exit 0
 		t.Setenv("PATH", tmpDir)
 		openCodeGOOS = "linux"
 		writeFakeBinary(t, tmpDir, "curl")
-		if err := os.WriteFile(filepath.Join(tmpDir, "bash"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-			t.Fatalf("failed to write fake bash: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpDir, "bash"), "#!/bin/sh\nexit 1\n")
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil

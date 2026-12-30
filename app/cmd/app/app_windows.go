@@ -14,27 +14,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
-	"unsafe"
 
 	"github.com/ollama/ollama/app/updater"
 	"github.com/ollama/ollama/app/version"
-	"github.com/ollama/ollama/app/wintray"
 	"golang.org/x/sys/windows"
 )
 
 var (
-	u32                  = windows.NewLazySystemDLL("User32.dll")
-	pBringWindowToTop    = u32.NewProc("BringWindowToTop")
-	pShowWindow          = u32.NewProc("ShowWindow")
-	pSendMessage         = u32.NewProc("SendMessageA")
-	pGetSystemMetrics    = u32.NewProc("GetSystemMetrics")
-	pGetWindowRect       = u32.NewProc("GetWindowRect")
-	pSetWindowPos        = u32.NewProc("SetWindowPos")
-	pSetForegroundWindow = u32.NewProc("SetForegroundWindow")
-	pSetActiveWindow     = u32.NewProc("SetActiveWindow")
-	pIsIconic            = u32.NewProc("IsIconic")
-
 	appPath         = filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "Ollama")
 	appLogPath      = filepath.Join(os.Getenv("LOCALAPPDATA"), "Ollama", "app.log")
 	startupShortcut = filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "Ollama.lnk")
@@ -75,7 +63,7 @@ func maybeMoveAndRestart() appMove {
 
 // handleExistingInstance checks for existing instances and optionally focuses them
 func handleExistingInstance(startHidden bool) bool {
-	if wintray.CheckAndFocusExistingInstance(!startHidden) {
+	if focusExistingInstance(!startHidden) {
 		slog.Info("existing instance found, exiting")
 		os.Exit(0)
 	}
@@ -84,56 +72,39 @@ func handleExistingInstance(startHidden bool) bool {
 
 func installSymlink() {}
 
+// appCallbacks is what the tray asks of the app.
 type appCallbacks struct {
-	t        wintray.TrayCallbacks
+	tray     atomic.Pointer[trayIcon] // set once the tray is up
 	shutdown func()
 }
 
 var app = &appCallbacks{}
 
 func (ac *appCallbacks) UIRun(path string) {
-	wv.Run(path)
-}
-
-func (*appCallbacks) UIShow() {
-	openUI("/")
-}
-
-func openUI(path string) {
-	if wv.IsRunning() && wv.webview != nil {
-		showWindow(wv.webview.Window())
-		return
-	}
-	wv.Run(path)
-}
-
-func openAppsUI() {
-	wv.Run("/connect")
-}
-
-func (*appCallbacks) UITerminate() {
-	wv.Terminate()
-}
-
-func (*appCallbacks) UIRunning() bool {
-	return wv.IsRunning()
-}
-
-func (*appCallbacks) UIOnboarding() bool {
-	return wv.OnboardingActive()
+	openUI(path)
 }
 
 func (app *appCallbacks) Quit() {
-	app.t.Quit()
-	wv.Terminate()
+	if t := app.tray.Load(); t != nil {
+		t.Quit()
+	}
+	terminateUI()
 }
 
 // TODO - reconcile with above for consistency between mac/windows
 func quit() {
-	wv.Terminate()
+	terminateUI()
+}
+
+func (app *appCallbacks) EndSession() {
+	// Windows can end the process as soon as WM_ENDSESSION returns.
+	closeChats()
 }
 
 func (app *appCallbacks) DoUpdate() {
+	// Replies under way are stopped and kept, before the server goes.
+	closeChats()
+
 	// Safeguard in case we have requests in flight that need to drain...
 	slog.Info("Waiting for server to shutdown")
 
@@ -141,38 +112,48 @@ func (app *appCallbacks) DoUpdate() {
 
 	if err := updater.DoUpgrade(true); err != nil { //nolint:staticcheck,nolintlint // DoUpgrade may always return non-nil on Windows
 		slog.Warn(fmt.Sprintf("upgrade attempt failed: %s", err))
+		// Everything's stopped by now, so Ollama starts again as it was.
+		exe, err := os.Executable()
+		if err == nil {
+			err = exec.Command(exe).Start()
+		}
+		if err != nil {
+			slog.Error("failed to start Ollama again", "error", err)
+		}
+		os.Exit(1)
 	}
 }
 
-// HandleURLScheme implements the URLSchemeHandler interface
+// HandleURLScheme opens an ollama:// URL another instance was given.
 func (app *appCallbacks) HandleURLScheme(urlScheme string) {
-	handleURLSchemeRequest(urlScheme)
-}
-
-// handleURLSchemeRequest processes URL scheme requests from other instances
-func handleURLSchemeRequest(urlScheme string) {
 	handleURLSchemeInCurrentInstance(urlScheme)
 }
 
 func UpdateAvailable(ver string) error {
-	if app.t == nil {
+	// The page offers the update too, as on macOS.
+	if page != nil {
+		page.UpdateReady()
+	}
+	t := app.tray.Load()
+	if t == nil {
 		slog.Debug("tray not yet initialized, skipping update notification")
 		return nil
 	}
-	return app.t.UpdateAvailable(ver)
+	t.UpdateAvailable(ver)
+	return nil
 }
 
-func osRun(shutdown func(), hasCompletedFirstRun, startHidden, showOnboarding bool, urlSchemeRequest string) {
-	var err error
+func osRun(shutdown func(), hasCompletedFirstRun, startHidden bool, urlSchemeRequest string) {
 	app.shutdown = shutdown
-	app.t, err = wintray.NewTray(app)
+	tray, err := newTrayIcon(app)
 	if err != nil {
 		log.Fatalf("Failed to start: %s", err)
 	}
+	app.tray.Store(tray)
 
 	// Check for pending updates now that the tray is initialized.
 	// The platform-independent check in app.go fires before osRun,
-	// when app.t is still nil, so we must re-check here.
+	// before the tray is up, so we must re-check here.
 	if updater.IsUpdatePending() {
 		slog.Debug("update pending on startup, showing tray notification")
 		UpdateAvailable("")
@@ -185,8 +166,7 @@ func osRun(shutdown func(), hasCompletedFirstRun, startHidden, showOnboarding bo
 	go func() {
 		<-signals
 		slog.Debug("shutting down due to signal")
-		app.t.Quit()
-		wv.Terminate()
+		app.Quit()
 	}()
 
 	// On windows, we run the final tasks in the main thread
@@ -206,25 +186,7 @@ func osRun(shutdown func(), hasCompletedFirstRun, startHidden, showOnboarding bo
 			}
 		}
 	}
-	runInitialWindowsUI(startHidden, showOnboarding, urlSchemeRequest, startHiddenTasks, handleURLSchemeInCurrentInstance, func(path string) {
-		ptr := wv.Run(path)
-
-		// Set the window icon using the tray icon
-		if ptr != nil {
-			iconHandle := app.t.GetIconHandle()
-			if iconHandle != 0 {
-				hwnd := uintptr(ptr)
-				const ICON_SMALL = 0
-				const ICON_BIG = 1
-				const WM_SETICON = 0x0080
-
-				pSendMessage.Call(hwnd, uintptr(WM_SETICON), uintptr(ICON_SMALL), uintptr(iconHandle))
-				pSendMessage.Call(hwnd, uintptr(WM_SETICON), uintptr(ICON_BIG), uintptr(iconHandle))
-			}
-		}
-
-		centerWindow(ptr)
-	})
+	runInitialWindowsUI(startHidden, urlSchemeRequest, startHiddenTasks, handleURLSchemeInCurrentInstance, openUI)
 
 	if !hasCompletedFirstRun {
 		// Only create the login shortcut on first start
@@ -235,7 +197,7 @@ func osRun(shutdown func(), hasCompletedFirstRun, startHidden, showOnboarding bo
 		}
 	}
 
-	app.t.TrayRun() // This will block the main thread
+	tray.Run() // This will block the main thread
 }
 
 func createLoginShortcut() error {
@@ -277,137 +239,21 @@ func createLoginShortcut() error {
 func LaunchNewApp() {
 }
 
+// revealCommand shows a folder, or a file in its folder. File Explorer reads
+// its command line its own way: only the path can be in quotes.
+func revealCommand(path string, folder bool) *exec.Cmd {
+	cmd := exec.Command("explorer.exe")
+	line := `explorer.exe "` + path + `"`
+	if !folder {
+		line = `explorer.exe /select,"` + path + `"`
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: line}
+	return cmd
+}
+
 func logStartup() {
 	slog.Info("starting Ollama", "app", appPath, "version", version.Version, "OS", updater.UserAgentOS)
 }
-
-const (
-	SW_HIDE        = 0  // Hides the window
-	SW_SHOW        = 5  // Shows window in its current size/position
-	SW_SHOWNA      = 8  // Shows without activating
-	SW_MINIMIZE    = 6  // Minimizes the window
-	SW_RESTORE     = 9  // Restores to previous size/position
-	SW_SHOWDEFAULT = 10 // Sets show state based on program state
-	SM_CXSCREEN    = 0
-	SM_CYSCREEN    = 1
-	HWND_TOP       = 0
-	SWP_NOSIZE     = 0x0001
-	SWP_NOMOVE     = 0x0002
-	SWP_NOZORDER   = 0x0004
-	SWP_SHOWWINDOW = 0x0040
-
-	// Menu constants
-	MF_STRING     = 0x00000000
-	MF_SEPARATOR  = 0x00000800
-	MF_GRAYED     = 0x00000001
-	TPM_RETURNCMD = 0x0100
-)
-
-// POINT structure for cursor position
-type POINT struct {
-	X int32
-	Y int32
-}
-
-// Rect structure for GetWindowRect
-type Rect struct {
-	Left   int32
-	Top    int32
-	Right  int32
-	Bottom int32
-}
-
-func centerWindow(ptr unsafe.Pointer) {
-	hwnd := uintptr(ptr)
-	if hwnd == 0 {
-		return
-	}
-
-	var rect Rect
-	pGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rect)))
-
-	screenWidth, _, _ := pGetSystemMetrics.Call(uintptr(SM_CXSCREEN))
-	screenHeight, _, _ := pGetSystemMetrics.Call(uintptr(SM_CYSCREEN))
-
-	windowWidth := rect.Right - rect.Left
-	windowHeight := rect.Bottom - rect.Top
-
-	x := (int32(screenWidth) - windowWidth) / 2
-	y := (int32(screenHeight) - windowHeight) / 2
-
-	// Ensure the window is not positioned off-screen
-	if x < 0 {
-		x = 0
-	}
-	if y < 0 {
-		y = 0
-	}
-
-	pSetWindowPos.Call(
-		hwnd,
-		uintptr(HWND_TOP),
-		uintptr(x),
-		uintptr(y),
-		uintptr(windowWidth),  // Keep original width
-		uintptr(windowHeight), // Keep original height
-		uintptr(SWP_SHOWWINDOW),
-	)
-}
-
-func showWindow(ptr unsafe.Pointer) {
-	hwnd := uintptr(ptr)
-	if hwnd != 0 {
-		iconHandle := app.t.GetIconHandle()
-		if iconHandle != 0 {
-			const ICON_SMALL = 0
-			const ICON_BIG = 1
-			const WM_SETICON = 0x0080
-
-			pSendMessage.Call(hwnd, uintptr(WM_SETICON), uintptr(ICON_SMALL), uintptr(iconHandle))
-			pSendMessage.Call(hwnd, uintptr(WM_SETICON), uintptr(ICON_BIG), uintptr(iconHandle))
-		}
-
-		// Check if window is minimized
-		isMinimized, _, _ := pIsIconic.Call(hwnd)
-		if isMinimized != 0 {
-			// Restore the window if it's minimized
-			pShowWindow.Call(hwnd, uintptr(SW_RESTORE))
-		}
-
-		// Show the window
-		pShowWindow.Call(hwnd, uintptr(SW_SHOW))
-
-		// Bring window to top
-		pBringWindowToTop.Call(hwnd)
-
-		// Force window to foreground
-		pSetForegroundWindow.Call(hwnd)
-
-		// Make it the active window
-		pSetActiveWindow.Call(hwnd)
-
-		// Ensure window is positioned on top
-		pSetWindowPos.Call(
-			hwnd,
-			uintptr(HWND_TOP),
-			0, 0, 0, 0,
-			uintptr(SWP_NOSIZE|SWP_NOMOVE|SWP_SHOWWINDOW),
-		)
-	}
-}
-
-// HideWindow hides the application window
-func hideWindow(ptr unsafe.Pointer) {
-	hwnd := uintptr(ptr)
-	if hwnd != 0 {
-		pShowWindow.Call(
-			hwnd,
-			uintptr(SW_HIDE),
-		)
-	}
-}
-
-func setOnboardingWindowStyle(_ unsafe.Pointer, _ bool) {}
 
 func runInBackground() {
 	exe, err := os.Executable()
@@ -428,18 +274,14 @@ func runInBackground() {
 	}
 }
 
-func drag(ptr unsafe.Pointer) {}
-
-func doubleClick(ptr unsafe.Pointer) {}
-
 // checkAndHandleExistingInstance checks if another instance is running and sends the URL to it
 func checkAndHandleExistingInstance(urlSchemeRequest string) {
 	if urlSchemeRequest == "" {
 		return
 	}
 
-	// Try to send URL to existing instance using wintray messaging
-	if wintray.CheckAndSendToExistingInstance(urlSchemeRequest) {
+	// Try to send URL to existing instance
+	if sendToExistingInstance(urlSchemeRequest) {
 		os.Exit(0)
 	}
 }
