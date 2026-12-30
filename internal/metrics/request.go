@@ -23,6 +23,8 @@ type Request struct {
 	done           bool
 	discarded      bool
 	finished       bool
+
+	promptTokens, cachedTokens, completionTokens uint64
 }
 
 // Start returns a context that carries a new Request to the runner.
@@ -98,11 +100,11 @@ func (r *Request) Done(prompt, cached, completion int, generation time.Duration)
 	}
 	r.mu.Lock()
 	r.done, r.status = true, 0
+	r.promptTokens += uint64(max(prompt, 0))
+	r.cachedTokens += uint64(max(cached, 0))
+	r.completionTokens += uint64(max(completion, 0))
 	r.mu.Unlock()
 
-	r.m.promptTokens.Add(uint64(max(prompt, 0)))
-	r.m.cachedTokens.Add(uint64(max(cached, 0)))
-	r.m.completionTokens.Add(uint64(max(completion, 0)))
 	if completion > 1 {
 		r.m.perToken.observe(perTokenBuckets, generation/time.Duration(completion))
 	}
@@ -166,6 +168,11 @@ func (r *Request) Finish(status int) {
 			status = r.status
 		case !r.done && r.ctx.Err() != nil:
 			status = 499
+		}
+		if !discarded && status < 400 {
+			r.m.promptTokens.Add(r.promptTokens)
+			r.m.cachedTokens.Add(r.cachedTokens)
+			r.m.completionTokens.Add(r.completionTokens)
 		}
 	})
 	if discarded {

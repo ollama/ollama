@@ -77,7 +77,7 @@ func toolDisplayName(name string) string {
 func toolCallLines(name string, args map[string]any, status string, width int) []string {
 	header := chatHeaderStyle.Render(tui.TerminalText(toolDisplayName(name)))
 	if status != "" {
-		header += chatMetaStyle.Render(" · " + tui.TerminalText(status))
+		header += chatMetaStyle.Render(" (" + tui.TerminalText(status) + ")")
 	}
 	lines := strings.Split(ansi.Hardwrap(header, width, true), "\n")
 	// Put the target first, even when a large write takes several pages.

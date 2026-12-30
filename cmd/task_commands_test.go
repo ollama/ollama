@@ -564,11 +564,13 @@ func TestTaskImportAndInvokeSkill(t *testing.T) {
 	if err := session.loadSkills(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
-	reply, err := executeTask(t.Context(), &session, "/skills import codex")
-	if err != nil || !slices.ContainsFunc(reply.State.Commands, func(c chatui.Command) bool {
-		return c.Name == "/release-notes" && c.Description == "Write release notes."
-	}) {
-		t.Fatalf("%q: %v", reply.Text, err)
+	for _, want := range []string{"Imported 1 skill", "Imported 0 skills (1 already present)"} {
+		reply, err := executeTask(t.Context(), &session, "/skills import codex")
+		if err != nil || reply.Text != want || !slices.ContainsFunc(reply.State.Commands, func(c chatui.Command) bool {
+			return c.Name == "/release-notes" && c.Description == "Write release notes."
+		}) {
+			t.Fatalf("%q, want %q: %v", reply.Text, want, err)
+		}
 	}
 	for _, tc := range []struct{ in, skill, prompt string }{
 		{"/release-notes write this", "release-notes", "write this"},
@@ -778,8 +780,18 @@ func TestTaskCommandInvocation(t *testing.T) {
 		{"/reviewer full", chatui.PermissionMode(agent.ApprovalModeFull), ""},
 		{"/reviewer full extra", chatui.Notice(reviewerUsage), ""},
 		{"/reviewer model name extra", chatui.Notice(reviewerUsage), ""},
-		{"/set nohistory extra", chatui.Notice("Use /set nohistory without arguments"), ""},
-		{"/new extra", chatui.Notice("Use /clear without arguments"), ""},
+		{"/set nohistory extra", chatui.Notice("Use /set nohistory without arguments."), ""},
+		{"/set width", chatui.Notice("Use /set width 120, or /set width full."), ""},
+		{"/set width 5", chatui.Notice("Use /set width 120, or /set width full."), ""},
+		{"/set width 120", chatui.DisplayChange{Preferences: chatui.Preferences{Width: 120}, Notice: "Width 120"}, ""},
+		{"/set width full", chatui.DisplayChange{Preferences: chatui.Preferences{Width: chatui.FullWidth}, Notice: "Full width"}, ""},
+		{"/set verbose", chatui.DisplayChange{Preferences: chatui.Preferences{Verbose: true}, Notice: "Stats on"}, ""},
+		{"/set quiet", chatui.DisplayChange{Notice: "Stats off"}, ""},
+		{"/set history", chatui.DisplayChange{Preferences: chatui.Preferences{History: true}, Notice: "History on"}, ""},
+		{"/set nohistory", chatui.DisplayChange{Notice: "History off"}, ""},
+		{"/set wordwrap", chatui.DisplayChange{Preferences: chatui.Preferences{WordWrap: true}, Notice: "Word wrap on"}, ""},
+		{"/set nowordwrap", chatui.DisplayChange{Notice: "Word wrap off"}, ""},
+		{"/new extra", chatui.Notice("Use /clear without arguments."), ""},
 		{"/? show", nil, showHelp},
 	} {
 		t.Run(tc.text, func(t *testing.T) {
@@ -815,6 +827,23 @@ func TestTaskCommandInvocation(t *testing.T) {
 	}
 	if s.approvals.Mode() != agent.ApprovalModeReview {
 		t.Fatal("resolving a command changed the permission policy")
+	}
+}
+
+func TestSettingsSayWhatTheyAre(t *testing.T) {
+	s := taskSession{opts: runOptions{ThinkingControls: &model.Thinking{Values: []any{false, "none", "low", "high"}, Default: "low"}}}
+	for arg, want := range map[string]string{
+		"format json": "JSON on", "noformat": "JSON off", "tools on": "Tools on", "tools off": "Tools off",
+		"think": "Thinking low", "think high": "Thinking high", "think none": "Thinking off", "nothink": "Thinking off",
+		"parameter temperature 0.80": "Temperature 0.8", "parameter num_ctx 8192": "Num ctx 8192",
+		"parameter use_mmap false": "Use mmap false", "parameter stop END ###": "Stop END, ###",
+	} {
+		if got, err := s.set(arg); got != want || err != nil {
+			t.Errorf("/set %s: %q, %v", arg, got, err)
+		}
+	}
+	if got, err := s.set("parameter temprature 0.8"); err == nil {
+		t.Errorf("no such parameter, but it says %q", got)
 	}
 }
 
@@ -928,8 +957,12 @@ func TestTaskModelSystemAndThinking(t *testing.T) {
 				t.Fatalf("leaked system: %+v", msg)
 			}
 		}
-		if (req.Think == nil) != (think == "") || req.Think != nil && req.Think.Value != think {
-			t.Fatalf("got think %#v, want %v", req.Think, think)
+		want := any(think)
+		if think == "none" { // It's another name for off.
+			want = false
+		}
+		if (req.Think == nil) != (think == "") || req.Think != nil && req.Think.Value != want {
+			t.Fatalf("got think %#v, want %v", req.Think, want)
 		}
 	}
 	execute("before")
@@ -948,6 +981,26 @@ func TestTaskModelSystemAndThinking(t *testing.T) {
 	send("", "before", 12, "")
 	execute("/load")
 	send("", "before", 4, "")
+}
+
+// Some models have two names for not thinking at all. The list has one.
+func TestThinkingLevels(t *testing.T) {
+	for _, tc := range []struct {
+		values      []any
+		usual       any
+		want, named string
+	}{
+		{[]any{false, "none", "low", "high"}, "high", "off low high", "high"},
+		{[]any{false, "off", "low"}, "off", "off low", "off"},
+		{[]any{"none", "low"}, "low", "none low", "low"},
+		{[]any{true, false}, true, "on off", "on"},
+		{nil, nil, "auto on off", ""},
+	} {
+		s := taskSession{opts: runOptions{ThinkingControls: &model.Thinking{Values: tc.values, Default: tc.usual}}}
+		if levels, usual := s.thinkingLevels(); strings.Join(levels, " ") != tc.want || usual != tc.named {
+			t.Errorf("%v: levels %q, usually %q", tc.values, levels, usual)
+		}
+	}
 }
 
 func TestIncompleteCompactPreservesNextTurn(t *testing.T) {
@@ -1133,8 +1186,8 @@ func TestRejectedReplacementPreservesSavedChat(t *testing.T) {
 	}
 	// Saved requests omit attachments on text-only models.
 	messages[0].Content += "\n[Attachments omitted for this text-only model.]"
-	got, _, err := loadChatJSON(s.dir, "retry")
-	if err != nil || !slices.EqualFunc(got, messages, func(a, b api.Message) bool { return a.Content == b.Content && a.Role == b.Role }) {
-		t.Fatalf("saved messages = %+v, %v", got, err)
+	got, text, err := loadChatJSON(s.dir, "retry")
+	if err != nil || text != "Loaded retry.json" || !slices.EqualFunc(got, messages, func(a, b api.Message) bool { return a.Content == b.Content && a.Role == b.Role }) {
+		t.Fatalf("%q, saved messages = %+v, %v", text, got, err)
 	}
 }

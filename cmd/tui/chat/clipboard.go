@@ -19,16 +19,14 @@ type chatClipboardErrorMsg struct {
 	err error
 }
 
-type chatClipboardCopiedMsg struct {
-	chars int
-}
+type chatClipboardCopiedMsg struct{}
 
-func copyCountedCmd(ctx context.Context, text string) tea.Cmd {
+func copyCmd(ctx context.Context, text string) tea.Cmd {
 	return func() tea.Msg {
 		if err := writeClipboard(ctx, text); err != nil {
 			return chatClipboardErrorMsg{err: err}
 		}
-		return chatClipboardCopiedMsg{chars: len([]rune(text))}
+		return chatClipboardCopiedMsg{}
 	}
 }
 

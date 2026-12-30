@@ -239,25 +239,6 @@ func TestLaunchCmdTUICallback(t *testing.T) {
 	})
 }
 
-func TestLaunchCmdClaudeDesktopRequiresRestore(t *testing.T) {
-	for _, name := range []string{"claude-desktop", "claude-app"} {
-		heartbeatCalled := false
-		cmd := LaunchCmd(func(cmd *cobra.Command, args []string) error {
-			heartbeatCalled = true
-			return nil
-		}, func(cmd *cobra.Command) {})
-		cmd.SetArgs([]string{name})
-
-		err := cmd.Execute()
-		if err == nil || !strings.Contains(err.Error(), "can only be restored from the command line") {
-			t.Fatalf("expected %s launch to require --restore, got %v", name, err)
-		}
-		if heartbeatCalled {
-			t.Fatalf("expected %s to fail before checking the Ollama server heartbeat", name)
-		}
-	}
-}
-
 func TestLaunchCmdClaudeDesktopRestoreRemainsAvailable(t *testing.T) {
 	runner := &commandRestorableRunner{}
 	restore := OverrideIntegration("claude-desktop", runner)

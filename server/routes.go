@@ -2461,7 +2461,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.Use(
 		// Abort after Logger finishes and outside Recovery so net/http sees ErrAbortHandler.
 		abortInterruptedCloudResponse,
-		gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/metrics"}}),
+		gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/metrics"}, SkipQueryString: true}),
 		gin.Recovery(),
 		cors.New(corsConfig),
 		allowedHostsMiddleware(s.addr),
@@ -2529,7 +2529,8 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.POST("/v1/audio/speech", s.SpeechHandler)
 
 	// Inference (Anthropic compatibility)
-	r.POST("/v1/messages", s.withInferenceRequestLogging("/v1/messages", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.AnthropicMessagesMiddleware(lookupThinking), s.ChatHandler)...)
+	r.POST("/v1/messages/count_tokens", claudeDesktopCountTokens)
+	r.POST("/v1/messages", s.withInferenceRequestLogging("/v1/messages", claudeDesktopMiddleware, cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.AnthropicMessagesMiddleware(lookupThinking), s.ChatHandler)...)
 
 	return r, nil
 }
@@ -3001,6 +3002,9 @@ func prepareStructuredOutput(parser parsers.Parser, tagParser *thinkingparser.Pa
 	switch string(format) {
 	case "", `null`, `""`:
 	default:
+		if p, ok := parser.(interface{ SetStructuredOutput() }); ok {
+			p.SetStructuredOutput()
+		}
 		if p, ok := parser.(interface {
 			StructuredOutputFrames(string) *model.StructuredOutputFrames
 		}); ok {
@@ -3008,6 +3012,20 @@ func prepareStructuredOutput(parser parsers.Parser, tagParser *thinkingparser.Pa
 		}
 	}
 	return thinkingCloseForCompletion(parser, tagParser), frames
+}
+
+// grammarForCompletion returns the parser's grammar for the response, when it has
+// one. A format already constrains the response, so it wins.
+func grammarForCompletion(parser parsers.Parser, format json.RawMessage) string {
+	switch string(format) {
+	case "", `null`, `""`:
+	default:
+		return ""
+	}
+	if p, ok := parser.(interface{ Grammar() string }); ok {
+		return p.Grammar()
+	}
+	return ""
 }
 
 func leadingBOSForModel(m *Model) string {
@@ -3491,6 +3509,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
+			Grammar:         grammarForCompletion(builtinParser, req.Format),
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {
 				return

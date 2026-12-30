@@ -10,7 +10,6 @@ import (
 )
 
 const (
-	inputCursorGlyph     = "█"
 	inputCursorMarker    = "\x00"
 	maxInputBoxBodyLines = 12
 )
@@ -28,9 +27,7 @@ func inputWithCursor(input []rune, cursor int) string {
 // to show the cursor, and returns where they start now. The hint is what an empty
 // prompt says.
 func renderInputBoxLines(input, hint string, cursor int, width, maxBodyLines, top int) ([]string, int) {
-	if width < 12 {
-		width = 12
-	}
+	width = max(width, 8)
 	if maxBodyLines < 1 {
 		maxBodyLines = 1
 	}
@@ -38,7 +35,7 @@ func renderInputBoxLines(input, hint string, cursor int, width, maxBodyLines, to
 	if cursor >= 0 {
 		input = inputWithCursor([]rune(input), cursor)
 	}
-	raw := wrapChatText(input, width-gutter)
+	raw := wrapChatText(input, width)
 	if len(raw) == 0 {
 		raw = []string{""}
 	}
@@ -47,17 +44,14 @@ func renderInputBoxLines(input, hint string, cursor int, width, maxBodyLines, to
 	top = clamp(top, 0, max(0, len(raw)-maxBodyLines))
 	var lines []string
 	if input == inputCursorMarker && hint != "" {
-		hint = ansi.Truncate(hint, width-gutter-1, "…")
+		hint = ansi.Truncate(hint, width-1, "…")
 		raw = nil
 		lines = []string{renderInputCursorCell(hint[:1]) + gray.Render(hint[1:])}
 	}
 	for _, line := range raw[min(top, len(raw)):min(len(raw), top+maxBodyLines)] {
 		lines = append(lines, renderInputTextWithCursor(line))
 	}
-	if hasGrays() {
-		lines = slices.Concat([]string{""}, lines, []string{""})
-	}
-	return banded(lines), top
+	return lines, top
 }
 
 func renderInputTextWithCursor(line string) string {
@@ -84,11 +78,13 @@ func inputCursorCell(after string) (string, string) {
 	return after[:size], after[size:]
 }
 
+// renderInputCursorCell inverts the whole cell. A block character doesn't fill it in every
+// terminal.
 func renderInputCursorCell(cell string) string {
 	if cell == "" {
-		return chatBlankCursorStyle.Render(inputCursorGlyph)
+		cell = " "
 	}
-	return chatCursorStyle.Render(cell)
+	return "\x1b[7m" + cell + "\x1b[0m"
 }
 
 func padRenderedLine(line string, width int) string {

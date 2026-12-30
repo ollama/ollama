@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -40,13 +42,17 @@ type approvalPrompt struct {
 	choices                         []approvalChoice
 	cursor, offset, page, maxOffset int
 
+	fits  bool          // in the window
+	shown *atomic.Int64 // when the person could first see it there
+
 	detail []string // for a width and a theme: comparing a long file takes a while
+	action int      // first row of the action after any review
 	width  int
 	dark   bool
 }
 
 func newApprovalPrompt(msg approvalMsg) *approvalPrompt {
-	p := &approvalPrompt{approvalMsg: msg}
+	p := &approvalPrompt{approvalMsg: msg, shown: new(atomic.Int64)}
 	if msg.trustDir != "" {
 		p.choices = []approvalChoice{
 			{"No, exit", agent.Approval{Decision: agent.DenyAndContinue}},
@@ -110,7 +116,7 @@ func reviewLines(review *agent.ReviewDecision, width int) []string {
 		meta += " (" + review.Risk + " risk)"
 	}
 	if review.Model != "" {
-		meta += " · " + review.Model
+		meta += "   " + review.Model
 	}
 	header := chatHeaderStyle.Render(title) + chatMetaStyle.Render(tui.TerminalText(meta))
 	lines := strings.Split(ansi.Wrap(header, width, ""), "\n")
@@ -146,6 +152,22 @@ func editApprovalSummary(args map[string]any) string {
 	return strings.Join(lines, "\n")
 }
 
+func (p *approvalPrompt) scroll(msg tea.KeyMsg) {
+	if msg.Paste {
+		return
+	}
+	switch msg.Type {
+	case tea.KeyPgUp:
+		p.offset = max(0, p.offset-p.page)
+	case tea.KeyPgDown:
+		p.offset = min(p.maxOffset, p.offset+p.page)
+	case tea.KeyHome, tea.KeyCtrlHome:
+		p.offset = 0
+	case tea.KeyEnd, tea.KeyCtrlEnd:
+		p.offset = p.maxOffset
+	}
+}
+
 func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
 	if msg.Paste {
 		return nil
@@ -156,14 +178,6 @@ func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
 		p.cursor = (p.cursor + count - 1) % count
 	case tea.KeyRight, tea.KeyDown, tea.KeyTab:
 		p.cursor = (p.cursor + 1) % count
-	case tea.KeyPgUp:
-		p.offset = max(0, p.offset-p.page)
-	case tea.KeyPgDown:
-		p.offset = min(p.maxOffset, p.offset+p.page)
-	case tea.KeyHome, tea.KeyCtrlHome:
-		p.offset = 0
-	case tea.KeyEnd, tea.KeyCtrlEnd:
-		p.offset = p.maxOffset
 	case tea.KeyEnter:
 		return &p.choices[p.cursor].decision
 	case tea.KeyRunes:
@@ -179,53 +193,94 @@ func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
 				}
 			}
 		}
+	default:
+		p.scroll(msg)
 	}
 	return nil
 }
 
-// lines draws the question in the box the person types in. Long details page.
+// lines draws the question. Long details page. A short window leaves out the empty rows and
+// then all choices but the selected one, never the question.
 func (p *approvalPrompt) lines(width, height int) []string {
-	inner := width - gutter
+	if p.fits = width >= 12 && height >= 4; !p.fits {
+		if width < 12 {
+			return []string{ansi.Truncate("Widen window", width, "…")}
+		}
+		return []string{ansi.Truncate("Make the window taller to answer.", width, "…")}
+	}
 	title := "Trust this folder?"
-	detail := strings.Split(ansi.Hardwrap(tui.TerminalText(p.trustDir), inner, true), "\n")
+	detail := strings.Split(ansi.Hardwrap(tui.TerminalText(p.trustDir), width, true), "\n")
 	if p.trustDir == "" {
-		if dark := lipgloss.HasDarkBackground(); p.detail == nil || p.width != inner || p.dark != dark {
-			p.detail, p.width, p.dark = approvalBody(p.req, inner), inner, dark
+		if dark := lipgloss.HasDarkBackground(); p.detail == nil || p.width != width || p.dark != dark {
+			p.detail, p.width, p.dark = approvalBody(p.req, width), width, dark
+			p.action = 0
+			for p.action+1 < len(p.detail) && strings.TrimSpace(ansi.Strip(p.detail[p.action])) == "" {
+				p.action++
+			}
+			if review := p.req.DeniedReview; review != nil {
+				header := append(reviewLines(review, width), "")
+				p.detail = append(header, p.detail...)
+				p.action += len(header)
+			}
 		}
 		title, detail = approvalTitle(p.req), p.detail
 	}
-	room := height - len(p.choices) - 3
-	// Keep the full target visible while paging the diff. If the question
-	// itself fills the screen, page through it along with the diff.
-	body := styledRows(title, inner, bold)
-	if len(body) >= room {
-		detail = append(body, detail...)
-		body = nil
+	body := styledRows(title, width, bold)
+	var choices []string
+	for i, choice := range p.choices {
+		label := ansi.Truncate(fmt.Sprintf("%d. %s", i+1, choice.label), width-2, "…")
+		if i == p.cursor {
+			choices = append(choices, bold.Render("▸ "+label))
+		} else {
+			choices = append(choices, "  "+label)
+		}
 	}
-	room -= len(body)
-	p.page = clamp(room-2, 1, max(1, len(detail)))
+	room := height - len(body) - len(choices) - 3
+	action := p.action
+	short := room < 1 || action > 0 && room-2 <= action
+	if short {
+		if height < len(body)+len(choices)+2 {
+			choices = choices[p.cursor : p.cursor+1]
+		}
+		if height < len(body)+3 { // The question fills the window, so it pages too.
+			action += len(body)
+			detail, body = append(body, detail...), nil
+		}
+		room = height - len(body) - len(choices) - 1
+	}
+	p.page = clamp(room, 1, max(1, len(detail)))
+	if !short {
+		p.page = clamp(room-2, 1, max(1, len(detail)))
+	}
 	p.maxOffset = max(0, len(detail)-p.page)
 	p.offset = min(p.offset, p.maxOffset)
-	if len(body) > 0 && room >= p.page+1 {
+	if !short && room >= p.page+1 {
 		body = append(body, "")
 	}
 	body = append(body, detail[p.offset:min(len(detail), p.offset+p.page)]...)
-	if room >= p.page+2 {
+	// A title or a review alone isn't enough to start the approval timer.
+	if p.shown.Load() == 0 && (action >= p.offset+p.page || p.trustDir == "" && action < p.offset) {
+		p.fits = false
+		return append(body, ansi.Truncate(keys("PgUp/PgDn", "to review"), width, "…"))
+	}
+	if !short && room >= p.page+2 {
 		body = append(body, "")
 	}
-	for i, choice := range p.choices {
-		label := ansi.Truncate(fmt.Sprintf("%d. %s", i+1, choice.label), inner-2, "…")
-		if i == p.cursor {
-			body = append(body, bold.Render("▸ "+label))
-		} else {
-			body = append(body, "  "+label)
-		}
+	body = append(body, choices...)
+	if !short {
+		body = append(body, "")
 	}
-	pairs := []string{"enter", "to choose"}
+	pairs := []string{"Enter", "to choose"}
 	if p.maxOffset > 0 {
-		pairs = append([]string{"pgup/pgdn", fmt.Sprintf("%d of %d lines", p.offset+p.page, len(detail))}, pairs...)
+		pairs = append([]string{"PgUp/PgDn", fmt.Sprintf("%d of %d lines", p.offset+p.page, len(detail))}, pairs...)
 	}
-	return append(hang(append(body, "")), keys(width, pairs...))
+	return append(body, ansi.Truncate(keys(pairs...), width, "…"))
+}
+
+// seen reports whether it was on screen long enough for a key to be meant for it.
+func (p *approvalPrompt) seen() bool {
+	at := p.shown.Load()
+	return p.fits && at != 0 && time.Since(time.Unix(0, at)) >= answerAfter
 }
 
 type TerminalTrustPrompter struct{}
@@ -256,7 +311,7 @@ func (m *approvalModel) View() string {
 	if m.result != nil {
 		return ""
 	}
-	return strings.Join(m.lines(max(12, m.width-1), m.height), "\n")
+	return strings.Join(m.lines(clamp(m.width-1, 1, defaultWidth), m.height), "\n")
 }
 
 func (m *approvalModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -266,6 +321,10 @@ func (m *approvalModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		if v.Type == tea.KeyEsc || v.Type == tea.KeyCtrlC {
 			return m, tea.Quit
+		}
+		if !m.fits {
+			m.scroll(v)
+			return m, nil
 		}
 		if m.result = m.choose(v); m.result != nil {
 			return m, tea.Quit
