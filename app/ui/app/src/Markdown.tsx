@@ -8,7 +8,7 @@ import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import { Guard } from "./Guard";
 import { Highlight } from "./Highlight";
-import rehypeTextDirection from "./direction";
+import rehypeTextDirection, { needsDirectionContext } from "./direction";
 import { plugins } from "./markup";
 import { CopyButton } from "./ui";
 
@@ -157,11 +157,17 @@ export function pieces(text: string): string[] {
   let empty = false;
   for (let at = 0, end; (end = text.indexOf("\n", at)) >= 0; at = end + 1) {
     const line = text.slice(at, end);
-    // A list may continue. Keep a table with its introduction so a table
-    // of numbers can follow the direction of the preceding paragraph.
+    // A list may continue. Tables can depend on the direction of their
+    // introduction, as can numbers and bilingual text.
     const starts =
       empty && !line.includes("|") && /^(?![-*+](\s|$)|\d+[.)])\S/.test(line);
-    if (starts && !fence && !formula && at - from >= enough) {
+    if (
+      starts &&
+      !fence &&
+      !formula &&
+      at - from >= enough &&
+      !needsDirectionContext(line)
+    ) {
       out.push(text.slice(from, at));
       from = at;
     }

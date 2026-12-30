@@ -56,7 +56,7 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
     const end = text.trimEnd().length;
     visit(tree, (node, index, parent) => {
       if (node.type === "link" && parent && index !== undefined) {
-        const tail = splitComma(node);
+        const tail = splitPunctuation(node);
         if (tail)
           parent.children.splice(index + 1, 0, { type: "text", value: tail });
       }
@@ -98,8 +98,8 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
 
 const autolinks = unified().use(remarkParse).use(remarkGfm);
 
-function splitComma(link: Link) {
-  if (!link.url.endsWith("،")) return;
+function splitPunctuation(link: Link) {
+  if (!/[،؛؟۔]$/.test(link.url)) return;
   // Only a bare URL starts at its label. Respect explicit links and <URLs>.
   const label = link.children[0];
   if (
@@ -108,9 +108,9 @@ function splitComma(link: Link) {
   )
     return;
 
-  // Let GFM find the boundary as it would for an ASCII comma. This keeps
-  // balanced parentheses in a URL but leaves the closing ")" of "(url)،" out.
-  const block = autolinks.parse(link.url.replaceAll("،", ",")).children[0];
+  // Let GFM find the boundary with ASCII punctuation. Keep balanced
+  // parentheses in the URL but leave the closing ")" of "(url)؟" out.
+  const block = autolinks.parse(link.url.replace(/[،؛؟۔]/g, ",")).children[0];
   const bare = block?.type === "paragraph" && block.children[0];
   if (!bare || bare.type !== "link") return;
   const tail = link.url.slice(bare.url.length);

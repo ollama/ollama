@@ -34,13 +34,18 @@ const formulas = (html) =>
 const url = "https://example.org/$file$/index";
 const href = 'href="' + url + '"';
 
-test("a trailing Arabic comma stays outside a bare URL", () => {
+test("trailing Arabic and Urdu punctuation stays outside a bare URL", () => {
   for (const live of [true, false]) {
     for (const [address, prefix, suffix] of [
       ["https://example.org", "", "،"],
       ["https://example.org/docs?id=12", "(", ")،"],
       ["https://example.org/wiki/Plan_(A)", "(", ")،"],
       ["www.example.org/docs", "", "،"],
+      ["https://example.org/docs", "", "؟"],
+      ["https://example.org/docs?id=12", "", "؛"],
+      ["www.example.org/docs", "", "۔"],
+      ["https://example.org/wiki/Plan_(A)", "(", ")؟"],
+      ["https://example.org/docs", "", "؟،"],
     ]) {
       const dest = address.startsWith("www.") ? "http://" + address : address;
       assert.equal(

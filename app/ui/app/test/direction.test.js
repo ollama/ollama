@@ -50,11 +50,74 @@ test("translation prompts follow the surrounding language", () => {
     ["ترجم Hello", "rtl"],
     ['ترجم "Good morning"', "rtl"],
     ["“مرحبا بالعالم”", "rtl"],
+    ['MacBook 14" مقاس الشاشة', "rtl"],
   ]) {
     const sent = renderToStaticMarkup(createElement(Sent, { text }));
     assert.ok(sent.includes(`dir="${direction}"`), sent);
     assert.ok(render(text).includes(`<p dir="${direction}">`), text);
   }
+});
+
+test("a bilingual list stays on the same side as each word arrives", () => {
+  for (const [intro, words, dir] of [
+    [
+      "Some words",
+      "1. Hello – مرحبا\n2. Yes – نعم\n3. No – لا\n4. Thanks – شكراً",
+      "ltr",
+    ],
+    [
+      "بعض الكلمات",
+      "1. مرحبا – Hello\n2. نعم – Yes\n3. لا – No\n4. شكراً – Thanks",
+      "rtl",
+    ],
+  ]) {
+    const text = intro + "\n\n" + words;
+    for (let end = text.indexOf("1. ") + 4; end <= text.length; end++) {
+      const html = render(text.slice(0, end), true);
+      assert.ok(html.includes(`<ol dir="${dir}">`), html);
+    }
+    assert.ok(render(text).includes(`<ol dir="${dir}">`));
+  }
+});
+
+test("a translation doesn't change direction while the quote is open", () => {
+  for (const [start, quote, end, dir] of [
+    ['The phrase "', "السلام عليكم ورحمة الله", '" means peace.', "ltr"],
+    ["It means “", "שלום לכם חברים", "” in Hebrew.", "ltr"],
+    ["معنى «", "a very good morning", "» هنا", "rtl"],
+  ]) {
+    const text = start + quote + end;
+    for (let i = start.length; i <= text.length; i++) {
+      const html = render(text.slice(0, i), true);
+      assert.ok(html.includes(`<p dir="${dir}">`), html);
+    }
+  }
+});
+
+test("a balanced paragraph starting with a name follows the preceding prose", () => {
+  const sentence = "Ollama يدعم نماذج AI";
+  assert.match(render("هذه التفاصيل\n\n" + sentence), /<p dir="rtl">Ollama/);
+  assert.match(render("Some details\n\n" + sentence), /<p dir="ltr">Ollama/);
+  const long = "التفاصيل ".repeat(150) + "\n\n" + sentence;
+  for (const suffix of ["", "\n"]) {
+    assert.match(render(long + suffix, true), /<p dir="rtl">Ollama/);
+  }
+});
+
+test("URLs don't outweigh the words of a message", () => {
+  for (const text of [
+    "لخص https://example.org/a https://example.com/b",
+    "לסכם www.example.org www.example.com",
+    "لخص <https://example.org/a> (https://example.com/b)",
+  ]) {
+    const sent = renderToStaticMarkup(createElement(Sent, { text }));
+    assert.match(sent, /dir="rtl"/);
+    assert.match(render(text), /<p dir="rtl">/);
+  }
+  assert.match(
+    render("See [the guide](https://example.org) هنا"),
+    /<p dir="ltr">/,
+  );
 });
 
 test("translation rows don't reverse the column order as a table grows", () => {
@@ -189,7 +252,34 @@ test("numeric tables use the surrounding direction for column spacing", () => {
     "> هذه قائمة الأرقام\n>\n> | 1 | 2 | 3 |\n> |---|---|---|\n> | 4 | 5 | 6 |",
   );
   assert.match(html, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
-  assert.match(html, /<td>4<\/td><td>5<\/td><td>6<\/td>/);
+  assert.match(html, /<td dir="ltr" style="text-align:right">4<\/td>/);
+});
+
+test("signed numbers read left-to-right inside right-aligned Arabic columns", () => {
+  const html = render(
+    "| الوصف | التغيير | القيمة | النسبة |\n|:---|---|:---:|---:|\n| الخميس | -5 | +7 | -12% |\n| USD | 1 | 2 | 3% |",
+  );
+  assert.match(html, /<th dir="rtl" style="text-align:start">الوصف/);
+  assert.match(html, /<td dir="rtl" style="text-align:start">الخميس/);
+  assert.match(html, /<td dir="ltr" style="text-align:end">USD/);
+  assert.match(html, /<td dir="ltr" style="text-align:right">-5/);
+  assert.match(html, /<td dir="ltr" style="text-align:center">\+7/);
+  assert.match(html, /<td dir="ltr" style="text-align:right">-12%/);
+  const english = render("| Label | Change |\n|:---|---:|\n| Today | -5 |");
+  assert.match(english, /<td dir="ltr" style="text-align:left">Today/);
+  assert.match(english, /<td dir="ltr" style="text-align:right">-5/);
+});
+
+test("numeric paragraphs and lists follow the preceding text", () => {
+  for (const intro of ["هذه هي النتائج", "النتائج ".repeat(150)]) {
+    const html = render(
+      intro + "\n\n123 456\n\n1. -100\n2. +200\n\nEnglish\n\n789\n\n- 10",
+      true,
+    );
+    assert.match(html, /<p dir="rtl"><bdi dir="ltr">123 456<\/bdi><\/p>/);
+    assert.match(html, /<ol dir="rtl">\s*<li><bdi dir="ltr">-100<\/bdi>/);
+    assert.match(html, /<p dir="ltr">789<\/p>\s*<ul dir="ltr">/);
+  }
 });
 
 test("top-level numeric tables follow the preceding paragraph", () => {
