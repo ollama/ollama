@@ -14,30 +14,106 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestInstallStagedApp(t *testing.T) {
-	root := t.TempDir()
-	staged := filepath.Join(root, "staging", "Ollama.app")
-	installed := filepath.Join(root, "Ollama.app")
-	executable := filepath.Join("Contents", "MacOS", "Ollama")
-	for _, version := range []string{"first", "second"} {
-		if err := os.MkdirAll(filepath.Join(staged, filepath.Dir(executable)), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := installStagedApp(staged, installed); err == nil {
-			t.Fatal("installed an incomplete bundle")
-		}
-		if err := os.WriteFile(filepath.Join(staged, executable), []byte(version), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := installStagedApp(staged, installed); err != nil {
-			t.Fatal(err)
-		}
-		if got, err := os.ReadFile(filepath.Join(installed, executable)); err != nil || string(got) != version {
-			t.Fatalf("installed %q, %v, want %q", got, err, version)
-		}
+func TestDockLaunchDuringMove(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.Mkdir(filepath.Join(home, ".ollama"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(filepath.Join(staged, executable)); err != nil || string(got) != "first" {
-		t.Fatalf("expected the old app in staging after swap, got %q, %v", got, err)
+	oldIsApp, oldKill := isApp, killOtherInstances
+	t.Cleanup(func() { isApp, killOtherInstances = oldIsApp, oldKill })
+	isApp = true
+	handoffs := 0
+	killOtherInstances = func(moving bool) error {
+		handoffs++
+		return nil
+	}
+
+	lock, err := appMoveLock(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepareLaunch(launchOptions{}) || handoffs != 0 {
+		t.Fatal("Dock launch tried to stop the installer during the move")
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !prepareLaunch(launchOptions{}) || handoffs != 1 {
+		t.Fatal("installed app failed to start after the move")
+	}
+}
+
+func TestInstallStagedApp(t *testing.T) {
+	oldKill := killOtherInstances
+	t.Cleanup(func() { killOtherInstances = oldKill })
+	for _, tt := range []struct {
+		name                    string
+		first, incomplete, busy bool
+	}{
+		{name: "first install", first: true},
+		{name: "replace"},
+		{name: "incomplete", incomplete: true},
+		{name: "busy", busy: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			temp := filepath.Join(root, "TemporaryItems")
+			staged := filepath.Join(temp, "staging", "Ollama.app")
+			installed := filepath.Join(root, "Ollama.app")
+			executable := filepath.Join("Contents", "MacOS", "Ollama")
+			writeApp := func(bundle, version string) {
+				t.Helper()
+				path := filepath.Join(bundle, executable)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(version), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tt.first {
+				writeApp(installed, "old")
+			}
+			writeApp(staged, "new")
+			if tt.incomplete {
+				if err := os.Remove(filepath.Join(staged, executable)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// macOS allows access to the replacement directory but can
+			// prevent listing its parent.
+			if err := os.Chmod(temp, 0o300); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Chmod(temp, 0o700)
+			killOtherInstances = func(moving bool) error {
+				if !moving || tt.incomplete {
+					t.Fatal("unexpected handoff")
+				}
+				if tt.busy {
+					return errors.New("app still running")
+				}
+				return nil
+			}
+			err := installStagedApp(staged, installed)
+			want := "new"
+			if tt.busy || tt.incomplete {
+				want = "old"
+				if err == nil {
+					t.Fatal("expected install to fail")
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Dir(staged)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("staging directory left behind: %v", err)
+			}
+			if got, err := os.ReadFile(filepath.Join(installed, executable)); err != nil || string(got) != want {
+				t.Fatalf("installed %q, %v, want %q", got, err, want)
+			}
+		})
 	}
 }
 
@@ -205,25 +281,35 @@ func TestRunAppSyncBarrierStopsEveryOlderInstance(t *testing.T) {
 	}
 }
 
-func TestRunAppSyncBarrierDefersToNewerInstance(t *testing.T) {
+func TestRunAppSyncBarrierNewerLaunch(t *testing.T) {
 	self := appProcessIdentity{pid: 10, startedAt: 10}
 	newer := appProcessIdentity{pid: 20, startedAt: 20}
-	stopped := false
-	err := runAppSyncBarrier(self, appProcessController{
+	running := true
+	controller := appProcessController{
 		discover: func() ([]appProcessIdentity, error) {
-			return []appProcessIdentity{newer}, nil
+			if running {
+				return []appProcessIdentity{newer}, nil
+			}
+			return nil, nil
 		},
-		running: func(appProcessIdentity) (bool, error) { return true, nil },
-		stop: func(appProcessIdentity, appProcessStopMode) error {
-			stopped = true
+		running: func(appProcessIdentity) (bool, error) { return running, nil },
+		stop: func(process appProcessIdentity, mode appProcessStopMode) error {
+			if process != newer || mode != appProcessStopForHandoff {
+				t.Fatalf("unexpected stop: %+v, mode %v", process, mode)
+			}
+			running = false
 			return nil
 		},
-	}, appSyncBarrierConfig{killTimeout: time.Second})
-	if !errors.Is(err, errNewerAppInstance) {
-		t.Fatalf("barrier error = %v, want newer-instance error", err)
 	}
-	if stopped {
-		t.Fatal("older launch stopped the newer instance")
+	config := appSyncBarrierConfig{killTimeout: time.Second}
+	if err := runAppSyncBarrier(self, controller, config); !errors.Is(err, errNewerAppInstance) || !running {
+		t.Fatalf("normal launch should yield to newer process, got %v, running=%v", err, running)
+	}
+
+	// A user clicked the installed app in the Dock while Move was copying.
+	config.moving = true
+	if err := runAppSyncBarrier(self, controller, config); err != nil || running {
+		t.Fatalf("move should stop newer process, got %v, running=%v", err, running)
 	}
 }
 
@@ -244,13 +330,14 @@ func TestRunAppSyncBarrierRequiresSettledEmptyList(t *testing.T) {
 }
 
 func TestPrepareLaunch(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	oldIsApp, oldKill := isApp, killOtherInstances
 	t.Cleanup(func() {
 		isApp, killOtherInstances = oldIsApp, oldKill
 	})
 
 	isApp = false
-	killOtherInstances = func() error {
+	killOtherInstances = func(bool) error {
 		t.Fatal("development build entered the packaged app handoff barrier")
 		return nil
 	}
@@ -272,7 +359,12 @@ func TestPrepareLaunch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			killOtherInstances = func() error { return tt.err }
+			killOtherInstances = func(moving bool) error {
+				if moving {
+					t.Fatal("normal launch claimed move priority")
+				}
+				return tt.err
+			}
 			if got := prepareLaunch(launchOptions{}); got != tt.want {
 				t.Fatalf("prepareLaunch() = %v, want %v", got, tt.want)
 			}
@@ -286,7 +378,7 @@ func TestLoginLaunchLeavesRunningAppAlone(t *testing.T) {
 		isApp, findOtherInstances, killOtherInstances = oldIsApp, find, kill
 	})
 	isApp = true
-	killOtherInstances = func() error {
+	killOtherInstances = func(bool) error {
 		t.Fatal("login launch attempted to take over the running app")
 		return nil
 	}

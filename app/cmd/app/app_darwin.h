@@ -17,7 +17,7 @@ bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count);
 bool askToMoveToApplications(void);
 char *stageAppForMove(void);
 bool moveToApplicationsWithAuthorization(const char *staged);
-bool launchInstalledApp(const char *source);
+bool launchInstalledApp(const char *source, int moveLock);
 int createSymlinkWithAuthorization();
 int installSymlink(const char *cliPath);
 extern void Restart();

@@ -121,37 +121,40 @@ func prepareLaunch(opts launchOptions) bool {
 	bundle := updater.BundlePath
 	var running unix.Stat_t
 	var fs unix.Statfs_t
-	var staged *C.char
+	var moving bool
 	if opts.allowMove && filepath.Ext(bundle) == ".app" && filepath.Dir(bundle) != filepath.Dir(updater.SystemWidePath) {
 		// Remember the bundle before the prompt in case its path is reused.
 		if err := unix.Lstat(bundle, &running); err != nil {
 			slog.Warn("cannot identify running app", "error", err)
 		} else if err := unix.Statfs(bundle, &fs); err != nil {
 			slog.Warn("cannot identify app volume", "error", err)
-		} else if C.askToMoveToApplications() {
-			// Keep the installed app available to the Dock while we copy.
-			staged = C.stageAppForMove()
-			if staged != nil {
-				defer C.free(unsafe.Pointer(staged))
-				defer os.RemoveAll(filepath.Dir(C.GoString(staged)))
-			}
+		} else {
+			moving = bool(C.askToMoveToApplications())
 		}
 	}
 
-	// Replacing a running app can leave its translocation mount busy and
-	// cause Launch Services to reject the new app with fBsyErr (-47).
-	if err := killOtherInstances(); err != nil {
-		// Keep startup permissive on a timeout, but never replace a busy app.
-		return !errors.Is(err, errNewerAppInstance)
+	lock, err := appMoveLock(moving)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		slog.Info("another instance is moving Ollama to Applications")
+		return false
+	}
+	if err != nil {
+		slog.Warn("could not check for an app move", "error", err)
+	}
+	var staged *C.char
+	if lock != nil {
+		defer lock.Close()
+		// Keep the installed app available to the Dock while we copy.
+		staged = C.stageAppForMove()
 	}
 	if staged == nil {
-		return true
+		// Keep normal startup permissive on a timeout.
+		return !errors.Is(killOtherInstances(false), errNewerAppInstance)
 	}
+	defer C.free(unsafe.Pointer(staged))
 	if err := installStagedApp(C.GoString(staged), updater.SystemWidePath); err != nil {
 		slog.Warn("could not install app", "error", err)
-		if !errors.Is(err, os.ErrPermission) || !bool(C.moveToApplicationsWithAuthorization(staged)) {
-			return true
-		}
+		return true
 	}
 
 	source, err := appMoveSource(bundle, &running, &fs)
@@ -160,21 +163,71 @@ func prepareLaunch(opts launchOptions) bool {
 	}
 	path := C.CString(source)
 	defer C.free(unsafe.Pointer(path))
-	return !bool(C.launchInstalledApp(path))
+	return !bool(C.launchInstalledApp(path, C.int(lock.Fd())))
 }
 
-// installStagedApp keeps the Dock path pointing at a complete bundle. On
-// replacement the old app ends up in the staging directory for cleanup.
+// Hold the lock from confirmation through the Downloads prompt. A Dock
+// launch must not signal the installer while it is waiting for the user.
+func appMoveLock(moving bool) (*os.File, error) {
+	path := filepath.Join(os.Getenv("HOME"), ".ollama", "app-move.lock")
+	if moving {
+		return os.OpenFile(path, os.O_CREATE|unix.O_EXLOCK|unix.O_NONBLOCK, 0o600)
+	}
+
+	// Query without taking a lock that could block a concurrent Move.
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	lock := unix.Flock_t{Type: unix.F_RDLCK}
+	if err := unix.FcntlFlock(f.Fd(), unix.F_GETLK, &lock); err != nil {
+		return nil, err
+	}
+	if lock.Type != unix.F_UNLCK {
+		return nil, unix.EWOULDBLOCK
+	}
+	return nil, nil
+}
+
+// Clean up the displaced app before the Downloads permission prompt.
 func installStagedApp(staged, destination string) error {
+	defer func() {
+		// RemoveAll opens the parent directory, and macOS can deny access
+		// to TemporaryItems even though we own the replacement directory.
+		if err := os.RemoveAll(staged); err != nil {
+			slog.Warn("could not remove staged app", "error", err)
+		} else if err := os.Remove(filepath.Dir(staged)); err != nil {
+			slog.Warn("could not remove staging directory", "error", err)
+		}
+	}()
+
 	executable := filepath.Join(staged, "Contents", "MacOS", "Ollama")
 	info, err := os.Stat(executable)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 		return fmt.Errorf("missing or invalid staged executable: %s", executable)
 	}
+
+	// Replacing a running app can leave its translocation mount busy and
+	// cause Launch Services to reject the new app with fBsyErr (-47).
+	if err := killOtherInstances(true); err != nil {
+		return err
+	}
 	err = unix.RenamexNp(staged, destination, unix.RENAME_SWAP)
 	if errors.Is(err, os.ErrNotExist) {
 		// First install. Don't overwrite an app that appeared after the swap.
-		return unix.RenamexNp(staged, destination, unix.RENAME_EXCL)
+		err = unix.RenamexNp(staged, destination, unix.RENAME_EXCL)
+	}
+	// The authorization helper always targets /Applications/Ollama.app.
+	if errors.Is(err, os.ErrPermission) && destination == updater.SystemWidePath {
+		path := C.CString(staged)
+		defer C.free(unsafe.Pointer(path))
+		if C.moveToApplicationsWithAuthorization(path) {
+			return nil
+		}
 	}
 	return err
 }
@@ -241,6 +294,7 @@ type appProcessController struct {
 }
 
 type appSyncBarrierConfig struct {
+	moving           bool
 	handoffTimeout   time.Duration
 	terminateTimeout time.Duration
 	killTimeout      time.Duration
@@ -248,8 +302,7 @@ type appSyncBarrierConfig struct {
 	settlePeriod     time.Duration
 }
 
-// runAppSyncBarrier elects the newest launch, stops every older instance, and
-// returns only after no other instances remain.
+// runAppSyncBarrier stops the other instances and waits for them to exit.
 func runAppSyncBarrier(self appProcessIdentity, controller appProcessController, config appSyncBarrierConfig) error {
 	started := time.Now()
 	handoffDeadline := started.Add(config.handoffTimeout)
@@ -262,10 +315,10 @@ func runAppSyncBarrier(self appProcessIdentity, controller appProcessController,
 		if err != nil {
 			return err
 		}
-		// Overlapping launches are ordered by process age. Only the newest
-		// candidate may terminate existing instances.
+		// A confirmed Move takes precedence over a Dock launch of the old
+		// version during the copy. Otherwise the newest launch wins.
 		for _, process := range processes {
-			if process.startedAfter(self) {
+			if !config.moving && process.startedAfter(self) {
 				return fmt.Errorf("%w: pid %d", errNewerAppInstance, process.pid)
 			}
 		}
@@ -422,7 +475,7 @@ func stopDarwinAppProcess(process appProcessIdentity, mode appProcessStopMode) e
 	return nil
 }
 
-func runDarwinAppSyncBarrier() error {
+func runDarwinAppSyncBarrier(moving bool) error {
 	// NSWorkspace snapshots are not atomic, so two concurrent launches can both
 	// pass if neither is visible yet. This edge case is intentionally unhandled.
 	self, err := darwinProcessIdentityForPID(os.Getpid())
@@ -432,6 +485,7 @@ func runDarwinAppSyncBarrier() error {
 			running:  darwinAppProcessRunning,
 			stop:     stopDarwinAppProcess,
 		}, appSyncBarrierConfig{
+			moving:           moving,
 			handoffTimeout:   appSyncBarrierHandoffTimeout,
 			terminateTimeout: appSyncBarrierTerminateTimeout,
 			killTimeout:      appSyncBarrierKillTimeout,

@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <libproc.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 extern NSString *SystemWidePath;
@@ -508,6 +509,23 @@ static BOOL isOllamaApplication(NSRunningApplication *app) {
         [bundleId isEqualToString:@"com.electron.ollama"];
 }
 
+static int appProcessStartTime(pid_t pid, int64_t *startedAt) {
+    struct proc_bsdinfo info;
+    errno = 0;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)) {
+        *startedAt = (int64_t)info.pbi_start_tvsec * 1000000 + info.pbi_start_tvusec;
+        return 0;
+    }
+
+    // A process can exit between the NSWorkspace snapshot and either
+    // kernel lookup. proc_pidinfo can report ESRCH before kill(pid, 0) does.
+    int error = errno;
+    if (error == ESRCH || (kill(pid, 0) != 0 && errno == ESRCH)) {
+        return ESRCH;
+    }
+    return error ? error : EIO;
+}
+
 bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count) {
     pid_t myPid = getpid();
     NSArray *apps = [[NSWorkspace sharedWorkspace] runningApplications];
@@ -519,7 +537,7 @@ bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count) {
     size_t resultCount = 0;
     for (NSRunningApplication *app in apps) {
         pid_t pid = app.processIdentifier;
-        if (!isOllamaApplication(app) || pid == myPid) {
+        if (!isOllamaApplication(app) || pid == myPid || app.isTerminated) {
             continue;
         }
         if (pid <= 0) {
@@ -530,47 +548,28 @@ bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count) {
 
         // Tie the NSWorkspace match to the kernel process. Re-read the start
         // time after confirming the current app so PID reuse is rejected.
-        struct proc_bsdinfo before = {0};
-        int size = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &before,
-                               sizeof(before));
-        if (size != sizeof(before)) {
-            if (kill(pid, 0) != 0 && errno == ESRCH) {
+        int64_t before, after;
+        int error = appProcessStartTime(pid, &before);
+        if (!error) {
+            NSRunningApplication *current =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (!current || current.isTerminated || !isOllamaApplication(current)) {
                 continue;
             }
+            error = appProcessStartTime(pid, &after);
+        }
+        if (error == ESRCH || app.isTerminated) {
+            continue;
+        }
+        if (error) {
             appLogInfo([NSString stringWithFormat:
-                @"unable to inspect ollama instance %d", pid]);
+                @"unable to inspect ollama instance %d: %s", pid, strerror(error)]);
             free(result);
             return false;
         }
-
-        NSRunningApplication *current =
-            [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        if (current == nil || current.isTerminated ||
-            !isOllamaApplication(current)) {
-            continue;
+        if (before == after) {
+            result[resultCount++] = (AppProcessIdentity){.pid = pid, .started_at = after};
         }
-
-        struct proc_bsdinfo after = {0};
-        size = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &after, sizeof(after));
-        if (size != sizeof(after)) {
-            if (kill(pid, 0) != 0 && errno == ESRCH) {
-                continue;
-            }
-            appLogInfo([NSString stringWithFormat:
-                @"unable to confirm ollama instance %d", pid]);
-            free(result);
-            return false;
-        }
-        if (before.pbi_start_tvsec != after.pbi_start_tvsec ||
-            before.pbi_start_tvusec != after.pbi_start_tvusec) {
-            continue;
-        }
-
-        result[resultCount++] = (AppProcessIdentity){
-            .pid = pid,
-            .started_at = (int64_t)after.pbi_start_tvsec * 1000000 +
-                after.pbi_start_tvusec,
-        };
     }
 
     *processes = result;
@@ -699,7 +698,7 @@ char *stageAppForMove(void) {
     return strdup(staged.fileSystemRepresentation);
 }
 
-bool launchInstalledApp(const char *source) {
+bool launchInstalledApp(const char *source, int moveLock) {
     // The new app stops this process on startup. Finish any Downloads
     // permission prompt before giving it control.
     NSFileManager *files = NSFileManager.defaultManager;
@@ -713,7 +712,9 @@ bool launchInstalledApp(const char *source) {
         }
     }
 
-    if (launchApp(SystemWidePath.UTF8String)) {
+    if (flock(moveLock, LOCK_UN) != 0) {
+        appLogInfo([NSString stringWithFormat:@"unable to release app move lock: %s", strerror(errno)]);
+    } else if (launchApp(SystemWidePath.UTF8String)) {
         return true;
     }
     if (trashed && ![files moveItemAtURL:trashed toURL:original error:&error]) {
