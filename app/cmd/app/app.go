@@ -281,10 +281,6 @@ func main() {
 		}
 	}
 
-	if err := setupLoginItem(st, login); err != nil {
-		slog.Warn("unable to set up startup at login", "error", err)
-	}
-
 	// capture SIGINT and SIGTERM signals and gracefully shutdown the app
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
@@ -310,22 +306,6 @@ func main() {
 	slog.Info("shutting down ollama server")
 	cancel()
 	<-done
-}
-
-// Register only on the first run. A missing login item on later launches
-// means the person turned it off, either here or in the operating system.
-func setupLoginItem(st *store.Store, item ui.LoginItem) error {
-	if item == nil {
-		return nil
-	}
-	done, err := st.HasCompletedFirstRun()
-	if err != nil || done {
-		return err
-	}
-	if err := st.SetHasCompletedFirstRun(true); err != nil {
-		return err
-	}
-	return item.SetEnabled(true)
 }
 
 func runInitialWindowsUI(

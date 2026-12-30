@@ -177,8 +177,7 @@ func (s *Server) setPrefs(change json.RawMessage) error {
 	return nil
 }
 
-// LoginItem is kept by the operating system. Only an explicit change should
-// write it, as someone may have turned it off outside of Ollama.
+// LoginItem is kept by the operating system. SetEnabled leaves locked items alone.
 type LoginItem interface {
 	Status() (LoginStatus, error)
 	SetEnabled(bool) error
@@ -188,6 +187,27 @@ type LoginStatus struct {
 	Enabled bool `json:"enabled"`
 	// Locked means the person must allow startup in the system settings.
 	Locked bool `json:"locked,omitempty"`
+}
+
+// A missing login item after setup can mean the person removed it in the OS.
+func (s *Server) setupLoginItem() error {
+	if s.Host.LoginItem == nil {
+		return nil
+	}
+	done, err := s.Store.HasCompletedFirstRun()
+	if err != nil || done {
+		return err
+	}
+	return s.setStartAtLogin(true)
+}
+
+// Retry a failed first run on the next launch unless the person has since
+// chosen a setting or the OS requires their approval.
+func (s *Server) setStartAtLogin(enabled bool) error {
+	if err := s.Host.LoginItem.SetEnabled(enabled); err != nil {
+		return err
+	}
+	return s.Store.SetHasCompletedFirstRun(true)
 }
 
 // Ollama is how Ollama itself runs, as Settings shows it.
@@ -295,7 +315,7 @@ func (s *Server) setOllama(change json.RawMessage) error {
 		s.Host.RestartServer()
 	}
 	if change == nil && err == nil && s.Host.LoginItem != nil {
-		return s.Host.LoginItem.SetEnabled(true)
+		return s.setStartAtLogin(true)
 	}
 	return err
 }

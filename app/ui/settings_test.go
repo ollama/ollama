@@ -22,11 +22,63 @@ type testLoginItem struct {
 
 func (item *testLoginItem) Status() (LoginStatus, error) { return item.status, nil }
 func (item *testLoginItem) SetEnabled(enabled bool) error {
-	if item.err != nil {
+	if item.err != nil || item.status.Locked {
 		return item.err
 	}
 	item.status.Enabled = enabled
 	return nil
+}
+
+func TestLoginItemFirstRun(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		fail   bool
+		optOut bool
+		locked bool
+	}{
+		{name: "success"},
+		{name: "retry", fail: true},
+		{name: "opt out after failure", fail: true, optOut: true},
+		{name: "requires approval", locked: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "app.sqlite")
+			st := &store.Store{DBPath: path}
+			defer st.Close()
+			if err := st.SetHasCompletedFirstRun(false); err != nil {
+				t.Fatal(err)
+			}
+			item := &testLoginItem{status: LoginStatus{Locked: tt.locked}}
+			if tt.fail {
+				item.err = errors.New("registration unavailable")
+			}
+			s := &Server{Store: st, Host: Host{LoginItem: item}}
+			if err := s.setupLoginItem(); !errors.Is(err, item.err) || item.status.Enabled != (!tt.fail && !tt.locked) {
+				t.Fatalf("first launch: status = %+v, err = %v", item.status, err)
+			}
+			item.err = nil
+			if tt.optOut {
+				handle[LoginStatus](t, s, "startup.set", map[string]bool{"enabled": false})
+			}
+
+			// Simulate an absent item on the next launch. Only a failed
+			// registration without a later choice should be retried.
+			item.status = LoginStatus{}
+			next := &Server{Store: &store.Store{DBPath: path}, Host: s.Host}
+			defer next.Store.Close()
+			if err := next.setupLoginItem(); err != nil || item.status.Enabled != (tt.fail && !tt.optOut) {
+				t.Fatalf("second launch: status = %+v, err = %v", item.status, err)
+			}
+		})
+	}
+}
+
+func TestLoginItemUnreadableStore(t *testing.T) {
+	item := &testLoginItem{}
+	s := &Server{Store: &store.Store{DBPath: t.TempDir()}, Host: Host{LoginItem: item}}
+	if err := s.setupLoginItem(); err == nil || item.status.Enabled {
+		t.Fatalf("unreadable database: status = %+v, err = %v", item.status, err)
+	}
 }
 
 func TestStartAtLogin(t *testing.T) {

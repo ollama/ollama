@@ -151,6 +151,9 @@ func New(ctx context.Context, client *api.Client, st *store.Store, host Host) (*
 	if host.Appearance != nil {
 		host.Appearance(s.saved().Appearance)
 	}
+	if err := s.setupLoginItem(); err != nil {
+		slog.Warn("unable to set up startup at login", "error", err)
+	}
 	s.history.chats = s.chats
 	return s, nil
 }
@@ -326,7 +329,7 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		// A reset also writes the login item.
 		s.settingsMu.Lock()
 		defer s.settingsMu.Unlock()
-		if err := s.Host.LoginItem.SetEnabled(*a.Enabled); err != nil {
+		if err := s.setStartAtLogin(*a.Enabled); err != nil {
 			return nil, err
 		}
 		fallthrough

@@ -3,50 +3,8 @@
 package main
 
 import (
-	"path/filepath"
 	"testing"
-
-	"github.com/ollama/ollama/app/store"
-	"github.com/ollama/ollama/app/ui"
 )
-
-type testLoginItem struct{ enabled bool }
-
-func (item *testLoginItem) Status() (ui.LoginStatus, error) {
-	return ui.LoginStatus{Enabled: item.enabled}, nil
-}
-
-func (item *testLoginItem) SetEnabled(enabled bool) error {
-	item.enabled = enabled
-	return nil
-}
-
-func TestLoginItemFirstRun(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "app.sqlite")
-	st := &store.Store{DBPath: path}
-	defer st.Close()
-	if err := st.SetHasCompletedFirstRun(false); err != nil {
-		t.Fatal(err)
-	}
-	item := &testLoginItem{}
-	if err := setupLoginItem(st, item); err != nil || !item.enabled {
-		t.Fatalf("first run: enabled = %v, err = %v", item.enabled, err)
-	}
-
-	// A manual launch or update after opting out must leave it off.
-	item.enabled = false
-	next := &store.Store{DBPath: path}
-	defer next.Close()
-	if err := setupLoginItem(next, item); err != nil || item.enabled {
-		t.Fatalf("next run: enabled = %v, err = %v", item.enabled, err)
-	}
-
-	// An unreadable first-run flag isn't permission to register again.
-	broken := &store.Store{DBPath: t.TempDir()}
-	if err := setupLoginItem(broken, item); err == nil || item.enabled {
-		t.Fatalf("unreadable database: enabled = %v, err = %v", item.enabled, err)
-	}
-}
 
 func TestDispatchURLSchemeRequest(t *testing.T) {
 	tests := []struct {
