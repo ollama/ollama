@@ -218,6 +218,11 @@ func TestComposerKeysTakeWholeCharacters(t *testing.T) {
 		{"❤️", ""},
 		{"e\u0301", "e"}, // Backspace takes an accent or a vowel sign first.
 		{"कि", "क"},
+		{"ทำ", "ท"}, // Unicode has the Thai and Lao vowel "am" as a letter.
+		{"น้ำ", "น้"},
+		{"ກຳ", "ກ"},
+		{"ｶﾞ", "ｶ"},
+		{"ی\u200c", "ی"}, // Persian writers type this joiner.
 	} {
 		m := chatModel{ctx: t.Context()}
 		m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a" + tc.character + "b")})

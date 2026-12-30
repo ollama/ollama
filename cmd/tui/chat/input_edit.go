@@ -230,8 +230,8 @@ func (m *composer) deleteInputBackward() {
 	start, end, ok := m.placeholderRangeForBackspace(cursor)
 	if !ok {
 		start, end = cursor-1, cursor
-		// An accent or a vowel sign goes by itself, the way it was typed.
-		if last := m.input[start]; !unicode.In(last, unicode.Mn, unicode.Mc) || unicode.Is(unicode.Variation_Selector, last) {
+		// A letter, an accent or a vowel sign goes by itself, the way it was typed.
+		if last := m.input[start]; !unicode.In(last, unicode.L, unicode.Mn, unicode.Mc, unicode.Join_Control) || unicode.Is(unicode.Variation_Selector, last) {
 			start, _ = inputCharacter(m.input, start)
 		}
 	}
