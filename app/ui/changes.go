@@ -66,7 +66,9 @@ type editTool struct {
 }
 
 func (e *editTool) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
-	return e.keep(tc, args, func() (agent.ToolResult, error) { return e.Edit.Execute(ctx, tc, args) })
+	return e.keep(tc, args, func() (agent.ToolResult, error) {
+		return e.Edit.Execute(ctx, editContext(tc, e.Edit.ApprovalScopeIn(args, tc.WorkingDir), args), args)
+	})
 }
 
 type writeTool struct {
@@ -75,12 +77,14 @@ type writeTool struct {
 }
 
 func (w *writeTool) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
-	return w.keep(tc, args, func() (agent.ToolResult, error) { return w.Write.Execute(ctx, tc, args) })
+	return w.keep(tc, args, func() (agent.ToolResult, error) {
+		return w.Write.Execute(ctx, editContext(tc, w.Write.ApprovalScopeIn(args, tc.WorkingDir), args), args)
+	})
 }
 
 // ApprovalScopeIn has always allowing an edit allow the chat's edits to
-// every file in its folder, but Git's own files and secrets, which each ask
-// on their own.
+// ordinary files in its folder, while secrets and files that affect how
+// other programs run each ask on their own.
 func (e *editTool) ApprovalScopeIn(args map[string]any, folder string) string {
 	return editScope(e.Edit.ApprovalScopeIn(args, folder), args, folder)
 }
@@ -94,16 +98,30 @@ const editsScope = "edits\x00"
 
 func editScope(scope string, args map[string]any, folder string) string {
 	path, _ := args["path"].(string)
-	path = filepath.Clean(strings.TrimSpace(path))
-	if scope == "" || !filepath.IsLocal(path) || private(path) {
+	path = filepath.Clean(path)
+	if scope == "" || !filepath.IsLocal(path) || private(path) || tools.ProtectedEdit(path) {
+		return scope
+	}
+	base, err := filepath.Abs(folder)
+	if err != nil {
 		return scope
 	}
 	// A link can lead to them by another name.
-	root := leadsTo(folder)
-	if rel, err := filepath.Rel(root, leadsTo(filepath.Join(folder, path))); err != nil || !filepath.IsLocal(rel) || private(rel) {
+	root := leadsTo(base)
+	target := leadsTo(filepath.Join(base, path))
+	if rel, err := filepath.Rel(root, target); err != nil || !filepath.IsLocal(rel) || private(target) || tools.ProtectedEdit(target) {
 		return scope
 	}
-	return editsScope + folder
+	return editsScope + root
+}
+
+// editContext narrows a folder-wide edit grant to the underlying file tool's
+// per-target scope if the target still falls under that grant.
+func editContext(tc agent.ToolContext, scope string, args map[string]any) agent.ToolContext {
+	if strings.HasPrefix(tc.ApprovedScope, editsScope) && editScope(scope, args, tc.WorkingDir) == tc.ApprovedScope {
+		tc.ApprovedScope = scope
+	}
+	return tc
 }
 
 // leadsTo is where a path leads, past any links in it, though what's at its
