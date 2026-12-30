@@ -524,11 +524,11 @@ func deepSeekHarnessBaseURL() string {
 }
 
 func deepSeekHarnessConfigDir() (string, error) {
-	home, err := os.UserHomeDir()
+	home, err := envconfig.HomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".ollama", "launch", "dsh"), nil
+	return filepath.Join(home, "launch", "dsh"), nil
 }
 
 func deepSeekHarnessSettingsPath() (string, error) {

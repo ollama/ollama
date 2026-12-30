@@ -15,6 +15,7 @@ import (
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/internal/fileedit"
 	"github.com/pmezard/go-difflib/difflib"
 	"golang.org/x/text/cases"
@@ -131,8 +132,65 @@ func sensitivePath(path string) bool {
 var worktreeDir = regexp.MustCompile(`/\.(?:claude|ollama)/worktrees/([^/]+/)`)
 
 func protectedEdit(path string) bool {
+	if protectedOllamaHomeEdit(path) {
+		return true
+	}
 	path = worktreeDir.ReplaceAllString(filepath.ToSlash(path), "/$1")
 	return matchesPath(path, protectedEditNames, protectedEditDirs)
+}
+
+// A configured Ollama home has the same settings protection as .ollama.
+// Existing worktree exceptions and protected names still apply separately.
+func protectedOllamaHomeEdit(path string) bool {
+	home := envconfig.Var("OLLAMA_HOME")
+	if home == "" {
+		return false
+	}
+	home, err := filepath.Abs(home)
+	if err != nil {
+		return true
+	}
+	// Resolve an existing ancestor even before Ollama has created its home.
+	// Project edit roots are already canonicalized and relative symlinks rejected.
+	parent := home
+	resolved, err := filepath.EvalSymlinks(parent)
+	for os.IsNotExist(err) && parent != filepath.Dir(parent) {
+		parent = filepath.Dir(parent)
+		resolved, err = filepath.EvalSymlinks(parent)
+	}
+	if err != nil {
+		return true
+	}
+	suffix, err := filepath.Rel(parent, home)
+	if err != nil {
+		return true
+	}
+	home = filepath.Join(resolved, suffix)
+	rel, err := filepath.Rel(home, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		// Case variants or aliases may identify the same directory on a
+		// case-insensitive filesystem. Check existing ancestors by identity.
+		info, statErr := os.Stat(home)
+		if statErr != nil {
+			return false
+		}
+		for parent := path; ; parent = filepath.Dir(parent) {
+			if candidate, err := os.Stat(parent); err == nil && os.SameFile(info, candidate) {
+				rel, err = filepath.Rel(parent, path)
+				if err != nil {
+					return true
+				}
+				break
+			}
+			if filepath.Dir(parent) == parent {
+				return false
+			}
+		}
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	// As with .ollama/worktrees, a checkout's contents are ordinary project
+	// files; the worktree directory and its metadata are not.
+	return !(len(parts) >= 3 && parts[0] == "worktrees")
 }
 
 func matchesPath(path string, names []string, dirs map[string]bool) bool {

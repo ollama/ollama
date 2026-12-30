@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/ollama/ollama/envconfig"
 	"gopkg.in/yaml.v3"
 )
 
@@ -29,11 +30,11 @@ func SkillsDir() (string, error) {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
 		return filepath.Join(xdg, "ollama", "skills"), nil
 	}
-	home, err := os.UserHomeDir()
+	home, err := envconfig.HomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".ollama", "skills"), nil
+	return filepath.Join(home, "skills"), nil
 }
 
 // Skill instructions are model input. Loading a skill grants no permissions.

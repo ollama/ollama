@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ollama/ollama/envconfig"
 )
 
 // A new chat in a Git repository can work in a worktree of its own: a copy of
@@ -26,8 +28,11 @@ const branchPrefix = "ollama/"
 // worktrees is where chats' worktrees are. Each has a file by it, with the
 // same name and .json, that says which chat made it and from which folder.
 func worktrees() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".ollama", "worktrees")
+	home, err := envconfig.HomeDir()
+	if err != nil {
+		home = ".ollama"
+	}
+	return filepath.Join(home, "worktrees")
 }
 
 type origin struct {

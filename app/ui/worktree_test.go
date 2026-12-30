@@ -12,6 +12,14 @@ import (
 	"testing"
 )
 
+func TestWorktreesUsesOllamaHome(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OLLAMA_HOME", dir)
+	if got, want := worktrees(), filepath.Join(dir, "worktrees"); got != want {
+		t.Fatalf("worktrees() = %q, want %q", got, want)
+	}
+}
+
 // TestWorktree checks a new chat can work in a worktree of its folder: what
 // it does stays there, on a branch of its own, and the panel shows it, even
 // once it's committed.

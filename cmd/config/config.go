@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/cmd/internal/fileutil"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/internal/onboarding"
 )
 
@@ -81,19 +82,19 @@ func completeWelcomeInConfig() error {
 }
 
 func configPath() (string, error) {
-	home, err := os.UserHomeDir()
+	dir, err := envconfig.HomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".ollama", "config.json"), nil
+	return filepath.Join(dir, "config.json"), nil
 }
 
 func legacyConfigPath() (string, error) {
-	home, err := os.UserHomeDir()
+	dir, err := envconfig.HomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".ollama", "config", "config.json"), nil
+	return filepath.Join(dir, "config", "config.json"), nil
 }
 
 // migrateConfig moves the config from the legacy path to ~/.ollama/config.json

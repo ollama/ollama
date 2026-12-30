@@ -681,6 +681,50 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 	}
 }
 
+func TestApprovalProtectsConfiguredOllamaHome(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "custom-home")
+	t.Setenv("OLLAMA_HOME", home)
+	tests := map[string]bool{
+		"README.md":                             true,
+		"custom-home-other/config.json":         true,
+		"custom-home":                           false,
+		"custom-home/config.json":               false,
+		"custom-home/server.json":               false,
+		"custom-home/skills/review/SKILL.md":    false,
+		"custom-home/worktrees":                 false,
+		"custom-home/worktrees/fix.json":        false,
+		"custom-home/worktrees/fix/main.go":     true,
+		"custom-home/worktrees/fix/.git/config": false,
+		"custom-home/worktrees/fix/AGENTS.md":   false,
+		".ollama/config.json":                   false,
+		".ollama/worktrees/fix/main.go":         true,
+	}
+	for path, want := range tests {
+		if got := (&Write{}).IsProjectEdit(map[string]any{"path": path}, dir); got != want {
+			t.Errorf("project edit %s = %t, want %t", path, got, want)
+		}
+	}
+	checkout := filepath.Join(home, "worktrees", "fix")
+	if err := os.MkdirAll(checkout, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if (&Write{}).IsProjectEdit(map[string]any{"path": "new.json"}, home) {
+		t.Error("configured home itself was treated as an ordinary project")
+	}
+	if !(&Write{}).IsProjectEdit(map[string]any{"path": "new.go"}, checkout) {
+		t.Error("configured home worktree itself was not treated as an ordinary project")
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err == nil {
+		// The custom home does not exist yet, but its ancestor is an alias.
+		t.Setenv("OLLAMA_HOME", filepath.Join(alias, "future", "home"))
+		if (&Write{}).IsProjectEdit(map[string]any{"path": "future/home/config.json"}, dir) {
+			t.Error("configured home through a symlinked ancestor bypassed approval")
+		}
+	}
+}
+
 func TestHomeFolderIsNotAProject(t *testing.T) {
 	parent := t.TempDir()
 	home := filepath.Join(parent, "me")

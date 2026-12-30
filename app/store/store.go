@@ -171,7 +171,12 @@ var legacyConfigPath = func() string {
 	case "darwin":
 		return filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "Ollama", "config.json")
 	default:
-		return filepath.Join(os.Getenv("HOME"), ".ollama", "config.json")
+		dir, err := envconfig.HomeDir()
+		if err != nil {
+			// Preserve the legacy relative path when no user home is available.
+			dir = ".ollama"
+		}
+		return filepath.Join(dir, "config.json")
 	}
 }()
 

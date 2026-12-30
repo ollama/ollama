@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/ollama/ollama/envconfig"
 )
 
 const CurrentVersion = 1
@@ -19,11 +21,11 @@ type State struct {
 func (s State) path() (string, error) {
 	dir := s.Dir
 	if dir == "" {
-		home, err := os.UserHomeDir()
+		home, err := envconfig.HomeDir()
 		if err != nil {
 			return "", err
 		}
-		dir = filepath.Join(home, ".ollama")
+		dir = home
 	}
 	return filepath.Join(dir, fmt.Sprintf("onboarding-v%d.completed", CurrentVersion)), nil
 }

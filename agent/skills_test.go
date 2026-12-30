@@ -136,6 +136,8 @@ func TestLoadDefaultSkillsContinuesAfterBadRoot(t *testing.T) {
 
 func TestSkillsDirUsesOverrideAndXDG(t *testing.T) {
 	base := t.TempDir()
+	customHome := filepath.Join(base, "ollama-home")
+	t.Setenv("OLLAMA_HOME", customHome)
 
 	override := filepath.Join(base, "skills-override")
 	t.Setenv(SkillsDirEnv, override)
@@ -159,6 +161,10 @@ func TestSkillsDirUsesOverrideAndXDG(t *testing.T) {
 	}
 
 	t.Setenv("XDG_CONFIG_HOME", "")
+	if got, err := SkillsDir(); err != nil || got != filepath.Join(customHome, "skills") {
+		t.Fatalf("SkillsDir with OLLAMA_HOME = %q, want %q, %v", got, filepath.Join(customHome, "skills"), err)
+	}
+	t.Setenv("OLLAMA_HOME", "")
 	home := filepath.Join(base, "home")
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
