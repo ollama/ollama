@@ -88,6 +88,12 @@ func TestFinishInstall(t *testing.T) {
 				}
 				return nil
 			})
+			if errors.Is(err, ErrSetupFailed) != (outcome == "setup error") || errors.Is(err, ErrRelaunchFailed) != (outcome == "relaunch error") {
+				t.Fatalf("unexpected result for %s: %v", outcome, err)
+			}
+			if _, markerErr := os.Stat(UpgradeMarkerFile); (markerErr == nil) != (outcome == "success") {
+				t.Fatalf("unexpected upgrade marker after %s: %v", outcome, markerErr)
+			}
 			if !relaunched || (err == nil) != (outcome == "success") || IsUpdatePending() != (result != nil) {
 				t.Fatalf("relaunched=%v, pending=%v, error=%v", relaunched, IsUpdatePending(), err)
 			}
