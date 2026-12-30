@@ -284,6 +284,9 @@ func (m *composer) deleteInputRange(start, end int) {
 	end = clamp(end, start, len(m.input))
 	m.input = append(slices.Clone(m.input[:start]), m.input[end:]...)
 	m.inputCursor = start
+	if at, after := inputCharacter(m.input, start); at < start {
+		m.inputCursor = after // The text on both sides joined into one character.
+	}
 	m.inputCursorSet = true
 	m.complete = 0
 	m.syncInputPlaceholders()

@@ -240,6 +240,28 @@ func TestComposerKeysTakeWholeCharacters(t *testing.T) {
 	}
 }
 
+// The two halves of a flag become one character when the space between them goes.
+func TestComposerDeleteJoinsCharacters(t *testing.T) {
+	for _, keys := range [][]tea.KeyType{
+		{tea.KeyLeft, tea.KeyBackspace},
+		{tea.KeyLeft, tea.KeyLeft, tea.KeyDelete},
+	} {
+		m := chatModel{ctx: t.Context()}
+		m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a\U0001F1EE \U0001F1F3b")})
+		m.key(tea.KeyMsg{Type: tea.KeyLeft})
+		for _, key := range keys {
+			m.key(tea.KeyMsg{Type: key})
+		}
+		if got := string(m.composer.input); got != "a🇮🇳b" || m.composer.inputCursor != 3 {
+			t.Errorf("%v left %q with the cursor at %d, want it after the flag, at 3", keys, got, m.composer.inputCursor)
+		}
+		m.key(tea.KeyMsg{Type: tea.KeyBackspace})
+		if got := string(m.composer.input); got != "ab" {
+			t.Errorf("%v and then backspace left %q, want %q", keys, got, "ab")
+		}
+	}
+}
+
 func TestComposerTerminalKeys(t *testing.T) {
 	// Exercise the terminal decoder. Bubble Tea v1 has no KeyShiftEnter.
 	const kitty, xterm = "\x1b[13;2u", "\x1b[27;2;13~"
