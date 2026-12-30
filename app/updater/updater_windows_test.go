@@ -133,6 +133,9 @@ func TestCleanupRunningInstaller(t *testing.T) {
 func TestHelperAcknowledgment(t *testing.T) {
 	if reply := os.Getenv("OLLAMA_TEST_HELPER_REPLY"); reply != "" {
 		switch reply {
+		case "waiting":
+			fmt.Fprintln(os.Stdout, "ready")
+			_, _ = os.Stdin.Read(make([]byte, 1))
 		case "hang":
 			// The parent keeps stdin open. Only the handshake timeout can stop us.
 			_, _ = os.Stdin.Read(make([]byte, 1))
@@ -145,12 +148,35 @@ func TestHelperAcknowledgment(t *testing.T) {
 	for _, reply := range []string{"eof", "verification failed", "ready"} {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperAcknowledgment$")
 		cmd.Env = append(os.Environ(), "OLLAMA_TEST_HELPER_REPLY="+reply)
-		if err := startHelper(cmd, time.Minute); (err == nil) != (reply == "ready") {
+		if err := new(Updater).startHelper(cmd, time.Minute, true); (err == nil) != (reply == "ready") {
 			t.Errorf("reply=%s, err=%v", reply, err)
 		}
 	}
-	if err := startHelper(exec.Command(filepath.Join(t.TempDir(), "missing.exe")), time.Minute); err == nil {
+	if err := new(Updater).startHelper(exec.Command(filepath.Join(t.TempDir(), "missing.exe")), time.Minute, false); err == nil {
 		t.Fatal("missing helper permitted shutdown")
+	}
+}
+
+func TestHelperDefersToWindow(t *testing.T) {
+	u := new(Updater)
+	u.WindowOpening()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperAcknowledgment$")
+	cmd.Env = append(os.Environ(), "OLLAMA_TEST_HELPER_REPLY=waiting")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	if err := u.startHelper(cmd, time.Minute, false); !errors.Is(err, errWindowOpened) {
+		t.Fatalf("startup handed off despite window opening: %v", err)
+	}
+	if cmd.ProcessState == nil || cmd.ProcessState.Success() {
+		t.Fatal("deferred helper was not stopped and reaped")
+	}
+	manual := exec.Command(os.Args[0], "-test.run=^TestHelperAcknowledgment$")
+	manual.Env = append(os.Environ(), "OLLAMA_TEST_HELPER_REPLY=ready")
+	if err := u.startHelper(manual, time.Minute, true); err != nil {
+		t.Fatalf("manual handoff failed: %v", err)
 	}
 }
 
@@ -162,7 +188,7 @@ func TestHelperTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stdin.Close()
-	if err := startHelper(cmd, 100*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+	if err := new(Updater).startHelper(cmd, 100*time.Millisecond, false); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected helper timeout, got %v", err)
 	}
 	if cmd.ProcessState == nil || cmd.ProcessState.Success() {

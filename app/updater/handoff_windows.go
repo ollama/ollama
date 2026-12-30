@@ -38,10 +38,10 @@ func (u *Updater) startInstall(interactive bool) error {
 	cmd := exec.Command(helper, HelperFlag, strconv.FormatBool(interactive))
 	cmd.Dir = UpdateStageDir
 	// Large installers can take several minutes to hash and verify on a slow disk.
-	return startHelper(cmd, 5*time.Minute)
+	return u.startHelper(cmd, 5*time.Minute, interactive)
 }
 
-func startHelper(cmd *exec.Cmd, timeout time.Duration) error {
+func (u *Updater) startHelper(cmd *exec.Cmd, timeout time.Duration, interactive bool) error {
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -55,6 +55,13 @@ func startHelper(cmd *exec.Cmd, timeout time.Duration) error {
 	timer := time.AfterFunc(timeout, func() { _ = cmd.Process.Kill() })
 	line, err := bufio.NewReader(pipe).ReadString('\n')
 	if err == nil && strings.TrimSpace(line) == "ready" && timer.Stop() {
+		if !interactive && !u.beginStartupRestart() {
+			// The helper is waiting for us to exit. Stop it before offering
+			// the staged update so a later Quit cannot trigger Setup.
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return errWindowOpened
+		}
 		_ = cmd.Process.Release()
 		return nil
 	}
