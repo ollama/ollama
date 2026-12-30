@@ -88,6 +88,22 @@ func nemotronReferenceCases() []nemotronReferenceCase {
 			expected: "<|im_start|>system\nA  B  C </think><|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
 		},
 		{
+			name: "path containing think substring preserved",
+			messages: []api.Message{
+				{Role: "user", Content: "Fix the bug in src/thinking/plan.py, please."},
+			},
+			think:    thinkFalse(),
+			expected: "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nFix the bug in src/thinking/plan.py, please.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+		},
+		{
+			name: "path containing no_think substring preserved",
+			messages: []api.Message{
+				{Role: "user", Content: "Open /no_thinking/notes.txt please"},
+			},
+			think:    thinkTrue(),
+			expected: "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nOpen /no_thinking/notes.txt please<|im_end|>\n<|im_start|>assistant\n<think>\n",
+		},
+		{
 			name: "assistant plain content adds empty think block",
 			messages: []api.Message{
 				{Role: "user", Content: "Hi"},
