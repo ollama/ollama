@@ -66,7 +66,7 @@ func NewLayer(r io.Reader, mediatype string) (Layer, error) {
 	}
 
 	status := "using existing layer"
-	if _, err := os.Stat(blob); err != nil {
+	if info, err := os.Stat(blob); err != nil || (info.Size() == 0 && n > 0) {
 		status = "creating new layer"
 		if err := os.Rename(temp.Name(), blob); err != nil {
 			return Layer{}, err
