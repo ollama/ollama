@@ -57,9 +57,25 @@ func TestBundleVersion(t *testing.T) {
 	}
 }
 
+func TestFailedRelaunchAllowsWindow(t *testing.T) {
+	u := testUpdater(t)
+	if !u.beginStartupRestart() {
+		t.Fatal("could not begin restart")
+	}
+	u.markUpgraded()
+	u.RelaunchFailed()
+	if !u.WindowOpening() || u.AfterUpgrade() {
+		t.Fatal("failed relaunch left this copy blocked or the next launch hidden")
+	}
+}
+
 func TestInstallBundle(t *testing.T) {
 	const binary = "Contents/MacOS/Ollama"
-	for _, test := range []string{"success", "symlink", "newer installed", "same version", "corrupt archive", "invalid signature", "failed exchange", "read-only contents", "protected parent", "disabled during verification"} {
+	for _, test := range []string{
+		"success", "symlink", "newer installed", "same version", "corrupt archive",
+		"invalid signature", "failed exchange", "read-only contents", "protected parent",
+		"disabled during verification", "window during verification",
+	} {
 		t.Run(test, func(t *testing.T) {
 			dir := t.TempDir()
 			installed := filepath.Join(dir, "Ollama 2.app")
@@ -130,6 +146,10 @@ func TestInstallBundle(t *testing.T) {
 					return errors.New("signature rejected")
 				case "disabled during verification":
 					u.store = testStore{enabled: false}
+				case "window during verification":
+					if !u.WindowOpening() {
+						t.Fatal("the window should open during verification")
+					}
 				case "read-only contents":
 					if os.Geteuid() == 0 {
 						t.Skip("root can write read-only directories")
@@ -164,6 +184,12 @@ func TestInstallBundle(t *testing.T) {
 			discard := invalid || errors.Is(err, ErrUpdateObsolete)
 			if test == "disabled during verification" && !errors.Is(err, errAutomaticUpdatesDisabled) {
 				t.Fatalf("did not recheck preference before swapping: %v", err)
+			}
+			if test == "window during verification" && !errors.Is(err, errWindowOpened) {
+				t.Fatalf("did not defer to the open window: %v", err)
+			}
+			if u.WindowOpening() == success {
+				t.Fatalf("the window should be blocked only after a successful swap, got %v", err)
 			}
 			if test == "symlink" {
 				if target, err := os.Readlink(entry); err != nil || target != installed {

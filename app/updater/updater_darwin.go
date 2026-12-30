@@ -52,6 +52,12 @@ func defaultPaths() paths {
 
 func (u *Updater) BundlePath() string { return u.bundlePath }
 
+// RelaunchFailed keeps this copy usable and the next explicit launch visible.
+func (u *Updater) RelaunchFailed() {
+	u.AfterUpgrade()
+	u.startup.CompareAndSwap(startupRestarting, startupHidden)
+}
+
 func findBundle() string {
 	if bundle := alreadyMoved(SystemWidePath); bundle != "" {
 		return bundle
@@ -155,7 +161,14 @@ func (u *Updater) installBundle(archive, installed string, interactive bool, ver
 			if err := unix.Access(filepath.Join(installed, "Contents"), unix.W_OK); errors.Is(err, os.ErrPermission) {
 				return err
 			}
-			return swapBundle(candidate, installed, original)
+			if !interactive && !u.beginStartupRestart() {
+				return errWindowOpened
+			}
+			err := swapBundle(candidate, installed, original)
+			if err != nil && !interactive {
+				u.startup.Store(startupHidden)
+			}
+			return err
 		})
 	}
 	if mayAuthorizeReplacement(installed, interactive, err) {

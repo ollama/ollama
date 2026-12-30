@@ -69,12 +69,12 @@ func darwinShowPendingUpdate() {
 //export darwinStartHiddenTasks
 func darwinStartHiddenTasks() {
 	go func() {
-		if startHiddenTasks() {
-			if err := restartAfterUpdate(); err != nil {
-				slog.Error("relaunch after background update", "error", err)
-				return
-			}
-			os.Exit(0)
+		if !startHiddenTasks() {
+			return
+		}
+		// The new copy signals us to quit through the normal chat shutdown path.
+		if err := restartAfterUpdate(); err != nil {
+			slog.Error("relaunch after background update", "error", err)
 		}
 	}()
 }
@@ -638,8 +638,7 @@ func restartAfterUpdate() error {
 	appName := C.CString(appUpdater.BundlePath())
 	defer C.free(unsafe.Pointer(appName))
 	if !bool(C.launchApp(appName)) {
-		// The next explicit launch must not consume a stale hidden-start marker.
-		appUpdater.AfterUpgrade()
+		appUpdater.RelaunchFailed()
 		return errors.New("could not launch the updated app")
 	}
 	return nil
