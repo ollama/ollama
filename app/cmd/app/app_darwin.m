@@ -172,7 +172,7 @@ static NSImage *ollamaApplicationIcon(void) {
                 keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:[NSString stringWithFormat:@"Quit %@", appName]
-                       action:@selector(hide)
+                       action:@selector(terminate:)
                 keyEquivalent:@"q"];
 
     NSMenuItem *fileMenuItem = [[NSMenuItem alloc] init];
@@ -296,21 +296,6 @@ static NSImage *ollamaApplicationIcon(void) {
     });
 }
 
-- (void)applicationDidBecomeActive:(NSNotification *)notification {
-    NSRunningApplication *currentApp = [NSRunningApplication currentApplication];
-    if (currentApp.activationPolicy == NSApplicationActivationPolicyAccessory) {
-        for (NSWindow *window in [NSApp windows]) {
-            if ([window isVisible]) {
-                // Switch to regular activation policy since we have a visible window
-                [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-                return;
-            }
-        }
-        [NSApp hide:nil];
-        return;
-    }
-}
-
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)hasVisibleWindows {
     ShowUI();
     return YES;
@@ -400,17 +385,17 @@ static NSImage *ollamaApplicationIcon(void) {
         });
         return NSTerminateLater;
     }
-    // Otherwise just hide the app (for Cmd+Q, close button, etc.)
-    [NSApp hide:nil];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    // Cmd+Q can arrive from the app switcher even after Cmd+W closed the
+    // window. Leave the server running until Quit from the status item.
+    quitToMenuBar();
+    // Dismiss standalone panels like About Ollama as well.
+    for (NSWindow *window in sender.windows) {
+        if ([window isKindOfClass:[NSPanel class]] && !window.isSheet && window != sender.modalWindow) {
+            [window orderOut:nil];
+        }
+    }
     return NSTerminateCancel;
 }
-
-- (IBAction)terminate:(id)sender {
-    [NSApp hide:nil];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-}
-
 
 - (void)refreshStatusItem {
     [self.updateAvailableMenuItem setHidden:!self.updateAvailable];
@@ -443,11 +428,6 @@ static NSImage *ollamaApplicationIcon(void) {
                         change:(NSDictionary<NSKeyValueChangeKey, id> *)change
                        context:(void *)context {
     [self refreshStatusItem];
-}
-
-- (void)hide {
-    [NSApp hide:nil];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 }
 
 - (void)quit {
