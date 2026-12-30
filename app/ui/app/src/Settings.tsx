@@ -4,6 +4,7 @@ import {
   refreshAccount,
   setOllama,
   setPrefs,
+  showRecommendations,
   showThinking,
   signOut,
   signedOut,
@@ -65,6 +66,7 @@ export function Settings() {
     try {
       await setOllama("reset");
       showThinking(false);
+      showRecommendations(true);
       const first = {
         agent: false,
         webSearch: false,
@@ -151,6 +153,7 @@ export function Settings() {
               }
             />
             <ThinkingRow />
+            <RecommendationsRow />
             {app && (
               <Row
                 icon="circle.lefthalf"
@@ -492,6 +495,25 @@ function ThinkingRow() {
       detail="See how a model thinks before it answers."
       control={
         <Switch label="Show thinking" checked={on} onChange={showThinking} />
+      }
+    />
+  );
+}
+
+// RecommendationsRow shows or hides local models to download in the model menu.
+function RecommendationsRow() {
+  const on = useStore((s) => s.recommendations);
+  return (
+    <Row
+      icon="sparkle"
+      label="Local model suggestions"
+      detail="Show local models to download in the model menu."
+      control={
+        <Switch
+          label="Local model suggestions"
+          checked={on}
+          onChange={showRecommendations}
+        />
       }
     />
   );

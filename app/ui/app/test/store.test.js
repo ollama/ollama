@@ -648,3 +648,69 @@ test("opening a chat asks for nothing to be done in it", async () => {
   await page.openChat("b");
   assert.deepEqual(asked, ["chat.open"]);
 });
+
+test("local model suggestions are on by default and remember switching off", (t) => {
+  const writes = [];
+  const setItem = localStorage.setItem;
+  t.after(() => {
+    localStorage.setItem = setItem;
+    page.showRecommendations(true);
+  });
+  localStorage.setItem = (key, value) => writes.push([key, value]);
+  assert.equal(page.get().recommendations, true);
+  page.showRecommendations(false);
+  assert.equal(page.get().recommendations, false);
+  assert.deepEqual(writes.at(-1), ["recommendations", "hidden"]);
+  page.showRecommendations(true);
+  assert.equal(page.get().recommendations, true);
+  assert.deepEqual(writes.at(-1), ["recommendations", "shown"]);
+});
+
+test("hiding local suggestions keeps selected, downloads, installed and cloud models", () => {
+  const models = [
+    { name: "installed", label: "installed", cloud: false, installed: true },
+    {
+      name: "suggested",
+      label: "suggested",
+      cloud: false,
+      installed: false,
+      recommended: true,
+    },
+    { name: "selected", label: "selected", cloud: false, installed: false },
+    { name: "pulling", label: "pulling", cloud: false, installed: false },
+    { name: "cloud", label: "cloud", cloud: true, installed: false },
+    { name: "done", label: "done", cloud: false, installed: false },
+  ];
+  const state = {
+    recommendations: false,
+    pulls: {
+      pulling: { model: "pulling", completed: 1, total: 2 },
+      done: { model: "done", done: true },
+    },
+    selected: "selected:local",
+  };
+  const names = (list) => list.map((m) => m.name);
+  assert.deepEqual(names(page.menuModels(models, state)), [
+    "installed",
+    "selected",
+    "pulling",
+    "cloud",
+  ]);
+  // A search still finds local models to download, but spaces aren't one.
+  assert.deepEqual(
+    names(page.menuModels(models, { ...state, query: " sug " })),
+    names(models),
+  );
+  assert.deepEqual(names(page.menuModels(models, { ...state, query: "  " })), [
+    "installed",
+    "selected",
+    "pulling",
+    "cloud",
+  ]);
+  // Turning suggestions back on restores them in their original order.
+  assert.deepEqual(
+    names(page.menuModels(models, { ...state, recommendations: true })),
+    names(models),
+  );
+  assert.equal(models.length, 6);
+});
