@@ -20,6 +20,9 @@ endif()
 if(APPLE)
     set(CMAKE_INSTALL_RPATH "@loader_path")
     set(CMAKE_BUILD_RPATH "@loader_path")
+    # Drop local symbols and unused code before signing. Keep the exports
+    # needed by the dynamically loaded Intel CPU backends.
+    add_link_options("$<$<CONFIG:Release>:LINKER:-x,-dead_strip>")
 elseif(NOT WIN32)
     set(CMAKE_INSTALL_RPATH "$ORIGIN")
     set(CMAKE_BUILD_RPATH "$ORIGIN")
@@ -83,9 +86,6 @@ if(GGML_CUDA)
             "native" "CUDA architectures")
         ollama_set_cache_default(CMAKE_CUDA_FLAGS STRING
             "-t 4" "CUDA compiler flags")
-    elseif(OLLAMA_RUNNER_DIR STREQUAL "cuda_jetpack5")
-        ollama_set_cache_default(CMAKE_CUDA_ARCHITECTURES STRING
-            "native" "CUDA architectures")
     elseif(OLLAMA_RUNNER_DIR STREQUAL "cuda_jetpack6")
         ollama_set_cache_default(CMAKE_CUDA_ARCHITECTURES STRING
             "native" "CUDA architectures")
@@ -265,6 +265,11 @@ endif()
 file(WRITE "${CMAKE_BINARY_DIR}/ollama-vendor-licenses/LLAMA_CPP_VENDORS_LICENSE" "${_reg_text}")
 unset(_reg_text)
 unset(_llama_cpp_root)
+
+# macOS 14 only returns a default Metal device when CoreGraphics is linked.
+if(APPLE AND TARGET ggml-metal)
+    target_link_libraries(ggml-metal PRIVATE "-framework CoreGraphics")
+endif()
 
 # Link the Ollama-compat source files into the fetched llama target.
 # Kept separate from the hook patch so our .cpp/.h stay
@@ -530,6 +535,16 @@ if(OLLAMA_RUNNER_DIR)
 
         # Find the actual ggml-cuda target to get its runtime dependencies
         if(TARGET ggml-cuda)
+            # cudart64_12.dll omits the minor version, and ggml's ARCHS list
+            # doesn't distinguish machine code from PTX-only targets.
+            get_target_property(_cuda_archs ggml-cuda CUDA_ARCHITECTURES)
+            list(JOIN _cuda_archs "\",\"" _cuda_archs)
+            file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cuda.json"
+                "{\"major\":${CUDAToolkit_VERSION_MAJOR},\"minor\":${CUDAToolkit_VERSION_MINOR},"
+                "\"architectures\":[\"${_cuda_archs}\"]}\n")
+            install(FILES "${CMAKE_CURRENT_BINARY_DIR}/cuda.json"
+                DESTINATION "${_base_dest}/${OLLAMA_RUNNER_DIR}" COMPONENT llama-server)
+
             install(TARGETS ggml-cuda
                 RUNTIME_DEPENDENCIES
                     DIRECTORIES ${_cuda_redist_dir} ${CUDAToolkit_BIN_DIR} ${CUDAToolkit_LIBRARY_DIR}
@@ -595,20 +610,16 @@ if(OLLAMA_RUNNER_DIR)
         endif()
     endif()
 else()
-    # CPU/base build — install llama-server, llama-quantize + all shared libs + CPU backend modules
+    # CPU/base build — install llama-server + all shared libs + CPU backend modules
     # RUNTIME covers executables and Windows DLLs; LIBRARY covers .so on Linux
-    install(TARGETS llama-server llama-quantize
+    install(TARGETS llama-server
         RUNTIME DESTINATION ${_base_dest} COMPONENT llama-server OPTIONAL)
     set(_llama_server_base_libs ggml-base ggml llama mtmd)
     if(TARGET llama-common)
         list(APPEND _llama_server_base_libs llama-common)
     endif()
-    if(BUILD_SHARED_LIBS)
-        foreach(_impl_lib IN ITEMS llama-server-impl llama-quantize-impl)
-            if(TARGET ${_impl_lib})
-                list(APPEND _llama_server_base_libs ${_impl_lib})
-            endif()
-        endforeach()
+    if(BUILD_SHARED_LIBS AND TARGET llama-server-impl)
+        list(APPEND _llama_server_base_libs llama-server-impl)
     endif()
 
     install(TARGETS ${_llama_server_base_libs}

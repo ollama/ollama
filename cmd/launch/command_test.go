@@ -2,6 +2,7 @@ package launch
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -238,25 +239,6 @@ func TestLaunchCmdTUICallback(t *testing.T) {
 	})
 }
 
-func TestLaunchCmdClaudeDesktopRequiresRestore(t *testing.T) {
-	for _, name := range []string{"claude-desktop", "claude-app"} {
-		heartbeatCalled := false
-		cmd := LaunchCmd(func(cmd *cobra.Command, args []string) error {
-			heartbeatCalled = true
-			return nil
-		}, func(cmd *cobra.Command) {})
-		cmd.SetArgs([]string{name})
-
-		err := cmd.Execute()
-		if err == nil || !strings.Contains(err.Error(), "can only be restored from the command line") {
-			t.Fatalf("expected %s launch to require --restore, got %v", name, err)
-		}
-		if heartbeatCalled {
-			t.Fatalf("expected %s to fail before checking the Ollama server heartbeat", name)
-		}
-	}
-}
-
 func TestLaunchCmdClaudeDesktopRestoreRemainsAvailable(t *testing.T) {
 	runner := &commandRestorableRunner{}
 	restore := OverrideIntegration("claude-desktop", runner)
@@ -297,7 +279,7 @@ func TestLaunchCmdChatGPT(t *testing.T) {
 		{name: "unavailable configure only", args: []string{"codex-app", "--model", "qwen3:8b", "--config"}},
 		{name: "healthy launch", args: []string{"chatgpt", "--model", "qwen3:8b"}, routerReady: true, wantOpen: 1},
 		{name: "healthy configure only", args: []string{"chatgpt", "--model", "qwen3:8b", "--config"}, routerReady: true},
-		{name: "restore without server", args: []string{"chatgpt", "--restore"}, wantOpen: 1},
+		{name: "restore without server", args: []string{"chatgpt", "--restore"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -364,7 +346,7 @@ func TestLaunchCmdChatGPT(t *testing.T) {
 				func() error { quitCalls++; return nil },
 				func() error { openCalls++; return nil },
 			)
-			codexAppCanOpenID = func() bool { return true }
+			codexAppCanOpenID = func(context.Context) bool { return true }
 
 			client, err := api.ClientFromEnvironment()
 			if err != nil {

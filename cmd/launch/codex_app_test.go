@@ -1,6 +1,7 @@
 package launch
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,8 +52,8 @@ func withCodexAppProcessHooks(t *testing.T, isRunning func() bool, quit func() e
 	oldStartID := codexAppStartID
 	oldCanOpenID := codexAppCanOpenID
 	oldExitTimeout := codexAppExitTimeout
-	codexAppIsRunning = isRunning
-	codexAppQuitApp = quit
+	codexAppIsRunning = func(context.Context) bool { return isRunning() }
+	codexAppQuitApp = func(context.Context) error { return quit() }
 	codexAppOpenApp = func([]string) error { return open() }
 	t.Cleanup(func() {
 		codexAppIsRunning = oldIsRunning
@@ -75,9 +76,7 @@ func stubCodexAppProcessCommands(t *testing.T, commands map[string]string) {
 
 	binDir := t.TempDir()
 	for name, script := range commands {
-		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		linkScript(t, filepath.Join(binDir, name), "#!/bin/sh\n"+script)
 	}
 	// Never fall back to the real osascript or another system command.
 	t.Setenv("PATH", binDir)
@@ -328,54 +327,32 @@ func TestCodexAppRouterHealth(t *testing.T) {
 	})
 }
 
-func TestCodexAppDesktopChecksRouterBeforeChangingProfile(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withCodexAppPlatform(t, "darwin")
-	healthErr := errors.New("router unavailable")
-	withCodexAppRouterHealth(t, func() error { return healthErr })
-
-	configPath := filepath.Join(tmpDir, ".codex", "config.toml")
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
-		t.Fatal(err)
+func codexAppRestorePending() bool {
+	if _, err := os.Lstat(codexAppRestoreStatePath()); !os.IsNotExist(err) {
+		return true
 	}
-	original := "model = \"gpt-5.5\"\nmodel_provider = \"openai\"\n"
-	if err := os.WriteFile(configPath, []byte(original), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	openCalls := 0
-	quitCalls := 0
-	oldCanOpenID := codexAppCanOpenID
-	codexAppCanOpenID = func() bool { return true }
-	t.Cleanup(func() { codexAppCanOpenID = oldCanOpenID })
-	withCodexAppProcessHooks(t,
-		func() bool { return true },
-		func() error { quitCalls++; return nil },
-		func() error { openCalls++; return nil },
-	)
-
-	err := (&CodexApp{}).UseOllamaFromDesktop("qwen3:8b", testLaunchModels("qwen3:8b"), false)
-	if !errors.Is(err, healthErr) {
-		t.Fatalf("UseOllamaFromDesktop error = %v", err)
-	}
-	if quitCalls != 0 || openCalls != 0 {
-		t.Fatalf("process calls = quit %d, open %d; want none", quitCalls, openCalls)
-	}
-	data, err := os.ReadFile(configPath)
+	configPath, err := codexConfigPath()
 	if err != nil {
-		t.Fatal(err)
+		return false
 	}
-	if string(data) != original {
-		t.Fatalf("config changed before router health check: %q", data)
+	if data, err := os.ReadFile(configPath); err == nil && codexAppRootReferencesCatalog(string(data)) {
+		return false
 	}
+	for _, path := range []string{
+		codexAppModelCatalogPathForConfig(configPath),
+		codexAppRoutingCatalogPathForConfig(configPath),
+	} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			return true
+		}
+	}
+	return false
 }
 
-func TestCodexAppDesktopRequiresRestartConfirmationBeforeChangingProfile(t *testing.T) {
+func TestCodexAppRestoreRequiresRestartConfirmationBeforeChangingProfile(t *testing.T) {
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
 	withCodexAppPlatform(t, "darwin")
-	withCodexAppRouterHealth(t, func() error { return nil })
 
 	configPath := filepath.Join(tmpDir, ".codex", "config.toml")
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
@@ -389,7 +366,7 @@ func TestCodexAppDesktopRequiresRestartConfirmationBeforeChangingProfile(t *test
 	openCalls := 0
 	quitCalls := 0
 	oldCanOpenID := codexAppCanOpenID
-	codexAppCanOpenID = func() bool { return true }
+	codexAppCanOpenID = func(context.Context) bool { return true }
 	t.Cleanup(func() { codexAppCanOpenID = oldCanOpenID })
 	withCodexAppProcessHooks(t,
 		func() bool { return true },
@@ -397,9 +374,9 @@ func TestCodexAppDesktopRequiresRestartConfirmationBeforeChangingProfile(t *test
 		func() error { openCalls++; return nil },
 	)
 
-	err := (&CodexApp{}).UseOllamaFromDesktop("qwen3:8b", testLaunchModels("qwen3:8b"), false)
+	err := (&CodexApp{}).restore(false, nil, codexAppCLIExitTimeout())
 	if !errors.Is(err, ErrCodexAppRestartConfirmationRequired) {
-		t.Fatalf("UseOllamaFromDesktop error = %v, want restart confirmation", err)
+		t.Fatalf("restore error = %v, want restart confirmation", err)
 	}
 	if quitCalls != 0 || openCalls != 0 {
 		t.Fatalf("process calls = quit %d, open %d; want none", quitCalls, openCalls)
@@ -413,11 +390,10 @@ func TestCodexAppDesktopRequiresRestartConfirmationBeforeChangingProfile(t *test
 	}
 }
 
-func TestCodexAppDesktopRequiresConsentBeforeStoppingLegacyProfile(t *testing.T) {
+func TestCodexAppRestoreRequiresConsentBeforeStoppingLegacyProfile(t *testing.T) {
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
 	withCodexAppPlatform(t, "darwin")
-	withCodexAppRouterHealth(t, func() error { return nil })
 
 	configPath := filepath.Join(tmpDir, ".codex", "config.toml")
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
@@ -431,10 +407,10 @@ func TestCodexAppDesktopRequiresConsentBeforeStoppingLegacyProfile(t *testing.T)
 	oldCanOpenID := codexAppCanOpenID
 	oldProfileRunning := codexAppProfileIsRunning
 	oldStopProfile := codexAppStopProfile
-	codexAppCanOpenID = func() bool { return true }
-	codexAppProfileIsRunning = func() bool { return true }
+	codexAppCanOpenID = func(context.Context) bool { return true }
+	codexAppProfileIsRunning = func(context.Context) (bool, error) { return true, nil }
 	stopCalls := 0
-	codexAppStopProfile = func() error { stopCalls++; return nil }
+	codexAppStopProfile = func(context.Context) error { stopCalls++; return nil }
 	t.Cleanup(func() {
 		codexAppCanOpenID = oldCanOpenID
 		codexAppProfileIsRunning = oldProfileRunning
@@ -446,9 +422,9 @@ func TestCodexAppDesktopRequiresConsentBeforeStoppingLegacyProfile(t *testing.T)
 		func() error { return nil },
 	)
 
-	err := (&CodexApp{}).UseOllamaFromDesktop("qwen3:8b", testLaunchModels("qwen3:8b"), false)
+	err := (&CodexApp{}).restore(false, nil, codexAppCLIExitTimeout())
 	if !errors.Is(err, ErrCodexAppRestartConfirmationRequired) {
-		t.Fatalf("UseOllamaFromDesktop error = %v, want restart confirmation", err)
+		t.Fatalf("restore error = %v, want restart confirmation", err)
 	}
 	if stopCalls != 0 {
 		t.Fatalf("legacy profile stops before confirmation = %d, want none", stopCalls)
@@ -462,11 +438,10 @@ func TestCodexAppDesktopRequiresConsentBeforeStoppingLegacyProfile(t *testing.T)
 	}
 }
 
-func TestCodexAppDesktopRechecksRestartConfirmationBeforeProfileWrite(t *testing.T) {
+func TestCodexAppRestoreRechecksRestartConfirmationBeforeProfileWrite(t *testing.T) {
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
 	withCodexAppPlatform(t, "darwin")
-	withCodexAppRouterHealth(t, func() error { return nil })
 
 	configPath := filepath.Join(tmpDir, ".codex", "config.toml")
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
@@ -481,7 +456,7 @@ func TestCodexAppDesktopRechecksRestartConfirmationBeforeProfileWrite(t *testing
 	openCalls := 0
 	quitCalls := 0
 	oldCanOpenID := codexAppCanOpenID
-	codexAppCanOpenID = func() bool { return true }
+	codexAppCanOpenID = func(context.Context) bool { return true }
 	t.Cleanup(func() { codexAppCanOpenID = oldCanOpenID })
 	withCodexAppProcessHooks(t,
 		func() bool {
@@ -492,9 +467,9 @@ func TestCodexAppDesktopRechecksRestartConfirmationBeforeProfileWrite(t *testing
 		func() error { openCalls++; return nil },
 	)
 
-	err := (&CodexApp{}).UseOllamaFromDesktop("qwen3:8b", testLaunchModels("qwen3:8b"), false)
+	err := (&CodexApp{}).restore(false, nil, codexAppCLIExitTimeout())
 	if !errors.Is(err, ErrCodexAppRestartConfirmationRequired) {
-		t.Fatalf("UseOllamaFromDesktop error = %v, want late restart confirmation", err)
+		t.Fatalf("restore error = %v, want late restart confirmation", err)
 	}
 	if quitCalls != 0 || openCalls != 0 {
 		t.Fatalf("process calls = quit %d, open %d; want none", quitCalls, openCalls)
@@ -508,11 +483,10 @@ func TestCodexAppDesktopRechecksRestartConfirmationBeforeProfileWrite(t *testing
 	}
 }
 
-func TestCodexAppDesktopUsesAndRestoresRegularProfile(t *testing.T) {
+func TestCodexAppCLIUsesAndRestoresRegularProfile(t *testing.T) {
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
 	withCodexAppPlatform(t, "darwin")
-	withCodexAppRouterHealth(t, func() error { return nil })
 	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
 
 	configPath := filepath.Join(tmpDir, ".codex", "config.toml")
@@ -531,7 +505,7 @@ func TestCodexAppDesktopUsesAndRestoresRegularProfile(t *testing.T) {
 
 	openCalls := 0
 	oldCanOpenID := codexAppCanOpenID
-	codexAppCanOpenID = func() bool { return true }
+	codexAppCanOpenID = func(context.Context) bool { return true }
 	t.Cleanup(func() { codexAppCanOpenID = oldCanOpenID })
 	withCodexAppProcessHooks(t,
 		func() bool { return false },
@@ -540,7 +514,10 @@ func TestCodexAppDesktopUsesAndRestoresRegularProfile(t *testing.T) {
 	)
 
 	app := &CodexApp{}
-	if err := app.UseOllamaFromDesktop("qwen3:8b", testLaunchModels("qwen3:8b", "glm-5.3-flash:cloud"), false); err != nil {
+	if err := app.ConfigureWithModels("qwen3:8b", testLaunchModels("qwen3:8b", "glm-5.3-flash:cloud")); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Run("qwen3:8b", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !app.OllamaConfigured() || app.CurrentModel() != "qwen3:8b" {
@@ -553,7 +530,7 @@ func TestCodexAppDesktopUsesAndRestoresRegularProfile(t *testing.T) {
 		t.Fatalf("open calls = %d, want 1", openCalls)
 	}
 
-	if err := app.RestoreFromDesktop(false); err != nil {
+	if err := app.Restore(); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(configPath)
@@ -575,7 +552,7 @@ func codexAppRestoreFixture(t *testing.T) (*CodexApp, string) {
 	withCodexAppPlatform(t, "darwin")
 	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
 	old := codexAppProfileIsRunning
-	codexAppProfileIsRunning = func() bool { return false }
+	codexAppProfileIsRunning = func(context.Context) (bool, error) { return false, nil }
 	t.Cleanup(func() { codexAppProfileIsRunning = old })
 	withCodexAppProcessHooks(t,
 		func() bool { return false },
@@ -585,7 +562,7 @@ func codexAppRestoreFixture(t *testing.T) (*CodexApp, string) {
 	return &CodexApp{}, filepath.Join(home, ".codex", "config.toml")
 }
 
-func TestCodexAppDesktopCleanupFailureCanRetry(t *testing.T) {
+func TestCodexAppRestoreCleanupFailureCanRetry(t *testing.T) {
 	app, configPath := codexAppRestoreFixture(t)
 	must := func(err error) {
 		t.Helper()
@@ -611,16 +588,16 @@ func TestCodexAppDesktopCleanupFailureCanRetry(t *testing.T) {
 	blocker := filepath.Join(catalog, "fixture-obstruction")
 	must(os.WriteFile(blocker, []byte("fixture"), 0o600))
 
-	if err := app.RestoreFromDesktop(false); err == nil {
+	if err := app.Restore(); err == nil {
 		t.Fatal("expected cleanup failure")
 	}
-	if app.OllamaConfigured() || !app.RestorePending() || read(codexAppRestoreStatePath()) != restoreState {
+	if app.OllamaConfigured() || !codexAppRestorePending() || read(codexAppRestoreStatePath()) != restoreState {
 		t.Fatal("partial disconnect lost or replaced its recovery state")
 	}
 	must(os.WriteFile(configPath, []byte(strings.ReplaceAll(read(configPath), "native-fixture", "native-after-failure")), 0o600))
 	must(os.Remove(blocker))
-	must(app.RestoreFromDesktop(false))
-	if app.RestorePending() {
+	must(app.Restore())
+	if codexAppRestorePending() {
 		t.Fatal("cleanup remained pending after retry")
 	}
 	want, err := codexParseConfigText(strings.NewReplacer("fixture-before", "fixture-after", "native-fixture", "native-after-failure").Replace(original))
@@ -632,7 +609,7 @@ func TestCodexAppDesktopCleanupFailureCanRetry(t *testing.T) {
 	}
 }
 
-func TestCodexAppDesktopCleanupWithoutRestoreStateCanRetry(t *testing.T) {
+func TestCodexAppRestoreCleanupWithoutRestoreStateCanRetry(t *testing.T) {
 	for _, missingConfig := range []bool{false, true} {
 		t.Run(fmt.Sprintf("missing_config=%v", missingConfig), func(t *testing.T) {
 			app, configPath := codexAppRestoreFixture(t)
@@ -665,10 +642,10 @@ func TestCodexAppDesktopCleanupWithoutRestoreStateCanRetry(t *testing.T) {
 			must(os.MkdirAll(filepath.Dir(history), 0o700))
 			must(os.WriteFile(history, []byte("fixture history"), 0o600))
 
-			if err := app.RestoreFromDesktop(false); err == nil {
+			if err := app.Restore(); err == nil {
 				t.Fatal("expected auth cleanup failure")
 			}
-			if app.OllamaConfigured() || !app.RestorePending() {
+			if app.OllamaConfigured() || !codexAppRestorePending() {
 				t.Fatal("retry disappeared without catalogs or an original restore record")
 			}
 			edited := "model = \"native-after-failure\"\n"
@@ -683,8 +660,8 @@ func TestCodexAppDesktopCleanupWithoutRestoreStateCanRetry(t *testing.T) {
 			must(os.Remove(blocker))
 			must(os.Remove(authPath))
 			must(os.WriteFile(authPath, []byte(`{"fixture":"replacement user auth"}`), 0o600))
-			must(app.RestoreFromDesktop(false))
-			if app.RestorePending() {
+			must(app.Restore())
+			if codexAppRestorePending() {
 				t.Fatal("cleanup remained pending after retry")
 			}
 			if missingConfig {
@@ -716,16 +693,15 @@ func TestCodexAppRestorePendingKeepsReferencedCatalog(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if (&CodexApp{}).RestorePending() {
+	if codexAppRestorePending() {
 		t.Fatal("a catalog still referenced by the user's config must not be treated as abandoned cleanup")
 	}
 }
 
-func TestCodexAppDesktopUpdatesStoppedProfileWithoutOpening(t *testing.T) {
+func TestCodexAppConfigureUpdatesStoppedProfileWithoutOpening(t *testing.T) {
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
 	withCodexAppPlatform(t, "darwin")
-	withCodexAppRouterHealth(t, func() error { return nil })
 	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
 
 	configPath := filepath.Join(tmpDir, ".codex", "config.toml")
@@ -738,7 +714,7 @@ func TestCodexAppDesktopUpdatesStoppedProfileWithoutOpening(t *testing.T) {
 
 	openCalls := 0
 	oldCanOpenID := codexAppCanOpenID
-	codexAppCanOpenID = func() bool { return true }
+	codexAppCanOpenID = func(context.Context) bool { return true }
 	t.Cleanup(func() { codexAppCanOpenID = oldCanOpenID })
 	withCodexAppProcessHooks(t,
 		func() bool { return false },
@@ -747,7 +723,7 @@ func TestCodexAppDesktopUpdatesStoppedProfileWithoutOpening(t *testing.T) {
 	)
 
 	app := &CodexApp{}
-	if err := app.UpdateOllamaModelsFromDesktop("qwen3:8b", testLaunchModels("qwen3:8b"), false); err != nil {
+	if err := app.Configure("qwen3:8b"); err != nil {
 		t.Fatal(err)
 	}
 	if !app.OllamaConfigured() || app.CurrentModel() != "qwen3:8b" {
@@ -785,8 +761,13 @@ func TestCodexAppManagedAuthLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := info.Mode().Perm(); got != 0o600 {
-			t.Fatalf("auth mode = %o, want 600", got)
+		wantMode := os.FileMode(0o600)
+		if runtime.GOOS == "windows" {
+			// Windows reports the read-only attribute, not Unix permission bits.
+			wantMode = 0o666
+		}
+		if got := info.Mode().Perm(); got != wantMode {
+			t.Fatalf("auth mode = %o, want %o", got, wantMode)
 		}
 
 		if err := restoreCodexAppProfile(); err != nil {
@@ -849,11 +830,10 @@ func TestCodexAppManagedAuthLifecycle(t *testing.T) {
 	})
 }
 
-func TestCodexAppDesktopAppliesProfileAfterRunningAppExits(t *testing.T) {
+func TestCodexAppAppliesProfileAfterRunningAppExits(t *testing.T) {
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
 	withCodexAppPlatform(t, "darwin")
-	withCodexAppRouterHealth(t, func() error { return nil })
 	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
 
 	configPath := filepath.Join(tmpDir, ".codex", "config.toml")
@@ -868,7 +848,7 @@ func TestCodexAppDesktopAppliesProfileAfterRunningAppExits(t *testing.T) {
 	running := true
 	events := []string{}
 	oldCanOpenID := codexAppCanOpenID
-	codexAppCanOpenID = func() bool { return true }
+	codexAppCanOpenID = func(context.Context) bool { return true }
 	t.Cleanup(func() { codexAppCanOpenID = oldCanOpenID })
 	withCodexAppProcessHooks(t,
 		func() bool { return running },
@@ -891,7 +871,9 @@ func TestCodexAppDesktopAppliesProfileAfterRunningAppExits(t *testing.T) {
 		},
 	)
 
-	if err := (&CodexApp{}).UseOllamaFromDesktop("qwen3:8b", testLaunchModels("qwen3:8b"), true); err != nil {
+	if err := codexAppApplyProfileChange(t.Context(), func() error {
+		return (&CodexApp{}).Configure("qwen3:8b")
+	}, true); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(events, []string{"quit", "open"}) {
@@ -909,234 +891,6 @@ func TestCodexAppDesktopAppliesProfileAfterRunningAppExits(t *testing.T) {
 	}
 }
 
-func TestCodexAppDesktopRestartRepairsCatalogWithoutLiveInventory(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withCodexAppPlatform(t, "darwin")
-	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
-
-	app := &CodexApp{}
-	if err := app.ConfigureWithModels("qwen3:8b", testLaunchModels("qwen3:8b")); err != nil {
-		t.Fatal(err)
-	}
-	configPath := filepath.Join(tmpDir, ".codex", "config.toml")
-	original, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	catalogPath := mustCodexAppModelCatalogPath(t)
-	catalogData, err := os.ReadFile(catalogPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var staleCatalog struct {
-		Models []map[string]any `json:"models"`
-	}
-	if err := json.Unmarshal(catalogData, &staleCatalog); err != nil {
-		t.Fatal(err)
-	}
-	foundNative := false
-	for _, model := range staleCatalog.Models {
-		if model["slug"] == "gpt-5.6-sol" {
-			foundNative = true
-			model["supported_in_api"] = true
-		}
-	}
-	if !foundNative {
-		t.Fatal("test catalog has no native model")
-	}
-	catalogData, err = json.Marshal(staleCatalog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(catalogPath, catalogData, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	running := true
-	quitCalls := 0
-	openCalls := 0
-	oldCanOpenID := codexAppCanOpenID
-	codexAppCanOpenID = func() bool { return true }
-	t.Cleanup(func() { codexAppCanOpenID = oldCanOpenID })
-	withCodexAppProcessHooks(t,
-		func() bool { return running },
-		func() error {
-			quitCalls++
-			running = false
-			return nil
-		},
-		func() error {
-			openCalls++
-			running = true
-			return nil
-		},
-	)
-
-	if err := app.RestartFromDesktop(false); !errors.Is(err, ErrCodexAppRestartConfirmationRequired) {
-		t.Fatalf("RestartFromDesktop error = %v, want restart confirmation", err)
-	}
-	if quitCalls != 0 || openCalls != 0 {
-		t.Fatalf("process calls before confirmation = quit %d, open %d", quitCalls, openCalls)
-	}
-	if err := app.RestartFromDesktop(true); err != nil {
-		t.Fatal(err)
-	}
-	if quitCalls != 1 || openCalls != 1 {
-		t.Fatalf("process calls = quit %d, open %d; want one restart", quitCalls, openCalls)
-	}
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(data, original) {
-		t.Fatal("restart changed the existing ChatGPT profile")
-	}
-	catalogData, err = os.ReadFile(catalogPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var repairedCatalog struct {
-		Models []map[string]any `json:"models"`
-	}
-	if err := json.Unmarshal(catalogData, &repairedCatalog); err != nil {
-		t.Fatal(err)
-	}
-	foundNative = false
-	foundOllama := false
-	for _, model := range repairedCatalog.Models {
-		if model["slug"] == "qwen3:8b" {
-			foundOllama = true
-			if model["supported_in_api"] != true {
-				t.Fatalf("Ollama model supported_in_api = %v, want true", model["supported_in_api"])
-			}
-		}
-		if model["slug"] != "gpt-5.6-sol" {
-			continue
-		}
-		foundNative = true
-		if model["supported_in_api"] != false {
-			t.Fatalf("native model supported_in_api = %v, want false", model["supported_in_api"])
-		}
-	}
-	if !foundNative {
-		t.Fatal("repaired catalog has no native model")
-	}
-	if !foundOllama {
-		t.Fatal("repaired catalog has no Ollama model")
-	}
-}
-
-func TestCodexAppCountsOnlyOllamaRequestsInRegularProfile(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	requestLine := func(at time.Time, kinds ...string) []byte {
-		line, err := json.Marshal(map[string]any{
-			"timestamp": at,
-			"type":      "response_item",
-			"payload": map[string]any{
-				"type": "message",
-				"role": "user",
-				"internal_chat_message_metadata_passthrough": map[string]any{
-					"content_item_kinds": kinds,
-				},
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return append(line, '\n')
-	}
-	turnContextLine := func(at time.Time, model string) []byte {
-		line, err := json.Marshal(map[string]any{
-			"timestamp": at,
-			"type":      "turn_context",
-			"payload": map[string]any{
-				"model": model,
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return append(line, '\n')
-	}
-
-	if err := resetCodexAppRegularProfileRequestCount(); err != nil {
-		t.Fatal(err)
-	}
-	startPath, err := codexAppRegularProfileSessionStartPath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	startData, err := os.ReadFile(startPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	start, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(startData)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Keep session files newer than the cutoff even with coarse file timestamps.
-	start = start.Add(-time.Minute)
-	if err := os.WriteFile(startPath, []byte(start.Format(time.RFC3339Nano)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	configPath, err := codexConfigPath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	regularSessionPath := filepath.Join(filepath.Dir(configPath), "sessions", "2026", "08", "28", "rollout.jsonl")
-	if err := os.MkdirAll(filepath.Dir(regularSessionPath), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	routingCatalog := []byte(`{"models":[{"slug":"qwen3:8b"}]}`)
-	if err := os.WriteFile(codexAppRoutingCatalogPathForConfig(configPath), routingCatalog, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	regularLines := append(turnContextLine(start.Add(time.Second), "qwen3:8b"), requestLine(start.Add(2*time.Second), "user.text")...)
-	regularLines = append(regularLines, turnContextLine(start.Add(3*time.Second), "gpt-5.6-sol")...)
-	regularLines = append(regularLines, requestLine(start.Add(4*time.Second), "user.text")...)
-	regularLines = append(regularLines, turnContextLine(start.Add(5*time.Second), "qwen3:8b:latest")...)
-	regularLines = append(regularLines, requestLine(start.Add(6*time.Second), "user.text")...)
-	if err := os.WriteFile(regularSessionPath, regularLines, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got := codexAppRegularProfileRequestCount(); got != 2 {
-		t.Fatalf("regular profile Ollama request count = %d, want 2", got)
-	}
-
-	file, err := os.OpenFile(regularSessionPath, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nativeTurn := append(turnContextLine(start.Add(7*time.Second), "gpt-5.6-sol"), requestLine(start.Add(8*time.Second), "user.text")...)
-	if _, err := file.Write(nativeTurn); err != nil {
-		_ = file.Close()
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if got := codexAppRegularProfileRequestCount(); got != 2 {
-		t.Fatalf("regular profile count after native request = %d, want 2", got)
-	}
-
-	file, err = os.OpenFile(regularSessionPath, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ollamaTurn := append(turnContextLine(start.Add(9*time.Second), "qwen3:8b"), requestLine(start.Add(10*time.Second), "user.text")...)
-	if _, err := file.Write(ollamaTurn); err != nil {
-		_ = file.Close()
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if got := codexAppRegularProfileRequestCount(); got != 3 {
-		t.Fatalf("incremental regular profile Ollama request count = %d, want 3", got)
-	}
-}
-
 func TestCodexAppLegacyProfileCleanupRejectsStalePID(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	withCodexAppPlatform(t, "darwin")
@@ -1147,13 +901,13 @@ func TestCodexAppLegacyProfileCleanupRejectsStalePID(t *testing.T) {
 	oldExecutable := codexAppProfileExecutable
 	oldCommand := codexAppProcessCommand
 	codexAppProfileExecutable = func() (string, error) { return "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", nil }
-	codexAppProcessCommand = func(int) (string, error) { return "/usr/bin/unrelated --serve", nil }
+	codexAppProcessCommand = func(context.Context, int) (string, error) { return "/usr/bin/unrelated --serve", nil }
 	t.Cleanup(func() {
 		codexAppProfileExecutable = oldExecutable
 		codexAppProcessCommand = oldCommand
 	})
 
-	err := defaultCodexAppStopOllamaProfile()
+	err := defaultCodexAppStopOllamaProfile(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "identity could not be verified") {
 		t.Fatalf("stale PID error = %v, want identity verification", err)
 	}
@@ -1205,8 +959,8 @@ func TestCodexAppInstalledUsesWindowsStartMenuFallback(t *testing.T) {
 
 	oldStartID := codexAppStartID
 	oldIsRunning := codexAppIsRunning
-	codexAppStartID = func() string { return "OpenAI.Codex_12345!App" }
-	codexAppIsRunning = func() bool { return false }
+	codexAppStartID = func(context.Context) string { return "OpenAI.Codex_12345!App" }
+	codexAppIsRunning = func(context.Context) bool { return false }
 	t.Cleanup(func() {
 		codexAppStartID = oldStartID
 		codexAppIsRunning = oldIsRunning
@@ -1222,7 +976,7 @@ func TestCodexAppInstalledUsesMacBundleIDFallback(t *testing.T) {
 
 	oldCanOpenID := codexAppCanOpenID
 	oldStat := codexAppStat
-	codexAppCanOpenID = func() bool { return true }
+	codexAppCanOpenID = func(context.Context) bool { return true }
 	codexAppStat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
 	t.Cleanup(func() {
 		codexAppCanOpenID = oldCanOpenID
@@ -1234,12 +988,45 @@ func TestCodexAppInstalledUsesMacBundleIDFallback(t *testing.T) {
 	}
 }
 
+// ChatGPT keeps codex in a folder of its own since 26.12, and before that kept
+// it with the app's other files.
+func TestCodexAppCodexExecutable(t *testing.T) {
+	withCodexAppPlatform(t, "darwin")
+	oldStat := codexAppStat
+	t.Cleanup(func() { codexAppStat = oldStat })
+	t.Setenv("PATH", "")
+	app := "/Applications/ChatGPT.app"
+	file, err := os.Stat(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"codex-cli/bin/codex", "codex"} {
+		want = filepath.Join(app, "Contents", "Resources", filepath.FromSlash(want))
+		codexAppStat = func(name string) (os.FileInfo, error) {
+			switch name {
+			case app:
+				return dir, nil
+			case want:
+				return file, nil
+			}
+			return nil, os.ErrNotExist
+		}
+		if got, err := defaultCodexAppCodexExecutable(); err != nil || got != want {
+			t.Errorf("executable = %q, %v, want %q", got, err, want)
+		}
+	}
+}
+
 func TestChatGPTMissingAppGivesDownloadRecovery(t *testing.T) {
 	withCodexAppPlatform(t, "darwin")
 
 	oldCanOpenID := codexAppCanOpenID
 	oldStat := codexAppStat
-	codexAppCanOpenID = func() bool { return false }
+	codexAppCanOpenID = func(context.Context) bool { return false }
 	codexAppStat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
 	t.Cleanup(func() {
 		codexAppCanOpenID = oldCanOpenID
@@ -1803,7 +1590,7 @@ func testCodexAppHostChangePreservesRestoreState(t *testing.T, host string, reco
 			t.Fatalf("updated endpoint = %q, want current host", got)
 		}
 	}
-	if err := app.RestoreFromDesktop(false); err != nil {
+	if err := app.Restore(); err != nil {
 		t.Fatalf("RestoreFromDesktop returned error: %v", err)
 	}
 
@@ -2465,9 +2252,7 @@ func TestDefaultCodexAppRunDebugModelsUsesScratchWorkingDirectory(t *testing.T) 
 		t.Skip("shell fixture is Unix-only")
 	}
 	executable := filepath.Join(t.TempDir(), "codex-fixture")
-	if err := os.WriteFile(executable, []byte("#!/bin/sh\npwd\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, executable, "#!/bin/sh\npwd\n")
 	scratch := t.TempDir()
 	output, err := defaultCodexAppRunDebugModels(executable, scratch, false)
 	if err != nil {
@@ -2676,8 +2461,8 @@ func TestCodexAppConfigureMigratesLegacyManagedConfigWithoutPollutingRestoreStat
 	if efforts, ok := codexAppConfigReasoningEfforts(restoredConfig); !ok || !slices.Equal(efforts, []string{"low", "high"}) {
 		t.Fatalf("restored desktop reasoning efforts = %v, %v; want [low high]", efforts, ok)
 	}
-	if openCalls != 1 {
-		t.Fatalf("open calls = %d, want 1", openCalls)
+	if openCalls != 0 {
+		t.Fatalf("open calls = %d, want 0", openCalls)
 	}
 }
 
@@ -2742,8 +2527,8 @@ func TestCodexAppRestoreRestoresPreviousProfile(t *testing.T) {
 			t.Fatalf("root %s = %q, want %q in:\n%s", key, got, want, restored)
 		}
 	}
-	if openCalls != 1 {
-		t.Fatalf("open calls = %d, want 1", openCalls)
+	if openCalls != 0 {
+		t.Fatalf("open calls = %d, want 0", openCalls)
 	}
 	if _, err := os.Stat(codexAppRestoreStatePath()); !os.IsNotExist(err) {
 		t.Fatalf("restore state should be removed, got err=%v", err)
@@ -2919,8 +2704,8 @@ func TestCodexAppRestoreMissingConfigRemovesRestoreState(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(filepath.Dir(configPath), "auth.json")); !os.IsNotExist(err) {
 		t.Fatalf("managed auth should be removed when config is missing, got err=%v", err)
 	}
-	if openCalls != 1 {
-		t.Fatalf("open calls = %d, want 1", openCalls)
+	if openCalls != 0 {
+		t.Fatalf("open calls = %d, want 0", openCalls)
 	}
 }
 
@@ -3015,17 +2800,13 @@ func TestCodexAppConfigureRefreshesRestoreStateAfterManualProfileSwitch(t *testi
 			t.Fatalf("root %s = %q, want %q in:\n%s", key, got, want, restored)
 		}
 	}
-	if openCalls != 1 {
-		t.Fatalf("open calls = %d, want 1", openCalls)
+	if openCalls != 0 {
+		t.Fatalf("open calls = %d, want 0", openCalls)
 	}
 }
 
 func TestCodexAppRestoreRejectsMalformedTomlWithoutWriting(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withCodexAppPlatform(t, "darwin")
-
-	configPath := filepath.Join(tmpDir, ".codex", "config.toml")
+	_, configPath := codexAppRestoreFixture(t)
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -3134,8 +2915,8 @@ func TestCodexAppRestoreWithoutStateRemovesManagedRootModel(t *testing.T) {
 	if _, err := os.Stat(catalogPath); !os.IsNotExist(err) {
 		t.Fatalf("owned catalog should be removed when unused, err=%v", err)
 	}
-	if openCalls != 1 {
-		t.Fatalf("open calls = %d, want 1", openCalls)
+	if openCalls != 0 {
+		t.Fatalf("open calls = %d, want 0", openCalls)
 	}
 }
 
@@ -3214,8 +2995,8 @@ func TestCodexAppRestoreDoesNotStompUserChangedRootConfig(t *testing.T) {
 	if _, err := os.Stat(catalogPath); !os.IsNotExist(err) {
 		t.Fatalf("owned catalog should be removed when unused, err=%v", err)
 	}
-	if openCalls != 1 {
-		t.Fatalf("open calls = %d, want 1", openCalls)
+	if openCalls != 0 {
+		t.Fatalf("open calls = %d, want 0", openCalls)
 	}
 }
 
@@ -3305,10 +3086,9 @@ func TestCodexAppDarwinOpenArgs(t *testing.T) {
 	}
 }
 
-func TestCodexAppDesktopLaunchMode(t *testing.T) {
+func TestCodexAppCLILaunchMode(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	withCodexAppPlatform(t, "darwin")
-	withCodexAppRouterHealth(t, func() error { return nil })
 	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
 
 	running := false
@@ -3322,26 +3102,25 @@ func TestCodexAppDesktopLaunchMode(t *testing.T) {
 			return nil
 		},
 	)
-	codexAppCanOpenID = func() bool { return true }
+	codexAppCanOpenID = func(context.Context) bool { return true }
 
 	app := &CodexApp{}
-	if err := app.UseOllamaFromDesktop("qwen3:8b", testLaunchModels("qwen3:8b"), false); err != nil {
+	if err := app.Configure("qwen3:8b"); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.RestartFromDesktop(true); err != nil {
+	if err := app.Run("qwen3:8b", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.RestoreFromDesktop(true); err != nil {
+	if err := app.restore(true, nil, codexAppCLIExitTimeout()); err != nil {
 		t.Fatal(err)
 	}
 
 	want := [][]string{
 		{"-a", "/Applications/ChatGPT.app", "codex://threads/new?mode=codex"},
-		{"-a", "/Applications/ChatGPT.app", "codex://threads/new?mode=codex"},
 		{"/Applications/ChatGPT.app"},
 	}
 	if !slices.EqualFunc(openedArgs, want, slices.Equal[[]string]) {
-		t.Fatalf("open args = %q, want first launch and restart in Codex, then a normal launch on restore: %q", openedArgs, want)
+		t.Fatalf("open args = %q, want launch in Codex, then a normal launch on restore: %q", openedArgs, want)
 	}
 }
 
@@ -3481,12 +3260,12 @@ func TestCodexAppRunNeverForcesAStuckAppToQuit(t *testing.T) {
 				},
 			)
 			if goos == "windows" {
-				codexAppStartID = func() string { return "OpenAI.Codex_2p2nqsd0c76g0!App" }
+				codexAppStartID = func(context.Context) string { return "OpenAI.Codex_2p2nqsd0c76g0!App" }
 			}
-			codexAppExitTimeout = 0
+			codexAppExitTimeout = 20 * time.Millisecond
 
 			err := (&CodexApp{}).Run("qwen3.5", nil, nil)
-			if err == nil || !strings.Contains(err.Error(), "did not quit") {
+			if err == nil || !strings.Contains(err.Error(), "Timed out waiting for ChatGPT") {
 				t.Fatalf("Run error = %v, want a manual-close error", err)
 			}
 			if want := []string{"quit"}; !slices.Equal(calls, want) {
@@ -3498,7 +3277,6 @@ func TestCodexAppRunNeverForcesAStuckAppToQuit(t *testing.T) {
 
 func TestCodexAppDesktopRestartTimeoutPreservesProfile(t *testing.T) {
 	withCodexAppPlatform(t, "darwin")
-	codexAppExitTimeout = 0
 	changeCalls := 0
 	openCalls := 0
 	withCodexAppProcessHooks(t,
@@ -3506,12 +3284,15 @@ func TestCodexAppDesktopRestartTimeoutPreservesProfile(t *testing.T) {
 		func() error { return nil },
 		func() error { openCalls++; return nil },
 	)
+	codexAppExitTimeout = 0
 
-	err := codexAppApplyProfileFromDesktop(func() error {
+	ctx, stop := codexAppExitContext(codexAppExitTimeout, nil)
+	defer stop()
+	err := codexAppApplyProfileChange(ctx, func() error {
 		changeCalls++
 		return nil
-	}, true, true)
-	if err == nil || !strings.Contains(err.Error(), "did not quit") {
+	}, true)
+	if err == nil || !strings.Contains(err.Error(), "Timed out waiting for ChatGPT") {
 		t.Fatalf("restart error = %v, want a manual-close error", err)
 	}
 	if changeCalls != 0 || openCalls != 0 {
@@ -3560,8 +3341,8 @@ func TestCodexAppRunRestartsWindowsStartAppID(t *testing.T) {
 		},
 	)
 
-	codexAppStartID = func() string { return "OpenAI.Codex_2p2nqsd0c76g0!App" }
-	codexAppRunPath = func() string {
+	codexAppStartID = func(context.Context) string { return "OpenAI.Codex_2p2nqsd0c76g0!App" }
+	codexAppRunPath = func(context.Context) string {
 		return `C:\Program Files\WindowsApps\OpenAI.Codex_26.429.8261.0_x64__2p2nqsd0c76g0\app\Codex.exe`
 	}
 	var openedStartID, openedPath string
@@ -3645,7 +3426,7 @@ func TestDefaultCodexAppIsRunningProcesses(t *testing.T) {
 			t.Setenv("OLLAMA_TEST_CODEX_APP_EXIT_CODE", tt.exitCode)
 			t.Setenv("OLLAMA_TEST_CODEX_APP_NAME_EXIT_CODE", tt.nameMatchExit)
 
-			if got := defaultCodexAppIsRunning(); got != tt.want {
+			if got := defaultCodexAppIsRunning(context.Background()); got != tt.want {
 				t.Fatalf("defaultCodexAppIsRunning() = %v, want %v", got, tt.want)
 			}
 		})
@@ -3662,7 +3443,7 @@ func TestDefaultCodexAppIsRunningDoesNotCallAppleScript(t *testing.T) {
 		"osascript": "printf called > \"$OLLAMA_TEST_CODEX_APP_OSASCRIPT_MARKER\"\nexec /bin/sleep 1\n",
 	})
 
-	if defaultCodexAppIsRunning() {
+	if defaultCodexAppIsRunning(context.Background()) {
 		t.Fatal("reported a running app with no matching processes")
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {

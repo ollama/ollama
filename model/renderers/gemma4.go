@@ -1,9 +1,11 @@
 package renderers
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
@@ -103,7 +105,9 @@ func (r *Gemma4Renderer) Render(messages []api.Message, tools []api.Tool, thinkV
 		contentFirst := r.contentBeforeToolCalls && role == "model" && len(message.ToolCalls) > 0
 		messageHadContent := false
 		if contentFirst {
-			messageHadContent = r.renderMessageContent(&sb, message, role, &imageOffset)
+			// Text before the calls does not close the model turn after tool
+			// responses. Only content emitted after those responses does.
+			r.renderMessageContent(&sb, message, role, &imageOffset)
 		}
 
 		if len(message.ToolCalls) > 0 {
@@ -242,7 +246,7 @@ func (r *Gemma4Renderer) renderToolDeclaration(tool api.Tool) string {
 	fn := tool.Function
 
 	sb.WriteString("<|tool>declaration:" + fn.Name + "{")
-	sb.WriteString("description:" + g4Q + fn.Description + g4Q)
+	sb.WriteString("description:" + gemma4String(fn.Description))
 
 	if fn.Parameters.Properties != nil || fn.Parameters.Type != "" {
 		sb.WriteString(",parameters:{")
@@ -265,7 +269,7 @@ func (r *Gemma4Renderer) renderToolDeclaration(tool api.Tool) string {
 				if i > 0 {
 					sb.WriteString(",")
 				}
-				sb.WriteString(g4Q + req + g4Q)
+				sb.WriteString(gemma4String(req))
 			}
 			sb.WriteString("]")
 			needsComma = true
@@ -334,7 +338,7 @@ func (r *Gemma4Renderer) writeSchemaItemsSpec(sb *strings.Builder, items map[str
 				if i > 0 {
 					sb.WriteString(",")
 				}
-				sb.WriteString(g4Q + req + g4Q)
+				sb.WriteString(gemma4String(req))
 			}
 			sb.WriteString("]")
 		case "type":
@@ -366,9 +370,6 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 
 	first := true
 	for _, name := range keys {
-		if isSchemaStandardKey(name) {
-			continue
-		}
 		prop, ok := r.asSchemaMap(props[name])
 		if !ok {
 			continue
@@ -378,11 +379,11 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 		}
 		first = false
 
-		sb.WriteString(name + ":{")
+		sb.WriteString(gemma4ArgKey(name) + ":{")
 
 		addComma := false
 		if description, ok := prop["description"].(string); ok && description != "" {
-			sb.WriteString("description:" + g4Q + description + g4Q)
+			sb.WriteString("description:" + gemma4String(description))
 			addComma = true
 		}
 
@@ -405,7 +406,7 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 					if i > 0 {
 						sb.WriteString(",")
 					}
-					sb.WriteString(g4Q + fmt.Sprintf("%v", value) + g4Q)
+					sb.WriteString(gemma4String(fmt.Sprintf("%v", value)))
 				}
 				sb.WriteString("]")
 			}
@@ -464,7 +465,7 @@ func (r *Gemma4Renderer) writeSchemaProperties(sb *strings.Builder, props map[st
 					if i > 0 {
 						sb.WriteString(",")
 					}
-					sb.WriteString(g4Q + req + g4Q)
+					sb.WriteString(gemma4String(req))
 				}
 				sb.WriteString("]")
 			}
@@ -542,18 +543,18 @@ func schemaValueFromToolProperty(prop api.ToolProperty) map[string]any {
 	if len(prop.Required) > 0 {
 		out["required"] = prop.Required
 	}
+	if nullable, ok := prop.Extra["nullable"]; ok {
+		out["nullable"] = nullable
+	}
 	return out
 }
 
 func topLevelTypedSchemaValueFromToolProperty(prop api.ToolProperty) map[string]any {
 	out := make(map[string]any)
 	if len(prop.Type) > 0 {
-		// api.ToolProperty intentionally models nullability through type unions
-		// that include "null" rather than OpenAPI 3.0's nullable:true keyword.
-		// Gemma's template accepts nullable:true as well, but our typed top-level
-		// tool properties do not carry that field. For multi-type unions, the
-		// template stringifies the uppercase list rather than emitting a structured
-		// type array. That is odd, but we match upstream here.
+		// For multi-type unions, the template stringifies the uppercase list
+		// rather than emitting a structured type array. That is odd, but we
+		// match upstream here.
 		out["type"] = upstreamTypedPropertyTypeValue(prop.Type)
 	} else if unionTypes, ok := simpleAnyOfTypes(prop); ok {
 		// Gemma's declaration format does not have a dedicated anyOf construct, so
@@ -575,6 +576,9 @@ func topLevelTypedSchemaValueFromToolProperty(prop api.ToolProperty) map[string]
 	}
 	if len(prop.Required) > 0 {
 		out["required"] = prop.Required
+	}
+	if nullable, ok := prop.Extra["nullable"]; ok {
+		out["nullable"] = nullable
 	}
 	return out
 }
@@ -627,15 +631,6 @@ func isBareTypeOnlyToolProperty(prop api.ToolProperty) bool {
 		len(prop.Enum) == 0 &&
 		prop.Properties == nil &&
 		len(prop.Required) == 0
-}
-
-func isSchemaStandardKey(key string) bool {
-	switch key {
-	case "description", "type", "properties", "required", "nullable":
-		return true
-	default:
-		return false
-	}
 }
 
 func normalizeTypeNames(value any) []string {
@@ -695,24 +690,36 @@ func normalizeSlice(value any) []any {
 	}
 }
 
+// gemma4String quotes a string. Gemma can't escape its own delimiter, so a string
+// that contains it is written as JSON.
+func gemma4String(s string) string {
+	if strings.Contains(s, g4Q) {
+		b, _ := json.Marshal(s)
+		return string(b)
+	}
+	return g4Q + s + g4Q
+}
+
+// gemma4ArgKey writes a key bare, or as JSON if it could be misread that way.
+func gemma4ArgKey(key string) string {
+	if key == "" || strings.TrimSpace(key) != key || strings.ContainsAny(key, ",:={}<>[]\"\\") || strings.IndexFunc(key, unicode.IsControl) >= 0 {
+		b, _ := json.Marshal(key)
+		return string(b)
+	}
+	return key
+}
+
 func (r *Gemma4Renderer) formatToolCall(tc api.ToolCall) string {
 	var sb strings.Builder
 	sb.WriteString("<|tool_call>call:" + tc.Function.Name + "{")
 
-	keys := make([]string, 0, tc.Function.Arguments.Len())
-	for k := range tc.Function.Arguments.All() {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
 	first := true
-	for _, key := range keys {
-		value, _ := tc.Function.Arguments.Get(key)
+	for key, value := range sortedToolCallArgumentValues(tc.Function.Arguments) {
 		if !first {
 			sb.WriteString(",")
 		}
 		first = false
-		sb.WriteString(key + ":" + r.formatArgValue(value))
+		sb.WriteString(gemma4ArgKey(key) + ":" + r.formatArgValue(value))
 	}
 
 	sb.WriteString("}<tool_call|>")
@@ -728,7 +735,7 @@ func (r *Gemma4Renderer) formatArgValue(value any) string {
 	case nil:
 		return "null"
 	case string:
-		return g4Q + v + g4Q
+		return gemma4String(v)
 	case bool:
 		if v {
 			return "true"
@@ -766,7 +773,7 @@ func (r *Gemma4Renderer) formatMapValue(m map[string]any) string {
 			sb.WriteString(",")
 		}
 		first = false
-		sb.WriteString(key + ":" + r.formatArgValue(m[key]))
+		sb.WriteString(gemma4ArgKey(key) + ":" + r.formatArgValue(m[key]))
 	}
 
 	sb.WriteString("}")
@@ -778,7 +785,7 @@ func (r *Gemma4Renderer) formatSchemaValue(value any) string {
 	case nil:
 		return "null"
 	case string:
-		return g4Q + v + g4Q
+		return gemma4String(v)
 	case bool:
 		if v {
 			return "true"
@@ -822,7 +829,7 @@ func (r *Gemma4Renderer) formatSchemaMapValue(m map[string]any) string {
 			sb.WriteString(",")
 		}
 		first = false
-		sb.WriteString(g4Q + key + g4Q + ":" + r.formatSchemaValue(m[key]))
+		sb.WriteString(gemma4String(key) + ":" + r.formatSchemaValue(m[key]))
 	}
 
 	sb.WriteString("}")

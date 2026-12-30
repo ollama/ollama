@@ -333,8 +333,16 @@ int (*mlx_distributed_init_)(
     mlx_distributed_group* res,
     bool strict,
     const char* bk /* may be null */) = NULL;
-int (*mlx_distributed_group_rank_)(mlx_distributed_group group) = NULL;
-int (*mlx_distributed_group_size_)(mlx_distributed_group group) = NULL;
+int (*mlx_distributed_init_with_all_gather_)(
+    mlx_distributed_group* res,
+    bool strict,
+    const char* bk,
+    mlx_distributed_all_gather_fn all_gather,
+    void* payload,
+    void (*dtor)(void*)) = NULL;
+int (*mlx_distributed_clear_backends_)(void) = NULL;
+int (*mlx_distributed_group_get_rank_)(int* res, mlx_distributed_group group) = NULL;
+int (*mlx_distributed_group_get_size_)(int* res, mlx_distributed_group group) = NULL;
 int (*mlx_distributed_group_split_)(
     mlx_distributed_group* res,
     mlx_distributed_group group,
@@ -894,6 +902,7 @@ int (*mlx_set_memory_limit_)(size_t* res, size_t limit) = NULL;
 int (*mlx_set_wired_limit_)(size_t* res, size_t limit) = NULL;
 int (*mlx_metal_get_metallib_path_)(mlx_string* res) = NULL;
 int (*mlx_metal_is_available_)(bool* res) = NULL;
+int (*mlx_metal_is_nax_available_)(bool* res) = NULL;
 int (*mlx_metal_set_metallib_path_)(const char* path) = NULL;
 int (*mlx_metal_start_capture_)(const char* path) = NULL;
 int (*mlx_metal_stop_capture_)(void) = NULL;
@@ -1801,6 +1810,7 @@ int (*mlx_quantized_matmul_)(
     mlx_optional_int group_size,
     mlx_optional_int bits,
     const char* mode,
+    const mlx_array global_scale /* may be null */,
     const mlx_stream s) = NULL;
 int (*mlx_radians_)(mlx_array* res, const mlx_array a, const mlx_stream s) = NULL;
 int (*mlx_real_)(mlx_array* res, const mlx_array a, const mlx_stream s) = NULL;
@@ -2748,8 +2758,10 @@ int mlx_dynamic_load_symbols(mlx_dynamic_handle handle) {
     CHECK_LOAD(handle, mlx_distributed_group_new);
     CHECK_LOAD(handle, mlx_distributed_group_free);
     CHECK_LOAD(handle, mlx_distributed_init);
-    CHECK_LOAD(handle, mlx_distributed_group_rank);
-    CHECK_LOAD(handle, mlx_distributed_group_size);
+    CHECK_LOAD(handle, mlx_distributed_init_with_all_gather);
+    CHECK_LOAD(handle, mlx_distributed_clear_backends);
+    CHECK_LOAD(handle, mlx_distributed_group_get_rank);
+    CHECK_LOAD(handle, mlx_distributed_group_get_size);
     CHECK_LOAD(handle, mlx_distributed_group_split);
     CHECK_LOAD(handle, mlx_distributed_is_available);
     CHECK_LOAD(handle, mlx_set_error_handler);
@@ -2900,6 +2912,7 @@ int mlx_dynamic_load_symbols(mlx_dynamic_handle handle) {
     CHECK_LOAD(handle, mlx_set_wired_limit);
     CHECK_LOAD(handle, mlx_metal_get_metallib_path);
     CHECK_LOAD(handle, mlx_metal_is_available);
+    CHECK_LOAD(handle, mlx_metal_is_nax_available);
     CHECK_LOAD(handle, mlx_metal_set_metallib_path);
     CHECK_LOAD(handle, mlx_metal_start_capture);
     CHECK_LOAD(handle, mlx_metal_stop_capture);

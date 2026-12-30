@@ -1,0 +1,33 @@
+diff --git a/mlx/c/ops.cpp b/mlx/c/ops.cpp
+index 50ba9b8..ccd074c 100644
+--- a/mlx/c/ops.cpp
++++ b/mlx/c/ops.cpp
+@@ -2975,6 +2975,7 @@ extern "C" int mlx_quantized_matmul(
+     mlx_optional_int group_size,
+     mlx_optional_int bits,
+     const char* mode,
++    const mlx_array global_scale /* may be null */,
+     const mlx_stream s) {
+   try {
+     mlx_array_set_(
+@@ -2991,6 +2992,8 @@ extern "C" int mlx_quantized_matmul(
+             (bits.has_value ? std::make_optional<int>(bits.value)
+                             : std::nullopt),
+             std::string(mode),
++            (global_scale.ctx ? std::make_optional(mlx_array_get_(global_scale))
++                              : std::nullopt),
+             mlx_stream_get_(s)));
+   } catch (std::exception& e) {
+     mlx_error(e.what());
+diff --git a/mlx/c/ops.h b/mlx/c/ops.h
+index 23359f6..f7ea471 100644
+--- a/mlx/c/ops.h
++++ b/mlx/c/ops.h
+@@ -932,6 +932,7 @@ int mlx_quantized_matmul(
+     mlx_optional_int group_size,
+     mlx_optional_int bits,
+     const char* mode,
++    const mlx_array global_scale /* may be null */,
+     const mlx_stream s);
+ int mlx_radians(mlx_array* res, const mlx_array a, const mlx_stream s);
+ int mlx_real(mlx_array* res, const mlx_array a, const mlx_stream s);

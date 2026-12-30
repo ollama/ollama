@@ -26,10 +26,6 @@ type Parser struct {
 	n      int
 }
 
-func (p *Parser) GetBuffer() []byte {
-	return p.buffer
-}
-
 // Tag returns the tool-call tag string the parser looks for in the output
 // stream.
 func (p *Parser) Tag() string {
