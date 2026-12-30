@@ -5,7 +5,6 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreServices/CoreServices.h>
 #import <Security/Security.h>
-#import <ServiceManagement/ServiceManagement.h>
 #import <objc/runtime.h>
 #include <errno.h>
 #include <libproc.h>
@@ -172,7 +171,7 @@ static NSImage *ollamaApplicationIcon(void) {
                 keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:[NSString stringWithFormat:@"Quit %@", appName]
-                       action:@selector(hide)
+                       action:@selector(terminate:)
                 keyEquivalent:@"q"];
 
     NSMenuItem *fileMenuItem = [[NSMenuItem alloc] init];
@@ -296,21 +295,6 @@ static NSImage *ollamaApplicationIcon(void) {
     });
 }
 
-- (void)applicationDidBecomeActive:(NSNotification *)notification {
-    NSRunningApplication *currentApp = [NSRunningApplication currentApplication];
-    if (currentApp.activationPolicy == NSApplicationActivationPolicyAccessory) {
-        for (NSWindow *window in [NSApp windows]) {
-            if ([window isVisible]) {
-                // Switch to regular activation policy since we have a visible window
-                [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-                return;
-            }
-        }
-        [NSApp hide:nil];
-        return;
-    }
-}
-
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)hasVisibleWindows {
     ShowUI();
     return YES;
@@ -400,17 +384,17 @@ static NSImage *ollamaApplicationIcon(void) {
         });
         return NSTerminateLater;
     }
-    // Otherwise just hide the app (for Cmd+Q, close button, etc.)
-    [NSApp hide:nil];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    // Cmd+Q can arrive from the app switcher even after Cmd+W closed the
+    // window. Leave the server running until Quit from the status item.
+    quitToMenuBar();
+    // Dismiss standalone panels like About Ollama as well.
+    for (NSWindow *window in sender.windows) {
+        if ([window isKindOfClass:[NSPanel class]] && !window.isSheet && window != sender.modalWindow) {
+            [window orderOut:nil];
+        }
+    }
     return NSTerminateCancel;
 }
-
-- (IBAction)terminate:(id)sender {
-    [NSApp hide:nil];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-}
-
 
 - (void)refreshStatusItem {
     [self.updateAvailableMenuItem setHidden:!self.updateAvailable];
@@ -445,11 +429,6 @@ static NSImage *ollamaApplicationIcon(void) {
     [self refreshStatusItem];
 }
 
-- (void)hide {
-    [NSApp hide:nil];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-}
-
 - (void)quit {
     [NSApp stop:self];
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -466,44 +445,8 @@ static NSImage *ollamaApplicationIcon(void) {
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-- (void)registerSelfAsLoginItem:(BOOL)firstTimeRun {
-    appLogInfo(@"using v13+ SMAppService for login registration");
-    // Maps to the file Ollama.app/Contents/Library/LaunchAgents/com.ollama.ollama.plist
-    SMAppService* service = [SMAppService agentServiceWithPlistName:@"com.ollama.ollama.plist"];
-    if (!service) {
-        appLogInfo(@"SMAppService failed to find service for com.ollama.ollama.plist");
-        return;
-    }
-    SMAppServiceStatus status = [service status];
-    switch (status) {
-        case SMAppServiceStatusNotRegistered:
-            appLogInfo(@"service not registered, registering now");
-            break;
-        case SMAppServiceStatusEnabled:
-            appLogInfo(@"service is already enabled, no need to register again");
-            return;
-        case SMAppServiceStatusRequiresApproval: 
-            // User has disabled our login behavior explicitly so leave it as is
-            appLogInfo(@"service is currently disabled and will not start at login");
-            return;
-        case SMAppServiceStatusNotFound:
-            appLogInfo(@"service not found, registering now");
-            break;
-        default:
-            appLogInfo([NSString stringWithFormat:@"unexpected status: %ld", (long)status]);
-            break;
-    }
-    NSError *error = nil;
-    if (![service registerAndReturnError:&error]) {
-        appLogInfo([NSString stringWithFormat:@"Failed to register %@ as a login item: %@", NSBundle.mainBundle.bundleURL, error]);
-        return;
-    }
-    return;
-}
-
-/// Remove ollama from the deprecated Login Items list as we now use LaunchAgents
-- (void)unregisterSelfFromLoginItem {
-    NSURL *bundleURL = NSBundle.mainBundle.bundleURL;
+/// Remove legacy Ollama login items now that we use a launch agent.
+- (void)removeLegacyLoginItems {
     NSString *bundlePrefix = [SystemWidePath stringByDeletingPathExtension];
 
     LSSharedFileListRef loginItems =
@@ -515,33 +458,24 @@ static NSImage *ollamaApplicationIcon(void) {
     UInt32 seed;
     CFArrayRef currentItems = LSSharedFileListCopySnapshot(loginItems, &seed);
 
+    // Mounting an unrelated network share here can block the main thread at launch.
+    const LSSharedFileListResolutionFlags flags =
+        kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes;
     for (id item in (__bridge NSArray *)currentItems) {
         CFURLRef itemURL = NULL;
-        if (LSSharedFileListItemResolve((LSSharedFileListItemRef)item, 0,
-                                        &itemURL, NULL) == noErr) {
-            CFStringRef loginPath = CFURLCopyFileSystemPath(itemURL, kCFURLPOSIXPathStyle);
-            // Compare the prefix to match against "keep existing" flow, e.g. // "/Applications/Ollama.app" vs "/Applications/Ollama 2.app"
-            if (loginPath && [(NSString *)loginPath hasPrefix:bundlePrefix]) {
-                appLogInfo([NSString stringWithFormat:@"removing login item %@", loginPath]);
-                LSSharedFileListItemRemove(loginItems,
-                                           (LSSharedFileListItemRef)item);
-            }
-            if (itemURL) {
-                CFRelease(itemURL);
-            }
-        } else if (!itemURL) {
-            // If the user has removed the App that has a current login item, we can't use
-            // LSSharedFileListItemResolve to get the file path, since it doesn't "resolve"
-            CFStringRef displayName = LSSharedFileListItemCopyDisplayName((LSSharedFileListItemRef)item);
-            if (displayName) {
-                NSString *name = (__bridge NSString *)displayName;
-                if ([name hasPrefix:@"Ollama"]) {
-                    LSSharedFileListItemRemove(loginItems, (LSSharedFileListItemRef)item);
-                    appLogInfo([NSString stringWithFormat:@"removing dangling login item %@", displayName]);
-                }
-                CFRelease(displayName);
-            }
+        if (LSSharedFileListItemResolve((LSSharedFileListItemRef)item, flags,
+                                        &itemURL, NULL) != noErr || !itemURL) {
+            // An unmounted volume can have the same display name as the app.
+            continue;
         }
+
+        // Include copies created by Finder's Keep Both option, such as Ollama 2.app.
+        NSString *loginPath = [(__bridge NSURL *)itemURL path];
+        if ([loginPath hasPrefix:bundlePrefix]) {
+            appLogInfo([NSString stringWithFormat:@"removing login item %@", loginPath]);
+            LSSharedFileListItemRemove(loginItems, (LSSharedFileListItemRef)item);
+        }
+        CFRelease(itemURL);
     }
     if (currentItems) {
         CFRelease(currentItems);
@@ -987,15 +921,32 @@ void quit() {
     });
 }
 
-void registerSelfAsLoginItem(bool firstTimeRun) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [appDelegate registerSelfAsLoginItem:firstTimeRun];
-    });
+static SMAppService *loginService(void) {
+    return [SMAppService agentServiceWithPlistName:@"com.ollama.ollama.plist"];
 }
 
-void unregisterSelfFromLoginItem() {
+SMAppServiceStatus loginItemStatus(void) {
+    @autoreleasepool {
+        return loginService().status;
+    }
+}
+
+char *setLoginItemEnabled(bool enabled) {
+    @autoreleasepool {
+        SMAppService *service = loginService();
+        NSError *error = nil;
+        BOOL ok = enabled ? [service registerAndReturnError:&error]
+                          : [service unregisterAndReturnError:&error];
+        if (!ok) {
+            return strdup(error.localizedDescription.UTF8String ?: "Couldn't change startup at login.");
+        }
+        return NULL;
+    }
+}
+
+void removeLegacyLoginItems(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [appDelegate unregisterSelfFromLoginItem];
+        [appDelegate removeLegacyLoginItems];
     });
 }
 

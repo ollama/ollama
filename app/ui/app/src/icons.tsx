@@ -78,6 +78,9 @@ const drawings: Record<string, string> = {
   wifi: '<path d="M2.6 9.2a13.6 13.6 0 0 1 18.8 0M5.8 12.7a9 9 0 0 1 12.4 0M9 16.1a4.4 4.4 0 0 1 6 0"/><circle cx="12" cy="19.4" r="1.1" fill="currentColor" stroke="none"/>',
   "arrow.down.circle":
     '<circle cx="12" cy="12" r="9"/><path d="M12 7.6v8.6M8.4 12.7l3.6 3.6 3.6-3.6"/>',
+  power: '<path d="M12 3v9M7 5.6a8.5 8.5 0 1 0 10 0"/>',
+  "square.and.arrow.down":
+    '<path d="M12 3v12m-5-5 5 5 5-5M3 13v5a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-5"/>',
   "square.and.arrow.up":
     '<path d="M12 14.5v-11M8 7l4-3.5 4 3.5"/><path d="M8 10.5H6.5A2 2 0 0 0 4.5 12.5v6A2 2 0 0 0 6.5 20.5h11a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2H16"/>',
   "circle.lefthalf":

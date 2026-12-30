@@ -32,6 +32,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
 	"github.com/ollama/ollama/app/store"
+	"github.com/ollama/ollama/app/version"
 )
 
 //go:embed all:app/dist
@@ -72,6 +73,8 @@ type Host struct {
 	RestartServer func()
 	// AutoUpdate turns downloading updates on or off.
 	AutoUpdate func(on bool)
+	// LoginItem controls starting Ollama in the background at login.
+	LoginItem LoginItem
 	// Update installs the update that's downloaded, and starts the app
 	// again.
 	Update func() error
@@ -107,7 +110,7 @@ type Server struct {
 	// page is the page the app asked to show, until the page asks.
 	page string
 	// update is set once an update is ready to install.
-	update bool
+	update *Update
 	// signedOut is set while ollama.com last said the person isn't signed
 	// in, as the page last asked.
 	signedOut atomic.Bool
@@ -149,6 +152,9 @@ func New(ctx context.Context, client *api.Client, st *store.Store, host Host) (*
 	if host.Appearance != nil {
 		host.Appearance(s.saved().Appearance)
 	}
+	if err := s.setupLoginItem(); err != nil {
+		slog.Warn("unable to set up startup at login", "error", err)
+	}
 	s.history.chats = s.chats
 	return s, nil
 }
@@ -181,8 +187,9 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		// is looking at it.
 		Look bool `json:"look"`
 		// Prefs are those to change.
-		Prefs  json.RawMessage `json:"prefs"`
-		Ollama json.RawMessage `json:"ollama"`
+		Prefs   json.RawMessage `json:"prefs"`
+		Ollama  json.RawMessage `json:"ollama"`
+		Enabled *bool           `json:"enabled"`
 		// API is whose API to write a request for.
 		API string `json:"api"`
 		// N is which of a message's files.
@@ -316,6 +323,22 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 			return nil, err
 		}
 		return s.ollama()
+	case "startup.set":
+		if s.Host.LoginItem == nil || a.Enabled == nil {
+			return nil, errors.New("can't change startup at login")
+		}
+		// A reset also writes the login item.
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
+		if err := s.setStartAtLogin(*a.Enabled); err != nil {
+			return nil, err
+		}
+		fallthrough
+	case "startup.get":
+		if s.Host.LoginItem == nil {
+			return nil, nil
+		}
+		return s.Host.LoginItem.Status()
 	case "folder.pick":
 		if s.Host.PickFolder == nil {
 			return nil, errors.New("type the folder's path")
@@ -629,12 +652,18 @@ type State struct {
 	Prefs    Prefs `json:"prefs"`
 	CloudOff bool  `json:"cloudOff,omitempty"`
 	// Folder is where new chats work.
-	Folder     string `json:"folder"`
-	Onboarding bool   `json:"onboarding"`
-	Page       string `json:"page"`
-	Host       Can    `json:"host"`
-	// Update says an update is ready to install.
-	Update bool `json:"update"`
+	Folder     string  `json:"folder"`
+	Onboarding bool    `json:"onboarding"`
+	Page       string  `json:"page"`
+	Host       Can     `json:"host"`
+	Update     *Update `json:"update,omitempty"`
+}
+
+// Update is ready to install. Its version can be unknown at startup, until
+// the updater checks again.
+type Update struct {
+	Current string `json:"current"`
+	Version string `json:"version"`
 }
 
 type User struct {
@@ -682,11 +711,14 @@ func (s *Server) Show(page string) {
 }
 
 // UpdateReady tells the page an update is ready to install.
-func (s *Server) UpdateReady() {
+func (s *Server) UpdateReady(ver string) {
 	s.mu.Lock()
-	s.update = true
-	s.mu.Unlock()
-	s.Events.Emit("app.update", map[string]any{"ready": true})
+	defer s.mu.Unlock()
+	if ver == "" && s.update != nil {
+		return
+	}
+	s.update = &Update{Current: version.Version, Version: strings.TrimPrefix(ver, "v")}
+	s.Events.Emit("app.update", map[string]any{"update": s.update})
 }
 
 // pull is a model as it downloads.
