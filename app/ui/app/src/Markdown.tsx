@@ -5,21 +5,15 @@ import ReactMarkdown, {
   type Options,
 } from "react-markdown";
 import rehypeKatex from "rehype-katex";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
 import { Guard } from "./Guard";
 import { Highlight } from "./Highlight";
-import { apart, math } from "./math";
+import { plugins } from "./markup";
 import { CopyButton } from "./ui";
 
 // These stay the same from one drawing to the next, so a reply streaming in
 // keeps the links and code it has rather than making them again. A formula
 // that can't be drawn shows as it was written.
-const plugins: Options["remarkPlugins"] = [
-  remarkGfm,
-  [remarkMath, { singleDollarTextMath: false }],
-];
 const formulas: Options["rehypePlugins"] = [
   [rehypeKatex, { errorColor: "inherit", strict: false, maxSize: 40 }],
 ];
@@ -104,9 +98,8 @@ function Code({ children }: { children?: ReactNode }) {
 // would tell its site whatever the model put in the address.
 //
 // A reply streaming in (live) shows at a steady pace however its words
-// arrive, drawn up to a hard edge with nothing fading, and its markdown
-// never shows half written: see useSteady and tidy. A reply cut off as
-// it wrote, when the person sent another message, ends as cleanly.
+// arrive, with unfinished markup hidden. A link cut off mid-address shows
+// only its label, even if the reply stops there.
 export const Markdown = memo(function Markdown({
   text,
   live = false,
@@ -144,11 +137,11 @@ const Piece = memo(function Piece({
 }) {
   return (
     <ReactMarkdown
-      remarkPlugins={plugins}
+      remarkPlugins={plugins(text, live)}
       rehypePlugins={formulas}
       components={components}
     >
-      {apart(math(text, live), (t) => tidy(t, !live))}
+      {text}
     </ReactMarkdown>
   );
 });
@@ -162,6 +155,11 @@ const Piece = memo(function Piece({
 const enough = 1000;
 const whole = /^ {0,3}\[[^\]]+\]:|<(?:!--|pre|script|style|textarea)/i;
 export function pieces(text: string): string[] {
+  if (
+    text.length < enough ||
+    whole.test(text.slice(text.lastIndexOf("\n") + 1))
+  )
+    return [text];
   const out: string[] = [];
   let from = 0;
   let fence = "";
@@ -221,75 +219,4 @@ function useSteady(text: string, live: boolean): [string, boolean] {
   }, [live, behind]);
 
   return [text.slice(0, shown), live || behind];
-}
-
-// begun says a reply streaming in has something to show yet.
-export const begun = (text = "") => !!tidy(text.trimStart()).trim();
-
-// tidy leaves out what a reply streaming in hasn't finished writing, so
-// its markdown never flashes as plain marks: an open bold, struck or code
-// span is closed; a link shows its text until its address is done; and a
-// line that's only a list or heading mark, or a table's top before the
-// line under it, waits. Inside an open code block, everything is code.
-// For a reply that's done, nothing waits: what's there shows.
-function tidy(text: string, done = false): string {
-  const fences = [...text.matchAll(/^ {0,3}(```|~~~).*/gm)];
-  if (fences.length % 2) return text;
-  // Only the last paragraph can be unfinished, and never code that's closed.
-  const last = fences.at(-1);
-  const gap = text.lastIndexOf("\n\n");
-  const cut = Math.max(
-    gap < 0 ? 0 : gap + 2,
-    last ? last.index + last[0].length : 0,
-  );
-  const head = text.slice(0, cut);
-  let tail = text.slice(cut);
-
-  // A table's top waits until the line under it says it's a table.
-  if (
-    !done &&
-    /^ {0,3}\|/.test(tail) &&
-    !/^ {0,3}\|? *:?-+:? *\|/m.test(tail)
-  ) {
-    return head.trimEnd();
-  }
-  tail = unlinked(tail);
-  // A last line that's only a mark, or one and the start of its box or of
-  // bold text.
-  if (!done) {
-    tail = tail.replace(
-      /(^|\n)[ \t]*([-*+]|\d+[.)]|#{1,6}|>)([ \t]+(\[[ xX]\][ \t]*)?[*_~`]*)?$/,
-      "$1",
-    );
-  }
-  // An open code span closes; outside code, so do bold and struck text.
-  if ((tail.match(/`/g)?.length ?? 0) % 2) {
-    return head + (tail.endsWith("`") ? tail.slice(0, -1) : tail + "`");
-  }
-  const plain = tail.replace(/`[^`]*`/g, "");
-  for (const mark of ["**", "~~"]) {
-    if (plain.split(mark).length % 2 === 0) {
-      tail = tail.trimEnd();
-      tail = tail.endsWith(mark) ? tail.slice(0, -mark.length) : tail + mark;
-    }
-  }
-  return head + tail;
-}
-
-// unlinked has a link or image that isn't finished as only its text.
-function unlinked(text: string): string {
-  const bare = (at: number, end: number) =>
-    text.slice(0, text[at - 1] === "!" ? at - 1 : at) + text.slice(at + 1, end);
-  const line = text.lastIndexOf("\n") + 1;
-  // The first with an address that's still open.
-  let to = text.indexOf("](", Math.max(line, text.lastIndexOf(")") + 1));
-  for (; to >= 0; to = text.indexOf("](", to + 2)) {
-    const from = Math.max(line, to && text.lastIndexOf("]", to - 1) + 1);
-    const at = text.slice(from, to).indexOf("[");
-    if (at < 0) continue;
-    text = bare(from + at, to);
-    break;
-  }
-  const at = text.indexOf("[", Math.max(line, text.lastIndexOf("]") + 1));
-  return at < 0 ? text : bare(at, text.length);
 }

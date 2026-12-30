@@ -51,7 +51,6 @@ const vite = await createServer({
 after(() => vite.close());
 const page = await vite.ssrLoadModule("/src/store.ts");
 const files = await vite.ssrLoadModule("/src/files.ts");
-const { math } = await vite.ssrLoadModule("/src/math.ts");
 
 const photo = { name: "photo.png", data: "AAAA" };
 beforeEach(async () => {
@@ -615,32 +614,6 @@ test("a chat is listed once something's said, whatever it's named", () => {
   assert.equal(listed({ title: "New chat", empty: true }), false);
   assert.equal(listed({ title: "New chat", status: "working" }), true);
   assert.equal(listed({ title: "New chat" }), true);
-});
-
-test("math leaves nested fences in a Markdown example alone", () => {
-  const code = [
-    "````md",
-    "```js",
-    'const pattern = "$x$";',
-    "```",
-    "````",
-  ].join("\n");
-  for (const live of [true, false]) {
-    assert.equal(math(code + "\n\nThen $y$.", live), code + "\n\nThen $$y$$.");
-  }
-});
-
-test("math resumes only after a matching fence on its own line", () => {
-  for (const inner of ["```", "~~~js", "    ~~~"]) {
-    const code = ["~~~md", inner, "$x$", "  ~~~~  "].join("\n");
-    assert.equal(math(code + "\nThen \\(y\\).", false), code + "\nThen $$y$$.");
-  }
-});
-
-test("a shorter fence cannot end a streaming example", () => {
-  const code = "````md\n```\n$unfinished";
-  assert.equal(math(code, true), code);
-  assert.equal(math("Use `$x$` for $y$.", true), "Use `$x$` for $$y$$.");
 });
 
 test("opening a chat asks for nothing to be done in it", async () => {
