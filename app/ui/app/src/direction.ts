@@ -1,7 +1,6 @@
 import type { Element, ElementContent, Root, RootContent } from "hast";
-import remarkParse from "remark-parse";
-import { unified } from "unified";
 import { visit } from "unist-util-visit";
+import { parseMarkup } from "./markup";
 
 type Direction = "ltr" | "rtl";
 
@@ -47,15 +46,14 @@ export function estimateDirection(text: string): Direction | undefined {
   return rtl / total > RTL_THRESHOLD ? "rtl" : "ltr";
 }
 
-const messageParser = unified().use(remarkParse);
-
-// Sent and edited messages show the original text, including the backticks.
-// Let Markdown match the delimiters, but keep the raw text outside the code.
+// Sent and edited messages show the original text. Use the reply parser to
+// leave code and formulas out of the word count without changing that text.
 export function messageDirection(text: string) {
-  if (RTL_LETTER.test(text) && /`|~~~/.test(text)) {
+  if (RTL_LETTER.test(text) && /[`$]|~~~|\\[[(]/.test(text)) {
     let prose = "";
     let from = 0;
-    visit(messageParser.parse(text), ["code", "inlineCode"], (node) => {
+    const tree = parseMarkup(text, false);
+    visit(tree, ["code", "inlineCode", "math", "inlineMath"], (node) => {
       const { start, end } = node.position!;
       prose += text.slice(from, start.offset) + " ";
       from = end.offset!;
@@ -91,6 +89,22 @@ function proseText(node: RootContent | ElementContent): string {
     : text;
 }
 
+// A loose list wraps its labels in paragraphs. In a tight list the inline
+// text sits directly in the item, before any quotation, table or sublist.
+function itemLabel(item: ElementContent): string {
+  if (item.type !== "element" || item.tagName !== "li") return "";
+  let label = "";
+  for (const child of item.children) {
+    if (child.type === "element") {
+      const tag = child.tagName;
+      if (TEXT_BLOCKS.has(tag)) return proseText(child);
+      if (tag === "blockquote" || tag === "table" || LISTS.has(tag)) break;
+    }
+    label += proseText(child);
+  }
+  return label;
+}
+
 function setDirection(
   node: RootContent | ElementContent,
   listDirection?: Direction,
@@ -106,9 +120,11 @@ function setDirection(
   const { tagName } = node;
   let direction: Direction | undefined;
   if (LISTS.has(tagName)) {
-    // Nested lists share a marker direction. Paragraphs and quotes inside
-    // a list still follow their own words.
-    listDirection ??= estimateDirection(proseText(node));
+    // Nested lists share the outer markers. Only look at the full contents
+    // when the labels themselves have no words.
+    listDirection ??=
+      estimateDirection(node.children.map(itemLabel).join(" ")) ??
+      estimateDirection(proseText(node));
     direction = listDirection;
   } else if (tagName === "table") {
     // Translated cells can outnumber the words in the header as rows arrive.

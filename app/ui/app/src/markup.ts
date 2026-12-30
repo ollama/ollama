@@ -21,6 +21,10 @@ export function plugins(text: string, live: boolean): PluggableList {
   ];
 }
 
+export function parseMarkup(text: string, live: boolean) {
+  return unified().use(remarkParse).use(plugins(text, live)).parse(text);
+}
+
 const reply: Plugin<[string, boolean], Root> = function (text, live) {
   const split: RegExpExecArray[] = [];
   this.data("micromarkExtensions")!.push(syntax(text, live, split));
@@ -47,7 +51,7 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
           tex +
           text.slice(match.index + match[0].length);
       }
-      tree = unified().use(remarkParse).use(plugins(text, live)).parse(text);
+      tree = parseMarkup(text, live);
     }
     const end = text.trimEnd().length;
     visit(tree, (node, index, parent) => {

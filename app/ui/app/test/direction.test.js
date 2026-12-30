@@ -97,6 +97,21 @@ test("sent messages ignore code spans with matching runs of backticks", () => {
   }
 });
 
+test("formulas in sent messages stay visible without setting the direction", () => {
+  for (const [text, direction] of [
+    ["ما معنى $x + y = z$؟", "rtl"],
+    ["اشرح $$x + y = z$$", "rtl"],
+    ["اشرح \\(x + y = z\\)", "rtl"],
+    ["اشرح \\[x + y = z\\]", "rtl"],
+    ["اشرح\n\n$$\nx + y = z\n$$", "rtl"],
+    ["Explain $\\text{أهلا بكم في الدرس}$", "ltr"],
+  ]) {
+    const sent = renderToStaticMarkup(createElement(Sent, { text }));
+    assert.ok(sent.includes(`dir="${direction}"`), sent);
+    assert.ok(sent.includes(text));
+  }
+});
+
 test("each block in a streaming reply has its own direction", () => {
   const html = render(
     "Here is the translation:\n\n## العنوان\n\nمرحبا بالعالم",
@@ -127,6 +142,37 @@ test("quotes and paragraphs inside a list have their own direction", () => {
   );
   assert.match(english, /<ol dir="ltr">/);
   assert.match(english, /<p dir="rtl">الترجمة العربية هنا\./);
+});
+
+test("a growing translation leaves the list markers next to the instructions", () => {
+  const start = "1. Copy this message.\n\n   > أهلاً";
+  const quote = start + " بكم في لقاء القراءة الأسبوعي في المكتبة.";
+  const full = quote + "\n\n2. Send the invitation.";
+  for (const text of [start, quote, full]) {
+    const html = render(text, true);
+    assert.match(html, /<ol dir="ltr">/);
+    assert.match(html, /<blockquote dir="rtl">/);
+  }
+  assert.match(render(full), /<ol dir="ltr">/);
+
+  const arabic = render(
+    "- **انسخ** الرسالة.\n  > Please join us at the library on Thursday evening.\n- أرسلها.",
+  );
+  assert.match(arabic, /<ul dir="rtl">/);
+  assert.match(arabic, /<blockquote dir="ltr">/);
+});
+
+test("tables and nested lists don't set the outer list direction", () => {
+  const table = render(
+    "1. Copy.\n\n   | الزر | الترجمة |\n   |---|---|\n   | افتح | فتح ملف جديد |\n\n2. Save.",
+  );
+  assert.match(table, /<ol dir="ltr">/);
+  assert.match(table, /<table dir="rtl">/);
+  const nested = render(
+    "1. Choose.\n   - العربية\n   - فارسی\n   - اردو\n2. Save.",
+  );
+  assert.match(nested, /<ol dir="ltr">/);
+  assert.match(nested, /<ul dir="ltr">/);
 });
 
 test("a table can contain cells that read the other way", () => {
