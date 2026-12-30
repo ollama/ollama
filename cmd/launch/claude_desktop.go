@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 
 const (
 	claudeDesktopIntegrationName = "claude-desktop"
+	claudeDesktopBundleID        = "com.anthropic.claudefordesktop"
 	claudeDesktopProfileName     = "Ollama"
 	claudeDesktopProfileID       = "00000000-0000-4000-8000-000000000114"
 	claudeDesktopModelLabel      = "Ollama Cloud"
@@ -916,10 +918,11 @@ func openClaudeDesktopAfterRestart(restartAppPath string) error {
 func waitForClaudeDesktopExit(ctx context.Context) error {
 	for {
 		running, err := claudeDesktopIsRunning(ctx)
-		if err != nil {
+		// Time can also run out during the check. Report that as not quitting.
+		if err != nil && ctx.Err() == nil {
 			return fmt.Errorf("check whether Claude Desktop is running: %w", err)
 		}
-		if !running {
+		if err == nil && !running {
 			return nil
 		}
 		select {
@@ -937,9 +940,9 @@ func defaultClaudeDesktopRunning(ctx context.Context) (bool, error) {
 	)
 	switch claudeDesktopGOOS {
 	case "darwin":
-		out, err = exec.CommandContext(ctx, "pgrep", "-f", "Claude.app/Contents/MacOS/Claude").Output()
-		if exitErr := (*exec.ExitError)(nil); errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && ctx.Err() == nil {
-			return false, nil
+		out, err = claudeDesktopAppleScript(ctx, "return (apps's |count|()) > 0")
+		if err == nil {
+			return strconv.ParseBool(strings.TrimSpace(string(out)))
 		}
 	case "windows":
 		out, err = powerShell(ctx, `(Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1).Id`).Output()
@@ -1015,7 +1018,23 @@ func defaultClaudeDesktopQuitApp(ctx context.Context) error {
 		script := `Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { [void]$_.CloseMainWindow() }`
 		return powerShell(ctx, script).Run()
 	}
-	return exec.CommandContext(ctx, "osascript", "-e", `tell application "Claude" to quit`).Run()
+	// Telling Claude to quit would need permission to automate it, which may be denied.
+	_, err := claudeDesktopAppleScript(ctx, `repeat with claude in apps
+	claude's terminate()
+end repeat`)
+	return err
+}
+
+// claudeDesktopAppleScript runs script with apps set to the running copies of Claude
+// Desktop. Matching command lines instead would also find processes that only mention it.
+func claudeDesktopAppleScript(ctx context.Context, script string) ([]byte, error) {
+	out, err := exec.CommandContext(ctx, "osascript", "-e", `use framework "AppKit"
+set apps to current application's NSRunningApplication's runningApplicationsWithBundleIdentifier:"`+claudeDesktopBundleID+`"
+`+script).Output()
+	if exitErr := (*exec.ExitError)(nil); errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
+	}
+	return out, err
 }
 
 func powerShell(ctx context.Context, script string) *exec.Cmd {
