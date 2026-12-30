@@ -178,7 +178,11 @@ export type Page =
   | "apps";
 
 // An update is already downloaded. Its version can be unknown at startup.
-export type AppUpdate = { current: string; version: string };
+export type AppUpdate = {
+  current: string;
+  version: string;
+  installing?: boolean;
+};
 
 // AppState is app.state's result.
 export type AppState = {
@@ -195,7 +199,8 @@ export type AppState = {
     updates: boolean;
     reveal: boolean;
   };
-  update?: AppUpdate;
+  update?: AppUpdate | null;
+  updateSeq: number;
 };
 
 // The operating system can require the person to allow startup there.
@@ -273,7 +278,7 @@ export type Event =
   | { seq: number; type: "chat.replaced"; id: string; blocks: Block[] }
   | { seq: number; type: "chat.queued"; id: string; queued: Queued[] }
   | ({ seq: number; type: "model.pull" } & Pull)
-  | { seq: number; type: "app.update"; update: AppUpdate }
+  | { seq: number; type: "app.update"; update: AppState["update"] }
   | { seq: number; type: "app.show"; page: Page }
   | { seq: number; type: "view.toggle"; name: string }
   | { seq: number; type: "window.full"; on: boolean };

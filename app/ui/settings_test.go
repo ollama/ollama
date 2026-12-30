@@ -229,6 +229,41 @@ func TestOllamaEditsOnlyChangeSuppliedSettings(t *testing.T) {
 	}
 }
 
+func TestUpdateState(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	for _, state := range []UpdateState{UpdateReady, UpdateInstalling, UpdateReady, UpdateNone} {
+		before := s.Events.Seq()
+		s.SetUpdate(state, "v0.43.0")
+		snapshot := s.state(t.Context())
+		events, _, cancel := s.Events.Subscribe(before)
+		cancel()
+		if len(events) != 1 {
+			t.Fatalf("got %d update events", len(events))
+		}
+		var event struct {
+			Type   string
+			Update *Update
+			Seq    uint64
+		}
+		if err := json.Unmarshal(events[0].JSON, &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Type != "app.update" || snapshot.UpdateSeq != event.Seq || event.Seq <= before {
+			t.Fatalf("state %q, snapshot at %d, event %+v", state, snapshot.UpdateSeq, event)
+		}
+		for _, got := range []*Update{event.Update, snapshot.Update} {
+			if state == UpdateNone {
+				if got != nil {
+					t.Fatalf("expected cleared update, got %+v", got)
+				}
+			} else if got == nil || got.Version != "0.43.0" || got.Installing != (state == UpdateInstalling) {
+				t.Fatalf("state %q, got %+v", state, got)
+			}
+		}
+	}
+}
+
 func TestSettingsNotifyAutoUpdateAfterSave(t *testing.T) {
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()
