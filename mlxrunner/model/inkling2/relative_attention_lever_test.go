@@ -26,6 +26,26 @@ func leverUniform(seed uint64, dims ...int) *mlx.Array {
 	return mlx.FromValues(values, dims...)
 }
 
+func checkPrologueOutputs(t *mlxtest.T, label string, got, want []*mlx.Array) {
+	t.Helper()
+	names := [...]string{"q", "k", "v", "table", "sink"}
+	counts := mlx.ScopedEval(func() []*mlx.Array {
+		counts := make([]*mlx.Array, len(names))
+		for i, name := range names {
+			if got[i].Size() != want[i].Size() {
+				t.Fatalf("%s %s length = %d, want %d", label, name, got[i].Size(), want[i].Size())
+			}
+			counts[i] = mismatchCount(mlx.Contiguous(got[i], false), mlx.Contiguous(want[i], false))
+		}
+		return counts
+	})
+	for i, count := range counts {
+		if count.Int() != 0 {
+			t.Error(firstMismatch(label+" "+names[i], got[i], want[i]))
+		}
+	}
+}
+
 // TestRelativePrologueConfigsExact checks the prologue's launch shapes
 // against each other bit for bit: every (row, head, token) pair computes the
 // same reductions in the same order however its SIMD groups are arranged,
@@ -87,12 +107,8 @@ func TestRelativePrologueConfigsExact(t *testing.T) {
 						if got[0] == nil {
 							t.Fatalf("%+v tau=%v config=%v: declined", s, withTau, c)
 						}
-						for i, name := range []string{"q", "k", "v", "table", "sink"} {
-							label := fmt.Sprintf("rows=%d tokens=%d distances=%d tau=%v config=%v %s", s.rows, s.tokens, s.distances, withTau, c, name)
-							if err := requireExact(label, mlx.Contiguous(got[i], false), mlx.Contiguous(want[i], false)); err != nil {
-								t.Error(err)
-							}
-						}
+						label := fmt.Sprintf("rows=%d tokens=%d distances=%d tau=%v config=%v", s.rows, s.tokens, s.distances, withTau, c)
+						checkPrologueOutputs(t, label, got, want)
 						checked++
 					}
 				})
@@ -256,12 +272,7 @@ func TestRelativeProfileInlineBiasExact(t *testing.T) {
 							t.Fatalf("tokens %d: table=%v profile=%v", tokens, want[0] != nil, got[0] != nil)
 						}
 						got[3] = relativeTableFromProfile(got[3], projection)
-						for i, name := range []string{"q", "k", "v", "table from profile", "sink"} {
-							if err := requireExact(fmt.Sprintf("tokens=%d tau=%v %s", tokens, withTau, name),
-								mlx.Contiguous(got[i], false), mlx.Contiguous(want[i], false)); err != nil {
-								t.Error(err)
-							}
-						}
+						checkPrologueOutputs(t, fmt.Sprintf("profile tokens=%d tau=%v", tokens, withTau), got, want)
 					})
 				}
 			}

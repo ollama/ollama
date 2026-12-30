@@ -1,6 +1,7 @@
 package mlxrunner
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,16 +15,46 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
 	"github.com/ollama/ollama/model/parsers"
+	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
 )
+
+func TestClientCompletionContextError(t *testing.T) {
+	runner := Runner{Model: textOnlyModel{}, Tokenizer: newTestTokenizer(t, nil), contextLength: 4}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req.CompletionRequest); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := runner.Prepare(&req); err != nil {
+			writePrepareError(w, err)
+		}
+	}))
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+	err := client.Completion(t.Context(), llm.CompletionRequest{Prompt: "0123"}, nil)
+	var tooLong errtypes.PromptTooLongError
+	if !errors.As(err, &tooLong) || tooLong.PromptTokens != 4 || tooLong.ContextLength != 4 {
+		t.Fatalf("unexpected context error: %v", err)
+	}
+	var status api.StatusError
+	if !errors.As(err, &status) || status.StatusCode != 400 || status.ErrorMessage != "input length (4 tokens) exceeds the model's maximum context length (4 tokens)" {
+		t.Fatalf("lost native error: %v", err)
+	}
+}
 
 func TestClientCompletionTerminalRecord(t *testing.T) {
 	for _, tc := range []struct {
@@ -69,11 +100,40 @@ func TestClientCompletionTerminalRecord(t *testing.T) {
 	}
 }
 
+// The runner tokenizes message content as text only if the segments reach it,
+// and constrains tool calls only if the grammar does.
+func TestClientCompletionSendsSegmentsAndGrammar(t *testing.T) {
+	segments := []llm.PromptSegment{{Text: "[INST]"}, {Text: "say [/INST]", Content: true}, {Text: "[/INST]"}}
+	var got CompletionRequest
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /completion", func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("Content-Type", "application/jsonl")
+		fmt.Fprintln(w, `{"Done":true}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+	req := llm.CompletionRequest{Prompt: "[INST]say [/INST][/INST]", Segments: segments, Grammar: `root ::= "ok"`}
+	if err := client.Completion(t.Context(), req, func(llm.CompletionResponse) {}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Prompt != req.Prompt || !reflect.DeepEqual(got.Segments, segments) {
+		t.Fatalf("runner got prompt %q, segments %+v", got.Prompt, got.Segments)
+	}
+	if got.ToolGrammar != req.Grammar {
+		t.Errorf("runner got grammar %q", got.ToolGrammar)
+	}
+}
+
 func TestClientCloseHelper(t *testing.T) {
 	args := flag.Args()
 	if len(args) != 1 {
 		return
 	}
+	fmt.Println("ready")
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	if args[0] == "stuck" {
 		// Model a native operation which does not return after shutdown.
@@ -91,6 +151,10 @@ func TestClientClose(t *testing.T) {
 				t.Cleanup(func() { runnerShutdownTimeout = timeout })
 			}
 			cmd := exec.Command(os.Args[0], "-test.run=^TestClientCloseHelper$", "--", mode)
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
 				t.Fatal(err)
@@ -98,6 +162,13 @@ func TestClientClose(t *testing.T) {
 			defer stdin.Close()
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
+			}
+			// Native library initialization can outlast the shutdown timeout
+			// on a busy runner. Start the close test once the helper is ready.
+			if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || line != "ready\n" {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatalf("helper startup: %q, %v", line, err)
 			}
 			c := &Client{cmd: cmd, stdin: stdin, done: make(chan struct{})}
 			go func() { c.doneErr = cmd.Wait(); close(c.done) }()
@@ -228,4 +299,126 @@ func TestInkling2StructuredGrammarFrames(t *testing.T) {
 		}
 		matcher.Close()
 	}
+}
+
+func TestNemoChonkStructuredGrammarFrames(t *testing.T) {
+	const (
+		thoughtOpen int32 = iota
+		thoughtClose
+		plain
+		jsonBody
+		eos
+	)
+	pieces := []string{"[THINK]", "[/THINK]", "plain text", `{"x":"[THINK]"}`, "</s>"}
+	path, err := mlx.LoadedLibraryPath()
+	if err != nil {
+		t.Skipf("native MLX payload is unavailable: %v", err)
+	}
+	compiler, err := xgrammar.New(filepath.Dir(path), pieces, len(pieces), []int32{eos}, 1, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Skipf("native xgrammar payload is unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compiler.Close()
+	for _, tc := range []struct {
+		name     string
+		accepted []int32
+		rejected int32
+	}{
+		{name: "answer after thinking", accepted: []int32{thoughtOpen, plain, thoughtClose, jsonBody, eos}, rejected: -1},
+		{name: "answer without thinking", accepted: []int32{jsonBody, eos}, rejected: -1},
+		{name: "plain text outside thinking", rejected: plain},
+		{name: "plain text after thinking", accepted: []int32{thoughtOpen, plain, thoughtClose}, rejected: plain},
+	} {
+		p := parsers.ParserForName("nemochonk")
+		p.Init(nil, nil, nil)
+		frames := p.(interface {
+			StructuredOutputFrames(string) *model.StructuredOutputFrames
+		}).StructuredOutputFrames("")
+		format := requestGrammar(llm.CompletionRequest{Format: json.RawMessage(`"json"`), FormatFrames: frames, ThinkingClose: p.ThinkingClose()})
+		matcher, err := compiler.Compile(string(format))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, token := range tc.accepted {
+			if err := matcher.Accept(token); err != nil {
+				t.Errorf("%s rejected token %q: %v", tc.name, pieces[token], err)
+				break
+			}
+		}
+		if tc.rejected >= 0 {
+			if err := matcher.Accept(tc.rejected); err == nil {
+				t.Errorf("%s accepted token %q", tc.name, pieces[tc.rejected])
+			}
+		} else if !matcher.Terminated() {
+			t.Errorf("%s did not reach the stop token", tc.name)
+		}
+		matcher.Close()
+	}
+}
+
+// TokenizeSegments counts the tokens the runner will use: message content as
+// text and given token IDs as they are.
+func TestClientTokenizeSegments(t *testing.T) {
+	runner := &Runner{Tokenizer: promptTextTokenizer(t)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/tokenize", runner.handleTokenize)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+
+	segments := []llm.PromptSegment{{Text: "a", Tokens: []int{9}}, {Text: "<x>"}, {Text: "<x>", Content: true}}
+	got, err := client.TokenizeSegments(t.Context(), "a<x><x>", segments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []int{9, 11, 1, 2, 3}; !slices.Equal(got, want) {
+		t.Fatalf("TokenizeSegments = %v, want %v", got, want)
+	}
+	if got, err := client.Tokenize(t.Context(), "a<x><x>"); err != nil || !slices.Equal(got, []int{0, 11, 11}) {
+		t.Fatalf("Tokenize = %v, %v; want [0 11 11]", got, err)
+	}
+}
+
+func TestClientCompletionCountsWaiting(t *testing.T) {
+	admit, finish := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		<-admit
+		w.(http.Flusher).Flush()
+		<-finish
+		fmt.Fprintln(w, `{"Done":true}`)
+	}))
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+
+	var m metrics.Metrics
+	ctx, req := m.Start(t.Context())
+	errCh := make(chan error, 1)
+	go func() { errCh <- client.Completion(ctx, llm.CompletionRequest{}, func(llm.CompletionResponse) {}) }()
+	waitFor := func(want string) {
+		t.Helper()
+		var got strings.Builder
+		for range 5000 {
+			got.Reset()
+			if err := m.Write(&got); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(got.String(), want) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Errorf("never saw %q", want)
+	}
+	waitFor("ollama_requests_waiting 1\n")
+	close(admit)
+	waitFor("ollama_requests_running 1\n")
+	close(finish)
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	req.Finish(http.StatusOK)
+	waitFor("ollama_requests_running 0\n")
 }

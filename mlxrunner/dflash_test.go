@@ -748,7 +748,7 @@ func TestBlockSelectorProposalAndRejection(t *testing.T) {
 			position := 0
 			spec := testSpeculationSession(r, caches[:1])
 			spec.spec.slotID = tc.slot
-			results, accepted, _, err := spec.accept(&position, sampler.Result{Token: mlx.FromValues([]int32{1}, 1)}, candidates, nil)
+			results, accepted, _, err := spec.accept(&position, sampler.Result{Token: mlx.FromValues([]int32{1}, 1)}, candidates, nil, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

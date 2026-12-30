@@ -205,7 +205,7 @@ var (
 	serverCmd   *exec.Cmd
 )
 
-func startServer(t *testing.T, ctx context.Context, ollamaHost string) error {
+func startServer(t *testing.T, ollamaHost string) error {
 	// Make sure the server has been built
 	CLIName, err := filepath.Abs("../ollama")
 	if err != nil {
@@ -324,17 +324,13 @@ func pullStallDuration(total int64) time.Duration {
 	return min(timeout, 15*time.Minute)
 }
 
-var serverProcMutex sync.Mutex
-
 // Returns an Client, the testEndpoint, and a cleanup function, fails the test on errors
 // Starts the server if needed
 func InitServerConnection(ctx context.Context, t *testing.T) (*api.Client, string, func()) {
 	client, testEndpoint := GetTestEndpoint()
 	cleanup := func() {}
 	if os.Getenv("OLLAMA_TEST_EXISTING") == "" && runtime.GOOS != "windows" {
-		var err error
-		err = startServer(t, ctx, testEndpoint)
-		if err != nil {
+		if err := startServer(t, testEndpoint); err != nil {
 			t.Fatal(err)
 		}
 		cleanup = func() {
@@ -717,10 +713,19 @@ func skipIfMLXUnsupported(t *testing.T, err error) {
 		return
 	}
 	targetGOOS, targetGOARCH := targetPlatform()
-	if targetGOOS == "darwin" && targetGOARCH == "arm64" {
-		return
+	if mlxUnsupported(err.Error(), targetGOOS, targetGOARCH, os.Getenv("OLLAMA_TEST_HOST_NVIDIA")) {
+		t.Skipf("MLX not available on target %s/%s (runner %s/%s): %v", targetGOOS, targetGOARCH, runtime.GOOS, runtime.GOARCH, err)
 	}
-	msg := err.Error()
+}
+
+func mlxUnsupported(msg, goos, goarch, nvidia string) bool {
+	if (goos == "darwin" && goarch == "arm64") || strings.Contains(msg, "panic:") {
+		return false
+	}
+	// A broken driver can hide a GPU. Require independent hardware evidence.
+	if strings.Contains(msg, "MLX CUDA initialization failed: no CUDA device available") {
+		return goos == "windows" && nvidia == "absent"
+	}
 	for _, s := range []string{
 		"MLX not available:",
 		"failed to load MLX dynamic library",
@@ -729,7 +734,34 @@ func skipIfMLXUnsupported(t *testing.T, err error) {
 		"MLX is not supported on",
 	} {
 		if strings.Contains(msg, s) {
-			t.Skipf("MLX not available on target %s/%s (runner %s/%s): %v", targetGOOS, targetGOARCH, runtime.GOOS, runtime.GOARCH, err)
+			return true
+		}
+	}
+	return false
+}
+
+func TestMLXUnsupported(t *testing.T) {
+	const missing = "mlx runner failed: Error: MLX CUDA initialization failed: no CUDA device available"
+	const noLibrary = "MLX not available: failed to load MLX dynamic library"
+
+	for _, tc := range []struct {
+		goos, arch, nvidia, msg string
+		skip                    bool
+	}{
+		{"windows", "amd64", "absent", missing, true},
+		{"windows", "amd64", "present", missing, false},
+		{"windows", "amd64", "", missing, false},
+		{"windows", "amd64", "unknown", missing, false},
+		{"linux", "amd64", "absent", missing, false},
+		{"darwin", "arm64", "absent", noLibrary, false},
+		{"windows", "amd64", "absent", "panic: mlx: string pointer is null", false},
+		{"windows", "amd64", "absent", "panic: " + missing, false},
+		{"windows", "amd64", "absent", "CUDA driver version is insufficient for CUDA runtime version", false},
+		{"windows", "amd64", "absent", "MLX CUDA initialization failed: CUDA device sm_61 is not supported", false},
+		{"windows", "amd64", "", noLibrary, true},
+	} {
+		if got := mlxUnsupported(tc.msg, tc.goos, tc.arch, tc.nvidia); got != tc.skip {
+			t.Errorf("%s/%s NVIDIA=%q: %q: skip = %v, want %v", tc.goos, tc.arch, tc.nvidia, tc.msg, got, tc.skip)
 		}
 	}
 }

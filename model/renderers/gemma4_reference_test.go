@@ -1642,6 +1642,20 @@ func TestGemma4LargeRendererOmitsEmptyThoughtBlockWhenThinkingEnabled(t *testing
 	assert.NotContains(t, got, "<|channel>thought\n<channel|>")
 }
 
+func TestGemma4RendererToolPropertyNames(t *testing.T) {
+	var tool api.Tool
+	if err := json.Unmarshal([]byte(`{"function":{"name":"record","parameters":{"type":"object","properties":{
+		"type":{"type":"string"},"a:b":{"type":"boolean"},"display name":{"type":"string"},
+		"nested":{"type":"object","properties":{"required":{"type":"integer"}}}
+	}}}}`), &tool); err != nil {
+		t.Fatal(err)
+	}
+	got := new(Gemma4Renderer).renderToolDeclaration(tool)
+	for _, key := range []string{`type:{`, `"a:b":{`, `display name:{`, `required:{`} {
+		assert.Contains(t, got, key)
+	}
+}
+
 func TestGemma4RendererCanonicalToolContinuations(t *testing.T) {
 	q := `<|"|>`
 	messages := []api.Message{

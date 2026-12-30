@@ -204,7 +204,8 @@ func (m *requestMedia) close() {
 // expandMedia tokenizes the [img-N]-tagged prompt into segments, expands
 // them in a single PrepareMedia call, and validates the authored items
 // before keying cache identity on them.
-func (r *Runner) expandMedia(mm model.MediaModel, prompt string, media []llm.MediaData) (*model.PreparedRequest, []mediaItem, error) {
+func (r *Runner) expandMedia(mm model.MediaModel, text promptText, media []llm.MediaData) (*model.PreparedRequest, []mediaItem, error) {
+	prompt := text.text
 	// A renderer can identify the genuine attachments even when text contains
 	// identical tags. Raw prompts use every indexed tag as before.
 	positioned := slices.ContainsFunc(media, func(m llm.MediaData) bool { return len(m.TagOffsets) > 0 })
@@ -225,12 +226,12 @@ func (r *Runner) expandMedia(mm model.MediaModel, prompt string, media []llm.Med
 			return nil, nil, fmt.Errorf("invalid image index: %d", id)
 		}
 
-		tokens := r.Tokenizer.Encode(prompt[start:match[0]], len(segments) == 0 && r.Tokenizer.AddBOS())
+		tokens := text.encode(r.Tokenizer, start, match[0], len(segments) == 0 && r.Tokenizer.AddBOS())
 		segments = append(segments, model.Segment{Tokens: tokens}, model.Segment{Kind: string(media[idx].Kind), Data: media[idx].Data})
 		references[idx]++
 		start = match[1]
 	}
-	tokens := r.Tokenizer.Encode(prompt[start:], len(segments) == 0 && r.Tokenizer.AddBOS())
+	tokens := text.encode(r.Tokenizer, start, len(prompt), len(segments) == 0 && r.Tokenizer.AddBOS())
 	segments = append(segments, model.Segment{Tokens: tokens})
 
 	for j, m := range media {

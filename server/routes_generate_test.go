@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -58,14 +59,24 @@ type mockRunner struct {
 	// CompletionRequest is only valid until the next call to Completion
 	llm.CompletionRequest
 	llm.CompletionResponse
-	CompletionFn  func(context.Context, llm.CompletionRequest, func(llm.CompletionResponse)) error
-	ChatRequest   llm.ChatRequest
-	ChatResponse  llm.ChatResponse
-	ChatFn        func(context.Context, llm.ChatRequest, func(llm.ChatResponse)) error
-	Template      string
-	TemplateFn    func(context.Context, llm.ChatRequest) (string, error)
-	DetokenizeFn  func(context.Context, []int) (string, error)
-	contextLength int
+	CompletionFn func(context.Context, llm.CompletionRequest, func(llm.CompletionResponse)) error
+	ChatRequest  llm.ChatRequest
+	ChatResponse llm.ChatResponse
+	ChatFn       func(context.Context, llm.ChatRequest, func(llm.ChatResponse)) error
+	Template     string
+	TemplateFn   func(context.Context, llm.ChatRequest) (string, error)
+	DetokenizeFn func(context.Context, []int) (string, error)
+	// TokenizeSegmentsFn, if set, tokenizes segmented prompts; otherwise
+	// they are tokenized whole.
+	TokenizeSegmentsFn func(context.Context, string, []llm.PromptSegment) ([]int, error)
+	contextLength      int
+}
+
+func (m *mockRunner) TokenizeSegments(ctx context.Context, prompt string, segments []llm.PromptSegment) ([]int, error) {
+	if m.TokenizeSegmentsFn != nil {
+		return m.TokenizeSegmentsFn(ctx, prompt, segments)
+	}
+	return m.Tokenize(ctx, prompt)
 }
 
 func (m *mockRunner) Completion(ctx context.Context, r llm.CompletionRequest, fn func(r llm.CompletionResponse)) error {
@@ -169,6 +180,16 @@ func newMockServer(mock *mockRunner) func(ml.SystemInfo, []ml.DeviceInfo, string
 
 func newServerWithMockRunner(t *testing.T, mock *mockRunner) *Server {
 	t.Helper()
+	return newServerWithMockRunnerTiming(t, mock, 0, 250*time.Millisecond)
+}
+
+func newServerWithDelayedMockRunner(t *testing.T, mock *mockRunner) *Server {
+	t.Helper()
+	return newServerWithMockRunnerTiming(t, mock, time.Millisecond, 250*time.Millisecond)
+}
+
+func newServerWithMockRunnerTiming(t *testing.T, mock *mockRunner, loadDelay, waitForRecovery time.Duration) *Server {
+	t.Helper()
 
 	s := &Server{
 		sched: &Scheduler{
@@ -180,8 +201,11 @@ func newServerWithMockRunner(t *testing.T, mock *mockRunner) *Server {
 			newServerFn:     newMockServer(mock),
 			getGpuFn:        getGpuFn,
 			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
+			waitForRecovery: waitForRecovery,
 			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+				if loadDelay > 0 {
+					time.Sleep(loadDelay)
+				}
 				req.successCh <- &runnerRef{llama: mock}
 				return false
 			},
@@ -360,6 +384,40 @@ func TestEmbeddingHandlersUseRunnerSelection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func createGenerationTestBlob(t *testing.T, arch string) string {
+	t.Helper()
+
+	prefix := arch
+	if arch == "gptoss" {
+		// The Harmony fixture uses Llama metadata keys.
+		prefix = "llama"
+	}
+	_, digest := createBinFile(t, gguftest.KV{
+		"general.architecture":              arch,
+		prefix + ".block_count":             uint32(1),
+		prefix + ".context_length":          uint32(8192),
+		prefix + ".embedding_length":        uint32(4096),
+		prefix + ".attention.head_count":    uint32(32),
+		prefix + ".attention.head_count_kv": uint32(8),
+		"tokenizer.ggml.tokens":             []string{""},
+		"tokenizer.ggml.scores":             []float32{0},
+		"tokenizer.ggml.token_type":         []int32{0},
+	}, []*gguftest.Tensor{
+		{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		{Name: "blk.0.attn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		{Name: "blk.0.ffn_down.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		{Name: "blk.0.ffn_gate.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		{Name: "blk.0.ffn_up.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		{Name: "blk.0.ffn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		{Name: "blk.0.attn_k.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		{Name: "blk.0.attn_output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		{Name: "blk.0.attn_q.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		{Name: "blk.0.attn_v.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+		{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
+	})
+	return digest
 }
 
 func createMinimalGGUFModel(t *testing.T, s *Server, name string, kv gguftest.KV, tmpl string, info map[string]any) {
@@ -1055,53 +1113,9 @@ func TestGenerateChat(t *testing.T) {
 		},
 	}
 
-	s := Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				// add small delay to simulate loading
-				time.Sleep(time.Millisecond)
-				req.successCh <- &runnerRef{
-					llama: &mock,
-				}
-				return false
-			},
-		},
-	}
+	s := newServerWithDelayedMockRunner(t, &mock)
 
-	go s.sched.Run(t.Context())
-
-	_, digest := createBinFile(t, gguftest.KV{
-		"general.architecture":          "llama",
-		"llama.block_count":             uint32(1),
-		"llama.context_length":          uint32(8192),
-		"llama.embedding_length":        uint32(4096),
-		"llama.attention.head_count":    uint32(32),
-		"llama.attention.head_count_kv": uint32(8),
-		"tokenizer.ggml.tokens":         []string{""},
-		"tokenizer.ggml.scores":         []float32{0},
-		"tokenizer.ggml.token_type":     []int32{0},
-	}, []*gguftest.Tensor{
-		{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_down.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_gate.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_up.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_k.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_q.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_v.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-	})
+	digest := createGenerationTestBlob(t, "llama")
 
 	w := createRequest(t, s.CreateHandler, api.CreateRequest{
 		Model: "test",
@@ -1775,53 +1789,9 @@ func TestGenerate(t *testing.T) {
 		},
 	}
 
-	s := Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				// add small delay to simulate loading
-				time.Sleep(time.Millisecond)
-				req.successCh <- &runnerRef{
-					llama: &mock,
-				}
-				return false
-			},
-		},
-	}
+	s := newServerWithDelayedMockRunner(t, &mock)
 
-	go s.sched.Run(t.Context())
-
-	_, digest := createBinFile(t, gguftest.KV{
-		"general.architecture":          "llama",
-		"llama.block_count":             uint32(1),
-		"llama.context_length":          uint32(8192),
-		"llama.embedding_length":        uint32(4096),
-		"llama.attention.head_count":    uint32(32),
-		"llama.attention.head_count_kv": uint32(8),
-		"tokenizer.ggml.tokens":         []string{""},
-		"tokenizer.ggml.scores":         []float32{0},
-		"tokenizer.ggml.token_type":     []int32{0},
-	}, []*gguftest.Tensor{
-		{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_down.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_gate.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_up.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_k.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_q.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_v.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-	})
+	digest := createGenerationTestBlob(t, "llama")
 
 	w := createRequest(t, s.CreateHandler, api.CreateRequest{
 		Model: "test",
@@ -2275,49 +2245,9 @@ func TestGenerateLogprobs(t *testing.T) {
 			return nil
 		}
 
-		s := &Server{
-			sched: &Scheduler{
-				pendingReqCh:    make(chan *LlmRequest, 1),
-				finishedReqCh:   make(chan *LlmRequest, 1),
-				expiredCh:       make(chan *runnerRef, 1),
-				unloadedCh:      make(chan any, 1),
-				loaded:          make(map[string]*runnerRef),
-				newServerFn:     newMockServer(mock),
-				getGpuFn:        getGpuFn,
-				getSystemInfoFn: getSystemInfoFn,
-				waitForRecovery: 250 * time.Millisecond,
-				loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-					req.successCh <- &runnerRef{llama: mock}
-					return false
-				},
-			},
-		}
+		s := newServerWithMockRunner(t, mock)
 
-		go s.sched.Run(t.Context())
-
-		_, digest := createBinFile(t, gguftest.KV{
-			"general.architecture":          "llama",
-			"llama.block_count":             uint32(1),
-			"llama.context_length":          uint32(8192),
-			"llama.embedding_length":        uint32(4096),
-			"llama.attention.head_count":    uint32(32),
-			"llama.attention.head_count_kv": uint32(8),
-			"tokenizer.ggml.tokens":         []string{""},
-			"tokenizer.ggml.scores":         []float32{0},
-			"tokenizer.ggml.token_type":     []int32{0},
-		}, []*gguftest.Tensor{
-			{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_down.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_gate.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_up.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_k.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_q.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_v.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		})
+		digest := createGenerationTestBlob(t, "llama")
 
 		if w := createRequest(t, s.CreateHandler, api.CreateRequest{
 			Model:    "test-logprob-bytes",
@@ -2405,49 +2335,9 @@ func TestGenerateLogprobsWithBuiltinParser(t *testing.T) {
 		return nil
 	}
 
-	s := Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				req.successCh <- &runnerRef{llama: &mock}
-				return false
-			},
-		},
-	}
+	s := newServerWithMockRunner(t, &mock)
 
-	go s.sched.Run(t.Context())
-
-	_, digest := createBinFile(t, gguftest.KV{
-		"general.architecture":          "llama",
-		"llama.block_count":             uint32(1),
-		"llama.context_length":          uint32(8192),
-		"llama.embedding_length":        uint32(4096),
-		"llama.attention.head_count":    uint32(32),
-		"llama.attention.head_count_kv": uint32(8),
-		"tokenizer.ggml.tokens":         []string{""},
-		"tokenizer.ggml.scores":         []float32{0},
-		"tokenizer.ggml.token_type":     []int32{0},
-	}, []*gguftest.Tensor{
-		{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_down.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_gate.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_up.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_k.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_q.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_v.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-	})
+	digest := createGenerationTestBlob(t, "llama")
 
 	if w := createRequest(t, s.CreateHandler, api.CreateRequest{
 		Model:    "test-generate-logprob-parser",
@@ -2569,49 +2459,9 @@ func TestChatLogprobs(t *testing.T) {
 			return nil
 		}
 
-		s := &Server{
-			sched: &Scheduler{
-				pendingReqCh:    make(chan *LlmRequest, 1),
-				finishedReqCh:   make(chan *LlmRequest, 1),
-				expiredCh:       make(chan *runnerRef, 1),
-				unloadedCh:      make(chan any, 1),
-				loaded:          make(map[string]*runnerRef),
-				newServerFn:     newMockServer(mock),
-				getGpuFn:        getGpuFn,
-				getSystemInfoFn: getSystemInfoFn,
-				waitForRecovery: 250 * time.Millisecond,
-				loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-					req.successCh <- &runnerRef{llama: mock}
-					return false
-				},
-			},
-		}
+		s := newServerWithMockRunner(t, mock)
 
-		go s.sched.Run(t.Context())
-
-		_, digest := createBinFile(t, gguftest.KV{
-			"general.architecture":          "llama",
-			"llama.block_count":             uint32(1),
-			"llama.context_length":          uint32(8192),
-			"llama.embedding_length":        uint32(4096),
-			"llama.attention.head_count":    uint32(32),
-			"llama.attention.head_count_kv": uint32(8),
-			"tokenizer.ggml.tokens":         []string{""},
-			"tokenizer.ggml.scores":         []float32{0},
-			"tokenizer.ggml.token_type":     []int32{0},
-		}, []*gguftest.Tensor{
-			{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_down.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_gate.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_up.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_k.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_q.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_v.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		})
+		digest := createGenerationTestBlob(t, "llama")
 
 		if w := createRequest(t, s.CreateHandler, api.CreateRequest{
 			Model: "test-chat-logprob-bytes",
@@ -2680,51 +2530,10 @@ func TestChatWithPromptEndingInThinkTag(t *testing.T) {
 			},
 		}
 
-		s := &Server{
-			sched: &Scheduler{
-				pendingReqCh:    make(chan *LlmRequest, 1),
-				finishedReqCh:   make(chan *LlmRequest, 1),
-				expiredCh:       make(chan *runnerRef, 1),
-				unloadedCh:      make(chan any, 1),
-				loaded:          make(map[string]*runnerRef),
-				newServerFn:     newMockServer(mock),
-				getGpuFn:        getGpuFn,
-				getSystemInfoFn: getSystemInfoFn,
-				waitForRecovery: 250 * time.Millisecond,
-				loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-					time.Sleep(time.Millisecond)
-					req.successCh <- &runnerRef{llama: mock}
-					return false
-				},
-			},
-		}
-
-		go s.sched.Run(t.Context())
+		s := newServerWithDelayedMockRunner(t, mock)
 
 		// Create a model with thinking support
-		_, digest := createBinFile(t, gguftest.KV{
-			"general.architecture":          "llama",
-			"llama.block_count":             uint32(1),
-			"llama.context_length":          uint32(8192),
-			"llama.embedding_length":        uint32(4096),
-			"llama.attention.head_count":    uint32(32),
-			"llama.attention.head_count_kv": uint32(8),
-			"tokenizer.ggml.tokens":         []string{""},
-			"tokenizer.ggml.scores":         []float32{0},
-			"tokenizer.ggml.token_type":     []int32{0},
-		}, []*gguftest.Tensor{
-			{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_down.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_gate.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_up.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.ffn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_k.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_q.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "blk.0.attn_v.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		})
+		digest := createGenerationTestBlob(t, "llama")
 
 		// Create model with thinking template that adds <think> at the end
 		w := createRequest(t, s.CreateHandler, api.CreateRequest{
@@ -2911,50 +2720,9 @@ func TestChatFormatWithThinkFalse(t *testing.T) {
 				},
 			}
 
-			s := &Server{
-				sched: &Scheduler{
-					pendingReqCh:    make(chan *LlmRequest, 1),
-					finishedReqCh:   make(chan *LlmRequest, 1),
-					expiredCh:       make(chan *runnerRef, 1),
-					unloadedCh:      make(chan any, 1),
-					loaded:          make(map[string]*runnerRef),
-					newServerFn:     newMockServer(mock),
-					getGpuFn:        getGpuFn,
-					getSystemInfoFn: getSystemInfoFn,
-					waitForRecovery: 250 * time.Millisecond,
-					loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-						time.Sleep(time.Millisecond)
-						req.successCh <- &runnerRef{llama: mock}
-						return false
-					},
-				},
-			}
+			s := newServerWithDelayedMockRunner(t, mock)
 
-			go s.sched.Run(t.Context())
-
-			_, digest := createBinFile(t, gguftest.KV{
-				"general.architecture":          "llama",
-				"llama.block_count":             uint32(1),
-				"llama.context_length":          uint32(8192),
-				"llama.embedding_length":        uint32(4096),
-				"llama.attention.head_count":    uint32(32),
-				"llama.attention.head_count_kv": uint32(8),
-				"tokenizer.ggml.tokens":         []string{""},
-				"tokenizer.ggml.scores":         []float32{0},
-				"tokenizer.ggml.token_type":     []int32{0},
-			}, []*gguftest.Tensor{
-				{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-				{Name: "blk.0.attn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-				{Name: "blk.0.ffn_down.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-				{Name: "blk.0.ffn_gate.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-				{Name: "blk.0.ffn_up.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-				{Name: "blk.0.ffn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-				{Name: "blk.0.attn_k.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-				{Name: "blk.0.attn_output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-				{Name: "blk.0.attn_q.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-				{Name: "blk.0.attn_v.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-				{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-			})
+			digest := createGenerationTestBlob(t, "llama")
 
 			modelName := "test-" + parserName + "-parser"
 			w := createRequest(t, s.CreateHandler, api.CreateRequest{
@@ -3041,29 +2809,7 @@ func TestGenerateUnload(t *testing.T) {
 
 	go s.sched.Run(t.Context())
 
-	_, digest := createBinFile(t, gguftest.KV{
-		"general.architecture":          "llama",
-		"llama.block_count":             uint32(1),
-		"llama.context_length":          uint32(8192),
-		"llama.embedding_length":        uint32(4096),
-		"llama.attention.head_count":    uint32(32),
-		"llama.attention.head_count_kv": uint32(8),
-		"tokenizer.ggml.tokens":         []string{""},
-		"tokenizer.ggml.scores":         []float32{0},
-		"tokenizer.ggml.token_type":     []int32{0},
-	}, []*gguftest.Tensor{
-		{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_down.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_gate.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_up.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_k.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_q.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_v.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-	})
+	digest := createGenerationTestBlob(t, "llama")
 
 	w := createRequest(t, s.CreateHandler, api.CreateRequest{
 		Model:  "test",
@@ -3122,52 +2868,9 @@ func TestGenerateWithImages(t *testing.T) {
 		},
 	}
 
-	s := Server{
-		sched: &Scheduler{
-			pendingReqCh:    make(chan *LlmRequest, 1),
-			finishedReqCh:   make(chan *LlmRequest, 1),
-			expiredCh:       make(chan *runnerRef, 1),
-			unloadedCh:      make(chan any, 1),
-			loaded:          make(map[string]*runnerRef),
-			newServerFn:     newMockServer(&mock),
-			getGpuFn:        getGpuFn,
-			getSystemInfoFn: getSystemInfoFn,
-			waitForRecovery: 250 * time.Millisecond,
-			loadFn: func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
-				time.Sleep(time.Millisecond)
-				req.successCh <- &runnerRef{
-					llama: &mock,
-				}
-				return false
-			},
-		},
-	}
+	s := newServerWithDelayedMockRunner(t, &mock)
 
-	go s.sched.Run(t.Context())
-
-	_, digest := createBinFile(t, gguftest.KV{
-		"general.architecture":          "llama",
-		"llama.block_count":             uint32(1),
-		"llama.context_length":          uint32(8192),
-		"llama.embedding_length":        uint32(4096),
-		"llama.attention.head_count":    uint32(32),
-		"llama.attention.head_count_kv": uint32(8),
-		"tokenizer.ggml.tokens":         []string{""},
-		"tokenizer.ggml.scores":         []float32{0},
-		"tokenizer.ggml.token_type":     []int32{0},
-	}, []*gguftest.Tensor{
-		{Name: "token_embd.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_down.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_gate.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_up.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.ffn_norm.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_k.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_q.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "blk.0.attn_v.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-		{Name: "output.weight", Shape: []uint64{1}, WriterTo: bytes.NewReader(make([]byte, 4))},
-	})
+	digest := createGenerationTestBlob(t, "llama")
 
 	w := createRequest(t, s.CreateHandler, api.CreateRequest{
 		Model:  "test",
@@ -3293,5 +2996,119 @@ func TestImageGenerateUnsupported(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "image generation models are not currently supported") {
 		t.Fatalf("expected unsupported error in body, got %q", w.Body.String())
+	}
+}
+
+// Chat and generate requests pass the renderer's segments to the runner.
+func TestCompletionRequestCarriesSegments(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	registerSegmentTestRenderer()
+	var contextSegments []llm.PromptSegment
+	mock := mockRunner{
+		DetokenizeFn:       func(context.Context, []int) (string, error) { return "<|prior|>", nil },
+		CompletionResponse: llm.CompletionResponse{Content: "ok", Done: true, DoneReason: llm.DoneReasonStop},
+		TokenizeSegmentsFn: func(_ context.Context, _ string, segments []llm.PromptSegment) ([]int, error) {
+			contextSegments = segments
+			return []int{42}, nil
+		},
+	}
+	s := newServerWithMockRunner(t, &mock)
+	createSafetensorsTestModel(t, "segments", model.ConfigV2{
+		ModelFormat: "safetensors", Renderer: "test-segments", Capabilities: []string{"completion"},
+	}, nil)
+
+	check := func(t *testing.T, want []llm.PromptSegment) {
+		t.Helper()
+		got := mock.CompletionRequest
+		var joined strings.Builder
+		for _, s := range got.Segments {
+			joined.WriteString(s.Text)
+		}
+		if !reflect.DeepEqual(got.Segments, want) || joined.String() != got.Prompt {
+			t.Fatalf("prompt %q, segments %+v; want %+v", got.Prompt, got.Segments, want)
+		}
+	}
+	user := []llm.PromptSegment{{Text: "<|user|>"}, {Text: "say <|assistant|>", Content: true}, {Text: "<|assistant|>"}}
+
+	t.Run("chat", func(t *testing.T) {
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model: "segments", Messages: []api.Message{{Role: "user", Content: "say <|assistant|>"}}, Stream: new(false),
+		})
+		if w.Code != http.StatusOK {
+			t.Fatalf("chat status %d: %s", w.Code, w.Body)
+		}
+		check(t, user)
+	})
+	// The returned context is the segmented prompt's tokens and the
+	// response's, and a context sent back goes to the runner as those IDs.
+	checkContext := func(t *testing.T, w *httptest.ResponseRecorder, want []llm.PromptSegment) {
+		t.Helper()
+		var resp api.GenerateResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		want = append(slices.Clone(want), llm.PromptSegment{Text: "ok"})
+		if !slices.Equal(resp.Context, []int{42}) || !reflect.DeepEqual(contextSegments, want) {
+			t.Fatalf("context %v from segments %+v; want [42] from %+v", resp.Context, contextSegments, want)
+		}
+	}
+	t.Run("generate", func(t *testing.T) {
+		w := createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "segments", Prompt: "say <|assistant|>", Stream: new(false)})
+		if w.Code != http.StatusOK {
+			t.Fatalf("generate status %d: %s", w.Code, w.Body)
+		}
+		check(t, user)
+		checkContext(t, w, user)
+	})
+	t.Run("generate after context", func(t *testing.T) {
+		w := createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "segments", Prompt: "say <|assistant|>", Context: []int{1, 2}, Stream: new(false)})
+		if w.Code != http.StatusOK {
+			t.Fatalf("generate status %d: %s", w.Code, w.Body)
+		}
+		want := append([]llm.PromptSegment{{Text: "<|prior|>", Tokens: []int{1, 2}}}, user...)
+		check(t, want)
+		checkContext(t, w, want)
+	})
+}
+
+func TestGenerateWithInheritedAdapter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	s := newServerWithMockRunner(t, &mockRunner{})
+	createMinimalGGUFModel(t, s, "lora-model", nil, "{{ .Prompt }}", nil)
+
+	// Existing manifests can still carry adapters even though new imports cannot.
+	name := model.ParseName("lora-model")
+	mf, err := manifest.ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, digest := createBinFile(t, gguftest.KV{"general.type": "adapter", "adapter.type": "lora"}, nil)
+	adapter, err := manifest.NewLayerFromLayer(digest, manifest.MediaTypeImageAdapter, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.WriteManifest(name, mf.Config, append(mf.Layers, adapter)); err != nil {
+		t.Fatal(err)
+	}
+
+	w := createRequest(t, s.CreateHandler, api.CreateRequest{Model: "derived", From: "lora-model", Stream: new(false)})
+	if w.Code != http.StatusOK {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	m, err := GetModel("derived")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := manifest.BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.AdapterPaths, []string{path}) || !strings.Contains(m.String(), "ADAPTER ") {
+		t.Fatalf("missing inherited adapter %q in %v or Modelfile %s", path, m.AdapterPaths, m)
+	}
+	w = createRequest(t, s.GenerateHandler, api.GenerateRequest{Model: "derived", Prompt: "hi", Stream: new(false)})
+	if w.Code != http.StatusOK {
+		t.Fatalf("generate: %d %s", w.Code, w.Body)
 	}
 }

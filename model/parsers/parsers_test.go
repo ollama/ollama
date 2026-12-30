@@ -104,14 +104,16 @@ func TestThinkingClose(t *testing.T) {
 		{parser: "lfm2", think: think(true)},
 		{parser: "nemotron-3-nano", want: thinkTag},
 		{parser: "nemotron-3-nano", think: think(false)},
+		{parser: "nemotron-cascade-3", want: thinkTag},
+		{parser: "nemotron-cascade-3", think: think(false)},
 		{parser: "olmo3-think", want: thinkTag},
 		{parser: "olmo3-think", lastMessage: contentPrefill},
 		{parser: "olmo3"},
 		{parser: "laguna", think: think(true), want: thinkTag},
 		{parser: "laguna"},
 		{parser: "ministral", think: think(true)},
-		{parser: "glimmer", want: []string{"<|start|>assistant to=user<|message|>", "<|start|>assistant<|message|>"}},
-		{parser: "glimmer", think: think(false)},
+		{parser: "glimmer", want: []string{" to=user<|message|>", "<|start|>assistant<|message|>"}},
+		{parser: "glimmer", think: think(false), want: []string{" to=user<|message|>", "<|start|>assistant<|message|>"}},
 		{parser: "harmony", want: []string{
 			"<|end|><|start|>assistant<|channel|>final<|message|>",
 			"<|end|><|start|>assistant<|channel|>final <|constrain|>json<|message|>",
@@ -149,6 +151,7 @@ func TestBuiltInParsersStillWork(t *testing.T) {
 		{"harmony"},
 		{"nemotron-3-nano"},
 		{"nemotron-3.5-nano"},
+		{"nemotron-cascade-3"},
 	}
 
 	for _, tt := range tests {

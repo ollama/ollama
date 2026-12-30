@@ -18,7 +18,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/nn"
 	sampler "github.com/ollama/ollama/mlxrunner/sample"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 // The MTP fakes make hidden state and logits the same tensor (Forward returns
@@ -308,7 +308,7 @@ func TestAcceptMTPDraftsGreedyAcceptAll(t *testing.T) {
 
 		spec := testSpeculationSession(r, caches)
 		current := sampler.Result{Token: mlx.FromValues([]int32{1}, 1)}
-		results, accepted, observed, err := spec.accept(&position, current, candidates, nil)
+		results, accepted, observed, err := spec.accept(&position, current, candidates, nil, 0)
 		if err != nil {
 			t.Fatalf("accept: %v", err)
 		}
@@ -343,7 +343,7 @@ func TestAcceptMTPDraftsGreedyMismatch(t *testing.T) {
 
 		spec := testSpeculationSession(r, caches)
 		current := sampler.Result{Token: mlx.FromValues([]int32{1}, 1)}
-		results, accepted, observed, err := spec.accept(&position, current, candidates, nil)
+		results, accepted, observed, err := spec.accept(&position, current, candidates, nil, 0)
 		if err != nil {
 			t.Fatalf("accept: %v", err)
 		}
@@ -380,7 +380,7 @@ func TestAcceptMTPDraftsGreedyEOS(t *testing.T) {
 
 		spec := testSpeculationSession(r, caches)
 		current := sampler.Result{Token: mlx.FromValues([]int32{1}, 1)}
-		results, accepted, observed, err := spec.accept(&position, current, candidates, nil)
+		results, accepted, observed, err := spec.accept(&position, current, candidates, nil, 0)
 		if err != nil {
 			t.Fatalf("accept: %v", err)
 		}

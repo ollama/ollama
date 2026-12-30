@@ -21,6 +21,7 @@ import (
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
@@ -588,7 +589,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			var loadErr error
 			f, loadErr = llm.LoadModel(req.model.ModelPath, 1024, req.model.ModelShardPaths...)
 			if loadErr != nil {
-				slog.Info("failed to load model metadata", "model", req.model.ModelPath, "error", loadErr)
+				slog.Warn("failed to load model metadata", "model", req.model.ModelPath, "error", loadErr)
 				req.errCh <- loadErr
 				s.loadedMu.Unlock()
 				return false
@@ -650,7 +651,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			llama, err = mlxrunner.NewClient(req.model.ShortName, req.opts.NumCtx, req.numCtxAuto)
 		}
 		if err != nil {
-			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
+			slog.Warn("failed to create server", "model", req.model.ShortName, "error", err)
 			req.errCh <- err
 			s.loadedMu.Unlock()
 			return false
@@ -701,7 +702,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			return true
 		}
 
-		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
+		slog.Warn("Load failed", "model", req.model.ModelPath, "error", err)
 		s.activeLoading.Close()
 		s.activeLoading = nil
 
@@ -813,6 +814,7 @@ iGPUScan:
 			return
 		}
 		slog.Debug("finished setting up", "runner", runner)
+		runner.unloaded = metrics.FromContext(req.ctx).ModelLoaded(lastMemorySize(llama))
 		if runner.pid < 0 {
 			runner.pid = llama.Pid()
 		}
@@ -1410,6 +1412,7 @@ type runnerRef struct {
 	refCount uint // prevent unloading if > 0
 
 	llama        llm.LlamaServer
+	unloaded     func()
 	pid          int
 	loading      bool          // True only during initial load, then false forever
 	gpus         []ml.DeviceID // Recorded at time of provisioning
@@ -1443,6 +1446,9 @@ func (runner *runnerRef) unload() {
 	}
 	if runner.llama != nil {
 		runner.llama.Close()
+	}
+	if runner.unloaded != nil {
+		runner.unloaded()
 	}
 	runner.model.Store(nil)
 	runner.Options = nil

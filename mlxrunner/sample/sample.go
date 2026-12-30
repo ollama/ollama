@@ -536,6 +536,17 @@ func (s *Sampler) Bernoulli(seqID int, p *mlx.Array) *mlx.Array {
 	return mlx.BernoulliWithKey(p, slot.nextRandomKey())
 }
 
+// RandomPosition is how many draws seqID's seeded RNG stream has made.
+func (s *Sampler) RandomPosition(seqID int) uint64 {
+	return s.mustSlot("RandomPosition", seqID).randomCounter
+}
+
+// SetRandomPosition moves seqID's seeded RNG stream to position, so draws made
+// provisionally can be given back or kept.
+func (s *Sampler) SetRandomPosition(seqID int, position uint64) {
+	s.mustSlot("SetRandomPosition", seqID).randomCounter = position
+}
+
 // Greedy reports whether seqID decodes greedily, where SampleCandidates
 // proposes point masses.
 func (s *Sampler) Greedy(seqID int) bool {

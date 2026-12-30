@@ -5,6 +5,13 @@ import (
 	"fmt"
 	"math"
 	"slices"
+
+	modelmolmo3 "github.com/ollama/ollama/model/molmo3"
+)
+
+const (
+	molmo3CropSize  = 378
+	molmo3PatchSize = 14
 )
 
 type processorConfig struct {
@@ -40,7 +47,7 @@ func validateProcessorConfig(data []byte) error {
 	if !slices.Equal(image.ImageMean, []float32{0.5, 0.5, 0.5}) || !slices.Equal(image.ImageStd, []float32{0.5, 0.5, 0.5}) {
 		return fmt.Errorf("unsupported image_mean or image_std")
 	}
-	if image.MaxCrops != 8 {
+	if image.MaxCrops != modelmolmo3.DefaultMaxCrops {
 		return fmt.Errorf("unsupported max_crops %d", image.MaxCrops)
 	}
 	if !slices.Equal(image.OverlapMargins, []int{4, 4}) {

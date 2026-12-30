@@ -169,9 +169,9 @@ func TestSortedKernelThreshold(t *testing.T) {
 	})
 }
 
-// TestSparseMoESortedMatchesPerRoute runs MoE forwards in and past the padded
-// band against the per-route graph.
-func TestSparseMoESortedMatchesPerRoute(t *testing.T) {
+// TestSparseMoEMatchesPerRoute compares the short fallback and sorted
+// forwards in and past the padded band with the per-route graph.
+func TestSparseMoEMatchesPerRoute(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() || !mlx.GPUIsAvailable() {
 			t.Skip("Metal GPU unavailable")
@@ -199,15 +199,23 @@ func TestSparseMoESortedMatchesPerRoute(t *testing.T) {
 			SharedGate: linear(1, hidden),
 			Shared:     &denseMLP{GateProj: linear(width, hidden), UpProj: linear(width, hidden), DownProj: linear(hidden, width)},
 		}
+		sharedGate := &countingLinear{LinearLayer: m.SharedGate}
+		m.SharedGate = sharedGate
 		// Routed outputs as large as the shared expert's, so a routed error
 		// cannot hide behind it.
 		m.Down.GlobalScale = mlx.MulScalar(m.Down.GlobalScale, 16)
 		cfg := &Config{HiddenSize: hidden, NumExperts: experts, NumExpertsPerTok: testTopK}
 		f32 := func(a *mlx.Array) *mlx.Array { return a.AsType(mlx.DTypeFloat32) }
 		threshold := sortedKernelThreshold(experts) / testTopK
-		for _, rows := range []int{64, 100, threshold - 1, threshold, threshold + 5} {
+		for _, rows := range []int{64, 100, threshold - 1, threshold, threshold + 5, 1, 63} {
 			x := normal(1, 1, rows, hidden)
+			// The 128-wide bank forces a short forward to fall back after
+			// constructing the shared expert for the fused combine.
+			sharedGate.calls = 0
 			got := m.Forward(x, cfg).Reshape(rows, hidden)
+			if sharedGate.calls != 1 {
+				t.Errorf("rows %d built %d shared gates, want 1", rows, sharedGate.calls)
+			}
 
 			indices, scores := qwen3_5.RouteSoftmaxTopK(m.Gate.Forward(x), testTopK)
 			if indices == nil {

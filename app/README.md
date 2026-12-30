@@ -7,46 +7,34 @@
 
 ## Development
 
-### Desktop App
+### Run the desktop app
+
+From the repository root, install the frontend dependencies and build the UI that Go embeds in the app.
 
 ```bash
-go generate ./... &&
+cd app
+npm ci --prefix ui/app
+go generate ./ui
 go run ./cmd/app
 ```
 
-### UI Development
+Run `go generate ./ui` again after changing the frontend to update the embedded build.
 
-#### Setup
+### Develop with hot reload
 
-Install required tools:
+After the initial build, start Vite from the `app` directory.
 
 ```bash
-go install github.com/tkrajina/typescriptify-golang-structs/tscriptify@latest
+npm --prefix ui/app run dev
 ```
 
-#### Develop UI (Development Mode)
-
-1. Start the React development server (with hot-reload):
+In a second terminal, also in `app`, run the desktop app.
 
 ```bash
-cd ui/app
-npm install
-npm run dev
-```
-
-2. In a separate terminal, run the Ollama app with the `-dev` flag:
-
-```bash
-go generate ./... &&
 OLLAMA_DEBUG=1 go run ./cmd/app -dev
 ```
 
-The `-dev` flag enables:
-
-- Loading the UI from the Vite dev server at http://localhost:5173
-- Fixed UI server port at http://127.0.0.1:3001 for API requests
-- CORS headers for cross-origin requests
-- Hot-reload support for UI development
+The app loads the UI from http://localhost:5173. Use the desktop window to test features that call Go through the native message handler.
 
 ## Build
 

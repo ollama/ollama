@@ -1,5 +1,6 @@
 ---
 title: OpenAI compatibility
+sidebarTitle: Overview
 ---
 
 Connect OpenAI clients to Ollama. Ollama supports a subset of the [OpenAI API](https://platform.openai.com/docs/api-reference).
@@ -34,7 +35,7 @@ response = client.responses.create(
 print(response.output_text)
 ```
 
-Choose a [cloud model](https://ollama.com/search?c=cloud). The cloud API does not support stateful Responses, built-in web search through `/v1/responses`, or custom/freeform tool-call replay.
+Choose a [cloud model](https://ollama.com/search?c=cloud). When web search is available to your account, include `{"type":"web_search"}` in `tools` to use built-in web search with `/v1/responses`. The cloud API does not support stateful Responses or custom/freeform tool-call replay.
 
 ## Local server usage
 
@@ -410,7 +411,7 @@ Ollama supports the [OpenAI Responses API](https://platform.openai.com/docs/api-
 - [x] `think` (Ollama extension; boolean, model-defined string, or `null`)
 - [ ] `previous_response_id` (stateful v1/responses not supported)
 - [ ] `conversation` (stateful v1/responses not supported)
-- [ ] `truncation`
+- [x] `truncation` (local server, `auto` or `disabled`, defaults to `disabled`)
 
 ## Models
 
