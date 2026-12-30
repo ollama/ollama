@@ -534,7 +534,7 @@ func (t *taskSession) reviewer() string {
 	if t.cloud && !t.cloudEnabled {
 		return ""
 	}
-	return agent.DefaultReviewer(t.opts.Model, t.cloud, t.allocated)
+	return agent.DefaultReviewer(t.opts.Model, t.cloud, t.allocated, t.info)
 }
 
 func (t *taskSession) cloudReviewer() bool {
@@ -601,7 +601,7 @@ func (t *taskSession) state() chatui.SessionState {
 	if t.enabled() {
 		s.Permissions = &t.approvals
 		s.Reviewer = t.reviewer()
-		s.ReviewerPending = !t.cloud && t.override == "" && t.allocated == 0
+		s.ReviewerPending = !t.cloud && t.override == "" && t.allocated == 0 && agent.LargeEnoughToReview(t.info)
 		if t.skills != nil {
 			for _, sk := range t.skills.List() {
 				s.Commands = append(s.Commands, chatui.Command{Name: "/" + sk.Name, Description: skillDescription(sk.Description), Resolve: func(name, arg string) chatui.Invocation {

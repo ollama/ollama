@@ -312,6 +312,21 @@ func TestAgentThinkingDispatch(t *testing.T) {
 	}
 }
 
+func TestSmallModelHasNoDefaultReviewer(t *testing.T) {
+	s := taskSession{opts: runOptions{Model: "gemma4:e2b"}, info: &api.ShowResponse{
+		Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools},
+		ModelInfo:    map[string]any{"general.parameter_count": float64(5_201_169_991)},
+	}}
+	s.setMode("auto")
+	for _, allocation := range []int{0, 128 << 10} {
+		s.setAllocation(allocation)
+		state := s.state()
+		if state.ReviewerPending || state.Reviewer != "" {
+			t.Errorf("allocation %d: reviewer = %q, pending = %v", allocation, state.Reviewer, state.ReviewerPending)
+		}
+	}
+}
+
 func TestLocalTurnRefreshesRunnerAllocation(t *testing.T) {
 	for _, tc := range []struct {
 		name, selectCmd, override string
@@ -325,7 +340,10 @@ func TestLocalTurnRefreshesRunnerAllocation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
-			info := api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}
+			info := api.ShowResponse{
+				Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools},
+				ModelInfo:    map[string]any{"general.parameter_count": 32e9},
+			}
 			var allocation atomic.Int32
 			allocation.Store(int32(tc.before))
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

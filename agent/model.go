@@ -68,15 +68,26 @@ func Allocation(name string, runners []api.ProcessModelResponse, now time.Time) 
 }
 
 const (
-	DefaultCloudReviewer    = "deepseek-v4.1-flash:cloud"
-	LocalReviewerMinContext = 128 * 1024
+	DefaultCloudReviewer       = "deepseek-v4.1-flash:cloud"
+	LocalReviewerMinContext    = 128 * 1024
+	LocalReviewerMinParameters = 20_000_000_000
 )
 
-func DefaultReviewer(name string, cloud bool, allocated int) string {
+// LargeEnoughToReview uses the numeric count from /api/show. Model tags and
+// rounded display sizes aren't reliable, so an unknown count defaults to Ask.
+func LargeEnoughToReview(info *api.ShowResponse) bool {
+	if info == nil {
+		return false
+	}
+	parameters, _ := info.ModelInfo["general.parameter_count"].(float64)
+	return parameters >= LocalReviewerMinParameters
+}
+
+func DefaultReviewer(name string, cloud bool, allocated int, info *api.ShowResponse) string {
 	if cloud || modelref.HasExplicitCloudSource(name) {
 		return DefaultCloudReviewer
 	}
-	if allocated >= LocalReviewerMinContext {
+	if allocated >= LocalReviewerMinContext && LargeEnoughToReview(info) {
 		return InteractiveModelID(name, false)
 	}
 	return ""
