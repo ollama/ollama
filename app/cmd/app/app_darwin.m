@@ -501,9 +501,8 @@ static NSImage *ollamaApplicationIcon(void) {
     return;
 }
 
-/// Remove ollama from the deprecated Login Items list as we now use LaunchAgents
+/// Remove legacy Ollama login items now that we use a launch agent.
 - (void)unregisterSelfFromLoginItem {
-    NSURL *bundleURL = NSBundle.mainBundle.bundleURL;
     NSString *bundlePrefix = [SystemWidePath stringByDeletingPathExtension];
 
     LSSharedFileListRef loginItems =
@@ -521,30 +520,18 @@ static NSImage *ollamaApplicationIcon(void) {
     for (id item in (__bridge NSArray *)currentItems) {
         CFURLRef itemURL = NULL;
         if (LSSharedFileListItemResolve((LSSharedFileListItemRef)item, flags,
-                                        &itemURL, NULL) == noErr) {
-            CFStringRef loginPath = CFURLCopyFileSystemPath(itemURL, kCFURLPOSIXPathStyle);
-            // Compare the prefix to match against "keep existing" flow, e.g. // "/Applications/Ollama.app" vs "/Applications/Ollama 2.app"
-            if (loginPath && [(NSString *)loginPath hasPrefix:bundlePrefix]) {
-                appLogInfo([NSString stringWithFormat:@"removing login item %@", loginPath]);
-                LSSharedFileListItemRemove(loginItems,
-                                           (LSSharedFileListItemRef)item);
-            }
-            if (itemURL) {
-                CFRelease(itemURL);
-            }
-        } else if (!itemURL) {
-            // If the user has removed the App that has a current login item, we can't use
-            // LSSharedFileListItemResolve to get the file path, since it doesn't "resolve"
-            CFStringRef displayName = LSSharedFileListItemCopyDisplayName((LSSharedFileListItemRef)item);
-            if (displayName) {
-                NSString *name = (__bridge NSString *)displayName;
-                if ([name hasPrefix:@"Ollama"]) {
-                    LSSharedFileListItemRemove(loginItems, (LSSharedFileListItemRef)item);
-                    appLogInfo([NSString stringWithFormat:@"removing dangling login item %@", displayName]);
-                }
-                CFRelease(displayName);
-            }
+                                        &itemURL, NULL) != noErr || !itemURL) {
+            // An unmounted volume can have the same display name as the app.
+            continue;
         }
+
+        // Include copies created by Finder's Keep Both option, such as Ollama 2.app.
+        NSString *loginPath = [(__bridge NSURL *)itemURL path];
+        if ([loginPath hasPrefix:bundlePrefix]) {
+            appLogInfo([NSString stringWithFormat:@"removing login item %@", loginPath]);
+            LSSharedFileListItemRemove(loginItems, (LSSharedFileListItemRef)item);
+        }
+        CFRelease(itemURL);
     }
     if (currentItems) {
         CFRelease(currentItems);
