@@ -24,7 +24,6 @@ type Request struct {
 	discarded      bool
 	finished       bool
 
-	// The server can still fail to parse the final chunk after Done.
 	promptTokens, cachedTokens, completionTokens uint64
 }
 
