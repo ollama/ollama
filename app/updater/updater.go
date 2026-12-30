@@ -311,8 +311,15 @@ func (u *Updater) downloadAttempt(ctx context.Context, release UpdateResponse) e
 
 	// The regular check only needs metadata. Installation checks the
 	// contents again under the stage lock before using the file.
+	etag := head.Header.Get("ETag")
+	if rejected := u.rejected; rejected != nil {
+		if rejected.release == release && rejected.etag == etag {
+			return rejected.err
+		}
+		u.rejected = nil
+	}
 	pending, _ := readPending()
-	if etag := head.Header.Get("ETag"); etag != "" && pending != nil &&
+	if etag != "" && pending != nil &&
 		pending.UpdateResponse == release && pending.ETag == etag {
 		return nil
 	}
@@ -373,7 +380,14 @@ func (u *Updater) downloadAttempt(ctx context.Context, release UpdateResponse) e
 		return err
 	}
 	if err := VerifyDownload(stage.path()); err != nil {
-		return fmt.Errorf("verify download: %w", err)
+		err = fmt.Errorf("verify download: %w", err)
+		// A corrected artifact gets a new ETag. Retry local file errors
+		// and untagged downloads on the next check.
+		var pathErr *os.PathError
+		if stage.ETag != "" && ctx.Err() == nil && !errors.As(err, &pathErr) {
+			u.rejected = &rejectedDownload{release, stage.ETag, err}
+		}
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -400,9 +414,17 @@ func safeUpdateFilename(filename string) (string, error) {
 	return filename, nil
 }
 
+// Only the active download reads or writes this. Retry from scratch on restart.
+type rejectedDownload struct {
+	release UpdateResponse
+	etag    string
+	err     error
+}
+
 type Updater struct {
 	client             *http.Client
 	Store              *store.Store
+	rejected           *rejectedDownload
 	retryAfter         time.Time
 	cancelDownload     context.CancelFunc
 	downloadDone       chan struct{}
