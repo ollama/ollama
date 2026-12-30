@@ -46,6 +46,8 @@ import {
   amount,
   askCard,
   base,
+  capital,
+  duration,
   elapsed,
   isCloud,
   modelName,
@@ -54,9 +56,34 @@ import {
   when,
 } from "./ui";
 
-// How a transcript looks: the person's messages in gray bubbles on the
-// right, Ollama's replies as plain text, each call as one line, a card for
-// a call that waits for the person, and after a reply, what it changed.
+type Step = { block: Block; live?: boolean; ms?: number };
+
+// Adjacent thoughts and calls share a line. Time each thought against the
+// very next block, before leaving out anything the person won't see.
+export function threadItems(
+  blocks: Block[],
+  thinking: boolean,
+  working: boolean,
+) {
+  const items: { at: number; steps?: Step[] }[] = [];
+  blocks.forEach((b, at) => {
+    const step: Step = { block: b };
+    if (b.kind === "thinking") {
+      step.live = working && at === blocks.length - 1;
+      if (!thinking || (!step.live && !b.text?.trim())) return;
+      const next = blocks[at + 1];
+      if (b.time && next?.time && next.kind !== "user" && next.time > b.time)
+        step.ms = next.time - b.time;
+    } else if (b.kind !== "tool" || b.state === "waiting") {
+      if (b.kind !== "text" || b.text?.trim()) items.push({ at });
+      return;
+    }
+    const prev = items.at(-1)?.steps;
+    if (prev) prev.push(step);
+    else items.push({ at, steps: [step] });
+  });
+  return items;
+}
 
 export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
   const id = chat.id;
@@ -140,21 +167,7 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
       said.set(closes, text.trim() + (after ? "\n\n" + after : ""));
     }
   }
-  // The calls a reply made one after another gather into one line that
-  // opens into them, and the line says what the
-  // latest is doing while it runs, so nothing moves as calls come and go.
-  // Thinking, unless it's shown, is left out of the way. Only a call
-  // waiting on the person stands alone, as a card.
-  type Item = { at: number; blocks: Block[]; steps: boolean };
-  const items: Item[] = [];
-  blocks.forEach((b, at) => {
-    const step =
-      (b.kind === "tool" && b.state !== "waiting") ||
-      (b.kind === "thinking" && !thinking);
-    const prev = items[items.length - 1];
-    if (step && prev?.steps) prev.blocks.push(b);
-    else items.push({ at, blocks: [b], steps: step });
-  });
+  const items = threadItems(blocks, thinking, working);
   const point = (e: MouseEvent) => {
     const id = (e.target as HTMLElement).closest<HTMLElement>("[data-block]")
       ?.dataset.block;
@@ -174,9 +187,8 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
     >
       {/* A message and its reply sit 28px apart, with room between for the
           message's buttons, and each turn starts 40px below the last. */}
-      {items.map(({ at, blocks: these, steps }) => {
-        const b = these[0];
-        const calls = these.filter((x) => x.kind === "tool");
+      {items.map(({ at, steps }) => {
+        const b = blocks[at];
         const time = b.kind === "user" && apart(blocks[at - 1]?.time, b.time);
         return (
           <Fragment key={b.id}>
@@ -187,9 +199,7 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
             >
               <Guard instead={<Undrawn chat={id} block={b} />}>
                 {steps ? (
-                  calls.length ? (
-                    <Steps blocks={calls} />
-                  ) : null
+                  <Steps steps={steps} />
                 ) : b.kind === "user" ? (
                   editing === b.id ? (
                     <EditBox chat={id} block={b} />
@@ -202,7 +212,6 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
                     block={b}
                     said={said.get(b.id)}
                     live={working && b === last}
-                    until={blocks[at + 1]?.time}
                     hot={hot === b.id}
                     retry={b === blocks[failed] ? retry : undefined}
                     mute={
@@ -541,7 +550,6 @@ const BlockView = memo(function BlockView({
   block: b,
   said,
   live,
-  until,
   hot,
   retry,
   mute,
@@ -549,11 +557,9 @@ const BlockView = memo(function BlockView({
   chat: string;
   block: Block;
   said?: string;
-  // live says the block is what the model is writing now, until when the
-  // next block began, and hot that the pointer is on the reply an end
-  // block closes.
+  // live says the block is what the model is writing now, and hot that
+  // the pointer is on the reply an end block closes.
   live?: boolean;
-  until?: number;
   hot?: boolean;
   // retry is the message to answer again, if it can be.
   retry?: string;
@@ -618,10 +624,6 @@ const BlockView = memo(function BlockView({
       );
     case "tool":
       return <Approval chat={chat} block={b} />;
-    case "thinking":
-      return (
-        <Thinking text={b.text ?? ""} from={b.time} until={until} live={live} />
-      );
   }
 });
 
@@ -905,7 +907,12 @@ export function action(b: Block): ReactNode {
     ],
   };
   const v = verbs[toolOf(b.name)];
-  if (!v) return b.name;
+  if (!v)
+    return b.state === "running" ? (
+      <span className="shimmer">{b.name}</span>
+    ) : (
+      b.name
+    );
   const [doing, did, doo] = v[0].split("|");
   const what = v[1];
   switch (b.state) {
@@ -1289,58 +1296,30 @@ function ProblemCard({
   );
 }
 
-const stepButton =
-  "inline-flex max-w-full items-center gap-1.5 text-[15px] leading-6 text-muted hover:enabled:text-ink disabled:opacity-100";
-
-// Thinking opens like a tool step. Only developer mode shows a running timer.
-function Thinking({
-  text,
-  from,
-  until,
-  live,
-}: {
-  text: string;
-  from?: number;
-  until?: number;
-  live?: boolean;
-}) {
-  const [open, setOpen] = useState(false);
+// Only developer mode shows a running timer.
+function Thinking({ from }: { from?: number }) {
   const developer = useStore((s) => !!s.app?.prefs.developer);
-  const now = useNow(developer && !!live);
-  if (!live && !text.trim()) return null;
-  const duration = elapsed(from, live ? now : until);
-  const label = live
-    ? "Thinking"
-    : duration
-      ? `Thought for ${duration}`
-      : "Thought";
+  const now = useNow(developer);
   return (
-    <div className="flex flex-col items-start gap-2">
-      <div className="flex items-center gap-2.5 text-[13px] text-muted">
-        <button
-          type="button"
-          aria-expanded={open}
-          onClick={() => setOpen(!open)}
-          className={stepButton}
-        >
-          <span className={live ? "shimmer" : ""}>{label}</span>
-          <Icon
-            name={open ? "chevron.down" : "chevron.right"}
-            size={9}
-            weight="semibold"
-          />
-        </button>
-        {live && developer && duration && (
-          <span className="tabular-nums">{duration}</span>
-        )}
-      </div>
-      {open && (
-        <div className="max-h-[260px] w-full overflow-y-auto border-l-2 border-line pl-3 text-[13.5px] leading-[1.55] whitespace-pre-wrap text-muted select-text">
-          {text.trim() || "…"}
-        </div>
+    <>
+      <span className="shimmer">Thinking</span>
+      {developer && (
+        <span className="ml-2 text-[13px] tabular-nums">
+          {elapsed(from, now)}
+        </span>
       )}
-    </div>
+    </>
   );
+}
+
+function thought(ms?: number) {
+  return ms ? `thought for ${duration(ms)}` : "thought";
+}
+
+function label({ block, live, ms }: Step) {
+  if (block.kind === "tool") return action(block);
+  if (live) return <Thinking from={block.time} />;
+  return capital(thought(ms));
 }
 
 // quietWait is how long words stop before the dots show. A slow model's come
@@ -1375,80 +1354,110 @@ function useNow(on: boolean) {
   return now;
 }
 
-// Steps are calls a reply made one after another, as one grey line. While
-// one runs the line says what it's doing; after,
-// what they did. It opens to what each printed and what review said.
-const Steps = memo(function Steps({ blocks }: { blocks: Block[] }) {
+const stepButton =
+  "inline-flex max-w-full items-center gap-1.5 text-[15px] leading-6 text-muted hover:enabled:text-ink disabled:opacity-100";
+
+// A single step opens directly. Keep its detail open if more steps arrive.
+const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
   const [open, setOpen] = useState(false);
-  const running = blocks.filter((b) => b.state === "running");
-  const now = running[running.length - 1];
-  const one = blocks.length === 1 ? blocks[0] : undefined;
-  const more = one ? hasMore(one) : true;
+  const [expanded, setExpanded] = useState<string[]>([]);
+  const many = steps.length > 1;
+  const row = (step: Step) => {
+    const id = step.block.id;
+    const show = expanded.includes(id);
+    return (
+      <Step
+        key={id}
+        step={step}
+        inList={many}
+        open={show}
+        toggle={() => {
+          if (!many) setOpen(!show);
+          setExpanded(
+            show ? expanded.filter((x) => x !== id) : [...expanded, id],
+          );
+        }}
+      />
+    );
+  };
+  if (!many) return row(steps[0]);
+
+  const running = steps.filter((s) => s.live || s.block.state === "running");
+  const now = running.findLast((s) => !s.block.away) ?? running.at(-1);
   return (
     <div className="flex min-w-0 flex-col items-start gap-2">
       <button
         type="button"
-        disabled={!more}
-        aria-expanded={more ? open : undefined}
+        data-row
+        aria-expanded={open}
         onClick={() => setOpen(!open)}
         className={stepButton}
       >
         <span className={`truncate ${chips}`}>
-          {now ? (
+          {!now ? (
+            stepSummary(steps)
+          ) : open ? (
+            plural(steps.length, "step")
+          ) : (
             <>
-              {action(now)}
+              {label(now)}
               {running.length > 1 && ` and ${running.length - 1} more`}
             </>
-          ) : one ? (
-            action(one)
-          ) : (
-            summary(blocks)
           )}
         </span>
-        {more && (
-          <Icon
-            name={open ? "chevron.down" : "chevron.right"}
-            size={9}
-            weight="semibold"
-          />
-        )}
+        <Icon
+          name={open ? "chevron.down" : "chevron.right"}
+          size={9}
+          weight="semibold"
+        />
       </button>
-      {now && !open && <Live key={now.id} block={now} />}
-      {open &&
-        (one ? (
-          <StepDetail block={one} />
-        ) : (
-          <div className="ml-1 flex w-full flex-col border-l-2 border-line pl-3.5">
-            {blocks.map((b) => (
-              <Step key={b.id} block={b} />
-            ))}
-          </div>
-        ))}
+      {open ? (
+        <div className="w-full divide-y divide-line overflow-hidden rounded-[13px] border border-line">
+          {steps.map(row)}
+        </div>
+      ) : (
+        now?.block.kind === "tool" && (
+          <Live key={now.block.id} block={now.block} />
+        )
+      )}
     </div>
   );
-}, sameBlocks);
+}, sameSteps);
 
-// Live is the end of what a running command prints, as it prints it, once it
-// has run for a moment: most are done before. Under it, how long it's run,
-// and it can be stopped, or sent to the background so the reply goes on.
-function Live({ block: b }: { block: Block }) {
+// Show the tail of a long-running call until its full output is open.
+// A command can be stopped or sent to the background in either view.
+function Live({
+  block: b,
+  expanded,
+  inList,
+}: {
+  block: Block;
+  expanded?: boolean;
+  inList?: boolean;
+}) {
   const chat = useStore((s) => s.open?.chat.id);
+  const developer = useStore((s) => !!s.app?.prefs.developer);
   const [shown] = useState(Date.now);
   const start = b.time ?? shown;
-  const long = useAfter(start, 700, true);
-  const now = useNow(true);
-  const secs = Math.round((now - start) / 1000);
-  const out = b.output?.trimEnd();
-  const command = toolOf(b.name) === "bash";
-  if (!long || (!out && secs < 3 && !b.away)) return null;
-  const ran =
-    secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
+  const out = !expanded && b.output?.trimEnd();
+  const long = useAfter(start, b.output || b.away ? 700 : 3000, true);
+  const now = useNow(developer);
+  const controls = toolOf(b.name) === "bash" && !!chat;
+  const status = [
+    b.away && "In the background",
+    developer && elapsed(start, now),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  if (!long || (!out && !controls && !status)) return null;
   const quiet =
     "rounded-[6px] px-1.5 py-0.5 text-text2 hover:bg-active hover:text-ink";
   return (
-    <div className="w-full animate-fade rounded-[12px] bg-hover px-3 pt-2.5 pb-2">
+    <div
+      className={`animate-fade ${expanded ? "-mt-1.5" : "rounded-[10px] bg-hover px-3 py-2"} ${inList ? "mx-3 mb-3" : "w-full"}`}
+    >
       {out && (
-        <pre className="m-0 mb-1.5 overflow-hidden font-mono text-[12px] leading-[18px] text-text2">
+        <pre className="m-0 overflow-hidden font-mono text-[12px] leading-[18px] text-text2">
           {out
             .split("\n")
             .slice(-6)
@@ -1459,39 +1468,44 @@ function Live({ block: b }: { block: Block }) {
             ))}
         </pre>
       )}
-      <div className="-mr-1.5 flex items-center gap-1 text-[12px] text-muted tabular-nums">
-        <span className="flex-1">
-          {b.away ? `In the background · ${ran}` : ran}
-        </span>
-        {command && chat && !b.away && (
-          <button
-            type="button"
-            title="Let the reply go on while it runs"
-            onClick={() => commandTo(chat, b.id, "background")}
-            className={quiet}
-          >
-            Run in background
-          </button>
-        )}
-        {command && chat && (
-          <button
-            type="button"
-            onClick={() => commandTo(chat, b.id, "stop")}
-            className={quiet}
-          >
-            Stop
-          </button>
-        )}
-      </div>
+      {(controls || status) && (
+        <div
+          className={`-mr-1.5 flex flex-wrap items-center gap-1 text-[12px] text-muted tabular-nums ${out ? "mt-1.5" : ""}`}
+        >
+          <span className="flex-1">{status}</span>
+          {controls && !b.away && (
+            <button
+              type="button"
+              title="Let the reply go on while it runs"
+              onClick={() => commandTo(chat, b.id, "background")}
+              className={quiet}
+            >
+              Run in background
+            </button>
+          )}
+          {controls && (
+            <button
+              type="button"
+              onClick={() => commandTo(chat, b.id, "stop")}
+              className={quiet}
+            >
+              Stop
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
-// sameBlocks says two lots of calls are the same ones, as they were.
-function sameBlocks(a: { blocks: Block[] }, b: { blocks: Block[] }) {
+// A thought can finish without its block changing.
+function sameSteps(a: { steps: Step[] }, b: { steps: Step[] }) {
   return (
-    a.blocks.length === b.blocks.length &&
-    a.blocks.every((x, i) => x === b.blocks[i])
+    a.steps.length === b.steps.length &&
+    a.steps.every(({ block, live, ms }, i) => {
+      const next = b.steps[i];
+      return block === next.block && live === next.live && ms === next.ms;
+    })
   );
 }
 
@@ -1504,15 +1518,20 @@ const printed = (b: Block) => {
   return out === "(no output)" ? "" : out;
 };
 
-// hasMore says a call has something to show when opened.
-const hasMore = (b: Block) => !!printed(b) || !!b.patch || !!b.review;
-
-// Step is a call in an opened line, as a line of its own along the rule
-// at the left, in the grey of its state. It opens
-// to what it changed, printed or found.
-function Step({ block: b }: { block: Block }) {
-  const [open, setOpen] = useState(false);
-  const more = hasMore(b);
+// A row opens independently to the model's words or the call's output.
+function Step({
+  step,
+  inList,
+  open,
+  toggle,
+}: {
+  step: Step;
+  inList: boolean;
+  open: boolean;
+  toggle: () => void;
+}) {
+  const b = step.block;
+  const more = b.kind === "thinking" || !!printed(b) || !!b.patch || !!b.review;
   const tone =
     b.state === "failed"
       ? "text-red"
@@ -1520,49 +1539,61 @@ function Step({ block: b }: { block: Block }) {
         ? "text-subtle"
         : "text-muted";
   return (
-    <div className="flex min-w-0 flex-col items-start">
+    <div
+      className={inList ? "min-w-0" : "flex min-w-0 flex-col items-start gap-2"}
+    >
       <button
         type="button"
+        data-row
+        title={toolOf(b.name) === "bash" ? arg(b, "command") : undefined}
         disabled={!more}
         aria-expanded={more ? open : undefined}
-        onClick={() => setOpen(!open)}
-        className={`inline-flex max-w-full items-center gap-1.5 py-[3px] text-left text-[15px] leading-6 ${tone} hover:enabled:text-ink`}
+        onClick={toggle}
+        className={
+          inList
+            ? `flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[14px] leading-6 ${tone} hover:enabled:text-ink disabled:opacity-100 focus-visible:-outline-offset-2`
+            : stepButton
+        }
       >
         <span className={`truncate ${chips}`}>
-          {action(b)}
-          {query(b) && <span className="text-subtle"> “{query(b)}”</span>}
+          {label(step)}
+          {inList && query(b) && (
+            <span className="text-subtle"> “{query(b)}”</span>
+          )}
         </span>
         {more && (
           <Icon
             name={open ? "chevron.down" : "chevron.right"}
-            size={8}
+            size={inList ? 8 : 9}
             weight="semibold"
           />
         )}
       </button>
-      {open && <StepDetail block={b} inList className="mt-1 mb-2.5" />}
+      {open && <StepDetail block={b} inList={inList} />}
+      {b.state === "running" && (
+        <Live block={b} expanded={open} inList={inList} />
+      )}
     </div>
   );
 }
 
-// StepDetail is what a call did: the change it made to a file, in green
-// and red, or what it printed, and what review said of it. What the web
-// gave shows as the pages it came from, which open in the browser.
-function StepDetail({
-  block: b,
-  inList,
-  className = "",
-}: {
-  block: Block;
-  inList?: boolean;
-  className?: string;
-}) {
+// StepDetail shows the model's words, a call's output or a change to a file.
+function StepDetail({ block: b, inList }: { block: Block; inList: boolean }) {
+  if (b.kind === "thinking") {
+    return (
+      <div
+        className={`max-h-[260px] overflow-y-auto text-[13.5px] leading-[1.55] [overflow-wrap:anywhere] whitespace-pre-wrap text-muted select-text ${inList ? "mx-3 mb-3" : "w-full border-l-2 border-line pl-3"}`}
+      >
+        {b.text?.trim() || "…"}
+      </div>
+    );
+  }
   const output = printed(b);
   const pages = sources(b);
   const box =
     "m-0 max-h-[260px] w-full overflow-auto rounded-[10px] bg-hover px-3 py-2.5 font-mono text-[12px] leading-[1.55] whitespace-pre-wrap select-text";
   return (
-    <div className={`flex w-full flex-col gap-2 ${className}`}>
+    <div className={`flex w-full flex-col gap-2 ${inList ? "px-3 pb-3" : ""}`}>
       {b.review && (
         <div className="text-[12.5px] text-muted">{reviewText(b.review)}</div>
       )}
@@ -1697,11 +1728,16 @@ const host = (url: string) => {
   }
 };
 
-// summary says what calls did, by kind, in the order they first came, with
+// stepSummary says what the steps did, in the order each kind first came, with
 // how many failed or were stopped, and then what didn't run: "Ran 4 commands
 // (1 failed), read 2 files; 1 command didn't run". A kind that only failed is
 // what it couldn't do, but a command that failed did run.
-function summary(blocks: Block[]): string {
+export function stepSummary(steps: Step[]): string {
+  const blocks = steps.map((s) => s.block);
+  const thoughts = steps.filter((s) => s.block.kind === "thinking");
+  const ms = thoughts.every((s) => s.ms)
+    ? thoughts.reduce((sum, s) => sum + s.ms!, 0)
+    : undefined;
   const kept = (b: Block) => b.state === "denied" || b.state === "skipped";
   const ran = blocks.filter((b) => !kept(b));
   const failures = ran.filter((b) => b.state === "failed");
@@ -1710,7 +1746,11 @@ function summary(blocks: Block[]): string {
     ([k, n]) => fails[k] && count.some(([f, m]) => f === k && m === n),
   );
   let text = byKind(ran)
-    .map(([k, n]) => (never.some(([f]) => f === k) ? fails : says)[k](n))
+    .map(([k, n]) =>
+      k === "thinking"
+        ? thought(ms)
+        : (never.some(([f]) => f === k) ? fails : says)[k](n),
+    )
     .join(", ");
   const failed = never.reduce((left, [, n]) => left - n, failures.length);
   const stopped = ran.filter((b) => b.state === "stopped").length;
@@ -1718,14 +1758,14 @@ function summary(blocks: Block[]): string {
   if (notes.some(Boolean)) text += ` (${notes.filter(Boolean).join(", ")})`;
   const not = byKind(blocks.filter(kept)).map(([k, n]) => stayed[k](n));
   if (not.length) text += (text ? "; " : "") + not.join(", ");
-  return text.charAt(0).toUpperCase() + text.slice(1);
+  return capital(text);
 }
 
 // byKind counts calls by kind, in the order the kinds first came.
 function byKind(blocks: Block[]): [string, number][] {
   const count = new Map<string, number>();
   for (const b of blocks) {
-    const k = kindOf(b.name);
+    const k = b.kind === "thinking" ? "thinking" : kindOf(b.name);
     count.set(k, (count.get(k) ?? 0) + 1);
   }
   return [...count];

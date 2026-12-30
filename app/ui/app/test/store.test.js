@@ -34,7 +34,11 @@ Object.assign(globalThis, {
   webkit: { messageHandlers: { ollama: { postMessage } } },
   addEventListener: nothing,
   location: { search: "" },
-  document: { documentElement: { dataset: {} }, getElementById: () => null },
+  document: {
+    compatMode: "CSS1Compat",
+    documentElement: { dataset: {} },
+    getElementById: () => null,
+  },
   localStorage: { getItem: () => null, setItem: nothing },
   getComputedStyle: () => ({ getPropertyValue: () => "" }),
   devicePixelRatio: 1,
@@ -52,6 +56,8 @@ const vite = await createServer({
 after(() => vite.close());
 const page = await vite.ssrLoadModule("/src/store.ts");
 const files = await vite.ssrLoadModule("/src/files.ts");
+const { threadItems, stepSummary } =
+  await vite.ssrLoadModule("/src/Blocks.tsx");
 
 const photo = { name: "photo.png", data: "AAAA" };
 beforeEach(async () => {
@@ -80,6 +86,63 @@ test("thinking durations use compact units and require both timestamps", async (
   assert.equal(elapsed(undefined, start), "");
   assert.equal(elapsed(start, start), "");
   assert.equal(elapsed(start, start - 1), "");
+});
+
+test("step groups add thinking time before rounding and exclude tool time", () => {
+  const blocks = [
+    { kind: "thinking", text: "First", time: 1000 },
+    { kind: "tool", name: "bash", state: "done", time: 11_400 },
+    { kind: "thinking", text: "Next", time: 40_000 },
+    { kind: "tool", name: "powershell", state: "done", time: 210_400 },
+    { kind: "text", text: "Done", time: 250_000 },
+  ];
+  const [group, reply] = threadItems(blocks, true, false);
+  assert.deepEqual(
+    group.steps.map((s) => s.block),
+    blocks.slice(0, 4),
+  );
+  assert.equal(stepSummary(group.steps), "Thought for 3m1s, ran 2 commands");
+  assert.equal(reply.at, 4);
+
+  const [hidden] = threadItems(blocks, false, false);
+  assert.deepEqual(
+    hidden.steps.map((s) => s.block),
+    [blocks[1], blocks[3]],
+  );
+  assert.equal(stepSummary(hidden.steps), "Ran 2 commands");
+});
+
+test("messages, replies and approvals stay outside step groups", () => {
+  const call = { kind: "tool", name: "bash", state: "done" };
+  for (const between of [
+    { kind: "user", text: "One more thing" },
+    { kind: "text", text: "I'll check" },
+    { ...call, state: "waiting" },
+    { kind: "end" },
+  ]) {
+    const items = threadItems([call, between, call], true, false);
+    assert.deepEqual(
+      items.map((i) => i.steps?.length),
+      [1, undefined, 1],
+    );
+  }
+});
+
+test("a live thought finishes when the next block arrives", () => {
+  const call = { kind: "tool", name: "read", state: "failed" };
+  const thought = { kind: "thinking", time: 1000, text: "Checking" };
+  const blocks = [call, thought];
+  assert.equal(threadItems(blocks, true, true)[0].steps[1].live, true);
+  assert.equal(threadItems(blocks, false, true)[0].steps.length, 1);
+  assert.deepEqual(threadItems([thought], false, true), []);
+  const done = (end) => threadItems([...blocks, end], true, true)[0].steps;
+  const steps = done({ kind: "text", text: " ", time: 11_000 });
+  assert.equal(steps[1].live, false);
+  assert.equal(stepSummary(steps), "Couldn't read a file, thought for 10s");
+  assert.equal(
+    stepSummary(done({ kind: "end" })),
+    "Couldn't read a file, thought",
+  );
 });
 
 test("the sidebar shows the update banner three minor versions behind", () => {
