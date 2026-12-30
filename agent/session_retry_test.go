@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -16,6 +17,7 @@ type scriptedClient struct {
 
 type scriptedStep struct {
 	responses []api.ChatResponse
+	delay     time.Duration
 	err       error
 }
 
@@ -26,6 +28,7 @@ func (c *scriptedClient) Chat(_ context.Context, req *api.ChatRequest, fn api.Ch
 	}
 	step := c.steps[len(c.requests)-1]
 	for _, response := range step.responses {
+		time.Sleep(step.delay)
 		if err := fn(response); err != nil {
 			return err
 		}
@@ -117,6 +120,97 @@ func TestRunDoesNotRetryAfterPartialOutput(t *testing.T) {
 	if len(client.requests) != 1 {
 		t.Fatalf("requests = %d, want 1", len(client.requests))
 	}
+}
+
+func metricsEvents(events []Event) []*MetricsEvent {
+	var out []*MetricsEvent
+	for _, event := range events {
+		if metrics, ok := event.Payload.(*MetricsEvent); ok {
+			out = append(out, metrics)
+		}
+	}
+	return out
+}
+
+func TestMetricsReportsFirstTokenOnlyOnFirstModelRound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		args := api.NewToolCallFunctionArguments()
+		args.Set("value", "hello")
+		registry := &Registry{}
+		registry.Register(staticTool{})
+		client := &scriptedClient{steps: []scriptedStep{
+			{
+				delay: 60 * time.Millisecond,
+				responses: []api.ChatResponse{{
+					Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
+						ID:       "call-1",
+						Function: api.ToolCallFunction{Name: "echo_tool", Arguments: args},
+					}}},
+					Metrics: api.Metrics{EvalCount: 1, EvalDuration: time.Second},
+				}},
+			},
+			{
+				delay: 20 * time.Millisecond,
+				responses: []api.ChatResponse{{
+					Message: api.Message{Role: "assistant", Content: "done"},
+					Done:    true,
+					Metrics: api.Metrics{EvalCount: 2, EvalDuration: time.Second},
+				}},
+			},
+		}}
+		sink := &recordingEventSink{}
+		session := &Session{Client: client, EventSinks: []EventSink{sink}, Tools: registry}
+		if _, err := session.Run(context.Background(), RunOptions{
+			Model:       "m",
+			NewMessages: []api.Message{{Role: "user", Content: "use a tool"}},
+		}); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		metrics := metricsEvents(sink.events)
+		if len(metrics) != 2 {
+			t.Fatalf("metrics events = %d, want 2", len(metrics))
+		}
+		if metrics[0].FirstToken != 60*time.Millisecond {
+			t.Fatalf("first round time to first token = %v, want 60ms", metrics[0].FirstToken)
+		}
+		if metrics[1].FirstToken != 0 {
+			t.Fatalf("tool loop time to first token = %v, want 0", metrics[1].FirstToken)
+		}
+	})
+}
+
+func TestMetricsDoesNotKeepFirstTokenFromFailedRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		noRetryDelays(t)
+		_, client, sink, err := runScripted(t,
+			scriptedStep{
+				delay:     250 * time.Millisecond,
+				responses: []api.ChatResponse{{Message: api.Message{Role: "assistant"}}},
+				err:       api.StatusError{StatusCode: 503, ErrorMessage: "overloaded"},
+			},
+			scriptedStep{
+				delay: 5 * time.Millisecond,
+				responses: []api.ChatResponse{{
+					Message: api.Message{Role: "assistant", Content: "ok"},
+				}, {Done: true,
+					Metrics: api.Metrics{EvalCount: 1, EvalDuration: time.Second},
+				}},
+			},
+		)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(client.requests) != 2 {
+			t.Fatalf("requests = %d, want 2", len(client.requests))
+		}
+		metrics := metricsEvents(sink.events)
+		if len(metrics) != 1 {
+			t.Fatalf("metrics events = %d, want 1", len(metrics))
+		}
+		if metrics[0].FirstToken != 5*time.Millisecond {
+			t.Fatalf("retry time to first token = %v, want 5ms", metrics[0].FirstToken)
+		}
+	})
 }
 
 func TestRunDoesNotRetryClientErrors(t *testing.T) {

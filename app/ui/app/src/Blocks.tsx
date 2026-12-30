@@ -2,6 +2,7 @@ import {
   Fragment,
   memo,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -14,6 +15,7 @@ import { Markdown, begun } from "./Markdown";
 import { Layer, panel } from "./Menu";
 import { Picture } from "./Picture";
 import { changed } from "./motion";
+import { replyNote, replyRows } from "./stats";
 import { Counts, Diff, filesChanged } from "./Side";
 import {
   agentMode,
@@ -655,31 +657,13 @@ function RequestButton({ block }: { block: string }) {
 function ReplyDetails({ block: b }: { block: Block }) {
   const on = useStore((s) => s.app?.prefs.developer);
   const [open, setOpen] = useState(false);
+  const note = useId();
   const button = useRef<HTMLButtonElement>(null);
   const card = useRef<HTMLDivElement>(null);
   usePlace(card, () => button.current, "below start", open);
   const s = b.stats;
   if (!on || !s) return null;
-  const n = (v: number) => v.toLocaleString();
-  const time = (ms: number) =>
-    ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)} s`;
-  const speed = (tokens?: number, ms?: number) =>
-    tokens && ms ? `${n(Math.round((tokens * 1000) / ms))} tokens/s` : "";
-  const rows = [
-    ["Model", b.model],
-    ["Requests", s.requests > 1 && n(s.requests)],
-    ["Input", s.prompt && `${n(s.prompt)} tokens`],
-    ["Cached", s.cached && `${n(s.cached)} tokens`],
-    ["Output", s.reply && `${n(s.reply)} tokens`],
-    [
-      "Input speed",
-      speed(Math.max(0, (s.prompt ?? 0) - (s.cached ?? 0)), s.promptTime),
-    ],
-    ["Output speed", speed(s.reply, s.replyTime)],
-    ["Load time", s.load && time(s.load)],
-    ["Total time", s.total && time(s.total)],
-    ["Stop reason", s.reason],
-  ].filter(([, v]) => v);
+  const rows = replyRows(b.model, s);
   return (
     <>
       <button
@@ -699,11 +683,12 @@ function ReplyDetails({ block: b }: { block: Block }) {
             ref={card}
             role="dialog"
             aria-label="Reply details"
+            aria-describedby={note}
             className={`${panel} animate-menu px-3.5 py-2.5`}
           >
             <dl className="m-0 grid grid-cols-[auto_auto] gap-x-6 gap-y-1 text-[13px]/5">
               {rows.map(([name, value]) => (
-                <Fragment key={name as string}>
+                <Fragment key={name}>
                   <dt className="text-muted">{name}</dt>
                   <dd className="m-0 text-right tabular-nums select-text">
                     {value}
@@ -711,6 +696,12 @@ function ReplyDetails({ block: b }: { block: Block }) {
                 </Fragment>
               ))}
             </dl>
+            <p
+              id={note}
+              className="mt-2 max-w-72 border-t border-line pt-2 text-[11px]/4 text-muted"
+            >
+              {replyNote}
+            </p>
           </div>
         </Layer>
       )}

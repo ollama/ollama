@@ -52,11 +52,70 @@ after(() => vite.close());
 const page = await vite.ssrLoadModule("/src/store.ts");
 const files = await vite.ssrLoadModule("/src/files.ts");
 const { math } = await vite.ssrLoadModule("/src/math.ts");
+const { formatDuration, replyNote, replyRows } =
+  await vite.ssrLoadModule("/src/stats.ts");
 
 const photo = { name: "photo.png", data: "AAAA" };
 beforeEach(async () => {
   for (const id of ["a", "b"]) page.draft(id, { text: "", files: [] });
   await page.openChat("a");
+});
+
+test("reply details use exact durations, fall back for old chats, and explain measurements", () => {
+  const rows = Object.fromEntries(
+    replyRows("model", {
+      requests: 2,
+      prompt: 100,
+      cached: 20,
+      reply: 279,
+      load: 250,
+      promptTime: 500,
+      replyTime: 8000,
+      promptDuration: 500_500_000,
+      replyDuration: 8_000_000_000,
+      total: 1500,
+      firstToken: 180_000_000,
+      reason: "stop",
+    }),
+  );
+  assert.equal(rows["Prompt eval rate"], "159.84 tokens/s");
+  assert.equal(rows["Eval rate"], "34.88 tokens/s");
+  assert.equal(rows["Time to first token"], "180 ms");
+  assert.equal(rows["Load time"], "250 ms");
+  assert.equal(rows["Total time"], "1.50 s");
+  assert.equal(rows["Requests"], "2");
+  assert.match(replyNote, /first streamed chunk/i);
+  assert.match(replyNote, /exclude model loading/i);
+  assert.match(replyNote, /excludes cached/i);
+
+  const old = Object.fromEntries(
+    replyRows("model", {
+      requests: 1,
+      prompt: 100,
+      cached: 20,
+      reply: 279,
+      load: 250,
+      promptTime: 500,
+      replyTime: 8000,
+      total: 1500,
+    }),
+  );
+  assert.equal(old["Prompt eval rate"], "160.00 tokens/s");
+  assert.equal(old["Eval rate"], "34.88 tokens/s");
+  assert.equal(old["Load time"], "250 ms");
+  assert.equal(old["Total time"], "1.50 s");
+  assert.equal(old["Time to first token"], undefined);
+  const fast = Object.fromEntries(
+    replyRows("model", {
+      requests: 1,
+      reply: 1,
+      replyDuration: 500_000,
+      prompt: 2,
+    }),
+  );
+  assert.equal(fast["Eval rate"], "2000.00 tokens/s");
+  assert.equal(fast["Prompt eval rate"], undefined);
+  assert.equal(formatDuration(500_000), "<1 ms");
 });
 
 test("a late settings refresh cannot undo an opt-out on the next edit", async (t) => {

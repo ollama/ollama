@@ -1267,7 +1267,7 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 			if v.stats == nil {
 				v.stats = &Stats{}
 			}
-			v.stats.add(m)
+			v.stats.add(m, p.FirstToken)
 			cs.changed(v)
 		}
 	case *agent.CompactionStarted:

@@ -55,7 +55,8 @@ export type Block = {
 // Code is a request as an API takes it (ui.Code).
 export type Code = { url: string; body: string };
 
-// Times are in milliseconds.
+// Durations are nanoseconds when present. The millisecond fields remain for
+// chats saved before the precise durations were added.
 export type Stats = {
   requests: number;
   reason?: string;
@@ -66,6 +67,9 @@ export type Stats = {
   promptTime?: number;
   replyTime?: number;
   total?: number;
+  promptDuration?: number;
+  replyDuration?: number;
+  firstToken?: number;
 };
 
 // Changed is a file that changed: by a reply, in the folder it worked in, or in a

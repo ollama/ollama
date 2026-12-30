@@ -136,6 +136,7 @@ type run struct {
 	verifyAt               int // Insert one reminder here on the wire while verifying. Zero before the first answer.
 	maxToolRounds          int
 	compactionSkipNotified bool
+	firstTokenCaptured     bool
 
 	finish runFinish
 
@@ -614,8 +615,15 @@ func (r *run) chatRound(ctx context.Context, meta EventMetadata, req *api.ChatRe
 	assistant := api.Message{Role: "assistant"}
 	var thinking, content strings.Builder
 	var pendingToolCalls []api.ToolCall
+	started := time.Now()
+	var firstToken time.Duration
 
 	err := s.Client.Chat(ctx, req, func(response api.ChatResponse) error {
+		if !r.firstTokenCaptured && !started.IsZero() {
+			firstToken = time.Since(started)
+			started = time.Time{}
+		}
+
 		if response.Message.Role != "" {
 			assistant.Role = response.Message.Role
 		}
@@ -687,8 +695,9 @@ func (r *run) chatRound(ctx context.Context, meta EventMetadata, req *api.ChatRe
 		}
 	}
 
+	r.firstTokenCaptured = true
 	if metrics := latest.Metrics; hasUsageMetrics(metrics) {
-		_ = s.emit(meta.event(&MetricsEvent{Metrics: &metrics}))
+		_ = s.emit(meta.event(&MetricsEvent{Metrics: &metrics, FirstToken: firstToken}))
 	}
 
 	return assistant, pendingToolCalls, false, nil
