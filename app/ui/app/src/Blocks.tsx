@@ -1388,6 +1388,7 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
     <div className="flex min-w-0 flex-col items-start gap-2">
       <button
         type="button"
+        data-row
         aria-expanded={open}
         onClick={() => setOpen(!open)}
         className={stepButton}
@@ -1543,7 +1544,7 @@ function Step({
     >
       <button
         type="button"
-        data-row={inList || undefined}
+        data-row
         title={toolOf(b.name) === "bash" ? arg(b, "command") : undefined}
         disabled={!more}
         aria-expanded={more ? open : undefined}
