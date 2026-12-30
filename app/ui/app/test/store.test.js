@@ -1,7 +1,7 @@
 // Vite loads the page's store, and go plays Go.
 
 import assert from "node:assert/strict";
-import { after, beforeEach, test } from "node:test";
+import { after, beforeEach, mock, test } from "node:test";
 import { createServer } from "vite";
 
 const chat = (id, more) => ({
@@ -52,6 +52,10 @@ const vite = await createServer({
 after(() => vite.close());
 const page = await vite.ssrLoadModule("/src/store.ts");
 const files = await vite.ssrLoadModule("/src/files.ts");
+
+// Use one clock for the shared store so toast timers never outlive the tests.
+mock.timers.enable({ apis: ["setTimeout"] });
+after(() => mock.timers.reset());
 
 const photo = { name: "photo.png", data: "AAAA" };
 beforeEach(async () => {
@@ -118,7 +122,6 @@ test("dismissing an update keeps its button until a new release is ready", async
 });
 
 test("switching between update controls cannot restart the app twice", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
   const update = { current: "0.40.1", version: "0.46.0" };
   go["app.state"] = () => ({ prefs: {}, update });
   t.after(() => delete go["app.state"]);
@@ -128,10 +131,10 @@ test("switching between update controls cannot restart the app twice", async (t)
   page.dismissUpdate();
   page.restartToUpdate();
   assert.equal(page.get().restarting, true);
-  t.mock.timers.tick(50);
+  mock.timers.tick(50);
   await new Promise(setImmediate);
   assert.deepEqual(asked, ["app.update"]);
-  t.mock.timers.tick(60_000);
+  mock.timers.tick(60_000);
   assert.equal(page.get().restarting, false);
 });
 
@@ -519,8 +522,7 @@ test("a typed model name never implicitly picks the cloud", async () => {
   assert.equal(await page.pickModel("alias"), false);
 });
 
-test("removing one model leaves its other names installed", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("removing one model leaves its other names installed", async () => {
   const deleted = [];
   const m = { name: "development", also: ["stable", "v1"], installed: true };
   go["model.delete"] = ({ model }) => deleted.push(model);
@@ -535,18 +537,17 @@ test("removing one model leaves its other names installed", async (t) => {
   };
   await page.pickModel({ name: "development:local", installed: true });
   page.removeModel(m);
-  t.mock.timers.tick(7000);
+  mock.timers.tick(7000);
   await new Promise(setImmediate);
   assert.deepEqual(deleted, ["development"]);
   assert.deepEqual(saved, ["development:local", "stable"]);
   page.removeModel({ name: "stable" });
   await page.undo();
-  t.mock.timers.tick(7000);
+  mock.timers.tick(7000);
   assert.deepEqual(deleted, ["development"]);
 });
 
-test("Enter waits for the current search and ignores superseded results", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("Enter waits for the current search and ignores superseded results", async () => {
   for (const id of ["yellow", "green"])
     ollama.event({ type: "chat.changed", chat: chat(id) });
   const pending = {};
@@ -554,7 +555,7 @@ test("Enter waits for the current search and ignores superseded results", async 
     new Promise((resolve) => (pending[text] = resolve));
   const begin = async (query) => {
     page.search(query);
-    t.mock.timers.tick(120);
+    mock.timers.tick(120);
     await new Promise(setImmediate);
   };
   await begin("banana");
@@ -565,7 +566,7 @@ test("Enter waits for the current search and ignores superseded results", async 
   page.search("banana green");
   assert.deepEqual(page.listed(), []);
   const enter = page.firstMatch();
-  t.mock.timers.tick(120);
+  mock.timers.tick(120);
   await new Promise(setImmediate);
   pending["banana green"]([{ id: "green", text: "banana green" }]);
   assert.equal((await enter).id, "green");
@@ -682,13 +683,12 @@ test("undoing a deletion gives back what was still waiting", async () => {
   });
 });
 
-test("a deletion is final only when its Undo offer ends", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("a deletion is final only when its Undo offer ends", async () => {
   const forgotten = [];
   go["chat.forget"] = ({ id }) => forgotten.push(id);
   await page.remove("a");
   await page.undo();
-  t.mock.timers.tick(7000);
+  mock.timers.tick(7000);
   assert.deepEqual(forgotten, []);
 
   await page.remove("a");
@@ -696,7 +696,7 @@ test("a deletion is final only when its Undo offer ends", async (t) => {
   await page.remove("b");
   await new Promise(setImmediate);
   assert.deepEqual(forgotten, ["a"]);
-  t.mock.timers.tick(7000);
+  mock.timers.tick(7000);
   await new Promise(setImmediate);
   assert.deepEqual(forgotten, ["a", "b"]);
 });

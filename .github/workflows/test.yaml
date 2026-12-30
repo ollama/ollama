@@ -435,9 +435,9 @@ jobs:
           cache-dependency-path: |
             go.sum
             mlx/include/mlx/c/*.h
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version-file: app/.nvmrc
           cache: npm
           cache-dependency-path: app/ui/app/package-lock.json
       - name: Cache MLX Darwin release payload
@@ -541,9 +541,9 @@ jobs:
       - name: Prepare MLX Darwin release payload
         if: ${{ startsWith(matrix.os, 'macos') }}
         run: .github/scripts/prepare_mlx_darwin.sh
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version-file: app/.nvmrc
           cache: npm
           cache-dependency-path: app/ui/app/package-lock.json
       # app/ui embeds app/dist, so the UI has to be built before app/... will
