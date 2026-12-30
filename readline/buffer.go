@@ -52,6 +52,10 @@ func (b *Buffer) MoveLeft() {
 		// asserts that we retrieve a rune
 		if r, ok := b.Buf.Get(b.Pos - 1); ok {
 			rLength := runewidth.RuneWidth(r)
+			b.Pos--
+			if rLength == 0 {
+				return
+			}
 
 			if b.DisplayPos%b.LineWidth == 0 {
 				fmt.Print(CursorUp + CursorBOL + CursorRightN(b.Width))
@@ -69,7 +73,6 @@ func (b *Buffer) MoveLeft() {
 				fmt.Print(CursorLeftN(rLength))
 			}
 
-			b.Pos -= 1
 			b.DisplayPos -= rLength
 		}
 	}
@@ -101,6 +104,9 @@ func (b *Buffer) MoveRight() {
 		if r, ok := b.Buf.Get(b.Pos); ok {
 			rLength := runewidth.RuneWidth(r)
 			b.Pos += 1
+			if rLength == 0 {
+				return
+			}
 			hasSpace := b.GetLineSpacing(b.DisplayPos / b.LineWidth)
 			b.DisplayPos += rLength
 
