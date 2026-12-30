@@ -714,6 +714,10 @@ type Metrics struct {
 type Options struct {
 	Runner
 
+	// ReplicatePerGPU loads one independent full-model runner per eligible GPU
+	// when the model and its KV cache fit entirely on each GPU.
+	ReplicatePerGPU bool `json:"replicate_per_gpu,omitempty"`
+
 	// Predict options used at runtime
 	NumKeep          int      `json:"num_keep,omitempty"`
 	Seed             int      `json:"seed,omitempty"`

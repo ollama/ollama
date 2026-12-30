@@ -27,6 +27,16 @@ import (
 	"github.com/ollama/ollama/version"
 )
 
+func TestModelStringReplicatePerGPU(t *testing.T) {
+	m := &Model{
+		ModelPath: "/tmp/model.gguf",
+		Options:   map[string]any{"replicate_per_gpu": true},
+	}
+	if got := m.String(); !strings.Contains(got, "PARAMETER replicate_per_gpu true") {
+		t.Fatalf("Modelfile missing replicate_per_gpu:\n%s", got)
+	}
+}
+
 func TestModelFromManifestReusesConfigReadForRunnerSelection(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	name := model.ParseName("legacy-runner-selection")

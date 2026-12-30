@@ -1,0 +1,8 @@
+# Per-GPU replication example for small models on multi-GPU hosts.
+# Each eligible GPU gets one full llama-server runner with all num_parallel slots.
+# Replication is skipped if the model plus KV cache does not fit on at least
+# two GPUs independently.
+FROM llama3.2:1b
+
+PARAMETER replicate_per_gpu true
+PARAMETER num_ctx 4096
