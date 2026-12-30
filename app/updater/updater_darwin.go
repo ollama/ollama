@@ -14,7 +14,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -132,6 +131,37 @@ func installBundle(archive, installed string, interactive bool, verify func(stri
 		return err
 	}
 
+	original, err := os.Lstat(installed)
+	if err != nil || !original.IsDir() {
+		return fmt.Errorf("invalid installation path %s", installed)
+	}
+	file, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	if installed == SystemWidePath && original.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		// Only the installer can preserve the owner of a managed copy.
+		err = os.ErrPermission
+	} else {
+		err = withPreparedBundle(file, installed, verify, func(candidate string) error {
+			// A writable parent can allow a swap even when cleanup would fail.
+			if err := unix.Access(filepath.Join(installed, "Contents"), unix.W_OK); errors.Is(err, os.ErrPermission) {
+				return err
+			}
+			return swapBundle(candidate, installed, original)
+		})
+	}
+	if mayAuthorizeReplacement(installed, interactive, err) {
+		return requestAuthorizedInstall(file, original, submitUpdateHelper)
+	}
+	return err
+}
+
+// The helper and the ordinary update share extraction, verification, cleanup
+// and the atomic exchange. Only the helper changes the new bundle's owner.
+func withPreparedBundle(archive *os.File, installed string, verify, replace func(string) error) error {
 	// Stage on the destination volume. A failed exchange leaves the running
 	// app in place. After success the private directory holds the old app.
 	dir, err := os.MkdirTemp(filepath.Dir(installed), bundleTempPrefix)
@@ -149,7 +179,7 @@ func installBundle(archive, installed string, interactive bool, verify func(stri
 			slog.Warn("unable to clean up update", "path", dir, "error", err)
 		}
 	}()
-	if err := extractAndVerify(archive, dir, verify); err != nil {
+	if err := extractAndVerifyFile(archive, dir, verify); err != nil {
 		// Corruption can surface while reading an entry long after the ZIP
 		// was opened. Keep the download for retry on local filesystem errors.
 		var corrupt flate.CorruptInputError
@@ -159,27 +189,19 @@ func installBundle(archive, installed string, interactive bool, verify func(stri
 		}
 		return err
 	}
-	candidate := filepath.Join(dir, updateArchiveRoot)
-	// A writable parent may allow the swap even when we cannot remove
-	// the other user's bundle afterwards.
-	swap := func() error {
-		if err := unix.Access(filepath.Join(installed, "Contents"), unix.W_OK); errors.Is(err, os.ErrPermission) {
-			return err
-		}
-		return unix.RenamexNp(candidate, installed, unix.RENAME_SWAP)
-	}
-	err = swap()
-	// The authorization helper only operates on /Applications/Ollama.app.
-	if mayAuthorizeReplacement(installed, interactive, err) {
-		u, userErr := user.Current()
-		if userErr != nil {
-			return userErr
-		}
-		if chownWithAuthorization(u.Username) {
-			err = swap()
-		}
-	}
+	return replace(filepath.Join(dir, updateArchiveRoot))
+}
+
+func swapBundle(candidate, installed string, original os.FileInfo) error {
+	// A manual install may have replaced the app while the prompt was open.
+	current, err := os.Lstat(installed)
 	if err != nil {
+		return err
+	}
+	if !os.SameFile(current, original) {
+		return errors.New("installed application changed during the update")
+	}
+	if err := unix.RenamexNp(candidate, installed, unix.RENAME_SWAP); err != nil {
 		return fmt.Errorf("replace %s: %w", installed, err)
 	}
 	return nil
@@ -237,7 +259,7 @@ func isBundleTempDir(dir *os.File) bool {
 }
 
 func mayAuthorizeReplacement(installed string, interactive bool, err error) bool {
-	return interactive && installed == SystemWidePath && errors.Is(err, os.ErrPermission)
+	return interactive && installed == SystemWidePath && errors.Is(err, os.ErrPermission) && !errors.Is(err, errInvalidBundle)
 }
 
 func DoPostUpgradeCleanup() error {
@@ -266,11 +288,26 @@ func verifyDownload() error {
 }
 
 func extractAndVerify(bundle, dir string, verify func(string) error) error {
-	r, err := zip.OpenReader(bundle)
+	f, err := os.Open(bundle)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return extractAndVerifyFile(f, dir, verify)
+}
+
+func extractAndVerifyFile(f *os.File, dir string, verify func(string) error) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: expected a regular archive", errInvalidBundle)
+	}
+	r, err := zip.NewReader(f, info.Size())
 	if err != nil {
 		return fmt.Errorf("open upgrade bundle: %w", err)
 	}
-	defer r.Close()
 	app := filepath.Join(dir, updateArchiveRoot)
 	if err := os.Mkdir(app, 0o755); err != nil {
 		return err
@@ -384,12 +421,6 @@ func getStagedUpdate() string {
 
 func IsUpdatePending() bool {
 	return getStagedUpdate() != ""
-}
-
-func chownWithAuthorization(user string) bool {
-	u := C.CString(user)
-	defer C.free(unsafe.Pointer(u))
-	return bool(C.chownWithAuthorization(u))
 }
 
 func verifyExtractedBundle(path string) error {

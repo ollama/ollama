@@ -1,0 +1,142 @@
+package updater
+
+import (
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestAuthorizedInstall(t *testing.T) {
+	const binary = "Contents/MacOS/Ollama"
+	for _, tc := range []string{"success", "invalid signature", "replaced during prompt", "replaced during verification", "cancelled", "helper exit"} {
+		t.Run(tc, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			parent := t.TempDir()
+			installed := filepath.Join(parent, updateArchiveRoot)
+			create := func(version string) {
+				check(os.MkdirAll(filepath.Join(installed, "Contents/MacOS"), 0o755))
+				check(os.WriteFile(filepath.Join(installed, binary), []byte(version), 0o755))
+			}
+			create("old")
+			before, err := os.Lstat(installed)
+			check(err)
+			archive := filepath.Join(t.TempDir(), "update.zip")
+			check(zipCreationHelper(archive, []testPayload{
+				{Name: "Ollama.app/" + binary, Body: []byte("new"), Mode: 0o755},
+				{Name: "Ollama.app/Contents/link", Body: []byte("MacOS/Ollama"), Mode: os.ModeSymlink},
+			}))
+			file, err := os.Open(archive)
+			check(err)
+			defer file.Close()
+
+			if tc == "cancelled" {
+				cancelled := errors.New("cancelled")
+				err := requestAuthorizedInstall(file, before, func(string) error { return cancelled })
+				if !errors.Is(err, cancelled) {
+					t.Fatalf("cancelled authorization: %v", err)
+				}
+				if _, err := os.Stat(archive); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// The helper must use the original descriptor, even if the
+				// cached path no longer refers to the downloaded file.
+				check(os.Rename(archive, archive+".previous"))
+				check(os.WriteFile(archive, []byte("unrelated"), 0o600))
+				replace := func() {
+					check(os.Rename(installed, installed+".previous"))
+					create("manual")
+				}
+				if tc == "replaced during prompt" {
+					replace()
+				}
+				desktop, installer := updateSockets(t)
+				result := make(chan error, 1)
+				go func() {
+					result <- sendUpdate(desktop, file, before)
+				}()
+				verified := false
+				var helperErr error
+				if tc != "helper exit" {
+					helperErr = installFromDesktop(installer, installed, func(candidate string) error {
+						verified = true
+						if tc == "invalid signature" {
+							return errors.New("unexpected signer")
+						}
+						if tc == "replaced during verification" {
+							replace()
+						}
+						return nil
+					})
+				}
+				check(installer.Close())
+				err := <-result
+				if (err == nil) != (tc == "success") || (helperErr == nil) != (tc == "success" || tc == "helper exit") {
+					t.Fatalf("desktop: %v, helper: %v", err, helperErr)
+				}
+				if errors.Is(err, errInvalidBundle) != (tc == "invalid signature") {
+					t.Fatalf("wrong failure classification: %v", err)
+				}
+				if verified != (tc != "replaced during prompt" && tc != "helper exit") {
+					t.Fatalf("verification called = %t", verified)
+				}
+			}
+
+			want := "old"
+			switch tc {
+			case "success":
+				want = "new"
+				original := before.Sys().(*syscall.Stat_t)
+				for _, path := range []string{"", binary, "Contents/link"} {
+					info, err := os.Lstat(filepath.Join(installed, path))
+					check(err)
+					stat := info.Sys().(*syscall.Stat_t)
+					if stat.Uid != original.Uid || stat.Gid != original.Gid {
+						t.Fatalf("ownership changed on %s", path)
+					}
+				}
+			case "replaced during prompt", "replaced during verification":
+				want = "manual"
+			}
+			data, err := os.ReadFile(filepath.Join(installed, binary))
+			check(err)
+			if string(data) != want {
+				t.Fatalf("installed %q, want %q", data, want)
+			}
+			left, err := filepath.Glob(filepath.Join(parent, bundleTempPrefix+"*"))
+			check(err)
+			if len(left) != 0 {
+				t.Fatalf("left staging directories: %v", left)
+			}
+		})
+	}
+}
+
+func updateSockets(t *testing.T) (*net.UnixConn, *net.UnixConn) {
+	t.Helper()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrap := func(fd int) *net.UnixConn {
+		f := os.NewFile(uintptr(fd), "update")
+		defer f.Close()
+		c, err := net.FileConn(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c.(*net.UnixConn)
+	}
+	return wrap(fds[0]), wrap(fds[1])
+}
