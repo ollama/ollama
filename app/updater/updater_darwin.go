@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"golang.org/x/mod/semver"
 	"golang.org/x/sys/unix"
 )
 
@@ -51,6 +52,9 @@ var BundlePath = func() string {
 
 	return filepath.Dir(filepath.Dir(filepath.Dir(exe)))
 }()
+
+// Remember the resolved directory before a manual install can replace it.
+var runningBundle, _ = os.Stat(BundlePath)
 
 func init() {
 	VerifyDownload = verifyDownload
@@ -93,7 +97,7 @@ func DoUpgrade(interactive bool) error {
 		return errors.New("failed to lookup downloads")
 	}
 	if err := installBundle(bundle, BundlePath, interactive, verifyExtractedBundle); err != nil {
-		if errors.Is(err, errInvalidBundle) {
+		if errors.Is(err, errInvalidBundle) || errors.Is(err, ErrUpdateObsolete) {
 			_ = os.Remove(bundle)
 		}
 		return err
@@ -134,6 +138,9 @@ func installBundle(archive, installed string, interactive bool, verify func(stri
 	original, err := os.Lstat(installed)
 	if err != nil || !original.IsDir() {
 		return fmt.Errorf("invalid installation path %s", installed)
+	}
+	if runningBundle != nil && !os.SameFile(runningBundle, original) {
+		return ErrUpdateObsolete
 	}
 	file, err := os.Open(archive)
 	if err != nil {
@@ -192,14 +199,61 @@ func withPreparedBundle(archive *os.File, installed string, verify, replace func
 	return replace(filepath.Join(dir, updateArchiveRoot))
 }
 
+// ErrUpdateObsolete means the installed copy changed or already includes this update.
+var ErrUpdateObsolete = errors.New("this update no longer applies to the installed app")
+
+// Ollama tags release candidates as rc2 and rc10. Make the number a separate
+// semver identifier so it compares numerically.
+func releaseVersion(v string) string {
+	v = "v" + strings.TrimPrefix(v, "v")
+	if base, rc, ok := strings.Cut(v, "-rc"); ok && len(rc) > 0 && rc[0] >= '0' && rc[0] <= '9' {
+		v = base + "-rc." + rc
+	}
+	return semver.Canonical(v)
+}
+
+func bundleVersion(bundle string) string {
+	path := C.CString(filepath.Join(bundle, "Contents", "Info.plist"))
+	defer C.free(unsafe.Pointer(path))
+	v := C.readBundleVersion(path)
+	if v == nil {
+		return ""
+	}
+	defer C.free(unsafe.Pointer(v))
+	return releaseVersion(C.GoString(v))
+}
+
+func checkBundleVersion(candidate, installed string) error {
+	next := bundleVersion(candidate)
+	if next == "" {
+		if _, err := os.Lstat(candidate); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: missing or invalid update version", errInvalidBundle)
+	}
+	current := bundleVersion(installed)
+	if current == "" {
+		return errors.New("cannot read installed application version")
+	}
+	if semver.Compare(next, current) <= 0 {
+		return ErrUpdateObsolete
+	}
+	return nil
+}
+
 func swapBundle(candidate, installed string, original os.FileInfo) error {
+	// Both installers compare the verified candidate against the current
+	// on-disk version. The running process can predate a manual upgrade.
+	if err := checkBundleVersion(candidate, installed); err != nil {
+		return err
+	}
 	// A manual install may have replaced the app while the prompt was open.
 	current, err := os.Lstat(installed)
 	if err != nil {
 		return err
 	}
 	if !os.SameFile(current, original) {
-		return errors.New("installed application changed during the update")
+		return ErrUpdateObsolete
 	}
 	if err := unix.RenamexNp(candidate, installed, unix.RENAME_SWAP); err != nil {
 		return fmt.Errorf("replace %s: %w", installed, err)
@@ -284,7 +338,13 @@ func verifyDownload() error {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	return extractAndVerify(bundle, dir, verifyExtractedBundle)
+	if err := extractAndVerify(bundle, dir, verifyExtractedBundle); err != nil {
+		return err
+	}
+	if BundlePath != "" {
+		return checkBundleVersion(filepath.Join(dir, updateArchiveRoot), BundlePath)
+	}
+	return nil
 }
 
 func extractAndVerify(bundle, dir string, verify func(string) error) error {
