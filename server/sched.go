@@ -419,9 +419,9 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					// runner's refMu (preserving refMu -> loadedMu lock order with
 					// processCompleted and avoiding AB-BA deadlock).
 					s.loadedMu.Lock()
-					if len(s.loaded) < loadedCount {
+					if now := len(s.loaded); now < loadedCount {
 						s.loadedMu.Unlock()
-						slog.Debug("loaded runner count dropped before make-room barrier wait, retrying", "before", loadedCount, "now", len(s.loaded))
+						slog.Debug("loaded runner count dropped before make-room barrier wait, retrying", "before", loadedCount, "now", now)
 						continue
 					}
 					loadedSnapshot := make([]*runnerRef, 0, len(s.loaded))
