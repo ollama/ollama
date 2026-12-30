@@ -544,6 +544,15 @@ func EmbeddingsMiddleware() gin.HandlerFunc {
 	}
 }
 
+type openAIRequestKey struct{}
+
+// IsOpenAIRequest reports whether ctx belongs to an OpenAI-compatible
+// /v1/chat/completions or /v1/responses request. It does not cover
+// WebSearchResponsesWriter follow-ups, which loop back over HTTP to /api/chat.
+func IsOpenAIRequest(ctx context.Context) bool {
+	return ctx.Value(openAIRequestKey{}) != nil
+}
+
 func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req openai.ChatCompletionRequest
@@ -573,6 +582,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), openAIRequestKey{}, true))
 		c.Request.Body = io.NopCloser(&b)
 
 		w := &ChatWriter{
@@ -1343,7 +1353,7 @@ func decodeWebSearchResponseError(status int, data []byte) error {
 
 func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		requestCtx := c.Request.Context()
+		requestCtx := context.WithValue(c.Request.Context(), openAIRequestKey{}, true)
 		if c.GetHeader("Content-Encoding") == "zstd" {
 			reader, err := zstd.NewReader(c.Request.Body, zstd.WithDecoderMaxMemory(8<<20))
 			if err != nil {
@@ -1387,6 +1397,7 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
+		c.Request = c.Request.WithContext(requestCtx)
 		c.Request.Body = io.NopCloser(&b)
 
 		responseID := openai.GenerateResponseID()
