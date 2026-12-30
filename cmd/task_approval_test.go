@@ -49,6 +49,122 @@ func (calls taskToolBatch) Chat(_ context.Context, req *api.ChatRequest, send ap
 	return send(api.ChatResponse{Message: reply, Done: true})
 }
 
+func TestTaskFilesOutsideWorkingDir(t *testing.T) {
+	downloads := t.TempDir()
+	path := filepath.Join(downloads, "handoff.md")
+	other := filepath.Join(downloads, "other.md")
+	for _, file := range []string{path, other} {
+		if err := os.WriteFile(file, []byte("private notes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{
+			Content: `{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"requested file"}`,
+		}})
+	}))
+	defer server.Close()
+	base, _ := url.Parse(server.URL)
+	s := taskSession{
+		client: api.NewClient(base, server.Client()), dir: t.TempDir(), override: "reviewer",
+		opts: runOptions{Model: "writer"}, info: &api.ShowResponse{
+			Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools},
+		},
+	}
+	human := &taskApprovalPrompt{decision: agent.ApproveOnce}
+	run := func(name, path string, next agent.ApprovalPrompter) string {
+		t.Helper()
+		core, opts := s.core()
+		opts.NewMessages = []api.Message{{Role: "user", Content: name + " " + path}}
+		call := api.ToolCall{ID: name, Function: api.ToolCallFunction{Name: name}}
+		call.Function.Arguments.Set("path", path)
+		switch name {
+		case "edit":
+			call.Function.Arguments.Set("old_text", "private")
+			call.Function.Arguments.Set("new_text", "edited")
+		case "write":
+			call.Function.Arguments.Set("content", "new notes")
+		}
+		core.Client, core.ApprovalPrompter = taskToolBatch{call}, taskApproval{session: &s, next: next}
+		result, err := core.Run(t.Context(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, msg := range result.Messages {
+			if msg.Role == "tool" {
+				return msg.Content
+			}
+		}
+		t.Fatalf("missing %s result", name)
+		return ""
+	}
+
+	s.setMode("ask")
+	if got := run("read", path, human); got != "private notes" || len(human.requests) != 1 {
+		t.Fatalf("approved read = %q, prompts = %d", got, len(human.requests))
+	}
+	call := human.requests[0].Calls[0]
+	if call.Args["path"] != path || call.ApprovalScope == "" {
+		t.Fatalf("expected a prompt for the requested file, got %+v", call)
+	}
+	s.setMode("auto")
+	human.decision = agent.ApproveScopes{call.ApprovalScope}
+	if got := run("read", path, human); got != "private notes" || len(human.requests) != 2 {
+		t.Fatalf("Auto read after one-time approval = %q, prompts = %d", got, len(human.requests))
+	}
+	human.decision = agent.DenyAndContinue
+	if got := run("read", path, human); got != "private notes" || len(human.requests) != 2 {
+		t.Fatalf("remembered read = %q, prompts = %d", got, len(human.requests))
+	}
+	if got := run("read", other, human); !strings.Contains(got, "denied") || len(human.requests) != 3 {
+		t.Fatalf("declined neighbor = %q, prompts = %d", got, len(human.requests))
+	}
+	for _, name := range []string{"read", "edit", "write"} {
+		if got := run(name, other, skipApproval{}); !strings.Contains(got, "cannot approve") {
+			t.Fatalf("unattended %s = %q", name, got)
+		}
+	}
+	check := func(path, want string) {
+		t.Helper()
+		if data, err := os.ReadFile(path); err != nil || string(data) != want {
+			t.Fatalf("%s = %q, %v, want %q", path, data, err, want)
+		}
+	}
+	check(other, "private notes")
+	for _, step := range []struct{ name, before, after string }{
+		{"edit", "private notes", "edited notes"},
+		{"write", "edited notes", "new notes"},
+	} {
+		human.decision = agent.DenyAndContinue
+		if got := run(step.name, path, human); !strings.Contains(got, "denied") {
+			t.Fatalf("declined %s = %q", step.name, got)
+		}
+		check(path, step.before)
+		last := human.requests[len(human.requests)-1].Calls[0]
+		if !last.RequireUser || last.ToolName != step.name || last.Args["path"] != path {
+			t.Fatalf("unexpected approval request: %+v", last)
+		}
+		human.decision = agent.ApproveScopes{last.ApprovalScope}
+		run(step.name, path, human)
+		check(path, step.after)
+	}
+	s.setMode("ask")
+	nested := filepath.Join(downloads, "new", "notes.md")
+	human.decision = agent.DenyAndContinue
+	run("write", nested, human)
+	if _, err := os.Stat(filepath.Dir(nested)); !os.IsNotExist(err) {
+		t.Fatalf("declined write created a directory: %v", err)
+	}
+	human.decision = agent.ApproveOnce
+	run("write", nested, human)
+	check(nested, "new notes")
+	s.setMode("full")
+	prompts := len(human.requests)
+	if got := run("read", other, human); got != "private notes" || len(human.requests) != prompts {
+		t.Fatalf("full read = %q, prompts = %d", got, len(human.requests))
+	}
+}
+
 func TestTaskAskProjectFiles(t *testing.T) {
 	s := taskSession{dir: t.TempDir(), opts: runOptions{Model: "writer"}, info: &api.ShowResponse{
 		Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools},

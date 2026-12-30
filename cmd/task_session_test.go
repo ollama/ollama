@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/api"
+	chatui "github.com/ollama/ollama/cmd/tui/chat"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -371,7 +373,54 @@ func TestLocalTurnRefreshesRunnerAllocation(t *testing.T) {
 			if state.Reviewer != tc.reviewer || tc.after > 0 && state.Context != tc.after {
 				t.Fatalf("context = %d, reviewer = %q", state.Context, state.Reviewer)
 			}
+			s.info, s.window = &api.ShowResponse{}, 1 // Another model was picked meanwhile.
+			if state := commit(); state.Context != 1 {
+				t.Fatalf("that one got a context of %d", state.Context)
+			}
 		})
+	}
+}
+
+// The model loads while the person types. A message that comes first doesn't stop that.
+func TestLoadModelAtStart(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		loading, release := make(chan struct{}), make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/ps" {
+				json.NewEncoder(w).Encode(api.ProcessResponse{Models: []api.ProcessModelResponse{{Name: "writer:latest", Model: "writer:latest", ContextLength: 8192, ExpiresAt: time.Now().Add(time.Hour)}}})
+				return
+			}
+			var req api.GenerateRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || r.URL.Path != "/api/generate" || req.Model != "writer" || req.Prompt != "" {
+				t.Errorf("%s %+v, %v", r.URL.Path, req, err)
+			}
+			close(loading)
+			select {
+			case <-release:
+				json.NewEncoder(w).Encode(api.GenerateResponse{Done: true})
+			case <-r.Context().Done():
+				t.Error("the load was given up")
+			}
+		}))
+		base, _ := url.Parse(server.URL)
+		s := taskSession{client: api.NewClient(base, server.Client()), sessionCtx: t.Context(), info: &api.ShowResponse{}}
+		s.opts.Model = "writer"
+		ctx, message := context.WithCancel(t.Context())
+		commit := make(chan func() chatui.SessionState, 1)
+		go func() { commit <- s.loadModel()(ctx) }()
+		if <-loading; early {
+			message()
+			time.Sleep(50 * time.Millisecond)
+		}
+		close(release)
+		if state := (<-commit)(); state.Loaded == early {
+			t.Errorf("early message %v: loaded = %v", early, state.Loaded)
+		}
+		message()
+		server.Close()
+	}
+	if s := (&taskSession{cloud: true}); s.loadModel() != nil {
+		t.Error("loads a cloud model")
 	}
 }
 

@@ -23,11 +23,12 @@ func TestPromptScreens(t *testing.T) {
 		t.Run(tc.title, func(t *testing.T) {
 			m := chatModel{layout: newLayout(50, 8)}
 			m.composer.insertInputRunes([]rune("draft"))
-			if cmd := tc.open(&m); cmd == nil || cmd() != tea.EnterAltScreen() {
-				t.Fatal("prompt should enter the alternate screen without capturing mouse drags")
+			tc.open(&m)
+			if steps := m.transcript.take(); len(steps) != 1 || steps[0].page != 1 || steps[0].wheel {
+				t.Fatal("prompt should enter the full screen without capturing mouse drags")
 			}
-			view := stripChatANSI(m.View())
-			if !strings.Contains(view, tc.title) || !strings.Contains(view, "enter/esc close") {
+			view := stripChatANSI(m.shows())
+			if !strings.Contains(view, tc.title) || !strings.Contains(view, "Esc to close") {
 				t.Fatalf("missing heading or close controls:\n%s", view)
 			}
 			m.key(tea.KeyMsg{Type: tea.KeyCtrlO})
@@ -35,15 +36,16 @@ func TestPromptScreens(t *testing.T) {
 				t.Fatal("Ctrl+O replaced the screen")
 			}
 			m.key(tea.KeyMsg{Type: tea.KeyEnd})
-			if !strings.Contains(stripChatANSI(m.View()), "final instruction") {
+			if !strings.Contains(stripChatANSI(m.shows()), "final instruction") {
 				t.Fatal("could not scroll to end of prompt")
 			}
 			m.Update(tea.WindowSizeMsg{Width: 48, Height: 9})
 			m.key(tea.KeyMsg{Type: tea.KeyHome})
-			if strings.Contains(stripChatANSI(m.View()), "final instruction") {
+			if strings.Contains(stripChatANSI(m.shows()), "final instruction") {
 				t.Fatal("Home did not return to the start")
 			}
-			if cmd := m.key(tea.KeyMsg{Type: tea.KeyEsc}); cmd == nil || m.transcript.page != nil || string(m.composer.input) != "draft" {
+			m.key(tea.KeyMsg{Type: tea.KeyEsc})
+			if steps := m.transcript.take(); len(steps) != 1 || steps[0].page != -1 || m.transcript.page != nil || string(m.composer.input) != "draft" {
 				t.Fatal("Escape did not leave the reader with the draft intact")
 			}
 		})
@@ -69,7 +71,7 @@ func TestLivePromptStaysOnOpenedRequest(t *testing.T) {
 	m.composer.insertInputRunes([]rune("draft"))
 	m.Update(api.ChatRequest{Messages: []api.Message{{Role: "user", Content: "original question"}}})
 	m.dispatch(Input{Text: "/prompt"}, false)
-	initial := m.View()
+	initial := m.shows()
 	if !strings.Contains(initial, "original question") {
 		t.Fatal(initial)
 	}
@@ -77,23 +79,25 @@ func TestLivePromptStaysOnOpenedRequest(t *testing.T) {
 	second := api.ChatRequest{Messages: []api.Message{{Role: "assistant", Content: "second round", Thinking: "private"}}}
 	m.Update(second)
 	m.Update(agent.Event{Payload: &agent.MessageDelta{Content: strings.Repeat("line\n", 30) + "live tail"}})
-	if m.View() != initial {
+	if m.shows() != initial {
 		t.Fatal("tool result or next request replaced the open snapshot or printed into it")
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
-	if !strings.Contains(m.View(), "live tail") || m.turn.ctx.Err() != nil || string(m.composer.input) != "draft" {
+	if !strings.Contains(m.shows(), "live tail") || m.turn.ctx.Err() != nil || string(m.composer.input) != "draft" {
 		t.Fatal("closing the preview disrupted the worker or draft")
 	}
 	m.dispatch(Input{Text: "/prompt"}, false)
-	current := m.View()
+	current := m.shows()
 	if !strings.Contains(current, "second round") || strings.Contains(current, "private") || second.Messages[0].Thinking != "private" {
 		t.Fatal("reopening must display the newest request without exposing or mutating suppressed thinking")
 	}
 	m.Update(doneMsg{reply: Reply{State: m.state.SessionState}})
-	if m.View() != current || m.turn != nil || m.transcript.lastAnswer == "" {
+	if m.shows() != current || m.turn != nil || m.transcript.lastAnswer == "" {
 		t.Fatal("turn did not finish behind the preview")
 	}
-	if cmd := m.key(tea.KeyMsg{Type: tea.KeyEnter}); cmd == nil || m.transcript.reading() {
+	m.transcript.take()
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.shows(); len(m.transcript.take()) != 2 || m.transcript.reading() {
 		t.Fatal("closing the preview did not flush the buffered output")
 	}
 }

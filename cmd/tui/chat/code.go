@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
+	"github.com/ollama/ollama/cmd/tui"
 )
 
 var (
@@ -66,17 +67,15 @@ func colorCode(language, source string) (string, bool) {
 // colorLines colors whole lines of a file, so a comment or a string that spans
 // some of them keeps its color.
 func colorLines(path string, lines []string) []string {
+	if len(lines) == 0 { // Joined, that's the same as one empty line.
+		return nil
+	}
 	source := strings.Join(lines, "\n") + "\n"
 	key := [2]string{path, source}
 	if colored, ok := codeCache[key]; ok {
 		return colored
 	}
-	out := lines
-	if colored, ok := colorCode(path[strings.LastIndexAny(path, `/\`)+1:], source); ok {
-		if rows := wrapHighlightedMarkdownCode(colored, wholeLines); len(rows) == len(lines) {
-			out = rows
-		}
-	}
+	out := colorRows(path[strings.LastIndexAny(path, `/\`)+1:], lines)
 	if len(codeCache) >= 256 {
 		clear(codeCache)
 	}
@@ -84,30 +83,73 @@ func colorLines(path string, lines []string) []string {
 	return out
 }
 
-// liveCode is the colored code of an answer as it's written.
-type liveCode struct {
-	blocks              map[markdownCodeBlockCacheKey]string // finished
-	language, style     string
-	source, coloredRows []string // whole lines of the one in progress
+// colorRows colors lines of code, or returns them as they are.
+func colorRows(language string, lines []string) []string {
+	if colored, ok := colorCode(language, strings.Join(lines, "\n")+"\n"); ok {
+		if rows := wrapHighlightedMarkdownCode(colored, wholeLines); len(rows) == len(lines) {
+			return rows
+		}
+	}
+	return lines
 }
 
-// color colors each line once, when it ends. It looks back far enough to know
-// what a line is part of, but not over a whole long file each time.
-func (c *liveCode) color(language string, lines []string) []string {
-	const lookBack = 200
-	style := markdownCodeStyle()
-	if language != c.language || style != c.style || len(lines) < len(c.source) || !slices.Equal(c.source, lines[:len(c.source)]) {
-		*c = liveCode{blocks: c.blocks, language: language, style: style}
+// codeText is code that's still being written. Each line is colored when it ends.
+type codeText struct {
+	language, style string
+	lines, colored  []string
+}
+
+func (c *codeText) add(line string) {
+	c.lines = append(c.lines, strings.ReplaceAll(tui.TerminalText(strings.TrimRight(line, "\r")), "\t", "    "))
+}
+
+// color colors the new lines. It reports whether that changed older ones: only
+// the end of a comment tells that the lines before it are part of it.
+func (c *codeText) color() (changed bool) {
+	const lookBack = 200 // enough to know what a new line is part of
+	if style := markdownCodeStyle(); style != c.style {
+		c.style, c.colored = style, nil
 	}
-	if from := len(c.source); from < len(lines) {
-		start := max(0, from-lookBack)
-		rows := lines[start:]
-		if colored, ok := colorCode(language, strings.Join(rows, "\n")+"\n"); ok {
-			if split := wrapHighlightedMarkdownCode(colored, wholeLines); len(split) == len(rows) {
-				rows = split
-			}
+	old := len(c.colored)
+	if old == len(c.lines) {
+		return false
+	}
+	start := max(0, old-lookBack)
+	rows := colorRows(c.language, c.lines[start:])
+	for i := old - 1; i >= start; i-- {
+		if row := rows[i-start]; row != c.colored[i] {
+			c.colored[i], changed = strings.Clone(row), true
+		} else if strings.TrimSpace(row) != "" {
+			break
 		}
-		c.source, c.coloredRows = slices.Clone(lines), append(c.coloredRows, rows[from-start:]...)
 	}
-	return c.coloredRows
+	for _, row := range rows[old-start:] { // Each would keep all the others.
+		c.colored = append(c.colored, strings.Clone(row))
+	}
+	return changed
+}
+
+// rows are lines of the code. Their places are line numbers.
+func (c *codeText) rows(from, to int) (rows []rowAt) {
+	c.color()
+	for i := from; i < to; i++ {
+		rows = append(rows, rowAt{text: c.colored[i], end: i + 1})
+	}
+	return rows
+}
+
+// liveCode keeps the colors of code inside a part of an answer that is laid out
+// again in every frame, such as a list item.
+type liveCode struct {
+	blocks map[markdownCodeBlockCacheKey]string // finished
+	open   codeText
+}
+
+func (c *liveCode) color(language string, lines []string) []string {
+	if n := len(c.open.lines); language != c.open.language || len(lines) < n || !slices.Equal(c.open.lines, lines[:n]) {
+		c.open = codeText{language: language}
+	}
+	c.open.lines = lines
+	c.open.color()
+	return c.open.colored
 }

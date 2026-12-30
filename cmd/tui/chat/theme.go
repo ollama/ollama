@@ -3,12 +3,10 @@ package chat
 import "github.com/charmbracelet/lipgloss"
 
 const (
-	chatAnsiRed         = "1"
-	chatAnsiGreen       = "2"
-	chatAnsiYellow      = "3"
-	chatAnsiBlue        = "4"
-	chatAnsiCyan        = "6"
-	chatAnsiBrightBlack = "8"
+	chatAnsiRed    = "1"
+	chatAnsiGreen  = "2"
+	chatAnsiYellow = "3"
+	chatAnsiBlue   = "4"
 )
 
 var (
@@ -16,11 +14,6 @@ var (
 			Bold(true)
 
 	chatMetaStyle = gray
-
-	chatCursorStyle = lipgloss.NewStyle().
-			Reverse(true)
-
-	chatBlankCursorStyle = lipgloss.NewStyle()
 
 	chatUserStyle = lipgloss.NewStyle()
 
@@ -39,12 +32,6 @@ var (
 
 	chatTableBorderStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.AdaptiveColor{Light: "250", Dark: "240"})
-
-	chatPickerTitleStyle = lipgloss.NewStyle().
-				Bold(true)
-
-	chatPickerMetaStyle = lipgloss.NewStyle().
-				Faint(true)
 
 	chatHistoryTitleStyle = lipgloss.NewStyle().
 				Bold(true)

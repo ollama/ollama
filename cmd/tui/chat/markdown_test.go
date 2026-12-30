@@ -22,7 +22,7 @@ func TestMarkdownCodeColors(t *testing.T) {
 		for _, dark := range []bool{false, true} {
 			lipgloss.SetHasDarkBackground(dark)
 			got := renderMarkdownForView(source, 80)
-			if text := stripChatANSI(got); text != "Run go test here.\n\n  go test -run \"TestChat\" ./cmd && echo 'done'\n\nNext" {
+			if text := stripChatANSI(got); text != "Run go test here.\n\n    go test -run \"TestChat\" ./cmd && echo 'done'\n\nNext" {
 				t.Errorf("%v dark=%v changed the text: %q", profile, dark, text)
 			}
 			if colored := got != stripChatANSI(got); colored == (profile == termenv.Ascii) || colored && seen[got] {
@@ -38,7 +38,7 @@ func TestShellScrollbackPreservesWhitespace(t *testing.T) {
 	lipgloss.SetColorProfile(termenv.TrueColor)
 	const source = "```bash\n\tprintf 'first line\nx'\t# keep\ttabs\n\n```"
 	got := (markdownRenderer{width: 15, scrollback: true}).render(source)
-	if stripChatANSI(got) != "      printf 'first line\n  x'    # keep    tabs" {
+	if stripChatANSI(got) != "        printf 'first line\n    x'    # keep    tabs" {
 		t.Fatalf("shell highlighting changed the copied command: %q", got)
 	}
 }
@@ -57,7 +57,7 @@ func TestProseWordWrap(t *testing.T) {
 		{"1234567890 next", "1234567890\nnext"},
 		{"  indented   text", "  indented\n  text"},
 		{"👩🏽‍💻 界界 **abc** next", "👩🏽‍💻 界界\nabc next"},
-		{"abcde👩🏽‍💻界e\u0301f", "abcde👩🏽‍💻界e\u0301\nf"},
+		{"abcde👩🏽‍💻界e\u0301f", "abcde👩🏽‍💻界\ne\u0301f"},
 		{"# This heading", "This\nheading"},
 	} {
 		got := stripChatANSI(renderMarkdownForView(tc.text, 10))
@@ -287,25 +287,21 @@ func TestRenderMarkdownLinkRoundTripVisibleWidth(t *testing.T) {
 	}
 }
 
-func TestCodeIsColoredAsItIsWritten(t *testing.T) {
-	defer lipgloss.SetColorProfile(lipgloss.ColorProfile())
-	lipgloss.SetColorProfile(termenv.TrueColor)
-	source := "```go\n/* one\ntwo */\nfunc main() {\n\treturn 42\n}\n```\n"
-	var live liveCode
-	var before string
-	for end := len("```go\n/"); end <= len(source); end++ {
-		text := strings.TrimRight(source[:end], "`")
-		got := renderAnswer(text, 80, false, &live)
-		if want := renderAnswer(text, 80, false, nil); stripChatANSI(got) != stripChatANSI(want) {
-			t.Fatalf("text changed: %q, want %q", got, want)
+func TestCodeIsColoredLineByLine(t *testing.T) {
+	inColor(t)
+	const source = "```go\n/* one\ntwo */\nfunc main() {\n\treturn 42\n}\n```\n"
+	m := answering(t, 80, 24, true)
+	stream(m, source, 1, func(sofar string) {
+		if strings.HasSuffix(sofar, "return 42\n") {
+			rows := m.transcript.there(false)
+			if len(rows) == 0 || !strings.Contains(rows[len(rows)-1], "\x1b[") || !strings.Contains(m.transcript.shown(), "return 42") {
+				t.Fatalf("expected a colored return statement, got %q", rows)
+			}
 		}
-		if strings.HasSuffix(text, "return ") && !strings.Contains(got, "\x1b[") {
-			t.Fatalf("no color yet: %q", got)
-		}
-		before = got
-	}
-	if whole := renderAnswer(source, 80, false, nil); before != whole {
-		t.Fatalf("colors changed at the end:\n%q\n%q", before, whole)
+	})
+	got := strings.Trim(strings.Join(m.transcript.there(false), "\n"), "\n")
+	if want := renderAnswer(source, 78, true); got != want {
+		t.Fatalf("the colors depend on how it came:\n%q\n%q", got, want)
 	}
 }
 

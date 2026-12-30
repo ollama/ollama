@@ -2,69 +2,68 @@ package chat
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-func ThinkingSettings(name, arg string, options []string) Invocation {
+// ThinkingLevel sets how much the model thinks. Without arg it lets the person choose. The usual
+// level is the one the model has by itself, if that's known.
+func ThinkingLevel(name, arg string, levels []string, usual string) Invocation {
 	return Local{Run: func(s Snapshot) Result {
-		if arg == "" {
-			show, toggle := "on", "hide"
-			switch {
-			case s.SuppressThinking:
-				show, toggle = "locked off", "show"
-			case s.HideThinking:
-				show, toggle = "off", "show"
-			}
-			items := []tui.SelectItem{{Name: "Show thinking · " + show, Value: toggle}}
-			current := normalizeEffort(s.Effort, options)
-			for _, effort := range options {
-				if effort == "show" || effort == "hide" {
-					continue
-				}
-				item := tui.SelectItem{Name: "Model effort · " + effort, Value: effort}
-				if effort == current {
-					item.Name += " (current)"
-				}
-				items = append(items, item)
-			}
-			return Result{Action: Picker{Command: name, Title: "Thinking mode", Items: items}}
+		if len(levels) == 0 {
+			return Result{Action: Notice(tui.TerminalText(s.Model) + " doesn’t support thinking.")}
 		}
-		switch arg {
-		case "show", "hide":
-			if s.SuppressThinking {
-				return Result{Action: Notice("Thinking hidden by --hidethinking")}
+		if arg != "" {
+			level := levelName(arg, levels)
+			if level != "auto" && !slices.Contains(levels, level) {
+				return Result{Action: Notice("No such level. Use " + strings.Join(levels, ", ") + ".")}
 			}
-			s.HideThinking = arg == "hide"
-			notice := "Thinking shown"
-			if s.HideThinking {
-				notice = "Thinking hidden"
+			return Result{Action: NextEffort(level)}
+		}
+		pick := Picker{Command: name, Title: "Thinking level"}
+		current := levelName(s.Effort, levels)
+		if current == "auto" {
+			current = usual
+		}
+		for _, level := range levels {
+			item := tui.SelectItem{Name: level, Value: level}
+			if level == usual {
+				item.Name += " (default)"
 			}
-			return Result{Action: DisplayChange{s.Preferences, notice}}
+			if level == current {
+				pick.Current = item.Name
+			}
+			pick.Items = append(pick.Items, item)
 		}
-		effort := normalizeEffort(arg, options)
-		if !slices.Contains(options, effort) {
-			return Result{Action: Notice("Unsupported thinking effort for " + tui.TerminalText(s.Model))}
-		}
-		return Result{Action: NextEffort(effort)}
+		return Result{Action: pick}
 	}}
 }
 
-func normalizeEffort(value string, options []string) string {
-	if slices.Contains(options, value) {
-		return value
+// showThinking shows thinking in the conversation, or only in the reader.
+func showThinking(s Snapshot, on bool) ReplyAction {
+	if s.SuppressThinking {
+		return Notice("Thinking is hidden by --hidethinking.")
 	}
-	switch value {
+	s.HideThinking = !on
+	if on {
+		return DisplayChange{s.Preferences, "Thinking shown."}
+	}
+	return DisplayChange{s.Preferences, "Thinking hidden."}
+}
+
+// levelName is what a level is called in the list.
+func levelName(level string, levels []string) string {
+	if slices.Contains(levels, level) {
+		return level
+	}
+	switch level {
 	case "", "default":
 		return "auto"
-	case "on":
-		return "true"
-	case "off":
-		return "false"
 	case "true":
 		return "on"
-	case "false":
+	case "false", "none":
 		return "off"
 	}
-	return value
+	return level
 }

@@ -44,6 +44,8 @@ set(OLLAMA_MLX_RPATH)
 
 if(APPLE)
     set(OLLAMA_MLX_RPATH "@loader_path")
+    # Omit local symbols before the linker signs the Mach-O slices.
+    add_link_options("$<$<CONFIG:Release>:LINKER:-x>")
 elseif(WIN32)
     if(OLLAMA_DEPENDENCY_INSTALL_DIR)
         set(OLLAMA_MLX_SHARED_CUDA_INSTALL_DIR "${OLLAMA_DEPENDENCY_INSTALL_DIR}")
@@ -110,7 +112,7 @@ endif()
 
 if(NOT OLLAMA_BINARY_XGRAMMAR_LIBRARY)
     include(FetchContent)
-    set(XGRAMMAR_VERSION v0.2.7)
+    set(XGRAMMAR_VERSION v0.2.9)
     FetchContent_Declare(xgrammar
         GIT_REPOSITORY "https://github.com/mlc-ai/xgrammar.git"
         GIT_TAG ${XGRAMMAR_VERSION}

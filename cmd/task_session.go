@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -33,7 +34,7 @@ func addTaskFlags(cmd *cobra.Command) {
 	flags := cmd.Flags()
 	flags.BoolP(experimentalChatFlag, "x", false, "Use experimental chat (see ollama run -x --help)")
 	flags.String("review-model", "", "Choose an Ollama model for Auto review (MODEL or MODEL:cloud)")
-	flags.String("permission-mode", "", "Select the agent's approval mode: ask (allow ordinary project edits, ask before shell commands), auto, or full (allow every action)")
+	flags.String("permission-mode", "", "Select the agent's approval mode: ask (allow ordinary edits in the working directory, ask before shell commands), auto, or full (allow every action)")
 	flags.Bool("auto", false, "Enable tools with auto review (default in interactive chat)")
 	flags.Bool("x-auto-verify", false, "Experimentally verify work after five or more tool calls")
 	flags.Bool("yolo", false, "Enable tools and run them without approval")
@@ -197,7 +198,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	t.autoVerify, _ = cmd.Flags().GetBool("x-auto-verify")
 	if t.homePending && agent.SupportsTasks(info.Capabilities) && opts.Format == "" {
 		if !terminal {
-			return fmt.Errorf("you're in %s; run from a project folder to use tools", homePlace(dir))
+			return fmt.Errorf("you're in %s. Run from a folder that doesn't contain your home directory to use tools", homePlace(dir))
 		}
 		if _, err := t.trustFolder(ctx, chatui.TerminalTrustPrompter{}); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, errUntrusted) {
@@ -237,7 +238,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		}
 		state := chatui.State{SessionState: t.state(), Preferences: chatui.Preferences{
 			History: t.history, Verbose: t.verbose, WordWrap: t.opts.WordWrap,
-			HideThinking: opts.HideThinking || !cmd.Flags().Changed("think") && !cmd.Flags().Changed("verbose"),
+			HideThinking: opts.HideThinking,
 		}}
 		if discover {
 			state.DiscoverAccount = t.discoverAccount()
@@ -245,7 +246,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		} else {
 			t.refreshModels(installed)
 		}
-		state.InitialAllocation = t.allocationRefresh()
+		state.InitialAllocation = t.loadModel()
 		return chatui.Run(ctx, state, t.conversation.prompt, t.execute)
 	}
 	t.selectModel(ctx, opts.Model, info, true)
@@ -336,7 +337,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 				}
 				fmt.Fprintln(os.Stderr, tui.TerminalText(fmt.Sprintf("Skipped: %s (%s)", callSummary(data.ToolName, data.Args), reason)))
 			} else if t.verbose {
-				fmt.Fprintln(os.Stderr, tui.TerminalText(data.ToolName+" · "+string(data.ToolStatus)+" · "+data.Content))
+				fmt.Fprintln(os.Stderr, tui.TerminalText(data.ToolName+" ("+string(data.ToolStatus)+") "+data.Content))
 			} else if verb := map[string]string{"edit": "Edited", "write": "Wrote"}[data.ToolName]; verb != "" && data.ToolStatus == agent.ToolStatusDone {
 				path, _ := data.Args["path"].(string)
 				fmt.Fprintln(os.Stderr, tui.TerminalText(verb+": "+strings.Join(strings.Fields(path), " ")))
@@ -471,15 +472,32 @@ func (t *taskSession) trustFolder(ctx context.Context, human chatui.TrustPrompte
 	return true, nil
 }
 
+// loadModel loads the model while the person types. A message that comes first waits for it,
+// so the load doesn't stop then.
+func (t *taskSession) loadModel() chatui.SessionRefresh {
+	refresh := t.allocationRefresh()
+	if refresh == nil {
+		return nil
+	}
+	session, client := t.sessionCtx, t.client
+	load := &api.GenerateRequest{Model: t.opts.Model, Options: maps.Clone(t.opts.Options)}
+	return func(ctx context.Context) func() chatui.SessionState {
+		_ = client.Generate(session, load, func(api.GenerateResponse) error { return nil }) // The first message shows what's wrong.
+		return refresh(ctx)
+	}
+}
+
 func (t *taskSession) allocationRefresh() chatui.SessionRefresh {
 	if t.cloud {
 		return nil
 	}
-	client, model := t.client, t.opts.Model
+	client, model, info := t.client, t.opts.Model, t.info
 	return func(ctx context.Context) func() chatui.SessionState {
 		allocated := activeAllocation(ctx, client, model)
 		return func() chatui.SessionState {
-			t.setAllocation(allocated)
+			if t.info == info { // A command can have switched to another model.
+				t.setAllocation(allocated)
+			}
 			return t.state()
 		}
 	}
@@ -607,7 +625,7 @@ func taskPrivacy(cloud, tools, review, web bool) string {
 	if cloud {
 		lines = append(lines, "Cloud chat sends the conversation, attachments and tool results to Ollama Cloud.")
 		if tools {
-			lines = append(lines, "The system prompt can include project instructions and skill descriptions.")
+			lines = append(lines, "The system prompt can include instructions from AGENTS.md and skill descriptions.")
 		}
 	}
 	if tools && review {

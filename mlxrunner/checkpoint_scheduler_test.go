@@ -246,8 +246,7 @@ func TestCheckpointFlushSkipsCompactedNodes(t *testing.T) {
 func TestCheckpointFlushDuringCompaction(t *testing.T) {
 	for _, target := range []string{"prompt", "reply", "published-prompt"} {
 		t.Run(target, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
+			ctx := t.Context()
 			root := t.TempDir()
 			mlxtest.Run(t, func(t *mlxtest.T) {
 				mlx.Scoped(func() {
@@ -274,11 +273,7 @@ func TestCheckpointFlushDuringCompaction(t *testing.T) {
 					// Consume completed I/O on the MLX thread. Stop either after
 					// staging starts or just before accepting the published file.
 					for {
-						select {
-						case <-q.store.ready:
-						case <-ctx.Done():
-							t.Fatal(ctx.Err())
-						}
+						<-q.store.ready
 						job := q.store.job
 						if err := job.completeIO(<-job.done); err != nil {
 							t.Fatal(err)

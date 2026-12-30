@@ -5,133 +5,181 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/cmd/tui"
 )
 
-// Steps show one by one as they run and all stay when they're done, in gray, so
-// the words stand out and nothing moves.
-const stepTimeAfter = time.Second
-
-// folds reports whether a step joins the ones around it. An edit shows its
-// change, and a step the person refused says so.
-func (e chatEntry) folds() bool {
-	return e.role == "thinking" || e.role == "tool" && e.detail != "edit" &&
-		(e.status == agent.ToolStatusDone || e.status == agent.ToolStatusFailed || e.status == agent.ToolStatusRunning)
-}
-
-var (
-	intoFolder  = regexp.MustCompile(`^cd ("[^"]*"|'[^']*'|[^\s;&|]+) *&& *`)
-	chain       = regexp.MustCompile(`&&|\|\||[;|\n]`)
-	exitStatus  = regexp.MustCompile(`^exit status \d+$`)
-	repeatedTag = regexp.MustCompile(`^(npm (error|ERR!)|error:|stderr:|stdout:)$`)
+// A step says what it did in one row, and what came of it only if that matters. The
+// reader has the rest.
+const (
+	stepTimeAfter = time.Second
+	changesShown  = 16
+	failureShown  = 6
 )
 
-// shellStep is what a command is for, in the model's words, and the command. A
-// short command speaks for itself.
-func shellStep(args map[string]any, dir string) (words, command string) {
-	command = toolTarget("bash", args)
-	if m := intoFolder.FindStringSubmatch(command); m != nil {
-		if to := strings.Trim(m[1], `"'`); to == "." || to == dir || to == shortPath(dir) {
-			command = command[len(m[0]):]
-		}
-	}
-	words, _ = rawStringArg(args, "description")
-	words = strings.TrimSuffix(strings.Join(strings.Fields(tui.TerminalText(words)), " "), ".")
-	if len(command) <= 48 && !chain.MatchString(command) {
-		words = ""
-	}
-	return words, command
-}
+var intoFolder = regexp.MustCompile(`^cd ("[^"]*"|'[^']*'|[^\s;&|]+) *&& *`)
 
-// stepLine is one step on one row, bright while it matters.
-func stepLine(e chatEntry, width int, bright bool) string {
-	verb, target := toolVerb(e.detail).past, toolTarget(e.detail, e.args)
-	if e.status == agent.ToolStatusRunning {
-		verb = toolVerb(e.detail).now
-	}
-	if isShellToolName(e.detail) {
-		words, command := shellStep(e.args, e.dir)
-		if target = command; words != "" {
-			verb, target = words, ""
-		}
-	}
-	if e.label != "" {
-		verb, target = e.label, ""
-	}
-	after := ""
-	if e.status == agent.ToolStatusFailed {
-		after = " " + bad.Render("failed")
-	}
-	if e.took >= stepTimeAfter {
-		took := tookText(e.took)
-		if e.tokens > 0 {
-			took += "   " + countOf(e.tokens, "token")
-		}
-		after += gray.Render("   " + took)
-	}
-	return ansi.Truncate(stepText(verb, target, bright), width-lipgloss.Width(after), "…") + after
-}
-
-func stepText(verb, target string, bright bool) string {
-	switch {
-	case target == "":
-		return gray.Render(verb)
-	case bright:
-		return gray.Render(verb) + " " + target
-	}
-	return gray.Render(verb + " " + target)
-}
-
-// groupRows draws steps in a row, with the thinking between them if it's shown.
-func groupRows(steps []chatEntry, width int, show showing, live bool) []string {
-	var rows []string
-	var group []chatEntry
-	add := func(lines []string) {
-		if len(rows) > 0 && len(lines) > 0 {
-			rows = append(rows, "")
-		}
-		rows = append(rows, lines...)
-	}
-	flush := func(live bool) {
-		var lines []string
-		switch {
-		case show.output:
-			for _, step := range group {
-				add(stepRows(step, width, true))
+func stepBlock(e chatEntry) block {
+	return block{
+		step: true,
+		lay: func(width, from int) []rowAt {
+			var rows []rowAt
+			for _, row := range stepRows(e, width) {
+				rows = append(rows, rowAt{text: row, end: 1})
 			}
-		case len(group) == 1 && !live:
-			lines = stepRows(group[0], width, false)
-		default:
-			for _, step := range group {
-				lines = append(lines, stepLine(step, width, live))
+			return between(rows, from, 1)
+		},
+		full: func(width int) []string { return fullStep(e, width) },
+	}
+}
+
+// thoughtBlock is thinking that's done.
+func thoughtBlock(text string) block {
+	lines := strings.Split(strings.TrimRight(text, " \t\r\n"), "\n")
+	return block{thought: true, lay: func(width, from int) (rows []rowAt) {
+		for i := from; i < len(lines); i++ {
+			for _, row := range wrapThought(lines[i], width) {
+				rows = append(rows, rowAt{text: row.text, end: i + 1})
 			}
 		}
-		add(lines)
-		group = nil
+		return rows
+	}}
+}
+
+func wrapThought(text string, width int) []rowAt {
+	text = strings.TrimSuffix(text, "\r")
+	rows := wrapRows(tui.TerminalText(text), max(12, width-1))
+	for i := range rows {
+		rows[i].text = hint.Render(rows[i].text)
 	}
-	for _, step := range steps {
-		switch {
-		case step.role != "thinking":
-			group = append(group, step)
-		case show.thinking:
-			flush(false)
-			add(thoughtRows(step.content, width))
-		}
-	}
-	flush(live)
 	return rows
 }
 
-// failureRows is the start of what went wrong, without the parts that say nothing.
-func failureRows(output string, width int) []string {
-	var rows []string
-	for line := range strings.SplitSeq(ansi.Strip(strings.TrimPrefix(output, "Error: ")), "\n") {
-		if line = strings.TrimSpace(line); line != "" && !exitStatus.MatchString(line) && !repeatedTag.MatchString(line) {
-			rows = append(rows, "  "+gray.Render(ansi.Truncate(line, width-2, "…")))
+// shellCommand leaves out going to the folder that Ollama is in anyway.
+func shellCommand(e chatEntry) string {
+	command, _ := rawStringArg(e.args, "command")
+	command = strings.TrimSpace(strings.ReplaceAll(tui.TerminalText(command), "\t", "    "))
+	if m := intoFolder.FindStringSubmatch(command); m != nil {
+		if to := strings.Trim(m[1], `"'`); to == "." || to == e.dir || to == shortPath(e.dir) {
+			command = command[len(m[0]):]
 		}
 	}
-	return trimRows(rows, 2)
+	return command
+}
+
+// stepLine is a step in one row: "Read notes.md", or "$ go test" for a command.
+func stepLine(e chatEntry, width int, after string) string {
+	what, target := toolVerb(e.detail).do, toolTarget(e.detail, e.args)
+	if isShellToolName(e.detail) {
+		var more bool
+		what = strings.TrimSpace(shellPromptPrefix(e.detail))
+		if target, _, more = strings.Cut(shellCommand(e), "\n"); more {
+			target += " …"
+		}
+	}
+	if e.took >= stepTimeAfter {
+		after += gray.Render("   " + tookText(e.took))
+	}
+	return ansi.Truncate("  "+gray.Render(what)+" "+target, width-ansi.StringWidth(after), "…") + after
+}
+
+func stepRows(e chatEntry, width int) []string {
+	note := func(text string) string { return gray.Render(ansi.Truncate("    "+text, width, "…")) }
+	switch e.status {
+	case agent.ToolStatusDenied:
+		return []string{stepLine(e, width, ""), note("Not allowed.")}
+	case agent.ToolStatusSkipped, agent.ToolStatusDisabled:
+		return []string{stepLine(e, width, ""), note("Skipped.")}
+	case agent.ToolStatusFailed:
+		rows := []string{stepLine(e, width, "")}
+		why, output, _ := strings.Cut(strings.TrimPrefix(stepOutput(e), "Error: "), "\n")
+		rows = append(rows, bad.Render(ansi.Truncate("    "+why, width, "…")))
+		var last []string
+		for line := range strings.SplitSeq(output, "\n") {
+			if strings.TrimSpace(line) != "" {
+				last = append(last, note(line))
+			}
+		}
+		if more := len(last) - failureShown; more > 1 { // The note takes a row too.
+			rows, last = append(rows, "    "+moreRows(more)), last[more:]
+		}
+		return append(rows, last...)
+	}
+	changes, added, removed := stepChanges(e, width-4)
+	rows := []string{stepLine(e, width, changeCount(added, removed))}
+	more := len(changes) - changesShown
+	if more > 1 {
+		changes = changes[:changesShown]
+	}
+	rows = append(rows, indentLines(drawDiff(changes), "    ")...)
+	if more > 1 {
+		rows = append(rows, "    "+moreRows(more))
+	}
+	return rows
+}
+
+// fullStep is all there is to know about a step.
+func fullStep(e chatEntry, width int) []string {
+	changes, added, removed := stepChanges(e, width-4)
+	rows := []string{stepLine(e, width, changeCount(added, removed))}
+	if isShellToolName(e.detail) {
+		if command, _ := rawStringArg(e.args, "command"); command != "" {
+			rows = indentLines(toolArgumentRows(shellPromptPrefix(e.detail)+command, width-2), "  ")
+		}
+		if about := shellOptions(e.args, width-2, true); len(about) > 0 {
+			if about[0] == "" {
+				about = about[1:]
+			}
+			rows = append(append(rows, indentLines(about, "  ")...), "") // Apart from the output.
+		}
+	}
+	rows = append(rows, indentLines(e.approval.lines(width-4), "    ")...)
+	switch output := stepOutput(e); {
+	case len(changes) > 0:
+		return append(rows, indentLines(drawDiff(changes), "    ")...)
+	case e.detail == "write" && e.status == agent.ToolStatusDone:
+		content, _ := e.args["content"].(string)
+		path, _ := rawStringArg(e.args, "path")
+		lines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(tui.TerminalText(content), "\t", "    "), "\n"), "\n")
+		for _, line := range colorLines(path, lines) {
+			rows = append(rows, indentLines(wrapHighlightedMarkdownCode(line, width-4), "    ")...)
+		}
+	case output != "":
+		rows = append(rows, indentLines(styledRows(output, width-4, gray), "    ")...)
+	}
+	return trimBlank(rows)
+}
+
+func stepOutput(e chatEntry) string {
+	return strings.Trim(strings.ReplaceAll(stripInternalToolTruncationMarkers(ansi.Strip(e.content)), "\t", "    "), "\n")
+}
+
+// stepChanges is what an edit changed.
+func stepChanges(e chatEntry, width int) (rows []diffRow, added, removed int) {
+	switch e.detail {
+	case "edit":
+		if _, diff, ok := strings.Cut(stepOutput(e), "\n"); ok && looksLikeUnifiedDiff(diff) {
+			path, _ := rawStringArg(e.args, "path")
+			return diffRows(path, diff, width)
+		}
+	case "write": // All of it is new. How much is enough.
+		if content, _ := e.args["content"].(string); e.status == agent.ToolStatusDone && content != "" {
+			added = strings.Count(strings.TrimSuffix(content, "\n"), "\n") + 1
+		}
+	}
+	return nil, added, removed
+}
+
+func summaryBlock(e chatEntry) block {
+	line := func(width int) string {
+		return ansi.Truncate(gray.Render("Compacted conversation"+e.label+"."), width, "…")
+	}
+	return block{
+		lay: func(width, from int) []rowAt { return between([]rowAt{{text: line(width), end: 1}}, from, 1) },
+		full: func(width int) []string {
+			summary := styledRows(ansi.Strip(renderAnswer(e.content, width-2, false)), width-2, gray)
+			return append([]string{line(width)}, indentLines(summary, "  ")...)
+		},
+	}
 }

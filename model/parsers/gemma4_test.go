@@ -20,6 +20,70 @@ func TestGemma4Parser(t *testing.T) {
 		lastMessage       *api.Message
 	}{
 		{
+			name:            "literal_tool_opener",
+			input:           "The opener is <|tool_call>.",
+			expectedContent: "The opener is <|tool_call>.",
+		},
+		{
+			name:  "missing_string_delimiter_at_eof",
+			input: `<|tool_call>call:record{text:<|"|>unfinished}<tool_call|>`,
+			expectedToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "record",
+				Arguments: testArgs(map[string]any{"text": "unfinished"}),
+			}}},
+		},
+		{
+			name:  "missing_string_delimiter_before_another_call",
+			input: `<|tool_call>call:record{text:<|"|>unfinished}<tool_call|><|tool_call>call:record{text:<|"|>next<|"|>}<tool_call|>Done.`,
+			expectedToolCalls: []api.ToolCall{
+				{Function: api.ToolCallFunction{
+					Name:      "record",
+					Arguments: testArgs(map[string]any{"text": "unfinished"}),
+				}},
+				{Function: api.ToolCallFunction{
+					Index:     1,
+					Name:      "record",
+					Arguments: testArgs(map[string]any{"text": "next"}),
+				}},
+			},
+			expectedContent: "Done.",
+		},
+		{
+			name:  "bare_argument_keys",
+			input: `<|tool_call>call:record{display  name:<|"|>Ada<|"|>,$filter:true,x-y:{user.id:false,数量:2}}<tool_call|>`,
+			expectedToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name: "record",
+				Arguments: testArgs(map[string]any{
+					"display  name": "Ada", "$filter": true, "x-y": map[string]any{"user.id": false, "数量": float64(2)},
+				}),
+			}}},
+		},
+		{
+			name:             "tool_call_inside_open_thought",
+			input:            "<|channel>thought\nI need the file.\n<|tool_call>call:record{}<tool_call|>",
+			thinkingEnabled:  true,
+			expectedThinking: "I need the file.",
+			expectedToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "record",
+				Arguments: testArgs(nil),
+			}}},
+		},
+		{
+			name:             "thought_opened_twice",
+			input:            "<|channel>thought\n<|channel>thought\nLet me check.<channel|>Done.",
+			thinkingEnabled:  true,
+			expectedThinking: "Let me check.",
+			expectedContent:  "Done.",
+		},
+		{
+			name:             "reply_opens_its_own_thought_after_tool_result",
+			input:            "<|channel>thought\nLet me check.<channel|>Done.",
+			thinkingEnabled:  true,
+			lastMessage:      &api.Message{Role: "tool", Content: "ok"},
+			expectedThinking: "Let me check.",
+			expectedContent:  "Done.",
+		},
+		{
 			name:            "simple_content",
 			input:           "This is a simple response.",
 			expectedContent: "This is a simple response.",
@@ -492,6 +556,144 @@ Do not enable "mxfp8" by default.
 	}
 }
 
+// gemma4:12b sometimes writes a call at the end of a thought without its tag.
+func TestGemma4ParserCallWithoutTag(t *testing.T) {
+	tests := []struct {
+		name, input, thinking, content string
+		calls                          int
+	}{
+		{"thought", "Let's do it.call:record{text:<|\"|>a<|\"|>}<tool_call|>", "Let's do it.", "", 1},
+		{"reply", "<channel|>call:record{}<tool_call|>", "", "", 1},
+		{"tag mentioned before", "The <|tool_call> tag.call:record{}<tool_call|>", "The <|tool_call> tag.", "", 1},
+		{"tag comes later", "Try call:record{}. <|tool_call>call:record{}<tool_call|>", "Try call:record{}.", "", 1},
+		{"only mentioned", "Try call:record{x} next.<channel|>Done.", "Try call:record{x} next.", "Done.", 0},
+		{"never finished", "<channel|>Try call:record{x", "", "Try call:record{x", 0},
+	}
+	for _, tt := range tests {
+		for _, size := range []int{len(tt.input), 1} {
+			p := &Gemma4Parser{hasThinkingSupport: true}
+			p.Init([]api.Tool{{Function: api.ToolFunction{Name: "record"}}}, &api.Message{Role: "tool"}, &api.ThinkValue{Value: true})
+			var content, thinking string
+			var calls []api.ToolCall
+			for i := 0; i < len(tt.input); i += size {
+				end := min(i+size, len(tt.input))
+				text, thought, chunk, err := p.Add(tt.input[i:end], end == len(tt.input))
+				if err != nil {
+					t.Fatalf("%s: %v", tt.name, err)
+				}
+				content, thinking, calls = content+text, thinking+thought, append(calls, chunk...)
+			}
+			if content != tt.content || thinking != tt.thinking || len(calls) != tt.calls {
+				t.Errorf("%s, chunk size %d: content %q, thinking %q, calls %v", tt.name, size, content, thinking, calls)
+			}
+		}
+	}
+}
+
+// A reply that only shows a call without its tag isn't held back until it ends.
+func TestGemma4ParserQuotedCalls(t *testing.T) {
+	tests := []struct {
+		before string
+		quoted bool
+	}{
+		{"Write `", true},
+		{"To call `record`, write `", true},
+		{"(`", true},
+		{"**`", true},
+		{"Like this:\n```\n", true},
+		{"1. Like this:\n   ```json\n   ", true},
+		{"Two calls:\n```\n<|tool_call>call:record{a:1}<tool_call|>\n", true},
+		{"Run `go test`", false},
+		{"Rename it to `record(`", false},
+		{"Run `cat <<EOF\n1\nEOF`", false},
+		{"A stray ` here.\n", false},
+		{"```go\nx := 1\n```", false},
+		{"```go\nx := 1\n```\n", false},
+		{"```go\nx := 1\n```\n\n", false},
+		{"```markdown\n```sh\nls\n```\n```\n", false},
+	}
+	for _, tt := range tests {
+		for _, call := range []string{"<|tool_call>call:record{}<tool_call|>", "call:record{}<tool_call|>"} {
+			for _, role := range []string{"user", "tool"} { // after a tool result, the reply starts in a thought
+				for _, size := range []int{1, 1000} {
+					p := &Gemma4Parser{hasThinkingSupport: true}
+					p.Init([]api.Tool{{Function: api.ToolFunction{Name: "record"}}}, &api.Message{Role: role}, &api.ThinkValue{Value: true})
+					input := tt.before + call + "`."
+					var text string
+					var calls int
+					for i := 0; i < len(input); i += size {
+						end := min(i+size, len(input))
+						content, thinking, chunk, err := p.Add(input[i:end], end == len(input))
+						if err != nil {
+							t.Fatalf("%q: %v", input, err)
+						}
+						text += thinking + content
+						calls += len(chunk)
+					}
+					if quoted := calls == 0 && text == input; quoted != tt.quoted || !quoted && calls != 1 {
+						t.Errorf("%q after a %s message, chunk size %d: text %q, %d calls", input, role, size, text, calls)
+					}
+				}
+			}
+		}
+	}
+}
+
+// With a format, tags and calls in the answer are part of its JSON.
+func TestGemma4ParserStructuredOutput(t *testing.T) {
+	const thought = "Return <|tool_call>call:record{}<tool_call|> and call:record{}<tool_call|>."
+	const answer = `{"a":"x<channel|>y","b":"<|channel>","c":"call:record{}<tool_call|>","d":"<|tool_call>call:record{}<tool_call|>"}`
+	for _, tt := range []struct {
+		input, role, thinking string
+	}{
+		{answer, "user", ""},
+		{"<|channel>thought\n" + thought + "\n<channel|>" + answer, "user", thought},
+		{thought + "\n<channel|>" + answer, "tool", thought}, // after a tool result, the reply starts in a thought
+	} {
+		for _, size := range []int{1, len(tt.input)} {
+			p := &Gemma4Parser{hasThinkingSupport: true}
+			p.Init([]api.Tool{{Function: api.ToolFunction{Name: "record"}}}, &api.Message{Role: tt.role}, &api.ThinkValue{Value: tt.thinking != ""})
+			p.SetStructuredOutput()
+			var content, thinking string
+			for i := 0; i < len(tt.input); i += size {
+				end := min(i+size, len(tt.input))
+				c, th, calls, err := p.Add(tt.input[i:end], end == len(tt.input))
+				if err != nil || len(calls) > 0 {
+					t.Fatalf("calls %v, error %v", calls, err)
+				}
+				content += c
+				thinking += th
+			}
+			if content != answer || thinking != tt.thinking {
+				t.Errorf("chunk size %d: content %q, thinking %q", size, content, thinking)
+			}
+		}
+	}
+}
+
+func TestGemma4ParserQuotedThoughtTag(t *testing.T) {
+	const thought = "Explain the `<|channel>` tag."
+	const answer = "`<|channel>` opens a thought and `<channel|>` ends it:\n```\n<|channel>thought\nHm.\n```"
+	const input = "<|channel>thought\n" + thought + "<channel|>" + answer
+	for _, size := range []int{1, len(input)} {
+		p := &Gemma4Parser{hasThinkingSupport: true}
+		p.Init(nil, nil, &api.ThinkValue{Value: true})
+		var content, thinking string
+		for i := 0; i < len(input); i += size {
+			end := min(i+size, len(input))
+			c, th, _, err := p.Add(input[i:end], end == len(input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			content += c
+			thinking += th
+		}
+		if content != answer || thinking != thought {
+			t.Errorf("chunk size %d: content %q, thinking %q", size, content, thinking)
+		}
+	}
+}
+
 func TestGemma4Parser_Streaming(t *testing.T) {
 	parser := &Gemma4Parser{hasThinkingSupport: true}
 	parser.Init(nil, nil, &api.ThinkValue{Value: true})
@@ -550,7 +752,9 @@ func TestGemma4Parser_StreamingToolCall(t *testing.T) {
 	parser.Init(nil, nil, nil)
 
 	chunks := []string{
-		`<|tool_call>call:get_`,
+		`<|tool_call>`,
+		`ca`,
+		`ll:get_`,
 		`weather{location:<|"|>Par`,
 		`is<|"|>}<tool_call|>`,
 	}
@@ -586,6 +790,39 @@ func TestGemma4Parser_StreamingToolCall(t *testing.T) {
 
 	if diff := cmp.Diff(expectedToolCalls, finalToolCalls, argsComparer); diff != "" {
 		t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGemma4ParserQuotedMarkers(t *testing.T) {
+	const prose = "A literal <|tool_call>."
+	const input = prose + `<|tool_call>call:record card{"a<tool_call|>b":"say \"hi\" <tool_call|> \\ \u2603",data:[{"a:b":"true"},<|"|>x<tool_call|>y<|"|>]}<tool_call|>`
+	want := []api.ToolCall{{Function: api.ToolCallFunction{
+		Name: "record card",
+		Arguments: testArgs(map[string]any{
+			"a<tool_call|>b": `say "hi" <tool_call|> \ ☃`,
+			"data":           []any{map[string]any{"a:b": "true"}, "x<tool_call|>y"},
+		}),
+	}}}
+	for _, size := range []int{len(input), 1} {
+		p := &Gemma4Parser{}
+		p.Init(nil, nil, nil)
+		var text strings.Builder
+		var calls []api.ToolCall
+		for i := 0; i < len(input); i += size {
+			end := min(i+size, len(input))
+			content, _, chunk, err := p.Add(input[i:end], end == len(input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			text.WriteString(content)
+			calls = append(calls, chunk...)
+		}
+		if text.String() != prose {
+			t.Errorf("chunk size %d: content = %q", size, text.String())
+		}
+		if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+			t.Errorf("chunk size %d (-want +got):\n%s", size, diff)
+		}
 	}
 }
 
@@ -755,6 +992,16 @@ func TestGemma4Parser_StreamingSplitThinkingTag(t *testing.T) {
 			},
 			expectedContent:  "content",
 			expectedThinking: "thinking here",
+		},
+		{
+			name:            "stray_close_tag_before_content",
+			chunks:          []string{"First", ".<chan", "nel|>", "Second."},
+			expectedContent: "First.\n\nSecond.",
+		},
+		{
+			name:            "stray_close_tag_before_tool_call",
+			chunks:          []string{"Reading it.", "<channel|>", "<|tool_call>", "call:read{}<tool_call|>"},
+			expectedContent: "Reading it.",
 		},
 	}
 
@@ -969,6 +1216,11 @@ func TestRepairGemma4MissingStringDelimiter(t *testing.T) {
 			name:     "closes_terminal_value_after_previous_property",
 			input:    `{path:<|"|>/tmp<|"|>,command:<|"|>ls}`,
 			expected: `{path:<|"|>/tmp<|"|>,command:<|"|>ls<|"|>}`,
+		},
+		{
+			name:     "closes_before_nested_closes",
+			input:    `{edits:[{oldText:<|"|>a<|"|>,newText:<|"|>f(){}}]}`,
+			expected: `{edits:[{oldText:<|"|>a<|"|>,newText:<|"|>f(){}<|"|>}]}`,
 		},
 		{
 			name:     "closes_at_end",
@@ -1440,6 +1692,38 @@ func TestParseGemma4ToolCall_RepairsMultipleProperties(t *testing.T) {
 			},
 		},
 		{
+			name:    "objects_left_open_in_several_lists",
+			content: `call:edit{a:[{b:[{c:<|"|>]}<|"|>],d:1],e:[{f:2},{g:3]}`,
+			want: api.ToolCall{Function: api.ToolCallFunction{
+				Name: "edit",
+				Arguments: testArgs(map[string]any{
+					"a": []any{map[string]any{"b": []any{map[string]any{"c": "]}"}}, "d": float64(1)}},
+					"e": []any{map[string]any{"f": float64(2)}, map[string]any{"g": float64(3)}},
+				}),
+			}},
+		},
+		{
+			name:    "lists_left_open_before_the_next_argument",
+			content: `call:edit{edits:[{a:<|"|>x,y:z<|"|>},{b:2},path:<|"|>x.go<|"|>,"k=v":[{c:[1,2]}}`,
+			want: api.ToolCall{Function: api.ToolCallFunction{
+				Name: "edit",
+				Arguments: testArgs(map[string]any{
+					"edits": []any{map[string]any{"a": "x,y:z"}, map[string]any{"b": float64(2)}},
+					"path":  "x.go",
+					"k=v":   []any{map[string]any{"c": []any{float64(1), float64(2)}}},
+				}),
+			}},
+		},
+		{
+			name:    "raw_string_before_spaced_key",
+			content: `call:write{content:hello,display name:<|"|>Ada<|"|>}`,
+			tools:   []api.Tool{gemma4TestStringTool("write", "content", "display name")},
+			want: api.ToolCall{Function: api.ToolCallFunction{
+				Name:      "write",
+				Arguments: testArgs(map[string]any{"content": "hello", "display name": "Ada"}),
+			}},
+		},
+		{
 			name:    "raw_string_before_next_property",
 			content: `call:write{content:hello,mode:<|"|>fast<|"|>}`,
 			tools:   []api.Tool{gemma4TestStringTool("write", "content", "mode")},
@@ -1538,14 +1822,18 @@ func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
 
 func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
 	const args = `{questions:[{id:"source",options:[{label:Metrics (e.g., CPU, memory),description:"Metrics"},{label:Docs (e.g., guides)"}]]}`
+	const badArgs = `invalid arguments in call to tool "request_user_input"`
 
 	tests := []struct {
-		name   string
-		chunks []string
+		name    string
+		chunks  []string
+		wantErr string
 	}{
-		{name: "closed_call", chunks: []string{"Let me ask.<|tool_call>call:request_user_input" + args + "<tool_call|>"}},
-		{name: "unclosed_call_at_done", chunks: []string{"<|tool_call>call:request_user_input" + args}},
-		{name: "streamed_call", chunks: []string{"<|tool_call>call:request_user_input{questions:[", args[len("{questions:["):], "<tool_call|>"}},
+		{"closed_call", []string{"Let me ask.<|tool_call>call:request_user_input" + args + "<tool_call|>"}, badArgs},
+		{"unclosed_call_at_done", []string{"<|tool_call>call:request_user_input" + args}, badArgs},
+		{"streamed_call", []string{"<|tool_call>call:request_user_input{questions:[", args[len("{questions:["):], "<tool_call|>"}, badArgs},
+		{"no_tool_name", []string{"<|tool_call>", "call{}<tool_call|>"}, "expected 'call:' prefix"},
+		{"no_call_prefix", []string{"<|tool_call>", "edit{}<tool_call|>"}, "expected 'call:' prefix"},
 	}
 
 	for _, tt := range tests {
@@ -1563,8 +1851,8 @@ func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
 			if err == nil {
 				t.Fatal("Add() error = nil, want an invalid tool call error")
 			}
-			if !strings.Contains(err.Error(), `invalid arguments in call to tool "request_user_input"`) {
-				t.Errorf("error = %q, want it to name the tool", err)
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error = %q, want %q", err, tt.wantErr)
 			}
 		})
 	}

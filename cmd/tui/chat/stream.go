@@ -3,13 +3,12 @@ package chat
 import (
 	"context"
 	"errors"
-	"fmt"
-	"regexp"
+	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
@@ -24,40 +23,118 @@ type transcript struct {
 	tally      tally
 	estimated  bool
 	live       liveResponse
-	history    *historyView
+	last       *lastView
+	reader     *reader
 	page       *textPage
 
-	blocks   []block
-	done     int // how many blocks were printed
-	show     showing
-	stale    bool // a toggle is waiting for the normal screen
-	size     layout
-	viewRows int
-	view     string // the live view as it was last drawn
-	below    int    // rows from its start to the end of the screen, at least
-	resized  bool   // text on screen needs the new width
-	echoed   bool   // the last message was a command
-	erase    int    // rows to clear before the next print
-	wipe     bool   // clear the screen before the next print, after what's waiting to print
-	waiting  bool   // for an answer
+	blocks    []block
+	steps     []step // for the next frame
+	redrawing *redraw
+	half      bool    // the prompt still has to follow the last one
+	broken    *redraw // it went wrong
+	done      int     // how many blocks were printed
+	thinking  bool    // is part of the conversation, not only of the reader
+	first     bool    // The conversation starts right under the command that opened it.
+	stale     bool    // what's printed has to be drawn again
+	size      layout
+	splits    bool // VS Code ends a line if the rest of it is cleared
+	position       // of the live view
+	look      *look
+	given     *placeMsg // where the live view was when another program got the terminal
+	resized   bool      // text on screen needs the new width
+	faded     bool      // text on screen needs its new colors
+	echoed    bool      // the last message was a command
+	wipe      bool      // clear the screen before the next print
+	waiting   bool      // for an answer
 }
 
 type liveResponse struct {
-	explored         []chatEntry
-	verifying        bool
-	status, output   string
-	running          *chatEntry // the step in progress
-	word             string     // what a wait is called on screen
-	doing            string     // what the model is doing
-	doingSince       time.Time
-	reading          int // new tokens in the request, until the model starts to answer
-	thinking, answer string
-	printed          int       // how much of answer is in the scrollback
-	since            time.Time // the last words, or when the model was asked
-	speaking         bool      // answer has something to show, not just "**"
-	approvals        map[string]toolApproval
-	lines            []string
-	code             liveCode
+	verifying  bool
+	running    *chatEntry // the step in progress
+	output     string     // of that
+	status     string     // what goes on other than thinking, in a word
+	word       string     // the one that shows, unless words came last
+	doing      string     // the one that's true now, and since when
+	doingSince time.Time
+	reading    int // new tokens in the request, until the model starts to answer
+	liveText
+	since     time.Time // the last words, or when the word that shows began
+	approvals map[string]toolApproval
+	reached   int  // how far down the prompt came
+	held      bool // It doesn't go back up from there.
+}
+
+// The rows and their source travel together, even when another stream begins.
+type liveText struct {
+	thinking   strings.Builder // what isn't printed yet
+	thought    *answerPart     // what's printed of the line it goes on with
+	answer     liveAnswer
+	apart      bool // something else was printed in the middle of it
+	lines      []string
+	thoughtEnd []int // where the first rows end in the line of thinking
+	ends       []int // where in the answer the last of those end
+	top, tall  int   // first row of text and how many of its rows show
+	clipped    bool  // The last frame had no room for all of them.
+}
+
+// lastView keeps the source of the rows still on the terminal when a stream
+// ends between frames. A resize can still move them into scrollback. Finish
+// them at the next draw, ahead of anything that arrived in the meantime.
+type lastView struct {
+	at   int
+	wrap bool
+	text transcript
+}
+
+func (m *transcript) holdView(wrap bool) bool {
+	l := &m.live
+	if l.tall == 0 {
+		return false
+	}
+	v := &lastView{at: len(m.blocks), wrap: wrap}
+	t := &v.text
+	t.size, t.thinking, t.done = m.size, m.thinking, m.done
+	t.blocks = m.blocks[:v.at:v.at]
+	// Builders can't be moved after a write. The complete answer is
+	// already in lastAnswer. Only the unfinished thought needs its text.
+	thought := l.thinking.String()
+	l.thinking.Reset()
+	l.answer.all.Reset()
+	t.live.liveText, l.liveText = l.liveText, liveText{}
+	t.live.thinking.WriteString(thought)
+	m.last = v
+	return true
+}
+
+func (m *transcript) finishView(sent []sent) {
+	v := m.last
+	if v == nil {
+		return
+	}
+	m.last = nil
+	t := &v.text
+	later := m.blocks[v.at:]
+	if t.done == m.done {
+		// No resize took ownership of these blocks. Keep just the new
+		// ones aside so ending the stream needn't copy the conversation.
+		later = slices.Clone(later)
+		t.blocks = m.blocks[:v.at]
+	}
+	t.think()
+	if t.live.answer.begun {
+		t.end(v.wrap)
+	}
+	// A queued message can start before the previous frame is drawn.
+	for i := len(sent) - 1; i >= 0 && sent[i].blocks >= v.at; i-- {
+		sent[i].blocks += len(t.blocks) - v.at
+	}
+	m.blocks = append(t.blocks, later...)
+	m.done, m.faded = t.done, m.faded || t.faded
+}
+
+// say shows a word for what goes on now, without waiting to see if it lasts.
+func (r *liveResponse) say(word string) {
+	r.status, r.word, r.since = word, word, time.Now()
 }
 
 func (r *liveResponse) recordApproval(id string, a toolApproval) {
@@ -71,25 +148,35 @@ func (r *liveResponse) recordApproval(id string, a toolApproval) {
 }
 
 func plain(text string) block {
-	return block{make: func(width int) string { return ansi.Hardwrap(strings.TrimRight(text, "\n"), width, true) }}
+	lines := strings.Split(strings.Trim(text, "\n"), "\n")
+	return block{lay: func(width, from int) (rows []rowAt) {
+		for i := from; i < len(lines) && text != ""; i++ {
+			for _, row := range strings.Split(ansi.Wrap(lines[i], width, ""), "\n") {
+				rows = append(rows, rowAt{text: row, end: i + 1})
+			}
+		}
+		return rows
+	}}
 }
 
-func (m *transcript) printBlock(l layout, text string) tea.Cmd {
-	return m.add(plain(text))
+// fixed is for rows that don't depend on the width.
+func fixed(rows []string) block {
+	return block{lay: func(_, from int) []rowAt { return fixedRows(rows)[from:] }}
 }
+
+func (m *transcript) printBlock(text string) { m.add(plain(text)) }
 
 // load returns where each message from the person starts.
-func (m *transcript) load(messages []api.Message, wordWrap bool, before ...block) (starts []sent) {
-	*m = transcript{size: m.size, viewRows: m.viewRows, view: m.view, below: m.below, show: m.show, blocks: before}
+func (m *transcript) load(messages []api.Message, wordWrap bool) (starts []sent) {
+	m.closeReader()
+	m.closePage()
+	m.print() // An answer can still be on its way to the scrollback.
+	*m = transcript{size: m.size, steps: m.steps, splits: m.splits, position: m.position, thinking: m.thinking, first: m.height == 0}
 	for _, entry := range entriesFromMessages(messages) {
-		if last := len(m.blocks) - 1; entry.folds() && last >= 0 && m.blocks[last].steps != nil {
-			m.blocks[last].steps = append(m.blocks[last].steps, entry)
-			continue
-		}
 		if entry.role == "user" {
 			starts = append(starts, sent{blocks: len(m.blocks), lastAnswer: m.lastAnswer})
 		}
-		m.blocks = append(m.blocks, loadedBlock(entry, wordWrap))
+		m.blocks = append(m.blocks, m.loadedBlock(entry, wordWrap))
 		if entry.role == "assistant" {
 			m.lastAnswer = entry.content
 		}
@@ -97,145 +184,85 @@ func (m *transcript) load(messages []api.Message, wordWrap bool, before ...block
 	return starts
 }
 
-func (m *transcript) user(raw string, l layout) tea.Cmd {
+func (m *transcript) user(raw string) {
+	m.live.held = false
 	text := tui.TerminalText(raw)
-	if m.echoed = strings.HasPrefix(text, "/"); m.echoed {
-		return m.add(plain(gray.Render(text)))
-	}
-	return m.add(block{make: func(width int) string { return prompted(text, width) }, edge: true})
+	m.echoed = strings.HasPrefix(text, "/")
+	m.add(userBlock(text))
 }
 
-func (m *transcript) commandText(text string, l layout) tea.Cmd {
-	text = tui.TerminalText(text)
-	reply := plain(text)
-	reply.joins = m.echoed
-	return m.add(reply)
+func (m *transcript) commandText(text string) {
+	reply := plain(tui.TerminalText(text))
+	if m.echoed {
+		reply.gap = noRow
+	}
+	m.add(reply)
 }
 
-func (m *transcript) finish(text string, err error, s State, l layout) tea.Cmd {
-	print := m.flush(s, l)
-	m.settle()
-	print = tea.Sequence(print, m.print())
-	m.live = liveResponse{}
-	var cmds []tea.Cmd
-	if print != nil {
-		cmds = append(cmds, print)
-	}
+func (m *transcript) finish(text string, err error, s State) {
+	m.flush(s)
+	m.live = liveResponse{reached: m.live.reached, held: m.live.held}
 	if m.waiting && err == nil {
-		cmds = append(cmds, m.printBlock(l, gray.Render("No answer")))
+		m.printBlock(gray.Render("No answer."))
 	}
 	m.waiting = false
 	if text != "" {
-		cmds = append(cmds, m.commandText(text, l))
+		m.commandText(text)
 	}
-	if err != nil {
-		message := tui.TerminalText("Error: " + err.Error())
-		if errors.Is(err, context.Canceled) {
-			message = "Stopped"
-			return tea.Sequence(append(cmds, m.printBlock(l, gray.Render(message)+"\n"))...)
-		}
-		if auth := (api.AuthorizationError{}); errors.As(err, &auth) {
-			message = "Sign in to use cloud models: run ollama signin, then try again."
-		}
-		if rest, ok := strings.CutPrefix(message, "Error: "); ok {
-			message = bad.Render("Error:") + " " + rest
-		}
-		cmds = append(cmds, m.printBlock(l, message+"\n"))
+	if err == nil {
+		return
 	}
-	return tea.Sequence(cmds...)
+	message := tui.TerminalText("Error: " + err.Error())
+	if errors.Is(err, context.Canceled) {
+		message = gray.Render("Stopped.")
+	} else if auth := (api.AuthorizationError{}); errors.As(err, &auth) {
+		message = "Sign in to use cloud models: run ollama signin, then try again."
+	} else if rest, ok := strings.CutPrefix(message, "Error: "); ok {
+		message = bad.Render("Error:") + " " + rest
+	}
+	m.printBlock(message)
 }
 
-func (m *transcript) reflow(s State, l layout) tea.Cmd {
-	l.width -= gutter
-	if m.live.answer == "" && m.live.thinking == "" {
-		return nil
-	}
-	var lines []string
-	if m.live.thinking != "" && !s.HideThinking && !s.SuppressThinking {
-		lines = thoughtRows(m.live.thinking, l.width)
-	}
-	if m.live.answer != "" {
-		text := tui.TerminalText(m.live.answer[m.live.printed:])
-		if s.WordWrap {
-			text = closeMarks(text)
-			section := m.live.printed > 0 && startsSection(text)
-			if text = renderAnswer(text, l.width, false, &m.live.code); section {
-				text = "\n" + strings.TrimLeft(text, "\n")
-			}
-		}
-		if m.live.speaking = strings.TrimSpace(ansi.Strip(text)) != ""; m.live.speaking {
-			lines = append(lines, strings.Split(ansi.Hardwrap(text, l.width, true), "\n")...)
-		}
-	}
-	m.live.lines = lines
-	return nil
+// recolor draws what's on screen again, and forgets rows with the old colors.
+func (m *transcript) recolor() {
+	m.faded = true
+	m.live.answer.laid = laidOut{}
+	m.reader.again()
 }
 
-// commit moves finished paragraphs of an answer into the scrollback while the
-// rest is still being written, so the terminal can scroll through all of it.
-func (m *transcript) commit(s State) tea.Cmd {
-	end := finishedParagraphs(m.live.answer[m.live.printed:])
-	if end == 0 {
-		return nil
+// reflow lays out what's still being written. Only what fits is needed.
+func (m *transcript) reflow() {
+	width, limit := m.size.text(), m.size.height
+	m.live.lines, m.live.thoughtEnd, m.live.ends = nil, nil, nil
+	if m.thinking {
+		rows := m.liveThought(width)
+		m.live.lines, m.live.thoughtEnd = rowTexts(rows), rowEnds(rows)
 	}
-	text := m.live.answer[m.live.printed : m.live.printed+end]
-	print := m.addAnswer(text, s)
-	m.live.printed += end
-	return print
-}
-
-func (m *transcript) addAnswer(text string, s State) tea.Cmd {
-	text = tui.TerminalText(text)
-	if strings.TrimSpace(text) == "" {
-		return nil
+	if m.live.answer.begun {
+		rows := m.live.answer.rows(width, limit)
+		if len(rows) == 0 {
+			rows = []rowAt{emptyRow} // Where the next words start.
+		}
+		m.live.lines, m.live.ends = append(m.live.lines, rowTexts(rows)...), rowEnds(rows)
 	}
-	b := answerBlock(text, s.WordWrap)
-	b.section = s.WordWrap && m.live.printed > 0 && startsSection(text)
-	return m.add(b)
 }
 
 func answerBlock(text string, wordWrap bool) block {
-	return block{make: func(width int) string {
-		if !wordWrap {
-			return text
+	if !wordWrap {
+		return fixed(strings.Split(strings.Trim(text, "\n"), "\n"))
+	}
+	return block{lay: func(width, from int) []rowAt {
+		r := answerRenderer(width)
+		r.from = from
+		rows := between(r.lay(mdLines(strings.TrimRight(text, "\n"))), from, math.MaxInt)
+		if from == 0 {
+			rows = trimEmpty(rows)
 		}
-		return renderAnswer(text, width, true, nil)
+		return rows
 	}}
 }
 
-var listItem = regexp.MustCompile(`^\s*([-*+]|\d+[.)])\s`)
-
-// finishedParagraphs is the length of what later words can't change: everything
-// before the last blank line, unless that is inside a code block or a list. A
-// heading or a line stays with what comes after it.
-func finishedParagraphs(text string) (end int) {
-	var code, list, blank, opens bool
-	for at := 0; at < len(text); {
-		line, _, whole := strings.Cut(text[at:], "\n")
-		words := strings.TrimSpace(line)
-		if words == "" {
-			blank = true
-		} else if whole || len(words) >= 4 { // Fewer could still become a list item.
-			item := listItem.MatchString(line)
-			if blank && !code && !opens && line[0] != ' ' && line[0] != '\t' && !(list && item) {
-				end, list = at, false
-			}
-			blank = false
-			if strings.HasPrefix(words, "```") || strings.HasPrefix(words, "~~~") {
-				code = !code
-			}
-			list = list || item && !code
-			opens = !code && startsSection(line)
-		}
-		if !whole {
-			break
-		}
-		at += len(line) + 1
-	}
-	return end
-}
-
-// Bubble Tea can skip any unchanged row. Each row must reset its own style.
+// The screen can skip any unchanged row. Each row must reset its own style.
 func styledRows(text string, width int, style lipgloss.Style) []string {
 	lines := strings.Split(ansi.Hardwrap(text, width, true), "\n")
 	for i, line := range lines {
@@ -244,91 +271,81 @@ func styledRows(text string, width int, style lipgloss.Style) []string {
 	return lines
 }
 
-// think keeps finished thinking with the steps around it.
-func (m *transcript) think() {
-	if strings.TrimSpace(m.live.thinking) != "" {
-		m.live.explored = append(m.live.explored, chatEntry{role: "thinking", content: m.live.thinking})
+func (m *transcript) flush(s State) {
+	answer := m.live.answer.all.String()
+	if answer != "" {
+		if strings.TrimSpace(answer) != "" {
+			m.waiting = false
+		}
+		m.lastAnswer = answer
 	}
-	m.live.thinking = ""
-}
-
-func (m *transcript) flush(s State, l layout) tea.Cmd {
+	if m.holdView(s.WordWrap) {
+		return
+	}
 	m.think()
-	m.live.lines = nil
-	var print tea.Cmd
-	if strings.TrimSpace(m.live.answer) != "" {
-		m.waiting = false
+	m.live.lines, m.live.thoughtEnd, m.live.ends = nil, nil, nil
+	if answer != "" {
+		m.end(s.WordWrap)
 	}
-	if m.live.answer != "" {
-		m.lastAnswer = m.live.answer
-		print = m.addAnswer(m.live.answer[m.live.printed:], s)
-	}
-	m.live.answer, m.live.thinking, m.live.speaking, m.live.printed = "", "", false, 0
-	m.live.code = liveCode{}
-	return tea.Sequence(print, m.print())
+	m.live.answer = liveAnswer{}
 }
 
-func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
+func (m *transcript) event(e agent.Event, s State) {
 	switch data := e.Payload.(type) {
 	case *agent.VerificationStarted:
 		m.live.verifying = true
-		m.live.status = "Verifying…"
-		return m.flush(s, l)
+		m.flush(s)
 	case *agent.VerificationComplete:
-		m.live.status = ""
-		return tea.Sequence(m.flush(s, l), m.printBlock(l, chatMetaStyle.Render("✓ Verification complete")))
+		m.flush(s)
+		m.printBlock(chatMetaStyle.Render("Verified."))
 	case *agent.ThinkingDelta:
 		m.live.reading = 0
-		if !m.live.verifying {
-			m.live.status = "Thinking…"
-		}
+		m.live.status = ""
 		m.tally.runes += utf8.RuneCountInString(data.Thinking)
-		if s.SuppressThinking {
-			return nil
+		if !s.SuppressThinking {
+			m.addThinking(data.Thinking)
 		}
-		m.live.thinking += data.Thinking
-		if !s.HideThinking && !s.SuppressThinking {
-			return m.reflow(s, l)
+		if m.thinking && strings.TrimSpace(data.Thinking) != "" {
+			m.live.since, m.live.word = time.Now(), ""
 		}
 	case *agent.MessageDelta:
 		m.live.reading = 0
-		m.live.status = ""
-		var print tea.Cmd
-		if m.live.answer == "" {
+		if m.live.answer.all.Len() == 0 && !m.holdView(s.WordWrap) {
 			m.think()
-			m.settle()
-			print = m.print()
 		}
-		m.live.answer += data.Content
-		if strings.TrimSpace(data.Content) != "" {
+		m.live.answer.add(data.Content)
+		m.live.status = ""
+		if strings.TrimSpace(data.Content) != "" && !m.unseen(data.Content) {
 			m.live.since, m.live.word = time.Now(), ""
 		}
 		m.tally.runes += utf8.RuneCountInString(data.Content)
-		return tea.Sequence(print, m.commit(s), m.reflow(s, l))
 	case *agent.MetricsEvent:
 		if data.Metrics != nil {
 			m.tokens = data.Metrics.PromptEvalCount + data.Metrics.EvalCount
 			m.estimated = false
 			if s.Verbose {
-				print := m.flush(s, l)
-				return tea.Sequence(print, m.add(block{text: renderMetricsLines(data.Metrics, l.width)}))
+				m.flush(s)
+				m.add(fixed(renderMetricsLines(data.Metrics, m.size.width)))
 			}
 		}
 	case *agent.ToolCallDetected:
 		m.live.reading = 0
-		m.live.status = "Checking permissions…"
-		return m.flush(s, l)
+		m.live.status = "Checking"
+		m.flush(s)
 	case *agent.ToolStarted:
-		m.live.status = "Running…"
+		m.live.status = "Running"
 		m.live.running = &chatEntry{
 			role: "tool", detail: data.ToolName, args: data.Args, status: agent.ToolStatusRunning, dir: s.Dir, started: time.Now(),
 		}
 		m.live.output = ""
 	case *agent.ToolOutput:
 		m.live.output += tui.TerminalText(data.Content)
+		if over := len(m.live.output) - outputKept; over > outputKept {
+			m.live.output = strings.ToValidUTF8(strings.Clone(m.live.output[over:]), "")
+		}
 	case *agent.ToolFinished:
 		m.waiting = true
-		m.live.status = "Working…"
+		m.live.status = ""
 		started, took := time.Now(), time.Duration(0)
 		if m.live.running != nil {
 			started = m.live.running.started
@@ -341,14 +358,10 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 			dir: s.Dir, started: started, took: took,
 		})
 		delete(m.live.approvals, data.ToolCallID)
-		if entry.folds() {
-			m.live.explored = append(m.live.explored, entry)
-			return nil
-		}
-		return m.add(block{step: &entry})
+		m.add(stepBlock(entry))
 	case *agent.ApprovalReviewed:
 		if data.Review == nil {
-			return nil
+			return
 		}
 		for _, id := range data.ToolCallIDs {
 			// On escalation, the user has already answered the approval prompt.
@@ -357,71 +370,102 @@ func (m *transcript) event(e agent.Event, s State, l layout) tea.Cmd {
 			m.live.recordApproval(id, a)
 		}
 		if s.Verbose || data.Review.Outcome != "allow" {
-			return m.printBlock(l, strings.Join(reviewLines(data.Review, l.width), "\n")+"\n")
+			m.printBlock(strings.Join(reviewLines(data.Review, m.size.text()), "\n"))
 		}
 	case *agent.CompactionStarted:
-		m.live.status = "Compacting context…"
-		return m.flush(s, l)
+		m.live.say("Compacting") // It takes a while.
+		m.tally = tally{}
+		m.flush(s)
 	case *agent.CompactionProgress:
-		m.live.status = fmt.Sprintf("Compacting context… %d tokens", data.Tokens)
+		m.tally.shown = data.Tokens
 	case *agent.Compacted:
-		m.live.status = "Working…"
-		return m.compacted(l, Compaction{Summary: data.Content, Stats: data.CompactionStats}, "Automatic")
+		m.live.status, m.tally = "", tally{}
+		m.compacted(Compaction{Summary: data.Content, Stats: data.CompactionStats}, "Automatic")
 	case *agent.CompactionSkipped:
-		m.live.status = "Working…"
-		return m.printBlock(l, tui.TerminalText(data.Content))
+		m.live.status = ""
+		m.printBlock(tui.TerminalText(data.Content))
 	case *agent.ModelRetry:
-		m.live.status = fmt.Sprintf("Retrying in %d s…", data.RetryDelayMs/1000)
+		m.live.say("Retrying")
 	}
-	return nil
 }
 
-// outputTail is what a longer command is printing. A quick one's output would
-// only flash by.
-func (m *transcript) outputTail(width int) []string {
-	if m.live.running == nil || time.Since(m.live.running.started) < 2*time.Second {
-		return nil
+// unseen reports whether new words can't show yet. A line of code waits until it's complete, and
+// what doesn't fit the window until there's room.
+func (m *transcript) unseen(text string) bool {
+	live := &m.live
+	if a := &live.answer; a.code != nil && !a.raw {
+		return live.word != "" || !strings.Contains(text, "\n")
 	}
-	output := strings.TrimSpace(ansi.Strip(m.live.output))
-	if output == "" {
-		return nil
-	}
-	rows := strings.Split(strings.ReplaceAll(output, "\t", "    "), "\n")
-	rows = rows[max(0, len(rows)-3):]
-	for i, row := range rows {
-		rows[i] = "  " + gray.Render(ansi.Truncate(strings.TrimSpace(row), width-2, "…"))
-	}
-	return rows
+	return live.clipped
 }
 
-func (m *transcript) visibleLines(width, available int, now *chatEntry) []string {
-	var lines []string
-	scroll := 0
-	if m.history != nil {
-		lines, scroll = m.history.lines, m.history.scroll
-	} else {
-		steps, words := m.live.explored, m.live.lines
-		steps = steps[max(0, len(steps)-2*available):] // More can't fit.
-		if last := len(steps) - 1; now == nil && len(words) == 0 && last >= 0 && steps[last].role == "tool" && !m.show.output {
-			steps, now = steps[:last], &steps[last] // It stands apart until the next one, so nothing moves.
+const outputKept = 8 << 10 // of a command that's running, whose last rows show
+
+// visibleLines keeps a prefix of what's being written. A suffix without the
+// rows above it could get into scrollback ahead of them on the next resize.
+func (m *transcript) visibleLines(wait string, available int) []string {
+	var below []string
+	add := func(row string) {
+		if len(m.live.lines)+len(below) > 0 {
+			below = append(below, "")
 		}
-		add := func(rows ...string) {
-			if len(lines) > 0 && len(rows) > 0 {
-				lines = append(lines, "")
-			}
-			lines = append(lines, rows...)
-		}
-		add(groupRows(steps, width-gutter, m.show, true)...)
-		add(words...)
-		if now != nil {
-			add(stepLine(*now, width-gutter, true))
-			if m.show.output {
-				lines = append(lines, m.outputTail(width-gutter)...)
-			}
-		}
-		lines = hang(lines)
+		below = append(below, row)
 	}
-	end := clamp(len(lines)-scroll, min(available, len(lines)), len(lines))
-	// The caller appends editor rows. Do not let append overwrite scrolled content.
-	return lines[max(0, end-available):end:end]
+	if step := m.live.running; step != nil {
+		add(stepLine(*step, m.size.text(), ""))
+	}
+	if wait != "" {
+		add(wait)
+	}
+	below = below[max(0, len(below)-available):]
+	m.live.tall = min(len(m.live.lines), available-len(below))
+	m.live.clipped = m.live.tall < len(m.live.lines)
+	if a := &m.live.answer; m.live.clipped && a.table != nil && !a.table.grows {
+		a.table.grow()
+		a.laid = laidOut{}
+	}
+	return slices.Concat(m.live.lines[:m.live.tall], below)
 }
+
+// aboveLive is the space between what's printed and the live rows.
+func (m *transcript) aboveLive() []string {
+	live := &m.live
+	if m.first && m.height == 0 {
+		return nil
+	}
+	if live.running != nil && len(live.lines) == 0 {
+		for _, b := range slices.Backward(m.blocks[:m.done]) {
+			if len(b.printed) > 0 {
+				if b.step && !b.past {
+					return nil
+				}
+				break
+			}
+		}
+	}
+	if m.thinking && live.thinking.Len() > 0 && len(live.lines) > 0 {
+		return m.aboveThought().rows()
+	}
+	if live.apart {
+		return oneRow.rows()
+	}
+	return live.answer.gap.rows()
+}
+
+func (m *transcript) loadedBlock(e chatEntry, wordWrap bool) block {
+	switch e.role {
+	case "thinking":
+		return thoughtBlock(strings.TrimSpace(e.content))
+	case "tool":
+		return stepBlock(e)
+	case "compaction_summary":
+		return summaryBlock(e)
+	case "user":
+		return userBlock(e.content)
+	case "assistant":
+		return answerBlock(e.content, wordWrap)
+	}
+	return plain(e.content)
+}
+
+func countOf(n int, noun string) string { return formatInteger(n) + " " + noun + pluralSuffix(n) }

@@ -655,6 +655,7 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 		"id_r\u017fa", "LaunchAgent\u017f/agent.plist",
 		".git", "sub/.GIT/config", ".config/git/config", ".hus\u212ay/pre-commit", ".vscode/tasks.json", ".envrc", "lefthook.yml",
 		".agents/skills/review/SKILL.md", ".claude/settings.json", ".claude/worktrees", ".claude/worktrees/fix/.git",
+		".ollama/config.json", ".ollama/worktrees/fix.json", ".ollama/worktrees/fix/.git", ".ollama/worktrees/fix/AGENTS.md",
 	}
 	if err := os.Symlink(".", filepath.Join(dir, "alias")); err == nil {
 		protected = append(protected, "alias/new.txt")
@@ -664,12 +665,12 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 			t.Errorf("expected approval for %q", name)
 		}
 	}
-	for _, name := range []string{".gitignore", ".github/workflows/test.yaml", ".config/nextest.toml", ".claude/worktrees/fix/main.go"} {
+	for _, name := range []string{".gitignore", ".github/workflows/test.yaml", ".config/nextest.toml", ".claude/worktrees/fix/main.go", ".ollama/worktrees/fix/main.go"} {
 		if !(&Write{}).IsProjectEdit(map[string]any{"path": name}, dir) {
 			t.Errorf("unexpected approval for %q", name)
 		}
 	}
-	for name, want := range map[string]bool{".git/hooks": false, ".claude/worktrees/fix": true} {
+	for name, want := range map[string]bool{".git/hooks": false, ".claude/worktrees/fix": true, ".ollama/worktrees/fix": true} {
 		started := filepath.Join(dir, name)
 		if err := os.MkdirAll(started, 0o700); err != nil {
 			t.Fatal(err)
@@ -739,7 +740,7 @@ func TestReadAllowsAbsolutePathInsideWorkingDir(t *testing.T) {
 	}
 }
 
-func TestReadRejectsAbsolutePathOutsideWorkingDir(t *testing.T) {
+func TestReadRejectsAbsolutePathOutsideWorkingDirWithoutApproval(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "note.txt")
 	if err := os.WriteFile(path, []byte("secret\n"), 0o644); err != nil {
@@ -754,6 +755,145 @@ func TestReadRejectsAbsolutePathOutsideWorkingDir(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "path escapes working directory") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestExternalReadApprovalIsBoundToTarget(t *testing.T) {
+	project, downloads := t.TempDir(), filepath.Join(t.TempDir(), "Downloads")
+	if err := os.Mkdir(downloads, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(downloads, "handoff.md")
+	other := filepath.Join(downloads, "other.md")
+	for _, file := range []string{path, other, filepath.Join(project, "handoff.md")} {
+		if err := os.WriteFile(file, []byte("notes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := &Read{}
+	args := map[string]any{"path": path}
+	tc := agent.ToolContext{WorkingDir: project, ApprovedScope: read.ApprovalScopeIn(args, project)}
+	if !read.RequiresUserApproval(tc.ApprovedScope) {
+		t.Fatal("external read did not require user approval")
+	}
+	if _, err := read.Execute(t.Context(), tc, map[string]any{"path": other}); err == nil {
+		t.Fatal("read another file with the same approval")
+	}
+
+	// The target can change while the question is on screen.
+	if err := os.Rename(downloads, downloads+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(project, downloads); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := read.Execute(t.Context(), tc, args); err == nil {
+		t.Fatal("a different target inherited the approval")
+	}
+}
+
+func TestRootRejectsDirectorySymlinkSwappedInAfterResolution(t *testing.T) {
+	for _, tc := range []struct {
+		name, subdir string
+		external     bool   // absolute path outside the working directory
+		write        bool   // missing directories may be created
+		exists       string // part of the target that exists before the swap
+		swap         string // directory replaced by a symlink, relative to base
+	}{
+		{"working directory", "", false, false, "notes", "notes"},
+		{"parent", "", true, false, "notes", "notes"},
+		{"ancestor", "nested", true, false, "notes/nested", "notes"},
+		{"planted directory", "nested", true, true, "notes", "notes/nested"},
+		{"missing parent", "nested", true, true, "", "notes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			notes := filepath.Join(base, "notes")
+			other := filepath.Join(base, "other")
+			for _, dir := range []string{filepath.Join(base, filepath.FromSlash(tc.exists)), filepath.Join(other, tc.subdir)} {
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			workingDir, path := t.TempDir(), filepath.Join(notes, tc.subdir, "file.txt")
+			if !tc.external {
+				workingDir, path = notes, "file.txt"
+			}
+			target, err := resolveToolPath(workingDir, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Replace a directory after resolution, before the handle is opened.
+			swap := filepath.Join(base, filepath.FromSlash(tc.swap))
+			if _, err := os.Lstat(swap); err == nil {
+				if err := os.Rename(swap, swap+"-original"); err != nil {
+					t.Fatal(err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(other, tc.subdir), swap); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			if root, _, err := target.openRoot(tc.write); err == nil {
+				root.Close()
+				t.Fatal("accepted a directory symlink introduced after resolution")
+			}
+		})
+	}
+}
+
+func TestApprovedExternalWriteRejectsDirectorySymlinkPlantedAfterApproval(t *testing.T) {
+	project, base := t.TempDir(), t.TempDir()
+	dir, other := filepath.Join(base, "notes"), filepath.Join(base, "other")
+	for _, d := range []string{dir, other} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "new", "notes.md")
+	write := &Write{}
+	args := map[string]any{"path": path, "content": "new notes"}
+	tc := agent.ToolContext{WorkingDir: project, ApprovedScope: write.ApprovalScopeIn(args, project)}
+	if err := os.Symlink(other, filepath.Join(dir, "new")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := write.Execute(t.Context(), tc, args); err == nil {
+		t.Fatal("write followed a directory symlink planted after approval")
+	}
+	if _, err := os.Stat(filepath.Join(other, "notes.md")); !os.IsNotExist(err) {
+		t.Fatalf("wrote through the symlink: %v", err)
+	}
+}
+
+func TestApprovedExternalFileToolsResolveMissingDirectories(t *testing.T) {
+	project, downloads := t.TempDir(), filepath.Join(t.TempDir(), "Downloads")
+	if err := os.Mkdir(downloads, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(downloads, "new", "notes.md")
+	for _, step := range []struct {
+		tool agent.Tool
+		args map[string]any
+		want string
+	}{
+		{&Write{}, map[string]any{"path": path, "content": "new notes"}, "Wrote 9 bytes to " + path},
+		{&Edit{}, map[string]any{"path": path, "old_text": "new", "new_text": "edited"}, "Updated " + path},
+		{&Read{}, map[string]any{"path": path}, "edited notes"},
+	} {
+		tc := agent.ToolContext{WorkingDir: project, ApprovedScope: step.tool.ApprovalScopeIn(step.args, project)}
+		result, err := step.tool.Execute(t.Context(), tc, step.args)
+		if err != nil {
+			t.Fatalf("%s: %v", step.tool.Name(), err)
+		}
+		if !strings.HasPrefix(result.Content, step.want) {
+			t.Fatalf("%s = %q, want prefix %q", step.tool.Name(), result.Content, step.want)
+		}
+	}
+	// Write created the approved directory, edit changed the file in place,
+	// and read returned the result.
+	if data, err := os.ReadFile(path); err != nil || string(data) != "edited notes" {
+		t.Fatalf("content = %q, %v", data, err)
 	}
 }
 
@@ -790,9 +930,12 @@ func TestReadRejectsAbsolutePathThroughParentSymlink(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	_, err := (&Read{}).Execute(context.Background(), agent.ToolContext{WorkingDir: workDir}, map[string]any{
-		"path": filepath.Join(link, "secret.txt"),
-	})
+	read := &Read{}
+	args := map[string]any{"path": filepath.Join(link, "secret.txt")}
+	if scope := read.ApprovalScopeIn(args, workDir); scope != "" {
+		t.Fatalf("unexpected grant through an escaping symlink: %q", scope)
+	}
+	_, err := read.Execute(t.Context(), agent.ToolContext{WorkingDir: workDir}, args)
 	if err == nil {
 		t.Fatal("expected a path through an escaping symlink to fail")
 	}
@@ -861,25 +1004,30 @@ func TestReadRejectsAbsoluteSymlink(t *testing.T) {
 	}
 }
 
-func TestEditRejectsAbsolutePath(t *testing.T) {
+func TestExternalFilesRequireApprovalForEachAction(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "note.txt")
-	if err := os.WriteFile(path, []byte("hello\n"), 0o644); err != nil {
+	path := filepath.Join(t.TempDir(), "note.txt")
+	if err := os.WriteFile(path, []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	_, err := (&Edit{}).Execute(context.Background(), agent.ToolContext{WorkingDir: dir}, map[string]any{
-		"path": path,
-		"edits": []any{map[string]any{
-			"old_text": "hello",
-			"new_text": "goodbye",
-		}},
-	})
-	if err == nil {
-		t.Fatal("expected edit to reject an absolute path")
+	args := map[string]any{"path": path, "old_text": "hello", "new_text": "edited", "content": "replaced"}
+	tools := []agent.Tool{&Read{}, &Edit{}, &Write{}}
+	for _, tool := range tools {
+		for _, grant := range append(tools, nil) {
+			if grant == tool {
+				continue
+			}
+			tc := agent.ToolContext{WorkingDir: dir}
+			if grant != nil {
+				tc.ApprovedScope = grant.ApprovalScopeIn(args, dir)
+			}
+			if _, err := tool.Execute(t.Context(), tc, args); err == nil {
+				t.Errorf("%s accepted grant %q", tool.Name(), tc.ApprovedScope)
+			}
+		}
 	}
-	if !strings.Contains(err.Error(), "absolute paths are not allowed") {
-		t.Fatalf("err = %v", err)
+	if data, err := os.ReadFile(path); err != nil || string(data) != "hello" {
+		t.Fatalf("unapproved change: %q, %v", data, err)
 	}
 }
 
@@ -905,8 +1053,8 @@ func TestFileApprovalScopesUseResolvedTargets(t *testing.T) {
 	if got, want := edit.ApprovalScopeIn(map[string]any{"path": "notes.txt"}, dir), "edit\x00"+filepath.Join(root, "notes.txt"); got != want {
 		t.Fatalf("edit scope = %q, want %q", got, want)
 	}
-	if got := edit.ApprovalScopeIn(map[string]any{"path": filepath.Join(root, "notes.txt")}, dir); got == edit.ApprovalScopeIn(map[string]any{"path": "notes.txt"}, dir) {
-		t.Fatalf("absolute edit path collapsed into the relative scope: %q", got)
+	if got := edit.ApprovalScopeIn(map[string]any{"path": filepath.Join(root, "notes.txt")}, dir); got != edit.ApprovalScopeIn(map[string]any{"path": "notes.txt"}, dir) {
+		t.Fatalf("absolute edit scope = %q, want the same scope as the relative edit", got)
 	}
 
 	for _, path := range []string{"", "../a", "../b"} {

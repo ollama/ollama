@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"math"
 	"strings"
 	"unicode/utf8"
 
@@ -15,22 +16,24 @@ func truncateRunes(value string, limit int) string {
 	return string(runes[:limit]) + "..."
 }
 
-func wrapChatText(text string, width int) []string {
-	return wrapPlainText(text, width, false)
-}
+func wrapChatText(text string, width int) []string { return rowTexts(wrapRows(text, width)) }
 
-func wrapPlainText(text string, width int, scrollback bool) []string {
-	var out []string
-	for line := range strings.SplitSeq(text, "\n") {
-		line = strings.TrimRight(line, "\r")
-		if len(line) <= width && !strings.ContainsRune(line, '\t') {
-			out = append(out, line)
-			continue
+// wrapRows wraps plain text, and tells where each row ends in it.
+func wrapRows(text string, width int) (rows []rowAt) {
+	at := 0
+	for line := range strings.SplitAfterSeq(text, "\n") {
+		if row := strings.TrimRight(line, "\r\n"); len(row) <= width && !strings.ContainsRune(row, '\t') {
+			rows = append(rows, rowAt{text: row, end: at + len(row)})
+		} else {
+			var runes []markdownInlineRune
+			for i, r := range row {
+				runes = append(runes, markdownInlineRune{r: r, at: at + i})
+			}
+			rows = append(rows, markdownRenderer{}.wrapRunes(runes, at+len(row), math.MaxInt, width)...)
 		}
-		runes := appendMarkdownRunes(nil, line, 0)
-		out = append(out, wrapInlineRunes(runes, width, scrollback)...)
+		at += len(line)
 	}
-	return out
+	return rows
 }
 
 func chatDisplayWidthCut(line string, width int) int {

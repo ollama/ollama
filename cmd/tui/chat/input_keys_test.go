@@ -1,10 +1,12 @@
 package chat
 
 import (
+	"io"
 	"os"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -77,67 +79,17 @@ func TestKittyKeyInput(t *testing.T) {
 	}
 }
 
-func TestKittyKeyboardLifecycle(t *testing.T) {
+func TestKittyTerminal(t *testing.T) {
 	t.Setenv("TERM", "xterm-kitty")
 	t.Setenv("KITTY_WINDOW_ID", "1")
 	t.Setenv("TMUX", "")
 	t.Setenv("STY", "")
-	out, err := os.CreateTemp(t.TempDir(), "terminal")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer out.Close()
-	o := inlineOutput{File: out, kitty: kittyTerminal()}
-	// Bubble Tea releases the keyboard before exiting the alternate screen,
-	// then restores the screen before the keyboard after an external editor.
-	for _, seq := range []string{
-		ansi.SetBracketedPasteMode, ansi.SetAltScreenSaveCursorMode,
-		ansi.ResetBracketedPasteMode, ansi.ResetAltScreenSaveCursorMode,
-		ansi.SetAltScreenSaveCursorMode, ansi.SetBracketedPasteMode,
-		ansi.ResetAltScreenSaveCursorMode, ansi.ResetBracketedPasteMode,
-	} {
-		if _, err := o.WriteString(seq); err != nil {
-			t.Fatal(err)
-		}
-	}
-	data, err := os.ReadFile(out.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	push := ansi.PushKittyKeyboard(ansi.KittyDisambiguateEscapeCodes)
-	pop := ansi.PopKittyKeyboard(1)
-	got := strings.ReplaceAll(string(data), ansi.EraseEntireLine, "")
-	want := ansi.SetBracketedPasteMode + push + pop + ansi.SetAltScreenSaveCursorMode + push +
-		ansi.ResetBracketedPasteMode + pop + ansi.ResetAltScreenSaveCursorMode +
-		ansi.SetAltScreenSaveCursorMode + ansi.SetBracketedPasteMode + push +
-		pop + ansi.ResetAltScreenSaveCursorMode + push + ansi.ResetBracketedPasteMode + pop
-	if got != want {
-		t.Fatalf("keyboard lifecycle = %q, want %q", got, want)
+	if !kittyTerminal() {
+		t.Fatal("missed Kitty")
 	}
 	t.Setenv("TMUX", "session")
 	if kittyTerminal() {
 		t.Fatal("inherited Kitty environment overrode tmux")
-	}
-}
-
-func TestShorterViewKeepsItsLastRow(t *testing.T) {
-	out, err := os.CreateTemp(t.TempDir(), "terminal")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer out.Close()
-	o := inlineOutput{File: out}
-	// What Bubble Tea sends when three rows become two and neither changed.
-	if _, err := o.Write([]byte("\n" + ansi.EraseScreenBelow + "\r")); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(out.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	below := "\n\n" + ansi.EraseScreenBelow + ansi.CursorUp(1)
-	if got := string(data); !strings.Contains(got, below) || !strings.HasSuffix(got, ansi.CursorUp(1)) || o.rewind != ansi.CursorUp(1) {
-		t.Fatalf("wrote %q, rewinds %q", got, o.rewind)
 	}
 }
 
@@ -162,4 +114,76 @@ func TestColorAnswersAreNotTyped(t *testing.T) {
 			t.Fatalf("cut at %d: colors %+v", cut, c)
 		}
 	}
+}
+
+// An answer about the cursor would be typed into the shell if the chat left first.
+func TestLeaveWaitsForTheCursorAnswer(t *testing.T) {
+	m := &chatModel{input: &keyInput{}}
+	m.input.send = func(tea.Msg) {}
+	m.input.ask(true)
+	if m.leave(tea.Quit); m.depart() != nil {
+		t.Fatal("left with an answer on its way")
+	}
+	buf := []byte("\x1b[8;24;80t\x1b[12;1Rq")
+	if got := string(buf[:m.input.translate(buf)]); got != "q" {
+		t.Fatalf("typed %q", got)
+	}
+	m.transcript.asked = true // The program hasn't heard of it yet.
+	if m.depart() != nil {
+		t.Fatal("left before the answer was used")
+	}
+	if m.transcript.asked = false; m.depart() == nil {
+		t.Fatal("still waiting after the answer")
+	}
+}
+
+// The event loop gets nothing but ASCII, and everything still comes in order.
+func TestPlainKeys(t *testing.T) {
+	typed := "ab\x1b[A" + "é👍c" + "\x1bö" + "\x1b[200~one\ré\x1b[Btwo\x1b[201~" + "\x1b[1;5D" + strings.Repeat("x", 600) + "日" + strings.Repeat("\x1b[C", 200) + "\x1b"
+	for _, size := range []int{1, 3, 7, 4096} {
+		var got strings.Builder
+		in := &plainKeys{from: &keyInput{from: iotest.OneByteReader(strings.NewReader(typed)), kitty: true}}
+		if size > 1 {
+			in.from.from = &chunks{typed, size}
+		}
+		in.from.send = func(msg tea.Msg) {
+			key := msg.(tea.KeyMsg)
+			switch text := string(key.Runes); {
+			case key.Paste:
+				got.WriteString(ansi.BracketedPasteStart + text + ansi.BracketedPasteEnd)
+			case key.Alt:
+				got.WriteString("\x1b" + text)
+			default:
+				got.WriteString(text)
+			}
+		}
+		for {
+			buf := make([]byte, 256)
+			n, err := in.Read(buf)
+			if err != nil {
+				break
+			}
+			if n == len(buf) || strings.ContainsFunc(string(buf[:n]), func(r rune) bool { return r > '~' }) {
+				t.Fatalf("read %q", buf[:n])
+			}
+			got.Write(buf[:n])
+		}
+		if want := strings.TrimSuffix(typed, "\x1b"); strings.TrimSuffix(got.String(), "\x1b") != want {
+			t.Fatalf("in reads of %d: %q", size, got.String())
+		}
+	}
+}
+
+type chunks struct {
+	text string
+	size int
+}
+
+func (c *chunks) Read(buf []byte) (int, error) {
+	if c.text == "" {
+		return 0, io.EOF
+	}
+	n := copy(buf[:min(c.size, len(buf))], c.text)
+	c.text = c.text[n:]
+	return n, nil
 }

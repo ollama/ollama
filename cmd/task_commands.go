@@ -77,26 +77,31 @@ func requestPreview(req api.ChatRequest) chatui.Preview {
 	return chatui.Preview{Request: req, Estimate: budget.Estimate(req.Messages)}
 }
 
-func (t *taskSession) thinkingArguments() []string {
-	args := []string{"show", "hide"}
+// thinkingLevels returns what the model can be set to, and what it does by itself if that's known.
+func (t *taskSession) thinkingLevels() (levels []string, usual string) {
+	controls := t.opts.ThinkingControls
 	if t.opts.NoThinking {
-		return args
+		return nil, ""
 	}
-	args = append(args, "auto")
-	if t.opts.ThinkingControls.Valid() {
-		for _, v := range t.opts.ThinkingControls.Values {
-			switch v {
-			case true:
-				v = "on"
-			case false:
-				v = "off"
-			}
-			args = append(args, fmt.Sprint(v))
+	if !controls.Valid() {
+		return []string{"auto", "on", "off"}, ""
+	}
+	for _, value := range controls.Values {
+		if level := t.levelName(value); !slices.Contains(levels, level) {
+			levels = append(levels, level)
 		}
-	} else {
-		args = append(args, "on", "off")
 	}
-	return args
+	return levels, t.levelName(controls.Default)
+}
+
+func (t *taskSession) levelName(value any) string {
+	switch {
+	case value == true:
+		return "on"
+	case value == false, t.opts.ThinkingControls.Supports(false) && (value == "none" || value == "off"): // It's the same.
+		return "off"
+	}
+	return fmt.Sprint(value)
 }
 
 func (t *taskSession) setThinkingEffort(arg string) error {
@@ -124,9 +129,6 @@ func (t *taskSession) commandTools(_ context.Context, _, arg string) (reply chat
 		}
 	}
 	reply.Text, err = t.set("tools " + arg)
-	if err == nil {
-		reply.Text = "Tools " + arg
-	}
 	return reply, err
 }
 
@@ -215,7 +217,7 @@ func (t *taskSession) commandWeb(ctx context.Context, _, arg string) (reply chat
 
 func webStatus(enabled bool) string {
 	if enabled {
-		return "Web tools on · queries and URLs go to Ollama Cloud"
+		return "Web tools on"
 	}
 	return "Web tools off"
 }
@@ -305,9 +307,15 @@ func (t *taskSession) commandSkills(_ context.Context, _, arg string) (reply cha
 		return reply, err
 	}
 	t.skills = nil
-	reply.Text = fmt.Sprintf("Imported %d skills · %d already present", len(result.Imported), len(result.Existing))
+	reply.Text = fmt.Sprintf("Imported %d skills", len(result.Imported))
+	if len(result.Imported) == 1 {
+		reply.Text = "Imported 1 skill"
+	}
+	if n := len(result.Existing); n > 0 {
+		reply.Text += fmt.Sprintf(" (%d already present)", n)
+	}
 	for _, failure := range result.Failures {
-		reply.Text += fmt.Sprintf("\nSkipped %s · %v", failure.Name, failure.Err)
+		reply.Text += fmt.Sprintf("\nSkipped %s (%v)", failure.Name, failure.Err)
 	}
 	return reply, nil
 }
@@ -387,11 +395,13 @@ func (t *taskSession) modelFields() map[string]chatui.Local {
 func (t *taskSession) setUsage() string {
 	var b strings.Builder
 	writeSetUsage(&b, t.opts.ThinkingControls, t.opts.NoThinking)
-	return b.String() + "  /set tools on|off      Toggle tools"
+	return b.String() + "  /set width <columns>   Set how wide text gets, or full\n  /set tools on|off      Toggle tools"
 }
 
+// set changes a setting and says what it is now.
 func (t *taskSession) set(arg string) (string, error) {
 	key, value := chatui.SplitCommand(arg)
+	text := "Updated " + key
 	switch key {
 	case "system":
 		t.systemSet = true
@@ -409,26 +419,40 @@ func (t *taskSession) set(arg string) (string, error) {
 			t.opts.Options = map[string]any{}
 		}
 		maps.Copy(t.opts.Options, params)
+		text = parameterText(name, params[name])
 	case "format":
 		if value != "json" {
 			return "", errors.New("use /set format json")
 		}
-		t.opts.Format = "json"
+		t.opts.Format, text = "json", "JSON on"
 	case "noformat":
-		t.opts.Format = ""
+		t.opts.Format, text = "", "JSON off"
 	case "think", "nothink":
 		if err := setInteractiveThinking(&t.opts, key, value); err != nil {
 			return "", err
 		}
+		text = "Thinking " + t.levelName(t.opts.Think.Value)
 	case "tools":
 		if value != "on" && value != "off" {
 			return "", errors.New("use /set tools on or /set tools off")
 		}
-		t.toolsOff = value == "off"
+		t.toolsOff, text = value == "off", "Tools "+value
 	default:
 		return "", fmt.Errorf("unknown setting %q", key)
 	}
-	return "Updated " + key, nil
+	return text, nil
+}
+
+// parameterText is a parameter with its value, such as Temperature 0.8.
+func parameterText(name string, value any) string {
+	switch v := value.(type) {
+	case []string:
+		value = strings.Join(v, ", ")
+	case *bool:
+		value = *v
+	}
+	name = strings.ReplaceAll(name, "_", " ")
+	return fmt.Sprint(strings.ToUpper(name[:1]), name[1:], " ", value)
 }
 
 func (t *taskSession) skillInvocation(text string) (string, string) {

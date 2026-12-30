@@ -23,13 +23,7 @@ type chatEntry struct {
 	dir      string // where a step ran
 	started  time.Time
 	took     time.Duration
-	tokens   int // written in it so far
 }
-
-const (
-	defaultViewWidth  = 80
-	defaultViewHeight = 24
-)
 
 func renderMetricsLines(metrics *api.Metrics, width int) []string {
 	if metrics == nil {
@@ -86,21 +80,6 @@ func formatInteger(value int) string {
 		b.WriteString(s[i : i+3])
 	}
 	return b.String()
-}
-
-func renderFrameLines(lines []string, width, height int) string {
-	width, height = defaultSize(width, height)
-	if len(lines) > height {
-		lines = lines[:height]
-	}
-	out := make([]string, 0, height)
-	for _, line := range lines {
-		out = append(out, padRenderedLine(clipRenderedLine(line, width), width))
-	}
-	for len(out) < height {
-		out = append(out, strings.Repeat(" ", width))
-	}
-	return strings.Join(out, "\n")
 }
 
 func clipRenderedLine(line string, width int) string {
@@ -198,16 +177,6 @@ func importedToolStatus(content string) coreagent.ToolStatus {
 	default:
 		return coreagent.ToolStatusDone
 	}
-}
-
-func defaultSize(width, height int) (int, int) {
-	if width <= 0 {
-		width = defaultViewWidth
-	}
-	if height <= 0 {
-		height = defaultViewHeight
-	}
-	return width, height
 }
 
 func pluralSuffix(count int) string {
