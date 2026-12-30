@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestInstallBundle(t *testing.T) {
@@ -379,5 +381,38 @@ func TestAlreadyMoved(t *testing.T) {
 	bundle = alreadyMoved()
 	if bundle != testApp {
 		t.Fatalf("expected %s, got %s", testApp, bundle)
+	}
+}
+
+func TestTranslocatedFrom(t *testing.T) {
+	const root = "/private/var/folders/test/T/AppTranslocation/UUID"
+	const bundle = "/Applications/Ollama.app"
+	const exe = root + "/d/Ollama.app/Contents/MacOS/Ollama"
+	const kept = "/Applications/Ollama 2.app"
+	const keptExe = root + "/d/Ollama 2.app/Contents/MacOS/Ollama"
+
+	for _, tc := range []struct {
+		name, path, candidate, source, fsType string
+		flags                                 uint32
+		want                                  bool
+	}{
+		{"installed", exe, bundle, bundle, "nullfs", unix.MNT_RDONLY, true},
+		{"kept copy", keptExe, kept, kept, "nullfs", unix.MNT_RDONLY, true},
+		{"different installation", exe, kept, bundle, "nullfs", unix.MNT_RDONLY, false},
+		{"download", exe, bundle, "/Users/test/Downloads/Ollama.app", "nullfs", unix.MNT_RDONLY, false},
+		{"different volume", exe, bundle, bundle, "hfs", unix.MNT_RDONLY, false},
+		{"writable mount", exe, bundle, bundle, "nullfs", 0, false},
+		{"different executable", exe + "Helper", bundle, bundle, "nullfs", unix.MNT_RDONLY, false},
+		{"different mount", "/Volumes/Other/Ollama.app/Contents/MacOS/Ollama", bundle, bundle, "nullfs", unix.MNT_RDONLY, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mount := unix.Statfs_t{Flags: tc.flags}
+			copy(mount.Mntonname[:], root)
+			copy(mount.Mntfromname[:], tc.source)
+			copy(mount.Fstypename[:], tc.fsType)
+			if got := translocatedFrom(tc.path, tc.candidate, &mount); got != tc.want {
+				t.Fatalf("translocatedFrom(%q, %q) = %t, want %t", tc.path, tc.candidate, got, tc.want)
+			}
+		})
 	}
 }
