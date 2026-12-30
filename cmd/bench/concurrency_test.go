@@ -199,6 +199,31 @@ func TestRunChatRequestsElapsedUsesLatestMeasuredFinish(t *testing.T) {
 	})
 }
 
+func TestRunChatRequestsSlowReport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const total = 8
+		start := time.Now()
+		var reported int
+		report := func(s chatSample) {
+			if s.Request != reported {
+				t.Errorf("reported request %d, want %d", s.Request, reported)
+			}
+			reported++
+			time.Sleep(10 * time.Second)
+		}
+		run := runChatRequests(t.Context(), total, 1, 0, 0, time.Hour, 0, report, func(context.Context, int, int) chatSample {
+			time.Sleep(time.Second)
+			return chatSample{}
+		})
+		if run.Err != nil || reported != total || len(run.Samples) != total {
+			t.Fatalf("reported %d of %d samples, err = %v", reported, len(run.Samples), run.Err)
+		}
+		if run.Elapsed != total*time.Second {
+			t.Errorf("measured %v, want %v excluding reporting (wall %v)", run.Elapsed, total*time.Second, time.Since(start))
+		}
+	})
+}
+
 func TestRunChatRequestsBoundedClosedLoop(t *testing.T) {
 	for _, concurrency := range []int{1, 2, 3, 4} {
 		runClosedLoop := func(t *testing.T) {
