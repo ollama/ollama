@@ -245,7 +245,6 @@ test("nested lists keep the parent list's direction", () => {
   const html = render("1. الخطوة الأولى هنا\n2. VPN\n   - Settings");
   assert.match(html, /<ol dir="rtl">/);
   assert.match(html, /<ul dir="rtl">/);
-  assert.doesNotMatch(html, /dir="ltr"/);
 });
 
 test("quotes and paragraphs inside a list have their own direction", () => {
@@ -295,11 +294,12 @@ test("tables and nested lists don't set the outer list direction", () => {
 
 test("a table can contain cells that read the other way", () => {
   const html = render(
-    "| البند | القيمة |\n|---|---|\n| البريد | a@example.com |",
+    "| البند | القيمة |\n|---|---|\n| البريد | a@example.com |\n| النظام | Windows Server على جهازك |",
   );
   assert.match(html, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
   assert.match(html, /<td dir="rtl">البريد<\/td>/);
   assert.match(html, /<td dir="ltr">.*a@example\.com/);
+  assert.match(html, /<td dir="rtl">Windows Server/);
 });
 
 test("numeric tables use the surrounding direction for column spacing", () => {
@@ -307,28 +307,30 @@ test("numeric tables use the surrounding direction for column spacing", () => {
     "> هذه قائمة الأرقام\n>\n> | 1 | 2 | 3 |\n> |---|---|---|\n> | 4 | 5 | 6 |",
   );
   assert.match(html, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
-  assert.match(html, /<td dir="ltr" style="text-align:right">4<\/td>/);
+  assert.match(html, /<td dir="ltr">4<\/td>/);
 });
 
 test("signed numbers read left-to-right inside right-aligned Arabic columns", () => {
   const html = render(
     "| الوصف | التغيير | القيمة | النسبة |\n|:---|---|:---:|---:|\n| الخميس | -5 | +7 | -12% |\n| USD | 1 | 2 | 3% |",
   );
-  assert.match(html, /<th dir="rtl" style="text-align:start">الوصف/);
-  assert.match(html, /<td dir="rtl" style="text-align:start">الخميس/);
-  assert.match(html, /<td dir="ltr" style="text-align:end">USD/);
-  assert.match(html, /<td dir="ltr" style="text-align:right">-5/);
+  // A column without a side of its own lines up with the start of the table.
+  assert.match(html, /<th dir="rtl">الوصف/);
+  assert.match(html, /<td dir="rtl">الخميس/);
+  assert.match(html, /<td dir="ltr">USD/);
+  assert.match(html, /<td dir="ltr">-5/);
   assert.match(html, /<td dir="ltr" style="text-align:center">\+7/);
   assert.match(html, /<td dir="ltr" style="text-align:right">-12%/);
   const english = render("| Label | Change |\n|:---|---:|\n| Today | -5 |");
-  assert.match(english, /<td dir="ltr" style="text-align:left">Today/);
+  assert.match(english, /<td dir="ltr">Today/);
   assert.match(english, /<td dir="ltr" style="text-align:right">-5/);
 });
 
 test("numeric paragraphs and lists follow the preceding text", () => {
   for (const intro of ["هذه هي النتائج", "النتائج ".repeat(150)]) {
     const html = render(
-      intro + "\n\n123 456\n\n1. -100\n2. +200\n\nEnglish\n\n789\n\n- 10",
+      intro +
+        "\n\n123 456\n\n1. -100\n2. +200\n\nHere are the same results in English\n\n789\n\n- 10",
       true,
     );
     assert.match(html, /<p dir="rtl"><bdi dir="ltr">123 456<\/bdi><\/p>/);
@@ -337,14 +339,52 @@ test("numeric paragraphs and lists follow the preceding text", () => {
   }
 });
 
+test("Latin names stay on the right of an RTL reply, in their own order", () => {
+  for (const [text, names] of [
+    [
+      "أشهر اللغات:\n\n### 1. C++\n\nلغة سريعة.\n\n- Visual Studio Code\n- C#\n\n**GraphQL**\n\nDocker Compose أداة مفيدة.",
+      ["1. C++", "Visual Studio Code", "C#", "<strong>GraphQL</strong>"],
+    ],
+    [
+      "השלבים:\n\n" + "טקסט ".repeat(250) + "\n\n### React\n\nספרייה.",
+      ["React"],
+    ],
+  ]) {
+    for (let end = text.indexOf("\n\n") + 3; end <= text.length; end++) {
+      const html = render(text.slice(0, end), true);
+      assert.doesNotMatch(html, /<(?:p|h3|ul) dir="ltr"/);
+    }
+    const html = render(text);
+    for (const name of names)
+      assert.ok(html.includes(`<bdi dir="ltr">${name}</bdi>`), html);
+  }
+});
+
+test("English stays on the left of a reply that's about another language", () => {
+  const html = render(
+    "Two ways to say it:\n\n### Casual\n\nمرحبا، كيف حالك؟\n\n### Formal\n\nالسلام عليكم.\n\nA shorter one:\n\n- مرحبا\n\n**مرحبا** (marhaban) means hello.",
+  );
+  assert.equal(html.match(/<h3 dir="ltr">/g)?.length, 2);
+  assert.match(html, /<p dir="ltr">A shorter one:/);
+  assert.match(html, /<p dir="ltr"><strong>مرحبا<\/strong> \(marhaban\)/);
+});
+
+test("the title of a text in English goes with the text", () => {
+  const html = render(
+    "إليك المقال:\n\n# Healthy Habits\n\nHealthy habits are small things we do every day.",
+  );
+  assert.match(html, /<h1 dir="ltr">Healthy Habits/);
+});
+
 test("a number after a label keeps its sign and the label its colon", () => {
   const html = render(
-    "- **السعر**: 500\n- **الخصم**: -10%\n- **الهاتف** (+1 555-0100)\n- **الأرقام**: 1, 2.",
+    "- **السعر**: 500\n- **الخصم**: -10%\n- **الهاتف** (+1 555-0100)\n- **الأرقام**: 1, 2.\n- **اللغة**: **Python** 3.12",
   );
   assert.match(html, /<\/strong>: <bdi dir="ltr">500<\/bdi>/);
   assert.match(html, /<\/strong>: <bdi dir="ltr">-10%<\/bdi>/);
   assert.match(html, /<\/strong> \(<bdi dir="ltr">\+1 555-0100<\/bdi>\)/);
   assert.match(html, /<bdi dir="ltr">1<\/bdi>, <bdi dir="ltr">2<\/bdi>\./);
+  assert.match(html, /<strong>Python<\/strong> 3\.12/);
 });
 
 test("top-level numeric tables follow the preceding paragraph", () => {

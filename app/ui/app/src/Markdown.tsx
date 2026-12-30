@@ -7,21 +7,14 @@ import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import { Guard } from "./Guard";
 import { Highlight } from "./Highlight";
-import rehypeTextDirection, {
-  hasRtl,
-  lastDirection,
-  type Direction,
-} from "./direction";
+import rehypeTextDirection, { type Language } from "./direction";
 import { plugins } from "./markup";
 import { CopyButton } from "./ui";
 
 // These stay the same from one drawing to the next, so a reply streaming in
 // keeps the links and code it has rather than making them again. A formula
 // that can't be drawn shows as it was written.
-const formulas = [
-  rehypeKatex,
-  { errorColor: "inherit", strict: false, maxSize: 40 },
-] as const;
+const formulas = { errorColor: "inherit", strict: false, maxSize: 40 };
 const components: Components = {
   // A link says where it goes, which its words may not. One that isn't to a
   // website, or whose address was taken out, such as a javascript: one, is only
@@ -102,8 +95,7 @@ export const Markdown = memo(function Markdown({
   // gpt-oss numbers the pages it cites, as 【1†L2-L4】, which says nothing here.
   text = text.replace(/ ?【\d+†[^】]*(】|$)/g, "");
   const [shown, moving] = useSteady(text, live);
-  const parts = pieces(moving ? shown : text);
-  const directions = useDirections(parts);
+  const languages = useRef<Language[]>([]);
   return (
     <div className="md" dir="auto">
       <Guard
@@ -113,12 +105,13 @@ export const Markdown = memo(function Markdown({
           </p>
         }
       >
-        {parts.map((piece, i) => (
+        {pieces(moving ? shown : text).map((piece, i, all) => (
           <Piece
             key={i}
             text={piece}
-            preceding={directions[i]}
-            live={moving && i === parts.length - 1}
+            live={moving && i === all.length - 1}
+            at={i}
+            languages={languages.current}
           />
         ))}
       </Guard>
@@ -126,21 +119,31 @@ export const Markdown = memo(function Markdown({
   );
 });
 
-// Piece is a part of a reply, drawn again only as it changes.
+// Piece is a part of a reply, drawn again only as it changes. Each notes the
+// language it ends in, for the next one to go on with.
 const Piece = memo(function Piece({
   text,
-  preceding,
   live,
+  at,
+  languages,
 }: {
   text: string;
-  preceding?: Direction;
   live: boolean;
+  at: number;
+  languages: Language[];
 }) {
   return (
     <ReactMarkdown
       remarkPlugins={plugins(text, live)}
       // Once formulas are drawn, their letters can be left out of the count.
-      rehypePlugins={[[...formulas], [rehypeTextDirection, preceding]]}
+      rehypePlugins={[
+        [rehypeKatex, formulas],
+        [
+          rehypeTextDirection,
+          languages[at - 1],
+          (language: Language) => (languages[at] = language),
+        ],
+      ]}
       components={components}
     >
       {text}
@@ -189,22 +192,6 @@ export function pieces(text: string): string[] {
     }
   }
   return [...out, text.slice(from)];
-}
-
-// useDirections is the direction of the text before each piece, which a table
-// of numbers follows. It only matters once some text goes from the right. Only
-// the last piece changes, so each of the others is read once.
-function useDirections(parts: string[]): (Direction | undefined)[] {
-  const known = useRef(new Map<string, Direction | undefined>()).current;
-  let preceding: Direction | undefined;
-  return parts.map((_, i) => {
-    const before = parts[i - 1];
-    if (before && (preceding || hasRtl(before))) {
-      if (!known.has(before)) known.set(before, lastDirection(before));
-      preceding = known.get(before) ?? preceding;
-    }
-    return preceding;
-  });
 }
 
 // useSteady is how much of a reply to show, and whether it's still

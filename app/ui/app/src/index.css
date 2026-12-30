@@ -840,6 +840,7 @@
   }
   /* Its words stay whole, and a number stays with its unit. */
   .md table {
+    text-align: left;
     overflow-wrap: normal;
     border-collapse: collapse;
     font-variant-numeric: tabular-nums;
@@ -847,12 +848,15 @@
   .md :is(th, td) {
     border-bottom: 1px solid var(--color-line);
     padding: 8px 0;
-    text-align: start;
+    text-align: inherit;
     vertical-align: baseline;
   }
   /* The gap follows the table's direction, even for a cell in another script. */
   .md table:not([dir="rtl"]) tr > :not(:last-child) {
     padding-right: 24px;
+  }
+  .md table[dir="rtl"] {
+    text-align: right;
   }
   .md table[dir="rtl"] tr > :not(:last-child) {
     padding-left: 24px;

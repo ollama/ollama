@@ -15,7 +15,7 @@ const RTL_LETTER =
   /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFC\u{10800}-\u{10FFF}\u{1E800}-\u{1EFFF}]/u;
 
 const TEXT_BLOCKS = new Set(["p", "h1", "h2", "h3", "h4", "h5", "h6"]);
-const LISTS = new Set(["ul", "ol"]);
+const BLOCK = /^(p|h\d|ul|ol|blockquote|table|pre)$/;
 
 // Words quoted in a sentence can be in another language than it. Their closing
 // quote may not have arrived yet. A mark after a letter or a number isn't an
@@ -47,30 +47,39 @@ function countWords(text: string) {
 
 // The browser's own dir="auto" only looks at the first letter, so it gets
 // sentences like "Ollama هو برنامج" wrong. Count the words instead. RTL text
-// often has Latin names in it, so once it has started, or follows other RTL
-// text, a quarter of the words is enough. That also keeps a sentence such as
-// "ثبّت Docker Desktop ثم" from moving as it streams in.
+// often has Latin names in it, so a quarter of the words is enough where the
+// context is RTL, or without one, where the text starts in RTL.
 export function estimateDirection(
   text: string,
-  preceding?: Direction,
+  context?: Direction,
 ): Direction | undefined {
   if (!RTL_LETTER.test(text)) return LETTER.test(text) ? "ltr" : undefined;
   const { first, rtl, total } = countWords(text);
   if (!total) return;
-  const started = first === "rtl" || preceding === "rtl";
-  return (started ? rtl * 4 >= total : rtl * 2 > total) ? "rtl" : "ltr";
+  if ((context ?? first) === "rtl") return rtl * 4 >= total ? "rtl" : "ltr";
+  if (rtl * 2 === total) return first;
+  return rtl * 2 > total ? "rtl" : "ltr";
+}
+
+// In RTL text, a few Latin words are a name, such as "Visual Studio Code".
+function isName(text: string) {
+  return !RTL_LETTER.test(text) && countWords(text).total <= 4;
 }
 
 // A list goes the way most of its items start. Counting all the words would
 // move a list of translations each time one was longer than what it translates.
-// In RTL text, an item can start with a Latin name.
-function listDirection(labels: string[], preceding?: Direction) {
+// In RTL text, an item can start with a Latin name, or be one.
+function listDirection(labels: string[], context?: Direction) {
+  const all = labels.join(" ");
+  if (context !== "rtl" && !RTL_LETTER.test(all)) return estimateDirection(all);
   let first: Direction | undefined;
   let balance = 0;
   for (const label of labels) {
     const words = countWords(label);
     if (!words.first) continue;
-    const right = words.first === "rtl" || (preceding === "rtl" && words.rtl);
+    const right =
+      words.first === "rtl" ||
+      (context === "rtl" && (words.rtl > 0 || isName(label)));
     first ??= right ? "rtl" : "ltr";
     balance += right ? 1 : -1;
   }
@@ -113,17 +122,6 @@ export function messageDirection(text: string): Direction | "auto" {
   return direction ?? "auto";
 }
 
-export const hasRtl = (text: string) => RTL_LETTER.test(text);
-
-// The direction of the last text in a finished piece of a reply.
-export function lastDirection(text: string) {
-  const blocks = withoutCode(text).split(/\n\s*\n/);
-  for (const block of blocks.reverse()) {
-    const direction = estimateDirection(block);
-    if (direction) return direction;
-  }
-}
-
 function isMath(node: Element): boolean {
   const classes = node.properties.className;
   return (
@@ -150,53 +148,72 @@ function proseText(node: RootContent | ElementContent): string {
     : text;
 }
 
+// What a block says itself, before any other block in it.
+function inline(node: Element): ElementContent[] {
+  const end = node.children.findIndex(
+    (child) => child.type === "element" && BLOCK.test(child.tagName),
+  );
+  return end < 0 ? node.children : node.children.slice(0, end);
+}
+
 // A loose list wraps its labels in paragraphs. In a tight list the inline
-// text sits directly in the item, before any quotation, table or sublist.
+// text sits directly in the item.
 function itemLabel(item: ElementContent): string {
   if (item.type !== "element" || item.tagName !== "li") return "";
-  let label = "";
-  for (const child of item.children) {
-    if (child.type === "element") {
-      const tag = child.tagName;
-      if (TEXT_BLOCKS.has(tag)) return proseText(child);
-      if (tag === "blockquote" || tag === "table" || LISTS.has(tag)) break;
-    }
-    label += proseText(child);
-  }
-  return label;
+  const label = inline(item);
+  const next = item.children[label.length];
+  return next?.type === "element" && TEXT_BLOCKS.has(next.tagName)
+    ? proseText(next)
+    : label.map(proseText).join("");
 }
 
 function isNumeric(text: string) {
   return !LETTER.test(text) && /\p{N}/u.test(text);
 }
 
+const ltr = (children: ElementContent[]): Element => ({
+  type: "element",
+  tagName: "bdi",
+  properties: { dir: "ltr" },
+  children,
+});
+
 // A number with its sign and unit, or a sum. Numbers in a series, "1, 2, 3",
 // are each on their own.
 const NUMBER =
-  /[-+−±]?\p{Sc}?\p{N}(?:(?:[^\n,،;؛]|,(?=\p{N}))*[\p{N}%٪‰°\p{Sc}])?/gu;
+  /([-+−±]?\p{Sc}?\p{N}(?:(?:[^\n,،;؛]|,(?=\p{N}))*[\p{N}%٪‰°\p{Sc}])?)/u;
 
-// Keep signs and groups of digits together, but not with the punctuation
-// around them: the colon of "**السعر**: 500" belongs next to the label.
-function isolateNumbers(child: ElementContent): ElementContent[] {
+// A number after RTL text keeps its sign in front, but not the punctuation
+// before it: the colon of "**السعر**: 500" belongs next to the label. One after
+// a Latin name, as in "**Python** 3.12", already goes with the name.
+function isolateNumbers(
+  child: ElementContent,
+  at: number,
+  all: ElementContent[],
+): ElementContent[] {
   if (child.type !== "text" || !isNumeric(child.value)) return [child];
-  const out: ElementContent[] = [];
-  let from = 0;
-  const text = (to: number) => {
-    if (to > from)
-      out.push({ type: "text", value: child.value.slice(from, to) });
-  };
-  for (const { 0: value, index } of child.value.matchAll(NUMBER)) {
-    text(index);
-    out.push({
-      type: "element",
-      tagName: "bdi",
-      properties: { dir: "ltr" },
-      children: [{ type: "text", value }],
-    });
-    from = index + value.length;
+  const before = all.slice(0, at).map(proseText).join("").match(/\p{L}/gu);
+  if (before && !RTL_LETTER.test(before.at(-1)!)) return [child];
+  return child.value
+    .split(NUMBER)
+    .map((value, i) =>
+      i % 2 ? ltr([{ type: "text", value }]) : { type: "text", value },
+    );
+}
+
+// Text without RTL letters, such as "C++" or "12 × 5 = 60", keeps its own order
+// on the right side of RTL text.
+function keepOrder(node: Element) {
+  const label = inline(node);
+  const text = label.map(proseText).join("");
+  if (RTL_LETTER.test(text)) {
+    node.children = node.children.flatMap(isolateNumbers);
+  } else if (/[\p{L}\p{N}]/u.test(text)) {
+    // A checkbox stays next to the edge.
+    const box = label[0].type === "element" && label[0].tagName === "input";
+    const words = label.slice(box ? 1 : 0);
+    node.children.splice(box ? 1 : 0, words.length, ltr(words));
   }
-  text(child.value.length);
-  return out;
 }
 
 function setDirection(
@@ -213,7 +230,7 @@ function setDirection(
 
   const { tagName } = node;
   let direction: Direction | undefined;
-  if (LISTS.has(tagName)) {
+  if (tagName === "ul" || tagName === "ol") {
     // Nested lists share the outer markers. Only look at the full contents
     // when the labels themselves have no words.
     outerList ??=
@@ -232,39 +249,61 @@ function setDirection(
       estimateDirection(proseText(node)) ??
       inherited;
   } else if (tagName === "td" || tagName === "th") {
-    // A sign belongs to the left of its number even in a right-aligned cell.
+    // A sign belongs to the left of its number.
     const text = proseText(node);
-    const numeric = isNumeric(text);
-    direction = numeric ? "ltr" : estimateDirection(text);
-    const { align } = node.properties;
-    if (inherited === "rtl") {
-      // Treat :--- as the start of the column. Keep ordinary labels free
-      // to wrap, since the stylesheet reserves "right" for unbroken values.
-      if (align === "left")
-        node.properties.align = direction === "ltr" ? "end" : "start";
-      else if (numeric && !align) node.properties.align = "right";
-    }
+    direction = isNumeric(text) ? "ltr" : estimateDirection(text, inherited);
+    // :--- is the start of a column, which is on the right in an RTL table.
+    if (node.properties.align === "left") delete node.properties.align;
   } else if (TEXT_BLOCKS.has(tagName) || tagName === "blockquote") {
-    direction = estimateDirection(proseText(node), inherited) ?? inherited;
+    const text = proseText(node);
+    const name =
+      inherited === "rtl" && tagName !== "blockquote" && isName(text);
+    direction = name
+      ? "rtl"
+      : (estimateDirection(text, inherited) ?? inherited);
   }
   if (direction) node.properties.dir = direction;
 
-  const context = direction ?? inherited;
-  if (context === "rtl" && (tagName === "li" || TEXT_BLOCKS.has(tagName)))
-    node.children = node.children.flatMap(isolateNumbers);
-  for (const child of node.children) setDirection(child, outerList, context);
+  inherited = direction ?? inherited;
+  if (inherited === "rtl" && (tagName === "li" || TEXT_BLOCKS.has(tagName)))
+    keepOrder(node);
+  for (const child of node.children) setDirection(child, outerList, inherited);
   return direction;
 }
+
+// The language a reply is in, and that of the last text in it.
+export type Language = { reply?: Direction; last?: Direction };
 
 /**
  * Sets `dir` on each block of rendered markdown based on its own text, so that
  * a response can mix languages (e.g. an English introduction followed by an
- * Arabic translation) and have each part laid out correctly. A block of numbers
- * follows the text before it, which can be in the preceding piece of a reply.
+ * Arabic translation) and have each part laid out correctly. A long reply is
+ * drawn in pieces: each goes on from the last one, and says where it ended.
  */
-export default function rehypeTextDirection(preceding?: Direction) {
+export default function rehypeTextDirection(
+  { reply, last }: Language = {},
+  ended?: (language: Language) => void,
+) {
   return (tree: Root) => {
-    for (const child of tree.children)
-      preceding = setDirection(child, undefined, preceding) ?? preceding;
+    const blocks = tree.children.filter((child) => child.type === "element");
+    for (const [i, block] of blocks.entries()) {
+      const text = proseText(block);
+      const prose = TEXT_BLOCKS.has(block.tagName);
+      // Numbers go with the text before them, and so do names in an RTL reply.
+      const own =
+        RTL_LETTER.test(text) || (reply === "ltr" && LETTER.test(text));
+      let context = own ? reply : last;
+      if (context === "rtl" && prose && isName(text)) {
+        // The title of a text in English goes with the sentence under it.
+        const next = blocks[i + 1];
+        const under = next?.tagName === "p" ? proseText(next) : "";
+        if (!RTL_LETTER.test(under) && !isName(under)) context = "ltr";
+      }
+      const direction = setDirection(block, undefined, context);
+      reply ??= direction;
+      // A list or a quotation can be in another language than the text.
+      if (prose || !last) last = direction ?? last;
+    }
+    ended?.({ reply, last });
   };
 }
