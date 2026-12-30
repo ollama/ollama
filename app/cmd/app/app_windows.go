@@ -57,15 +57,11 @@ func init() {
 	}
 }
 
-func maybeMoveAndRestart() appMove {
-	return 0
-}
-
-// handleExistingInstance checks for existing instances and optionally focuses them
-func handleExistingInstance(startHidden, _ bool) bool {
-	if focusExistingInstance(!startHidden) {
+// prepareLaunch focuses the existing instance when the user opens the app.
+func prepareLaunch(opts launchOptions) bool {
+	if focusExistingInstance(!opts.startHidden) {
 		slog.Info("existing instance found, exiting")
-		os.Exit(0)
+		return false
 	}
 	return true
 }

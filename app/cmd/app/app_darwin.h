@@ -8,24 +8,16 @@
 - (void)applicationDidFinishLaunching:(NSNotification *)aNotification;
 @end
 
-enum AppMove
-{
-    CannotMove,
-    UserDeclinedMove,
-    MoveCompleted,
-    AlreadyMoved,
-    LoginSession,
-    PermissionDenied,
-    MoveError,
-};
-
 void run(bool startHidden);
 typedef struct {
     int pid;
     int64_t started_at;
 } AppProcessIdentity;
 bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count);
-enum AppMove askToMoveToApplications();
+bool askToMoveToApplications(void);
+char *stageAppForMove(void);
+bool moveToApplicationsWithAuthorization(const char *staged);
+bool launchInstalledApp(const char *source);
 int createSymlinkWithAuthorization();
 int installSymlink(const char *cliPath);
 extern void Restart();
@@ -36,7 +28,7 @@ void StopUI();
 void CloseChats();
 void StartUpdate();
 void darwinStartHiddenTasks();
-void launchApp(const char *appPath);
+bool launchApp(const char *appPath);
 void updateAvailable();
 void requestUpdate();
 void quit();

@@ -42,17 +42,11 @@ var (
 	devMode     = false
 )
 
-type appMove int
-
-const (
-	CannotMove appMove = iota
-	UserDeclinedMove
-	MoveCompleted
-	AlreadyMoved
-	LoginSession
-	PermissionDenied
-	MoveError
-)
+type launchOptions struct {
+	startHidden bool
+	atLogin     bool
+	allowMove   bool
+}
 
 func main() {
 	startHidden := false
@@ -164,14 +158,11 @@ func main() {
 		startHidden = true
 	}
 
-	if !skipMove && !fastStartup {
-		if maybeMoveAndRestart() == MoveCompleted {
-			return
-		}
-	}
-
-	// Check if another instance is already running
-	if !handleExistingInstance(startHidden, atLogin) {
+	if !prepareLaunch(launchOptions{
+		startHidden: startHidden,
+		atLogin:     atLogin,
+		allowMove:   !skipMove && !fastStartup,
+	}) {
 		return
 	}
 

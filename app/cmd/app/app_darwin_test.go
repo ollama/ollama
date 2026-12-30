@@ -5,10 +5,91 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestInstallStagedApp(t *testing.T) {
+	root := t.TempDir()
+	staged := filepath.Join(root, "staging", "Ollama.app")
+	installed := filepath.Join(root, "Ollama.app")
+	executable := filepath.Join("Contents", "MacOS", "Ollama")
+	for _, version := range []string{"first", "second"} {
+		if err := os.MkdirAll(filepath.Join(staged, filepath.Dir(executable)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := installStagedApp(staged, installed); err == nil {
+			t.Fatal("installed an incomplete bundle")
+		}
+		if err := os.WriteFile(filepath.Join(staged, executable), []byte(version), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := installStagedApp(staged, installed); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(filepath.Join(installed, executable)); err != nil || string(got) != version {
+			t.Fatalf("installed %q, %v, want %q", got, err, version)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(staged, executable)); err != nil || string(got) != "first" {
+		t.Fatalf("expected the old app in staging after swap, got %q, %v", got, err)
+	}
+}
+
+func TestAppMoveSource(t *testing.T) {
+	root := t.TempDir()
+	downloads := filepath.Join(root, "Downloads")
+	source := filepath.Join(downloads, "Ollama 2.app")
+	if err := os.MkdirAll(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var running unix.Stat_t
+	if err := unix.Lstat(source, &running); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := appMoveSource(source, &running, &unix.Statfs_t{}); err != nil || got != source {
+		t.Fatalf("local source = %q, %v, want %q", got, err, source)
+	}
+	fs := unix.Statfs_t{Flags: unix.MNT_RDONLY}
+	if got, err := appMoveSource(source, &running, &fs); err != nil || got != "" {
+		t.Fatalf("read-only disk image: got %q, %v", got, err)
+	}
+
+	// A translocated app has the original file ID on a different device.
+	mount := filepath.Join(root, "AppTranslocation", "uuid")
+	bundle := filepath.Join(mount, "d", filepath.Base(source))
+	translocated := running
+	translocated.Dev++
+	copy(fs.Fstypename[:], "nullfs")
+	copy(fs.Mntonname[:], mount)
+	copy(fs.Mntfromname[:], source)
+	if got, err := appMoveSource(bundle, &translocated, &fs); err != nil || got != source {
+		t.Fatalf("translocated source = %q, %v, want %q", got, err, source)
+	}
+	if got, err := appMoveSource(source, &translocated, &fs); err == nil || got != "" {
+		t.Fatalf("accepted a bundle outside the translocation mount: %q", got)
+	}
+
+	// The original path may have been replaced while the prompt was open.
+	if err := os.Rename(source, filepath.Join(downloads, "Old.app")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := appMoveSource(bundle, &translocated, &fs); err == nil || got != "" {
+		t.Fatalf("would trash a different app at translocation source %q", got)
+	}
+	if got, err := appMoveSource(source, &running, &unix.Statfs_t{}); err == nil || got != "" {
+		t.Fatalf("would trash a different app at %q", got)
+	}
+}
 
 func TestRunAppSyncBarrierStopsOlderInstances(t *testing.T) {
 	for _, test := range []struct {
@@ -162,7 +243,22 @@ func TestRunAppSyncBarrierRequiresSettledEmptyList(t *testing.T) {
 	}
 }
 
-func TestContinueAfterBarrierErrorOnlyBlocksNewerInstance(t *testing.T) {
+func TestPrepareLaunch(t *testing.T) {
+	oldIsApp, oldKill := isApp, killOtherInstances
+	t.Cleanup(func() {
+		isApp, killOtherInstances = oldIsApp, oldKill
+	})
+
+	isApp = false
+	killOtherInstances = func() error {
+		t.Fatal("development build entered the packaged app handoff barrier")
+		return nil
+	}
+	if !prepareLaunch(launchOptions{allowMove: true}) {
+		t.Fatal("development build did not continue startup")
+	}
+
+	isApp = true
 	tests := []struct {
 		name string
 		err  error
@@ -176,50 +272,11 @@ func TestContinueAfterBarrierErrorOnlyBlocksNewerInstance(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := continueAfterBarrierError(tt.err); got != tt.want {
-				t.Fatalf("continueAfterBarrierError(%v) = %v, want %v", tt.err, got, tt.want)
+			killOtherInstances = func() error { return tt.err }
+			if got := prepareLaunch(launchOptions{}); got != tt.want {
+				t.Fatalf("prepareLaunch() = %v, want %v", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestHandleExistingInstanceSkipsDevelopmentBuild(t *testing.T) {
-	oldIsApp := isApp
-	oldKillOtherInstances := killOtherInstances
-	t.Cleanup(func() {
-		isApp = oldIsApp
-		killOtherInstances = oldKillOtherInstances
-	})
-
-	isApp = false
-	called := false
-	killOtherInstances = func() bool {
-		called = true
-		return false
-	}
-
-	if !handleExistingInstance(false, false) {
-		t.Fatal("development instance did not continue startup")
-	}
-	if called {
-		t.Fatal("development instance entered the packaged app handoff barrier")
-	}
-}
-
-func TestHandleExistingInstanceReturnsBarrierResult(t *testing.T) {
-	oldIsApp := isApp
-	oldKillOtherInstances := killOtherInstances
-	t.Cleanup(func() {
-		isApp = oldIsApp
-		killOtherInstances = oldKillOtherInstances
-	})
-
-	isApp = true
-	for _, want := range []bool{true, false} {
-		killOtherInstances = func() bool { return want }
-		if got := handleExistingInstance(false, false); got != want {
-			t.Fatalf("handleExistingInstance() = %v, want %v", got, want)
-		}
 	}
 }
 
@@ -229,17 +286,17 @@ func TestLoginLaunchLeavesRunningAppAlone(t *testing.T) {
 		isApp, findOtherInstances, killOtherInstances = oldIsApp, find, kill
 	})
 	isApp = true
-	killOtherInstances = func() bool {
+	killOtherInstances = func() error {
 		t.Fatal("login launch attempted to take over the running app")
-		return false
+		return nil
 	}
 	var running []appProcessIdentity
 	findOtherInstances = func() ([]appProcessIdentity, error) { return running, nil }
-	if !handleExistingInstance(true, true) {
+	if !prepareLaunch(launchOptions{startHidden: true, atLogin: true}) {
 		t.Fatal("login launch stopped with no running app")
 	}
 	running = []appProcessIdentity{{pid: 42}}
-	if handleExistingInstance(true, true) {
+	if prepareLaunch(launchOptions{startHidden: true, atLogin: true}) {
 		t.Fatal("login launch continued with an app already running")
 	}
 }
