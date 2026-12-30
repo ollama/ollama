@@ -236,6 +236,9 @@ _build_macapp() {
         cp -a dist/darwin/lib/ollama/. dist/Ollama.app/Contents/Resources/
     fi
     chmod a+x dist/Ollama.app/Contents/Resources/ollama
+    cmake -DOUTPUT_DIR=dist/Ollama.app/Contents/Resources \
+        -DAPP_LICENSE=app/ui/app/.vite/APP_LICENSE \
+        "-DTARGETS=darwin/amd64;darwin/arm64" -P cmake/generate_app_license.cmake
 
     # Sign
     if [ -n "$APPLE_IDENTITY" ]; then

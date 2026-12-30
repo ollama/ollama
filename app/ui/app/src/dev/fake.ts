@@ -689,6 +689,7 @@ export function fake(emit: (e: Event) => void) {
     "ollama.set": (a) => Object.assign(settings, a.ollama),
     "ollama.reset": () => Object.assign(settings, { contextLength: 0 }),
     "folder.pick": () => ({ path: "/Users/alex/Documents" }),
+    "app.licenses": () => null,
     "onboarding.finish": () => (state.onboarding = false),
     "model.list": () => ({ models }),
     "model.here": () =>

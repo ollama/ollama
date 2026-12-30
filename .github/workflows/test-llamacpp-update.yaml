@@ -585,16 +585,6 @@ jobs:
           do
             [ -f "$payload" ] || { echo "missing $payload"; exit 1; }
           done
-      - name: Collect Go licenses
-        shell: bash
-        run: |
-          set -euo pipefail
-          for arch in amd64 arm64; do
-            cmake -S . -B build/go-license -DOLLAMA_LLAMA_BACKENDS= -DOLLAMA_MLX_BACKENDS= \
-              "-DOLLAMA_PAYLOAD_INSTALL_PREFIX=dist/windows-${arch}" \
-              "-DOLLAMA_GO_LICENSE_TARGETS=windows/${arch}"
-            cmake --build build/go-license --target ollama-go-license
-          done
       - name: Build unsigned Windows installer and zips
         run: ./scripts/build_windows.ps1 deps installer zip
       - name: Log contents after build

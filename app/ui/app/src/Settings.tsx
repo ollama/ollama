@@ -229,7 +229,6 @@ export function Settings() {
               [
                 ["Documentation", "https://docs.ollama.com"],
                 ["Send feedback", "https://github.com/ollama/ollama/issues"],
-                ["About Ollama", "https://ollama.com"],
               ] as const
             ).map(([label, href]) => (
               <a
@@ -242,6 +241,17 @@ export function Settings() {
                 {label}
               </a>
             ))}
+            <button
+              type="button"
+              className="hover:text-ink"
+              onClick={() =>
+                call("app.licenses").catch(() =>
+                  toast("Could not open the license file."),
+                )
+              }
+            >
+              Open source licenses
+            </button>
           </nav>
           <Pill onClick={reset} disabled={resetting || !o}>
             {resetting ? "Resetting…" : "Reset to defaults"}

@@ -31,6 +31,8 @@ import (
 
 var appStore *store.Store
 
+const thirdPartyNotices = "THIRD_PARTY_NOTICES.txt"
+
 // A session ending and a normal Quit can overlap. Both must wait for the
 // same final save before the process goes away.
 var closeChats = sync.OnceFunc(func() { page.Close() })
@@ -247,9 +249,10 @@ func main() {
 			go installUpdate()
 			return nil
 		},
-		Notify: notify,
-		Reveal: reveal,
-		Awake:  keepAwake,
+		Notify:       notify,
+		Reveal:       reveal,
+		OpenLicenses: openLicenses,
+		Awake:        keepAwake,
 	})
 	if err != nil {
 		slog.Error("failed to start the chats", "error", err)

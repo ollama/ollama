@@ -454,6 +454,11 @@ func LaunchNewApp() {
 	C.launchApp(appName)
 }
 
+func openLicenses() error {
+	path := filepath.Join(filepath.Dir(ollamaPath), thirdPartyNotices)
+	return exec.Command("/usr/bin/open", path).Run()
+}
+
 // revealCommand shows a folder, or a file in its folder.
 func revealCommand(path string, folder bool) *exec.Cmd {
 	if folder {

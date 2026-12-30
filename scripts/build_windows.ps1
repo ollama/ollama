@@ -964,6 +964,8 @@ function prepareApp {
     Write-Output "Running go generate"
     & go generate ./...
     if ($LASTEXITCODE -ne 0) { exit($LASTEXITCODE)}
+    # The installer runs in a separate job with only the dist artifacts.
+    Copy-Item .\app\ui\app\.vite\APP_LICENSE .\dist\APP_LICENSE -ErrorAction Stop
     $script:APP_PREPARED = $true
 }
 
@@ -1027,6 +1029,14 @@ function installer {
         Write-Output "ERROR: missing Inno Setup installation directory - install from https://jrsoftware.org/isdl.php"
         exit 1
     }
+    foreach ($arch in "amd64", "arm64") {
+        if (Test-Path "dist/windows-${arch}/ollama.exe") {
+            & cmake "-DOUTPUT_DIR=dist/windows-${arch}/lib/ollama" -DAPP_LICENSE=dist/APP_LICENSE `
+                "-DTARGETS=windows/${arch}" -P cmake/generate_app_license.cmake
+            if ($LASTEXITCODE -ne 0) { exit($LASTEXITCODE) }
+        }
+    }
+
     Write-Output "Building Ollama Installer"
     cd "${script:SRC_DIR}\app"
     $env:PKG_VERSION=$script:PKG_VERSION
