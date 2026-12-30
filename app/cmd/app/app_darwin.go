@@ -414,7 +414,7 @@ func UpdateAvailable(ver string) error {
 	if updater.BundlePath != "" {
 		C.updateAvailable()
 		if page != nil {
-			page.UpdateReady()
+			page.UpdateReady(ver)
 		}
 	}
 	return nil

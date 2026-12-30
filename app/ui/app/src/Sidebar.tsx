@@ -14,12 +14,14 @@ import { Layer, Panel, Row as Item, Rule } from "./Menu";
 import { ease, useStretch } from "./motion";
 import { openFind } from "./Find";
 import {
+  dismissUpdate,
   firstMatch,
   focusComposer,
   get,
   lastAccount,
   listed,
   openChat,
+  restartToUpdate,
   saidIn,
   search as setSearch,
   show,
@@ -28,6 +30,7 @@ import {
   sizeSidebar,
   toggleSidebar,
   unread,
+  updatePrompt,
   useStore,
 } from "./store";
 import type { Summary } from "./types";
@@ -48,6 +51,7 @@ const few = 40;
 // pick, and it's quicker, so their words don't mix.
 export function Sidebar() {
   const open = useStore((s) => s.sidebar);
+  const update = useStore(updatePrompt);
   const chats = useStore((s) => s.chats);
   const search = useStore((s) => s.search);
   const page = useStore((s) => s.page);
@@ -201,11 +205,65 @@ export function Sidebar() {
           )}
         </div>
       </div>
-      <div className="p-2.5 pt-1">
+      {update === "banner" && <UpdateBanner />}
+      <div className="flex items-center gap-2 p-2.5 pt-1">
         <Account active={page !== "chat"} />
+        {update && <UpdateButton />}
       </div>
       <Edge />
     </aside>
+  );
+}
+
+function UpdateButton() {
+  const restarting = useStore((s) => s.restarting);
+  const label = restarting ? "Restarting…" : "Restart to update";
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={label}
+      disabled={restarting}
+      onClick={restartToUpdate}
+      className="mr-2 grid size-7 shrink-0 animate-fade place-items-center rounded-full bg-black text-white hover:enabled:opacity-90 dark:ring-1 dark:ring-white/20"
+    >
+      {restarting ? (
+        <span className="size-3.5 animate-spin rounded-full border-2 border-white/40 border-t-white" />
+      ) : (
+        <Icon name="square.and.arrow.down" size={14} weight="medium" />
+      )}
+    </button>
+  );
+}
+
+function UpdateBanner() {
+  const restarting = useStore((s) => s.restarting);
+  return (
+    <div className="relative mx-2 mt-2 mb-1.5 shrink-0 animate-rise float rounded-[18px] p-3.5">
+      <button
+        type="button"
+        title="Dismiss update"
+        aria-label="Dismiss update"
+        onClick={dismissUpdate}
+        className="absolute top-3 right-2.5 grid size-6 place-items-center rounded-full text-muted hover:bg-glass-hover hover:text-ink"
+      >
+        <Icon name="xmark" size={10} weight="semibold" />
+      </button>
+      <p className="pr-5 text-[14px] leading-5 font-medium">
+        Ollama is out of date
+      </p>
+      <p className="mt-0.5 text-[13px] leading-[18px] text-muted">
+        A new version is ready to install
+      </p>
+      <button
+        type="button"
+        disabled={restarting}
+        onClick={restartToUpdate}
+        className="mt-3 h-7 w-full rounded-full bg-black text-[13px] font-medium text-white hover:enabled:opacity-90 dark:ring-1 dark:ring-white/20"
+      >
+        {restarting ? "Restarting…" : "Restart to update"}
+      </button>
+    </div>
   );
 }
 
@@ -236,7 +294,7 @@ function Account({ active }: { active: boolean }) {
         aria-label="Account"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
-        className={`flex h-9 w-full min-w-0 items-center gap-2 rounded-[10px] px-2.5 text-left text-[13.5px] ${active || open ? "bg-glass-active" : "hover:bg-glass-hover"}`}
+        className={`flex h-9 min-w-0 flex-1 items-center gap-2 rounded-[10px] px-2.5 text-left text-[13.5px] ${active || open ? "bg-glass-active" : "hover:bg-glass-hover"}`}
       >
         {signedIn ? (
           <Avatar src={account?.avatar} name={name} size={24} />

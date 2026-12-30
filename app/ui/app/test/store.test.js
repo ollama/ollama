@@ -58,6 +58,59 @@ beforeEach(async () => {
   await page.openChat("a");
 });
 
+test("the sidebar shows the update banner three minor versions behind", () => {
+  const prompt = (current, version) =>
+    page.updatePrompt({ app: { update: { current, version } } });
+  assert.equal(page.updatePrompt({ app: {} }), null);
+  assert.equal(prompt("0.0.0", "0.40.8"), "button");
+  assert.equal(prompt("0.40.8", ""), "button");
+  assert.equal(prompt("0.40.8", "unknown"), "button");
+  assert.equal(prompt("0.40.8", "0.40.99"), "button");
+  assert.equal(prompt("0.40.26", "0.41.2"), "button");
+  assert.equal(prompt("0.40.26", "0.42.99"), "button");
+  assert.equal(prompt("0.40.26", "v0.43.0"), "banner");
+  assert.equal(prompt("0.40.26-rc1", "0.44.1"), "banner");
+  assert.equal(prompt("0.40.26", "0.39.99"), "button");
+  assert.equal(prompt("0.40.26", "1.0.0"), "button");
+});
+
+test("dismissing an update keeps its button until a new release is ready", async (t) => {
+  const update = { current: "0.40.1", version: "0.43.0" };
+  go["app.state"] = () => ({ prefs: {}, update });
+  t.after(() => delete go["app.state"]);
+  const prompt = () => page.updatePrompt(page.get());
+  await page.refreshState();
+  assert.equal(prompt(), "banner");
+  page.dismissUpdate();
+  assert.equal(prompt(), "button");
+  ollama.event({ type: "app.update", update });
+  await page.refreshState();
+  assert.equal(prompt(), "button");
+  ollama.event({
+    type: "app.update",
+    update: { ...update, version: "0.44.0" },
+  });
+  assert.equal(prompt(), "banner");
+});
+
+test("switching between update controls cannot restart the app twice", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const update = { current: "0.40.1", version: "0.46.0" };
+  go["app.state"] = () => ({ prefs: {}, update });
+  t.after(() => delete go["app.state"]);
+  await page.refreshState();
+  asked.length = 0;
+  page.restartToUpdate();
+  page.dismissUpdate();
+  page.restartToUpdate();
+  assert.equal(page.get().restarting, true);
+  t.mock.timers.tick(50);
+  await new Promise(setImmediate);
+  assert.deepEqual(asked, ["app.update"]);
+  t.mock.timers.tick(60_000);
+  assert.equal(page.get().restarting, false);
+});
+
 test("a late settings refresh cannot undo an opt-out on the next edit", async (t) => {
   t.after(() => {
     delete go["ollama.get"];
