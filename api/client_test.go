@@ -24,7 +24,9 @@ func TestClientFromEnvironment(t *testing.T) {
 	testCases := map[string]*testCase{
 		"empty":                      {value: "", expect: "http://127.0.0.1:11434"},
 		"only address":               {value: "1.2.3.4", expect: "http://1.2.3.4:11434"},
-		"only port":                  {value: ":1234", expect: "http://:1234"},
+		"only port":                  {value: ":1234", expect: "http://127.0.0.1:1234"},
+		"ipv4 unspecified":           {value: "0.0.0.0:1234", expect: "http://127.0.0.1:1234"},
+		"ipv6 unspecified":           {value: "[::]:1234", expect: "http://[::1]:1234"},
 		"address and port":           {value: "1.2.3.4:1234", expect: "http://1.2.3.4:1234"},
 		"scheme http and address":    {value: "http://1.2.3.4", expect: "http://1.2.3.4:80"},
 		"scheme https and address":   {value: "https://1.2.3.4", expect: "https://1.2.3.4:443"},
