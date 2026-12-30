@@ -1,0 +1,209 @@
+//go:build cgo && (darwin || (linux && cuda))
+
+// Command inkling runs the fixed Inkling 2 Mini text decoder on Metal or CUDA.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/model/parsers"
+	"github.com/ollama/ollama/model/renderers"
+)
+
+func (r *runner) chat(ctx context.Context, q api.ChatRequest, emit func(api.ChatResponse) error) error {
+	started := time.Now()
+	if q.Model != r.name || len(q.Messages) == 0 {
+		return fmt.Errorf("expected messages for %q", r.name)
+	}
+	for k := range q.Options {
+		switch k {
+		case "num_predict", "num_ctx", "temperature", "seed":
+		default:
+			return fmt.Errorf("unsupported option %q", k)
+		}
+	}
+	opts := api.Options{}
+	if err := opts.FromMap(q.Options); err != nil {
+		return err
+	}
+	if opts.Temperature != 0 || q.Logprobs || len(q.Format) > 0 {
+		return errors.New("only greedy text generation is supported")
+	}
+	for _, m := range q.Messages {
+		if len(m.Images) > 0 {
+			return errors.New("expected text messages")
+		}
+	}
+	p := parsers.ParserForName("inkling2")
+	p.Init(q.Tools, nil, q.Think)
+	text, _, err := renderers.RenderInkling2WithImages(q.Messages, q.Tools, q.Think)
+	if err != nil {
+		return err
+	}
+	// Explicit no-thinking requests can start directly in the answer frame.
+	// Tool calls need to choose their own frame.
+	if q.Think != nil && q.Think.Value == false && len(q.Tools) == 0 {
+		const answer = "<|message_model|><|content_text|>"
+		text += answer
+		if _, _, _, err = p.Add(answer, false); err != nil {
+			return err
+		}
+	}
+	ids := r.tok.Encode(text, false)
+	limit := opts.NumCtx
+	if limit == 0 {
+		limit = r.capacity
+	}
+	if limit > r.capacity || limit <= len(ids) {
+		return fmt.Errorf("%d prompt tokens, requested context %d, capacity %d per slot", len(ids), limit, r.capacity)
+	}
+	n := opts.NumPredict
+	if n <= 0 {
+		n = limit - len(ids)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req := &request{ctx: ctx, ids: ids, maxNew: min(n, limit-len(ids)), out: make(chan result, 32)}
+	select {
+	case r.queue <- req:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	response := api.ChatResponse{Model: r.name}
+	response.Message.Role = "assistant"
+	var buf string
+	for {
+		var next result
+		select {
+		case value, ok := <-req.out:
+			if !ok {
+				return errors.New("response reader fell behind")
+			}
+			next = value
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if next.err != nil {
+			return next.err
+		}
+		if next.reason != "stop" {
+			buf += r.tok.Decode([]int32{next.id})
+		}
+		done := next.reason != ""
+		if !done && !utf8.ValidString(buf) && len(buf) < 4 {
+			continue
+		}
+		content, thinking, calls, err := p.Add(buf, done)
+		if err != nil {
+			return err
+		}
+		buf = ""
+		response.Message.Content += content
+		response.Message.Thinking += thinking
+		response.Message.ToolCalls = append(response.Message.ToolCalls, calls...)
+		response.CreatedAt = time.Now().UTC()
+		if done {
+			response.Done = true
+			response.DoneReason = next.reason
+			response.Metrics = api.Metrics{
+				PromptEvalCount:       len(ids),
+				PromptEvalCachedCount: &req.reused,
+				PromptEvalDuration:    req.first.Sub(started),
+				EvalCount:             req.generated,
+				EvalDuration:          time.Since(req.first),
+				TotalDuration:         time.Since(started),
+			}
+			return emit(response)
+		}
+		if (q.Stream == nil || *q.Stream) && (content != "" || thinking != "" || len(calls) > 0) {
+			if err := emit(response); err != nil {
+				return err
+			}
+			response.Message = api.Message{Role: "assistant"}
+		}
+	}
+}
+
+func (r *runner) serve(w http.ResponseWriter, req *http.Request) {
+	var q api.ChatRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 32<<20)).Decode(&q); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	stream := q.Stream == nil || *q.Stream
+	w.Header().Set("Content-Type", "application/json")
+	if stream {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+	}
+	enc := json.NewEncoder(w)
+	sent := false
+	err := r.chat(req.Context(), q, func(v api.ChatResponse) error {
+		sent = true
+		if err := enc.Encode(v); err != nil {
+			return err
+		}
+		if stream {
+			return http.NewResponseController(w).Flush()
+		}
+		return nil
+	})
+	if err != nil {
+		if !sent {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+		enc.Encode(map[string]string{"error": err.Error()})
+	}
+}
+
+func main() {
+	name := flag.String("model", "inkling-2-mini:26b-a5b-nvfp4", "Ollama model name or GGUF file")
+	n := flag.Int("n", 128, "maximum generated tokens")
+	ctx := flag.Int("ctx", 8192, "tokens per slot (0 to fit device memory)")
+	parallel := flag.Int("parallel", 1, "concurrent requests")
+	listen := flag.String("listen", "", "serve POST /api/chat on this address")
+	flag.Parse()
+	if *listen == "" && (flag.NArg() == 0 || *n < 1) {
+		log.Fatal("provide a prompt and positive -n, or use -listen")
+	}
+	if *ctx < 0 || *ctx > 1048576 || *parallel < 1 || *parallel > batch {
+		log.Fatal("invalid context or parallelism")
+	}
+	r := newRunner(*name)
+	defer r.close()
+	if err := r.load(*name, *ctx, *parallel); err != nil {
+		log.Fatal(err)
+	}
+	go schedule(r.queue, *parallel, r.step, r.tok.IsEOS)
+	if *listen != "" {
+		http.HandleFunc("POST /api/chat", r.serve)
+		log.Printf("serving %s on %s with %d slots of %d tokens", *name, *listen, *parallel, r.capacity)
+		log.Fatal(http.ListenAndServe(*listen, nil))
+	}
+	q := api.ChatRequest{
+		Model:    *name,
+		Messages: []api.Message{{Role: "user", Content: strings.Join(flag.Args(), " ")}},
+		Options:  map[string]any{"num_predict": int64(*n)},
+		Think:    &api.ThinkValue{Value: false},
+	}
+	if err := r.chat(context.Background(), q, func(v api.ChatResponse) error {
+		fmt.Print(v.Message.Content)
+		if v.Done {
+			fmt.Println()
+			fmt.Fprintf(os.Stderr, "%d prompt tokens in %s, %d generated in %s\n", v.PromptEvalCount, v.PromptEvalDuration, v.EvalCount, v.EvalDuration)
+		}
+		return nil
+	}); err != nil {
+		log.Fatal(err)
+	}
+}
