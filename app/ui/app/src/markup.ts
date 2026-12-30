@@ -36,12 +36,19 @@ export function markup(text: string, live: boolean): string {
   let out = "";
   let from = 0;
   let afterCode = 0;
+  // A single trailing newline doesn't end a paragraph.
+  let inlineStart = text.lastIndexOf("\n", text.length - 2) + 1;
   // Skip the extra parse for plain text.
   if (/[`<\]\t@]|~~~| {4}|https?:\/\/|www\./i.test(text)) {
     const chunks = preprocess()(text, undefined, true);
     const events = postprocess(parse({ extensions }).document().write(chunks));
     for (const [kind, token] of events) {
-      if (kind !== "enter" || !literal.has(token.type)) continue;
+      if (kind !== "enter") continue;
+      // An inline code span can cross lines within a paragraph.
+      if (token.type === "paragraph" && token.end.offset >= inlineStart) {
+        inlineStart = token.start.offset;
+      }
+      if (!literal.has(token.type)) continue;
       const start = token.start.offset;
       if (start < from) continue;
       out += prose(text.slice(from, start), false);
@@ -54,11 +61,11 @@ export function markup(text: string, live: boolean): string {
     }
   }
   // The parser only recognizes a code span once both ends have arrived.
-  // On the last line of a stream, supply any missing closing backticks.
-  const line = Math.max(from, text.lastIndexOf("\n") + 1);
-  const open = live && /(?<![\\`])`+/.exec(text.slice(line));
+  // While streaming, supply any missing closing backticks.
+  const tail = Math.max(from, inlineStart);
+  const open = live && /(?<![\\`])`+/.exec(text.slice(tail));
   if (open) {
-    const start = line + open.index;
+    const start = tail + open.index;
     out += prose(text.slice(from, start), false);
     const code = text.slice(start + open[0].length).replace(/`+$/, "");
     if (code) out += keep(open[0] + code + open[0]);

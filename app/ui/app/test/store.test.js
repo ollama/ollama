@@ -674,13 +674,18 @@ test("inline code can contain formulas, backticks and line breaks", () => {
 
 test("a streaming code span keeps its contents until the closing ticks arrive", () => {
   for (const ticks of ["`", "``"]) {
-    for (const value of ["$x$", "[label](", "x ** 2"]) {
-      const text = "Use " + ticks + value + ticks;
-      for (let i = 1; i <= ticks.length; i++) {
-        assert.equal(markup(text.slice(0, -i), true), text);
+    for (const value of ["$x$", "[label](", "x ** 2", "echo\n$x$"]) {
+      const start = "Use " + ticks;
+      for (let i = 1; i <= value.length; i++) {
+        const prefix = start + value.slice(0, i);
+        assert.equal(markup(prefix, true), prefix + ticks);
       }
+      const text = start + value + ticks;
+      assert.equal(markup(text.slice(0, -1), true), text);
     }
   }
+  const next = "Use `echo\n\nThen $y$.";
+  assert.equal(markup(next, true), "Use `echo\n\nThen $$y$$.");
 });
 
 test("an interval keeps its opening bracket", () => {
