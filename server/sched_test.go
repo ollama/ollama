@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1664,6 +1665,39 @@ func TestSchedLlamaServerPredictionUsesTotalParallelContext(t *testing.T) {
 	needEvict := s.load(scenario.req, systemInfo, gpus, true)
 	require.True(t, needEvict, "expected eviction when total parallel context exceeds available memory")
 	require.False(t, called, "preflight prediction should reject before spawning llama-server")
+}
+
+// TestPredictLlamaServerVRAMCountsDraftModelFile checks that a draft model
+// stored in a file of its own is added to the prediction when drafting is
+// on. llama-server loads it beside the target: a load logged by
+// llama-server b13494 on Metal held a 6-layer draft's 1784.23 MiB of
+// weights next to a 53-layer target's 14225.66 MiB.
+func TestPredictLlamaServerVRAMCountsDraftModelFile(t *testing.T) {
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "")
+
+	scenario := newScenarioRequestWithContext(t, t.Context(), "draft-file-model", 1*format.GigaByte, nil, nil, 4096)
+	req := scenario.req
+
+	f, err := llm.LoadModel(req.model.ModelPath, 1024)
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	draft := filepath.Join(dir, "draft-00001-of-00002.gguf")
+	shard := filepath.Join(dir, "draft-00002-of-00002.gguf")
+	require.NoError(t, os.WriteFile(draft, make([]byte, 3<<20), 0o644))
+	require.NoError(t, os.WriteFile(shard, make([]byte, 2<<20), 0o644))
+
+	req.opts.DraftNumPredict = 4
+	target := req.predictLlamaServerVRAM(f, 4096, 1)
+	require.Equal(t, llm.PredictServerVRAM(req.model.ModelPath, f, 4096, 1, req.opts), target)
+
+	req.model.DraftPath = draft
+	req.model.DraftShardPaths = []string{shard}
+	require.Equal(t, target+5<<20, req.predictLlamaServerVRAM(f, 4096, 1))
+
+	// With drafting off llama-server is started without the draft model.
+	req.opts.DraftNumPredict = 0
+	require.Equal(t, target, req.predictLlamaServerVRAM(f, 4096, 1))
 }
 
 func TestAvailableMemoryForLoadUsesWorstSharedMemoryMeasurement(t *testing.T) {
