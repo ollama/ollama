@@ -432,6 +432,12 @@ function(ollama_llama_cuda_preset backend output)
         set(_preset "llama_${backend}_user_arch")
     elseif(WIN32)
         set(_preset "llama_${backend}_windows")
+    elseif(backend STREQUAL "cuda_v13")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+            set(_preset "llama_cuda_v13_linux_arm64")
+        else()
+            set(_preset "llama_cuda_v13_linux_amd64")
+        endif()
     else()
         set(_preset "llama_${backend}_linux")
     endif()
@@ -786,7 +792,7 @@ if(OLLAMA_HAVE_LLAMA_SERVER)
 
     ollama_add_llama_server_build(local
         RUNNER_DIR ""
-        TARGETS llama-server llama-quantize
+        TARGETS llama-server
         CMAKE_ARGS ${_cpu_args})
 
     set(_ollama_local_deps ollama-go ollama-llama-server-local)

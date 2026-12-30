@@ -59,6 +59,16 @@ For build prerequisites, platform notes, and backend selection, see the
   `create/`, `llm/`, or `llama/compat/`. A model load alone is not enough;
   affected paths should run a real request and assert the expected result.
 
+### NVIDIA GPU lists
+
+`llama/server/CMakePresets.json` lists the NVIDIA GPUs we build for, by number.
+For example, `89` is the RTX 40 series. Write each one with `-real`:
+
+- `89-real` is ready to run. Use this one.
+- `89` ships a second copy that never gets used.
+- `89-virtual` is compiled on the user's machine, so their first model load is
+  slow. Use it only when `-real` doesn't build.
+
 ### Compatibility patches
 
 Patches under `llama/compat/` are applied during configure. If a patch

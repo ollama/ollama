@@ -3311,7 +3311,7 @@ func TestResponsesStreamConverter_FinishMessageItem(t *testing.T) {
 	}
 
 	// buildFinalOutput should include the completed message item
-	output := converter.buildFinalOutput()
+	output := converter.buildFinalOutput("completed")
 	if len(output) != 1 {
 		t.Fatalf("output count = %d, want 1", len(output))
 	}
@@ -3586,6 +3586,43 @@ func TestResponsesStreamConverter_PinsCreatedAt(t *testing.T) {
 	}
 	if checked != 3 {
 		t.Fatalf("checked %d response events, want 3", checked)
+	}
+}
+
+func TestResponsesOutputLimit(t *testing.T) {
+	weather := api.ToolCall{ID: "call_1", Function: api.ToolCallFunction{Name: "get_weather"}}
+	for _, tt := range []struct {
+		name              string
+		tools             []api.ToolCall
+		wantMessageStatus string
+	}{
+		{"partial text", nil, "incomplete"},
+		{"text before tool", []api.ToolCall{weather}, "completed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chat := api.ChatResponse{Message: api.Message{Content: "Let me check.", ToolCalls: tt.tools}, Done: true, DoneReason: "length"}
+			resp := ToResponse("m", "resp_1", "msg_1", chat, ResponsesRequest{})
+			if resp.Status != "incomplete" || resp.CompletedAt != nil || resp.IncompleteDetails == nil || resp.IncompleteDetails.Reason != "max_output_tokens" {
+				t.Fatalf("unexpected completion details: %#v", resp)
+			}
+			if len(resp.Output) != 1+len(tt.tools) || resp.Output[0].Status != tt.wantMessageStatus || resp.Output[0].Content[0].Text != chat.Message.Content {
+				t.Fatalf("unexpected output: %#v", resp.Output)
+			}
+
+			events := NewResponsesStreamConverter("resp_1", "msg_1", "m", ResponsesRequest{}).Process(chat)
+			last := events[len(events)-1]
+			if last.Event != "response.incomplete" {
+				t.Fatalf("last event = %s", last.Event)
+			}
+			streamed := last.Data.(map[string]any)["response"].(map[string]any)
+			if streamed["status"] != resp.Status || streamed["completed_at"] != nil || !reflect.DeepEqual(streamed["incomplete_details"], resp.IncompleteDetails) {
+				t.Fatalf("unexpected streamed response: %#v", streamed)
+			}
+			output := streamed["output"].([]any)
+			if len(output) != len(resp.Output) || output[0].(map[string]any)["status"] != tt.wantMessageStatus {
+				t.Fatalf("unexpected streamed output: %#v", output)
+			}
+		})
 	}
 }
 

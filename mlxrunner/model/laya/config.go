@@ -8,7 +8,7 @@ import (
 	"os"
 
 	"github.com/ollama/ollama/mlxrunner/model"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 type encoderConfig struct {

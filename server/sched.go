@@ -21,6 +21,7 @@ import (
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/manifest"
@@ -813,6 +814,7 @@ iGPUScan:
 			return
 		}
 		slog.Debug("finished setting up", "runner", runner)
+		runner.unloaded = metrics.FromContext(req.ctx).ModelLoaded(lastMemorySize(llama))
 		if runner.pid < 0 {
 			runner.pid = llama.Pid()
 		}
@@ -1410,6 +1412,7 @@ type runnerRef struct {
 	refCount uint // prevent unloading if > 0
 
 	llama        llm.LlamaServer
+	unloaded     func()
 	pid          int
 	loading      bool          // True only during initial load, then false forever
 	gpus         []ml.DeviceID // Recorded at time of provisioning
@@ -1443,6 +1446,9 @@ func (runner *runnerRef) unload() {
 	}
 	if runner.llama != nil {
 		runner.llama.Close()
+	}
+	if runner.unloaded != nil {
+		runner.unloaded()
 	}
 	runner.model.Store(nil)
 	runner.Options = nil

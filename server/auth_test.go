@@ -1,13 +1,13 @@
 package server
 
 import (
-	"context"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestGetAuthorizationTokenRejectsCrossDomain(t *testing.T) {
+	// With no signing key the matching-host cases stop before making a request.
+	setTestHome(t, t.TempDir())
 	tests := []struct {
 		realm        string
 		originalHost string
@@ -22,11 +22,8 @@ func TestGetAuthorizationTokenRejectsCrossDomain(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.originalHost, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-			defer cancel()
-
 			challenge := registryChallenge{Realm: tt.realm, Service: "test", Scope: "repo:x:pull"}
-			_, err := getAuthorizationToken(ctx, challenge, tt.originalHost)
+			_, err := getAuthorizationToken(t.Context(), challenge, tt.originalHost)
 
 			isMismatch := err != nil && strings.Contains(err.Error(), "does not match")
 			if tt.wantMismatch && !isMismatch {
