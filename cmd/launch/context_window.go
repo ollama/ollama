@@ -2,11 +2,10 @@ package launch
 
 import (
 	"context"
-	"errors"
-	"net/http"
 	"strings"
 	"time"
 
+	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/manifest"
@@ -37,17 +36,9 @@ func loadedContextWindow(ctx context.Context, client *api.Client, model contextM
 }
 
 // loadModelContextLength schedules the model with its default options and reads
-// the context from the loaded runner. An empty request only loads the model.
+// the context from the loaded runner.
 func loadModelContextLength(ctx context.Context, client *api.Client, model contextModelRef) (int, error) {
-	// A request with tools gets at least the context that agents need.
-	tools := api.Tools{{Type: "function", Function: api.ToolFunction{Name: "load"}}}
-	err := client.Chat(ctx, &api.ChatRequest{Model: model.name, Tools: tools}, func(api.ChatResponse) error { return nil })
-	var status api.StatusError
-	if errors.As(err, &status) && status.StatusCode == http.StatusBadRequest {
-		// The model doesn't support tools.
-		err = client.Generate(ctx, &api.GenerateRequest{Model: model.name}, func(api.GenerateResponse) error { return nil })
-	}
-	if err != nil {
+	if err := agent.LoadModel(ctx, client, model.name, nil, true); err != nil {
 		return 0, err
 	}
 

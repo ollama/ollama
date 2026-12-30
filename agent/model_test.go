@@ -1,8 +1,47 @@
 package agent
 
 import (
+	"context"
+	"net/http"
+	"slices"
 	"testing"
+
+	"github.com/ollama/ollama/api"
 )
+
+// loadClient notes how many tools each request has, and answers those with some with status.
+type loadClient struct {
+	status int
+	tools  []int
+}
+
+func (c *loadClient) Chat(_ context.Context, req *api.ChatRequest, _ api.ChatResponseFunc) error {
+	c.tools = append(c.tools, len(req.Tools))
+	if len(req.Tools) > 0 && c.status != http.StatusOK {
+		return api.StatusError{StatusCode: c.status}
+	}
+	return nil
+}
+
+func TestLoadModel(t *testing.T) {
+	for _, tc := range []struct {
+		tools  bool
+		status int
+		want   []int
+		failed bool
+	}{
+		{false, http.StatusOK, []int{0}, false},
+		{true, http.StatusOK, []int{1}, false},
+		{true, http.StatusBadRequest, []int{1, 0}, false}, // the model doesn't support tools
+		{true, http.StatusNotFound, []int{1}, true},
+	} {
+		c := &loadClient{status: tc.status}
+		err := LoadModel(t.Context(), c, "model", nil, tc.tools)
+		if !slices.Equal(c.tools, tc.want) || (err != nil) != tc.failed {
+			t.Errorf("%+v: tools per request = %v, error = %v", tc, c.tools, err)
+		}
+	}
+}
 
 func TestReviewerOverride(t *testing.T) {
 	for _, tc := range []struct{ input, want string }{

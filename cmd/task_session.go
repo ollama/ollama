@@ -479,10 +479,10 @@ func (t *taskSession) loadModel() chatui.SessionRefresh {
 	if refresh == nil {
 		return nil
 	}
-	session, client := t.sessionCtx, t.client
-	load := &api.GenerateRequest{Model: t.opts.Model, Options: maps.Clone(t.opts.Options)}
+	session, client, tools := t.sessionCtx, t.client, t.enabled()
+	model, options := t.opts.Model, maps.Clone(t.opts.Options)
 	return func(ctx context.Context) func() chatui.SessionState {
-		_ = client.Generate(session, load, func(api.GenerateResponse) error { return nil }) // The first message shows what's wrong.
+		_ = agent.LoadModel(session, client, model, options, tools) // The first message shows what's wrong.
 		return refresh(ctx)
 	}
 }

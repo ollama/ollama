@@ -79,25 +79,6 @@ func TestLoadedContextLength(t *testing.T) {
 	}
 }
 
-func TestLoadedContextLengthWithoutTools(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/chat":
-			w.WriteHeader(http.StatusBadRequest)
-			fmt.Fprintln(w, `{"error":"local does not support tools"}`)
-		case "/api/generate":
-			fmt.Fprintln(w, `{"done":true,"done_reason":"load"}`)
-		case "/api/ps":
-			fmt.Fprint(w, `{"models":[{"name":"local:latest","context_length":8192}]}`)
-		}
-	}))
-	defer srv.Close()
-	t.Setenv("OLLAMA_HOST", srv.URL)
-	if length, err := loadedContextLength("local"); length != 8192 || err != nil {
-		t.Fatalf("got %d, %v", length, err)
-	}
-}
-
 func TestLoadedContextLengthBoundsMetadataWait(t *testing.T) {
 	t.Setenv("OLLAMA_HOST", "http://ollama.test")
 	synctest.Test(t, func(t *testing.T) {
