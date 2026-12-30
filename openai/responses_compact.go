@@ -981,6 +981,29 @@ func (p *ResponsesCompactionPlan) Complete(body []byte) (ResponsesCompactionResu
 			selected[ref] = struct{}{}
 		}
 	}
+	// The mirror case is a selected call whose result was not: keeping the call
+	// alone drops the result and leaves the next request a tool call it cannot
+	// answer, so retain the other half of the pair as well.
+	summaryResults := make(map[string]string, len(summaryCalls))
+	for _, item := range p.items {
+		if item.Type != "function_call_output" {
+			continue
+		}
+		if _, ok := summaryCalls[item.Message.ToolCallID]; ok {
+			summaryResults[item.Message.ToolCallID] = item.Ref
+		}
+	}
+	for _, item := range p.items {
+		if item.Type != "function_call" || len(item.Message.ToolCalls) != 1 {
+			continue
+		}
+		if _, ok := selected[item.Ref]; !ok {
+			continue
+		}
+		if ref, ok := summaryResults[item.Message.ToolCalls[0].ID]; ok {
+			selected[ref] = struct{}{}
+		}
+	}
 
 	retained := make([]api.Message, 0, len(selected))
 	var standaloneNames map[int]compactionFunctionName

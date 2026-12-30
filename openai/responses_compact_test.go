@@ -181,6 +181,72 @@ func TestCompactionKeepsPriorSummaryCallWithRetainedResult(t *testing.T) {
 	}
 }
 
+// The mirror case: retaining only the prior summary call must also carry the
+// result it answers. A retained call without its result is the same invalid
+// tool state as an orphaned output, and the next request rejects it.
+func TestCompactionKeepsPriorSummaryResultWithRetainedCall(t *testing.T) {
+	prior, err := json.Marshal(OllamaCompactionPayload{
+		Type: OllamaCompactionPayloadType, Version: OllamaCompactionPayloadVersion, Summary: "prior summary",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]any{
+		"model": "test", "input": []any{
+			ResponsesCompactionItem{Type: "compaction", EncryptedContent: string(prior)},
+			map[string]any{"type": "message", "role": "user", "content": "user request"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PrepareStandaloneCompaction(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// item_000001 is the replayed summary call; item_000002 is its result.
+	result, err := plan.Complete(compactionResponseBody(t, map[string]any{
+		"summary": "next summary", "retain_item_ids": []string{"item_000001"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := decodeResultPayload(t, result)
+
+	calls, outputs := 0, 0
+	for _, message := range payload.Retained {
+		calls += len(message.ToolCalls)
+		if message.Role == "tool" && message.ToolCallID != "" {
+			outputs++
+			if message.Content != "prior summary" {
+				t.Errorf("retained result = %q, want the replayed prior summary", message.Content)
+			}
+		}
+	}
+	if calls != 1 || outputs != 1 {
+		t.Fatalf("retained calls=%d, outputs=%d, want the summary call kept with its result", calls, outputs)
+	}
+
+	// The payload must be valid input for the next compaction.
+	replay, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := json.Marshal(map[string]any{
+		"model": "test", "input": []any{
+			ResponsesCompactionItem{Type: "compaction", EncryptedContent: string(replay)},
+			map[string]any{"type": "message", "role": "user", "content": "follow-up"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareStandaloneCompaction(next); err != nil {
+		t.Fatalf("compaction output rejected by the next compaction: %v", err)
+	}
+}
+
 // Older payloads can already carry a summary output whose call was dropped.
 // Replaying one must not fail: the next compaction reports the orphan as
 // invalid tool state, which is the 400 in the report, so expansion rebuilds
