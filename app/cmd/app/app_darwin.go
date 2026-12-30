@@ -110,7 +110,7 @@ func prepareLaunch(opts launchOptions) bool {
 	if opts.atLogin {
 		// RunAtLoad can fire as soon as the person enables startup.
 		// Never take over from the app that registered the agent.
-		running, err := findOtherInstances()
+		running, err := darwinAppProcesses.discover()
 		if err != nil {
 			slog.Warn("unable to check for a running app at login", "error", err)
 		}
@@ -141,18 +141,16 @@ func prepareLaunch(opts launchOptions) bool {
 	if err != nil {
 		slog.Warn("could not check for an app move", "error", err)
 	}
-	var staged *C.char
+	var staged string
 	if lock != nil {
 		defer lock.Close()
-		// Keep the installed app available to the Dock while we copy.
-		staged = C.stageAppForMove()
+		staged = stageAppForMove()
 	}
-	if staged == nil {
+	if staged == "" {
 		// Keep normal startup permissive on a timeout.
 		return !errors.Is(killOtherInstances(false), errNewerAppInstance)
 	}
-	defer C.free(unsafe.Pointer(staged))
-	if err := installStagedApp(C.GoString(staged), updater.SystemWidePath); err != nil {
+	if err := installStagedApp(staged, updater.SystemWidePath); err != nil {
 		slog.Warn("could not install app", "error", err)
 		return true
 	}
@@ -164,6 +162,58 @@ func prepareLaunch(opts launchOptions) bool {
 	path := C.CString(source)
 	defer C.free(unsafe.Pointer(path))
 	return !bool(C.launchInstalledApp(path, C.int(lock.Fd())))
+}
+
+// Older releases don't check the move lock. A Dock launch sends SIGUSR1
+// and then SIGTERM five seconds later, even if we're still copying.
+func stageAppForMove() string {
+	handoff := make(chan os.Signal, 1)
+	signal.Notify(handoff, syscall.SIGUSR1)
+	defer signal.Stop(handoff)
+
+	self, err := darwinProcessIdentityForPID(os.Getpid())
+	if err != nil {
+		slog.Warn("could not identify installer", "error", err)
+		return ""
+	}
+	copied := make(chan string, 1)
+	go func() {
+		staged := C.stageAppForMove()
+		defer C.free(unsafe.Pointer(staged))
+		copied <- C.GoString(staged)
+	}()
+	return waitForAppCopy(self, darwinAppProcesses, copied, handoff)
+}
+
+func waitForAppCopy(self appProcessIdentity, controller appProcessController, copied <-chan string, handoff <-chan os.Signal) string {
+	var retry <-chan time.Time
+	for {
+		select {
+		case staged := <-copied:
+			return staged
+		case <-handoff:
+		case <-retry:
+		}
+
+		// The handoff can arrive before the launch appears in NSWorkspace.
+		retry = time.After(appSyncBarrierPollInterval)
+		processes, err := controller.discover()
+		if err != nil {
+			slog.Warn("could not identify competing launch", "error", err)
+			continue
+		}
+		for _, process := range processes {
+			// Leave the already-running app alone until the copy succeeds.
+			if !process.startedAfter(self) {
+				continue
+			}
+			if err := controller.stop(process, appProcessStopGracefully); err != nil {
+				slog.Warn("could not stop competing launch", "error", err)
+				continue
+			}
+			retry = nil
+		}
+	}
 }
 
 // Hold the lock from confirmation through the Downloads prompt. A Dock
@@ -339,7 +389,13 @@ func runAppSyncBarrier(self appProcessIdentity, controller appProcessController,
 		sawEmpty = false
 
 		for _, process := range processes {
-			if err := controller.stop(process, appProcessStopForHandoff); err != nil {
+			mode := appProcessStopForHandoff
+			if config.moving && process.startedAfter(self) {
+				// A competing launch is still in its own startup barrier and
+				// has not installed its SIGUSR1 handler yet.
+				mode = appProcessStopGracefully
+			}
+			if err := controller.stop(process, mode); err != nil {
 				return err
 			}
 		}
@@ -407,10 +463,7 @@ const (
 
 var errNewerAppInstance = errors.New("newer app instance owns the handoff")
 
-var (
-	findOtherInstances = darwinOtherOllamaProcesses
-	killOtherInstances = runDarwinAppSyncBarrier
-)
+var killOtherInstances = runDarwinAppSyncBarrier
 
 func darwinProcessIdentityForPID(pid int) (appProcessIdentity, error) {
 	process, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
@@ -475,16 +528,18 @@ func stopDarwinAppProcess(process appProcessIdentity, mode appProcessStopMode) e
 	return nil
 }
 
+var darwinAppProcesses = appProcessController{
+	discover: darwinOtherOllamaProcesses,
+	running:  darwinAppProcessRunning,
+	stop:     stopDarwinAppProcess,
+}
+
 func runDarwinAppSyncBarrier(moving bool) error {
 	// NSWorkspace snapshots are not atomic, so two concurrent launches can both
 	// pass if neither is visible yet. This edge case is intentionally unhandled.
 	self, err := darwinProcessIdentityForPID(os.Getpid())
 	if err == nil {
-		err = runAppSyncBarrier(self, appProcessController{
-			discover: findOtherInstances,
-			running:  darwinAppProcessRunning,
-			stop:     stopDarwinAppProcess,
-		}, appSyncBarrierConfig{
+		err = runAppSyncBarrier(self, darwinAppProcesses, appSyncBarrierConfig{
 			moving:           moving,
 			handoffTimeout:   appSyncBarrierHandoffTimeout,
 			terminateTimeout: appSyncBarrierTerminateTimeout,

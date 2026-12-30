@@ -528,6 +528,9 @@ static int appProcessStartTime(pid_t pid, int64_t *startedAt) {
 
 bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count) {
     pid_t myPid = getpid();
+    // NSWorkspace updates on the main run loop. During startup we may
+    // need several fresh snapshots before NSApplication starts running.
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false);
     NSArray *apps = [[NSWorkspace sharedWorkspace] runningApplications];
     AppProcessIdentity *result = calloc(apps.count, sizeof(*result));
     if (result == NULL && apps.count > 0) {
@@ -679,23 +682,25 @@ bool askToMoveToApplications(void) {
 }
 
 char *stageAppForMove(void) {
-    NSFileManager *files = NSFileManager.defaultManager;
-    NSError *error = nil;
-    NSURL *destination = [NSURL fileURLWithPath:SystemWidePath];
-    NSURL *directory = [files URLForDirectory:NSItemReplacementDirectory
-                                     inDomain:NSUserDomainMask
-                            appropriateForURL:destination
-                                       create:YES
-                                        error:&error];
-    NSURL *staged = [directory URLByAppendingPathComponent:destination.lastPathComponent];
-    if (!directory || ![files copyItemAtURL:NSBundle.mainBundle.bundleURL toURL:staged error:&error]) {
-        appLogInfo([NSString stringWithFormat:@"unable to stage Ollama: %@", error]);
-        if (directory) {
-            [files removeItemAtURL:directory error:nil];
+    @autoreleasepool {
+        NSFileManager *files = NSFileManager.defaultManager;
+        NSError *error = nil;
+        NSURL *destination = [NSURL fileURLWithPath:SystemWidePath];
+        NSURL *directory = [files URLForDirectory:NSItemReplacementDirectory
+                                         inDomain:NSUserDomainMask
+                                appropriateForURL:destination
+                                           create:YES
+                                            error:&error];
+        NSURL *staged = [directory URLByAppendingPathComponent:destination.lastPathComponent];
+        if (!directory || ![files copyItemAtURL:NSBundle.mainBundle.bundleURL toURL:staged error:&error]) {
+            appLogInfo([NSString stringWithFormat:@"unable to stage Ollama: %@", error]);
+            if (directory) {
+                [files removeItemAtURL:directory error:nil];
+            }
+            return NULL;
         }
-        return NULL;
+        return strdup(staged.fileSystemRepresentation);
     }
-    return strdup(staged.fileSystemRepresentation);
 }
 
 bool launchInstalledApp(const char *source, int moveLock) {

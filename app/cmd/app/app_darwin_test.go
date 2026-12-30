@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -42,6 +44,45 @@ func TestDockLaunchDuringMove(t *testing.T) {
 	if !prepareLaunch(launchOptions{}) || handoffs != 1 {
 		t.Fatal("installed app failed to start after the move")
 	}
+}
+
+func TestLegacyHandoffDuringCopy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		installed := appProcessIdentity{pid: 10, startedAt: 10}
+		installer := appProcessIdentity{pid: 20, startedAt: 20}
+		dock := appProcessIdentity{pid: 30, startedAt: 30}
+
+		// The older release asks for a handoff before it appears in
+		// NSWorkspace and will terminate the installer after five seconds.
+		start := time.Now()
+		handoff := make(chan os.Signal, 1)
+		handoff <- syscall.SIGUSR1
+		copied := make(chan string, 1)
+		time.AfterFunc(6*time.Second, func() { copied <- "staged" })
+
+		var stopped bool
+		controller := appProcessController{
+			discover: func() ([]appProcessIdentity, error) {
+				if time.Since(start) < 250*time.Millisecond {
+					return []appProcessIdentity{installed}, nil
+				}
+				return []appProcessIdentity{installed, dock}, nil
+			},
+			stop: func(process appProcessIdentity, mode appProcessStopMode) error {
+				if process != dock || mode != appProcessStopGracefully || stopped {
+					t.Fatalf("unexpected stop during copy: %+v, mode %v", process, mode)
+				}
+				if time.Since(start) >= 5*time.Second {
+					t.Fatal("competing launch reached its termination deadline")
+				}
+				stopped = true
+				return nil
+			},
+		}
+		if got := waitForAppCopy(installer, controller, copied, handoff); got != "staged" || !stopped {
+			t.Fatalf("staged = %q, stopped competing launch = %t", got, stopped)
+		}
+	})
 }
 
 func TestInstallStagedApp(t *testing.T) {
@@ -294,7 +335,7 @@ func TestRunAppSyncBarrierNewerLaunch(t *testing.T) {
 		},
 		running: func(appProcessIdentity) (bool, error) { return running, nil },
 		stop: func(process appProcessIdentity, mode appProcessStopMode) error {
-			if process != newer || mode != appProcessStopForHandoff {
+			if process != newer || mode != appProcessStopGracefully {
 				t.Fatalf("unexpected stop: %+v, mode %v", process, mode)
 			}
 			running = false
@@ -373,9 +414,9 @@ func TestPrepareLaunch(t *testing.T) {
 }
 
 func TestLoginLaunchLeavesRunningAppAlone(t *testing.T) {
-	oldIsApp, find, kill := isApp, findOtherInstances, killOtherInstances
+	oldIsApp, find, kill := isApp, darwinAppProcesses.discover, killOtherInstances
 	t.Cleanup(func() {
-		isApp, findOtherInstances, killOtherInstances = oldIsApp, find, kill
+		isApp, darwinAppProcesses.discover, killOtherInstances = oldIsApp, find, kill
 	})
 	isApp = true
 	killOtherInstances = func(bool) error {
@@ -383,7 +424,7 @@ func TestLoginLaunchLeavesRunningAppAlone(t *testing.T) {
 		return nil
 	}
 	var running []appProcessIdentity
-	findOtherInstances = func() ([]appProcessIdentity, error) { return running, nil }
+	darwinAppProcesses.discover = func() ([]appProcessIdentity, error) { return running, nil }
 	if !prepareLaunch(launchOptions{startHidden: true, atLogin: true}) {
 		t.Fatal("login launch stopped with no running app")
 	}
