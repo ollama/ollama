@@ -16,6 +16,9 @@ import (
 	"strings"
 )
 
+// ErrUpdateObsolete means the installed copy changed or already includes this update.
+var ErrUpdateObsolete = errors.New("this update no longer applies to the installed app")
+
 var errUpdateBusy = errors.New("an update is already in progress")
 
 // Keep one lock file across generations. The OS releases the lock on crash.

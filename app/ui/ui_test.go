@@ -273,12 +273,12 @@ func TestUpdateReady(t *testing.T) {
 	}
 
 	// A staged installer can be found before the version check returns.
-	s.UpdateReady("")
+	s.SetUpdate(UpdateReady, "")
 	if got := update(); got == nil || got.Version != "" {
 		t.Fatalf("expected an update with unknown version, got %+v", got)
 	}
 	seq := s.Events.Seq()
-	s.UpdateReady("v0.40.4")
+	s.SetUpdate(UpdateReady, "v0.40.4")
 	events, _, cancel := s.Events.Subscribe(seq)
 	defer cancel()
 	if len(events) != 1 {
@@ -295,7 +295,7 @@ func TestUpdateReady(t *testing.T) {
 	if event.Type != "app.update" || event.Update != want {
 		t.Errorf("unexpected event: %s", events[0].JSON)
 	}
-	s.UpdateReady("")
+	s.SetUpdate(UpdateReady, "")
 	if got := update(); got == nil || *got != want {
 		t.Errorf("update after another startup notification = %+v, want %+v", got, want)
 	}

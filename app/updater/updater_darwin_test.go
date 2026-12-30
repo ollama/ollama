@@ -482,7 +482,7 @@ func TestVerifyDownloadFailures(t *testing.T) {
 			if err := zipCreationHelper(bundle, tt.in); err != nil {
 				t.Fatal(err)
 			}
-			err := (paths{}).verifyDownload(bundle)
+			err := u.verifyDownload(bundle)
 			if err == nil || !strings.Contains(err.Error(), tt.expected) {
 				t.Fatalf("expected \"%s\" got %s", tt.expected, err)
 			}

@@ -226,13 +226,10 @@ func main() {
 			}()
 		},
 		AutoUpdate: func(bool) { appUpdater.PreferencesChanged() },
-		Update: func() error {
-			go installUpdate()
-			return nil
-		},
-		Notify: notify,
-		Reveal: reveal,
-		Awake:  keepAwake,
+		Update:     desktopUpdate.start,
+		Notify:     notify,
+		Reveal:     reveal,
+		Awake:      keepAwake,
 	})
 	if err != nil {
 		slog.Error("failed to start the chats", "error", err)

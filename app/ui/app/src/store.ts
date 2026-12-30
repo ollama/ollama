@@ -147,7 +147,18 @@ let state: State = {
 
 const subscribers = new Set<() => void>();
 
+// An app.state or prefs.set response can predate an install event or a newer snapshot.
+let lastUpdate: Pick<AppState, "update" | "updateSeq"> | undefined;
+
 function set(next: Partial<State>) {
+  if (next.app && lastUpdate && lastUpdate.updateSeq > next.app.updateSeq) {
+    next.app = { ...next.app, ...lastUpdate };
+  }
+  if (next.app && (!state.app || next.app.updateSeq > state.app.updateSeq)) {
+    const { update, updateSeq } = next.app;
+    lastUpdate = { update, updateSeq };
+    next.restarting = !!update?.installing;
+  }
   state = { ...state, ...next };
   for (const s of subscribers) s();
 }
@@ -239,7 +250,9 @@ function apply(e: Event) {
       return;
     }
     case "app.update":
-      return state.app && set({ app: { ...state.app, update: e.update } });
+      if (lastUpdate && e.seq <= lastUpdate.updateSeq) return;
+      lastUpdate = { update: e.update, updateSeq: e.seq };
+      return state.app && set({ app: state.app });
     case "app.show":
       return show(e.page);
     case "view.toggle":
@@ -280,19 +293,15 @@ export function dismissUpdate() {
   set({ dismissedUpdate: version });
 }
 
-// Let the page paint before the Mac stops to verify the update. If the
-// app is still here a minute later, let the person try again.
+// Disable both controls immediately. The app reports success or retry
+// even if installation was started from the tray.
 export function restartToUpdate() {
   if (state.restarting || !state.app?.update) return;
   set({ restarting: true });
-  const back = setTimeout(() => set({ restarting: false }), 60_000);
-  setTimeout(() => {
-    call("app.update").catch((err) => {
-      clearTimeout(back);
-      set({ restarting: false });
-      toast(err);
-    });
-  }, 50);
+  call("app.update").catch((err) => {
+    set({ restarting: false });
+    toast(err);
+  });
 }
 
 // see marks chats as seen as they are now.

@@ -197,9 +197,6 @@ func withPreparedBundle(archive *os.File, installed string, verify, replace func
 	return replace(filepath.Join(dir, updateArchiveRoot))
 }
 
-// ErrUpdateObsolete means the installed copy changed or already includes this update.
-var ErrUpdateObsolete = errors.New("this update no longer applies to the installed app")
-
 // Ollama tags release candidates as rc2 and rc10. Make the number a separate
 // semver identifier so it compares numerically.
 func releaseVersion(v string) string {
