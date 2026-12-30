@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <libproc.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 extern NSString *SystemWidePath;
@@ -508,8 +509,28 @@ static BOOL isOllamaApplication(NSRunningApplication *app) {
         [bundleId isEqualToString:@"com.electron.ollama"];
 }
 
+static int appProcessStartTime(pid_t pid, int64_t *startedAt) {
+    struct proc_bsdinfo info;
+    errno = 0;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info)) {
+        *startedAt = (int64_t)info.pbi_start_tvsec * 1000000 + info.pbi_start_tvusec;
+        return 0;
+    }
+
+    // A process can exit between the NSWorkspace snapshot and either
+    // kernel lookup. proc_pidinfo can report ESRCH before kill(pid, 0) does.
+    int error = errno;
+    if (error == ESRCH || (kill(pid, 0) != 0 && errno == ESRCH)) {
+        return ESRCH;
+    }
+    return error ? error : EIO;
+}
+
 bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count) {
     pid_t myPid = getpid();
+    // NSWorkspace updates on the main run loop. During startup we may
+    // need several fresh snapshots before NSApplication starts running.
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false);
     NSArray *apps = [[NSWorkspace sharedWorkspace] runningApplications];
     AppProcessIdentity *result = calloc(apps.count, sizeof(*result));
     if (result == NULL && apps.count > 0) {
@@ -519,7 +540,7 @@ bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count) {
     size_t resultCount = 0;
     for (NSRunningApplication *app in apps) {
         pid_t pid = app.processIdentifier;
-        if (!isOllamaApplication(app) || pid == myPid) {
+        if (!isOllamaApplication(app) || pid == myPid || app.isTerminated) {
             continue;
         }
         if (pid <= 0) {
@@ -530,107 +551,32 @@ bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count) {
 
         // Tie the NSWorkspace match to the kernel process. Re-read the start
         // time after confirming the current app so PID reuse is rejected.
-        struct proc_bsdinfo before = {0};
-        int size = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &before,
-                               sizeof(before));
-        if (size != sizeof(before)) {
-            if (kill(pid, 0) != 0 && errno == ESRCH) {
+        int64_t before, after;
+        int error = appProcessStartTime(pid, &before);
+        if (!error) {
+            NSRunningApplication *current =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (!current || current.isTerminated || !isOllamaApplication(current)) {
                 continue;
             }
+            error = appProcessStartTime(pid, &after);
+        }
+        if (error == ESRCH || app.isTerminated) {
+            continue;
+        }
+        if (error) {
             appLogInfo([NSString stringWithFormat:
-                @"unable to inspect ollama instance %d", pid]);
+                @"unable to inspect ollama instance %d: %s", pid, strerror(error)]);
             free(result);
             return false;
         }
-
-        NSRunningApplication *current =
-            [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        if (current == nil || current.isTerminated ||
-            !isOllamaApplication(current)) {
-            continue;
+        if (before == after) {
+            result[resultCount++] = (AppProcessIdentity){.pid = pid, .started_at = after};
         }
-
-        struct proc_bsdinfo after = {0};
-        size = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &after, sizeof(after));
-        if (size != sizeof(after)) {
-            if (kill(pid, 0) != 0 && errno == ESRCH) {
-                continue;
-            }
-            appLogInfo([NSString stringWithFormat:
-                @"unable to confirm ollama instance %d", pid]);
-            free(result);
-            return false;
-        }
-        if (before.pbi_start_tvsec != after.pbi_start_tvsec ||
-            before.pbi_start_tvusec != after.pbi_start_tvusec) {
-            continue;
-        }
-
-        result[resultCount++] = (AppProcessIdentity){
-            .pid = pid,
-            .started_at = (int64_t)after.pbi_start_tvsec * 1000000 +
-                after.pbi_start_tvusec,
-        };
     }
 
     *processes = result;
     *count = resultCount;
-    return true;
-}
-
-// Move the source bundle to the system-wide applications location
-// without prompting for additional authorization
-bool moveToApplications(const char *src) {
-    NSString *bundlePath = @(src);
-    appLogInfo([NSString
-        stringWithFormat:
-            @"trying move to /Applications without extra authorization"]);
-    NSFileManager *fileManager = [NSFileManager defaultManager];
-
-    // Check if the newPath already exists
-    if ([fileManager fileExistsAtPath:SystemWidePath]) {
-        appLogInfo([NSString stringWithFormat:@"existing install exists"]);
-        NSError *removeError = nil;
-        [fileManager removeItemAtPath:SystemWidePath error:&removeError];
-        if (removeError) {
-            appLogInfo([NSString
-                stringWithFormat:@"Error removing without authorization %@: %@",
-                                 SystemWidePath, removeError]);
-            return false;
-        }
-    }
-
-    // Move can be problematic, so use copy
-    NSError *err = nil;
-    [fileManager copyItemAtPath:bundlePath toPath:SystemWidePath error:&err];
-    if (err) {
-        appLogInfo(
-            [NSString stringWithFormat:
-                          @"unable to copy without authorization %@ to %@: %@",
-                          bundlePath, SystemWidePath, err]);
-        return false;
-    }
-
-    // Best effort attempt to remove old content
-    if ([fileManager isDeletableFileAtPath:bundlePath]) {
-        err = nil;
-        [fileManager trashItemAtURL:[NSURL fileURLWithPath:bundlePath]
-                   resultingItemURL:nil
-                              error:&err];
-        if (err) {
-            appLogInfo(
-                [NSString stringWithFormat:@"unable to clean up now stale "
-                                           @"bundle via file manager %@: %@",
-                                           bundlePath, err]);
-        }
-    } else {
-        appLogInfo([NSString stringWithFormat:@"unable to clean up now stale "
-                                              @"bundle via file manager %@",
-                                              bundlePath]);
-    }
-
-    appLogInfo([NSString stringWithFormat:@"app relocated %@ to %@", bundlePath,
-                                          SystemWidePath]);
     return true;
 }
 
@@ -640,15 +586,14 @@ AuthorizationRef getSymlinkAuthorization() {
                             @"symlink");
 }
 
-// Prompt the user for authorization and move to the system wide
-// location
+// Prompt for authorization to install the staged app in /Applications.
 //
 // Note: this flow must not be executed from the old app instance
 //       otherwise the malware scanner will trigger on subsequent
 //       AuthorizationExecuteWithPrivileges calls as it can not
 //       verify the calling app's signature on the filesystem
 //       once the files are removed
-bool moveToApplicationsWithAuthorization(const char *src) {
+bool moveToApplicationsWithAuthorization(const char *staged) {
     int pid, status;
     AuthorizationRef authRef = getAppInstallAuthorization();
     if (authRef == NULL) {
@@ -678,110 +623,50 @@ bool moveToApplicationsWithAuthorization(const char *src) {
 
     // wait for the command to finish
     pid = wait(&status);
-    if (pid == -1 || !WIFEXITED(status)) {
-        appLogInfo([NSString stringWithFormat:@"rm of %@ failed pid=%d exit=%d",
-                                              SystemWidePath, pid,
-                                              WEXITSTATUS(status)]);
+    if (pid == -1 || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        appLogInfo([NSString stringWithFormat:@"rm of %@ failed", SystemWidePath]);
+        AuthorizationFree(authRef, kAuthorizationFlagDestroyRights);
+        return NO;
     }
     appLogDebug([NSString
         stringWithFormat:@"finished cleaning up prior %@", SystemWidePath]);
 
-    // Copy bundle to /Applications
-    // We can't use mv as we may be denied if we're sandboxed
-    const char *cpTool = "/bin/cp";
-    const char *cpArgs[] = {"-pR", src, [SystemWidePath UTF8String], NULL};
-    appLogDebug([NSString stringWithFormat:@"running authorized cp -pR %s %@",
-                                           src, SystemWidePath]);
+    // The staged bundle is already on the destination volume.
+    const char *mvArgs[] = {staged, SystemWidePath.fileSystemRepresentation, NULL};
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    err = AuthorizationExecuteWithPrivileges(authRef, cpTool,
+    err = AuthorizationExecuteWithPrivileges(authRef, "/bin/mv",
                                              kAuthorizationFlagDefaults,
-                                             (char *const *)cpArgs, NULL);
+                                             (char *const *)mvArgs, NULL);
 #pragma clang diagnostic pop
 
     if (err != errAuthorizationSuccess) {
         appLogInfo(
-            [NSString stringWithFormat:@"Failed to copy %s -> %@. err = %d",
-                                       src, SystemWidePath, err]);
+            [NSString stringWithFormat:@"Failed to move %s -> %@. err = %d",
+                                       staged, SystemWidePath, err]);
         AuthorizationFree(authRef, kAuthorizationFlagDestroyRights);
         return NO;
     }
 
     // Wait for the command to finish
     pid = wait(&status);
-    appLogInfo([NSString stringWithFormat:@"cp -pR %s %@ - pid=%d exit=%d", src,
-                                          SystemWidePath, pid,
-                                          WEXITSTATUS(status)]);
-
+    AuthorizationFree(authRef, kAuthorizationFlagDestroyRights);
     if (pid == -1 || !WIFEXITED(status) || WEXITSTATUS(status)) {
-        AuthorizationFree(authRef, kAuthorizationFlagDestroyRights);
+        appLogInfo([NSString stringWithFormat:@"failed to move %s to %@", staged, SystemWidePath]);
         return NO;
     }
-
-    // Copy worked, now best effort try to clean up the source bundle
-    // Try file manager, then authorized rm -rf
-    NSFileManager *fileManager = [NSFileManager defaultManager];
-    NSString *bundlePath = @(src);
-    NSError *removeError = nil;
-    err = [fileManager trashItemAtURL:[NSURL fileURLWithPath:bundlePath]
-                     resultingItemURL:nil
-                                error:&removeError];
-    if (removeError) {
-        appLogInfo(
-            [NSString stringWithFormat:@"unable to clean up now stale "
-                                       @"bundle via NSFileManager %@: %@",
-                                       bundlePath, removeError]);
-        const char *rm2Args[] = {"-rf", src, NULL};
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        err = AuthorizationExecuteWithPrivileges(authRef, rmTool,
-                                                 kAuthorizationFlagDefaults,
-                                                 (char *const *)rm2Args, NULL);
-#pragma clang diagnostic pop
-        if (err != errAuthorizationSuccess) {
-            appLogInfo([NSString
-                stringWithFormat:@"Failed to remove existing %s. err = %d", src,
-                                 err]);
-        } else {
-            // wait for the command to finish
-            pid = wait(&status);
-            appLogInfo([NSString stringWithFormat:@"rm of %s pid=%d exit=%d",
-                                                  src, pid,
-                                                  WEXITSTATUS(status)]);
-            if (pid == -1 || !WIFEXITED(status) || WEXITSTATUS(status)) {
-                appLogInfo([NSString
-                    stringWithFormat:@"rm of %s failed pid=%d exit=%d", src,
-                                     pid, WEXITSTATUS(status)]);
-            } else {
-                appLogDebug([NSString
-                    stringWithFormat:@"finished cleaning up %s", src]);
-            }
-        }
-    }
-    AuthorizationFree(authRef, kAuthorizationFlagDestroyRights);
     return YES;
 }
 
-enum AppMove askToMoveToApplications() {
+bool askToMoveToApplications(void) {
     NSAppleEventDescriptor *evt =
         [[NSAppleEventManager sharedAppleEventManager] currentAppleEvent];
-    if (!evt || [evt eventID] != kAEOpenApplication) {
-        // This scenario triggers if we were launched from a double click,
-        // or the CLI spawns the app via open -a Ollama.app
-        appLogDebug([NSString
-            stringWithFormat:@"launched from double click or open -a"]);
-    }
     NSAppleEventDescriptor *prop =
         [evt paramDescriptorForKeyword:keyAEPropData];
     if (prop && [prop enumCodeValue] == keyAELaunchedAsLogInItem) {
-        // For a login session launch, we don't want to prompt for moving if
-        // the user opted out
-        appLogDebug([NSString stringWithFormat:@"launched from login"]);
-        return LoginSession;
+        return false;
     }
-    pid_t pid = getpid();
-    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
     appLogInfo(@"asking to move to system wide location");
 
     NSAlert *alert = [[NSAlert alloc] init];
@@ -793,46 +678,74 @@ enum AppMove askToMoveToApplications() {
 
     [NSApp activateIgnoringOtherApps:YES];
 
-    if ([alert runModal] != NSAlertFirstButtonReturn) {
-        appLogInfo([NSString
-            stringWithFormat:@"user rejected moving to /Applications"]);
-        return UserDeclinedMove;
-    }
+    return [alert runModal] == NSAlertFirstButtonReturn;
+}
 
-    // move to applications
-    if (!moveToApplications([bundlePath UTF8String])) {
-        if (!moveToApplicationsWithAuthorization([bundlePath UTF8String])) {
-            appLogInfo([NSString
-                stringWithFormat:@"unable to move with authorization"]);
-            return PermissionDenied;
+char *stageAppForMove(void) {
+    @autoreleasepool {
+        NSFileManager *files = NSFileManager.defaultManager;
+        NSError *error = nil;
+        NSURL *destination = [NSURL fileURLWithPath:SystemWidePath];
+        NSURL *directory = [files URLForDirectory:NSItemReplacementDirectory
+                                         inDomain:NSUserDomainMask
+                                appropriateForURL:destination
+                                           create:YES
+                                            error:&error];
+        NSURL *staged = [directory URLByAppendingPathComponent:destination.lastPathComponent];
+        if (!directory || ![files copyItemAtURL:NSBundle.mainBundle.bundleURL toURL:staged error:&error]) {
+            appLogInfo([NSString stringWithFormat:@"unable to stage Ollama: %@", error]);
+            if (directory) {
+                [files removeItemAtURL:directory error:nil];
+            }
+            return NULL;
+        }
+        return strdup(staged.fileSystemRepresentation);
+    }
+}
+
+bool launchInstalledApp(const char *source, int moveLock) {
+    // The new app stops this process on startup. Finish any Downloads
+    // permission prompt before giving it control.
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *original = nil;
+    NSURL *trashed = nil;
+    NSError *error = nil;
+    if (*source) {
+        original = [NSURL fileURLWithPath:@(source)];
+        if (![files trashItemAtURL:original resultingItemURL:&trashed error:&error]) {
+            appLogInfo([NSString stringWithFormat:@"unable to trash %@: %@", original.path, error]);
         }
     }
 
-    appLogInfo([NSString
-        stringWithFormat:@"Launching %@ from PID=%d", SystemWidePath, pid]);
-    NSError *error = nil;
-    NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [workspace launchApplicationAtURL:[NSURL fileURLWithPath:SystemWidePath]
-                              options:NSWorkspaceLaunchNewInstance |
-                                      NSWorkspaceLaunchDefault
-                        configuration:@{}
-                                error:&error];
-    return MoveCompleted;
+    if (flock(moveLock, LOCK_UN) != 0) {
+        appLogInfo([NSString stringWithFormat:@"unable to release app move lock: %s", strerror(errno)]);
+    } else if (launchApp(SystemWidePath.UTF8String)) {
+        return true;
+    }
+    if (trashed && ![files moveItemAtURL:trashed toURL:original error:&error]) {
+        appLogInfo([NSString stringWithFormat:@"unable to restore %@: %@", original.path, error]);
+    }
+    return false;
 }
 
-void launchApp(const char *appPath) {
+bool launchApp(const char *appPath) {
     pid_t pid = getpid();
     appLogInfo([NSString
         stringWithFormat:@"Launching %@ from PID=%d", @(appPath), pid]);
     NSError *error = nil;
     NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [workspace launchApplicationAtURL:[NSURL fileURLWithPath:@(appPath)]
-                              options:NSWorkspaceLaunchNewInstance |
-                                      NSWorkspaceLaunchDefault
-                        configuration:@{}
-                                error:&error];
+    NSRunningApplication *app =
+        [workspace launchApplicationAtURL:[NSURL fileURLWithPath:@(appPath)]
+                                  options:NSWorkspaceLaunchNewInstance |
+                                          NSWorkspaceLaunchDefault
+                            configuration:@{}
+                                    error:&error];
+    if (!app) {
+        appLogInfo([NSString stringWithFormat:@"unable to launch %@: %@", @(appPath), error]);
+        return false;
+    }
+    return true;
 }
 
 int installSymlink(const char *cliPath) {
