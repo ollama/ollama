@@ -4814,6 +4814,46 @@ func TestPredictKVCacheGemma4(t *testing.T) {
 	}
 }
 
+// TestPredictKVCacheQwen4MTP checks a qwen4exp model with its MTP draft
+// context against a load llama-server b13494 logged on Metal:
+// qwen4:35b-a3b at 32768 cells and q8_0. The trunk's 10 attention layers
+// took 340 MiB and their indexer caches 85 MiB. The draft context, which
+// Ollama starts without a draft cache type, held the MTP layer at f16 in
+// 64 MiB, and its indexer cache in 16 MiB.
+func TestPredictKVCacheQwen4MTP(t *testing.T) {
+	recurrent := make([]bool, 41)
+	for il := range 40 {
+		recurrent[il] = il%4 != 3
+	}
+
+	kv := loadTestGGUF(t, gguftest.KV{
+		"general.architecture":                  "qwen4exp",
+		"qwen4exp.block_count":                  uint32(41),
+		"qwen4exp.embedding_length":             uint32(2048),
+		"qwen4exp.attention.head_count":         uint32(16),
+		"qwen4exp.attention.head_count_kv":      uint32(2),
+		"qwen4exp.attention.key_length":         uint32(256),
+		"qwen4exp.attention.value_length":       uint32(256),
+		"qwen4exp.attention.indexer.head_count": uint32(4),
+		"qwen4exp.attention.indexer.key_length": uint32(128),
+		"qwen4exp.attention.recurrent_layers":   recurrent,
+		"qwen4exp.full_attention_interval":      uint32(4),
+		"qwen4exp.nextn_predict_layers":         uint32(1),
+	}).KV()
+
+	const (
+		trunk = (340 + 85) << 20
+		draft = (64 + 16) << 20
+	)
+
+	if got := predictKVCache(kv, 32768, 1, 1024, false, "q8_0"); got != trunk {
+		t.Errorf("without drafting predicted %d MiB, want %d MiB", got>>20, trunk>>20)
+	}
+	if got := predictKVCache(kv, 32768, 1, 1024, true, "q8_0"); got != trunk+draft {
+		t.Errorf("with the MTP draft predicted %d MiB, want %d MiB", got>>20, (trunk+draft)>>20)
+	}
+}
+
 // TestPredictKVCacheLayers covers the layers llama.cpp gives no KV cache of
 // their own. Every fixture layer has 2 KV heads of 16 keys and 16 values, so
 // at 256 padded cells and f16 a layer with a cache holds 32768 bytes.
