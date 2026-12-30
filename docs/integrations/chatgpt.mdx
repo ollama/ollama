@@ -13,18 +13,25 @@ If ChatGPT is not installed, Ollama offers to download it during setup.
 
 ## Connect ChatGPT
 
-1. Open the Ollama desktop app and select **Apps**.
-2. Toggle **ChatGPT (Desktop)** to On.
-3. Follow the setup prompts. If ChatGPT is already open, Ollama asks to restart it before the new models appear.
-4. Open the ChatGPT desktop app and use Codex mode.
+Run this command in a terminal. You can also copy it from **Apps** in Ollama.
+
+```shell
+ollama launch chatgpt
+```
+
+Choose a model and follow the setup prompts. If ChatGPT is already open, Ollama asks to restart it. Open Codex mode in ChatGPT to use your Ollama models.
 
 ## Choose models
 
-Open Ollama **Settings**, select **Apps**, then select ChatGPT. Choose up to five compatible local or cloud models and save your changes. Ollama asks to restart ChatGPT when a model change needs one.
+Run `ollama launch chatgpt` again to choose another model. To select a model by name, run `ollama launch chatgpt --model <model>`. Use `ollama launch chatgpt --config` to change the configuration without launching ChatGPT.
 
 ## Disconnect ChatGPT
 
-Open Ollama **Apps** and turn ChatGPT off. Ollama restores ChatGPT's connection settings and usual profile. If ChatGPT is open, Ollama asks to restart it so the change takes effect.
+Run the following command to restore ChatGPT's connection settings and usual profile. If ChatGPT is open, Ollama asks to restart it.
+
+```shell
+ollama launch chatgpt --restore
+```
 
 ## Codex behavior and limits
 

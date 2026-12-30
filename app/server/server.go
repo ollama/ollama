@@ -300,7 +300,6 @@ func openRotatingLog() (io.WriteCloser, error) {
 // Attempt to retrieve inference compute information from the server
 // log.  Set ctx to timeout to control how long to wait for the logs to appear
 func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
-	info := &InferenceInfo{}
 	computeMarker := regexp.MustCompile(`inference compute.*library=`)
 
 	q := `inference compute.*%s=["]([^"]*)["]`
@@ -352,6 +351,7 @@ func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
 		}
 		return ""
 	}
+	found := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -365,6 +365,7 @@ func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
 			continue
 		}
 		defer file.Close()
+		info := &InferenceInfo{}
 		scanner := bufio.NewScanner(file)
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -387,9 +388,11 @@ func GetInferenceInfo(ctx context.Context) (*InferenceInfo, error) {
 				return info, nil
 			}
 		}
-		if len(info.Computes) > 0 {
+		// The server may still be writing them, so look again until there are no more.
+		if found > 0 && found == len(info.Computes) {
 			return info, nil
 		}
+		found = len(info.Computes)
 		time.Sleep(100 * time.Millisecond)
 	}
 }

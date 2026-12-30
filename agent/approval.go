@@ -18,13 +18,14 @@ type ApprovalRequest struct {
 	DeniedReview *ReviewDecision
 }
 
-func (r *ApprovalRequest) AddToolCall(id, name, scope string, args map[string]any) {
+func (r *ApprovalRequest) AddToolCall(id, name, scope string, args map[string]any) *ApprovalToolCall {
 	r.Calls = append(r.Calls, ApprovalToolCall{
 		ToolCallID:    id,
 		ToolName:      name,
 		Args:          args,
 		ApprovalScope: scope,
 	})
+	return &r.Calls[len(r.Calls)-1]
 }
 
 type ApprovalToolCall struct {
@@ -32,6 +33,8 @@ type ApprovalToolCall struct {
 	ToolName      string
 	Args          map[string]any
 	ApprovalScope string
+	// RequireUser prevents Auto from granting this action on the user's behalf.
+	RequireUser bool
 }
 
 type ApprovalDecision interface{ approvalDecision() }
@@ -40,8 +43,10 @@ type approvalAction uint8
 
 const (
 	// Deny ends the turn. DenyAndContinue returns a refusal to the model.
+	// DenyCalls does too, but still runs calls that needed no approval.
 	Deny approvalAction = iota
 	DenyAndContinue
+	DenyCalls
 	ApproveOnce
 	ApproveAll
 )
@@ -270,6 +275,17 @@ func cloneApprovalScopes(src map[string]bool) map[string]bool {
 	return dst
 }
 
+// taskContent is what the user asked for in a run's messages, including ones sent while it worked.
+func taskContent(messages []api.Message) string {
+	var asked []string
+	for _, msg := range messages {
+		if msg.Role == "user" && msg.Content != "" {
+			asked = append(asked, msg.Content)
+		}
+	}
+	return strings.Join(asked, "\n\n")
+}
+
 func latestUserMessageContent(messages []api.Message) string {
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].Role == "user" {
@@ -284,6 +300,15 @@ func (s *Session) allows(scope string) bool {
 		return false
 	}
 	return s.ApprovalState.Allows(scope)
+}
+
+func (s *Session) effectiveApprovalMode(ctx context.Context) ApprovalMode {
+	if p, ok := s.ApprovalPrompter.(interface {
+		EffectiveMode(ctx context.Context) ApprovalMode
+	}); ok {
+		return p.EffectiveMode(ctx)
+	}
+	return s.ApprovalState.Mode()
 }
 
 func (s *Session) authorizeToolCalls(ctx context.Context, req ApprovalRequest) (Approval, error) {

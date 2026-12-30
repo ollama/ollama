@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - 'LLAMA_CPP_VERSION'
+      - 'llama/server/CMakePresets.json'
 
 permissions:
   contents: read
@@ -221,6 +222,7 @@ jobs:
           base="dist/linux-${{ matrix.arch }}"
           for payload in \
             "${base}/bin/ollama" \
+            "${base}/lib/ollama/cuda_v12/cuda.json" \
             "${base}/lib/ollama/llama-server"
           do
             [ -f "${payload}" ] || { echo "missing ${payload}"; exit 1; }
@@ -576,6 +578,7 @@ jobs:
           set -euo pipefail
           for payload in \
             dist/windows-amd64/ollama.exe \
+            dist/windows-amd64/lib/ollama/cuda_v12/cuda.json \
             dist/windows-amd64/lib/ollama/llama-server.exe \
             dist/windows-arm64/ollama.exe \
             dist/windows-arm64/lib/ollama/llama-server.exe

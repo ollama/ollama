@@ -24,7 +24,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/model"
 	_ "github.com/ollama/ollama/mlxrunner/model/architectures"
 	"github.com/ollama/ollama/mlxrunner/sample"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 // request is a short-lived struct that carries a completion request through

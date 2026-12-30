@@ -2,10 +2,8 @@ package chat
 
 import (
 	"fmt"
-	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
 )
 
@@ -15,10 +13,11 @@ type Compaction struct {
 }
 
 func (c Compaction) apply(m *chatModel) tea.Cmd {
-	return m.transcript.compacted(m.layout, c, "Manual · /compact")
+	m.transcript.compacted(c, "Manual (/compact)")
+	return nil
 }
 
-func (t *transcript) compacted(l layout, c Compaction, detail string) tea.Cmd {
+func (t *transcript) compacted(c Compaction, detail string) {
 	stats := c.Stats
 	if stats.AfterTokens > 0 {
 		t.tokens, t.estimated = stats.AfterTokens, true
@@ -29,18 +28,17 @@ func (t *transcript) compacted(l layout, c Compaction, detail string) tea.Cmd {
 		if before == after {
 			before, after = formatInteger(stats.BeforeTokens), formatInteger(stats.AfterTokens)
 		}
-		label = fmt.Sprintf("~%s → ~%s tokens", before, after)
+		label = fmt.Sprintf(", %s to %s tokens", before, after)
 	}
 	if stats.KeptTurns == 1 {
-		detail += " · Last turn kept in full"
+		detail += ". Last turn kept in full"
 	} else if stats.KeptTurns > 1 {
-		detail += fmt.Sprintf(" · Last %d turns kept in full", stats.KeptTurns)
+		detail += fmt.Sprintf(". Last %d turns kept in full", stats.KeptTurns)
 	}
 	entry := newChatEntry(chatEntry{
 		role: "compaction_summary", content: agent.CompactionSummaryText(c.Summary), label: label, detail: detail,
 	})
-	t.entries = append(t.entries, entry)
-	return t.printBlock(l, strings.Join(compactionPreview(entry, l.width), "\n")+"\n")
+	t.add(summaryBlock(entry))
 }
 
 func tokenEstimate(tokens int) string {
@@ -48,32 +46,4 @@ func tokenEstimate(tokens int) string {
 		return fmt.Sprintf("%.2gK", float64(tokens)/1024)
 	}
 	return contextLabel(tokens)
-}
-
-func compactionHeading(entry chatEntry, width int, preview bool) string {
-	title := chatMessageIndent + chatToolDoneStyle.Render("•") + " " + chatStrongStyle.Render("Context compacted")
-	space := width - ansi.StringWidth(title)
-	stats, hint := "", ""
-	if preview && entry.content != "" && space >= len("  ctrl+o") {
-		hint = "  ctrl+o"
-		space -= len(hint)
-	}
-	if entry.label != "" && space >= 2+ansi.StringWidth(entry.label) {
-		stats = "  " + entry.label
-		space -= ansi.StringWidth(stats)
-	}
-	if hint != "" && space >= len(" to expand") {
-		hint += " to expand"
-	}
-	return ansi.Truncate(title+chatMetaStyle.Render(stats+hint), width, "…")
-}
-
-func compactionPreview(entry chatEntry, width int) []string {
-	lines := []string{compactionHeading(entry, width, true)}
-	first, _, _ := strings.Cut(strings.TrimSpace(entry.content), "\n")
-	if first != "" && width > 4 {
-		first = strings.ReplaceAll(first, "\t", "    ")
-		lines = append(lines, "    "+chatToolOutputStyle.Render(ansi.Truncate(first, width-4, "…")))
-	}
-	return lines
 }

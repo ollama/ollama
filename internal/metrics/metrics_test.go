@@ -47,6 +47,36 @@ func TestWrite(t *testing.T) {
 	}
 }
 
+func TestTokenCountsOnFinish(t *testing.T) {
+	var m Metrics
+	check := func(step string, prompt, cached, completion uint64) {
+		t.Helper()
+		p, c, n := m.promptTokens.Load(), m.cachedTokens.Load(), m.completionTokens.Load()
+		if p != prompt || c != cached || n != completion {
+			t.Errorf("%s: prompt %d, cached %d, completion %d; want %d, %d, %d", step, p, c, n, prompt, cached, completion)
+		}
+	}
+
+	_, r := m.Start(t.Context())
+	r.Done(10, 4, 5, time.Second)
+	check("before finish", 0, 0, 0)
+	r.Fail(500) // The stream already sent a 200 when parsing failed.
+	r.Finish(200)
+	check("failed stream", 0, 0, 0)
+
+	_, r = m.Start(t.Context())
+	r.Done(10, 4, 5, time.Second)
+	r.Finish(500)
+	check("failed request", 0, 0, 0)
+
+	_, r = m.Start(t.Context())
+	r.Done(10, 4, 5, time.Second)
+	r.Wait()()
+	r.Done(12, 8, 3, time.Second)
+	r.Finish(200)
+	check("two completions", 22, 12, 8)
+}
+
 func TestStatus(t *testing.T) {
 	for status, want := range map[int]string{200: "200", 206: "200", 404: "404", 413: "400", 499: "499", 502: "500", 503: "503", 999: "500"} {
 		var m Metrics

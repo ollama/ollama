@@ -18,7 +18,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	sampler "github.com/ollama/ollama/mlxrunner/sample"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 func prefillChunkSize() int {
@@ -115,7 +115,7 @@ func (r *Runner) Prepare(request *request) (err error) {
 
 	// Launched first so the compile overlaps tokenization and media
 	// preparation as well as prefill.
-	grammar, err := r.grammarEngine.prepare(request.Format)
+	grammar, err := r.grammarEngine.prepare(request.Format, request.ToolGrammar)
 	if err != nil {
 		return err
 	}

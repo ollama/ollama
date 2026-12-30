@@ -193,7 +193,7 @@ var cudaArchsRegex = regexp.MustCompile(
 
 var (
 	cudaRuntimeSORegex  = regexp.MustCompile(`^libcudart\.so\.(\d+)(?:\.(\d+))?`)
-	cudaRuntimeDLLRegex = regexp.MustCompile(`^cudart64_(\d{2})(\d)\.dll$`)
+	cudaRuntimeDLLRegex = regexp.MustCompile(`^cudart64_(\d{2})(\d?)\.dll$`)
 	cudaRuntimeDirRegex = regexp.MustCompile(`^cuda_v(\d+)$`)
 )
 
@@ -258,7 +258,7 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 	for _, arch := range cudaArchs {
 		cudaArchSet[strings.TrimSpace(arch)] = true
 	}
-	cudaRuntimeMajor, cudaRuntimeMinor, hasCUDARuntime := cudaRuntimeVersion(libDirs)
+	cuda := readCUDABuild(libDirs)
 
 	// Parse stdout device lines
 	var devices []ml.DeviceInfo
@@ -353,9 +353,9 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 			setROCmGFXTarget(&dev, nativeDevice.GFXTarget)
 		}
 		setROCmGFXTarget(&dev, rocmGFXOverride)
-		if library == "CUDA" && dev.DriverMajor == 0 && hasCUDARuntime {
-			dev.DriverMajor = cudaRuntimeMajor
-			dev.DriverMinor = cudaRuntimeMinor
+		if library == "CUDA" && dev.DriverMajor == 0 {
+			dev.DriverMajor = cuda.Major
+			dev.DriverMinor = cuda.Minor
 		}
 
 		devices = append(devices, dev)

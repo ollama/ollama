@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/app/store"
@@ -364,6 +365,29 @@ time=2025-07-01T19:33:43.162Z level=INFO source=types.go:130 msg="inference comp
 			}
 		})
 	}
+}
+
+// The log may still be written as it's read.
+func TestGetInferenceInfoLate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		serverLogPath = filepath.Join(t.TempDir(), "server.log")
+		gpu := `level=INFO msg="inference compute" id=0 library=CUDA variant="" compute="" driver=0.0 name="" total="12.0 GiB" available="12.0 GiB"` + "\n"
+		if err := os.WriteFile(serverLogPath, []byte(gpu), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(50*time.Millisecond, func() {
+			os.WriteFile(serverLogPath, []byte(gpu+gpu), 0o644)
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		info, err := GetInferenceInfo(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(info.Computes) != 2 {
+			t.Errorf("read %+v", info)
+		}
+	})
 }
 
 func TestGetInferenceInfoTimeout(t *testing.T) {
