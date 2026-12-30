@@ -90,6 +90,118 @@ func TestWebSearchResponsesWriterNonStreaming(t *testing.T) {
 	}
 }
 
+func TestWebSearchResponsesWriterRunsMultipleSearchCallsInOneTurn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name   string
+		stream bool
+		count  int
+	}{
+		{name: "non-streaming", count: 2},
+		{name: "streaming split chunks", stream: true, count: 2},
+		{name: "streaming over search limit", stream: true, count: maxWebSearchLoops + 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []api.ToolCall
+			for i := range tc.count {
+				query := fmt.Sprintf("query %d", i+1)
+				calls = append(calls, api.ToolCall{
+					ID: fmt.Sprintf("call_%d", i+1),
+					Function: api.ToolCallFunction{
+						Name:      "web_search",
+						Arguments: testArgs(map[string]any{"query": query}),
+					},
+				})
+			}
+			wantCalls := calls[:min(len(calls), maxWebSearchLoops)]
+			queries := []string{}
+			followUps := 0
+			router := gin.New()
+			router.POST("/v1/responses", ResponsesMiddleware(), func(c *gin.Context) {
+				writer := c.Writer.(*WebSearchResponsesWriter)
+				writer.search = func(_ context.Context, query string) (*api.WebSearchResponse, error) {
+					queries = append(queries, query)
+					return &api.WebSearchResponse{Results: []api.WebSearchResult{{Title: query}}}, nil
+				}
+				writer.followUpChat = func(_ context.Context, messages []api.Message, tools api.Tools) (api.ChatResponse, error) {
+					followUps++
+					if len(messages) != 2+len(wantCalls) {
+						t.Fatalf("follow-up messages = %d, want %d", len(messages), 2+len(wantCalls))
+					}
+					assistant := messages[1]
+					if assistant.Role != "assistant" || len(assistant.ToolCalls) != len(wantCalls) {
+						t.Fatalf("assistant message does not contain all searches: %#v", assistant)
+					}
+					for i, call := range wantCalls {
+						result := messages[i+2]
+						if assistant.ToolCalls[i].ID != call.ID || result.Role != "tool" || result.ToolCallID != call.ID ||
+							!strings.Contains(result.Content, extractQueryFromToolCall(&call)) {
+							t.Fatalf("tool result %d does not match %q: %#v", i, call.ID, result)
+						}
+					}
+					if len(wantCalls) == maxWebSearchLoops && len(tools) != 0 {
+						t.Fatalf("follow-up tools = %#v, want web_search disabled at the limit", tools)
+					}
+					return api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "done"}}, nil
+				}
+
+				if tc.stream {
+					for _, call := range calls {
+						if err := json.NewEncoder(c.Writer).Encode(api.ChatResponse{Message: api.Message{ToolCalls: []api.ToolCall{call}}}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if len(queries) != 0 {
+						t.Fatalf("searched before the terminal chunk: %q", queries)
+					}
+					calls = nil
+				}
+				if err := json.NewEncoder(c.Writer).Encode(api.ChatResponse{Done: true, Message: api.Message{ToolCalls: calls}}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			body := fmt.Sprintf(`{"model":"test-model","stream":%t,"input":"search","tools":[{"type":"web_search"}]}`, tc.stream)
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, req)
+			if recorder.Code != http.StatusOK || followUps != 1 || len(queries) != len(wantCalls) {
+				t.Fatalf("status=%d follow-ups=%d queries=%q body=%s", recorder.Code, followUps, queries, recorder.Body)
+			}
+
+			var response openai.ResponsesResponse
+			if tc.stream {
+				for _, block := range strings.Split(recorder.Body.String(), "\n\n") {
+					if data, ok := strings.CutPrefix(block, "event: response.completed\ndata: "); ok {
+						var event struct {
+							Response openai.ResponsesResponse `json:"response"`
+						}
+						if err := json.Unmarshal([]byte(data), &event); err != nil {
+							t.Fatal(err)
+						}
+						response = event.Response
+					}
+				}
+			} else if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if response.Status != "completed" || len(response.Output) != len(wantCalls)+1 {
+				t.Fatalf("unexpected response: %s", recorder.Body)
+			}
+			for i, call := range wantCalls {
+				wantQuery := extractQueryFromToolCall(&call)
+				item := response.Output[i]
+				if queries[i] != wantQuery || item.Type != "web_search_call" || item.Action == nil || item.Action.Query != wantQuery {
+					t.Fatalf("search %d = %q, output = %#v, want %q", i, queries[i], item, wantQuery)
+				}
+			}
+			if response.Output[len(wantCalls)].Type != "message" {
+				t.Fatalf("follow-up answer missing from response: %s", recorder.Body)
+			}
+		})
+	}
+}
+
 func TestWebSearchResponsesWriterStreamingNoSearchStreamsImmediately(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()

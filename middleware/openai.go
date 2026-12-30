@@ -832,20 +832,15 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 		return len(data), nil
 	}
 
-	call, found, mixed := findWebSearchToolCall(response.Message.ToolCalls)
-	if !found {
+	calls := responsesWebSearchCalls(response.Message.ToolCalls)
+	if len(calls) == 0 {
 		return w.inner.writeResponse(data)
 	}
-	if mixed {
-		slog.Debug("preferring web_search tool call over client tool calls in mixed Responses response")
-	}
-	return len(data), w.runAndWrite(response, call)
+	return len(data), w.runAndWrite(response, calls)
 }
 
 func (w *WebSearchResponsesWriter) finishStream() error {
-	var initial api.ChatResponse
-	var call api.ToolCall
-	var found bool
+	initial := w.buffered[len(w.buffered)-1]
 	var observed api.Metrics
 	var contentBuilder strings.Builder
 	var thinkingBuilder strings.Builder
@@ -861,14 +856,9 @@ func (w *WebSearchResponsesWriter) finishStream() error {
 			thinkingBuilder.WriteString(response.Message.Thinking)
 		}
 		toolCalls = append(toolCalls, response.Message.ToolCalls...)
-		if candidate, ok, mixed := findWebSearchToolCall(response.Message.ToolCalls); ok && !found {
-			if mixed {
-				slog.Debug("preferring web_search tool call over client tool calls in mixed Responses response")
-			}
-			initial, call, found = response, candidate, true
-		}
 	}
-	if !found {
+	calls := responsesWebSearchCalls(toolCalls)
+	if len(calls) == 0 {
 		return fmt.Errorf("web_search call disappeared before the terminal chunk")
 	}
 	// Combine model output from all streamed chunks into the initial response so
@@ -877,18 +867,27 @@ func (w *WebSearchResponsesWriter) finishStream() error {
 	initial.Message.Thinking = thinkingBuilder.String()
 	initial.Message.ToolCalls = toolCalls
 	initial.Metrics = observed
-	initial.DoneReason = w.buffered[len(w.buffered)-1].DoneReason
-	return w.runAndWrite(initial, call)
+	return w.runAndWrite(initial, calls)
 }
 
-func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call api.ToolCall) error {
+func responsesWebSearchCalls(toolCalls []api.ToolCall) []api.ToolCall {
+	var calls []api.ToolCall
+	for _, call := range toolCalls {
+		if call.Function.Name == "web_search" {
+			calls = append(calls, call)
+		}
+	}
+	return calls
+}
+
+func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, searchCalls []api.ToolCall) error {
 	ctx, cancel := w.loopContext()
 	defer cancel()
 
 	if w.inner.stream {
 		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 	}
-	final, calls, usage, err := w.runLoop(ctx, initial, call)
+	final, calls, usage, err := w.runLoop(ctx, initial, searchCalls)
 	if err != nil {
 		return w.writeWebSearchError(err, usage)
 	}
@@ -904,7 +903,7 @@ func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call ap
 	return w.writeWebSearchResponse(final, calls, usage)
 }
 
-func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.ChatResponse, call api.ToolCall) (api.ChatResponse, []openai.ResponsesWebSearchCall, api.Metrics, error) {
+func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.ChatResponse, searchCalls []api.ToolCall) (api.ChatResponse, []openai.ResponsesWebSearchCall, api.Metrics, error) {
 	// A search needs another model call even if the tool request stopped normally.
 	limit := optionalIntValue(w.req.MaxOutputTokens)
 	if limit > 0 && initial.EvalCount >= limit {
@@ -917,7 +916,7 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 	messages := append([]api.Message(nil), w.chat.Messages...)
 	tools := append(api.Tools(nil), w.chat.Tools...)
 	usage := initial.Metrics
-	current, currentCall := initial, call
+	current := initial
 	calls := make([]openai.ResponsesWebSearchCall, 0, maxWebSearchLoops)
 	var preSearchThinking strings.Builder
 	var preSearchContent strings.Builder
@@ -933,7 +932,7 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		}
 	}
 
-	for loop := 1; loop <= maxWebSearchLoops; loop++ {
+	for len(calls) < maxWebSearchLoops {
 		// Collect non-web_search tool calls from mixed responses so they can
 		// be surfaced to the client instead of silently dropped.
 		var currentOtherToolCalls []api.ToolCall
@@ -991,57 +990,34 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			}
 		}
 
-		query := extractQueryFromToolCall(&currentCall)
-		if strings.TrimSpace(query) == "" {
-			return api.ChatResponse{}, calls, usage, fmt.Errorf("web_search requires a non-empty string query")
-		}
-		responseCall := openai.ResponsesWebSearchCall{
-			ID:     fmt.Sprintf("ws_%s_%d", strings.TrimPrefix(w.inner.responseID, "resp_"), loop),
-			Type:   "web_search_call",
-			Status: "completed",
-			Action: &openai.ResponsesWebSearchAction{Type: "search", Query: query},
-		}
-		outputIndex := 0
-		if w.inner.stream {
-			var events []openai.ResponsesStreamEvent
-			outputIndex, events = w.inner.converter.StartWebSearchCall(responseCall)
-			for _, event := range events {
-				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-					return api.ChatResponse{}, calls, usage, err
-				}
+		// Keep calls from a model turn together, followed by their results.
+		searchCalls = searchCalls[:min(len(searchCalls), maxWebSearchLoops-len(calls))]
+		messages = append(messages, api.Message{
+			Role:      "assistant",
+			Content:   current.Message.Content,
+			Thinking:  current.Message.Thinking,
+			ToolCalls: searchCalls,
+		})
+		for _, call := range searchCalls {
+			responseCall, result, err := w.runSearch(ctx, call, len(calls)+1)
+			if err != nil {
+				return api.ChatResponse{}, calls, usage, err
 			}
+			calls = append(calls, responseCall)
+			messages = append(messages, result)
 		}
-		slog.Debug("executing Responses web search", "loop", loop)
-		searchResponse, err := w.webSearch(ctx, query)
-		if err != nil {
-			return api.ChatResponse{}, calls, usage, err
-		}
-		slog.Debug("completed Responses web search", "loop", loop, "results", len(searchResponse.Results))
-		if w.inner.stream {
-			for _, event := range w.inner.converter.FinishWebSearchCall(responseCall, outputIndex) {
-				if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
-					return api.ChatResponse{}, calls, usage, err
-				}
-			}
-		}
-		calls = append(calls, responseCall)
-
-		resultContent := formatResponsesWebSearchResults(searchResponse.Results)
-		if loop == maxWebSearchLoops {
+		if len(calls) == maxWebSearchLoops {
 			tools = slices.DeleteFunc(tools, func(tool api.Tool) bool {
 				return tool.Function.Name == "web_search"
 			})
-			resultContent += "\nThe web search limit for this response has been reached. Continue using the available results and state any limitations."
+			messages[len(messages)-1].Content += "\nThe web search limit for this response has been reached. Continue using the available results and state any limitations."
 		}
-		messages = append(messages,
-			buildWebSearchAssistantMessage(current, currentCall),
-			api.Message{Role: "tool", ToolCallID: currentCall.ID, Content: resultContent},
-		)
 		if limit > 0 {
 			w.chat.Options["num_predict"] = limit - usage.EvalCount
 		}
 		var followUp api.ChatResponse
 		var followUpOutputStreamed bool
+		var err error
 		if w.inner.stream {
 			followUp, followUpOutputStreamed, err = w.callFollowUpStream(ctx, messages, tools)
 		} else {
@@ -1059,10 +1035,8 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		}
 		usage.EvalCount += followUp.Metrics.EvalCount
 
-		next, hasWebSearch, mixed := findWebSearchToolCall(followUp.Message.ToolCalls)
-		if mixed {
-			slog.Debug("preferring web_search tool call over client tool calls in mixed Responses followup")
-		}
+		searchCalls = responsesWebSearchCalls(followUp.Message.ToolCalls)
+		hasWebSearch := len(searchCalls) > 0
 		if hasWebSearch && limit > 0 && usage.EvalCount >= limit {
 			followUp.DoneReason = "length"
 		}
@@ -1074,7 +1048,7 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			followUp.Metrics = usage
 			return followUp, calls, usage, nil
 		}
-		current, currentCall = followUp, next
+		current = followUp
 		currentOutputStreamed = followUpOutputStreamed
 	}
 
@@ -1082,6 +1056,47 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 	w.preSearchContent = preSearchContent.String()
 	w.otherToolCalls = otherToolCalls
 	return current, calls, usage, fmt.Errorf("web_search exceeded the maximum of %d calls", maxWebSearchLoops)
+}
+
+func (w *WebSearchResponsesWriter) runSearch(ctx context.Context, call api.ToolCall, index int) (openai.ResponsesWebSearchCall, api.Message, error) {
+	query := extractQueryFromToolCall(&call)
+	if strings.TrimSpace(query) == "" {
+		return openai.ResponsesWebSearchCall{}, api.Message{}, fmt.Errorf("web_search requires a non-empty string query")
+	}
+	responseCall := openai.ResponsesWebSearchCall{
+		ID:     fmt.Sprintf("ws_%s_%d", strings.TrimPrefix(w.inner.responseID, "resp_"), index),
+		Type:   "web_search_call",
+		Status: "completed",
+		Action: &openai.ResponsesWebSearchAction{Type: "search", Query: query},
+	}
+	outputIndex := 0
+	if w.inner.stream {
+		var events []openai.ResponsesStreamEvent
+		outputIndex, events = w.inner.converter.StartWebSearchCall(responseCall)
+		for _, event := range events {
+			if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
+				return openai.ResponsesWebSearchCall{}, api.Message{}, err
+			}
+		}
+	}
+	slog.Debug("executing Responses web search", "search", index)
+	response, err := w.webSearch(ctx, query)
+	if err != nil {
+		return openai.ResponsesWebSearchCall{}, api.Message{}, err
+	}
+	slog.Debug("completed Responses web search", "search", index, "results", len(response.Results))
+	if w.inner.stream {
+		for _, event := range w.inner.converter.FinishWebSearchCall(responseCall, outputIndex) {
+			if err := w.inner.writeEvent(event.Event, event.Data); err != nil {
+				return openai.ResponsesWebSearchCall{}, api.Message{}, err
+			}
+		}
+	}
+	return responseCall, api.Message{
+		Role:       "tool",
+		ToolCallID: call.ID,
+		Content:    formatResponsesWebSearchResults(response.Results),
+	}, nil
 }
 
 func (w *WebSearchResponsesWriter) loopContext() (context.Context, context.CancelFunc) {
