@@ -9,7 +9,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/nn"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 const architecture = "NemoChonkForCausalLM"
@@ -45,8 +45,6 @@ type Model struct {
 // Block is one decoder block: a mixer and an optional feed-forward, each
 // reading from and writing to the wide residual streams.
 type Block struct {
-	Spec BlockSpec
-
 	MixerNorm *nn.RMSNorm
 	MixerConn *wideConnection
 	GDP       *gatedDeltaProduct

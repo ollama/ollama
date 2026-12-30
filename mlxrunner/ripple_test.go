@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -553,6 +555,19 @@ type rippleDFlash2Response struct {
 	forwards []rippleDraftForward
 }
 
+// A new prefix length can trigger native kernel compilation partway through
+// the test. Under -race on macOS this can exceed the usual deadlock guard.
+func rippleDFlash2Timeout() time.Duration {
+	if build, ok := debug.ReadBuildInfo(); ok && runtime.GOOS == "darwin" {
+		for _, setting := range build.Settings {
+			if setting.Key == "-race" {
+				return 2 * time.Minute
+			}
+		}
+	}
+	return 30 * time.Second
+}
+
 func runRippleDFlash2Request(t *testing.T, r *Runner, prompt string, count int) rippleDFlash2Response {
 	t.Helper()
 	d := r.spec.draft.(*rippleDFlash2Observer)
@@ -560,7 +575,7 @@ func runRippleDFlash2Request(t *testing.T, r *Runner, prompt string, count int) 
 	request := rippleRunnerRequest(t, r, prompt, count)
 	// The shared helper requests logprobs, which would silently park drafting.
 	request.SamplerOpts.Logprobs, request.SamplerOpts.TopLogprobs = false, 0
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), rippleDFlash2Timeout())
 	defer cancel()
 	request.Ctx = ctx
 	if err := runRippleScheduledRequest(r, request); err != nil {

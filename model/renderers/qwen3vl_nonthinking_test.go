@@ -11,7 +11,6 @@ func TestQwen3VLNonThinkingRenderer(t *testing.T) {
 	tests := []struct {
 		name       string
 		msgs       []api.Message
-		images     []api.ImageData
 		tools      []api.Tool
 		useImgTags bool
 		expected   string

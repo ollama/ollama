@@ -3,7 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -106,6 +108,64 @@ func TestGenerateParseErrorMidStreamDoesNotWedge(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("generate handler did not return after a parse error")
+	}
+}
+
+func TestChatCutOffToolCall(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		call       = "<atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">/a\n/b</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+		unfinished = "<atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"text\">For example:\n"
+	)
+	for _, tt := range []struct {
+		reply       string
+		reason      llm.DoneReason
+		code, calls int
+	}{
+		{` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonLength, http.StatusOK, 0},
+		{` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="text">See </atem:function_calls>`, llm.DoneReasonLength, http.StatusOK, 0},
+		{" to=write<|message|>" + call + "<atem:function_calls>\n<atem:inv", llm.DoneReasonLength, http.StatusOK, 1},
+		{" to=write<|message|>" + call + "<atem:func", llm.DoneReasonLength, http.StatusOK, 1},
+		// Either a file that shows a whole call and is cut off, or a finished one
+		// that shows the start of a call. Only the token limit tells.
+		{" to=write<|message|>" + unfinished + call, llm.DoneReasonLength, http.StatusOK, 0},
+		{" to=write<|message|>" + unfinished + call, llm.DoneReasonStop, http.StatusOK, 1},
+		{" to=write<|message|>" + unfinished + strings.Replace(call, "/b", "<|eom|> to=user<|message|>/b", 1), llm.DoneReasonLength, http.StatusOK, 0},
+		{" to=write<|message|>" + strings.TrimSuffix(call, "</atem:function_calls>") + "<atem:invoke", llm.DoneReasonLength, http.StatusOK, 1},
+		{` to=write<|message|><atem:function_calls><atem:invoke name="write"><atem:parameter name="path">/a`, llm.DoneReasonStop, http.StatusInternalServerError, 0},
+		// The token limit doesn't excuse a call that isn't cut off.
+		{" to=write<|message|>" + strings.Replace(call, "/b", "</atem:parameter><atem:parameter name=\"path\">/b", 1), llm.DoneReasonLength, http.StatusInternalServerError, 0},
+	} {
+		mock := mockRunner{
+			CompletionFn: func(ctx context.Context, r llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
+				fn(llm.CompletionResponse{Content: tt.reply, Done: true, DoneReason: tt.reason})
+				return nil
+			},
+		}
+		s := newServerWithMockRunner(t, &mock)
+		createParserModel(t, s, "cut-off", "glimmer")
+
+		stream := false
+		w := createRequest(t, s.ChatHandler, api.ChatRequest{
+			Model:    "cut-off",
+			Messages: []api.Message{{Role: "user", Content: "hello"}},
+			Tools:    api.Tools{{Function: api.ToolFunction{Name: "write"}}},
+			Stream:   &stream,
+		})
+		if w.Code != tt.code {
+			t.Errorf("%q, done reason %s: got %d, want %d: %s", tt.reply, tt.reason, w.Code, tt.code, w.Body.String())
+		}
+		if tt.code != http.StatusOK {
+			continue
+		}
+		var resp api.ChatResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Message.ToolCalls) != tt.calls || resp.Message.Content != "" {
+			t.Errorf("%q, done reason %s: got %d calls and %q, want %d calls", tt.reply, tt.reason, len(resp.Message.ToolCalls), resp.Message.Content, tt.calls)
+		}
 	}
 }
 

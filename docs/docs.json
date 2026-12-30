@@ -163,6 +163,7 @@
               "/cli",
               "/modelfile",
               "/context-length",
+              "/metrics",
               "/linux",
               "/macos",
               "/windows",

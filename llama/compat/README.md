@@ -27,13 +27,20 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   It currently touches `src/llama-model-loader.cpp` and `tools/mtmd/mtmd-model.cpp`
   (the file upstream refactored and renamed from `tools/mtmd/clip.cpp`, first
   seen at b12257, upstream #31865).
+- `002-vulkan-rdna2-flash-attn.patch` - turns off the scalar flash attention
+  tuning from upstream #34153 at head size 64 on RDNA2 cards with AMD's Windows
+  driver, where it more than halves prompt speed. Remove it once upstream fixes
+  this.
+- `003-draft-compute-logs.patch` - prefixes the draft context's compute buffer
+  logs with `draft_` so Ollama can track which pool grows after model load.
+  Remove it once upstream identifies the context in these messages.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under
   this directory by numeric filename order.
 
 The compatibility source files stay in this directory and are linked into the
-fetched llama.cpp targets. The patch file only adds call sites.
+fetched llama.cpp targets. `001-llama-cpp-hooks.patch` only adds call sites.
 
 ## Load-Time Hooks
 
@@ -113,7 +120,7 @@ dispatching them from `translate_metadata` / `translate_clip_metadata`. For
 monolithic vision models, also update the `compatClipArches` allowlist in
 `llm/llama_server.go` so Ollama passes the main GGUF as `--mmproj`.
 
-## Regenerating the Patch File
+## Regenerating the Patch Files
 
 After a llama.cpp bump moves the insertion points, re-apply the edits to a
 fresh checkout and run:
@@ -124,6 +131,12 @@ git diff -- \
     src/llama-model-loader.cpp \
     tools/mtmd/mtmd-model.cpp \
     > /path/to/ollama/llama/compat/001-llama-cpp-hooks.patch
+git diff -- \
+    ggml/src/ggml-vulkan/ggml-vulkan.cpp \
+    > /path/to/ollama/llama/compat/002-vulkan-rdna2-flash-attn.patch
+git diff -- \
+    src/llama-context.cpp \
+    > /path/to/ollama/llama/compat/003-draft-compute-logs.patch
 ```
 
 ## Implementation Notes

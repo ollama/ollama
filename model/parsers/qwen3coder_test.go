@@ -24,7 +24,6 @@ func TestQwenParserStreaming(t *testing.T) {
 	cases := []struct {
 		desc  string
 		steps []step
-		only  bool
 	}{
 		{
 			desc: "simple message streamed word by word",
@@ -345,18 +344,7 @@ func TestQwenParserStreaming(t *testing.T) {
 		},
 	}
 
-	anyOnlies := false
 	for _, tc := range cases {
-		if tc.only {
-			anyOnlies = true
-		}
-	}
-
-	for _, tc := range cases {
-		if anyOnlies && !tc.only {
-			continue
-		}
-
 		t.Run(tc.desc, func(t *testing.T) {
 			parser := Qwen3CoderParser{}
 
@@ -697,6 +685,30 @@ func TestQwenToolCallValueParsing(t *testing.T) {
 			paramType: api.PropertyType{"number"},
 			raw:       "1.23e5",
 			want:      123000, // Will be int since it has no decimal part
+		},
+		{
+			desc:      "large whole number stays exact",
+			paramType: api.PropertyType{"number"},
+			raw:       "9007199254740993",
+			want:      int64(9007199254740993),
+		},
+		{
+			desc:      "whole number beyond int64",
+			paramType: api.PropertyType{"number"},
+			raw:       "1e20",
+			want:      1e20,
+		},
+		{
+			desc:      "negative whole number beyond int64",
+			paramType: api.PropertyType{"string", "number"},
+			raw:       "-18446744073709551616",
+			want:      -18446744073709551616.0,
+		},
+		{
+			desc:      "smallest int64 with a decimal point",
+			paramType: api.PropertyType{"number"},
+			raw:       "-9223372036854775808.0",
+			want:      int64(-1 << 63),
 		},
 		{
 			desc:      "scientific notation negative",
@@ -1334,5 +1346,27 @@ func TestOverlapFunction(t *testing.T) {
 				t.Errorf("overlap(%q, %q) = %d, want %d", tc.s, tc.delim, got, tc.want)
 			}
 		})
+	}
+}
+
+// JSON has no NaN or infinity, so returning one empties the whole response.
+func TestNonFiniteArgumentsStayText(t *testing.T) {
+	for name, parse := range map[string]func(string) any{
+		"typed":         func(s string) any { return parseTypedToolValue(s, api.PropertyType{"number"}) },
+		"functiongemma": func(s string) any { return (&FunctionGemmaParser{}).parseValue(s) },
+		"lfm2": func(s string) any {
+			v, _ := parsePythonLiteral(s)
+			return v
+		},
+		"olmo3": func(s string) any {
+			v, _ := parseOlmo3Value(s)
+			return v
+		},
+	} {
+		for _, value := range []string{"NaN", "nan", "Infinity", "-inf", "1e400"} {
+			if got := parse(value); got != value {
+				t.Errorf("%s: %s became %v (%T)", name, value, got, got)
+			}
+		}
 	}
 }

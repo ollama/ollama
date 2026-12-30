@@ -2,16 +2,24 @@ package logutil
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
 
 const LevelTrace slog.Level = -8
 
+// NewLogger returns a text logger that writes the home folder as ~.
 func NewLogger(w io.Writer, level slog.Level) *slog.Logger {
+	sep := string(filepath.Separator)
+	home, _ := os.UserHomeDir()
+	home = strings.TrimRight(home, sep)
+
 	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{
 		Level:     level,
 		AddSource: true,
@@ -25,6 +33,13 @@ func NewLogger(w io.Writer, level slog.Level) *slog.Logger {
 			case slog.SourceKey:
 				if source, ok := attr.Value.Any().(*slog.Source); ok {
 					source.File = filepath.Base(source.File)
+				}
+			default:
+				if kind := attr.Value.Kind(); home != "" && (kind == slog.KindString || kind == slog.KindAny) {
+					s := fmt.Sprintf("%+v", attr.Value.Any())
+					if short := strings.ReplaceAll(s, home+sep, "~"+sep); short != s {
+						attr.Value = slog.StringValue(short)
+					}
 				}
 			}
 			return attr

@@ -1,0 +1,193 @@
+package chat
+
+import (
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/cmd/tui"
+)
+
+type overlay struct {
+	approval *approvalPrompt
+	picker   *tui.SelectorModel
+	command  string
+}
+
+type pickerItemsMsg struct {
+	picker  *tui.SelectorModel
+	current string
+	items   []tui.SelectItem
+	err     error
+}
+
+type SystemPrompt string
+
+func (p SystemPrompt) apply(m *chatModel) tea.Cmd {
+	text := tui.TerminalText(string(p))
+	if text == "" {
+		text = "No system prompt"
+	}
+	return m.openPage("System prompt", func(width int) []string {
+		return strings.Split(ansi.Wrap(text, width, ""), "\n")
+	})
+}
+
+type Preview struct {
+	Request  api.ChatRequest
+	Estimate int
+}
+
+func (p Preview) apply(m *chatModel) tea.Cmd {
+	p.Request.Messages = m.state.displayMessages(p.Request.Messages)
+	debug := &chatPromptDebug{request: p.Request, tokens: p.Estimate, window: m.state.Context}
+	return m.openPage("Prompt", debug.promptDebugLines)
+}
+
+func (m *chatModel) openPage(title string, lines func(int) []string) tea.Cmd {
+	if m.overlay.picker != nil || m.overlay.approval != nil || m.transcript.reading() {
+		return nil
+	}
+	m.transcript.closeReader() // There's only one full screen.
+	m.transcript.page = &textPage{title: title, lines: lines}
+	m.transcript.steps = append(m.transcript.steps, step{page: 1}) // Without the wheel, so text can be selected.
+	return nil
+}
+
+func (t *transcript) reading() bool {
+	return t.page != nil
+}
+
+// elsewhere is while the full screen covers the conversation.
+func (t *transcript) elsewhere() bool { return t.reading() || t.reader != nil }
+
+func (t *transcript) closePage() {
+	if t.reading() {
+		t.page = nil
+		t.steps = append(t.steps, step{page: -1})
+	}
+}
+
+type Picker struct {
+	Command, Title, Current string
+	Items                   []tui.SelectItem
+	RefreshItems            func() ([]tui.SelectItem, error)
+}
+
+func (p Picker) apply(m *chatModel) tea.Cmd {
+	if m.overlay.picker != nil || m.overlay.approval != nil || m.transcript.reading() {
+		return nil
+	}
+	picker := tui.NewModelSelectorModel(p.Title, p.Items, p.Current, "")
+	m.overlay.picker, m.overlay.command = &picker, p.Command
+	if p.RefreshItems == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		items, err := p.RefreshItems()
+		return pickerItemsMsg{picker: &picker, current: p.Current, items: items, err: err}
+	}
+}
+
+func (o *overlay) pickerKey(k tea.KeyMsg) string {
+	switch k.String() {
+	case "esc", "ctrl+c":
+		*o = overlay{}
+	case "enter":
+		if item, ok := o.picker.SelectedItem(); ok {
+			arg := item.Value
+			if arg == "" {
+				arg = item.Name
+			}
+			command := o.command + " " + arg
+			*o = overlay{}
+			return command
+		}
+	default:
+		o.picker.UpdateNavigation(k)
+	}
+	return ""
+}
+
+// Home-folder and project skill prompts have no grantable scope. Both need
+// an explicit answer, even if Shift+Tab would otherwise switch to Full.
+func (m *chatModel) permissionKey(k tea.KeyMsg) bool {
+	o, s := &m.overlay, m.state
+	var decision *agent.Approval
+	if k.Type == tea.KeyShiftTab && s.Permissions != nil && !k.Paste {
+		if o.approval != nil && len(approvalScopes(o.approval.req)) == 0 {
+			return false
+		}
+		if m.cyclePermissions() == agent.ApprovalModeFull && o.approval != nil {
+			decision = &agent.Approval{Decision: agent.ApproveOnce}
+		}
+	} else if o.approval != nil {
+		decision = o.approval.choose(k)
+	}
+	if decision == nil {
+		return false
+	}
+	label := "Approved by you (once)"
+	if !decision.Allowed() {
+		label = "Denied by you"
+	} else if _, scoped := decision.Decision.(agent.ApproveScopes); scoped {
+		label = "Approved by you (this session)"
+	} else if k.Type == tea.KeyShiftTab {
+		label = "Approved by you (full access)"
+	}
+	for _, call := range o.approval.req.Calls {
+		m.transcript.live.recordApproval(call.ToolCallID, toolApproval{review: o.approval.req.DeniedReview, manual: label})
+	}
+	o.approval.answer <- *decision
+	o.approval = nil
+	return true
+}
+
+type textPage struct {
+	title  string
+	lines  func(width int) []string
+	scroll int
+}
+
+// room is how many rows the title and the keys leave.
+func (m *textPage) room(l layout) int { return max(1, l.height-4) }
+
+func (m *textPage) move(delta int, l layout) {
+	limit := max(0, len(m.lines(l.text()))-m.room(l))
+	m.scroll = clamp(clamp(m.scroll, 0, limit)+delta, 0, limit)
+}
+
+func (m *textPage) key(k tea.KeyMsg, l layout) {
+	page := m.room(l)
+	switch k.Type {
+	case tea.KeyUp, tea.KeyCtrlP:
+		m.move(-1, l)
+	case tea.KeyDown, tea.KeyCtrlN:
+		m.move(1, l)
+	case tea.KeyPgUp:
+		m.move(-page, l)
+	case tea.KeyPgDown:
+		m.move(page, l)
+	case tea.KeyHome, tea.KeyCtrlHome:
+		m.scroll = 0
+	case tea.KeyEnd, tea.KeyCtrlEnd:
+		m.move(len(m.lines(l.text())), l)
+	}
+}
+
+func (m *textPage) render(l layout) string {
+	m.move(0, l)
+	body := m.lines(l.text())
+	body = body[m.scroll:min(len(body), m.scroll+m.room(l))]
+	rows := append([]string{bold.Render(m.title), ""}, body...)
+	for len(rows) < l.height-2 {
+		rows = append(rows, "")
+	}
+	for i, row := range rows {
+		rows[i] = clipRenderedLine(row, l.width)
+	}
+	return strings.Join(append(rows, "", keys("↑↓", "to scroll", "Esc", "to close")), "\n")
+}
