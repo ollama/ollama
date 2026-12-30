@@ -40,7 +40,7 @@ test("collects the bundled packages and requires their full license texts", asyn
       configFile: false,
       logLevel: "silent",
       plugins: [appLicenses()],
-      build: { rollupOptions: { input: join(parent, "index.js") } },
+      build: { rolldownOptions: { input: join(parent, "index.js") } },
     });
   await assert.rejects(generate(), /Missing license for child@2\.0\.0/);
   writeFileSync(join(child, "license-MIT.txt"), "Shared license");
@@ -58,4 +58,14 @@ test("collects the bundled packages and requires their full license texts", asyn
   assert.ok(
     notices().startsWith("@example/ui@1.0.0\nchild@2.0.0\n\nShared license\n"),
   );
+});
+
+test("includes the app's bundled and inlined stylesheets in APP_LICENSE", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "app-licenses-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  await build({ logLevel: "silent", build: { outDir: join(root, "dist") } });
+
+  const notices = readFileSync(join(root, ".vite/APP_LICENSE"), "utf8");
+  assert.match(notices, /^katex@/m);
+  assert.match(notices, /^tailwindcss@/m);
 });

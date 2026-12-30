@@ -1,5 +1,6 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { normalizePath } from "vite";
 
 const licenseFile =
@@ -61,10 +62,13 @@ export function appLicenses() {
       }
       if (!dirs.size)
         throw new Error("No bundled packages found for APP_LICENSE");
-      // CSS imports can be inlined before Rollup sees the JS modules.
-      this.getWatchFiles()
-        .filter((file) => file.endsWith(".css"))
-        .forEach(collect);
+      for (const id of this.getModuleIds()) {
+        if (!id.endsWith(".css")) continue;
+        collect(id);
+        // Tailwind inlines its stylesheet into src/index.css before bundling.
+        if (normalizePath(id).endsWith("/src/index.css"))
+          collect(fileURLToPath(import.meta.resolve("tailwindcss/index.css")));
+      }
 
       const notices = new Map();
       for (const dir of [...dirs].sort()) {
