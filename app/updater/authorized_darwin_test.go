@@ -7,9 +7,47 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+func TestUpdatePeerPreservesDeadlines(t *testing.T) {
+	// A full temporary path can exceed the macOS Unix socket path limit.
+	t.Chdir(t.TempDir())
+	addr := &net.UnixAddr{Name: "socket", Net: "unix"}
+	listener, err := net.ListenUnix("unix", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	client, err := net.DialUnix("unix", nil, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	for _, conn := range []*net.UnixConn{client, server} {
+		uid, pid, err := updatePeer(conn)
+		if err != nil || uid != uint32(os.Geteuid()) || pid != os.Getpid() {
+			t.Fatalf("peer uid=%d pid=%d err=%v", uid, pid, err)
+		}
+	}
+	// Wake a blocking socket if a regression prevents the deadline from firing.
+	stop := time.AfterFunc(time.Second, func() { server.CloseWrite() })
+	defer stop.Stop()
+	if err := client.SetReadDeadline(time.Now().Add(10 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read from silent peer: %v", err)
+	}
+}
 
 func TestAuthorizedInstall(t *testing.T) {
 	const binary = "Contents/MacOS/Ollama"

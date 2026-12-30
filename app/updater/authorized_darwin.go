@@ -55,16 +55,35 @@ func requestAuthorizedInstall(archive *os.File, original os.FileInfo, submit fun
 		return fmt.Errorf("wait for macOS installer: %w", err)
 	}
 	defer conn.Close()
-	peer, err := conn.File()
-	if err != nil {
-		return err
-	}
-	defer peer.Close()
-	cred, err := unix.GetsockoptXucred(int(peer.Fd()), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
-	if err != nil || cred.Uid != 0 {
+	uid, _, err := updatePeer(conn)
+	if err != nil || uid != 0 {
 		return errors.New("unexpected macOS installer")
 	}
 	return sendUpdate(conn, archive, original)
+}
+
+func updatePeer(conn *net.UnixConn) (uint32, int, error) {
+	// File().Fd() puts the shared socket in blocking mode, defeating deadlines.
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return 0, 0, err
+	}
+	var cred *unix.Xucred
+	var pid int
+	var peerErr error
+	err = raw.Control(func(fd uintptr) {
+		cred, peerErr = unix.GetsockoptXucred(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
+		if peerErr == nil {
+			pid, peerErr = unix.GetsockoptInt(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERPID)
+		}
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	if peerErr != nil {
+		return 0, 0, peerErr
+	}
+	return cred.Uid, pid, nil
 }
 
 func bundleFileID(info os.FileInfo) string {
@@ -109,12 +128,7 @@ func RunAuthorizedInstall(socket, parentPID string) error {
 		return err
 	}
 	defer conn.Close()
-	peer, err := conn.File()
-	if err != nil {
-		return err
-	}
-	defer peer.Close()
-	pid, err := unix.GetsockoptInt(int(peer.Fd()), unix.SOL_LOCAL, unix.LOCAL_PEERPID)
+	_, pid, err := updatePeer(conn)
 	if err != nil || strconv.Itoa(pid) != parentPID {
 		return errors.New("unexpected update requester")
 	}
