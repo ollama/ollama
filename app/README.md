@@ -7,6 +7,9 @@
 
 ## Development
 
+Building the UI requires Node.js 22.12 or later and npm. To match CI, use
+Node.js 26 LTS (`nvm use` in the `app` directory).
+
 ### Run the desktop app
 
 From the repository root, install the frontend dependencies and build the UI that Go embeds in the app.

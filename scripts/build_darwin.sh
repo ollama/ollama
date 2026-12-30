@@ -202,10 +202,8 @@ _build_macapp() {
         exit 1
     fi
 
-    cd app/ui/app
-    npm install
-    npm run build
-    cd ../../..
+    npm ci --prefix app/ui/app
+    go generate ./app/ui
 
     # Build the Ollama.app bundle
     rm -rf dist/Ollama.app

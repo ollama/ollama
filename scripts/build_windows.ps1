@@ -932,35 +932,13 @@ function prepareApp {
         exit 1
     }
 
-
-    Push-Location app/ui/app
-    npm install
-    if ($LASTEXITCODE -ne 0) { 
-        Write-Output "ERROR: npm install failed with exit code $LASTEXITCODE"
+    npm ci --prefix app/ui/app
+    if ($LASTEXITCODE -ne 0) {
+        Write-Output "ERROR: npm ci failed with exit code $LASTEXITCODE"
         exit $LASTEXITCODE
     }
 
-    Write-Output "Building React application..."
-    npm run build
-    if ($LASTEXITCODE -ne 0) { 
-        Write-Output "ERROR: npm run build failed with exit code $LASTEXITCODE"
-        exit $LASTEXITCODE
-    }
-
-    # Check if dist directory exists and has content
-    if (!(Test-Path "dist")) {
-        Write-Output "ERROR: dist directory was not created by npm run build"
-        exit 1
-    }
-
-    $distFiles = Get-ChildItem "dist" -Recurse
-    if ($distFiles.Count -eq 0) {
-        Write-Output "ERROR: dist directory is empty after npm run build"
-        exit 1
-    }
-
-    Pop-Location
-
+    # app/ui runs the frontend build as part of go generate.
     Write-Output "Running go generate"
     & go generate ./...
     if ($LASTEXITCODE -ne 0) { exit($LASTEXITCODE)}
@@ -973,6 +951,10 @@ function buildApp {
     param (
         [string]$arch
     )
+    if (!(Test-Path "app/ui/app/dist/index.html" -PathType Leaf)) {
+        Write-Output "ERROR: the UI build did not produce dist/index.html"
+        exit 1
+    }
 	& go build -trimpath -ldflags "-s -w -H windowsgui -X=github.com/ollama/ollama/app/version.Version=$script:VERSION" -o .\dist\windows-ollama-app-${arch}.exe ./app/cmd/app/
     if ($LASTEXITCODE -ne 0) { exit($LASTEXITCODE)}
 }
