@@ -992,7 +992,30 @@ func gemma4FindValueStartForKey(s, key string, searchStart int) (int, bool) {
 }
 
 func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) int {
-	for i := start; i < len(s); i++ {
+	end := gemma4TrimRightSpaceIndex(s)
+	if end > start && s[end-1] == '}' {
+		end-- // The tool call's closing brace is not part of the raw value.
+	} else {
+		end = len(s)
+	}
+
+	// Each open brace stores the first possible sibling boundary inside it.
+	// A matching close confirms that the comma was part of the raw object;
+	// an unfinished block (e.g. "try {") may still precede a real sibling.
+	var pending []int
+	for i := start; i < end; i++ {
+		if stringEnd := gemma4StringEnd(s, i); stringEnd != -1 && stringEnd <= end {
+			i = stringEnd - 1
+			continue
+		}
+		switch s[i] {
+		case '{':
+			pending = append(pending, -1)
+		case '}':
+			if len(pending) > 0 {
+				pending = pending[:len(pending)-1]
+			}
+		}
 		if s[i] != ',' {
 			continue
 		}
@@ -1016,16 +1039,22 @@ func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) 
 		colon := gemma4SkipSpace(s, keyEnd)
 		if colon < len(s) && s[colon] == ':' {
 			if _, ok := props.Get(key); ok {
-				return i
+				if len(pending) == 0 {
+					return i
+				}
+				if last := len(pending) - 1; pending[last] == -1 {
+					pending[last] = i
+				}
 			}
 		}
 	}
 
-	end := gemma4TrimRightSpaceIndex(s)
-	if end > start && s[end-1] == '}' {
-		return end - 1
+	for _, candidate := range pending {
+		if candidate != -1 {
+			return candidate
+		}
 	}
-	return len(s)
+	return end
 }
 
 func gemma4ValueStartsStructured(s string, pos int) bool {

@@ -1943,3 +1943,55 @@ func TestGemma4Parser_RawLiteralPrefixBeforeQuotedKey(t *testing.T) {
 		})
 	}
 }
+
+func TestGemma4Parser_RawObjectBeforeQuotedSibling(t *testing.T) {
+	const object = `const cfg = {"name":"x","path":"y"};`
+	tests := []struct {
+		name, raw, args string
+	}{
+		{"terminal_raw_object", object, `path:<|"|>a.js<|"|>,content:` + object},
+		{"following_bare_key", object, `content:` + object + `,path:"a.js"`},
+		{"following_quoted_key", object, `content:` + object + `,"path":"a.js"`},
+		{"following_escaped_key", object, `content:` + object + `,"p\u0061th":"a.js"`},
+		{"brace_in_quoted_string", `const cfg = {"name":"}","path":"y"};`, `content:const cfg = {"name":"}","path":"y"};,"path":"a.js"`},
+		{"escaped_quote_and_brace", `const cfg = {"name":"\"}","path":"y"};`, `content:const cfg = {"name":"\"}","path":"y"};,"path":"a.js"`},
+		{"nested_objects", `const cfg = {"inner":{"name":"x","path":"y"},"path":"z"};`, `content:const cfg = {"inner":{"name":"x","path":"y"},"path":"z"};,"path":"a.js"`},
+		{"bare_inside_object", `const cfg = {name:"x",path:"y"};`, `content:const cfg = {name:"x",path:"y"};,"path":"a.js"`},
+		{"closed_object_inside_open_block", `try { const cfg = {"name":"x","path":"y"};`, `content:try { const cfg = {"name":"x","path":"y"};,"path":"a.js"`},
+		{"unclosed_brace_control", `try {`, `content:try {,"path":"a.js"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := `<|tool_call>call:write{` + tt.args + `}<tool_call|>`
+			want := []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "write",
+				Arguments: testArgs(map[string]any{"path": "a.js", "content": tt.raw}),
+			}}}
+			check := func(chunks []string) {
+				t.Helper()
+				parser := &Gemma4Parser{hasThinkingSupport: true}
+				parser.Init([]api.Tool{gemma4TestStringTool("write", "path", "content")}, nil, &api.ThinkValue{Value: false})
+				var calls []api.ToolCall
+				for i, chunk := range chunks {
+					_, _, got, err := parser.Add(chunk, i == len(chunks)-1)
+					if err != nil {
+						t.Fatalf("chunks %q: %v", chunks, err)
+					}
+					calls = append(calls, got...)
+				}
+				if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+					t.Fatalf("chunks %q: tool calls mismatch (-want +got):\n%s", chunks, diff)
+				}
+			}
+			check([]string{input})
+			for i := 1; i < len(input); i++ {
+				check([]string{input[:i], input[i:]})
+			}
+			bytes := make([]string, len(input))
+			for i := range bytes {
+				bytes[i] = input[i : i+1]
+			}
+			check(bytes)
+		})
+	}
+}
