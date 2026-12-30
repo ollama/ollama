@@ -371,6 +371,7 @@ function EditBox({ chat, block: b }: { chat: string; block: Block }) {
   const [sending, setSending] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
   const bubble = useSnug(text);
+  const direction = messageDirection(text);
   useEffect(() => {
     const el = box.current!;
     const at = el.value.length;
@@ -408,7 +409,7 @@ function EditBox({ chat, block: b }: { chat: string; block: Block }) {
           field={
             <div
               ref={bubble}
-              dir={messageDirection(text)}
+              dir={direction}
               className="raised grid max-w-[560px] min-w-24 rounded-[20px] px-[15px] py-[7px] text-[15px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap text-ink"
             >
               {/* The text, unseen, gives the bubble its size. */}
@@ -417,6 +418,7 @@ function EditBox({ chat, block: b }: { chat: string; block: Block }) {
               </span>
               <textarea
                 ref={box}
+                dir={direction}
                 rows={1}
                 value={text}
                 readOnly={sending}
@@ -473,7 +475,8 @@ function UserBubble({ children }: { children: string }) {
     <div
       ref={bubble}
       dir={messageDirection(children)}
-      className="max-w-[560px] rounded-[20px] bg-bubble px-4 py-2 text-[15px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap text-ink select-text"
+      // With "auto", each line goes its own way, as it does in a text box.
+      className="max-w-[560px] [&[dir=auto]]:[unicode-bidi:plaintext] rounded-[20px] bg-bubble px-4 py-2 text-[15px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap text-ink select-text"
     >
       {children}
     </div>

@@ -5,8 +5,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { loadPage } from "./page.js";
 
 const vite = await loadPage();
-const { estimateDirection } = await vite.ssrLoadModule("/src/direction.ts");
-const { Markdown } = await vite.ssrLoadModule("/src/Markdown.tsx");
+const { estimateDirection, messageDirection } =
+  await vite.ssrLoadModule("/src/direction.ts");
+const { Markdown, pieces } = await vite.ssrLoadModule("/src/Markdown.tsx");
 const { Sent } = await vite.ssrLoadModule("/src/Blocks.tsx");
 
 const render = (text, live = false) =>
@@ -70,6 +71,21 @@ test("a bilingual list stays on the same side as each word arrives", () => {
       "1. مرحبا – Hello\n2. نعم – Yes\n3. لا – No\n4. شكراً – Thanks",
       "rtl",
     ],
+    [
+      "Some words",
+      "1. Welcome – أهلاً وسهلاً\n2. Goodbye – مع السلامة\n3. Thank you – شكراً",
+      "ltr",
+    ],
+    [
+      "بعض الكلمات",
+      "1. شكراً – Thank you very much\n2. كيف حالك؟ – How are you today?",
+      "rtl",
+    ],
+    [
+      "الخطوات",
+      "1. ثبّت Docker Desktop\n2. افتح Visual Studio Code\n3. ابدأ",
+      "rtl",
+    ],
   ]) {
     const text = intro + "\n\n" + words;
     for (let end = text.indexOf("1. ") + 4; end <= text.length; end++) {
@@ -85,6 +101,9 @@ test("a translation doesn't change direction while the quote is open", () => {
     ['The phrase "', "السلام عليكم ورحمة الله", '" means peace.', "ltr"],
     ["It means “", "שלום לכם חברים", "” in Hebrew.", "ltr"],
     ["معنى «", "a very good morning", "» هنا", "rtl"],
+    ["The phrase '", "السلام عليكم ورحمة الله", "' means peace.", "ltr"],
+    ["It means ‘", "שלום לכם חברים", "’ in Hebrew.", "ltr"],
+    ["معنى '", "I don't know what it's for", "' هنا", "rtl"],
   ]) {
     const text = start + quote + end;
     for (let i = start.length; i <= text.length; i++) {
@@ -92,6 +111,43 @@ test("a translation doesn't change direction while the quote is open", () => {
       assert.ok(html.includes(`<p dir="${dir}">`), html);
     }
   }
+});
+
+test("an RTL sentence doesn't move while a Latin name arrives", () => {
+  for (const text of [
+    "ثبّت Docker Desktop ثم شغّل البرنامج",
+    "התקן Visual Studio Code ואז הפעל את התוכנה",
+    'חברת ארה"ב Cloud Services פועלת',
+  ]) {
+    for (let end = 1; end <= text.length; end++)
+      assert.equal(estimateDirection(text.slice(0, end)), "rtl", text);
+  }
+});
+
+test("each line of a message goes its own way when they differ", () => {
+  for (const [text, dir] of [
+    ["Translate to English:\n\nمرحبا بكم في المكتبة.", "auto"],
+    ["ترجم إلى العربية:\n\nWelcome to the library.", "auto"],
+    ["مرحبا\nOllama هو برنامج", "rtl"],
+    ["لخص:\nhttps://example.org/a", "rtl"],
+  ]) {
+    const sent = renderToStaticMarkup(createElement(Sent, { text }));
+    assert.ok(sent.includes(`dir="${dir}"`), sent);
+  }
+});
+
+test("a message the parser can't read still has a direction", () => {
+  const text = "مرحبا `a`\n\n" + ">".repeat(5000) + " x";
+  assert.doesNotThrow(() => messageDirection(text));
+});
+
+test("a table doesn't join the text before it in a long reply", () => {
+  // Drawn together, the bar in the formula would be taken for the table's.
+  const formula = "\\[\\begin{array}{c|c} a & b \\end{array}\\]\n\n";
+  const table = "| Name | Value |\n|---|---|\n| one | 1 |";
+  const text = formula + "Some prose. ".repeat(100) + "\n\n" + table;
+  assert.equal(pieces(text).length, 2);
+  assert.doesNotMatch(render(text), /katex-error/);
 });
 
 test("a balanced paragraph starting with a name follows the preceding prose", () => {
@@ -151,7 +207,7 @@ test("sent messages ignore code spans with matching runs of backticks", () => {
     ["شغّل ``ollama run``", "rtl"],
     ["شغّل ```echo `hello` world```", "rtl"],
     ["Run ``echo `مرحبا` بالعالم``", "ltr"],
-    ["شغّل ``ollama run`", "ltr"],
+    ["شغّل ``ollama run gemma3 --verbose`", "ltr"],
   ]) {
     const sent = renderToStaticMarkup(createElement(Sent, { text }));
     assert.ok(sent.includes(`dir="${direction}"`), sent);
@@ -282,15 +338,30 @@ test("numeric paragraphs and lists follow the preceding text", () => {
   }
 });
 
+test("a number after a label keeps its sign and the label its colon", () => {
+  const html = render(
+    "- **السعر**: 500\n- **الخصم**: -10%\n- **الهاتف** (+1 555-0100)\n- **الأرقام**: 1, 2.",
+  );
+  assert.match(html, /<\/strong>: <bdi dir="ltr">500<\/bdi>/);
+  assert.match(html, /<\/strong>: <bdi dir="ltr">-10%<\/bdi>/);
+  assert.match(html, /<\/strong> \(<bdi dir="ltr">\+1 555-0100<\/bdi>\)/);
+  assert.match(html, /<bdi dir="ltr">1<\/bdi>, <bdi dir="ltr">2<\/bdi>\./);
+});
+
 test("top-level numeric tables follow the preceding paragraph", () => {
   const table = "| 1 | 2 | 3 |\n|---|---|---|\n| 4 | 5 | 6 |";
   const text = `Here are the results.\n\nهذه هي النتائج\n\n${table}\n\nIn English\n\n${table}`;
   const html = render(text);
   assert.match(html, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
   assert.match(html, /<div class="table-wrap" dir="ltr"><table dir="ltr">/);
-  // A long reply can split into separately rendered pieces as it streams.
-  const long = render("النتائج ".repeat(150) + "\n\n" + table, true);
-  assert.match(long, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
+  // A long reply is drawn in pieces, one of which can be all code.
+  const code = "```\n" + "ollama run\n".repeat(100) + "```";
+  const long = ["النتائج ".repeat(150), code, table].join("\n\n");
+  assert.equal(pieces(long).length, 3);
+  assert.match(
+    render(long, true),
+    /<div class="table-wrap" dir="rtl"><table dir="rtl">/,
+  );
 });
 
 test("code stays left-to-right and doesn't affect surrounding text", () => {
