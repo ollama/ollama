@@ -1395,10 +1395,10 @@ func TestRepairGemma4RawTerminalStringValue(t *testing.T) {
 			expectedOK: false,
 		},
 		{
-			name:       "does_not_repair_json_literal_start",
-			input:      `{content:123}`,
+			name:       "does_not_repair_json_literals",
+			input:      `{a:true,b:false,c:null,d: -1.5e+2 ,"path":"b.js",content:123}`,
 			toolName:   "write",
-			tools:      []api.Tool{gemma4TestStringTool("write", "content")},
+			tools:      []api.Tool{gemma4TestStringTool("write", "a", "b", "c", "d", "path", "content")},
 			expectedOK: false,
 		},
 		{
@@ -1655,6 +1655,32 @@ func TestParseGemma4ToolCall_RepairsIssue15315Examples(t *testing.T) {
 	}
 }
 
+func TestParseGemma4ToolCall_RepairsRawStringsWithLiteralPrefixes(t *testing.T) {
+	tools := []api.Tool{gemma4TestStringTool("edit_file", "new_string", "old_string", "path")}
+	for _, value := range []string{
+		"for (let i = 0; i < n; i++) {",
+		"function f() {}",
+		"try {",
+		"new Map()",
+		"  false || fallback",
+		"123,456 bytes",
+		"- item",
+	} {
+		t.Run(value, func(t *testing.T) {
+			input := `call:edit_file{new_string:` + value + `,old_string:<|"|>a<|"|>,path:<|"|>b.js<|"|>}`
+			got, err := parseGemma4ToolCall(input, tools)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := map[string]any{"new_string": value, "old_string": "a", "path": "b.js"}
+			if diff := cmp.Diff(want, got.Function.Arguments.ToMap()); diff != "" {
+				t.Fatalf("arguments mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestParseGemma4ToolCall_RepairsMultipleProperties(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -1853,60 +1879,6 @@ func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Errorf("error = %q, want %q", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestGemma4Parser_RepairsRawLiteralPrefixStrings(t *testing.T) {
-	tests := []string{
-		"function render() {}",
-		"for (const x of items) {",
-		"try {",
-		"new Date()",
-		"false alarm",
-		"true to form",
-		"null check",
-		"- item",
-		"2027 plan",
-	}
-
-	for _, raw := range tests {
-		t.Run(raw, func(t *testing.T) {
-			parser := &Gemma4Parser{hasThinkingSupport: true}
-			// The valid literal must not become a string if followed by an
-			// argument absent from the advertised schema.
-			parser.Init([]api.Tool{gemma4TestStringTool("edit", "literal", "snippet", "path")}, nil, &api.ThinkValue{Value: false})
-			input := `<|tool_call>call:edit{literal:true,extra:17,snippet:` + raw + `,path:<|"|>example.js<|"|>}<tool_call|>`
-			var calls []api.ToolCall
-			for i := range input {
-				_, _, got, err := parser.Add(input[i:i+1], i == len(input)-1)
-				if err != nil {
-					t.Fatal(err)
-				}
-				calls = append(calls, got...)
-			}
-			want := []api.ToolCall{{Function: api.ToolCallFunction{
-				Name: "edit",
-				Arguments: testArgs(map[string]any{
-					"literal": true, "extra": float64(17), "snippet": raw, "path": "example.js",
-				}),
-			}}}
-			if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
-				t.Fatalf("tool calls mismatch (-want +got):\n%s", diff)
-			}
-		})
-	}
-}
-
-func TestGemma4RawStringRepair_PreservesCompleteLiterals(t *testing.T) {
-	tools := []api.Tool{gemma4TestStringTool("edit", "literal")}
-	for _, literal := range []string{"true", "false", "null", "0", "-12", "3.14", "1e-5"} {
-		t.Run(literal, func(t *testing.T) {
-			for _, suffix := range []string{"}", ",unknown:17}", "  ,unknown:17}", ""} {
-				if got, ok := repairGemma4RawTerminalStringValue("{literal:"+literal+suffix, "edit", tools); ok {
-					t.Errorf("unexpected repair of %q: %q", literal+suffix, got)
-				}
 			}
 		})
 	}

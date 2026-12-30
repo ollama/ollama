@@ -85,7 +85,9 @@ _build_darwin() {
             -DFETCHCONTENT_SOURCE_DIR_MLX-C=$MLX_C_SHARED_SRC \
             $MLX_EXTRA_ARGS
 
-        GOOS=darwin GOARCH=$ARCH CGO_ENABLED=1 CGO_CFLAGS="$MLX_CGO_CFLAGS" CGO_LDFLAGS="$MLX_CGO_LDFLAGS" \
+        # Ollama uses Gin's JSON bindings. Omit the unused MessagePack codec.
+        GOFLAGS="${GOFLAGS:+$GOFLAGS }-tags=nomsgpack" \
+            GOOS=darwin GOARCH=$ARCH CGO_ENABLED=1 CGO_CFLAGS="$MLX_CGO_CFLAGS" CGO_LDFLAGS="$MLX_CGO_LDFLAGS" \
             cmake --build "$BUILD_DIR" --target ollama-local --target ollama-mlx-backends --parallel "$BUILD_JOBS" -- -l "$BUILD_LOAD"
     done
 }
@@ -140,11 +142,15 @@ _prepare_darwin_runtime() {
     mkdir -p dist/darwin
     lipo -create -output dist/darwin/ollama dist/darwin-amd64/ollama dist/darwin-arm64/ollama
     chmod +x dist/darwin/ollama
-    lipo dist/darwin/ollama -verify_arch x86_64 arm64
 
     lipo -create -output dist/darwin/llama-server dist/darwin-amd64/lib/ollama/llama-server dist/darwin-arm64/lib/ollama/llama-server
     chmod +x dist/darwin/llama-server
-    lipo dist/darwin/llama-server -verify_arch x86_64 arm64
+
+    # Some versions of lipo parse a second architecture as an input file.
+    for ARCH in x86_64 arm64; do
+        lipo dist/darwin/ollama -verify_arch "$ARCH"
+        lipo dist/darwin/llama-server -verify_arch "$ARCH"
+    done
 
     _merge_darwin_payload
 }
@@ -188,13 +194,6 @@ _build_macapp() {
         exit 1
     fi
 
-    if ! command -v tsc &> /dev/null; then
-        echo "Installing TypeScript compiler..."
-        npm install -g typescript
-    fi
-
-    echo "Installing required Go tools..."
-
     cd app/ui/app
     npm install
     npm run build
@@ -214,9 +213,10 @@ _build_macapp() {
     lipo -create -output dist/Ollama.app/Contents/MacOS/Ollama dist/darwin-app-amd64 dist/darwin-app-arm64
     rm -f dist/darwin-app-amd64 dist/darwin-app-arm64
 
-    # Create a mock Squirrel.framework bundle
+    # Keep the login item and legacy ShipIt paths without bundling a second GUI.
     mkdir -p dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/
-    cp -a dist/Ollama.app/Contents/MacOS/Ollama dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel
+    clang -Os -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 app/cmd/squirrel/main.c \
+        -o dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel
     ln -s ../Squirrel dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt
     cp -a ./app/cmd/squirrel/Info.plist dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/Info.plist
     ln -s A dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/Current

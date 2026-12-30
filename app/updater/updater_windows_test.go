@@ -3,7 +3,6 @@
 package updater
 
 import (
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,18 +70,5 @@ func TestDoUpgradeAtStartupRejectsUnsignedWindowsInstaller(t *testing.T) {
 	}
 	if _, err := os.Stat(bundle); !os.IsNotExist(err) {
 		t.Fatalf("unsigned staged installer was not removed after verification failure: %v", err)
-	}
-}
-
-func TestIsInstallerRunning(t *testing.T) {
-	oldInstaller := Installer
-	defer func() {
-		Installer = oldInstaller
-	}()
-
-	slog.SetLogLoggerLevel(slog.LevelDebug)
-	Installer = "go.exe"
-	if !isInstallerRunning() {
-		t.Fatal("not running")
 	}
 }

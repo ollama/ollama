@@ -110,6 +110,19 @@ func TestApprovalShowsAllEditReplacements(t *testing.T) {
 	}
 }
 
+func TestApprovalShowsExternalReadPath(t *testing.T) {
+	const path = "/Downloads/hand  off.md"
+	var req agent.ApprovalRequest
+	req.AddToolCall("1", "read", "file", map[string]any{"path": path}).RequireUser = true
+	p := newApprovalPrompt(approvalMsg{req: req})
+	shown := stripChatANSI(strings.Join(p.lines(80, 20), "\n"))
+	for _, want := range []string{"Read this file?", path, "don’t ask again for this file", "No"} {
+		if !strings.Contains(shown, want) {
+			t.Errorf("missing %q in prompt:\n%s", want, shown)
+		}
+	}
+}
+
 func TestApprovalWrapsLongFileTargets(t *testing.T) {
 	const width = 48
 	const path = "packages/front-end/src/views/settings/profile/notes.txt"
