@@ -365,7 +365,7 @@ time=2025-06-30T09:25:56.197-07:00 level=DEBUG source=ggml.go:155 msg="key not f
 			if err != nil {
 				t.Fatalf("failed to write log file %s: %s", serverLogPath, err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			info, err := GetInferenceInfo(ctx)
 			if err != nil {
@@ -378,6 +378,27 @@ time=2025-06-30T09:25:56.197-07:00 level=DEBUG source=ggml.go:155 msg="key not f
 				t.Fatalf("default context length mismatch: got %d, want %d", info.DefaultContextLength, tt.expDefaultCtxLen)
 			}
 		})
+	}
+}
+
+// The log may still be written as it's read.
+func TestGetInferenceInfoLate(t *testing.T) {
+	serverLogPath = filepath.Join(t.TempDir(), "server.log")
+	gpu := `level=INFO msg="inference compute" id=0 library=CUDA variant="" compute="" driver=0.0 name="" total="12.0 GiB" available="12.0 GiB"` + "\n"
+	if err := os.WriteFile(serverLogPath, []byte(gpu), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.AfterFunc(150*time.Millisecond, func() {
+		os.WriteFile(serverLogPath, []byte(gpu+`level=INFO msg="vram-based default context" total_vram="12.0 GiB" default_num_ctx=4096`+"\n"), 0o644)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	info, err := GetInferenceInfo(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Computes) != 1 || info.DefaultContextLength != 4096 {
+		t.Errorf("read %+v", info)
 	}
 }
 

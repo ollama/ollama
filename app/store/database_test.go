@@ -135,7 +135,7 @@ func TestMigrationV13ToV14ContextLength(t *testing.T) {
 	}
 }
 
-func TestMigrationV15ToV16LastHomeViewDefaultsToLaunch(t *testing.T) {
+func TestMigrationV15ToV16LastHomeViewMigratesToChat(t *testing.T) {
 	tmpDir := t.TempDir()
 	dbPath := filepath.Join(tmpDir, "test.db")
 
@@ -161,8 +161,8 @@ func TestMigrationV15ToV16LastHomeViewDefaultsToLaunch(t *testing.T) {
 		t.Fatalf("failed to read last_home_view: %v", err)
 	}
 
-	if lastHomeView != "launch" {
-		t.Fatalf("expected last_home_view to default to launch after migration, got %q", lastHomeView)
+	if lastHomeView != "chat" {
+		t.Fatalf("expected last_home_view to migrate to chat, got %q", lastHomeView)
 	}
 
 	version, err := db.getSchemaVersion()
@@ -172,6 +172,53 @@ func TestMigrationV15ToV16LastHomeViewDefaultsToLaunch(t *testing.T) {
 	if version != currentSchemaVersion {
 		t.Fatalf("expected schema version %d, got %d", currentSchemaVersion, version)
 	}
+}
+
+func TestOnboardingVersionDefaultsAndMigration(t *testing.T) {
+	t.Run("fresh installs need onboarding", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "fresh.db")
+		db, err := newDatabase(dbPath)
+		if err != nil {
+			t.Fatalf("failed to create database: %v", err)
+		}
+		defer db.Close()
+
+		settings, err := db.getSettings()
+		if err != nil {
+			t.Fatalf("failed to read settings: %v", err)
+		}
+		if settings.OnboardingVersion != 0 {
+			t.Fatalf("expected fresh install onboarding version 0, got %d", settings.OnboardingVersion)
+		}
+	})
+
+	t.Run("existing installs skip onboarding", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "existing.db")
+		db, err := newDatabase(dbPath)
+		if err != nil {
+			t.Fatalf("failed to create database: %v", err)
+		}
+		defer db.Close()
+
+		if _, err := db.conn.Exec(`
+			ALTER TABLE settings DROP COLUMN onboarding_version;
+			UPDATE settings SET schema_version = 16;
+		`); err != nil {
+			t.Fatalf("failed to seed v16 settings row: %v", err)
+		}
+
+		if err := db.migrate(); err != nil {
+			t.Fatalf("migration from v16 to v17 failed: %v", err)
+		}
+
+		settings, err := db.getSettings()
+		if err != nil {
+			t.Fatalf("failed to read settings: %v", err)
+		}
+		if settings.OnboardingVersion != 1 {
+			t.Fatalf("expected existing install onboarding version 1, got %d", settings.OnboardingVersion)
+		}
+	})
 }
 
 func TestChatDeletionWithCascade(t *testing.T) {
@@ -207,7 +254,7 @@ func TestChatDeletionWithCascade(t *testing.T) {
 		}
 
 		// Save the chat with messages
-		if err := db.saveChat(testChat); err != nil {
+		if err := db.saveChat(testChat, 0); err != nil {
 			t.Fatalf("failed to save test chat: %v", err)
 		}
 
@@ -480,4 +527,73 @@ func loadV2Schema(t *testing.T, dbPath string) *database {
 	}
 
 	return &database{conn: conn}
+}
+
+// TestChatColumns checks a chat keeps its folder, and whether it's pinned or
+// archived.
+func TestChatColumns(t *testing.T) {
+	db, err := newDatabase(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.saveChat(Chat{ID: "a", Title: "A", CreatedAt: time.Now(), Folder: "/work", ApprovalMode: "auto", Pinned: true, Messages: []Message{{Role: "user"}}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if chat, err := db.getChat("a"); err != nil || chat.Folder != "/work" || chat.ApprovalMode != "auto" || !chat.Pinned || chat.Archived {
+		t.Errorf("chat = %+v, %v", chat, err)
+	}
+	if list, err := db.getAllChats(); err != nil || len(list) != 1 || list[0].Folder != "/work" || list[0].ApprovalMode != "auto" || !list[0].Pinned || list[0].Archived {
+		t.Errorf("list = %+v, %v", list, err)
+	}
+}
+
+// TestMigrationFromV19 checks that chats and settings survive the upgrade
+// from the last release, while the cached account is removed.
+func TestMigrationFromV19(t *testing.T) {
+	db, err := newDatabase(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.conn.Exec(`
+		ALTER TABLE settings DROP COLUMN appearance;
+		ALTER TABLE settings DROP COLUMN developer_mode;
+		ALTER TABLE chats DROP COLUMN folder;
+		ALTER TABLE chats DROP COLUMN approval_mode;
+		ALTER TABLE chats DROP COLUMN pinned;
+		ALTER TABLE chats DROP COLUMN archived;
+		CREATE TABLE users (
+			name TEXT NOT NULL DEFAULT '',
+			email TEXT NOT NULL DEFAULT '',
+			plan TEXT NOT NULL DEFAULT '',
+			cached_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		INSERT INTO users (name, email) VALUES ('Sam', 'sam@example.com');
+		INSERT INTO chats (id, title) VALUES ('a', 'A');
+		INSERT INTO messages (chat_id, role, content) VALUES ('a', 'user', 'hi');
+		UPDATE settings SET selected_model = 'llama4', schema_version = 19;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.init(); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := db.getSettings()
+	if err != nil || settings.SelectedModel != "llama4" || settings.Appearance != "" || settings.DeveloperMode {
+		t.Errorf("settings = %+v, %v", settings, err)
+	}
+	chat, err := db.getChat("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chat.Title != "A" || chat.Folder != "" || chat.ApprovalMode != "ask" || chat.Pinned || chat.Archived {
+		t.Errorf("chat = %+v", chat)
+	}
+	if len(chat.Messages) != 1 || chat.Messages[0].Content != "hi" {
+		t.Errorf("messages = %+v", chat.Messages)
+	}
+	if n := countRows(t, db, "sqlite_master WHERE name = 'users'"); n != 0 {
+		t.Error("the cached account is still there")
+	}
 }

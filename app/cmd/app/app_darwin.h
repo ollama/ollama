@@ -1,5 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <Security/Security.h>
+#include <stddef.h>
+#include <stdint.h>
 
 @interface AppDelegate : NSObject <NSApplicationDelegate>
 - (void)applicationDidFinishLaunching:(NSNotification *)aNotification;
@@ -16,8 +18,12 @@ enum AppMove
     MoveError,
 };
 
-void run(bool firstTimeRun, bool startHidden);
-void killOtherInstances();
+void run(bool startHidden);
+typedef struct {
+    int pid;
+    int64_t started_at;
+} AppProcessIdentity;
+bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count);
 enum AppMove askToMoveToApplications();
 int createSymlinkWithAuthorization();
 int installSymlink(const char *cliPath);
@@ -26,18 +32,13 @@ extern void Restart();
 void StartUI(const char *path);
 void ShowUI();
 void StopUI();
+void CloseChats();
 void StartUpdate();
 void darwinStartHiddenTasks();
 void launchApp(const char *appPath);
 void updateAvailable();
+void requestUpdate();
 void quit();
-void uiRequest(char *path);
 void registerSelfAsLoginItem(bool firstTimeRun);
 void unregisterSelfFromLoginItem();
-void setWindowDelegate(void *window);
-void showWindow(uintptr_t wndPtr);
-void hideWindow(uintptr_t wndPtr);
-void styleWindow(uintptr_t wndPtr);
-void drag(uintptr_t wndPtr);
-void doubleClick(uintptr_t wndPtr);
 void handleConnectURL();

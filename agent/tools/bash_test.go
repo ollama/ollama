@@ -2,17 +2,21 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/api"
 )
 
-func TestBashReportsFinalWorkingDir(t *testing.T) {
+func TestBashKeepsSessionWorkingDir(t *testing.T) {
 	root := t.TempDir()
 	subdir := filepath.Join(root, "sub")
 	if err := os.Mkdir(subdir, 0o755); err != nil {
@@ -25,12 +29,8 @@ func TestBashReportsFinalWorkingDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantDir, err := filepath.EvalSymlinks(subdir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.WorkingDir != wantDir {
-		t.Fatalf("working dir = %q, want %q", result.WorkingDir, wantDir)
+	if result.WorkingDir != "" {
+		t.Fatalf("shell moved the session to %s", result.WorkingDir)
 	}
 	if !strings.Contains(result.Content, "sub") {
 		t.Fatalf("content = %q, want pwd output", result.Content)
@@ -44,7 +44,7 @@ func TestBashBoundsOutputWhileRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(result.Content, "[stdout truncated: omitted ~") || !strings.Contains(result.Content, " tokens]") {
+	if !strings.Contains(result.Content, "[stdout truncated: showing first ~") || !strings.Contains(result.Content, "omitted ~") || !strings.Contains(result.Content, " tokens.]") {
 		t.Fatalf("content = %q, want stdout truncation marker", result.Content)
 	}
 	if count, want := strings.Count(result.Content, "x"), shellTestCapturedXCount(); count != want {
@@ -52,6 +52,22 @@ func TestBashBoundsOutputWhileRunning(t *testing.T) {
 	}
 	if len(result.Content) > maxBashOutputBytes+200 {
 		t.Fatalf("content length = %d, want bounded output", len(result.Content))
+	}
+}
+
+func TestBoundedOutputStreamsCompleteRunes(t *testing.T) {
+	var chunks []string
+	out := boundedOutput{
+		Limit: len("a界b") + 1,
+		emit:  func(s string) { chunks = append(chunks, s) },
+	}
+
+	// The write boundary splits the first 界 and the byte limit splits the second.
+	p := []byte("a界b界")
+	out.Write(p[:2])
+	out.Write(p[2:])
+	if want := []string{"a", "界b"}; !slices.Equal(chunks, want) {
+		t.Fatalf("live output = %q, want %q", chunks, want)
 	}
 }
 
@@ -76,13 +92,30 @@ func TestBoundedOutputTruncatesAtUTF8Boundary(t *testing.T) {
 
 func TestBoundedOutputKeepsCompleteUTF8AtBoundary(t *testing.T) {
 	var out boundedOutput
-	out.Limit = len([]byte("abcé"))
+	out.Limit = 6 // five bytes in the head, one in the tail
 
 	if _, err := out.Write([]byte("abcédef")); err != nil {
 		t.Fatal(err)
 	}
-	if content := out.String("stdout"); !strings.HasPrefix(content, "abcé\n\n[stdout truncated:") {
+	if content := out.String("stdout"); !strings.HasPrefix(content, "abcé\n\n[stdout truncated:") || !strings.HasSuffix(content, "f") {
 		t.Fatalf("content = %q, want complete UTF-8 prefix", content)
+	}
+}
+
+func TestBoundedOutputKeepsLastBytesAcrossWrites(t *testing.T) {
+	for _, data := range []string{"FAIL", "éOK", "界OK"} {
+		var live strings.Builder
+		out := boundedOutput{Limit: 16, emit: func(chunk string) { live.WriteString(chunk) }}
+		for _, chunk := range []string{"first line!\n", strings.Repeat("x", 51), data[:1], data[1:]} {
+			out.Write([]byte(chunk))
+		}
+		got := out.String("stderr")
+		if !utf8.ValidString(got) || !strings.HasPrefix(got, "first line!\n") || !strings.HasSuffix(got, "\n\n"+strings.TrimPrefix(data, "界")) {
+			t.Errorf("unexpected head or tail for %q: %q", data, got)
+		}
+		if live.Len() != out.Limit || out.Len() != 63+len(data) {
+			t.Fatalf("live = %d, total = %d", live.Len(), out.Len())
+		}
 	}
 }
 
@@ -101,47 +134,138 @@ func TestBoundedOutputTrimsTrailingPartialUTF8(t *testing.T) {
 	}
 }
 
-func TestUTF8SafePrefixRejectsMalformedLeadByte(t *testing.T) {
-	input := []byte{'a', 0xc0, 0x80, 'b'}
-	if got := utf8SafePrefixLen(input); got != 1 {
-		t.Fatalf("safe prefix length = %d, want 1", got)
+func TestBoundedOutputKeepsTextAroundInvalidUTF8(t *testing.T) {
+	for _, tt := range []struct {
+		name, data, want string
+		limit            int
+	}{
+		{"latin-1", "caf\xe9: 1 match\nFAILED", "caf�: 1 match\nFAILED", 100},
+		{"malformed", "a\xc0\x80b", "a�b", 4},
+		{"cut off at the end", "abc\xe7", "abc�", 100},
+		{"truncated", "\xe9bcdefghijkl", "�bcdef\n\n[stdout truncated: showing first ~2 tokens and last ~1 tokens; omitted ~1 tokens.]\n\nkl", 8},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out := boundedOutput{Limit: tt.limit}
+			out.Write([]byte(tt.data))
+			if got := out.String("stdout"); got != tt.want {
+				t.Fatalf("content = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
-func TestBoundedOutputDropsMalformedUTF8(t *testing.T) {
-	var out boundedOutput
-	out.Limit = 4
-
-	if _, err := out.Write([]byte{'a', 0xc0, 0x80, 'b'}); err != nil {
-		t.Fatal(err)
-	}
-	content := out.String("stdout")
-	if !utf8.ValidString(content) {
-		t.Fatalf("content is not valid UTF-8: %q", content)
-	}
-	if strings.ContainsRune(content, utf8.RuneError) {
-		t.Fatalf("content contains replacement rune: %q", content)
-	}
-	if !strings.HasPrefix(content, "a\n\n[stdout truncated:") {
-		t.Fatalf("content = %q, want valid prefix and truncation marker", content)
+func TestBashToolOutcomes(t *testing.T) {
+	for _, tt := range []struct {
+		name, command string
+		status        agent.ToolStatus
+		want          string
+	}{
+		{"success", "echo hello", agent.ToolStatusDone, "hello"},
+		{"failed", "echo before; exit 7", agent.ToolStatusFailed, "before"},
+		{"canceled", "echo unreachable", agent.ToolStatusSkipped, "canceled"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			bash := &Bash{}
+			args := api.NewToolCallFunctionArguments()
+			args.Set("command", tt.command)
+			call := api.ToolCall{ID: "shell-1", Function: api.ToolCallFunction{Name: bash.Name(), Arguments: args}}
+			client := &scriptedToolClient{responses: [][]api.ChatResponse{
+				{{Done: true, Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{call}}}},
+				{{Done: true, Message: api.Message{Role: "assistant", Content: "done"}}},
+			}}
+			var finished *agent.ToolFinished
+			sink := agent.EventSinkFunc(func(event agent.Event) error {
+				switch data := event.Payload.(type) {
+				case *agent.ToolStarted:
+					if tt.status == agent.ToolStatusSkipped {
+						cancel()
+					}
+				case *agent.ToolFinished:
+					finished = data
+				}
+				return nil
+			})
+			s := agent.Session{
+				Client:        client,
+				WorkingDir:    t.TempDir(),
+				Tools:         &agent.Registry{},
+				ApprovalState: &agent.ApprovalState{},
+				EventSinks:    []agent.EventSink{sink},
+			}
+			s.ApprovalState.GrantAll()
+			s.Tools.Register(bash)
+			result, err := s.Run(ctx, agent.RunOptions{Model: "test", NewMessages: []api.Message{{Role: "user", Content: "run"}}})
+			if err != nil || finished == nil || finished.ToolStatus != tt.status || !strings.Contains(finished.Content, tt.want) {
+				t.Fatalf("finished = %+v, err = %v", finished, err)
+			}
+			if tt.status == agent.ToolStatusFailed && (!strings.Contains(finished.Error, "7") || !strings.Contains(finished.Content, "7")) {
+				t.Fatalf("missing exit code: %+v", finished)
+			}
+			if len(result.Messages) < 3 || result.Messages[2].ToolCallID != call.ID || result.Messages[2].Content != finished.Content {
+				t.Fatalf("history did not preserve tool result: %#v", result.Messages)
+			}
+		})
 	}
 }
 
-func TestBashReportsCanceledCommand(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+func TestBashReportsTimeout(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, err := (&Bash{}).Execute(ctx, agent.ToolContext{WorkingDir: t.TempDir()}, map[string]any{"command": "echo unreachable", "timeout": 900})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timeout = %v", err)
+	}
+}
 
-	result, err := (&Bash{}).Execute(ctx, agent.ToolContext{WorkingDir: t.TempDir()}, map[string]any{
-		"command": shellTestCommand("sleep 10", "Start-Sleep -Seconds 10"),
+func TestBashTimeoutOption(t *testing.T) {
+	bash := &Bash{}
+	schema := bash.Schema()
+	prop, ok := schema.Parameters.Properties.Get("timeout")
+	if !ok || !strings.Contains(prop.Description, "seconds") || len(schema.Parameters.Required) != 1 {
+		t.Fatalf("timeout must be optional with explicit units: %+v", schema.Parameters)
+	}
+	dir := t.TempDir()
+	result, err := bash.Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, map[string]any{
+		"command": shellTestCommand("echo started; sleep 5", "Write-Output started; Start-Sleep -Seconds 5"),
+		"timeout": float64(1),
 	})
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "1s") {
+		t.Fatalf("expected a 1s timeout, got %v", err)
 	}
-	if !strings.Contains(result.Content, "Error: command was canceled") {
-		t.Fatalf("content = %q, want canceled message", result.Content)
+	if runtime.GOOS != "windows" && !strings.Contains(result.Content, "started") {
+		t.Fatalf("lost output before timeout: %q", result.Content)
 	}
-	if strings.Contains(result.Content, "Exit code: -1") {
-		t.Fatalf("content = %q, should not mask cancellation as exit code", result.Content)
+	for _, invalid := range []any{0, -1, 901, 1.5, true, nil, "", "5m"} {
+		args := map[string]any{"command": "echo ran > marker", "timeout": invalid}
+		_, err := bash.Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, args)
+		if err == nil || !strings.Contains(err.Error(), "timeout") || bash.ApprovalScopeIn(args, dir) != "" {
+			t.Fatalf("invalid timeout %#v was accepted or grantable: %v", invalid, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "marker")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected command side effect: %v", err)
+	}
+}
+
+func TestBashGrantIncludesEffectiveTimeout(t *testing.T) {
+	bash := &Bash{}
+	dir := t.TempDir()
+	args := map[string]any{"command": "go test ./..."}
+	base := bash.ApprovalScopeIn(args, dir)
+	args["timeout"] = 180
+	if bash.ApprovalScopeIn(args, dir) != base {
+		t.Fatal("explicit default should use the same grant")
+	}
+	args["timeout"] = 900
+	long := bash.ApprovalScopeIn(args, dir)
+	if long == "" || long == base {
+		t.Fatal("longer timeout must require a new grant")
+	}
+	args["timeout"] = "900"
+	if bash.ApprovalScopeIn(args, dir) != long {
+		t.Fatal("equivalent timeouts should use the same grant")
 	}
 }
 
@@ -216,43 +340,17 @@ func shellTestCapturedXCount() int {
 	return maxBashOutputBytes / 2
 }
 
-func TestReadFinalWorkingDirRejectsInvalidPaths(t *testing.T) {
+func TestBashApprovalScopeInIncludesWorkingDir(t *testing.T) {
 	dir := t.TempDir()
-	cwdFile := filepath.Join(dir, "cwd")
-	notDir := filepath.Join(dir, "file.txt")
-	if err := os.WriteFile(notDir, []byte("not a dir"), 0o644); err != nil {
+	root, err := workingDirAbs(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	if err := os.WriteFile(cwdFile, []byte(notDir+"\n"), 0o644); err != nil {
-		t.Fatal(err)
+	bash := &Bash{}
+	if got, want := bash.ApprovalScopeIn(map[string]any{"command": " pwd "}, dir), bash.Name()+"\x00"+root+"\x00pwd"; got != want {
+		t.Fatalf("scope = %q, want %q", got, want)
 	}
-	if got := readFinalWorkingDir(cwdFile); got != "" {
-		t.Fatalf("regular file cwd = %q, want empty", got)
-	}
-
-	if err := os.WriteFile(cwdFile, []byte(filepath.Join(dir, "missing")+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := readFinalWorkingDir(cwdFile); got != "" {
-		t.Fatalf("missing cwd = %q, want empty", got)
-	}
-
-	if err := os.WriteFile(cwdFile, []byte(dir+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := readFinalWorkingDir(cwdFile); got != dir {
-		t.Fatalf("directory cwd = %q, want %q", got, dir)
-	}
-}
-
-func TestNormalizeBashWorkingDirWindowsDriveLetter(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("windows path normalization")
-	}
-	got := normalizeBashWorkingDir("/c/Users/jdoe/project")
-	want := filepath.Clean(`C:\Users\jdoe\project`)
-	if got != want {
-		t.Fatalf("working dir = %q, want %q", got, want)
+	if got, want := bash.ApprovalScopeIn(map[string]any{}, dir), ""; got != want {
+		t.Fatalf("empty command scope = %q, want %q", got, want)
 	}
 }

@@ -1,25 +1,59 @@
 #import "app_darwin.h"
-#import "menu.h"
+#import "window_darwin.h"
 #import "../../updater/updater_darwin.h"
 #import <AppKit/AppKit.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreServices/CoreServices.h>
 #import <Security/Security.h>
 #import <ServiceManagement/ServiceManagement.h>
-#import <WebKit/WebKit.h>
 #import <objc/runtime.h>
+#include <errno.h>
+#include <libproc.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 extern NSString *SystemWidePath;
 
-@interface AppDelegate () <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate>
+@interface AppDelegate ()
 @property(strong, nonatomic) NSStatusItem *statusItem;
 @property(assign, nonatomic) BOOL updateAvailable;
 @property(assign, nonatomic) BOOL systemShutdownInProgress;
+@property(strong, nonatomic) NSMenuItem *updateAvailableMenuItem;
+@property(strong, nonatomic) NSMenuItem *restartMenuItem;
 @end
 
 @implementation AppDelegate
 
-bool firstTimeRun,startHidden; // Set in run before initialization
+bool startHidden; // Set in run before initialization
+
+static NSBundle *OllamaResourceBundle(void) {
+    NSBundle *bundle = [NSBundle mainBundle];
+    if ([bundle.bundlePath hasSuffix:@".app"]) {
+        return bundle;
+    }
+
+    NSString *cwdPath = [[NSFileManager defaultManager] currentDirectoryPath];
+    NSArray<NSString *> *bundlePaths = @[
+        [cwdPath stringByAppendingPathComponent:@"darwin/Ollama.app"],
+        [cwdPath stringByAppendingPathComponent:@"app/darwin/Ollama.app"],
+    ];
+    for (NSString *bundlePath in bundlePaths) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:bundlePath]) {
+            return [NSBundle bundleWithPath:bundlePath];
+        }
+    }
+
+    return bundle;
+}
+
+static NSImage *ollamaApplicationIcon(void) {
+    NSBundle *bundle = OllamaResourceBundle();
+    NSString *iconPath = [bundle pathForResource:@"icon" ofType:@"icns"];
+    if (iconPath == nil) {
+        return [NSApp applicationIconImage];
+    }
+    return [[NSImage alloc] initWithContentsOfFile:iconPath];
+}
 
 - (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
     for (NSURL *url in urls) {
@@ -29,18 +63,19 @@ bool firstTimeRun,startHidden; // Set in run before initialization
             if (path && ([path isEqualToString:@"/connect"] || [url.host isEqualToString:@"connect"])) {
                 // Special case: handle connect by opening browser instead of app
                 handleConnectURL();
+            } else if (path && ([path isEqualToString:@"/apps"] || [url.host isEqualToString:@"apps"])) {
+                [self appsUI];
             } else {
-                // Set app to be active and visible
-                [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-                [NSApp activateIgnoringOtherApps:YES];
+                [self openUI];
             }
-            
+
             break;
         }
     }
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)aNotification {
+    watchNotices();
     // Register for system shutdown/restart notification so we can allow termination
     [[[NSWorkspace sharedWorkspace] notificationCenter]
         addObserver:self
@@ -51,46 +86,43 @@ bool firstTimeRun,startHidden; // Set in run before initialization
     // if we're in development mode, set the app icon
     NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
     if (![bundlePath hasSuffix:@".app"]) {
-        NSString *cwdPath =
-            [[NSFileManager defaultManager] currentDirectoryPath];
-        NSString *iconPath = [cwdPath
-            stringByAppendingPathComponent:
-                [NSString
-                    stringWithFormat:
-                        @"darwin/Ollama.app/Contents/Resources/icon.icns"]];
-        NSImage *customIcon = [[NSImage alloc] initWithContentsOfFile:iconPath];
-        [NSApp setApplicationIconImage:customIcon];
+        NSImage *customIcon = ollamaApplicationIcon();
+        if (customIcon != nil) {
+            [NSApp setApplicationIconImage:customIcon];
+        }
     }
 
     // Create status item and menu
     NSMenu *menu = [[NSMenu alloc] init];
-    NSMenuItem *openMenuItem =
+    [menu setAutoenablesItems:NO];
+
+    NSMenuItem *appsMenuItem =
         [[NSMenuItem alloc] initWithTitle:@"Open Ollama"
                                    action:@selector(openUI)
                             keyEquivalent:@""];
-    [openMenuItem setTarget:self];
-    [menu addItem:openMenuItem];
+    [appsMenuItem setTarget:self];
+    [menu addItem:appsMenuItem];
 
-    [menu addItemWithTitle:@"Settings..."
+    [menu addItemWithTitle:@"Settings"
                     action:@selector(settingsUI)
              keyEquivalent:@","];
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *updateAvailable =
+    self.updateAvailableMenuItem =
         [[NSMenuItem alloc] initWithTitle:@"An update is available"
                                    action:nil
                             keyEquivalent:@""];
-    [updateAvailable setEnabled:NO];
-    [updateAvailable setHidden:YES];
-    [menu addItem:updateAvailable];
+    [self.updateAvailableMenuItem setEnabled:NO];
+    [self.updateAvailableMenuItem setHidden:YES];
+    [menu addItem:self.updateAvailableMenuItem];
 
-    NSMenuItem *restartMenuItem =
+    self.restartMenuItem =
         [[NSMenuItem alloc] initWithTitle:@"Restart to update"
                                    action:@selector(startUpdate)
                             keyEquivalent:@""];
-    [restartMenuItem setTarget:self];
-    [restartMenuItem setHidden:YES];
-    [menu addItem:restartMenuItem];
+    [self.restartMenuItem setTarget:self];
+    [self.restartMenuItem setHidden:YES];
+    [menu addItem:self.restartMenuItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
@@ -107,7 +139,7 @@ bool firstTimeRun,startHidden; // Set in run before initialization
                          context:nil];
 
     self.statusItem.menu = menu;
-    [self showIcon];
+    [self refreshStatusItem];
 
     // Application menu
     NSString *appName = @"Ollama";
@@ -151,9 +183,15 @@ bool firstTimeRun,startHidden; // Set in run before initialization
                                                 keyEquivalent:@"n"];
     [newChatItem setTarget:self];
     [fileMenu addItem:newChatItem];
+    // An incognito chat isn't kept or listed (app/ui's incognito chats).
+    NSMenuItem *incognitoItem = [[NSMenuItem alloc] initWithTitle:@"New Incognito Chat"
+                                                         action:@selector(newIncognitoChat)
+                                                  keyEquivalent:@"N"];
+    [incognitoItem setTarget:self];
+    [fileMenu addItem:incognitoItem];
     [fileMenu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *closeItem = [[NSMenuItem alloc] initWithTitle:@"Close Window" action:@selector(hide:) keyEquivalent:@"w"];
+    NSMenuItem *closeItem = [[NSMenuItem alloc] initWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
     [fileMenu addItem:closeItem];
     [fileMenuItem setSubmenu:fileMenu];
     [mainMenu addItem:fileMenuItem];
@@ -184,6 +222,30 @@ bool firstTimeRun,startHidden; // Set in run before initialization
     [editMenuItem setSubmenu:editMenu];
     [mainMenu addItem:editMenuItem];
 
+    // View: what the chat shows. The page ticks Show Thinking.
+    NSMenuItem *viewMenuItem = [[NSMenuItem alloc] init];
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+    NSMenuItem *sidebarItem = [[NSMenuItem alloc] initWithTitle:@"Sidebar"
+                                                        action:@selector(toggleSidebar)
+                                                 keyEquivalent:@"b"];
+    [sidebarItem setTarget:self];
+    [viewMenu addItem:sidebarItem];
+    NSMenuItem *changesItem = [[NSMenuItem alloc] initWithTitle:@"Changes"
+                                                        action:@selector(toggleChanges)
+                                                 keyEquivalent:@"D"];
+    [changesItem setTarget:self];
+    [viewMenu addItem:changesItem];
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *thinkingItem = [[NSMenuItem alloc] initWithTitle:@"Show Thinking"
+                                                         action:@selector(toggleThinking)
+                                                  keyEquivalent:@"t"];
+    thinkingItem.keyEquivalentModifierMask = NSEventModifierFlagControl;
+    [thinkingItem setTarget:self];
+    thinkingItem.tag = ShowThinkingMenuTag;
+    [viewMenu addItem:thinkingItem];
+    [viewMenuItem setSubmenu:viewMenu];
+    [mainMenu addItem:viewMenuItem];
+
     NSMenuItem *windowMenuItem = [[NSMenuItem alloc] init];
     NSMenu *windowMenu         = [[NSMenu alloc] initWithTitle:@"Window"];
     [windowMenu addItemWithTitle:@"Minimize"
@@ -205,6 +267,18 @@ bool firstTimeRun,startHidden; // Set in run before initialization
     [helpMenu addItemWithTitle:[NSString stringWithFormat:@"%@ Help", appName]
                         action:@selector(openHelp:)
                  keyEquivalent:@"?"];
+    NSMenuItem *keysItem = [[NSMenuItem alloc] initWithTitle:@"Keyboard Shortcuts"
+                                                     action:@selector(toggleKeys)
+                                              keyEquivalent:@"/"];
+    [keysItem setTarget:self];
+    [helpMenu addItem:keysItem];
+    [helpMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *developerItem = [[NSMenuItem alloc] initWithTitle:@"Developer Mode"
+                                                          action:@selector(toggleDeveloper)
+                                                   keyEquivalent:@""];
+    [developerItem setTarget:self];
+    developerItem.tag = DeveloperModeMenuTag;
+    [helpMenu addItem:developerItem];
     [helpMenuItem setSubmenu:helpMenu];
     [mainMenu addItem:helpMenuItem];
     [NSApp setHelpMenu:helpMenu];
@@ -215,9 +289,9 @@ bool firstTimeRun,startHidden; // Set in run before initialization
         if (hidden || startHidden) {
             darwinStartHiddenTasks();
         } else {
-            if (!startHidden) {
-                StartUI("/");
-            }
+            // A new chat, where onboarding happens too the first time, or
+            // what an ollama:// link asked for.
+            StartUI("/");
         }
     });
 }
@@ -238,15 +312,13 @@ bool firstTimeRun,startHidden; // Set in run before initialization
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)hasVisibleWindows {
-    [self openUI];
+    ShowUI();
     return YES;
 }
 
 - (void)showUpdateAvailable {
     self.updateAvailable = YES;
-    [self.statusItem.menu.itemArray[3] setHidden:NO];
-    [self.statusItem.menu.itemArray[4] setHidden:NO];
-    [self showIcon];
+    [self refreshStatusItem];
 }
 
 - (void)aboutOllama {
@@ -263,21 +335,43 @@ bool firstTimeRun,startHidden; // Set in run before initialization
     [self uiRequest:@"/settings"];
 }
 
+- (void)toggleThinking {
+    toggleView("thinking");
+}
+
+- (void)toggleSidebar {
+    toggleView("sidebar");
+}
+
+- (void)toggleChanges {
+    toggleView("changes");
+}
+
+- (void)toggleKeys {
+    toggleView("keys");
+}
+
+- (void)toggleDeveloper {
+    toggleView("developer");
+}
+
 - (void)openUI {
-    ShowUI();
+    [self uiRequest:@"/"];
+}
+
+- (void)appsUI {
+    [self uiRequest:@"/connect"];
 }
 
 - (void)newChat {
     [self uiRequest:@"/c/new"];
 }
 
-- (void)uiRequest:(NSString *)path {
-    if (path == nil) {
-        appLogInfo(@"app UI request for URL is missing");
-    }
+- (void)newIncognitoChat {
+    [self uiRequest:@"/c/incognito"];
+}
 
-    appLogInfo([NSString
-        stringWithFormat:@"XXX got app UI request for URL: %@", path]);
+- (void)uiRequest:(NSString *)path {
     StartUI([path UTF8String]);
 }
 
@@ -293,9 +387,18 @@ bool firstTimeRun,startHidden; // Set in run before initialization
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-    // Allow termination if the system is shutting down or restarting
     if (self.systemShutdownInProgress) {
-        return NSTerminateNow;
+        // AppKit exits directly at logout. The code after [NSApp run]
+        // that saves the chats on a normal Quit won't run.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            CloseChats();
+            // AppKit is waiting in its termination run loop.
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+                [sender replyToApplicationShouldTerminate:YES];
+            });
+            CFRunLoopWakeUp(CFRunLoopGetMain());
+        });
+        return NSTerminateLater;
     }
     // Otherwise just hide the app (for Cmd+Q, close button, etc.)
     [NSApp hide:nil];
@@ -308,12 +411,11 @@ bool firstTimeRun,startHidden; // Set in run before initialization
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 }
 
-- (BOOL)windowShouldClose:(id)sender {
-    [NSApp hide:nil];
-    return NO;
-}
 
-- (void)showIcon {
+- (void)refreshStatusItem {
+    [self.updateAvailableMenuItem setHidden:!self.updateAvailable];
+    [self.restartMenuItem setHidden:!self.updateAvailable];
+
     NSAppearance *appearance = self.statusItem.button.effectiveAppearance;
     NSString *appearanceName = (NSString *)(appearance.name);
     NSString *iconName = @"ollama";
@@ -325,26 +427,22 @@ bool firstTimeRun,startHidden; // Set in run before initialization
     }
 
     NSImage *statusImage;
-    NSBundle *bundle = [NSBundle mainBundle];
-    if (![bundle.bundlePath hasSuffix:@".app"]) {
-        NSString *cwdPath =
-            [[NSFileManager defaultManager] currentDirectoryPath];
-        NSString *bundlePath =
-            [cwdPath stringByAppendingPathComponent:
-                         [NSString stringWithFormat:@"darwin/Ollama.app"]];
-        bundle = [NSBundle bundleWithPath:bundlePath];
+    statusImage = [OllamaResourceBundle() imageForResource:iconName];
+    if (statusImage) {
+        [statusImage setTemplate:YES];
+        self.statusItem.button.title = @"";
+        self.statusItem.button.image = statusImage;
+    } else {
+        self.statusItem.button.image = nil;
+        self.statusItem.button.title = @"Ollama";
     }
-
-    statusImage = [bundle imageForResource:iconName];
-    [statusImage setTemplate:YES];
-    self.statusItem.button.image = statusImage;
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath
                       ofObject:(id)object
                         change:(NSDictionary<NSKeyValueChangeKey, id> *)change
                        context:(void *)context {
-    [self showIcon];
+    [self refreshStatusItem];
 }
 
 - (void)hide {
@@ -452,214 +550,98 @@ bool firstTimeRun,startHidden; // Set in run before initialization
 }
 #pragma clang diagnostic pop
 
-- (void)windowWillEnterFullScreen:(NSNotification *)notification {
-    NSWindow *w = notification.object;
-    if (w.toolbar != nil) {
-        [w.toolbar setVisible:NO];            // hide the (empty) toolbar
-    }
-}
-
-- (void)windowDidExitFullScreen:(NSNotification *)notification {
-    NSWindow *w = notification.object;
-    if (w.toolbar != nil) {
-        [w.toolbar setVisible:YES];           // show it again
-    }
-}
-
-- (void)      webView:(WKWebView *)webView
-decidePolicyForNavigationAction:(WKNavigationAction *)action
-        decisionHandler:(void (^)(WKNavigationActionPolicy))handler
-{
-    NSURL *url = action.request.URL;
-    if (action.navigationType == WKNavigationTypeLinkActivated) {
-        NSString *host = [url.host lowercaseString];
-        if ([host isEqualToString:@"localhost"] ||
-            [host isEqualToString:@"127.0.0.1"]) {
-            handler(WKNavigationActionPolicyCancel);
-            NSString *path = url.path;
-            if (path.length == 0) {
-                path = @"/";
-            }
-            [self uiRequest:path];
-            return;
-        }
-
-        [[NSWorkspace sharedWorkspace] openURL:url];
-        handler(WKNavigationActionPolicyCancel);
-        return;
-    }
-    handler(WKNavigationActionPolicyAllow);
-}
-
-- (nullable WKWebView *)webView:(WKWebView *)webView
-   createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
-             forNavigationAction:(WKNavigationAction *)action
-                  windowFeatures:(WKWindowFeatures *)features
-{
-    // "Open Link in New Window" (or target="_blank") ends up here.
-    NSURL *url = action.request.URL;
-    if (url) {
-        NSString *host = [url.host lowercaseString];
-        if ([host isEqualToString:@"localhost"] ||
-            [host isEqualToString:@"127.0.0.1"]) {
-            return nil;
-        }
-        [[NSWorkspace sharedWorkspace] openURL:url];
-    }
-    return nil;
-}
-
-// TODO (jmorganca): the confirm button is always "Confirm"
-// it should be customizable in the future
-- (void)webView:(WKWebView *)webView
-    runJavaScriptConfirmPanelWithMessage:(NSString *)message
-    initiatedByFrame:(WKFrameInfo *)frame
-    completionHandler:(void (^)(BOOL))completionHandler {
-
-    NSAlert *alert = [[NSAlert alloc] init];
-    [alert setMessageText:message];
-    [alert addButtonWithTitle:@"Confirm"];
-    [alert addButtonWithTitle:@"Cancel"];
-
-    completionHandler([alert runModal] == NSAlertFirstButtonReturn);
-}
-
-// HACK (jmorganca): remove the "Copy Link with Highlight" item from the context menu by
-// swizzling the WKWebView's willOpenMenu:withEvent: method. In the future we should probably
-// subclass the WKWebView and override the context menu items, but this is a quick fix for now.
-+ (void)load {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        [self swizzleWKWebViewContextMenu];
-    });
-}
-
-+ (void)swizzleWKWebViewContextMenu {
-    Class class = [WKWebView class];
-
-    SEL originalSelector = @selector(willOpenMenu:withEvent:);
-    SEL swizzledSelector = @selector(ollama_willOpenMenu:withEvent:);
-
-    Method originalMethod = class_getInstanceMethod(class, originalSelector);
-    Method swizzledMethod = class_getInstanceMethod(class, swizzledSelector);
-    BOOL didAddMethod = class_addMethod(class, originalSelector,
-                                       method_getImplementation(swizzledMethod),
-                                       method_getTypeEncoding(swizzledMethod));
-
-    if (didAddMethod) {
-        class_replaceMethod(class,
-                           swizzledSelector,
-                           method_getImplementation(originalMethod),
-                           method_getTypeEncoding(originalMethod));
-    } else {
-        method_exchangeImplementations(originalMethod, swizzledMethod);
-    }
-}
-
-@end
-
-@implementation WKWebView (OllamaContextMenu)
-- (void)ollama_willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event {
-    [self ollama_willOpenMenu:menu withEvent:event];
-    NSMutableArray *itemsToRemove = [NSMutableArray array];
-    for (NSMenuItem *item in menu.itemArray) {
-        if ([item.title containsString:@"Copy Link with Highlight"] ||
-            [item.title containsString:@"Open Link in New Window"] ||
-            [item.title containsString:@"Services"] ||
-            [item.title containsString:@"Download Linked File"] ||
-            [item.title containsString:@"Back"] ||
-            [item.title containsString:@"Reload"] ||
-            [item.title containsString:@"Refresh"] ||
-            [item.title containsString:@"Open Link"] ||
-            [item.title containsString:@"Copy Link"] ||
-            [item.title containsString:@"Share"]) {
-            [itemsToRemove addObject:item];
-            continue;
-        }
-    }
-
-    for (NSMenuItem *item in itemsToRemove) {
-        [menu removeItem:item];
-    }
-
-    int customItemCount = menu_get_item_count();
-    if (customItemCount > 0) {
-        menuItem* customItems = (menuItem*)menu_get_items();
-        if (customItems) {
-            NSInteger insertIndex = 0;
-            
-            for (int i = 0; i < customItemCount; i++) {
-                if (customItems[i].separator) {
-                    [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex++];
-                } else if (customItems[i].label) {
-                    NSString *label = [NSString stringWithUTF8String:customItems[i].label];
-                    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:label
-                                                                  action:@selector(handleCustomMenuItem:)
-                                                           keyEquivalent:@""];
-                    [item setTarget:self];
-                    [item setRepresentedObject:label];
-                    [item setEnabled:customItems[i].enabled];
-                    [menu insertItem:item atIndex:insertIndex++];
-                }
-            }
-            
-            // Add separator after custom items if there are remaining items
-            if (insertIndex > 0 && menu.itemArray.count > insertIndex) {
-                [menu insertItem:[NSMenuItem separatorItem] atIndex:insertIndex];
-            }
-        }
-    }
-}
-
-- (void)handleCustomMenuItem:(NSMenuItem *)sender {
-    NSString *label = [sender representedObject];
-    if (label) {
-        menu_handle_selection((char*)[label UTF8String]);
-    }
-}
-
 @end
 
 AppDelegate *appDelegate;
-void run(bool ftr, bool sh) {
+void run(bool sh) {
+    // Retain update notifications that arrive while AppKit initializes.
+    appDelegate = [[AppDelegate alloc] init];
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    appDelegate = [[AppDelegate alloc] init];
     [NSApp setDelegate:appDelegate];
-    firstTimeRun = ftr;
     startHidden = sh;
     [NSApp run];
     StopUI();
 }
 
-// killOtherInstances kills all other instances of the app currently
-// running. This way we can ensure that only the most recently started
-// instance of Ollama is running
-void killOtherInstances() {
+static BOOL isOllamaApplication(NSRunningApplication *app) {
+    NSString *bundleId = app.bundleIdentifier;
+    if (bundleId == nil || bundleId.length == 0) {
+        return NO;
+    }
+    return [bundleId isEqualToString:[[NSBundle mainBundle] bundleIdentifier]] ||
+        [bundleId isEqualToString:@"ai.ollama.ollama"] ||
+        [bundleId isEqualToString:@"com.electron.ollama"];
+}
+
+bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count) {
     pid_t myPid = getpid();
     NSArray *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+    AppProcessIdentity *result = calloc(apps.count, sizeof(*result));
+    if (result == NULL && apps.count > 0) {
+        return false;
+    }
 
+    size_t resultCount = 0;
     for (NSRunningApplication *app in apps) {
-        NSString *bundleId = app.bundleIdentifier;
-        
-        // Skip apps without bundle identifiers
-        if (!bundleId || [bundleId length] == 0) {
+        pid_t pid = app.processIdentifier;
+        if (!isOllamaApplication(app) || pid == myPid) {
             continue;
         }
-        
-        if ([bundleId isEqualToString:[[NSBundle mainBundle] bundleIdentifier]] ||
-            [bundleId isEqualToString:@"ai.ollama.ollama"] ||
-            [bundleId isEqualToString:@"com.electron.ollama"]) {
-            
-            pid_t pid = app.processIdentifier;
-            if (pid != myPid && pid > 0) {
-                appLogInfo([NSString stringWithFormat:@"terminating other ollama instance %d", pid]);
-                kill(pid, SIGTERM);
-            } else if (pid == -1) {
-                appLogInfo([NSString stringWithFormat:@"skipping app with invalid pid: %@", bundleId]);
-            }
+        if (pid <= 0) {
+            appLogInfo([NSString stringWithFormat:
+                @"skipping app with invalid pid: %@", app.bundleIdentifier]);
+            continue;
         }
+
+        // Tie the NSWorkspace match to the kernel process. Re-read the start
+        // time after confirming the current app so PID reuse is rejected.
+        struct proc_bsdinfo before = {0};
+        int size = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &before,
+                               sizeof(before));
+        if (size != sizeof(before)) {
+            if (kill(pid, 0) != 0 && errno == ESRCH) {
+                continue;
+            }
+            appLogInfo([NSString stringWithFormat:
+                @"unable to inspect ollama instance %d", pid]);
+            free(result);
+            return false;
+        }
+
+        NSRunningApplication *current =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (current == nil || current.isTerminated ||
+            !isOllamaApplication(current)) {
+            continue;
+        }
+
+        struct proc_bsdinfo after = {0};
+        size = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &after, sizeof(after));
+        if (size != sizeof(after)) {
+            if (kill(pid, 0) != 0 && errno == ESRCH) {
+                continue;
+            }
+            appLogInfo([NSString stringWithFormat:
+                @"unable to confirm ollama instance %d", pid]);
+            free(result);
+            return false;
+        }
+        if (before.pbi_start_tvsec != after.pbi_start_tvsec ||
+            before.pbi_start_tvusec != after.pbi_start_tvusec) {
+            continue;
+        }
+
+        result[resultCount++] = (AppProcessIdentity){
+            .pid = pid,
+            .started_at = (int64_t)after.pbi_start_tvsec * 1000000 +
+                after.pbi_start_tvusec,
+        };
     }
+
+    *processes = result;
+    *count = resultCount;
+    return true;
 }
 
 // Move the source bundle to the system-wide applications location
@@ -992,17 +974,16 @@ void updateAvailable() {
     });
 }
 
-void quit() {
+// requestUpdate installs the update as its menu item does, on the main thread.
+void requestUpdate() {
     dispatch_async(dispatch_get_main_queue(), ^{
-      [appDelegate quit];
+      [appDelegate startUpdate];
     });
 }
 
-void uiRequest(char *path) {
-    NSString *p = [NSString stringWithFormat:@"%s", path];
-    appLogInfo([NSString stringWithFormat:@"XXX UI request for URL: %@", p]);
+void quit() {
     dispatch_async(dispatch_get_main_queue(), ^{
-      [appDelegate uiRequest:p];
+      [appDelegate quit];
     });
 }
 
@@ -1018,114 +999,16 @@ void unregisterSelfFromLoginItem() {
     });
 }
 
-static WKWebView *FindWKWebView(NSView *root) {
-    if ([root isKindOfClass:[WKWebView class]]) {
-        return (WKWebView *)root;
-    }
-    for (NSView *child in root.subviews) {
-        WKWebView *found = FindWKWebView(child);
-        if (found) {
-            return found;
-        }
-    }
-    return nil;
-}
+// confirmAlert asks the person to confirm what the page asks.
+bool confirmAlert(const char *text) {
+    NSString *message = [NSString stringWithUTF8String:text];
+    NSAlert *alert = [[NSAlert alloc] init];
+    [alert setAlertStyle:NSAlertStyleWarning];
+    [alert setIcon:ollamaApplicationIcon()];
 
-void setWindowDelegate(void* window) {
-    NSWindow *w = (__bridge NSWindow *)window;
-    [w setDelegate:appDelegate];
-    WKWebView *webView = FindWKWebView(w.contentView);
-    if (webView) {
-        webView.navigationDelegate = appDelegate;
-        webView.UIDelegate = appDelegate;
-    }
-}
+    [alert setMessageText:message];
+    [alert addButtonWithTitle:@"Confirm"];
+    [alert addButtonWithTitle:@"Cancel"];
 
-void hideWindow(uintptr_t wndPtr) {
-    NSWindow *w = (__bridge NSWindow *)wndPtr;
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    [w orderOut:nil];
-}
-
-void showWindow(uintptr_t wndPtr) {
-    NSWindow *w = (__bridge NSWindow *)wndPtr;
-        
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [NSApp unhide:nil];
-        [NSApp activateIgnoringOtherApps:YES];
-        [w makeKeyAndOrderFront:nil];
-    });
-}
-
-void styleWindow(uintptr_t wndPtr) {
-    NSWindow *w = (__bridge NSWindow *)wndPtr;
-    if (!w) return;
-
-    // Define the desired style mask
-    NSWindowStyleMask desiredStyleMask = NSWindowStyleMaskTitled |
-                    NSWindowStyleMaskClosable |
-                    NSWindowStyleMaskMiniaturizable |
-                    NSWindowStyleMaskResizable |
-                    NSWindowStyleMaskFullSizeContentView |
-                    NSWindowStyleMaskUnifiedTitleAndToolbar;
-
-    if (!(w.styleMask & NSWindowStyleMaskFullScreen)) {
-        w.styleMask = desiredStyleMask;
-    }
-
-    if (w.toolbar == nil) {
-        NSToolbar *tb = [[NSToolbar alloc] initWithIdentifier:@"OllamaToolbar"];
-        tb.displayMode            = NSToolbarDisplayModeIconOnly;
-        tb.showsBaselineSeparator = NO;
-        w.toolbar                 = tb;
-    }
-
-    w.titleVisibility = NSWindowTitleHidden;
-    w.titlebarAppearsTransparent = YES;
-    w.toolbarStyle = NSWindowToolbarStyleUnified;
-    w.movableByWindowBackground = NO;
-    w.hasShadow = YES;
-
-    NSView *cv = w.contentView;
-    cv.wantsLayer = YES;
-    CALayer *L = cv.layer;
-    L.cornerRadius = 0.0;
-    L.masksToBounds = NO;
-    L.borderColor = nil;
-    L.borderWidth = 0.0;
-}
-
-void drag(uintptr_t wndPtr) {
-    NSWindow *w = (__bridge NSWindow *)wndPtr;
-    if (!w) return;
-    NSPoint mouseLoc = [NSEvent mouseLocation];
-    NSPoint locInWindow = [w convertPointFromScreen:mouseLoc];
-
-    NSEvent *e = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
-                                    location:locInWindow
-                                modifierFlags:0
-                                    timestamp:NSTimeIntervalSince1970
-                                windowNumber:[w windowNumber]
-                                        context:nil
-                                    eventNumber:0
-                                    clickCount:1
-                                    pressure:1.0];
-    [w performWindowDragWithEvent:e];
-}
-
-void doubleClick(uintptr_t wndPtr) {
-    NSWindow *w = (__bridge NSWindow *)wndPtr;
-    if (!w) return;
-
-    // Respect the user's Dock preference
-    NSString *action =
-        [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
-
-    if ([action isEqualToString:@"Minimize"]) {
-        [w performMiniaturize:nil];
-    } else {
-        [w performZoom:nil];
-    }
+    return [alert runModal] == NSAlertFirstButtonReturn;
 }

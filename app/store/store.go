@@ -6,6 +6,7 @@
 package store
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -17,18 +18,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ollama/ollama/app/types/not"
+	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/onboarding"
 )
 
 type File struct {
 	Filename string `json:"filename"`
 	Data     []byte `json:"data"`
-}
-
-type User struct {
-	Name     string    `json:"name"`
-	Email    string    `json:"email"`
-	Plan     string    `json:"plan"`
-	CachedAt time.Time `json:"cachedAt"`
 }
 
 type Message struct {
@@ -44,46 +40,8 @@ type Message struct {
 	ToolResult        *json.RawMessage `json:"tool_result,omitempty"`
 	CreatedAt         time.Time        `json:"created_at"`
 	UpdatedAt         time.Time        `json:"updated_at"`
-	ThinkingTimeStart *time.Time       `json:"thinkingTimeStart,omitempty" ts_type:"Date | undefined" ts_transform:"__VALUE__ && new Date(__VALUE__)"`
-	ThinkingTimeEnd   *time.Time       `json:"thinkingTimeEnd,omitempty" ts_type:"Date | undefined" ts_transform:"__VALUE__ && new Date(__VALUE__)"`
-}
-
-// MessageOptions contains optional parameters for creating a Message
-type MessageOptions struct {
-	Model             string
-	Attachments       []File
-	Stream            bool
-	Thinking          string
-	ToolCalls         []ToolCall
-	ToolCall          *ToolCall
-	ToolResult        *json.RawMessage
-	ThinkingTimeStart *time.Time
-	ThinkingTimeEnd   *time.Time
-}
-
-// NewMessage creates a new Message with the given options
-func NewMessage(role, content string, opts *MessageOptions) Message {
-	now := time.Now()
-	msg := Message{
-		Role:      role,
-		Content:   content,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-
-	if opts != nil {
-		msg.Model = opts.Model
-		msg.Attachments = opts.Attachments
-		msg.Stream = opts.Stream
-		msg.Thinking = opts.Thinking
-		msg.ToolCalls = opts.ToolCalls
-		msg.ToolCall = opts.ToolCall
-		msg.ToolResult = opts.ToolResult
-		msg.ThinkingTimeStart = opts.ThinkingTimeStart
-		msg.ThinkingTimeEnd = opts.ThinkingTimeEnd
-	}
-
-	return msg
+	ThinkingTimeStart *time.Time       `json:"thinkingTimeStart,omitempty"`
+	ThinkingTimeEnd   *time.Time       `json:"thinkingTimeEnd,omitempty"`
 }
 
 type ToolCall struct {
@@ -104,20 +62,28 @@ type Model struct {
 }
 
 type Chat struct {
-	ID           string          `json:"id"`
-	Messages     []Message       `json:"messages"`
-	Title        string          `json:"title"`
-	CreatedAt    time.Time       `json:"created_at"`
-	BrowserState json.RawMessage `json:"browser_state,omitempty" ts_type:"BrowserStateData"`
+	ID        string    `json:"id"`
+	Messages  []Message `json:"messages"`
+	Title     string    `json:"title"`
+	CreatedAt time.Time `json:"created_at"`
+	// UpdatedAt is when it last changed, in the list of chats.
+	UpdatedAt    time.Time       `json:"updated_at"`
+	BrowserState json.RawMessage `json:"browser_state,omitempty"`
+	// Folder is the folder the chat works in, if it has one.
+	Folder string `json:"folder,omitempty"`
+	// Model is the model of its last reply, in the list of chats.
+	Model string `json:"model,omitempty"`
+	// ApprovalMode is how this chat reviews tool calls, either ask or auto.
+	ApprovalMode string `json:"approvalMode,omitempty"`
+	// Pinned chats stay at the top of the list, and Archived ones are out of it.
+	Pinned   bool `json:"pinned,omitempty"`
+	Archived bool `json:"archived,omitempty"`
 }
 
-// NewChat creates a new Chat with the ID, with CreatedAt timestamp initialized
-func NewChat(id string) *Chat {
-	return &Chat{
-		ID:        id,
-		Messages:  []Message{},
-		CreatedAt: time.Now(),
-	}
+// Found is a chat where some text was said, and the text around it.
+type Found struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
 }
 
 type Settings struct {
@@ -167,15 +133,27 @@ type Settings struct {
 	// SidebarOpen indicates if the chat sidebar is open
 	SidebarOpen bool
 
-	// LastHomeView stores the preferred home route target ("chat" or integration name)
+	// LastHomeView is retained for settings compatibility and resolves to chat.
 	LastHomeView string
+
+	// OnboardingVersion stores the latest onboarding flow the user has completed.
+	OnboardingVersion int
 
 	// AutoUpdateEnabled indicates if automatic updates should be downloaded
 	AutoUpdateEnabled bool
+
+	// Appearance is light or dark, or empty to match the system.
+	Appearance string
+
+	// DeveloperMode shows the API request behind each reply.
+	DeveloperMode bool
 }
 
+const CurrentOnboardingVersion = onboarding.CurrentVersion
+
 type Store struct {
-	// DBPath allows overriding the default database path (mainly for testing)
+	// DBPath overrides the database path. Custom stores keep their shared
+	// onboarding record alongside the database, isolated from the user's state.
 	DBPath string
 
 	// dbMu protects database initialization only
@@ -183,16 +161,7 @@ type Store struct {
 	db   *database
 }
 
-var defaultDBPath = func() string {
-	switch runtime.GOOS {
-	case "windows":
-		return filepath.Join(os.Getenv("LOCALAPPDATA"), "Ollama", "db.sqlite")
-	case "darwin":
-		return filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "Ollama", "db.sqlite")
-	default:
-		return filepath.Join(os.Getenv("HOME"), ".ollama", "db.sqlite")
-	}
-}()
+var defaultDBPath = onboarding.AppDatabasePath()
 
 // legacyConfigPath is the path to the old config.json file
 var legacyConfigPath = func() string {
@@ -334,6 +303,16 @@ func (s *Store) migrateFromConfig(database *database) error {
 	if err := database.setHasCompletedFirstRun(hasCompleted); err != nil {
 		return fmt.Errorf("migrate first time run: %w", err)
 	}
+	if hasCompleted {
+		settings, err := database.getSettings()
+		if err != nil {
+			return fmt.Errorf("read settings for onboarding migration: %w", err)
+		}
+		settings.OnboardingVersion = CurrentOnboardingVersion
+		if err := database.setSettings(settings); err != nil {
+			return fmt.Errorf("migrate onboarding completion: %w", err)
+		}
+	}
 	slog.Info("migrated first run status from config.json", "hasCompleted", hasCompleted)
 
 	// Mark as migrated
@@ -378,22 +357,14 @@ func (s *Store) Settings() (Settings, error) {
 	if err != nil {
 		return Settings{}, err
 	}
-
-	// Set default models directory if not set
-	if settings.Models == "" {
-		dir := os.Getenv("OLLAMA_MODELS")
-		if dir != "" {
-			settings.Models = dir
-		} else {
-			home, err := os.UserHomeDir()
-			if err == nil {
-				settings.Models = filepath.Join(home, ".ollama", "models")
-			}
-		}
+	if err := s.syncOnboarding(&settings); err != nil {
+		return Settings{}, fmt.Errorf("load shared onboarding state: %w", err)
 	}
 
+	settings.Models = cmp.Or(settings.Models, envconfig.Models())
+
 	if settings.LastHomeView == "" {
-		settings.LastHomeView = "launch"
+		settings.LastHomeView = "chat"
 	}
 
 	return settings, nil
@@ -404,7 +375,49 @@ func (s *Store) SetSettings(settings Settings) error {
 		return err
 	}
 
-	return s.db.setSettings(settings)
+	// The default place for models is kept as none, so it follows OLLAMA_MODELS.
+	if settings.Models == envconfig.Models() {
+		settings.Models = ""
+	}
+	if err := s.db.setSettings(settings); err != nil {
+		return err
+	}
+	if settings.OnboardingVersion >= CurrentOnboardingVersion {
+		return s.syncOnboarding(&settings)
+	}
+	return nil
+}
+
+func (s *Store) onboardingState() onboarding.State {
+	if s.DBPath != "" {
+		return onboarding.State{Dir: filepath.Dir(s.DBPath)}
+	}
+	return onboarding.State{}
+}
+
+func (s *Store) syncOnboarding(settings *Settings) error {
+	state := s.onboardingState()
+	if settings.OnboardingVersion >= CurrentOnboardingVersion {
+		// Migrate existing app completion so the CLI recognizes it too.
+		// SQLite is already saved; publishing the shared record is best-effort.
+		if err := state.Complete(); err != nil {
+			slog.Warn("could not share onboarding completion", "error", err)
+		}
+		return nil
+	}
+	completed, err := state.Completed()
+	if err != nil {
+		slog.Warn("could not read shared onboarding completion", "error", err)
+		return nil
+	}
+	if !completed {
+		return nil
+	}
+	if err := s.db.markOnboardingCompleted(); err != nil {
+		return err
+	}
+	settings.OnboardingVersion = CurrentOnboardingVersion
+	return nil
 }
 
 func (s *Store) Chats() ([]Chat, error) {
@@ -416,15 +429,11 @@ func (s *Store) Chats() ([]Chat, error) {
 }
 
 func (s *Store) Chat(id string) (*Chat, error) {
-	return s.ChatWithOptions(id, true)
-}
-
-func (s *Store) ChatWithOptions(id string, loadAttachmentData bool) (*Chat, error) {
 	if err := s.ensureDB(); err != nil {
 		return nil, err
 	}
 
-	chat, err := s.db.getChatWithOptions(id, loadAttachmentData)
+	chat, err := s.db.getChat(id)
 	if err != nil {
 		return nil, fmt.Errorf("%w: chat %s", not.Found, id)
 	}
@@ -432,12 +441,31 @@ func (s *Store) ChatWithOptions(id string, loadAttachmentData bool) (*Chat, erro
 	return chat, nil
 }
 
-func (s *Store) SetChat(chat Chat) error {
+// SetChat keeps a chat. from is its first message that may have changed since it
+// was last kept, so what's before it isn't written again.
+func (s *Store) SetChat(chat Chat, from int) error {
 	if err := s.ensureDB(); err != nil {
 		return err
 	}
 
-	return s.db.saveChat(chat)
+	return s.db.saveChat(chat, from)
+}
+
+// UpdateChatMetadata leaves the original messages and attachments untouched.
+func (s *Store) UpdateChatMetadata(chat Chat) error {
+	if err := s.ensureDB(); err != nil {
+		return err
+	}
+	return s.db.updateChatMetadata(chat)
+}
+
+// SearchChats finds the chats where the person or a model said something, as it
+// was last said in each, in no order.
+func (s *Store) SearchChats(text string) ([]Found, error) {
+	if err := s.ensureDB(); err != nil {
+		return nil, err
+	}
+	return s.db.searchChats(text)
 }
 
 func (s *Store) DeleteChat(id string) error {
@@ -450,8 +478,9 @@ func (s *Store) DeleteChat(id string) error {
 		return fmt.Errorf("%w: chat %s", not.Found, id)
 	}
 
-	// Also delete associated images
-	chatImgDir := filepath.Join(s.ImgDir(), id)
+	// Also delete the images the Ollama app kept for the chat.
+	dbPath := cmp.Or(s.DBPath, defaultDBPath)
+	chatImgDir := filepath.Join(filepath.Dir(dbPath), "cache", "images", id)
 	if err := os.RemoveAll(chatImgDir); err != nil {
 		// Log error but don't fail the deletion
 		slog.Warn("failed to delete chat images", "chat_id", id, "error", err)
@@ -474,55 +503,6 @@ func (s *Store) SetWindowSize(width, height int) error {
 	}
 
 	return s.db.setWindowSize(width, height)
-}
-
-func (s *Store) UpdateLastMessage(chatID string, message Message) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.updateLastMessage(chatID, message)
-}
-
-func (s *Store) AppendMessage(chatID string, message Message) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.appendMessage(chatID, message)
-}
-
-func (s *Store) UpdateChatBrowserState(chatID string, state json.RawMessage) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.updateChatBrowserState(chatID, state)
-}
-
-func (s *Store) User() (*User, error) {
-	if err := s.ensureDB(); err != nil {
-		return nil, err
-	}
-
-	return s.db.getUser()
-}
-
-func (s *Store) SetUser(user User) error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	user.CachedAt = time.Now()
-	return s.db.setUser(user)
-}
-
-func (s *Store) ClearUser() error {
-	if err := s.ensureDB(); err != nil {
-		return err
-	}
-
-	return s.db.clearUser()
 }
 
 func (s *Store) Close() error {

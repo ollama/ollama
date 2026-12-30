@@ -195,17 +195,13 @@ var cudaArchsRegex = regexp.MustCompile(
 
 var (
 	cudaRuntimeSORegex  = regexp.MustCompile(`^libcudart\.so\.(\d+)(?:\.(\d+))?`)
-	cudaRuntimeDLLRegex = regexp.MustCompile(`^cudart64_(\d{2})(\d)\.dll$`)
+	cudaRuntimeDLLRegex = regexp.MustCompile(`^cudart64_(\d{2})(\d?)\.dll$`)
 	cudaRuntimeDirRegex = regexp.MustCompile(`^cuda_v(\d+)$`)
 )
 
-// parseLlamaServerDevices parses the combined output of llama-server discovery.
-// It extracts device info, ROCm gfx targets, CUDA compute capabilities, and
-// CUDA compiled architecture lists.
-func parseLlamaServerDevices(output string, libDirs []string) []ml.DeviceInfo {
-	return parseLlamaServerDevicesWithNative(output, "", libDirs, nil)
-}
-
+// parseLlamaServerDevicesWithNative parses the combined output of llama-server
+// discovery. It extracts device info, ROCm gfx targets, CUDA compute
+// capabilities, and CUDA compiled architecture lists.
 func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []string, nativeDevices []nativeProbeDevice) []ml.DeviceInfo {
 	combined := output
 	if nativeOutput != "" {
@@ -264,7 +260,7 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 	for _, arch := range cudaArchs {
 		cudaArchSet[strings.TrimSpace(arch)] = true
 	}
-	cudaRuntimeMajor, cudaRuntimeMinor, hasCUDARuntime := cudaRuntimeVersion(libDirs)
+	cuda := readCUDABuild(libDirs)
 
 	// Parse stdout device lines
 	var devices []ml.DeviceInfo
@@ -359,9 +355,9 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 			setROCmGFXTarget(&dev, nativeDevice.GFXTarget)
 		}
 		setROCmGFXTarget(&dev, rocmGFXOverride)
-		if library == "CUDA" && dev.DriverMajor == 0 && hasCUDARuntime {
-			dev.DriverMajor = cudaRuntimeMajor
-			dev.DriverMinor = cudaRuntimeMinor
+		if library == "CUDA" && dev.DriverMajor == 0 {
+			dev.DriverMajor = cuda.Major
+			dev.DriverMinor = cuda.Minor
 		}
 
 		devices = append(devices, dev)

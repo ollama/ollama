@@ -1,1205 +1,990 @@
 package chat
 
 import (
+	"cmp"
 	"context"
-	"errors"
-	"fmt"
-	"hash/fnv"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-
-	coreagent "github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/cmd/internal/filedata"
+	"github.com/ollama/ollama/cmd/tui"
+	"golang.org/x/term"
 )
 
-var chatSpinnerFrames = []string{".", "..", "..."}
-
-var chatRuntimeGOOS = runtime.GOOS
-
-const (
-	maxPickerItems            = 8
-	maxInlineModelPickerItems = 5
-	maxSlashCompletions       = 5
-	maxPromptHistory          = 50
-	idleWorkingDelayTicks     = 4
-)
-
-var chatEmptyPrompts = []string{
-	`read this repo and tell me where to start`,
-	`what changed on this branch?`,
-	`run the tests and summarize failures`,
-	`find the riskiest code path in this folder`,
-	`search the web and compare the latest docs with this implementation`,
-	`summarize this file and suggest edits`,
+type Preferences struct {
+	HideThinking, Verbose, History, WordWrap bool
+	Width                                    int // how many columns text uses at most, or 0 for the default
 }
 
-type ModelOption struct {
-	Name              string
-	Description       string
-	Recommended       bool
-	RequiredPlan      string
-	Cloud             bool
-	AvailabilityBadge string
-	SignInURL         string
+// A refresh performs I/O off the UI thread and returns a commit to run
+// only while the turn worker is idle.
+type SessionRefresh func(context.Context) func() SessionState
+
+type State struct {
+	SessionState
+	Preferences
+	InitialAllocation SessionRefresh
+	DiscoverAccount   SessionRefresh
 }
 
-type Options struct {
-	Model                       string
-	OpenModelPicker             bool
-	ChatID                      string
-	Messages                    []api.Message
-	Client                      coreagent.ChatClient
-	Tools                       *coreagent.Registry
-	ToolRegistryForModel        func(context.Context, string) *coreagent.Registry
-	ToolsDisabled               bool
-	MultiModalForModel          func(context.Context, string) bool
-	ModelOptions                func(context.Context) ([]ModelOption, error)
-	OnModelSelected             func(context.Context, string) error
-	SystemPromptForModel        func(context.Context, string, *coreagent.Registry) string
-	ApprovalPrompter            coreagent.ApprovalPrompter
-	EventSinks                  []coreagent.EventSink
-	AllowAllTools               bool
-	WorkingDir                  string
-	RootDir                     string
-	Format                      string
-	Options                     map[string]any
-	Think                       *api.ThinkValue
-	KeepAlive                   *api.Duration
-	Images                      []api.ImageData
-	MultiModal                  bool
-	Compactor                   coreagent.Compactor
-	ContextWindowTokens         int
-	ContextWindowTokensForModel func(context.Context, string, int) int
-	PreloadModel                func(context.Context, string, *api.ThinkValue) (int, error)
-	CheckCloudModel             func(context.Context, string, string) error
-	OpenBrowser                 func(string)
-	PollCloudAuth               func(context.Context) (string, bool, error)
-	CompactionThreshold         float64
-	SystemPrompt                string
+type SessionState struct {
+	Permissions          *agent.ApprovalState
+	SuppressThinking     bool
+	Loaded               bool // in memory, as far as we know
+	Model, Dir, Reviewer string
+	ReviewerPending      bool
+	ThinkingEffort       string
+	DefaultEffort        string // the level the model uses when none is chosen
+	Context              int
+	MultiModal           bool
+	Commands             Catalog
+}
+
+type Input struct {
+	Text           string
+	Command        Invocation
+	Images         []api.ImageData
+	ThinkingEffort string
+	ID             int // numbers the messages sent to the model
+	Back           int // the message this one replaces, with everything after it
+}
+
+type Reply struct {
+	State SessionState
+	Result
+	RefreshAllocation SessionRefresh
 }
 
 type Result struct {
-	ChatID   string
-	Messages []api.Message
+	Text   string
+	Action ReplyAction
 }
 
-//nolint:containedctx // chatModel is a Bubble Tea session model; the context is the run-scoped cancellation root.
-type chatModel struct {
-	ctx          context.Context
-	opts         Options
-	chatID       string
-	messages     []api.Message
-	liveMessages []api.Message
-	entries      []chatEntry
-	workingDir   string
-
-	input              []rune
-	inputCursor        int
-	inputCursorSet     bool
-	inputAttachments   []chatInputAttachment
-	inputPastedTexts   []chatInputPastedText
-	nextImageID        int
-	nextAudioID        int
-	nextPastedTextID   int
-	promptHistory      []string
-	promptCursor       int
-	promptDraft        []rune
-	promptActive       bool
-	running            bool
-	awaitingModel      bool
-	compacting         bool
-	cancel             context.CancelFunc
-	events             <-chan tea.Msg
-	compactEvents      <-chan tea.Msg
-	detectedToolCalls  []chatEntry
-	scroll             int
-	toolOutputMode     bool
-	toolOutputOpen     bool
-	flowPrintedLines   int
-	thinking           bool
-	thinkingTokens     int
-	compactingTokens   int
-	contextTokens      int
-	contextEstimate    bool
-	modelPicker        *chatModelPicker
-	modelPickerModels  []ModelOption
-	thinkPicker        *chatThinkPicker
-	promptDebug        *chatPromptDebug
-	approvalPrompt     *chatApprovalPrompt
-	approvalController *chatApprovalController
-	approvalState      *coreagent.ApprovalState
-	cloudAuthPrompt    *cloudAuthPrompt
-	pendingModel       string
-	defaultAllowAll    bool
-	permissionNotice   string
-	selection          chatSelection
-
-	width              int
-	height             int
-	status             string
-	spinner            int
-	tickActive         bool
-	preloadingModel    string
-	complete           int
-	quitting           bool
-	openModelOnInit    bool
-	quitArmed          bool
-	quitArmedKey       string
-	escArmed           bool
-	eventErrorRendered bool
-	err                error
+// A command can request one terminal action, applied on the UI goroutine.
+type ReplyAction interface {
+	apply(*chatModel) tea.Cmd
 }
 
-type chatSelectionPoint struct {
-	line int
-	col  int
-}
+type Load []api.Message
 
-type chatSelection struct {
-	active   bool
-	dragging bool
-	anchor   chatSelectionPoint
-	cursor   chatSelectionPoint
-}
-
-func startChatSelection(selection *chatSelection, msg tea.MouseMsg, contains func(tea.MouseMsg) bool, point func(tea.MouseMsg) chatSelectionPoint) {
-	if !contains(msg) {
-		*selection = chatSelection{}
-		return
-	}
-	p := point(msg)
-	*selection = chatSelection{active: true, dragging: true, anchor: p, cursor: p}
-}
-
-func dragChatSelection(selection *chatSelection, msg tea.MouseMsg, point func(tea.MouseMsg) chatSelectionPoint, scrollEdge func(tea.MouseMsg)) {
-	if !selection.active || !selection.dragging {
-		return
-	}
-	selection.cursor = point(msg)
-	scrollEdge(msg)
-}
-
-func finishChatSelection(selection *chatSelection, msg tea.MouseMsg, point func(tea.MouseMsg) chatSelectionPoint) {
-	if !selection.active || !selection.dragging {
-		return
-	}
-	selection.cursor = point(msg)
-	selection.dragging = false
-	if selection.anchor == selection.cursor {
-		*selection = chatSelection{}
-	}
-}
-
-type chatInputAttachment struct {
-	placeholder string
-	kind        string
-	data        api.ImageData
-}
-
-func Run(ctx context.Context, opts Options) (*Result, error) {
-	if opts.RootDir == "" {
-		opts.RootDir = opts.WorkingDir
-	}
-
-	approvalState := &coreagent.ApprovalState{}
-	approvalState.Set(opts.AllowAllTools, nil)
-
-	m := chatModel{
-		ctx:             ctx,
-		opts:            opts,
-		chatID:          opts.ChatID,
-		messages:        slices.Clone(opts.Messages),
-		workingDir:      opts.WorkingDir,
-		approvalState:   approvalState,
-		defaultAllowAll: opts.AllowAllTools,
-		promptHistory:   initialPromptHistory(ctx, opts),
-		status:          "ready",
-		openModelOnInit: opts.OpenModelPicker || (strings.TrimSpace(opts.Model) == "" && opts.ModelOptions != nil),
-	}
-	m.nextImageID, m.nextAudioID = nextInputAttachmentIDsFromMessages(m.messages)
-	m.nextPastedTextID = nextInputPastedTextIDFromMessages(m.messages)
-	m.entries = entriesFromMessages(m.messages)
-	if !m.openModelOnInit {
-		m.refreshContextWindowTokens(m.opts.Model)
-	}
-	m.contextTokens = m.estimatePromptTokens(m.messages, "")
-	m.contextEstimate = true
-	if m.openModelOnInit {
-		updated, cmd := m.openModelPicker("")
-		if cmd != nil {
-			return nil, errors.New("initial model picker returned an unexpected command")
-		}
-		m = updated.(chatModel)
-	}
-	if opts.PreloadModel != nil && strings.TrimSpace(opts.Model) != "" && !m.openModelOnInit {
-		m.preloadingModel = strings.TrimSpace(opts.Model)
-	}
-
-	p := tea.NewProgram(m, tea.WithReportFocus())
-	finalModel, err := p.Run()
-	if err != nil {
-		return nil, err
-	}
-
-	fm := finalModel.(chatModel)
-	if fm.err != nil {
-		return nil, fm.err
-	}
-	return &Result{ChatID: fm.chatID, Messages: fm.messages}, nil
-}
-
-func (m chatModel) Init() tea.Cmd {
-	var cmds []tea.Cmd
-	if m.preloadingModel != "" && m.opts.PreloadModel != nil {
-		cmds = append(cmds, preloadModelCmd(m.ctx, m.opts.PreloadModel, m.preloadingModel, m.opts.Think), chatTickCmd())
-	}
-	if cmd := cloudModelPreflightCmd(m.ctx, m.opts, m.opts.Model, ""); cmd != nil && !m.openModelOnInit {
-		cmds = append(cmds, cmd)
-	}
-	return tea.Batch(cmds...)
-}
-
-func (m chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if m.canEditInput() && isShiftEnterCSI(msg) {
-		m.insertInputNewline()
-		return m, nil
-	}
-
-	switch msg := msg.(type) {
-	case tea.WindowSizeMsg:
-		wasSet := m.width > 0 || m.height > 0
-		resized := wasSet && (m.width != msg.Width || m.height != msg.Height)
-		m.width = msg.Width
-		m.height = msg.Height
-		if resized {
-			return m.withFlowTranscriptRepaint(nil)
-		}
-		return m.withFlowTranscriptFlush(nil)
-
-	case tea.FocusMsg:
-		return m, nil
-
-	case chatTickMsg:
-		m.tickActive = false
-		if !m.running && !m.compacting && m.preloadingModel == "" {
-			return m, nil
-		}
-		m.spinner++
-		cmd := m.scheduleTick()
-		return m, cmd
-
-	case chatModelPreloadDoneMsg:
-		if msg.model != "" && msg.model != m.preloadingModel {
-			return m, nil
-		}
-		m.preloadingModel = ""
-		if msg.err != nil {
-			if isUnsupportedThinkingError(msg.err) && thinkRequestsThinking(m.opts.Think) {
-				m.opts.Think = &api.ThinkValue{Value: false}
-				m.status = fmt.Sprintf("Thinking disabled for %s", msg.model)
-				if msg.model != "" && m.opts.PreloadModel != nil {
-					m.preloadingModel = msg.model
-					return m, tea.Batch(preloadModelCmd(m.ctx, m.opts.PreloadModel, msg.model, m.opts.Think), m.scheduleTick())
-				}
-				return m, nil
-			}
-			if !errors.Is(msg.err, context.Canceled) {
-				m.status = "error"
-				m.entries = append(m.entries, newChatEntry(chatEntry{role: "error", content: fmt.Sprintf("Could not load model: %v", msg.err), err: msg.err.Error()}))
-			}
-			return m, nil
-		}
-		if msg.contextWindowTokens > 0 {
-			m.updateContextWindowTokens(msg.contextWindowTokens)
-		} else {
-			m.refreshContextWindowTokens(msg.model)
-		}
-		return m, nil
-
-	case chatAgentMsg:
-		printedLines := m.flowPrintedLines
-		var printedTranscript []string
-		if printedLines > 0 {
-			printedTranscript = slices.Clone(m.transcriptLines(m.viewWidth()))
-		}
-		m.applyAgentEvent(msg.event)
-		return m.withFlowTranscriptRefreshAfter(printedTranscript, printedLines, waitForChatMsg(m.events))
-
-	case chatClipboardErrorMsg:
-		if msg.err != nil {
-			m.status = "copy failed: " + msg.err.Error()
-		}
-		return m, nil
-
-	case chatApprovalPromptMsg:
-		// Full access may have been enabled while this request was in flight
-		// (the user toggled it on after the agent sent the approval request
-		// but before this buffered message was handled). In that window
-		// togglePermissionMode's auto-resolve sees no open prompt yet, so
-		// short-circuit here rather than surfacing a stale approval prompt.
-		if m.allowAllToolsEnabled() {
-			m.approvalPrompt = &chatApprovalPrompt{request: msg.request, reply: msg.reply}
-			return m.resolveApprovalPrompt(chatApprovalChoice{allow: true, allowAll: true})
-		}
-		printedLines := m.flowPrintedLines
-		var printedTranscript []string
-		if printedLines > 0 {
-			printedTranscript = slices.Clone(m.transcriptLines(m.viewWidth()))
-		}
-		m.modelPicker = nil
-		m.modelPickerModels = nil
-		m.openApprovalPrompt(msg)
-		return m.withFlowTranscriptRefreshAfter(printedTranscript, printedLines, nil)
-
-	case chatRunDoneMsg:
-		wasCanceling := m.status == "canceling"
-		m.finishThinkingEntry()
-		m.running = false
-		m.awaitingModel = false
-		m.compacting = false
-		m.compactingTokens = 0
-		m.cancel = nil
-		m.events = nil
-		m.approvalController = nil
-		m.thinking = false
-		m.thinkingTokens = 0
-		m.approvalPrompt = nil
-		if msg.result != nil {
-			m.messages = msg.result.Messages
-			m.liveMessages = nil
-			if msg.result.WorkingDir != "" {
-				m.workingDir = msg.result.WorkingDir
-			}
-			m.refreshContextWindowTokens(m.responseModelName(&msg.result.Latest))
-			m.contextTokens = m.estimatePromptTokens(m.messages, "")
-			m.contextEstimate = true
-			if !messagesEndWithCompactionResult(m.messages) {
-				m.applyResponseMetrics(&msg.result.Latest)
-			}
-		}
-		if msg.result == nil {
-			m.finishLiveMessagesForStoppedRun(msg.newMessagesPersisted, msg.persistedMessages)
-		}
-		if wasCanceling || isChatContextCanceledError(msg.err) {
-			m.status = "Tell the model what to do instead."
-			return m.withFlowTranscriptFlush(nil)
-		}
-		if msg.err != nil {
-			if !m.eventErrorRendered {
-				m.entries = append(m.entries, newChatEntry(chatEntry{role: "error", content: msg.err.Error(), err: msg.err.Error()}))
-			}
-			m.status = "error"
-			return m.withFlowTranscriptFlush(nil)
-		}
-		m.status = "ready"
-		return m.withFlowTranscriptFlush(nil)
-
-	case chatCompactDoneMsg:
-		return m.finishManualCompaction(msg)
-
-	case chatCompactProgressMsg:
-		if msg.tokens > m.compactingTokens {
-			m.compactingTokens = msg.tokens
-		}
-		return m, waitForChatMsg(m.compactEvents)
-
-	case chatEventsClosedMsg:
-		if m.compacting {
-			return m.Update(chatCompactDoneMsg{err: context.Canceled})
-		}
-		if m.running {
-			return m.Update(chatRunDoneMsg{err: context.Canceled, newMessagesPersisted: true})
-		}
-		return m, nil
-
-	case cloudAuthTickMsg:
-		if m.cloudAuthPrompt != nil {
-			return m.updateCloudAuthPrompt(msg)
-		}
-		return m, nil
-
-	case cloudAuthCheckMsg:
-		if m.cloudAuthPrompt != nil {
-			return m.updateCloudAuthPrompt(msg)
-		}
-		return m, nil
-
-	case cloudModelPreflightMsg:
-		return m.updateCloudModelPreflight(msg)
-
-	case cloudAuthPollMsg:
-		if m.cloudAuthPrompt != nil {
-			return m.updateCloudAuthPrompt(msg)
-		}
-		return m, nil
-
-	case tea.MouseMsg:
-		return m.updateMouse(msg)
-
-	case tea.KeyMsg:
-		return m.updateKey(msg)
-	}
-	return m, nil
-}
-
-func (m chatModel) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if m.promptDebug != nil {
-		switch msg.Type {
-		case tea.MouseWheelUp:
-			m.promptDebug.scroll = clamp(m.promptDebug.scroll-3, 0, m.promptDebugMaxScroll())
-		case tea.MouseWheelDown:
-			m.promptDebug.scroll = clamp(m.promptDebug.scroll+3, 0, m.promptDebugMaxScroll())
-		}
-		return m, nil
-	}
-	if m.modelPicker != nil {
-		switch msg.Type {
-		case tea.MouseWheelUp:
-			m.modelPicker.Move(-3)
-		case tea.MouseWheelDown:
-			m.modelPicker.Move(3)
-		}
-		return m, nil
-	}
-	if !m.mouseInTranscript(msg) && !m.selection.active {
-		switch msg.Type {
-		case tea.MouseWheelUp:
-			m.scrollBy(3)
-		case tea.MouseWheelDown:
-			m.scrollBy(-3)
-		}
-		return m, nil
-	}
-	switch msg.Type {
-	case tea.MouseWheelUp:
-		m.scrollBy(3)
-	case tea.MouseWheelDown:
-		m.scrollBy(-3)
-	case tea.MouseLeft:
-		switch msg.Action {
-		case tea.MouseActionPress:
-			m.startTranscriptSelection(msg)
-		case tea.MouseActionMotion:
-			m.dragTranscriptSelection(msg)
-		default:
-			if msg.Action == 0 {
-				m.startTranscriptSelection(msg)
-			}
-		}
-	case tea.MouseMotion:
-		m.dragTranscriptSelection(msg)
-	case tea.MouseRelease:
-		return m, m.finishTranscriptSelection(msg)
-	}
-	return m, nil
-}
-
-func (m chatModel) mouseInTranscript(msg tea.MouseMsg) bool {
-	top, height := m.transcriptLayout()
-	if msg.X < 0 || msg.X >= m.viewWidth() {
-		return false
-	}
-	return msg.Y >= top && msg.Y < top+height
-}
-
-func (m chatModel) mouseTranscriptPoint(msg tea.MouseMsg) chatSelectionPoint {
-	top, height := m.transcriptLayout()
-	visibleY := clamp(msg.Y-top, 0, max(0, height-1))
-	line := m.visibleTranscriptStartLine(m.viewWidth(), height) + visibleY
-	col := max(0, msg.X)
-	return chatSelectionPoint{line: line, col: col}
-}
-
-func (m *chatModel) startTranscriptSelection(msg tea.MouseMsg) {
-	startChatSelection(&m.selection, msg, m.mouseInTranscript, m.mouseTranscriptPoint)
-}
-
-func (m *chatModel) dragTranscriptSelection(msg tea.MouseMsg) {
-	dragChatSelection(&m.selection, msg, m.mouseTranscriptPoint, func(msg tea.MouseMsg) {
-		top, height := m.transcriptLayout()
-		if msg.Y <= top {
-			m.scrollBy(1)
-		} else if msg.Y >= top+height-1 {
-			m.scrollBy(-1)
-		}
-	})
-}
-
-func (m *chatModel) finishTranscriptSelection(msg tea.MouseMsg) tea.Cmd {
-	finishChatSelection(&m.selection, msg, m.mouseTranscriptPoint)
-	if chatRuntimeGOOS != "windows" || !m.selection.active {
-		return nil
-	}
-	selected := m.selectedTranscriptText(m.viewWidth())
-	if strings.TrimSpace(selected) == "" {
-		m.selection = chatSelection{}
-		return nil
-	}
-	m.selection = chatSelection{}
-	m.status = "copied"
-	return copyTextCmd(m.ctx, selected)
-}
-
-func (m chatModel) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.promptDebug != nil {
-		return m.updatePromptDebug(msg)
-	}
-	if msg.Type == tea.KeyCtrlO {
-		m.toggleInlineToolOutput()
-		m.disarmQuit()
-		m.disarmEsc()
-		return m.withFlowTranscriptRepaint(nil)
-	}
-	if msg.Type == tea.KeyShiftTab {
-		return m.togglePermissionMode()
-	}
-	if m.approvalPrompt != nil {
-		return m.updateApprovalPrompt(msg)
-	}
-	if m.cloudAuthPrompt != nil {
-		return m.updateCloudAuthPrompt(msg)
-	}
-	if m.modelPicker != nil {
-		return m.updateModelPicker(msg)
-	}
-	if m.thinkPicker != nil {
-		return m.updateThinkPicker(msg)
-	}
-	if msg.Type != tea.KeyCtrlC && msg.Type != tea.KeyCtrlD {
-		m.disarmQuit()
-	}
-	if msg.Type != tea.KeyEsc {
-		m.disarmEsc()
-	}
-
-	switch msg.Type {
-	case tea.KeyCtrlC:
-		return m.updateCtrlC()
-	case tea.KeyCtrlD:
-		return m.updateCtrlD()
-	case tea.KeyEsc:
-		return m.updateEsc()
-	case tea.KeyEnter:
-		if msg.Alt {
-			m.insertInputNewline()
-			return m, nil
-		}
-		return m.handleSubmit()
-	case tea.KeyCtrlJ:
-		m.insertInputNewline()
-		return m, nil
-	case tea.KeyCtrlG:
-		return m, nil
-	case tea.KeyCtrlP:
-		return m.updateUpKey()
-	case tea.KeyCtrlN:
-		return m.updateDownKey()
-	case tea.KeyUp:
-		return m.updateUpKey()
-	case tea.KeyDown:
-		return m.updateDownKey()
-	case tea.KeyLeft:
-		if msg.Alt {
-			m.moveInputCursorWord(-1)
-		} else {
-			m.moveInputCursorHorizontal(-1)
-		}
-	case tea.KeyRight:
-		if msg.Alt {
-			m.moveInputCursorWord(1)
-		} else {
-			m.moveInputCursorHorizontal(1)
-		}
-	case tea.KeyCtrlA:
-		m.moveInputCursorToLineStart()
-	case tea.KeyCtrlE:
-		m.moveInputCursorToLineEnd()
-	case tea.KeyCtrlB:
-		m.moveInputCursorHorizontal(-1)
-	case tea.KeyCtrlF:
-		m.moveInputCursorHorizontal(1)
-	case tea.KeyCtrlLeft:
-		m.moveInputCursorWord(-1)
-	case tea.KeyCtrlRight:
-		m.moveInputCursorWord(1)
-	case tea.KeyPgUp:
-		m.scrollBy(max(1, m.transcriptHeight()-1))
-	case tea.KeyPgDown:
-		m.scrollBy(-max(1, m.transcriptHeight()-1))
-	case tea.KeyHome:
-		m.moveInputCursorToLineStart()
-	case tea.KeyEnd:
-		m.moveInputCursorToLineEnd()
-	case tea.KeyCtrlHome:
-		m.scroll = m.maxScroll()
-	case tea.KeyCtrlEnd:
-		m.scroll = 0
-	case tea.KeyBackspace, tea.KeyCtrlH:
-		m.resetPromptHistoryCursor()
-		if msg.Alt {
-			m.deleteInputWordBackward()
-		} else {
-			m.deleteInputBackward()
-		}
-	case tea.KeyCtrlW:
-		m.resetPromptHistoryCursor()
-		m.deleteInputWordBackward()
-	case tea.KeyCtrlU:
-		m.resetPromptHistoryCursor()
-		m.clearInput()
-	case tea.KeyCtrlK:
-		m.resetPromptHistoryCursor()
-		m.deleteInputForward()
-	case tea.KeyDelete:
-		m.resetPromptHistoryCursor()
-		m.deleteInputForward()
-	case tea.KeyTab:
-		m.applyCompletion()
-	case tea.KeySpace:
-		m.insertInputRunes([]rune{' '})
-	case tea.KeyRunes:
-		if !msg.Alt || !m.handleInputAltRunes(msg.Runes) {
-			m.insertInputRunesFromKey(msg.Runes, msg.Paste)
-		}
-	}
-	return m, nil
-}
-
-func (m *chatModel) toggleInlineToolOutput() {
-	m.toolOutputMode = true
-	m.toolOutputOpen = !m.toolOutputOpen
-	m.applyToolOutputMode()
-	m.selection = chatSelection{}
-	m.scroll = 0
-}
-
-func (m chatModel) updateCtrlC() (tea.Model, tea.Cmd) {
-	if len(m.input) > 0 {
-		m.clearInput()
-		m.resetPromptHistoryCursor()
-		m.disarmQuit()
-		m.status = "ready"
-		return m, nil
-	}
-	if (m.running || m.compacting) && m.cancel != nil {
-		m.cancel()
-		m.disarmQuit()
-		m.status = "canceling"
-		return m, nil
-	}
-	if !m.quitArmed || m.quitArmedKey != "ctrl+c" {
-		m.armQuit("ctrl+c", "press ctrl+c again to quit")
-		return m, nil
-	}
-	m.quitting = true
-	return m, m.quitCmd()
-}
-
-func (m chatModel) updateCtrlD() (tea.Model, tea.Cmd) {
-	if len(m.input) > 0 {
-		return m, nil
-	}
-	if !m.quitArmed || m.quitArmedKey != "ctrl+d" {
-		m.armQuit("ctrl+d", "press ctrl+d again to quit")
-		return m, nil
-	}
-	m.quitting = true
-	if (m.running || m.compacting) && m.cancel != nil {
-		m.cancel()
-	}
-	return m, m.quitCmd()
-}
-
-func (m chatModel) quitCmd() tea.Cmd {
-	return tea.Quit
-}
-
-func (m *chatModel) armQuit(key, status string) {
-	m.quitArmed = true
-	m.quitArmedKey = key
-	m.status = status
-}
-
-func (m chatModel) updateEsc() (tea.Model, tea.Cmd) {
-	if (m.running || m.compacting) && m.cancel != nil {
-		m.cancel()
-		m.disarmQuit()
-		m.escArmed = false
-		m.status = "canceling"
-		return m, nil
-	}
-	if !m.escArmed {
-		m.escArmed = true
-		switch {
-		case len(m.input) > 0:
-			m.status = "press esc again to clear input"
-		default:
-			m.status = "ready"
-		}
-		return m, nil
-	}
-
-	m.escArmed = false
-	cleared := false
-	if len(m.input) > 0 {
-		m.clearInput()
-		m.resetPromptHistoryCursor()
-		cleared = true
-	}
-	if cleared {
-		m.status = "ready"
-	} else {
-		m.status = "ready"
-	}
-	return m, nil
-}
-
-func (m *chatModel) clearInput() {
-	m.input = nil
-	m.inputCursor = 0
-	m.inputCursorSet = false
-	m.inputAttachments = nil
-	m.inputPastedTexts = nil
-	m.complete = 0
-}
-
-func (m chatModel) updateUpKey() (tea.Model, tea.Cmd) {
-	if m.promptActive && m.movePromptHistory(-1) {
-		return m, nil
-	}
-	if m.moveCompletion(-1) {
-		return m, nil
-	}
-	if m.moveInputCursorVertical(-1) {
-		return m, nil
-	}
-	if slices.Contains(m.input, '\n') {
-		return m, nil
-	}
-	m.movePromptHistory(-1)
-	return m, nil
-}
-
-func (m chatModel) updateDownKey() (tea.Model, tea.Cmd) {
-	if m.promptActive && m.movePromptHistory(1) {
-		return m, nil
-	}
-	if m.moveCompletion(1) {
-		return m, nil
-	}
-	if m.moveInputCursorVertical(1) {
-		return m, nil
-	}
-	if slices.Contains(m.input, '\n') {
-		return m, nil
-	}
-	m.movePromptHistory(1)
-	return m, nil
-}
-
-func (m chatModel) View() string {
-	if m.quitting {
-		return ""
-	}
-
-	width, height := m.viewSize()
-
-	if m.promptDebug != nil {
-		return m.renderPromptDebug(width, height)
-	}
-	if m.modelPicker != nil && m.openModelOnInit {
-		return m.renderModelPicker(width)
-	}
-	if m.cloudAuthPrompt != nil {
-		return m.renderCloudAuthPrompt(width)
-	}
-	if m.thinkPicker != nil {
-		return m.renderThinkPicker(width)
-	}
-	return m.flowView(width)
-}
-
-func (m chatModel) flowView(width int) string {
-	allTranscriptLines := m.transcriptLines(width)
-	bottomLines := m.bottomLines(width, 0)
-	bottomGap := transcriptInputGap(0, len(bottomLines), len(allTranscriptLines))
-
-	printed := clamp(m.flowPrintedLines, 0, len(allTranscriptLines))
-	lines := slices.Clone(allTranscriptLines[printed:])
-	for range bottomGap {
-		lines = append(lines, "")
-	}
-	lines = append(lines, bottomLines...)
-	return strings.Join(lines, "\n")
-}
-
-func (m chatModel) withFlowTranscriptFlush(cmd tea.Cmd) (tea.Model, tea.Cmd) {
-	next, printCmd := m.flowTranscriptFlushCmd()
-	return next, tea.Batch(printCmd, cmd)
-}
-
-func (m chatModel) withFlowTranscriptRepaint(cmd tea.Cmd) (tea.Model, tea.Cmd) {
-	if m.flowPrintedLines == 0 {
-		return m.withFlowTranscriptFlush(cmd)
-	}
-	m.flowPrintedLines = 0
-	next, printCmd := m.flowTranscriptFlushCmd()
-	return next, tea.Sequence(tea.ClearScreen, printCmd, cmd)
-}
-
-func (m chatModel) withFlowTranscriptRefreshAfter(before []string, printed int, cmd tea.Cmd) (tea.Model, tea.Cmd) {
-	next, printCmd := m.flowTranscriptRefreshAfterCmd(before, printed)
-	return next, tea.Batch(printCmd, cmd)
-}
-
-func (m chatModel) flowTranscriptRefreshAfterCmd(before []string, printed int) (chatModel, tea.Cmd) {
-	width := m.viewWidth()
-	after := m.transcriptLines(width)
-	start := flowTranscriptChangedPrefixStart(before, after, printed)
-	if start < 0 {
-		return m.flowTranscriptFlushCmd()
-	}
-
-	printed = clamp(printed, 0, len(before))
-	start = clamp(start, 0, len(after))
-	rewind := printed - start
-	if rewind <= 0 {
-		return m.flowTranscriptFlushCmd()
-	}
-
-	flushCount := m.flowTranscriptFlushCount(after, width)
-	flushCount = clamp(flushCount, start, len(after))
-	rewriteLines := slices.Clone(after[start:flushCount])
-	m.flowPrintedLines = flushCount
-	return m, tea.Printf("%s", flowTranscriptRewriteSequence(rewind, rewriteLines))
-}
-
-func flowTranscriptChangedPrefixStart(before, after []string, printed int) int {
-	printed = clamp(printed, 0, len(before))
-	if printed == 0 {
-		return -1
-	}
-	limit := min(printed, len(after))
-	for i := range limit {
-		if before[i] != after[i] {
-			return i
-		}
-	}
-	if len(after) < printed {
-		return len(after)
-	}
-	return -1
-}
-
-func flowTranscriptRewriteSequence(rewind int, lines []string) string {
-	var b strings.Builder
-	if rewind > 0 {
-		fmt.Fprintf(&b, "\x1b[%dA", rewind)
-	}
-	b.WriteString("\r\x1b[J")
-	b.WriteString(strings.Join(lines, "\n"))
-	return b.String()
-}
-
-func (m chatModel) flowTranscriptFlushCmd() (chatModel, tea.Cmd) {
-	if m.promptDebug != nil || m.modelPicker != nil || m.thinkPicker != nil || m.cloudAuthPrompt != nil {
-		return m, nil
-	}
-	width := m.viewWidth()
-	lines := m.transcriptLines(width)
-	if len(lines) == 0 {
-		m.flowPrintedLines = 0
-		return m, nil
-	}
-	m.flowPrintedLines = clamp(m.flowPrintedLines, 0, len(lines))
-	flushCount := m.flowTranscriptFlushCount(lines, width)
-	if flushCount <= m.flowPrintedLines {
-		return m, nil
-	}
-	pending := strings.Join(lines[m.flowPrintedLines:flushCount], "\n")
-	m.flowPrintedLines = flushCount
-	return m, tea.Println(pending)
-}
-
-func (m chatModel) flowTranscriptFlushCount(lines []string, width int) int {
-	holdFrom := m.flowTranscriptHoldEntryIndex()
-	if holdFrom < 0 {
-		return len(lines)
-	}
-	clone := m
-	clone.entries = slices.Clone(m.entries[:holdFrom])
-	clone.selection = chatSelection{}
-	return len(clone.transcriptLines(width))
-}
-
-func (m chatModel) flowTranscriptHoldEntryIndex() int {
-	if !m.running && !m.compacting {
-		return -1
-	}
-	if len(m.entries) == 0 {
-		return -1
-	}
-	index := len(m.entries) - 1
-	entry := m.entries[index]
-	switch entry.role {
-	case "assistant":
-		if entry.content != "" {
-			return index
-		}
-	case "tool":
-		if isToolActiveStatus(entry.status) {
-			return index
-		}
-	}
-	return -1
-}
-
-func (m chatModel) emptyChatHint() string {
-	if len(chatEmptyPrompts) == 0 {
-		return "Try asking the agent to inspect files, run tools, or explain a repo."
-	}
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(m.chatID))
-	prompt := chatEmptyPrompts[int(h.Sum32())%len(chatEmptyPrompts)]
-	return prompt
-}
-
-func (m chatModel) headerLines() []string {
+func (messages Load) apply(m *chatModel) tea.Cmd {
+	m.loadTranscript(messages)
 	return nil
 }
 
-func (m *chatModel) resetChat(status string) (tea.Model, tea.Cmd) {
-	m.messages = nil
-	m.liveMessages = nil
-	m.entries = nil
-	m.inputAttachments = nil
-	m.inputPastedTexts = nil
-	m.modelPicker = nil
-	m.modelPickerModels = nil
-	m.approvalController = nil
-	m.resetApprovalState()
-	m.nextImageID = 0
-	m.nextAudioID = 0
-	m.nextPastedTextID = 1
-	m.resetPromptHistoryCursor()
-	m.resetWorkingDir()
-	m.opts.AllowAllTools = m.defaultAllowAll
-	m.permissionNotice = ""
-	m.thinking = false
-	m.thinkingTokens = 0
-	m.contextTokens = 0
-	m.contextEstimate = true
-	m.scroll = 0
-	m.flowPrintedLines = 0
-	m.status = status
-	return *m, tea.ClearScreen
+type Clear struct{}
+
+func (Clear) apply(m *chatModel) tea.Cmd {
+	m.transcript.load(nil, m.state.WordWrap)
+	m.transcript.clearScreen()
+	m.sent, m.back = nil, goingBack{}
+	return nil
 }
 
-func (m *chatModel) resetWorkingDir() {
-	if m.opts.RootDir != "" {
-		m.workingDir = m.opts.RootDir
-		return
-	}
-	m.workingDir = m.opts.WorkingDir
+// Execute runs on a worker. The UI owns the terminal and serializes commands,
+// streamed events, approval decisions, and the final state of each turn.
+type Execute func(context.Context, Input, agent.EventSink, agent.ApprovalPrompter) (Reply, error)
+
+type chatModel struct {
+	ctx   context.Context //nolint:containedctx // Bubble Tea callbacks start workers under the terminal session lifetime.
+	exec  Execute
+	state State
+
+	composer   composer
+	transcript transcript
+	turn       *turn
+	overlay    overlay
+	layout     layout
+
+	notice, armedKey string
+	passing          bool // notice goes away by itself
+	passed           int  // counts those, so only the last one's timer matters
+	queued           []queuedInput
+	sent             []sent
+	sentID           int
+	back             goingBack
+	input            *keyInput
+	screen           *screen
+	console          *consoleInput  // on Windows
+	measure          func() tea.Msg // the size of the window now
+	measured         tea.WindowSizeMsg
+	colors           terminalColors
+	themeChanged     time.Time
+	pendingEffort    string
+	pending          []func() SessionState // for when the worker is idle
+	allocations      int
+	questions        int          // to the terminal
+	typed            time.Time    // the last key meant for the prompt
+	asking           *approvalMsg // a question waiting for a pause in typing
+	quitting         bool
+	leaving          tea.Cmd // gets the terminal once its last answer is here
+	gone             bool    // It has it now, so nothing is drawn.
+	answered         string  // the last model to reply, so it's in memory
+	opened           tea.Cmd
 }
 
-func (m *chatModel) startRun(input string) (tea.Model, tea.Cmd) {
-	displayInput, message, err := m.userMessageFromInput(input, input)
-	if err != nil {
-		m.entries = append(m.entries, newChatEntry(chatEntry{role: "error", content: err.Error(), err: err.Error()}))
-		m.status = "error"
-		return *m, nil
+func Run(ctx context.Context, state State, initial []api.Message, exec Execute) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	m := &chatModel{
+		ctx: ctx, exec: exec, state: state,
+		composer: newComposer(state.History),
+		layout:   newLayout(80, 24),
 	}
-	return m.startRunWithMessages(displayInput, message.Content, []api.Message{message}, "")
+	m.transcript.size = m.layout
+	m.transcript.thinking = !state.HideThinking && !state.SuppressThinking
+	m.colors = readColors()
+	m.loadTranscript(initial)
+
+	options := []tea.ProgramOption{tea.WithoutRenderer(), tea.WithContext(ctx), tea.WithoutSignalHandler()}
+	if m.console = newConsoleInput(); m.console != nil {
+		m.input = &keyInput{from: m.console}
+		options = append(options, tea.WithInput(&plainKeys{from: m.input}))
+	} else if interactiveTerminal() {
+		m.input = &keyInput{File: os.Stdin, kitty: kittyTerminal()}
+		options = append(options, tea.WithInput(m.input))
+	}
+	p := tea.NewProgram(m, options...)
+	m.screen, m.measure = newScreen(os.Stdout, 80, 24, func() { p.Send(frameMsg{}) }), terminalSize
+	defer m.screen.close()
+	m.screen.title = "ollama - " + tui.TerminalText(filepath.Base(shortPath(m.state.Dir)))
+	if m.input != nil {
+		m.input.send = p.Send
+		m.screen.focus, m.screen.kitty, m.screen.joins = m.console == nil, m.input.kitty, m.console == nil && vscodeTerminal()
+		m.screen.ask, m.screen.wraps, m.transcript.splits = m.input.ask, os.Getenv("TERM") == "xterm-ghostty", m.screen.joins
+		m.screen.jumps = os.Getenv("TERM_PROGRAM") == "Apple_Terminal" && !multiplexed()
+		m.screen.tmux = os.Getenv("TMUX") != ""
+		go watchTheme(ctx, func() { p.Send(themeMsg{}) })
+	}
+
+	ended := cancelOnSignal(ctx, cancel)
+	defer signal.Stop(ended)
+
+	if err := m.screen.acquire(); err != nil {
+		return err
+	}
+	m.screen.do(step{mode: askSync + "\r"})
+	m.open(terminalSize())
+	watchSize(ctx, m.console, func() { p.Send(terminalSize()) })
+	_, err := p.Run()
+	m.console.pause()
+	m.letGo()
+	select {
+	case sig := <-ended:
+		endBy(sig)
+	default:
+	}
+	return err
 }
 
-func (m *chatModel) userMessageFromInput(displayInput, userInput string) (string, api.Message, error) {
-	content := m.expandPastedTextPlaceholders(userInput)
-	images := slices.Clone(m.opts.Images)
-	preloaded := len(images)
-	placeholderAttachments := m.activeInputAttachmentsFor(userInput)
-	for _, attachment := range placeholderAttachments {
-		images = append(images, attachment.data)
-	}
-	extracted := 0
+// open draws the first frame, before the program runs. What that has to wait for starts with
+// the program.
+func (m *chatModel) open(size tea.Msg) { _, m.opened = m.Update(size) }
 
-	if m.opts.MultiModal {
-		cleaned, files, err := filedata.ExtractWithFiles(content)
-		if err != nil {
-			return "", api.Message{}, err
-		}
-		content = cleaned
-		extracted = len(files)
-		for _, file := range files {
-			images = append(images, file.Data)
-		}
-	}
-	m.opts.Images = nil
-	m.inputAttachments = nil
-	m.inputPastedTexts = nil
-
-	if len(images) > 0 {
-		base := displayInput
-		if extracted > 0 {
-			base = content
-		}
-		if len(placeholderAttachments) > 0 && extracted == 0 && preloaded == 0 {
-			displayInput = strings.TrimSpace(content)
-		} else {
-			displayInput = chatDisplayInputWithAttachments(base, len(images))
-		}
-	}
-
-	return displayInput, api.Message{Role: "user", Content: content, Images: images}, nil
-}
-
-func chatDisplayInputWithAttachments(input string, count int) string {
-	note := fmt.Sprintf("[attached %d file%s]", count, pluralSuffix(count))
-	input = strings.TrimSpace(input)
-	if input == "" {
-		return note
-	}
-	return input + "\n\n" + note
-}
-
-func pluralSuffix(count int) string {
-	if count == 1 {
-		return ""
-	}
-	return "s"
-}
-
-func (m *chatModel) startRunWithMessages(displayInput, historyInput string, newMessages []api.Message, extraSystemPrompt string) (tea.Model, tea.Cmd) {
-	m.refreshContextWindowTokens(m.opts.Model)
-	m.addPromptHistory(historyInput)
-	m.entries = append(m.entries, newChatEntry(chatEntry{role: "user", content: displayInput}))
-	if len(newMessages) > 1 {
-		m.entries = append(m.entries, entriesFromMessages(newMessages[1:])...)
-	}
-	m.running = true
-	m.awaitingModel = true
-	m.status = "running"
-	m.spinner = 0
-	m.scroll = 0
-	m.detectedToolCalls = nil
-	m.thinking = false
-	m.thinkingTokens = 0
-	m.eventErrorRendered = false
-	systemPrompt := m.systemPrompt(extraSystemPrompt)
-	m.liveMessages = append(slices.Clone(m.messages), newMessages...)
-	m.contextTokens = m.estimatePromptTokens(m.liveMessages, systemPrompt)
-	m.contextEstimate = true
-
-	runCtx, cancel := context.WithCancel(m.ctx)
-	m.cancel = cancel
-	events := make(chan tea.Msg, 128)
-	m.events = events
-	m.approvalController = newChatApprovalController(events, m.ensureApprovalState())
-
-	var newMessagesPersisted bool
-	eventSinks := []coreagent.EventSink{chatEventSink{ctx: runCtx, ch: events, newMessagesPersisted: &newMessagesPersisted}}
-	eventSinks = append(eventSinks, m.opts.EventSinks...)
-
-	session := &coreagent.Session{
-		Client:           m.opts.Client,
-		EventSinks:       eventSinks,
-		Tools:            m.opts.Tools,
-		DisableTools:     m.opts.ToolsDisabled,
-		ApprovalPrompter: m.approvalPrompterForRun(m.approvalController),
-		ApprovalState:    m.ensureApprovalState(),
-		WorkingDir:       m.currentWorkingDir(),
-		Compactor:        m.opts.Compactor,
-	}
-	opts := coreagent.RunOptions{
-		ChatID:       m.chatID,
-		Model:        m.opts.Model,
-		SystemPrompt: systemPrompt,
-		Messages:     slices.Clone(m.messages),
-		NewMessages:  slices.Clone(newMessages),
-		Format:       m.opts.Format,
-		Options:      m.opts.Options,
-		Think:        m.opts.Think,
-		KeepAlive:    m.opts.KeepAlive,
-	}
-
-	persistedMessages := make([]api.Message, 0, len(m.messages)+len(newMessages))
-	persistedMessages = append(persistedMessages, slices.Clone(m.messages)...)
-	persistedMessages = append(persistedMessages, slices.Clone(newMessages)...)
+// cancelOnSignal cancels when the program is told to end. It leaves the signal in
+// the channel, for when the terminal is back in order.
+func cancelOnSignal(ctx context.Context, cancel func()) chan os.Signal {
+	ended := make(chan os.Signal, 1)
+	signal.Notify(ended, endSignals...)
 	go func() {
-		defer close(events)
-		result, err := session.Run(runCtx, opts)
 		select {
-		case events <- chatRunDoneMsg{result: result, err: err, newMessagesPersisted: newMessagesPersisted, persistedMessages: persistedMessages}:
-		case <-runCtx.Done():
+		case sig := <-ended:
+			signal.Reset(sig) // A second one doesn't wait.
+			ended <- sig
+			cancel()
+		case <-ctx.Done():
 		}
 	}()
-
-	tickCmd := m.scheduleTick()
-	flushModel, flushCmd := m.flowTranscriptFlushCmd()
-	*m = flushModel
-	return *m, tea.Batch(flushCmd, waitForChatMsg(events), tickCmd)
+	return ended
 }
 
-func (m *chatModel) finishLiveMessagesForStoppedRun(promote bool, persistedMessages []api.Message) {
-	if len(m.liveMessages) == 0 {
-		return
+// frameMsg comes when a frame that had to wait can be drawn.
+type frameMsg struct{}
+
+func terminalSize() tea.Msg {
+	if width, height, err := term.GetSize(int(os.Stdout.Fd())); err == nil && width > 0 {
+		return tea.WindowSizeMsg{Width: width, Height: height}
 	}
-	if promote {
-		if len(persistedMessages) > 0 {
-			m.messages = slices.Clone(persistedMessages)
-		} else if !messagesHavePendingToolCalls(m.liveMessages) {
-			m.messages = slices.Clone(m.liveMessages)
+	return nil
+}
+
+func interactiveTerminal() bool {
+	return runtime.GOOS != "windows" && term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+}
+
+func kittyTerminal() bool {
+	return !multiplexed() && (os.Getenv("TERM") == "xterm-kitty" || os.Getenv("KITTY_WINDOW_ID") != "")
+}
+
+// vscodeTerminal is for the one in VS Code, and in editors made from it.
+func vscodeTerminal() bool { return !multiplexed() && os.Getenv("TERM_PROGRAM") == "vscode" }
+
+// multiplexed is inside tmux or screen. They inherit what the terminal around them
+// set, but they're a terminal of their own.
+func multiplexed() bool { return os.Getenv("TMUX") != "" || os.Getenv("STY") != "" }
+
+// letGo gives the terminal back, with everything that's finished on it.
+func (m *chatModel) letGo() {
+	t := &m.transcript
+	t.closeReader()
+	t.closePage()
+	if t.asked && t.redrawing != nil {
+		m.redrawUnanswered()
+	}
+	if t.unsure {
+		t.lost(t.size.rows)
+		t.unsure = false // It's too late to ask.
+	}
+	t.finishView(m.sent)
+	t.print()
+	t.redrawing = nil // It's done in one go.
+	m.screen.do(t.take()...)
+	m.screen.release()
+}
+
+// leave is for when something else gets the terminal, or the shell gets it back.
+func (m *chatModel) leave(next tea.Cmd) tea.Cmd {
+	m.leaving = next
+	return func() tea.Msg { return leaveMsg{} }
+}
+
+// leaveMsg comes until what the terminal was asked last is answered.
+type leaveMsg struct{}
+
+// depart returns what gets the terminal, if it can have it now. An answer that's still on its
+// way would be typed into it.
+func (m *chatModel) depart() tea.Cmd {
+	if m.leaving == nil || m.transcript.asked || m.input.waiting() {
+		return nil
+	}
+	next := m.leaving
+	m.leaving, m.gone = nil, true
+	return next
+}
+
+// handOff gives the terminal to run, which blocks, and takes it back.
+func (m *chatModel) handOff(run func() error, then func(error) tea.Msg) tea.Cmd {
+	return tea.Sequence(func() tea.Msg {
+		m.console.pause()
+		return nil
+	}, tea.Exec(handedOff{m, run}, then))
+}
+
+type handedOff struct {
+	m   *chatModel
+	run func() error
+}
+
+func (h handedOff) Run() error {
+	h.m.letGo()
+	h.m.transcript.give()
+	err := h.run()
+	if again := h.m.screen.acquire(); err == nil {
+		err = again
+	}
+	h.m.console.resume()
+	h.m.gone = false
+	return err
+}
+
+func (handedOff) SetStdin(io.Reader)  {}
+func (handedOff) SetStdout(io.Writer) {}
+func (handedOff) SetStderr(io.Writer) {}
+
+// --hidethinking hides reasoning in the transcript and preview while preserving the model history.
+func (s State) displayMessages(messages []api.Message) []api.Message {
+	if !s.SuppressThinking {
+		return messages
+	}
+	visible := slices.Clone(messages)
+	for i := range visible {
+		visible[i].Thinking = ""
+	}
+	return visible
+}
+
+func (m *chatModel) loadTranscript(messages []api.Message) {
+	m.loadSent(messages, m.transcript.load(m.state.displayMessages(messages), m.state.WordWrap))
+	if m.state.History {
+		m.composer.loadHistory(messages)
+	}
+}
+
+func (m *chatModel) Init() tea.Cmd {
+	var account tea.Cmd
+	if discover := m.state.DiscoverAccount; discover != nil {
+		account = func() tea.Msg { return accountMsg(discover(m.ctx)) }
+		m.state.DiscoverAccount = nil
+	}
+	return tea.Batch(account, m.refreshAllocation(m.state.InitialAllocation), m.opened)
+}
+
+type accountMsg func() SessionState
+
+// resizedMsg comes once a window has stopped changing. What was printed wraps
+// again then, rather than at every step of a drag.
+type resizedMsg layout
+
+const resizeTakes = 150 * time.Millisecond
+
+type allocationMsg struct {
+	number int
+	commit func() SessionState
+}
+
+func (m *chatModel) refreshAllocation(refresh SessionRefresh) tea.Cmd {
+	m.state.InitialAllocation = nil
+	if refresh == nil {
+		return nil
+	}
+	m.allocations++
+	number := m.allocations
+	return func() tea.Msg { return allocationMsg{number, refresh(m.ctx)} }
+}
+
+// whenIdle applies what's new about the session, once the worker doesn't use it.
+func (m *chatModel) whenIdle(commit func() SessionState) {
+	if m.turn != nil {
+		m.pending = append(m.pending, commit)
+	} else {
+		m.state.SessionState = commit()
+	}
+}
+
+func (m *chatModel) start(in Input) tea.Cmd {
+	m.notice = ""
+	in.ThinkingEffort, m.pendingEffort = m.pendingEffort, ""
+	work, isWork := in.Command.(Work)
+	var before tea.Cmd
+	if work.BeforeStart != nil {
+		before = work.BeforeStart.apply(m)
+	}
+	live := &m.transcript.live
+	live.say("")
+	if isWork {
+		live.status = cmp.Or(work.Doing, "Working")
+	}
+	if !work.Opens {
+		live.word = cmp.Or(live.status, "Thinking")
+	}
+	m.transcript.tally = tally{}
+	m.turn = startTurn(m.ctx, m.exec, in, m.screen.onPanic)
+	if before != nil {
+		return tea.Batch(m.turn.tick(), tea.Sequence(before, m.turn.wait()))
+	}
+	return tea.Batch(m.turn.tick(), m.turn.wait())
+}
+
+// noticeTakes is how long a notice stays when it only confirms what was done.
+const noticeTakes = 2 * time.Second
+
+type noticeOver struct {
+	number int
+	text   string
+}
+
+// confirm shows a notice that goes away by itself.
+func (m *chatModel) confirm(text string) { m.notice, m.passing = text, true }
+
+func (m *chatModel) View() string { return "" } // The screen draws.
+
+func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.screen != nil {
+		defer m.screen.onPanic()
+	}
+	_, cmd := m.update(msg)
+	if m.passing {
+		// Started here, the timer can't hold up commands that run one by one.
+		m.passing = false
+		m.passed++
+		over := noticeOver{m.passed, m.notice}
+		cmd = tea.Batch(cmd, tea.Tick(noticeTakes, func(time.Time) tea.Msg { return over }))
+	}
+	if m.screen == nil {
+		return m, cmd
+	}
+	if next := m.depart(); next != nil {
+		cmd = tea.Batch(cmd, next)
+	}
+	// A frame can ask the terminal something, so there are none while something waits to leave.
+	if _, typed := msg.(tea.KeyMsg); m.leaving == nil && !m.gone && !m.transcript.asked && m.screen.ready(typed) {
+		cmd = tea.Batch(cmd, m.draw())
+	}
+	return m, cmd
+}
+
+// checkSize looks at the size itself. The news of a change can come after a frame that
+// moves around rows the terminal has already wrapped again, or after a key.
+func (m *chatModel) checkSize() (cmd tea.Cmd) {
+	if m.measure == nil {
+		return nil
+	}
+	if size, ok := m.measure().(tea.WindowSizeMsg); ok && size != m.measured {
+		if m.measured = size; size.Width != m.screen.width || size.Height != m.screen.height {
+			_, cmd = m.update(size)
 		}
 	}
-	m.liveMessages = nil
-	m.contextTokens = m.estimatePromptTokens(m.messages, "")
-	m.contextEstimate = true
+	return cmd
 }
 
-func messagesHavePendingToolCalls(messages []api.Message) bool {
-	pending := map[string]struct{}{}
-	for _, msg := range messages {
-		if msg.Role == "assistant" {
-			for _, call := range msg.ToolCalls {
-				pending[call.ID] = struct{}{}
+func (m *chatModel) draw() (cmd tea.Cmd) {
+	if m.screen.retry() {
+		return nil
+	}
+	cmd = m.checkSize()
+	t := &m.transcript
+	if (t.broken != nil && t.unsure || t.given != nil) && !t.elsewhere() {
+		m.screen.do(append(t.take(), step{asks: true})...)
+		m.screen.draw(nil, nil)
+		return tea.Batch(cmd, m.asked())
+	}
+	rows, steps := m.frame(), t.take()
+	if t.redrawing != nil && !m.input.syncs() {
+		t.redrawing = nil
+	}
+	if t.half = t.redrawing != nil || t.half && t.elsewhere(); t.redrawing != nil {
+		at := len(steps) - 1
+		for !steps[at].again {
+			at--
+		}
+		steps[at] = step{over: t.redrawing.over, asks: true, redraw: true}
+		cmd = tea.Batch(cmd, m.asked())
+	} else if (m.screen.locate || m.screen.look) && !t.elsewhere() {
+		cmd = tea.Batch(cmd, m.asked())
+	}
+	m.screen.do(steps...)
+	m.screen.track = m.screen.reportsSize && t.live.tall > 0 && t.exact
+	var shown func()
+	if p := m.overlay.approval; p != nil && p.shown.Load() == 0 && p.fits {
+		at := p.shown
+		shown = func() { at.Store(time.Now().UnixNano()) }
+	}
+	m.screen.draw(rows, shown)
+	return cmd
+}
+
+// asked is for when the terminal is about to be asked where its cursor is.
+func (m *chatModel) asked() tea.Cmd {
+	m.transcript.asked = true
+	m.questions++
+	return noAnswer(m.questions)
+}
+
+// noAnswerMsg comes when a question had long enough to be answered.
+type noAnswerMsg int
+
+func noAnswer(question int) tea.Cmd {
+	return tea.Tick(answerTakes, func(time.Time) tea.Msg { return noAnswerMsg(question) })
+}
+
+// resize follows what the terminal did to the live rows when the window changed.
+func (m *chatModel) resize(width, height int) {
+	leave := 0
+	if s := m.screen; width != s.width || height != s.height {
+		w, h := m.input.drawn()
+		if s.wraps && w >= s.made || s.track && w == s.width && h == s.height {
+			leave = s.keepPushed(&m.transcript, width, height)
+		}
+	}
+	if t := &m.transcript; m.screen.jumps && !m.screen.full {
+		if m.screen.look = true; t.look == nil {
+			t.look = m.looking()
+		}
+	} else {
+		t.lost(height)
+	}
+	m.screen.resize(width, height, leave)
+}
+
+// redrawUnanswered does the rest of a redraw as if the terminal did the first half as planned.
+func (m *chatModel) redrawUnanswered() {
+	t := &m.transcript
+	m.screen.goOn(t.redrawn(placeMsg{row: t.redrawing.over, width: m.screen.width}))
+}
+
+func (m *chatModel) looking() *look {
+	t, live := &m.transcript, m.screen.live
+	if !t.exact || t.last != nil || len(t.live.lines) > 0 { // While words are coming, it can't be told for sure.
+		return &look{}
+	}
+	return &look{
+		rows: append(slices.Clone(live), make([]string, max(0, t.below-len(live)))...),
+		live: len(live), above: m.screen.height - t.below, late: m.screen.moved,
+	}
+}
+
+// looked is for when the terminal has said where the last frame started.
+func (m *chatModel) looked(at placeMsg) {
+	t := &m.transcript
+	if at.height == 0 {
+		at.width, at.height = m.screen.width, m.screen.height
+	}
+	if rows := t.look.left(at); len(rows) > 0 {
+		t.finishView(m.sent)
+		t.leave(rows)
+	}
+	t.below, t.exact = max(at.height-at.row, len(m.screen.live)), true
+	if t.look = nil; m.screen.look { // It changed again since.
+		t.look = m.looking()
+	}
+}
+
+func (m *chatModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch v := msg.(type) {
+	case noticeOver:
+		if v == (noticeOver{m.passed, m.notice}) {
+			m.notice = ""
+		}
+	case allocationMsg:
+		if v.number == m.allocations { // The last one asked for.
+			m.whenIdle(v.commit)
+		}
+	case accountMsg:
+		m.whenIdle(v)
+	case tea.WindowSizeMsg:
+		if p := m.overlay.approval; p != nil {
+			p.shown = new(atomic.Int64) // It has to be seen in this window.
+		}
+		before := m.layout.text()
+		if m.screen != nil {
+			m.resize(v.Width, v.Height)
+		}
+		m.layout = newLayout(v.Width, v.Height)
+		m.layout.widest = m.state.Width
+		m.transcript.size = m.layout
+		m.transcript.live.held = false
+		m.transcript.asked = m.transcript.redrawing != nil || m.transcript.asked && m.transcript.look != nil // Another answer can be from before.
+		if size := m.layout; m.transcript.done > 0 {
+			m.transcript.unsure, m.transcript.resized = true, m.transcript.resized || size.text() != before
+			return m, tea.Tick(resizeTakes, func(time.Time) tea.Msg { return resizedMsg(size) })
+		}
+	case resizedMsg:
+		if v.columns != m.layout.columns || v.rows != m.layout.rows {
+			return m, nil
+		}
+		if m.input != nil {
+			m.screen.locate = true
+		}
+	case placeMsg:
+		s := m.screen
+		s.reportsSize = v.width > 0 && !s.kitty && !s.joins && !s.jumps && !s.wraps
+		t, same := &m.transcript, v.width == m.screen.width && v.height == m.screen.height
+		if t.asked && t.given != nil {
+			t.takeBack(v)
+		} else if t.asked && t.look != nil {
+			m.looked(v)
+		} else if t.asked && t.redrawing != nil {
+			m.screen.goOn(t.redrawn(v))
+		} else if t.asked && (same || v.width == 0) {
+			t.placed(v.row, v.column > 0)
+		} else if t.asked && t.broken != nil { // The news of its new size can take a while, and this can't wait.
+			t.asked = false
+			return m.update(tea.WindowSizeMsg{Width: v.width, Height: v.height})
+		}
+		t.asked = false
+	case noAnswerMsg:
+		if !m.transcript.asked || int(v) != m.questions {
+			return m, nil // It was answered, or asked again.
+		}
+		if m.input.placing() {
+			return m, noAnswer(int(v)) // This started a little before the question.
+		}
+		if at, ok := m.input.late(); ok {
+			return m.update(at)
+		}
+		t := &m.transcript
+		t.asked = false
+		if t.given != nil {
+			t.takeBack(placeMsg{row: -1})
+		} else if t.look != nil {
+			t.look, t.exact = nil, false
+		} else if t.redrawing != nil {
+			m.redrawUnanswered()
+		}
+	case tea.MouseMsg:
+		m.scrollWheel(v)
+	case tea.FocusMsg:
+		m.askForColors()
+	case themeMsg:
+		m.themeChanged = time.Now()
+		return m, m.followTheme()
+	case colorTick:
+		return m, m.followTheme()
+	case terminalColors:
+		m.recolor(v)
+	case tea.KeyMsg:
+		if m.leaving != nil || m.gone {
+			return m, nil // The terminal is about to be something else's.
+		}
+		return m, m.key(v)
+	case leaveMsg:
+		if m.leaving != nil {
+			return m, tea.Tick(5*time.Millisecond, func(time.Time) tea.Msg { return v })
+		}
+	case api.ChatRequest:
+		m.replaceSent()
+		m.turn.request = &v
+		if m.turn.ctx.Err() != nil {
+			return m, m.turn.wait()
+		}
+		m.transcript.live.status = ""
+		m.transcript.live.reading = m.unread(v)
+		return m, m.turn.wait()
+	case turnTick:
+		if v.turn == m.turn && m.turn != nil && m.turn.ctx.Err() == nil {
+			m.transcript.tally.roll()
+			return m, m.turn.tick()
+		}
+	case reviewerMsg:
+		m.state.Reviewer, m.state.Context = v.reviewer, v.window
+		m.state.ReviewerPending = false
+		return m, m.turn.wait()
+	case approvalMsg:
+		if m.turn.ctx.Err() == nil {
+			m.asking = &v
+			return m, tea.Batch(m.ask(), m.turn.wait())
+		}
+		return m, m.turn.wait()
+	case askMsg:
+		return m, m.ask()
+	case streamFrame: // thinking or words
+		m.answered = m.state.Model
+		m.transcript.event(v.delta, m.state)
+		if v.next != nil {
+			return m, func() tea.Msg { return v.next }
+		}
+		return m, m.turn.wait()
+	case agent.Event:
+		switch v.Payload.(type) {
+		case *agent.Compacted:
+			if r := m.turn.replacing; r != nil {
+				r.compacted = &v
+				return m, m.turn.wait()
+			}
+		case *agent.ThinkingDelta, *agent.MessageDelta, *agent.ToolCallDetected:
+			m.answered = m.state.Model
+		}
+		m.transcript.event(v, m.state)
+		return m, m.turn.wait()
+	case doneMsg:
+		m.turn.cancel()
+		if m.state.Model != v.reply.State.Model {
+			m.pendingEffort = ""
+			m.overlay = overlay{}
+		}
+		m.state.SessionState = v.reply.State
+		for _, commit := range m.pending {
+			m.state.SessionState = commit()
+		}
+		m.pending = nil
+		m.overlay.approval, m.asking = nil, nil
+		m.notice = ""
+		act := v.err == nil && v.reply.Action != nil
+		if act {
+			m.transcript.closePage()
+		}
+		m.transcript.finish(v.reply.Text, v.err, m.state)
+		var action tea.Cmd
+		if act {
+			action = v.reply.Action.apply(m)
+		}
+		if v.err != nil && len(m.queued) > 0 {
+			m.giveBack(m.turn.command || m.turn.replacing != nil)
+		}
+		if r := m.turn.replacing; r != nil {
+			if len(m.composer.input) == 0 {
+				m.back, m.composer.draft = goingBack{on: true, at: r.at}, r.draft
+			} else {
+				m.composer.dropped = r.draft
+				m.leaveBack()
 			}
 		}
-		if msg.Role == "tool" && msg.ToolCallID != "" {
-			delete(pending, msg.ToolCallID)
+		m.turn = nil
+		if m.quitting {
+			return m, m.leave(tea.Quit)
+		}
+		if len(m.queued) > 0 {
+			return m, tea.Sequence(action, m.sendQueued())
+		}
+		return m, tea.Batch(action, m.refreshAllocation(v.reply.RefreshAllocation))
+	case pickerItemsMsg:
+		if v.picker == m.overlay.picker {
+			if v.err != nil {
+				m.overlay = overlay{}
+				m.notice = v.err.Error()
+			} else {
+				v.picker.SetItems(v.items, v.current)
+			}
+		}
+	case editedMsg:
+		m.gone = false
+		if v.err != nil {
+			m.notice = v.err.Error()
+		} else {
+			m.composer.replace(v.text)
+		}
+		return m, terminalSize
+	case imageMsg:
+		if !m.composer.finishPaste(v) {
+			return m, nil
+		}
+		if v.err != nil {
+			m.notice = v.err.Error()
+		} else if m.notice == pastingImage && !m.composer.pasting() {
+			m.notice = "Image ready"
+		}
+	case filesMsg:
+		m.composer.listedFiles(v)
+	case resumedMsg:
+		m.gone = false
+		m.transcript.leftScreen()
+		return m, terminalSize
+	case chatClipboardCopiedMsg:
+		m.confirm("Copied")
+	case chatClipboardErrorMsg:
+		m.notice = v.err.Error()
+	}
+	return m, nil
+}
+
+func (m *chatModel) scrollWheel(msg tea.MouseMsg) {
+	delta := 3
+	switch msg.Type {
+	case tea.MouseWheelUp:
+	case tea.MouseWheelDown:
+		delta = -delta
+	default:
+		return
+	}
+	if p := m.transcript.page; p != nil {
+		p.move(-delta, m.layout)
+		return
+	}
+	if p := m.overlay.approval; p != nil {
+		p.offset = clamp(p.offset-delta, 0, p.maxOffset)
+		return
+	}
+	if r := m.transcript.reader; r != nil {
+		r.scroll = clamp(r.scroll+delta, 0, r.limit())
+	}
+}
+
+// keyName is empty for typed words. A word can arrive in one read, and "up" or
+// "enter" must not act as a key.
+func keyName(k tea.KeyMsg) string {
+	if k.Type == tea.KeyRunes && !k.Alt && len(k.Runes) > 1 {
+		return ""
+	}
+	return k.String()
+}
+
+func (m *chatModel) key(k tea.KeyMsg) tea.Cmd {
+	key := keyName(k)
+	if m.armedKey != "" && m.armedKey != key {
+		m.armedKey, m.notice = "", ""
+	}
+	if m.overlay.picker != nil {
+		if selected := m.overlay.pickerKey(k); selected != "" {
+			return m.dispatch(Input{Text: selected}, false)
+		}
+		return nil
+	}
+	if page := m.transcript.page; page != nil {
+		switch k.Type {
+		case tea.KeyEsc, tea.KeyCtrlC, tea.KeyEnter:
+			m.transcript.closePage()
+			return nil
+		}
+		page.key(k, m.layout)
+		return nil
+	}
+	if m.overlay.approval == nil {
+		if m.transcript.reader != nil {
+			m.transcript.readerKey(k)
+			return nil
+		}
+		switch key {
+		case "ctrl+o":
+			m.transcript.openReader()
+			return nil
+		case "ctrl+t":
+			return showThinking(m.state.Snapshot(), m.state.HideThinking).apply(m)
 		}
 	}
-	return len(pending) > 0
+
+	running := m.turn != nil
+	if running && (k.Type == tea.KeyEsc || key == "ctrl+c") {
+		return m.stop()
+	}
+	if m.asking != nil && key == "shift+tab" {
+		m.typed = time.Time{}
+		return m.ask()
+	}
+	if m.overlay.approval != nil {
+		if cmd := m.checkSize(); !m.overlay.approval.seen() {
+			m.overlay.approval.scroll(k)
+			return cmd
+		}
+	} else {
+		m.typed = time.Now()
+	}
+	if m.overlay.approval != nil || key == "shift+tab" {
+		if !running || m.turn.ctx.Err() == nil {
+			m.notice = ""
+		}
+		if m.permissionKey(k) {
+			m.transcript.live.status = ""
+		}
+		return nil
+	}
+	if running {
+		switch key {
+		case "up":
+			if len(m.queued) > 0 && len(m.composer.input) == 0 {
+				m.unqueue()
+				return nil
+			}
+		}
+	}
+	switch key {
+	case "ctrl+c", "ctrl+d":
+		if len(m.composer.input) > 0 {
+			if key == "ctrl+c" {
+				m.composer.drop()
+				m.notice = ""
+				m.leaveBack()
+			}
+			return nil
+		}
+		if m.armedKey == key {
+			return Exit{}.apply(m)
+		}
+		m.armedKey, m.notice = key, "Press Ctrl+"+strings.ToUpper(key[len(key)-1:])+" again to quit."
+	case "esc", "alt+esc":
+		// Bubble Tea decodes two Esc presses in the same read as Alt+Esc.
+		typed := len(m.composer.input) > 0
+		switch {
+		case m.back.on:
+			m.composer.reset()
+			m.leaveBack()
+			return nil
+		case !typed && len(m.sent) == 0:
+			return nil
+		case !k.Alt && m.armedKey != key:
+			m.armedKey, m.notice = key, "Press Esc again to clear."
+			if !typed {
+				m.notice = "Press Esc again to edit your last message."
+			}
+			return nil
+		}
+		m.armedKey, m.notice = "", ""
+		if !typed {
+			m.goBack(len(m.sent) - 1)
+			return nil
+		}
+		m.composer.drop()
+	case "ctrl+l":
+		m.transcript.leftScreen()
+		m.transcript.clearScreen()
+	case "ctrl+r":
+		return m.dispatch(Input{Text: "/model"}, false)
+	case "ctrl+g":
+		cmd, err := m.editPrompt()
+		if err != nil {
+			m.notice = err.Error()
+		}
+		return cmd
+	case "ctrl+v", "alt+v":
+		if !m.state.MultiModal {
+			m.notice = tui.TerminalText(m.state.Model) + " can’t see images."
+			return nil
+		}
+		m.notice = ""
+		return m.composer.pasteImage(m.ctx)
+	case "ctrl+z":
+		if runtime.GOOS == "windows" {
+			return nil // It has nothing to come back with.
+		}
+		return m.leave(m.handOff(suspend, func(error) tea.Msg { return resumedMsg{} }))
+	case "enter":
+		return m.submit()
+	default:
+		if !running || m.turn.ctx.Err() == nil {
+			m.notice = ""
+		}
+		if delta := map[string]int{"up": -1, "ctrl+p": -1, "down": 1, "ctrl+n": 1}[key]; m.back.on && delta != 0 {
+			if m.composer.moveCompletion(m.state, delta) || m.composer.moveInputCursorVertical(delta) {
+				return nil
+			}
+			m.moveBack(delta)
+			return nil
+		}
+		if err := m.composer.edit(k, m.state); err != nil {
+			m.notice = err.Error()
+		}
+		return m.composer.listFiles(m.ctx, m.state.Dir)
+	}
+	return nil
 }
 
-func (m *chatModel) disarmQuit() {
-	if !m.quitArmed {
-		return
-	}
-	m.quitArmed = false
-	m.quitArmedKey = ""
-	if strings.HasPrefix(m.status, "press ctrl+") && strings.HasSuffix(m.status, "again to quit") {
-		m.status = "ready"
-	}
+func (m *chatModel) stop() tea.Cmd {
+	m.turn.cancel()
+	m.transcript.live.status = ""
+	m.overlay.approval, m.asking = nil, nil
+	m.notice = ""
+	return nil
 }
 
-func (m *chatModel) disarmEsc() {
-	if !m.escArmed {
-		return
+const (
+	typingPause = time.Second
+	answerAfter = 400 * time.Millisecond
+)
+
+type (
+	askMsg     struct{}
+	resumedMsg struct{}
+)
+
+// ask shows a question once the person stops typing. A key meant for the prompt
+// must never answer it.
+func (m *chatModel) ask() tea.Cmd {
+	if m.asking == nil {
+		return nil
 	}
-	m.escArmed = false
-	if strings.HasPrefix(m.status, "press esc again") {
-		m.status = "ready"
+	if wait := typingPause - time.Since(m.typed); wait > 0 || m.overlay.picker != nil {
+		return tea.Tick(max(wait, 100*time.Millisecond), func(time.Time) tea.Msg { return askMsg{} })
 	}
+	m.transcript.closePage()
+	m.overlay = overlay{approval: newApprovalPrompt(*m.asking)}
+	m.asking = nil
+	return nil
 }
 
-func (m chatModel) canEditInput() bool {
-	return m.promptDebug == nil && m.approvalPrompt == nil && m.cloudAuthPrompt == nil && m.modelPicker == nil && m.thinkPicker == nil
+func (m *chatModel) submit() tea.Cmd {
+	raw := strings.TrimSpace(string(m.composer.input))
+	if raw == "" {
+		return nil
+	}
+	if m.turn != nil && m.back.on {
+		return nil
+	}
+	if m.composer.pasting() {
+		m.notice = pastingImage
+		return nil
+	}
+	if m.composer.completeInput(m.state) {
+		return nil
+	}
+	return m.dispatch(m.composer.submission(raw), true)
 }
 
-func isChatContextCanceledError(err error) bool {
-	return err != nil && (errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "context canceled"))
-}
+func clamp(n, lo, hi int) int { return min(max(n, lo), hi) }

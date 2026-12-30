@@ -3,322 +3,98 @@ package chat
 import (
 	"context"
 	"fmt"
-	"slices"
+	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-
-	coreagent "github.com/ollama/ollama/agent"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/cmd/tui"
+	"github.com/ollama/ollama/internal/fileedit"
 )
 
-type chatApprovalChoice struct {
-	label      string
-	key        string
-	allow      bool
-	allowTools bool
-	allowAll   bool
-	reason     string
+type approvalChoice struct {
+	label    string
+	decision agent.Approval
 }
 
-var chatApprovalChoices = []chatApprovalChoice{
-	{label: "Approve once", key: "1", allow: true},
-	{label: "Always allow tool", key: "2", allow: true, allowTools: true},
-	{label: "Deny", key: "3", reason: "Tool execution denied."},
+type toolApproval struct {
+	review *agent.ReviewDecision
+	manual string
 }
 
-type chatApprovalPrompt struct {
-	request coreagent.ApprovalRequest
-	reply   chan<- coreagent.Approval
-	cursor  int
-}
-
-func (m chatModel) approvalPrompterForRun(controller *chatApprovalController) coreagent.ApprovalPrompter {
-	if m.opts.ApprovalPrompter != nil {
-		return m.opts.ApprovalPrompter
-	}
-	return controller
-}
-
-func (m *chatModel) ensureApprovalState() *coreagent.ApprovalState {
-	if m.approvalState == nil {
-		m.approvalState = &coreagent.ApprovalState{}
-		m.approvalState.Set(m.defaultAllowAll, nil)
-	}
-	return m.approvalState
-}
-
-func (m *chatModel) resetApprovalState() {
-	m.approvalState = &coreagent.ApprovalState{}
-	m.approvalState.Set(m.defaultAllowAll, nil)
-}
-
-func (m chatModel) allowAllToolsEnabled() bool {
-	if m.approvalState == nil {
-		return m.defaultAllowAll
-	}
-	return m.approvalState.AllowAll()
-}
-
-func (m *chatModel) setAllowAllTools(allowAll bool) {
-	m.ensureApprovalState().SetAllowAll(allowAll)
-	m.opts.AllowAllTools = allowAll
-}
-
-func (m *chatModel) openApprovalPrompt(msg chatApprovalPromptMsg) {
-	m.approvalPrompt = &chatApprovalPrompt{request: msg.request, reply: msg.reply}
-	m.status = "approval required"
-	m.thinking = false
-	m.thinkingTokens = 0
-	m.upsertApprovalToolEntries(msg.request)
-}
-
-func (m *chatModel) togglePermissionMode() (tea.Model, tea.Cmd) {
-	m.setAllowAllTools(!m.allowAllToolsEnabled())
-	if m.allowAllToolsEnabled() {
-		m.permissionNotice = "full access enabled"
-		m.status = "full access enabled"
-		if m.approvalPrompt != nil {
-			updated, cmd := m.resolveApprovalPrompt(chatApprovalChoice{allow: true, allowAll: true})
-			if model, ok := updated.(chatModel); ok {
-				model.permissionNotice = "full access enabled"
-				model.status = "full access enabled"
-				return model, cmd
-			}
-			return updated, cmd
-		}
-		return *m, nil
-	}
-	m.permissionNotice = "review mode enabled"
-	m.status = "review mode enabled"
-	return *m, nil
-}
-
-func (m *chatModel) upsertApprovalToolEntries(request coreagent.ApprovalRequest) {
-	for _, call := range request.Calls {
-		idx := m.findToolEntry(call.ToolCallID)
-		if idx < 0 {
-			m.groupCompletedToolHistory()
-			m.entries = append(m.entries, newChatEntry(chatEntry{role: "tool"}))
-			idx = len(m.entries) - 1
-		}
-		m.entries[idx].detail = call.ToolName
-		m.entries[idx].label = toolInvocationLabel(call.ToolName, call.Args)
-		m.entries[idx].status = "approval"
-		m.entries[idx].toolID = call.ToolCallID
-		m.entries[idx].args = call.Args
-		m.entries[idx].startedAt = time.Now()
-		m.applyToolOutputModeTo(idx)
-		m.markEntryDirty(idx)
-	}
-}
-
-func (m chatModel) updateApprovalPrompt(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.Type {
-	case tea.KeyLeft, tea.KeyUp:
-		m.moveApprovalChoice(-1)
-	case tea.KeyRight, tea.KeyDown, tea.KeyTab:
-		m.moveApprovalChoice(1)
-	case tea.KeyRunes:
-		switch string(msg.Runes) {
-		case "1", "2", "3":
-			choice := chatApprovalChoices[int(msg.Runes[0]-'1')]
-			return m.resolveApprovalPrompt(choice)
-		}
-	case tea.KeyEnter:
-		choice := chatApprovalChoices[clamp(m.approvalPrompt.cursor, 0, len(chatApprovalChoices)-1)]
-		return m.resolveApprovalPrompt(choice)
-	case tea.KeyEsc, tea.KeyCtrlC:
-		return m.resolveApprovalPrompt(chatApprovalChoice{reason: "Tool execution denied."})
-	}
-	return m, nil
-}
-
-func (m *chatModel) moveApprovalChoice(delta int) {
-	if m.approvalPrompt == nil {
-		return
-	}
-	m.approvalPrompt.cursor = (m.approvalPrompt.cursor + delta) % len(chatApprovalChoices)
-	if m.approvalPrompt.cursor < 0 {
-		m.approvalPrompt.cursor += len(chatApprovalChoices)
-	}
-	m.markApprovalPromptEntryDirty()
-}
-
-func (m *chatModel) markApprovalPromptEntryDirty() {
-	if m.approvalPrompt == nil {
-		return
-	}
-	for _, call := range m.approvalPrompt.request.Calls {
-		if idx := m.findToolEntry(call.ToolCallID); idx >= 0 {
-			m.markEntryDirty(idx)
-		}
-	}
-}
-
-func (m chatModel) resolveApprovalPrompt(choice chatApprovalChoice) (tea.Model, tea.Cmd) {
-	if m.approvalPrompt == nil {
-		return m, nil
-	}
-	printedLines := m.flowPrintedLines
-	var printedTranscript []string
-	if printedLines > 0 {
-		printedTranscript = slices.Clone(m.transcriptLines(m.viewWidth()))
-	}
-	prompt := m.approvalPrompt
-	m.approvalPrompt = nil
-	m.status = "running"
-	if !choice.allow {
-		m.status = "denied"
-	}
-	if choice.allowAll {
-		m.setAllowAllTools(true)
-	}
-	allowScopes := approvalScopes(prompt.request)
-	if choice.allowTools {
-		m.ensureApprovalState().AllowScopes(allowScopes)
-	}
-	for _, call := range prompt.request.Calls {
-		if idx := m.findToolEntry(call.ToolCallID); idx >= 0 && m.entries[idx].status == "approval" {
-			if !choice.allow {
-				m.entries[idx].status = "error"
-				m.entries[idx].err = choice.reason
-				if m.entries[idx].err == "" {
-					m.entries[idx].err = "Tool execution denied."
-				}
-			} else {
-				m.entries[idx].status = "queued"
-			}
-			m.markEntryDirty(idx)
-		}
-	}
-	result := coreagent.Approval{Allow: choice.allow, AllowAll: choice.allowAll, Reason: choice.reason}
-	if choice.allowTools {
-		result.AllowScopes = allowScopes
-	}
-	prompt.reply <- result
-	return m.withFlowTranscriptRefreshAfter(printedTranscript, printedLines, waitForChatMsg(m.events))
-}
-
-func (m chatModel) renderApprovalPromptLines(width int) []string {
-	prompt := m.approvalPrompt
-	if prompt == nil {
-		return nil
-	}
-	if width <= 0 {
-		width = 80
-	}
-	bodyWidth := max(20, width-2)
-
+func (a toolApproval) lines(width int) []string {
 	var lines []string
-	if len(prompt.request.Calls) <= 1 {
-		detail := approvalRequestDetail(prompt.request, bodyWidth)
-		if detail == "" {
-			label := "Tool request"
-			if len(prompt.request.Calls) == 1 {
-				label = toolDisplayName(prompt.request.Calls[0].ToolName)
-			}
-			lines = append(lines, wrapChatText(fmt.Sprintf("%s wants to run", label), width)...)
-		} else {
-			lines = append(lines, indentLines(splitRenderedBody(detail), "  ")...)
-		}
-		lines = append(lines, "")
+	if a.review != nil && a.review.Outcome != "deny" { // A denial is always shown.
+		lines = reviewLines(a.review, width)
 	}
-
-	lines = append(lines, indentLines(renderApprovalChoices(prompt.request, prompt.cursor, bodyWidth), "  ")...)
+	if a.manual != "" {
+		lines = append(lines, styledRows(a.manual, width, chatMetaStyle)...)
+	}
 	return lines
 }
 
-func approvalRequestDetail(request coreagent.ApprovalRequest, width int) string {
-	if len(request.Calls) == 0 {
-		return ""
-	}
-	if len(request.Calls) == 1 {
-		return approvalToolCallDetail(request.Calls[0], width)
-	}
-	lines := make([]string, 0, len(request.Calls))
-	for _, call := range request.Calls {
-		lines = append(lines, toolInvocationLabel(call.ToolName, call.Args))
-	}
-	return chatMetaStyle.Render(strings.Join(lines, "\n"))
+type approvalPrompt struct {
+	approvalMsg
+	choices                         []approvalChoice
+	cursor, offset, page, maxOffset int
+
+	fits  bool          // in the window
+	shown *atomic.Int64 // when the person could first see it there
+
+	detail []string // for a width and a theme: comparing a long file takes a while
+	action int      // first row of the action after any review
+	width  int
+	dark   bool
 }
 
-func approvalToolCallDetail(call coreagent.ApprovalToolCall, width int) string {
-	if isShellToolName(call.ToolName) {
-		command, ok := rawStringArg(call.Args, "command")
-		if !ok {
-			return ""
+func newApprovalPrompt(msg approvalMsg) *approvalPrompt {
+	p := &approvalPrompt{approvalMsg: msg, shown: new(atomic.Int64)}
+	if msg.trustDir != "" {
+		p.choices = []approvalChoice{
+			{"No, exit", agent.Approval{Decision: agent.DenyAndContinue}},
+			{"Yes, I trust this folder", agent.Approval{Decision: agent.ApproveOnce}},
 		}
-		return strings.Join(wrapChatText(shellPromptPrefix(call.ToolName)+command, width), "\n")
+		return p
 	}
-	switch call.ToolName {
-	case "edit":
-		path, ok := rawStringArg(call.Args, "path")
-		if !ok {
-			return ""
-		}
-		var lines []string
-		lines = append(lines, "path: "+path)
-		if oldText, ok := rawStringArg(call.Args, "old_text"); ok {
-			lines = append(lines, fmt.Sprintf("old_text: %d chars", len([]rune(oldText))))
-		}
-		if newText, ok := rawStringArg(call.Args, "new_text"); ok {
-			lines = append(lines, fmt.Sprintf("new_text: %d chars", len([]rune(newText))))
-		}
-		return chatMetaStyle.Render(strings.Join(lines, "\n"))
+	p.choices = append(p.choices, approvalChoice{"Yes", agent.Approval{Decision: agent.ApproveOnce}})
+	if scopes := approvalScopes(msg.req); len(scopes) > 0 {
+		p.choices = append(p.choices, approvalChoice{approvalScopeLabel(msg.req), agent.Approval{Decision: agent.ApproveScopes(scopes)}})
+	}
+	p.choices = append(p.choices, approvalChoice{"No", agent.Approval{Decision: agent.DenyAndContinue, Reason: "The user declined this action."}})
+	return p
+}
+
+func approvalScopeLabel(req agent.ApprovalRequest) string {
+	if len(req.Calls) > 1 {
+		return "Yes, and don’t ask again for these"
+	}
+	switch name := req.Calls[0].ToolName; name {
+	case "bash", "powershell":
+		return "Yes, and don’t ask again for this command"
+	case "read", "write", "edit":
+		return "Yes, and don’t ask again for this file"
+	case "web_search":
+		return "Yes, and don’t ask again for searches"
+	case "web_fetch":
+		return "Yes, and don’t ask again for web pages"
 	default:
-		if len(call.Args) == 0 {
-			return ""
-		}
-		return strings.Join(renderToolCallArgs(call.Args, width), "\n")
+		return "Yes, and don’t ask again for " + tui.TerminalText(name)
 	}
 }
 
-func renderApprovalChoices(request coreagent.ApprovalRequest, cursor int, width int) []string {
-	var lines []string
-	for i, choice := range chatApprovalChoices {
-		label := choice.key + ". " + approvalChoiceLabel(choice, request)
-		wrapped := wrapChatText(label, max(20, width-2))
-		if i == clamp(cursor, 0, len(chatApprovalChoices)-1) {
-			for j, line := range wrapped {
-				if j == 0 {
-					lines = append(lines, chatPickerSelectedStyle.Render("> "+line))
-				} else {
-					lines = append(lines, chatPickerSelectedStyle.Render("  "+line))
-				}
-			}
-		} else {
-			for _, line := range wrapped {
-				lines = append(lines, chatPickerTextStyle.Render("  "+line))
-			}
-		}
-	}
-	return lines
-}
-
-func approvalChoiceLabel(choice chatApprovalChoice, request coreagent.ApprovalRequest) string {
-	if !choice.allowTools {
-		return choice.label
-	}
-	scopes := approvalScopes(request)
-	if len(scopes) == 1 {
-		call := approvalCallForScope(request, scopes[0])
-		if isShellToolName(call.ToolName) {
-			if command, ok := rawStringArg(call.Args, "command"); ok && strings.TrimSpace(command) != "" {
-				return "Always allow this command"
-			}
-		}
-		return "Always allow " + toolDisplayName(call.ToolName)
-	}
-	return "Always allow these requests"
-}
-
-func approvalScopes(request coreagent.ApprovalRequest) []string {
+func approvalScopes(request agent.ApprovalRequest) []string {
 	seen := make(map[string]bool, len(request.Calls))
 	var scopes []string
 	for _, call := range request.Calls {
-		scope := approvalScope(call)
-		if scope == "" || seen[scope] {
+		scope := call.ApprovalScope
+		if scope == "" {
+			return nil
+		}
+		if seen[scope] {
 			continue
 		}
 		seen[scope] = true
@@ -327,76 +103,232 @@ func approvalScopes(request coreagent.ApprovalRequest) []string {
 	return scopes
 }
 
-func approvalCallForScope(request coreagent.ApprovalRequest, scope string) coreagent.ApprovalToolCall {
-	for _, call := range request.Calls {
-		if approvalScope(call) == scope {
-			return call
+func reviewLines(review *agent.ReviewDecision, width int) []string {
+	title := "Auto review"
+	switch review.Outcome {
+	case "deny":
+		title += " denied"
+	case "allow":
+		title += " allowed"
+	}
+	var meta string
+	if review.Risk != "" {
+		meta += " (" + review.Risk + " risk)"
+	}
+	if review.Model != "" {
+		meta += "   " + review.Model
+	}
+	header := chatHeaderStyle.Render(title) + chatMetaStyle.Render(tui.TerminalText(meta))
+	lines := strings.Split(ansi.Wrap(header, width, ""), "\n")
+	if reason := strings.TrimSpace(review.Rationale); reason != "" {
+		text := ansi.Wrap(tui.TerminalText(reason), width-2, "")
+		lines = append(lines, indentLines(strings.Split(text, "\n"), "  ")...)
+	}
+	return lines
+}
+
+func editApprovalSummary(args map[string]any) string {
+	if plan, err := fileedit.Parse(args); err == nil && args["edits"] != nil {
+		oldChars, newChars := 0, 0
+		for _, edit := range plan.Edits {
+			oldChars += len([]rune(edit.OldText))
+			newChars += len([]rune(edit.NewText))
+		}
+		return fmt.Sprintf("edits: %d (old: %d chars, new: %d chars)", len(plan.Edits), oldChars, newChars)
+	}
+	if raw, ok := args["edits"]; ok {
+		if s, ok := raw.(string); ok {
+			return fmt.Sprintf("edits: %d chars", len([]rune(s)))
 		}
 	}
-	return coreagent.ApprovalToolCall{}
-}
 
-func approvalScope(call coreagent.ApprovalToolCall) string {
-	if scope := strings.TrimSpace(call.ApprovalScope); scope != "" {
-		return scope
+	var lines []string
+	if oldText, ok := rawStringArg(args, "old_text"); ok {
+		lines = append(lines, fmt.Sprintf("old_text: %d chars", len([]rune(oldText))))
 	}
-	return strings.TrimSpace(call.ToolName)
-}
-
-type chatApprovalPrompter struct {
-	ch chan<- tea.Msg
-}
-
-func (p chatApprovalPrompter) PromptApproval(ctx context.Context, request coreagent.ApprovalRequest) (coreagent.Approval, error) {
-	reply := make(chan coreagent.Approval, 1)
-	select {
-	case p.ch <- chatApprovalPromptMsg{request: request, reply: reply}:
-	case <-ctx.Done():
-		return coreagent.Approval{Reason: "Tool approval canceled."}, nil
+	if newText, ok := rawStringArg(args, "new_text"); ok {
+		lines = append(lines, fmt.Sprintf("new_text: %d chars", len([]rune(newText))))
 	}
+	return strings.Join(lines, "\n")
+}
 
-	select {
-	case result := <-reply:
-		return result, nil
-	case <-ctx.Done():
-		return coreagent.Approval{Reason: "Tool approval canceled."}, nil
+func (p *approvalPrompt) scroll(msg tea.KeyMsg) {
+	if msg.Paste {
+		return
+	}
+	switch msg.Type {
+	case tea.KeyPgUp:
+		p.offset = max(0, p.offset-p.page)
+	case tea.KeyPgDown:
+		p.offset = min(p.maxOffset, p.offset+p.page)
+	case tea.KeyHome, tea.KeyCtrlHome:
+		p.offset = 0
+	case tea.KeyEnd, tea.KeyCtrlEnd:
+		p.offset = p.maxOffset
 	}
 }
 
-type chatApprovalController struct {
-	ch    chan<- tea.Msg
-	state *coreagent.ApprovalState
+func (p *approvalPrompt) choose(msg tea.KeyMsg) *agent.Approval {
+	if msg.Paste {
+		return nil
+	}
+	count := len(p.choices)
+	switch msg.Type {
+	case tea.KeyLeft, tea.KeyUp:
+		p.cursor = (p.cursor + count - 1) % count
+	case tea.KeyRight, tea.KeyDown, tea.KeyTab:
+		p.cursor = (p.cursor + 1) % count
+	case tea.KeyEnter:
+		return &p.choices[p.cursor].decision
+	case tea.KeyRunes:
+		switch key := msg.String(); key {
+		case "1", "2", "3":
+			if i := int(msg.Runes[0] - '1'); i < count {
+				return &p.choices[i].decision
+			}
+		case "y", "n":
+			for i := range p.choices {
+				if p.choices[i].decision.Allowed() == (key == "y") {
+					return &p.choices[i].decision
+				}
+			}
+		}
+	default:
+		p.scroll(msg)
+	}
+	return nil
 }
 
-func newChatApprovalController(ch chan<- tea.Msg, state *coreagent.ApprovalState) *chatApprovalController {
-	return &chatApprovalController{
-		ch:    ch,
-		state: state,
+// lines draws the question. Long details page. A short window leaves out the empty rows and
+// then all choices but the selected one, never the question.
+func (p *approvalPrompt) lines(width, height int) []string {
+	if p.fits = width >= 12 && height >= 4; !p.fits {
+		if width < 12 {
+			return []string{ansi.Truncate("Widen window", width, "…")}
+		}
+		return []string{ansi.Truncate("Make the window taller to answer.", width, "…")}
 	}
-}
-
-func (c *chatApprovalController) PromptApproval(ctx context.Context, request coreagent.ApprovalRequest) (coreagent.Approval, error) {
-	if result, ok := c.preapproved(request); ok {
-		return result, nil
+	title := "Trust this folder?"
+	detail := strings.Split(ansi.Hardwrap(tui.TerminalText(p.trustDir), width, true), "\n")
+	if p.trustDir == "" {
+		if dark := lipgloss.HasDarkBackground(); p.detail == nil || p.width != width || p.dark != dark {
+			p.detail, p.width, p.dark = approvalBody(p.req, width), width, dark
+			p.action = 0
+			for p.action+1 < len(p.detail) && strings.TrimSpace(ansi.Strip(p.detail[p.action])) == "" {
+				p.action++
+			}
+			if review := p.req.DeniedReview; review != nil {
+				header := append(reviewLines(review, width), "")
+				p.detail = append(header, p.detail...)
+				p.action += len(header)
+			}
+		}
+		title, detail = approvalTitle(p.req), p.detail
 	}
-	return chatApprovalPrompter{ch: c.ch}.PromptApproval(ctx, request)
-}
-
-func (c *chatApprovalController) preapproved(request coreagent.ApprovalRequest) (coreagent.Approval, bool) {
-	if c == nil {
-		return coreagent.Approval{}, false
-	}
-	if c.state.AllowAll() {
-		return coreagent.Approval{Allow: true, AllowAll: true}, true
-	}
-	scopes := approvalScopes(request)
-	if len(scopes) == 0 {
-		return coreagent.Approval{}, false
-	}
-	for _, scope := range scopes {
-		if !c.state.Allows(scope) {
-			return coreagent.Approval{}, false
+	body := styledRows(title, width, bold)
+	var choices []string
+	for i, choice := range p.choices {
+		label := ansi.Truncate(fmt.Sprintf("%d. %s", i+1, choice.label), width-2, "…")
+		if i == p.cursor {
+			choices = append(choices, bold.Render("▸ "+label))
+		} else {
+			choices = append(choices, "  "+label)
 		}
 	}
-	return coreagent.Approval{Allow: true, AllowScopes: scopes}, true
+	room := height - len(body) - len(choices) - 3
+	action := p.action
+	short := room < 1 || action > 0 && room-2 <= action
+	if short {
+		if height < len(body)+len(choices)+2 {
+			choices = choices[p.cursor : p.cursor+1]
+		}
+		if height < len(body)+3 { // The question fills the window, so it pages too.
+			action += len(body)
+			detail, body = append(body, detail...), nil
+		}
+		room = height - len(body) - len(choices) - 1
+	}
+	p.page = clamp(room, 1, max(1, len(detail)))
+	if !short {
+		p.page = clamp(room-2, 1, max(1, len(detail)))
+	}
+	p.maxOffset = max(0, len(detail)-p.page)
+	p.offset = min(p.offset, p.maxOffset)
+	if !short && room >= p.page+1 {
+		body = append(body, "")
+	}
+	body = append(body, detail[p.offset:min(len(detail), p.offset+p.page)]...)
+	// A title or a review alone isn't enough to start the approval timer.
+	if p.shown.Load() == 0 && (action >= p.offset+p.page || p.trustDir == "" && action < p.offset) {
+		p.fits = false
+		return append(body, ansi.Truncate(keys("PgUp/PgDn", "to review"), width, "…"))
+	}
+	if !short && room >= p.page+2 {
+		body = append(body, "")
+	}
+	body = append(body, choices...)
+	if !short {
+		body = append(body, "")
+	}
+	pairs := []string{"Enter", "to choose"}
+	if p.maxOffset > 0 {
+		pairs = append([]string{"PgUp/PgDn", fmt.Sprintf("%d of %d lines", p.offset+p.page, len(detail))}, pairs...)
+	}
+	return append(body, ansi.Truncate(keys(pairs...), width, "…"))
+}
+
+// seen reports whether it was on screen long enough for a key to be meant for it.
+func (p *approvalPrompt) seen() bool {
+	at := p.shown.Load()
+	return p.fits && at != 0 && time.Since(time.Unix(0, at)) >= answerAfter
+}
+
+type TerminalTrustPrompter struct{}
+
+func (TerminalTrustPrompter) TrustFolder(ctx context.Context, dir string) (bool, error) {
+	m := &approvalModel{approvalPrompt: newApprovalPrompt(approvalMsg{trustDir: dir}), width: 80, height: 24}
+	_, err := tea.NewProgram(m, tea.WithContext(ctx), tea.WithOutput(os.Stderr), tea.WithoutSignalHandler()).Run()
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if err != nil {
+		return false, err
+	}
+	if m.result == nil {
+		return false, context.Canceled
+	}
+	return m.result.Allowed(), nil
+}
+
+type approvalModel struct {
+	*approvalPrompt
+	width, height int
+	result        *agent.Approval
+}
+
+func (m *approvalModel) Init() tea.Cmd { return nil }
+func (m *approvalModel) View() string {
+	if m.result != nil {
+		return ""
+	}
+	return strings.Join(m.lines(clamp(m.width-1, 1, defaultWidth), m.height), "\n")
+}
+
+func (m *approvalModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch v := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = v.Width, v.Height
+	case tea.KeyMsg:
+		if v.Type == tea.KeyEsc || v.Type == tea.KeyCtrlC {
+			return m, tea.Quit
+		}
+		if !m.fits {
+			m.scroll(v)
+			return m, nil
+		}
+		if m.result = m.choose(v); m.result != nil {
+			return m, tea.Quit
+		}
+	}
+	return m, nil
 }

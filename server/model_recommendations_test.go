@@ -2,7 +2,11 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -13,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -20,6 +25,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
+	"golang.org/x/crypto/ssh"
 )
 
 func TestModelRecommendationsDefaultOrder(t *testing.T) {
@@ -34,6 +40,27 @@ func TestModelRecommendationsDefaultOrder(t *testing.T) {
 
 	if got := modelRecommendationNames(defaultModelRecommendations); !slices.Equal(got, want) {
 		t.Fatalf("recommendations = %v, want %v", got, want)
+	}
+}
+
+func TestCloneModelRecommendationsCopiesThinkingMetadata(t *testing.T) {
+	original := []api.ModelRecommendation{{
+		Model: "thinking-model",
+		Thinking: &api.ModelRecommendationThinking{
+			Values:  []any{false, true, "max"},
+			Default: true,
+		},
+	}}
+
+	cloned := cloneModelRecommendations(original)
+	cloned[0].Thinking.Values[0] = "changed"
+	cloned[0].Thinking.Default = false
+
+	if got := original[0].Thinking.Values[0]; got != false {
+		t.Fatalf("original thinking value = %#v, want false after clone mutation", got)
+	}
+	if got := original[0].Thinking.Default; got != true {
+		t.Fatalf("original thinking default = %#v, want true after clone mutation", got)
 	}
 }
 
@@ -55,9 +82,13 @@ func TestModelRecommendationsCacheRefreshAppliesServerSideChanges(t *testing.T) 
 		if req.Method != http.MethodGet {
 			t.Fatalf("method = %q, want GET", req.Method)
 		}
-		if req.URL.String() != modelRecommendationsURL {
-			t.Fatalf("url = %q, want %q", req.URL.String(), modelRecommendationsURL)
+		if got := req.URL.Scheme + "://" + req.URL.Host + req.URL.Path; got != modelRecommendationsURL {
+			t.Fatalf("url = %q, want %q", got, modelRecommendationsURL)
 		}
+		if query := req.URL.Query(); len(query) != 1 || query.Get("ts") == "" {
+			t.Fatalf("query does not contain only the signed timestamp: %q", req.URL.RawQuery)
+		}
+		verifySignedOllamaRequest(t, req)
 
 		calls++
 		payload := api.ModelRecommendationsResponse{Recommendations: first}
@@ -103,6 +134,38 @@ func TestModelRecommendationsCacheRefreshAppliesServerSideChanges(t *testing.T) 
 	}
 	if !slices.Equal(snapshot.Recommendations, second) {
 		t.Fatalf("snapshot recommendations = %#v, want %#v", snapshot.Recommendations, second)
+	}
+}
+
+func TestModelRecommendationsCacheSigningFailurePreservesCurrentData(t *testing.T) {
+	setupModelRecommendationsTestEnv(t, "")
+
+	previousSigner := cloudProxySignRequest
+	cloudProxySignRequest = func(context.Context, *http.Request) error {
+		return errors.New("signing unavailable")
+	}
+	t.Cleanup(func() {
+		cloudProxySignRequest = previousSigner
+	})
+
+	called := false
+	cache := newModelRecommendationsCache()
+	stable := []api.ModelRecommendation{{Model: "stable-local", Description: "stable desc", VRAMBytes: 2 * format.GigaByte}}
+	cache.set(stable)
+	cache.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		called = true
+		return jsonHTTPResponse(http.StatusOK, `{"recommendations":[{"model":"unexpected","description":"unexpected"}]}`), nil
+	})}
+
+	err := cache.refresh(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "signing unavailable") {
+		t.Fatalf("refresh error = %v, want signing failure", err)
+	}
+	if called {
+		t.Fatal("model recommendations request was sent unsigned")
+	}
+	if got := cache.Get(); !slices.Equal(got, stable) {
+		t.Fatalf("recommendations changed on signing failure: got %#v, want %#v", got, stable)
 	}
 }
 
@@ -416,117 +479,121 @@ func TestModelRecommendationsGetSWRTriggersRefreshOnRead(t *testing.T) {
 }
 
 func TestModelRecommendationsGetSWRSkipsWhenRefreshAlreadyInFlight(t *testing.T) {
-	setupModelRecommendationsTestEnv(t, "")
+	synctest.Test(t, func(t *testing.T) {
+		setupModelRecommendationsTestEnv(t, "")
 
-	cache := newModelRecommendationsCache()
-	cache.set([]api.ModelRecommendation{{Model: "old", Description: "old"}})
+		cache := newModelRecommendationsCache()
+		cache.set([]api.ModelRecommendation{{Model: "old", Description: "old"}})
 
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var calls atomic.Int32
+		release := make(chan struct{})
+		var calls atomic.Int32
 
-	cache.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		n := calls.Add(1)
-		if n == 1 {
-			close(started)
+		cache.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls.Add(1)
+			<-release
+			return jsonHTTPResponse(http.StatusOK, `{"recommendations":[{"model":"updated","description":"ok"}]}`), nil
+		})}
+
+		cache.GetSWR(t.Context())
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("initial refresh calls = %d, want 1", got)
 		}
-		<-release
-		return jsonHTTPResponse(http.StatusOK, `{"recommendations":[{"model":"updated","description":"ok"}]}`), nil
-	})}
 
-	cache.GetSWR(context.Background())
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for first refresh call")
-	}
+		for range 5 {
+			cache.GetSWR(t.Context())
+		}
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("calls during in-flight refresh = %d, want 1", got)
+		}
 
-	for range 5 {
-		cache.GetSWR(context.Background())
-	}
-	time.Sleep(50 * time.Millisecond)
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("calls during in-flight refresh = %d, want 1", got)
-	}
-
-	close(release)
-	waitForCacheIdle(t, cache)
+		close(release)
+		synctest.Wait()
+		waitForCacheIdle(t, cache)
+	})
 }
 
 func TestModelRecommendationsGetSWRThrottlesRefreshAfterCompletion(t *testing.T) {
-	setupModelRecommendationsTestEnv(t, "")
-	withModelRecommendationsReadRefreshCooldown(t, 100*time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		setupModelRecommendationsTestEnv(t, "")
+		withModelRecommendationsReadRefreshCooldown(t, 100*time.Millisecond)
 
-	cache := newModelRecommendationsCache()
-	cache.set([]api.ModelRecommendation{{Model: "old", Description: "old"}})
+		cache := newModelRecommendationsCache()
+		cache.set([]api.ModelRecommendation{{Model: "old", Description: "old"}})
 
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var calls atomic.Int32
-	cache.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		if calls.Add(1) == 1 {
-			close(started)
-			<-release
+		release := make(chan struct{})
+		var calls atomic.Int32
+		cache.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				<-release
+			}
+			return jsonHTTPResponse(http.StatusOK, `{"recommendations":[{"model":"updated","description":"ok"}]}`), nil
+		})}
+
+		cache.GetSWR(t.Context())
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("initial refresh calls = %d, want 1", got)
 		}
-		return jsonHTTPResponse(http.StatusOK, `{"recommendations":[{"model":"updated","description":"ok"}]}`), nil
-	})}
 
-	cache.GetSWR(context.Background())
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for first refresh call")
-	}
+		time.Sleep(2 * modelRecommendationsReadRefreshCooldown)
+		close(release)
+		synctest.Wait()
+		waitForCacheIdle(t, cache)
 
-	time.Sleep(2 * modelRecommendationsReadRefreshCooldown)
-	close(release)
-	waitForCacheIdle(t, cache)
-
-	cache.GetSWR(context.Background())
-	time.Sleep(25 * time.Millisecond)
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("calls during read refresh cooldown = %d, want 1", got)
-	}
+		cache.GetSWR(t.Context())
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("calls during read refresh cooldown = %d, want 1", got)
+		}
+	})
 }
 
 func TestModelRecommendationsGetSWRRetriesAfterReadRefreshCooldown(t *testing.T) {
-	setupModelRecommendationsTestEnv(t, "")
-	withModelRecommendationsReadRefreshCooldown(t, 100*time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		setupModelRecommendationsTestEnv(t, "")
 
-	cache := newModelRecommendationsCache()
-	old := []api.ModelRecommendation{{Model: "old", Description: "old"}}
-	cache.set(old)
+		cache := newModelRecommendationsCache()
+		old := []api.ModelRecommendation{{Model: "old", Description: "old"}}
+		cache.set(old)
 
-	var calls atomic.Int32
-	cache.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		if calls.Add(1) == 1 {
-			return nil, errors.New("temporary upstream failure")
+		var calls atomic.Int32
+		cache.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if calls.Add(1) == 1 {
+				return nil, errors.New("temporary upstream failure")
+			}
+			return jsonHTTPResponse(http.StatusOK, `{"recommendations":[{"model":"recovered","description":"ok"}]}`), nil
+		})}
+
+		cache.GetSWR(t.Context())
+		synctest.Wait()
+		waitForCacheIdle(t, cache)
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("initial refresh calls = %d, want 1", got)
 		}
-		return jsonHTTPResponse(http.StatusOK, `{"recommendations":[{"model":"recovered","description":"ok"}]}`), nil
-	})}
 
-	cache.GetSWR(context.Background())
-	waitForCondition(t, 2*time.Second, func() bool { return calls.Load() >= 1 })
-	waitForCacheIdle(t, cache)
+		if !slices.Equal(cache.Get(), old) {
+			t.Fatalf("cache should remain unchanged after failed refresh, got %#v", cache.Get())
+		}
 
-	if !slices.Equal(cache.Get(), old) {
-		t.Fatalf("cache should remain unchanged after failed refresh, got %#v", cache.Get())
-	}
+		cache.GetSWR(t.Context())
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("calls during read refresh cooldown after failure = %d, want 1", got)
+		}
 
-	cache.GetSWR(context.Background())
-	time.Sleep(25 * time.Millisecond)
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("calls during read refresh cooldown after failure = %d, want 1", got)
-	}
-
-	waitForCondition(t, 2*time.Second, func() bool {
-		cache.GetSWR(context.Background())
-		return calls.Load() >= 2
+		time.Sleep(modelRecommendationsReadRefreshCooldown)
+		cache.GetSWR(t.Context())
+		synctest.Wait()
+		waitForCacheIdle(t, cache)
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("refresh calls after cooldown = %d, want 2", got)
+		}
+		if !slices.Equal(cache.Get(), []api.ModelRecommendation{{Model: "recovered", Description: "ok"}}) {
+			t.Fatalf("cache after retry = %#v", cache.Get())
+		}
 	})
-	waitForCondition(t, 2*time.Second, func() bool {
-		return slices.Equal(cache.Get(), []api.ModelRecommendation{{Model: "recovered", Description: "ok"}})
-	})
-	waitForCacheIdle(t, cache)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -550,6 +617,7 @@ func setupModelRecommendationsTestEnv(t *testing.T, noCloudEnv string) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("HOMEDRIVE", filepath.VolumeName(home))
 	t.Setenv("HOMEPATH", strings.TrimPrefix(home, filepath.VolumeName(home)))
+	writeTestOllamaPrivateKey(t, home)
 
 	// Use explicit false rather than empty to avoid platform/env ambiguity.
 	if noCloudEnv == "" {
@@ -558,6 +626,49 @@ func setupModelRecommendationsTestEnv(t *testing.T, noCloudEnv string) {
 	t.Setenv("OLLAMA_NO_CLOUD", noCloudEnv)
 	envconfig.ReloadServerConfig()
 	t.Cleanup(envconfig.ReloadServerConfig)
+}
+
+func writeTestOllamaPrivateKey(t *testing.T, home string) {
+	t.Helper()
+	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKeyBlock, err := ssh.MarshalPrivateKey(privateKey, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(home, ".ollama", "id_ed25519")
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(privateKeyBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func verifySignedOllamaRequest(t *testing.T, req *http.Request) {
+	t.Helper()
+	parts := strings.Split(req.Header.Get("Authorization"), ":")
+	if len(parts) != 2 {
+		t.Fatal("model recommendations request is missing public-key identity")
+	}
+	publicKeyData, err := base64.StdEncoding.DecodeString(parts[0])
+	if err != nil {
+		t.Fatal("model recommendations request contains an invalid public key")
+	}
+	publicKey, err := ssh.ParsePublicKey(publicKeyData)
+	if err != nil {
+		t.Fatal("model recommendations request contains an invalid public key")
+	}
+	signatureData, err := base64.StdEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Fatal("model recommendations request contains an invalid signature")
+	}
+	challenge := []byte(req.Method + "," + req.URL.RequestURI())
+	if err := publicKey.Verify(challenge, &ssh.Signature{Format: publicKey.Type(), Blob: signatureData}); err != nil {
+		t.Fatal("model recommendations signature does not cover its complete request URI")
+	}
 }
 
 func withModelRecommendationsReadRefreshCooldown(t *testing.T, d time.Duration) {

@@ -18,14 +18,13 @@ type Buffer struct {
 	Prompt       *Prompt
 	LineWidth    int
 	Width        int
-	Height       int
 }
 
 func NewBuffer(prompt *Prompt) (*Buffer, error) {
 	fd := int(os.Stdout.Fd())
-	width, height := 80, 24
-	if termWidth, termHeight, err := term.GetSize(fd); err == nil {
-		width, height = termWidth, termHeight
+	width, _, err := term.GetSize(fd)
+	if err != nil {
+		width = 80
 	}
 
 	lwidth := width - len(prompt.prompt())
@@ -37,7 +36,6 @@ func NewBuffer(prompt *Prompt) (*Buffer, error) {
 		LineHasSpace: arraylist.New[bool](),
 		Prompt:       prompt,
 		Width:        width,
-		Height:       height,
 		LineWidth:    lwidth,
 	}
 
@@ -294,7 +292,7 @@ func (b *Buffer) drawRemaining() {
 
 	// render the other lines
 	if remLength > currLineSpace {
-		remaining := (remainingText[len(currLine):])
+		remaining := remainingText[len(currLine):]
 		var totalLines int
 		var displayLength int
 		var lineLength int = currLineSpace

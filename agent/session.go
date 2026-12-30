@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/modelref"
 )
 
 type ChatClient interface {
@@ -20,13 +24,20 @@ type ChatClient interface {
 
 type Session struct {
 	Client           ChatClient
+	ReportRequest    func(context.Context, api.ChatRequest) error
 	EventSinks       []EventSink
 	Tools            *Registry
+	Skills           *SkillCatalog
 	DisableTools     bool
 	ApprovalPrompter ApprovalPrompter
 	ApprovalState    *ApprovalState
 	WorkingDir       string
 	Compactor        Compactor
+	SupportsImages   bool
+	// Interject returns messages the user sent since the run started, given the
+	// conversation so far. It is called between model rounds, and before the run
+	// finishes, which carries on if there are any.
+	Interject func(messages []api.Message) []api.Message
 }
 
 type RunOptions struct {
@@ -39,27 +50,31 @@ type RunOptions struct {
 	Options      map[string]any
 	Think        *api.ThinkValue
 	KeepAlive    *api.Duration
-	// MaxToolRounds limits consecutive model/tool cycles.
-	// Zero uses the default guard; negative disables the guard for tests or
-	// special callers.
+	AutoVerify   bool
+	// SkillName injects a skill call and result before the first model request.
+	SkillName string
+	// MaxToolRounds defaults to a local limit or unlimited cloud rounds. Negative values disable the limit.
 	MaxToolRounds int
 }
 
 type RunResult struct {
+	Status     RunStatus
 	Messages   []api.Message
 	Latest     api.ChatResponse
 	WorkingDir string
 }
 
 const (
-	defaultMaxToolRounds              = 100
+	autoVerifyMinCalls                = 5
+	promptReserveTokens               = 128
+	defaultMaxToolRounds              = 300
 	maxToolResultRunes                = 60000
 	smallContextToolResultRunes       = 6000
 	tinyContextToolResultRunes        = 3200
 	smallContextToolResultTokenWindow = 8192
 	tinyContextToolResultTokenWindow  = 4096
 	toolTruncationMarkerReserveTokens = 64
-	toolOutputFullOmissionPrefix      = "[tool output truncated: output omitted because the context is full;"
+	toolOutputFullOmissionPrefix      = "[tool output truncated: output omitted because the context is full]"
 )
 
 type toolOutputOverflow struct {
@@ -69,6 +84,7 @@ type toolOutputOverflow struct {
 }
 
 type toolBatchResult struct {
+	executed  int
 	messages  []api.Message
 	stop      toolExecutionStop
 	overflows []toolOutputOverflow
@@ -92,14 +108,19 @@ const (
 	runPhaseDone
 )
 
-type runState struct {
+type run struct {
+	session *Session
+
 	runID string
 	opts  RunOptions
 
 	phase runPhase
 
-	messages []api.Message
-	latest   api.ChatResponse
+	messages  []api.Message
+	turnStart int
+	latest    api.ChatResponse
+
+	budget PromptBudget
 
 	assistant        api.Message
 	pendingToolCalls []api.ToolCall
@@ -108,276 +129,534 @@ type runState struct {
 	toolBatch *toolBatchResult
 
 	consecutiveModelErrors int
+	modelRetries           int
+	recoveredContext       bool
 	toolRounds             int
+	executedTools          int
+	verifyAt               int // Insert one reminder here on the wire while verifying. Zero before the first answer.
 	maxToolRounds          int
 	compactionSkipNotified bool
 
 	finish runFinish
+
+	// Remember refusals for this run so retrying the same call cannot prompt the user again.
+	deniedTools map[string]string
 }
 
 type runFinish struct {
-	status         string
+	status         RunStatus
 	ignoreCanceled bool
 	err            error
 }
 
-func (st *runState) finishDone() {
-	st.finish = runFinish{status: "done"}
-	st.phase = runPhaseDone
+func (r *run) finishDone() {
+	r.finish = runFinish{status: RunStatusDone}
+	r.phase = runPhaseDone
 }
 
-func (st *runState) finishDenied() {
-	st.finish = runFinish{status: "denied"}
-	st.phase = runPhaseDone
+func (r *run) finishDenied() {
+	r.finish = runFinish{status: RunStatusDenied}
+	r.phase = runPhaseDone
 }
 
-func (st *runState) finishCanceled() {
-	st.finish = runFinish{status: "canceled", ignoreCanceled: true}
-	st.phase = runPhaseDone
+func (r *run) finishCanceled() {
+	r.finish = runFinish{status: RunStatusCanceled, ignoreCanceled: true}
+	r.phase = runPhaseDone
 }
 
-func (st *runState) finishError(err error) {
-	st.finish = runFinish{err: err}
-	st.phase = runPhaseDone
+func (r *run) finishError(err error) {
+	r.finish = runFinish{err: err}
+	r.phase = runPhaseDone
 }
 
 func (s *Session) Run(ctx context.Context, opts RunOptions) (*RunResult, error) {
-	if s == nil {
-		return nil, errors.New("nil session")
-	}
-	if s.Client == nil {
-		return nil, errors.New("agent session requires a chat client")
-	}
-	if opts.Model == "" {
-		return nil, errors.New("agent session requires a model")
+	if err := s.validateRun(opts); err != nil {
+		return nil, err
 	}
 	if s.ApprovalState == nil {
 		s.ApprovalState = &ApprovalState{}
 	}
-	runID := uuid.NewString()
-	messages := make([]api.Message, 0, len(opts.Messages)+len(opts.NewMessages))
-	for _, msg := range opts.Messages {
-		messages = append(messages, sanitizeMessageForRun(msg))
-	}
-	for _, msg := range opts.NewMessages {
-		msg = sanitizeMessageForRun(msg)
-		messages = append(messages, msg)
-	}
-
-	if err := s.checkPreflightPromptBudget(opts, messages); err != nil {
-		s.emit(Event{Type: EventError, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, Error: err.Error()})
-		return nil, err
-	}
-
-	st := runState{
-		runID:         runID,
+	r := &run{
+		session:       s,
+		runID:         uuid.NewString(),
 		opts:          opts,
 		phase:         runPhaseModel,
-		messages:      messages,
-		maxToolRounds: resolvedMaxToolRounds(opts.MaxToolRounds),
+		budget:        s.PromptBudget(opts),
+		maxToolRounds: resolvedMaxToolRounds(opts.Model, opts.MaxToolRounds),
+		deniedTools:   make(map[string]string),
 	}
+	if err := r.prepareMessages(ctx); err != nil {
+		s.emit(newEventMetadata(r.runID, opts).event(&RunError{Error: err.Error()}))
+		return nil, err
+	}
+	return r.run(ctx)
+}
+
+func (r *run) run(ctx context.Context) (*RunResult, error) {
 	for {
-		switch st.phase {
+		var err error
+		switch r.phase {
 		case runPhaseModel:
-			if err := s.runModelStep(ctx, &st); err != nil {
-				return nil, err
-			}
+			err = r.runModelStep(ctx)
 		case runPhaseTools:
-			if err := s.runToolStep(ctx, &st); err != nil {
-				return nil, err
-			}
+			err = r.runToolStep(ctx)
 		case runPhaseCompact:
-			if err := s.runCompactionStep(ctx, &st); err != nil {
-				return &RunResult{Messages: st.messages, Latest: st.latest, WorkingDir: s.WorkingDir}, err
-			}
+			err = r.runCompactionStep(ctx)
 		case runPhaseDone:
-			return s.finishRun(ctx, &st)
+			return r.finishRun(ctx)
+		}
+		if err != nil {
+			r.abort(ctx, err)
 		}
 	}
 }
 
-func (s *Session) runModelStep(ctx context.Context, st *runState) error {
-	opts := st.opts
+func (r *run) abort(ctx context.Context, err error) {
+	r.messages = append(r.messages, unansweredToolResults(r.messages, "Tool execution aborted: "+err.Error())...)
+	if isContextCanceledError(ctx, err) {
+		r.finishCanceled()
+		return
+	}
+	r.finishError(err)
+}
 
-	assistant, pendingToolCalls, canceled, err := s.chatRound(ctx, st.runID, opts, st.messages, &st.latest)
+func unansweredToolResults(messages []api.Message, content string) []api.Message {
+	last := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "assistant" {
+			last = i
+			break
+		}
+	}
+	if last < 0 || len(messages[last].ToolCalls) == 0 {
+		return nil
+	}
+	answered := make(map[string]bool)
+	for _, msg := range messages[last+1:] {
+		if msg.Role == "tool" {
+			answered[msg.ToolCallID] = true
+		}
+	}
+	var out []api.Message
+	for _, call := range messages[last].ToolCalls {
+		if !answered[call.ID] {
+			out = append(out, toolMessage(call.Function.Name, call.ID, content))
+		}
+	}
+	return out
+}
+
+func (s *Session) validateRun(opts RunOptions) error {
+	if s == nil {
+		return errors.New("nil session")
+	}
+	if s.Client == nil {
+		return errors.New("agent session requires a chat client")
+	}
+	if opts.Model == "" {
+		return errors.New("agent session requires a model")
+	}
+	if !s.SupportsImages {
+		for _, msg := range opts.NewMessages {
+			if len(msg.Images) > 0 {
+				return fmt.Errorf("%s does not support attachments", opts.Model)
+			}
+		}
+	}
+	return nil
+}
+
+func (r *run) prepareMessages(ctx context.Context) error {
+	skill, err := r.session.activateSkill(ctx, r.runID, r.opts)
+	if err != nil {
+		return err
+	}
+	r.messages = make([]api.Message, 0, len(r.opts.Messages)+len(r.opts.NewMessages)+len(skill))
+	for _, msg := range r.opts.Messages {
+		r.messages = append(r.messages, sanitizeMessageForRun(msg))
+	}
+	r.turnStart = len(r.messages)
+	for _, msg := range r.opts.NewMessages {
+		r.messages = append(r.messages, sanitizeMessageForRun(msg))
+	}
+	r.messages = append(r.messages, skill...)
+
+	if err := r.session.checkPreflightPromptBudget(r.budget, r.opts, r.messages); err != nil {
+		turn := r.messages[r.turnStart:]
+		if len(turn) == 0 || r.budget.Estimate(turn) >= r.budget.Threshold() || !r.compactHistory(ctx, r.messages[:r.turnStart], turn) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Session) PromptBudget(opts RunOptions) PromptBudget {
+	if s.Compactor == nil {
+		return NewPromptBudget(0, 0, opts.SystemPrompt, s.availableTools(), opts.Format)
+	}
+	return NewPromptBudget(s.Compactor.ContextWindowTokens(opts.Options), ResolveCompactionThreshold(s.Compactor.Threshold()), opts.SystemPrompt, s.availableTools(), opts.Format)
+}
+
+func (r *run) withVerificationReminder(at int) []api.Message {
+	return slices.Insert(slices.Clip(r.messages), at, api.Message{Role: "user", Content: verificationReminder})
+}
+
+func (r *run) modelRequest(ctx context.Context) (*api.ChatRequest, error) {
+	messages := r.messages
+	if r.verifyAt > 0 {
+		messages = r.withVerificationReminder(r.verifyAt)
+	}
+	req := r.session.ChatRequest(r.opts, messages)
+	if report := r.session.ReportRequest; report != nil {
+		preview := req
+		if r.verifyAt > 0 {
+			// ChatRequest can prepend the model's system prompt.
+			i := r.verifyAt + len(req.Messages) - len(messages)
+			preview.Messages = slices.Delete(slices.Clone(req.Messages), i, i+1)
+		}
+		if err := report(ctx, preview); err != nil {
+			return nil, err
+		}
+	}
+	return &req, nil
+}
+
+// interject adds messages the user sent during the run, and reports whether there were any.
+func (r *run) interject(answered bool) bool {
+	if r.session.Interject == nil {
+		return false
+	}
+	added := r.session.Interject(r.messages)
+	if len(added) == 0 {
+		return false
+	}
+	r.turnStart = len(r.messages)
+	for _, msg := range added {
+		r.messages = append(r.messages, sanitizeMessageForRun(msg))
+	}
+	// Work still under way is for the earlier messages too.
+	if answered {
+		r.opts.NewMessages = added
+	} else {
+		r.opts.NewMessages = append(slices.Clip(r.opts.NewMessages), added...)
+	}
+	// What's verified next is the work these ask for.
+	r.toolRounds, r.verifyAt = 0, 0
+	if answered {
+		r.executedTools = 0
+	}
+	return true
+}
+
+func (r *run) runModelStep(ctx context.Context) error {
+	if r.toolRounds > 0 {
+		r.interject(false)
+	}
+	opts := r.opts
+	meta := newEventMetadata(r.runID, opts)
+	req, err := r.modelRequest(ctx)
+	if err != nil {
+		return err
+	}
+	var latest api.ChatResponse
+	assistant, pendingToolCalls, canceled, err := r.chatRound(ctx, meta, req, &latest)
 	if err != nil {
 		var statusErr api.StatusError
-		if errors.As(err, &statusErr) && statusErr.StatusCode >= 500 && st.consecutiveModelErrors < 2 {
-			st.consecutiveModelErrors++
-			st.messages = append(st.messages, api.Message{
+		switch {
+		case messageEmpty(assistant) && !r.recoveredContext && contextOverflow(err) && r.recoverContext(ctx, false):
+			return nil
+		case errors.As(err, &statusErr) && isToolCallParseError(statusErr) && r.consecutiveModelErrors < 2:
+			r.consecutiveModelErrors++
+			r.messages = append(r.messages, api.Message{
 				Role:    "user",
 				Content: fmt.Sprintf("Your previous response caused an error: %s\n\nPlease try again with a valid response.", statusErr.ErrorMessage),
 			})
 			return nil
+		case messageEmpty(assistant) && isTransientModelError(err) && r.modelRetries < len(modelRetryDelays):
+			// Retry only before any output has reached the UI.
+			delay := modelRetryDelays[r.modelRetries]
+			r.modelRetries++
+			_ = r.session.emit(meta.event(&ModelRetry{Attempt: r.modelRetries, RetryDelayMs: delay.Milliseconds(), Error: err.Error()}))
+			select {
+			case <-time.After(delay):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
-		s.emit(Event{Type: EventError, RunID: st.runID, ChatID: opts.ChatID, Model: opts.Model, Error: err.Error()})
+		r.session.emit(meta.event(&RunError{Error: err.Error()}))
 		return err
 	}
-	st.consecutiveModelErrors = 0
-	st.assistant = assistant
-	st.pendingToolCalls = pendingToolCalls
-	st.canceled = canceled
+	r.consecutiveModelErrors = 0
+	r.modelRetries = 0
+	r.latest = latest
+	r.assistant = assistant
+	r.pendingToolCalls = pendingToolCalls
+	r.canceled = canceled
 
 	if !messageEmpty(assistant) {
-		st.messages = append(st.messages, assistant)
+		r.messages = append(r.messages, assistant)
 	}
 
+	if len(pendingToolCalls) == 0 && !canceled && r.latest.DoneReason == "length" && len(r.session.availableTools()) > 0 && !r.recoveredContext && !hasExplicitOutputLimit(opts.Options) {
+		// Continue a truncated answer once, without replaying any completed action.
+		if r.recoverContext(ctx, true) {
+			return nil
+		}
+	}
 	if len(pendingToolCalls) == 0 {
-		st.toolBatch = nil
-		st.phase = runPhaseCompact
+		r.toolBatch = nil
+		r.phase = runPhaseCompact
 		return nil
 	}
 
 	if canceled {
-		skipped, skipErr := s.skipToolCalls(ctx, st.runID, opts, pendingToolCalls, "Tool execution skipped because the run was canceled.")
+		skipped, skipErr := r.session.skipToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls, toolSkippedCanceled)
 		if skipErr != nil {
-			s.emit(Event{Type: EventError, RunID: st.runID, ChatID: opts.ChatID, Model: opts.Model, Error: skipErr.Error()})
+			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
-		st.messages = append(st.messages, skipped...)
-		st.finishCanceled()
+		r.messages = append(r.messages, skipped...)
+		r.finishCanceled()
 		return nil
 	}
 
-	if s.DisableTools {
-		batch, skipErr := s.disabledToolCalls(ctx, st.runID, opts, st.messages, pendingToolCalls)
+	if r.session.DisableTools || opts.Format != "" {
+		if r.toolRounds > 0 {
+			return errors.New("model continued calling tools with tools disabled")
+		}
+		batch, skipErr := r.session.disabledToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls)
 		if skipErr != nil {
-			s.emit(Event{Type: EventError, RunID: st.runID, ChatID: opts.ChatID, Model: opts.Model, Error: skipErr.Error()})
+			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
-		st.messages = append(st.messages, batch.messages...)
-		st.toolBatch = &batch
-		st.phase = runPhaseCompact
+		r.messages = append(r.messages, batch.messages...)
+		r.toolBatch = &batch
+		r.phase = runPhaseCompact
 		return nil
 	}
 
-	if s.Tools == nil {
-		st.finishDone()
+	if r.session.Tools == nil {
+		r.finishDone()
 		return nil
 	}
 
-	if st.maxToolRounds >= 0 && st.toolRounds >= st.maxToolRounds {
-		content := fmt.Sprintf("Tool execution skipped because the max tool-round limit of %d was reached. Send another message to continue.", st.maxToolRounds)
-		toolMessages, skipErr := s.skipToolCalls(ctx, st.runID, opts, pendingToolCalls, content)
+	if r.maxToolRounds >= 0 && r.toolRounds >= r.maxToolRounds {
+		content := fmt.Sprintf("Tool execution skipped because the max tool-round limit of %d was reached. Send another message to continue.", r.maxToolRounds)
+		toolMessages, skipErr := r.session.skipToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls, content)
 		if skipErr != nil {
-			s.emit(Event{Type: EventError, RunID: st.runID, ChatID: opts.ChatID, Model: opts.Model, Error: skipErr.Error()})
+			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
-		st.messages = append(st.messages, toolMessages...)
-		err := fmt.Errorf("tool round limit reached after %d rounds; send another message to continue", st.maxToolRounds)
-		s.emit(Event{Type: EventError, RunID: st.runID, ChatID: opts.ChatID, Model: opts.Model, Error: err.Error()})
-		st.finishError(err)
+		r.messages = append(r.messages, toolMessages...)
+		err := fmt.Errorf("tool round limit reached after %d rounds; send another message to continue", r.maxToolRounds)
+		r.session.emit(meta.event(&RunError{Error: err.Error()}))
+		r.finishError(err)
 		return nil
 	}
 
-	st.phase = runPhaseTools
+	r.phase = runPhaseTools
 	return nil
 }
 
-func (s *Session) runToolStep(ctx context.Context, st *runState) error {
-	batch, err := s.executeToolCalls(ctx, st.runID, st.opts, st.messages, st.pendingToolCalls)
+func (r *run) runToolStep(ctx context.Context) error {
+	batch, err := r.session.executeToolCalls(ctx, r.runID, r.opts, r.budget, r.messages, r.pendingToolCalls, r.deniedTools)
 	if err != nil {
-		s.emit(Event{Type: EventError, RunID: st.runID, ChatID: st.opts.ChatID, Model: st.opts.Model, Error: err.Error()})
+		r.session.emit(newEventMetadata(r.runID, r.opts).event(&RunError{Error: err.Error()}))
 		return err
 	}
 
-	st.messages = append(st.messages, batch.messages...)
-	st.toolBatch = &batch
-	st.phase = runPhaseCompact
+	r.messages = append(r.messages, batch.messages...)
+	r.executedTools += batch.executed
+	r.toolBatch = &batch
+	r.phase = runPhaseCompact
 	return nil
 }
 
-func (s *Session) runCompactionStep(ctx context.Context, st *runState) error {
-	opts := st.opts
+func (r *run) runCompactionStep(ctx context.Context) error {
+	opts := r.opts
+	meta := newEventMetadata(r.runID, opts)
 	var err error
-	if st.toolBatch != nil && len(st.toolBatch.overflows) > 0 {
-		st.messages, st.compactionSkipNotified, err = s.compactForToolOutputOverflow(ctx, st.runID, opts, st.messages, st.latest, st.assistant, st.toolBatch.messages, st.toolBatch.overflows, st.compactionSkipNotified)
+
+	var compactedMessages []api.Message
+	var compacted bool
+	if r.toolBatch != nil && len(r.toolBatch.overflows) > 0 {
+		compactedMessages, compacted, r.compactionSkipNotified, err = r.session.compactForToolOutputOverflow(ctx, r.runID, opts, r.budget, r.messages, r.latest, r.assistant, r.toolBatch.messages, r.toolBatch.overflows, r.compactionSkipNotified)
 	} else {
-		st.messages, st.compactionSkipNotified, err = s.maybeCompact(ctx, st.runID, opts, st.messages, st.latest, st.compactionSkipNotified)
+		compactedMessages, compacted, r.compactionSkipNotified, err = r.session.maybeCompact(ctx, r.runID, opts, r.budget, r.messages, r.latest, r.compactionSkipNotified)
+	}
+	r.messages = compactedMessages
+	if compacted && r.verifyAt > 0 {
+		r.verifyAt = len(r.messages)
 	}
 	if err != nil {
-		s.emit(Event{Type: EventError, RunID: st.runID, ChatID: opts.ChatID, Model: opts.Model, Error: err.Error()})
-		return err
-	}
-
-	if st.toolBatch == nil {
-		if st.canceled {
-			st.finishCanceled()
-		} else {
-			st.finishDone()
-		}
+		r.session.emit(meta.event(&RunError{Error: err.Error()}))
+		r.finishError(err)
 		return nil
 	}
 
-	switch st.toolBatch.stop {
+	if r.toolBatch == nil {
+		if r.canceled {
+			r.finishCanceled()
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if r.interject(true) {
+			r.assistant = api.Message{}
+			r.phase = runPhaseModel
+			return nil
+		}
+		if r.shouldVerify() {
+			r.verifyAt = len(r.messages)
+			r.phase = runPhaseModel
+			return r.session.emit(meta.event(&VerificationStarted{}))
+		}
+		r.finishDone()
+		return nil
+	}
+
+	switch r.toolBatch.stop {
 	case toolExecutionDenied:
-		st.finishDenied()
+		r.finishDenied()
 	case toolExecutionCanceled:
-		st.finishCanceled()
+		r.finishCanceled()
 	default:
-		st.toolRounds++
-		st.assistant = api.Message{}
-		st.pendingToolCalls = nil
-		st.toolBatch = nil
-		st.phase = runPhaseModel
+		r.toolRounds++
+		r.assistant = api.Message{}
+		r.pendingToolCalls = nil
+		r.toolBatch = nil
+		r.phase = runPhaseModel
 	}
 	return nil
 }
 
-func (s *Session) finishRun(ctx context.Context, st *runState) (*RunResult, error) {
-	if st.finish.status != "" {
-		event := Event{Type: EventRunFinished, RunID: st.runID, ChatID: st.opts.ChatID, Model: st.opts.Model, Status: st.finish.status}
+func (r *run) shouldVerify() bool {
+	if !r.opts.AutoVerify || r.verifyAt > 0 || r.executedTools < autoVerifyMinCalls || len(r.deniedTools) != 0 {
+		return false
+	}
+	if len(r.messages) == 0 || !completedResponse(r.latest) || strings.TrimSpace(r.assistant.Content) == "" {
+		return false
+	}
+	if r.maxToolRounds >= 0 && r.toolRounds >= r.maxToolRounds {
+		return false
+	}
+	window := r.budget.ContextWindow()
+	return window == 0 || r.budget.Estimate(r.withVerificationReminder(len(r.messages)))+promptReserveTokens < window
+}
+
+func (r *run) finishRun(ctx context.Context) (*RunResult, error) {
+	result := &RunResult{Status: r.finish.status, Messages: r.messages, Latest: r.latest, WorkingDir: r.session.WorkingDir}
+	if r.finish.status != "" {
+		event := newEventMetadata(r.runID, r.opts).event(&RunFinished{Status: r.finish.status})
 		var err error
-		if st.finish.ignoreCanceled {
-			err = s.emitIgnoringCanceled(ctx, event)
+		if r.finish.ignoreCanceled {
+			err = r.session.emitIgnoringCanceled(ctx, event)
 		} else {
-			err = s.emit(event)
+			err = r.session.emit(event)
 		}
 		if err != nil {
-			return nil, err
+			return result, err
 		}
 	}
-	return &RunResult{Messages: st.messages, Latest: st.latest, WorkingDir: s.WorkingDir}, st.finish.err
+	return result, r.finish.err
 }
 
-func (s *Session) chatRound(ctx context.Context, runID string, opts RunOptions, messages []api.Message, latest *api.ChatResponse) (api.Message, []api.ToolCall, bool, error) {
+// ChatRequest builds conversational requests and the TUI's idle preview.
+func (s *Session) ChatRequest(opts RunOptions, messages []api.Message) api.ChatRequest {
 	var tools api.Tools
-	if !s.DisableTools {
+	if !s.DisableTools && opts.Format == "" {
 		tools = s.availableTools()
 	}
 	req := buildChatRequest(opts, messages, tools)
+	if !s.SupportsImages {
+		// Leave history intact for saves and for switching back to a vision model.
+		for i, msg := range req.Messages {
+			if len(msg.Images) > 0 {
+				req.Messages[i].Images = nil
+				req.Messages[i].Content = strings.TrimSpace(msg.Content + "\n[Attachments omitted for this text-only model.]")
+			}
+		}
+	}
+	if s.DisableTools {
+		// Text-only templates may discard tool messages. Rewrite only the
+		// request copy so switching back preserves the original exchange.
+		req.Messages = textCompactionSummaries(req.Messages)
+	}
+	if len(tools) > 0 && s.Compactor != nil && !modelref.HasExplicitCloudSource(opts.Model) {
+		reject := false
+		req.Truncate = &reject
+		req.Shift = &reject
+		budget := s.PromptBudget(opts)
+		if size := budget.ContextWindow(); size > 0 && size <= 32768 && !hasExplicitOutputLimit(opts.Options) {
+			remaining := size - budget.Estimate(messages) - promptReserveTokens
+			if remaining > 0 {
+				req.Options = maps.Clone(opts.Options)
+				if req.Options == nil {
+					req.Options = map[string]any{}
+				}
+				req.Options["num_predict"] = remaining
+			}
+		}
+	}
 
+	return req
+}
+
+func completedResponse(resp api.ChatResponse) bool {
+	return resp.Done && (resp.DoneReason == "" || resp.DoneReason == "stop")
+}
+
+func (r *run) chatRound(ctx context.Context, meta EventMetadata, req *api.ChatRequest, latest *api.ChatResponse) (api.Message, []api.ToolCall, bool, error) {
+	s := r.session
+	possibleAck := r.verifyAt > 0
 	assistant := api.Message{Role: "assistant"}
+	var thinking, content strings.Builder
 	var pendingToolCalls []api.ToolCall
 
-	err := s.Client.Chat(ctx, &req, func(response api.ChatResponse) error {
+	err := s.Client.Chat(ctx, req, func(response api.ChatResponse) error {
 		if response.Message.Role != "" {
 			assistant.Role = response.Message.Role
 		}
 
-		if response.Message.Content == "" && response.Message.Thinking == "" && len(response.Message.ToolCalls) == 0 {
+		if messageEmpty(response.Message) {
 			*latest = response
 			return nil
 		}
 
 		if response.Message.Thinking != "" {
-			assistant.Thinking += response.Message.Thinking
-			if err := s.emit(Event{Type: EventThinkingDelta, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, Thinking: response.Message.Thinking}); err != nil {
+			thinking.WriteString(response.Message.Thinking)
+			if err := s.emit(meta.event(&ThinkingDelta{Thinking: response.Message.Thinking})); err != nil {
 				return err
 			}
 		}
 
-		if response.Message.Content != "" {
-			assistant.Content += response.Message.Content
-			if err := s.emit(Event{Type: EventMessageDelta, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, Content: response.Message.Content}); err != nil {
-				return err
+		if response.Message.Content != "" || len(response.Message.ToolCalls) > 0 {
+			text := response.Message.Content
+			content.WriteString(text)
+			// Hold only a possible acknowledgement. Stream corrections immediately.
+			if possibleAck {
+				text = content.String()
+				possibleAck = len(response.Message.ToolCalls) == 0 && len(text) <= len(verificationAck)+8 &&
+					strings.HasPrefix(verificationAck, strings.TrimSpace(text))
+			}
+			if !possibleAck && text != "" {
+				if err := s.emit(meta.event(&MessageDelta{Content: text})); err != nil {
+					return err
+				}
 			}
 		}
 
 		if len(response.Message.ToolCalls) > 0 {
+			for i := range response.Message.ToolCalls {
+				if response.Message.ToolCalls[i].ID == "" {
+					response.Message.ToolCalls[i].ID = uuid.NewString()
+				}
+			}
 			assistant.ToolCalls = append(assistant.ToolCalls, response.Message.ToolCalls...)
 			pendingToolCalls = append(pendingToolCalls, response.Message.ToolCalls...)
-			if err := s.emit(Event{Type: EventToolCallDetected, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, ToolCalls: response.Message.ToolCalls}); err != nil {
+			if err := s.emit(meta.event(&ToolCallDetected{ToolCalls: response.Message.ToolCalls})); err != nil {
 				return err
 			}
 		}
@@ -385,14 +664,39 @@ func (s *Session) chatRound(ctx context.Context, runID string, opts RunOptions, 
 		*latest = response
 		return nil
 	})
+	assistant.Thinking = thinking.String()
+	assistant.Content = content.String()
 	if err != nil {
 		if isContextCanceledError(ctx, err) {
+			if possibleAck {
+				assistant = api.Message{}
+			}
 			return assistant, pendingToolCalls, true, nil
 		}
 		return assistant, pendingToolCalls, false, err
 	}
 
+	if possibleAck && content.Len() > 0 {
+		if completedResponse(*latest) && ctx.Err() == nil && strings.TrimSpace(assistant.Content) == verificationAck {
+			assistant = api.Message{}
+			if err := s.emit(meta.event(&VerificationComplete{})); err != nil {
+				return assistant, nil, false, err
+			}
+		} else if err := s.emit(meta.event(&MessageDelta{Content: assistant.Content})); err != nil {
+			return assistant, nil, false, err
+		}
+	}
+
+	if metrics := latest.Metrics; hasUsageMetrics(metrics) {
+		_ = s.emit(meta.event(&MetricsEvent{Metrics: &metrics}))
+	}
+
 	return assistant, pendingToolCalls, false, nil
+}
+
+func hasUsageMetrics(metrics api.Metrics) bool {
+	return metrics.PromptEvalCount > 0 || metrics.EvalCount > 0 ||
+		(metrics.PromptEvalCachedCount != nil && *metrics.PromptEvalCachedCount > 0)
 }
 
 func buildChatRequest(opts RunOptions, messages []api.Message, tools api.Tools) api.ChatRequest {
@@ -418,194 +722,10 @@ func buildChatRequest(opts RunOptions, messages []api.Message, tools api.Tools) 
 	if opts.KeepAlive != nil {
 		req.KeepAlive = opts.KeepAlive
 	}
-	if len(tools) > 0 {
+	if len(tools) > 0 && opts.Format == "" {
 		req.Tools = tools
 	}
 	return req
-}
-
-func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOptions, messages []api.Message, calls []api.ToolCall) (toolBatchResult, error) {
-	batch := toolBatchResult{
-		messages: make([]api.Message, 0, len(calls)),
-	}
-	projectedMessages := append([]api.Message(nil), messages...)
-
-	type plannedToolCall struct {
-		call       api.ToolCall
-		tool       Tool
-		toolName   string
-		args       map[string]any
-		workingDir string
-	}
-	plans := make([]plannedToolCall, 0, len(calls))
-	batchWorkingDir := s.currentWorkingDir()
-	approvalReq := ApprovalRequest{WorkingDir: batchWorkingDir}
-	for _, call := range calls {
-		toolName := call.Function.Name
-		args := call.Function.Arguments.ToMap()
-		tool, ok := s.Tools.Get(toolName)
-		plans = append(plans, plannedToolCall{
-			call:       call,
-			tool:       tool,
-			toolName:   toolName,
-			args:       args,
-			workingDir: batchWorkingDir,
-		})
-		if ok && s.needsApproval(tool, toolName, args) {
-			approvalReq.AddToolCall(call.ID, toolName, args)
-		}
-	}
-
-	if len(approvalReq.Calls) > 0 {
-		approvalResult, err := s.authorizeToolCalls(ctx, approvalReq)
-		if err != nil {
-			if ctx.Err() != nil {
-				skipped, skipErr := s.skipToolCalls(ctx, runID, opts, calls, "Tool execution skipped because the run was canceled.")
-				if skipErr != nil {
-					return toolBatchResult{}, skipErr
-				}
-				batch.messages = append(batch.messages, skipped...)
-				batch.stop = toolExecutionCanceled
-				return batch, nil
-			}
-			return toolBatchResult{}, err
-		}
-		if !approvalResult.Allow {
-			content := approvalResult.Reason
-			if content == "" {
-				content = "Tool execution denied."
-			}
-			for _, plan := range plans {
-				msg := s.toolMessageForContext(plan.toolName, plan.call.ID, content, opts, projectedMessages)
-				batch.messages = append(batch.messages, msg)
-				projectedMessages = append(projectedMessages, msg)
-				deniedContent := msg.Content
-				if emitErr := s.emit(Event{Type: EventToolFinished, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, Status: "denied", ToolCallID: plan.call.ID, ToolName: plan.toolName, Args: plan.args, Content: deniedContent, Error: deniedContent}); emitErr != nil {
-					return toolBatchResult{}, emitErr
-				}
-			}
-			batch.stop = toolExecutionDenied
-			return batch, nil
-		}
-	}
-
-	for i, plan := range plans {
-		call := plan.call
-		toolName := plan.toolName
-		args := plan.args
-		if ctx.Err() != nil {
-			skipped, skipErr := s.skipToolCalls(ctx, runID, opts, calls[i:], "Tool execution skipped because the run was canceled.")
-			if skipErr != nil {
-				return toolBatchResult{}, skipErr
-			}
-			batch.messages = append(batch.messages, skipped...)
-			batch.stop = toolExecutionCanceled
-			return batch, nil
-		}
-		if plan.tool == nil {
-			content := fmt.Sprintf("Error: unknown tool: %s", toolName)
-			msg := s.toolMessageForContext(toolName, call.ID, content, opts, projectedMessages)
-			batch.messages = append(batch.messages, msg)
-			projectedMessages = append(projectedMessages, msg)
-			content = msg.Content
-			if toolOutputFullyOmitted(content) {
-				batch.overflows = append(batch.overflows, toolOutputOverflow{toolName: toolName, toolCallID: call.ID, content: fmt.Sprintf("Error: unknown tool: %s", toolName)})
-			}
-			if emitErr := s.emit(Event{Type: EventToolFinished, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, Status: "failed", ToolCallID: call.ID, ToolName: toolName, Args: args, Content: content, Error: fmt.Sprintf("unknown tool: %s", toolName)}); emitErr != nil {
-				return toolBatchResult{}, emitErr
-			}
-			continue
-		}
-
-		if err := s.emit(Event{Type: EventToolStarted, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, Status: "running", ToolCallID: call.ID, ToolName: toolName, WorkingDir: plan.workingDir, Args: args}); err != nil {
-			return toolBatchResult{}, err
-		}
-
-		result, err := s.Tools.Execute(ctx, ToolContext{WorkingDir: plan.workingDir}, call)
-		if err != nil {
-			rawContent := fmt.Sprintf("Error: %v", err)
-			msg := s.toolMessageForContext(toolName, call.ID, rawContent, opts, projectedMessages)
-			batch.messages = append(batch.messages, msg)
-			projectedMessages = append(projectedMessages, msg)
-			content := msg.Content
-			if toolOutputFullyOmitted(content) {
-				batch.overflows = append(batch.overflows, toolOutputOverflow{toolName: toolName, toolCallID: call.ID, content: rawContent})
-			}
-			if emitErr := s.emitIgnoringCanceled(ctx, Event{Type: EventToolFinished, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, Status: "failed", ToolCallID: call.ID, ToolName: toolName, Args: args, Content: content, Error: err.Error()}); emitErr != nil {
-				return toolBatchResult{}, emitErr
-			}
-			if ctx.Err() != nil {
-				skipped, skipErr := s.skipToolCalls(ctx, runID, opts, calls[i+1:], "Tool execution skipped because the run was canceled.")
-				if skipErr != nil {
-					return toolBatchResult{}, skipErr
-				}
-				batch.messages = append(batch.messages, skipped...)
-				batch.stop = toolExecutionCanceled
-				return batch, nil
-			}
-			continue
-		}
-
-		eventWorkingDir := plan.workingDir
-		if s.applyToolWorkingDir(result.WorkingDir) {
-			eventWorkingDir = s.WorkingDir
-		}
-		rawContent := result.Content
-
-		msg := s.toolMessageForContext(toolName, call.ID, rawContent, opts, projectedMessages)
-		batch.messages = append(batch.messages, msg)
-		projectedMessages = append(projectedMessages, msg)
-		content := msg.Content
-
-		if toolOutputFullyOmitted(content) {
-			batch.overflows = append(batch.overflows, toolOutputOverflow{toolName: toolName, toolCallID: call.ID, content: rawContent})
-		}
-		if err := s.emitIgnoringCanceled(ctx, Event{Type: EventToolFinished, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, Status: "done", ToolCallID: call.ID, ToolName: toolName, WorkingDir: eventWorkingDir, Args: args, Content: content}); err != nil {
-			return toolBatchResult{}, err
-		}
-		if ctx.Err() != nil {
-			skipped, skipErr := s.skipToolCalls(ctx, runID, opts, calls[i+1:], "Tool execution skipped because the run was canceled.")
-			if skipErr != nil {
-				return toolBatchResult{}, skipErr
-			}
-			batch.messages = append(batch.messages, skipped...)
-			batch.stop = toolExecutionCanceled
-			return batch, nil
-		}
-	}
-	return batch, nil
-}
-
-func (s *Session) disabledToolCalls(ctx context.Context, runID string, opts RunOptions, messages []api.Message, calls []api.ToolCall) (toolBatchResult, error) {
-	batch := toolBatchResult{
-		messages: make([]api.Message, 0, len(calls)),
-	}
-	projectedMessages := append([]api.Message(nil), messages...)
-	for _, call := range calls {
-		toolName := call.Function.Name
-		args := call.Function.Arguments.ToMap()
-		msg := s.toolMessageForContext(toolName, call.ID, toolExecutionDisabledMessage, opts, projectedMessages)
-		batch.messages = append(batch.messages, msg)
-		projectedMessages = append(projectedMessages, msg)
-		if emitErr := s.emitIgnoringCanceled(ctx, Event{Type: EventToolFinished, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, Status: "disabled", ToolCallID: call.ID, ToolName: toolName, Args: args, Content: msg.Content, Error: msg.Content}); emitErr != nil {
-			return toolBatchResult{}, emitErr
-		}
-	}
-	return batch, nil
-}
-
-func (s *Session) skipToolCalls(ctx context.Context, runID string, opts RunOptions, calls []api.ToolCall, content string) ([]api.Message, error) {
-	toolMessages := make([]api.Message, 0, len(calls))
-	for _, call := range calls {
-		toolName := call.Function.Name
-		args := call.Function.Arguments.ToMap()
-		msg := toolMessage(toolName, call.ID, content)
-		toolMessages = append(toolMessages, msg)
-		if emitErr := s.emitIgnoringCanceled(ctx, Event{Type: EventToolFinished, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, Status: "skipped", ToolCallID: call.ID, ToolName: toolName, Args: args, Content: msg.Content, Error: msg.Content}); emitErr != nil {
-			return nil, emitErr
-		}
-	}
-	return toolMessages, nil
 }
 
 func (s *Session) currentWorkingDir() string {
@@ -659,363 +779,21 @@ func isContextCanceledError(ctx context.Context, err error) bool {
 	return ctx != nil && errors.Is(ctx.Err(), context.Canceled) && strings.Contains(err.Error(), "context canceled")
 }
 
-func (s *Session) maybeCompact(ctx context.Context, runID string, opts RunOptions, messages []api.Message, latest api.ChatResponse, skipNotified bool) ([]api.Message, bool, error) {
-	if s.Compactor == nil {
-		return messages, skipNotified, nil
+func resolvedMaxToolRounds(model string, value int) int {
+	if value != 0 {
+		return value
 	}
-	req := s.compactionRequest(runID, opts, messages, latest)
-	trigger := s.autoCompactionTrigger(req)
-	if trigger != "" {
-		s.emitCompactionStarted(runID, opts, trigger)
+	if modelref.HasExplicitCloudSource(model) {
+		return -1
 	}
-	result, err := s.Compactor.MaybeCompact(ctx, req)
-	if err != nil {
-		if result.Due && !skipNotified {
-			if trigger == "" {
-				trigger = "error"
-			}
-			s.emitCompactionSkipped(runID, opts, trigger, result.Reason)
-			skipNotified = true
-		}
-		return messages, skipNotified, nil
-	}
-	if !result.Compacted {
-		if result.Due && !skipNotified {
-			if trigger == "" {
-				trigger = "due"
-			}
-			s.emitCompactionSkipped(runID, opts, trigger, result.Reason)
-			skipNotified = true
-		}
-		return messages, skipNotified, nil
-	}
-	s.emitCompacted(runID, opts, result.Messages, trigger, result.Summary)
-	if err := s.checkPostCompactionPromptBudget(opts, result.Messages); err != nil {
-		return result.Messages, skipNotified, err
-	}
-	return result.Messages, skipNotified, nil
-}
-
-func (s *Session) compactForToolOutputOverflow(ctx context.Context, runID string, opts RunOptions, messages []api.Message, latest api.ChatResponse, assistant api.Message, toolMessages []api.Message, overflows []toolOutputOverflow, skipNotified bool) ([]api.Message, bool, error) {
-	if s.Compactor == nil {
-		return messages, skipNotified, nil
-	}
-
-	keepUserTurns := 0
-	req := s.compactionRequest(runID, opts, messages, latest)
-	req.Force = true
-	req.KeepUserTurns = &keepUserTurns
-	s.emitCompactionStarted(runID, opts, "tool_output")
-
-	result, err := s.Compactor.MaybeCompact(ctx, req)
-	if err != nil {
-		if result.Due && !skipNotified {
-			s.emitCompactionSkipped(runID, opts, "tool_output", result.Reason)
-			skipNotified = true
-		}
-		return messages, skipNotified, nil
-	}
-	if !result.Compacted {
-		if result.Due && !skipNotified {
-			s.emitCompactionSkipped(runID, opts, "tool_output", result.Reason)
-			skipNotified = true
-		}
-		return messages, skipNotified, nil
-	}
-
-	overflowByID := make(map[string]toolOutputOverflow, len(overflows))
-	for _, overflow := range overflows {
-		overflowByID[overflow.toolCallID] = overflow
-	}
-
-	compacted := append([]api.Message(nil), result.Messages...)
-	if !messageEmpty(assistant) {
-		compacted = append(compacted, assistant)
-	}
-
-	for _, msg := range toolMessages {
-		content := msg.Content
-		toolName := msg.ToolName
-		if overflow, ok := overflowByID[msg.ToolCallID]; ok {
-			content = overflow.content
-			if overflow.toolName != "" {
-				toolName = overflow.toolName
-			}
-		}
-		refit := s.toolMessageForPostCompactionContext(toolName, msg.ToolCallID, content, opts, compacted)
-		compacted = append(compacted, refit)
-	}
-
-	s.emitCompacted(runID, opts, compacted, "tool_output", result.Summary)
-	if err := s.checkPostCompactionPromptBudget(opts, compacted); err != nil {
-		return compacted, skipNotified, err
-	}
-	return compacted, skipNotified, nil
-}
-
-func (s *Session) compactionRequest(runID string, opts RunOptions, messages []api.Message, latest api.ChatResponse) CompactionRequest {
-	return CompactionRequest{
-		ChatID:       opts.ChatID,
-		Model:        opts.Model,
-		SystemPrompt: opts.SystemPrompt,
-		Messages:     messages,
-		Tools:        s.availableTools(),
-		Format:       opts.Format,
-		Latest:       latest,
-		Options:      opts.Options,
-		KeepAlive:    opts.KeepAlive,
-		Think:        opts.Think,
-		ContinueTask: true,
-		Progress: func(progress CompactionProgress) {
-			_ = s.emit(Event{Type: EventCompactionProgress, RunID: runID, ChatID: opts.ChatID, Model: opts.Model, Tokens: progress.Tokens})
-		},
-	}
-}
-
-func (s *Session) emitCompactionStarted(runID string, opts RunOptions, status string) {
-	_ = s.emit(Event{
-		Type:   EventCompactionStarted,
-		RunID:  runID,
-		ChatID: opts.ChatID,
-		Model:  opts.Model,
-		Status: status,
-	})
-}
-
-func (s *Session) emitCompactionSkipped(runID string, opts RunOptions, status, reason string) {
-	_ = s.emit(Event{
-		Type:    EventCompactionSkipped,
-		RunID:   runID,
-		ChatID:  opts.ChatID,
-		Model:   opts.Model,
-		Status:  status,
-		Content: CompactionSkippedMessage(reason),
-	})
-}
-
-func (s *Session) emitCompacted(runID string, opts RunOptions, messages []api.Message, status, summary string) {
-	_ = s.emit(Event{
-		Type:     EventCompacted,
-		RunID:    runID,
-		ChatID:   opts.ChatID,
-		Model:    opts.Model,
-		Status:   status,
-		Content:  summary,
-		Messages: messages,
-	})
-}
-
-func (s *Session) autoCompactionTrigger(req CompactionRequest) string {
-	if compactor, ok := s.Compactor.(*SimpleCompactor); ok && compactor != nil {
-		if req.Force {
-			return "force"
-		}
-		contextWindow := compactor.contextWindowTokens(req.Options)
-		threshold := int(float64(contextWindow) * compactor.threshold())
-		if threshold <= 0 {
-			return ""
-		}
-		if req.Latest.PromptEvalCount > 0 && req.Latest.PromptEvalCount >= threshold {
-			return "prompt_eval"
-		}
-		if estimateCompactionRequestTokens(req) >= threshold {
-			return "estimate"
-		}
-	}
-	return ""
-}
-
-func CompactionSkippedMessage(reason string) string {
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		reason = "compaction could not run"
-	}
-	return reason
-}
-
-func resolvedMaxToolRounds(value int) int {
-	if value == 0 {
-		return defaultMaxToolRounds
-	}
-	return value
-}
-
-func (s *Session) toolMessageForContext(toolName, toolCallID, content string, opts RunOptions, messages []api.Message) api.Message {
-	maxRunes := maxToolResultRunes
-	if limit := smallContextToolResultLimitRunes(s.contextWindowTokens(opts)); limit > 0 {
-		maxRunes = min(maxRunes, limit)
-	}
-
-	msg := toolMessageWithLimit(toolName, toolCallID, content, maxRunes)
-	threshold := s.compactionThresholdTokens(opts)
-	if threshold <= 0 {
-		return msg
-	}
-
-	projected := append(append([]api.Message(nil), messages...), msg)
-	projectedTokens := s.estimateRunPromptTokens(opts, projected)
-	if projectedTokens < threshold {
-		return msg
-	}
-
-	baseTokens := s.estimateRunPromptTokens(opts, messages)
-	overheadTokens := estimateMessagesTokens([]api.Message{{
-		Role:       "tool",
-		ToolName:   toolName,
-		ToolCallID: toolCallID,
-	}})
-	// Keep oversized tool output below the compaction threshold before it is
-	// appended to history. This is especially important for <=8k contexts: the
-	// next step must still have enough room to compact and continue the same
-	// user request instead of asking the user to prompt again.
-	availableRunes := (threshold - baseTokens - overheadTokens - toolTruncationMarkerReserveTokens) * 4
-	maxRunes = min(maxRunes, max(0, availableRunes))
-	msg.Content = truncateToolResultContentTo(content, maxRunes)
-	return msg
-}
-
-func (s *Session) toolMessageForPostCompactionContext(toolName, toolCallID, content string, opts RunOptions, messages []api.Message) api.Message {
-	maxRunes := maxToolResultRunes
-	if limit := smallContextToolResultLimitRunes(s.contextWindowTokens(opts)); limit > 0 {
-		maxRunes = min(maxRunes, limit)
-	}
-
-	contextWindow := s.contextWindowTokens(opts)
-	if contextWindow <= 0 {
-		return toolMessageWithLimit(toolName, toolCallID, content, maxRunes)
-	}
-
-	baseTokens := s.estimateRunPromptTokens(opts, messages)
-	overheadTokens := estimateMessagesTokens([]api.Message{{
-		Role:       "tool",
-		ToolName:   toolName,
-		ToolCallID: toolCallID,
-	}})
-	availableRunes := (contextWindow - baseTokens - overheadTokens - toolTruncationMarkerReserveTokens) * 4
-	maxRunes = min(maxRunes, max(0, availableRunes))
-	return toolMessageWithLimit(toolName, toolCallID, content, maxRunes)
-}
-
-func toolMessageWithLimit(toolName, toolCallID, content string, maxRunes int) api.Message {
-	return api.Message{
-		Role:       "tool",
-		Content:    truncateToolResultContentTo(content, maxRunes),
-		ToolName:   toolName,
-		ToolCallID: toolCallID,
-	}
-}
-
-func smallContextToolResultLimitRunes(contextWindow int) int {
-	switch {
-	case contextWindow > 0 && contextWindow <= tinyContextToolResultTokenWindow:
-		return tinyContextToolResultRunes
-	case contextWindow > 0 && contextWindow <= smallContextToolResultTokenWindow:
-		return smallContextToolResultRunes
-	default:
-		return 0
-	}
+	return defaultMaxToolRounds
 }
 
 func (s *Session) availableTools() api.Tools {
-	if s == nil || s.Tools == nil {
+	if s == nil || s.DisableTools || s.Tools == nil {
 		return nil
 	}
 	return s.Tools.Tools()
-}
-
-func (s *Session) compactionThresholdTokens(opts RunOptions) int {
-	contextWindow := s.contextWindowTokens(opts)
-	if contextWindow <= 0 {
-		return 0
-	}
-
-	configuredThreshold := 0.0
-	if compactor, ok := s.Compactor.(*SimpleCompactor); ok && compactor != nil {
-		configuredThreshold = compactor.Options.Threshold
-	}
-
-	threshold := int(float64(contextWindow) * ResolveCompactionThreshold(configuredThreshold))
-	if threshold <= 0 {
-		return 0
-	}
-	return threshold
-}
-
-func (s *Session) contextWindowTokens(opts RunOptions) int {
-	if s.Compactor == nil {
-		return 0
-	}
-
-	configuredWindow := 0
-	if compactor, ok := s.Compactor.(*SimpleCompactor); ok && compactor != nil {
-		configuredWindow = compactor.Options.ContextWindowTokens
-	}
-
-	return ResolveContextWindowTokens(opts.Options, configuredWindow)
-}
-
-func toolMessage(toolName, toolCallID, content string) api.Message {
-	return toolMessageWithLimit(toolName, toolCallID, content, maxToolResultRunes)
-}
-
-func sanitizeMessageForRun(msg api.Message) api.Message {
-	if msg.Role == "tool" {
-		msg.Content = truncateToolResultContent(msg.Content)
-	}
-	return msg
-}
-
-func sanitizeMessagesForRequest(messages []api.Message) []api.Message {
-	if len(messages) == 0 {
-		return nil
-	}
-	sanitized := make([]api.Message, len(messages))
-	for i, msg := range messages {
-		sanitized[i] = sanitizeMessageForRequest(msg)
-	}
-	return sanitized
-}
-
-func sanitizeMessageForRequest(msg api.Message) api.Message {
-	return sanitizeMessageForRun(msg)
-}
-
-func truncateToolResultContent(content string) string {
-	return truncateToolResultContentTo(content, maxToolResultRunes)
-}
-
-func truncateToolResultContentTo(content string, maxRunes int) string {
-	if maxRunes <= 0 {
-		return fmt.Sprintf("%s omitted ~%d tokens. Use a narrower command, line range, or search query if more detail is needed.]", toolOutputFullOmissionPrefix, approximateTokensFromRunes(len([]rune(content))))
-	}
-	if len(content) <= maxRunes {
-		return content
-	}
-	runes := []rune(content)
-	if len(runes) <= maxRunes {
-		return content
-	}
-	head := maxRunes * 3 / 4
-	tail := maxRunes - head
-	omitted := len(runes) - head - tail
-	marker := fmt.Sprintf(
-		"\n\n[tool output truncated: showing first ~%d tokens and last ~%d tokens; omitted ~%d tokens. Use a narrower command, line range, or search query if more detail is needed.]\n\n",
-		approximateTokensFromRunes(head),
-		approximateTokensFromRunes(tail),
-		approximateTokensFromRunes(omitted),
-	)
-	return string(runes[:head]) + marker + string(runes[len(runes)-tail:])
-}
-
-func toolOutputFullyOmitted(content string) bool {
-	return strings.HasPrefix(content, toolOutputFullOmissionPrefix)
-}
-
-func approximateTokensFromRunes(n int) int {
-	if n <= 0 {
-		return 0
-	}
-	return max(1, (n+3)/4)
 }
 
 func messageEmpty(msg api.Message) bool {

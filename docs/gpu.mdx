@@ -4,7 +4,8 @@ title: Hardware support
 
 ## Nvidia
 Ollama supports Nvidia GPUs with compute capability 5.0+ and driver version 550 and newer.
-Nvidia GPUs with compute capability 5.0 through 6.2 require driver version 570 or newer.
+GPUs with compute capability 5.0 or 5.2 need driver version 570 or newer. On Windows, so do
+GPUs with compute capability 6.0 or 6.1.
 
 Check your compute compatibility to see if your card is supported:
 [https://developer.nvidia.com/cuda-gpus](https://developer.nvidia.com/cuda-gpus)
@@ -35,7 +36,7 @@ Check your compute compatibility to see if your card is supported:
 | 5.0                | GeForce GTX         | `GTX 750 Ti` `GTX 750` `NVS 810`                                                                                               |
 |                    | Quadro              | `K2200` `K1200` `K620` `M1200` `M520` `M5000M` `M4000M` `M3000M` `M2000M` `M1000M` `K620M` `M600M` `M500M`                     |
 
-For building locally to support older GPUs, see [developer](./development#linux-cuda-nvidia)
+For building locally to support older GPUs, see [development](./development.md).
 
 ### GPU Selection
 

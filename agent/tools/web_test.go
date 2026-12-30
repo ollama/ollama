@@ -5,34 +5,51 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	coreagent "github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/envconfig"
+	internalcloud "github.com/ollama/ollama/internal/cloud"
 )
 
 func TestWebToolsRequireApproval(t *testing.T) {
-	if !coreagent.ToolRequiresApproval((&WebSearch{}), map[string]any{"query": "ollama"}) {
-		t.Fatal("web search should require approval")
-	}
-	if !coreagent.ToolRequiresApproval((&WebFetch{}), map[string]any{"url": "https://ollama.com"}) {
-		t.Fatal("web fetch should require approval")
+	for _, tc := range webToolCases {
+		if !tc.tool.RequiresApproval(tc.args, "") || tc.tool.ApprovalScopeIn(tc.args, "") != tc.tool.Name() {
+			t.Errorf("%s should prompt with a grant scoped to that web tool", tc.tool.Name())
+		}
 	}
 }
 
 var webToolCases = []struct {
-	name string
-	tool coreagent.Tool
-	args map[string]any
-	path string
+	name      string
+	tool      coreagent.Tool
+	args      map[string]any
+	path      string
+	operation string
 }{
-	{"search", &WebSearch{}, map[string]any{"query": "ollama"}, "/api/experimental/web_search"},
-	{"fetch", &WebFetch{}, map[string]any{"url": "https://ollama.com"}, "/api/experimental/web_fetch"},
+	{"search", &WebSearch{}, map[string]any{"query": "ollama"}, "/api/experimental/web_search", "web search is unavailable"},
+	{"fetch", &WebFetch{}, map[string]any{"url": "https://ollama.com"}, "/api/experimental/web_fetch", "web fetch is unavailable"},
 }
 
-// runWebTool executes tool against a stub server that responds to every
-// request with status and body, returning the resulting error.
+// Windows runners may inherit cloud settings from both the environment and USERPROFILE.
+func enableWebToolsForTest(t *testing.T) {
+	t.Helper()
+
+	// Register before t.Setenv so the cache is refreshed after t.Setenv has
+	// restored the runner's environment during cleanup.
+	t.Cleanup(envconfig.ReloadServerConfig)
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("OLLAMA_NO_CLOUD", "")
+	envconfig.ReloadServerConfig()
+}
+
 func runWebTool(t *testing.T, tool coreagent.Tool, args map[string]any, path string, status int, body string) error {
 	t.Helper()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +67,8 @@ func runWebTool(t *testing.T, tool coreagent.Tool, args map[string]any, path str
 }
 
 func TestWebToolsReportAuthenticationError(t *testing.T) {
+	enableWebToolsForTest(t)
+
 	for _, tt := range webToolCases {
 		t.Run(tt.name, func(t *testing.T) {
 			err := runWebTool(t, tt.tool, tt.args, tt.path, http.StatusUnauthorized,
@@ -62,6 +81,8 @@ func TestWebToolsReportAuthenticationError(t *testing.T) {
 }
 
 func TestWebToolsPreserveNonAuthenticationErrors(t *testing.T) {
+	enableWebToolsForTest(t)
+
 	for _, tt := range webToolCases {
 		t.Run(tt.name, func(t *testing.T) {
 			err := runWebTool(t, tt.tool, tt.args, tt.path, http.StatusTooManyRequests,
@@ -76,7 +97,34 @@ func TestWebToolsPreserveNonAuthenticationErrors(t *testing.T) {
 	}
 }
 
+func TestWebToolsIgnoreInheritedCloudPolicy(t *testing.T) {
+	// Restore the cached config after t.Setenv restores the environment.
+	t.Cleanup(envconfig.ReloadServerConfig)
+
+	home := t.TempDir()
+	configPath := filepath.Join(home, ".ollama", "server.json")
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, []byte(`{"disable_ollama_cloud":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("OLLAMA_NO_CLOUD", "1")
+	envconfig.ReloadServerConfig()
+
+	enableWebToolsForTest(t)
+	err := runWebTool(t, &WebSearch{}, map[string]any{"query": "ollama"}, "/api/experimental/web_search", http.StatusUnauthorized,
+		`{"error":"unauthorized","signin_url":"https://ollama.com/signin"}`)
+	if !errors.Is(err, ErrWebAuthRequired) {
+		t.Fatalf("error = %v, want %v", err, ErrWebAuthRequired)
+	}
+}
+
 func TestWebFetchRejectsUnsupportedScheme(t *testing.T) {
+	enableWebToolsForTest(t)
+
 	tests := []struct {
 		name    string
 		url     string
@@ -94,10 +142,6 @@ func TestWebFetchRejectsUnsupportedScheme(t *testing.T) {
 			if tt.wantErr && err == nil {
 				t.Fatal("expected unsupported scheme to be rejected")
 			}
-			// For allowed schemes we expect an error only from the missing
-			// server/auth path, not from scheme validation. The http/https
-			// cases reach the client and may fail on connection/auth; we only
-			// assert that the error is NOT a scheme error.
 			if !tt.wantErr && err != nil && strings.Contains(err.Error(), "unsupported URL scheme") {
 				t.Fatalf("http/https rejected as unsupported: %v", err)
 			}
@@ -106,6 +150,8 @@ func TestWebFetchRejectsUnsupportedScheme(t *testing.T) {
 }
 
 func TestWebFetchBoundsContentBeforeReturning(t *testing.T) {
+	enableWebToolsForTest(t)
+
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/experimental/web_fetch" {
 			t.Fatalf("path = %q, want /api/experimental/web_fetch", r.URL.Path)
@@ -140,5 +186,19 @@ func TestWebFetchBoundsContentBeforeReturning(t *testing.T) {
 	}
 	if count := strings.Count(result.Content, "x"); count != maxWebFetchContentRunes {
 		t.Fatalf("captured content count = %d, want %d", count, maxWebFetchContentRunes)
+	}
+}
+
+func TestWebToolsRejectWhenCloudDisabled(t *testing.T) {
+	t.Setenv("OLLAMA_NO_CLOUD", "1")
+
+	for _, tt := range webToolCases {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tt.tool.Execute(t.Context(), coreagent.ToolContext{}, tt.args)
+			want := internalcloud.DisabledError(tt.operation)
+			if err == nil || err.Error() != want {
+				t.Fatalf("error = %v, want %q", err, want)
+			}
+		})
 	}
 }

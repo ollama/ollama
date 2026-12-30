@@ -46,12 +46,6 @@ var BundlePath = func() string {
 		return ""
 	}
 
-	// We also install this binary in Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel
-	if filepath.Base(exe) == "Squirrel" &&
-		filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(exe)))))) == "Contents" {
-		return filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(exe))))))
-	}
-
 	// Make sure we're in a proper macOS app bundle structure (Contents/MacOS)
 	if filepath.Base(filepath.Dir(exe)) != "MacOS" ||
 		filepath.Base(filepath.Dir(filepath.Dir(exe))) != "Contents" {
@@ -149,7 +143,7 @@ func DoUpgrade(interactive bool) error {
 		}
 	}
 
-	// Get ready to try to unwind a partial upgade failure during unzip
+	// Get ready to try to unwind a partial upgrade failure during unzip
 	// If something goes wrong, we attempt to put the old version back.
 	anyFailures := false
 	defer func() {
@@ -434,7 +428,7 @@ func IsUpdatePending() bool {
 func chownWithAuthorization(user string) bool {
 	u := C.CString(user)
 	defer C.free(unsafe.Pointer(u))
-	return (bool)(C.chownWithAuthorization(u))
+	return bool(C.chownWithAuthorization(u))
 }
 
 func verifyExtractedBundle(path string) error {
