@@ -82,6 +82,8 @@ type Host struct {
 	Notify func(Notice)
 	// Reveal shows a file or folder where the computer keeps it.
 	Reveal func(path string) error
+	// OpenLicenses opens the notices shipped with this copy of the app.
+	OpenLicenses func() error
 	// Awake keeps the computer from going to sleep by itself, or lets it.
 	Awake func(on bool)
 }
@@ -346,6 +348,11 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		return map[string]string{"path": path}, err
 	case "onboarding.finish":
 		return nil, s.finishOnboarding()
+	case "app.licenses":
+		if s.Host.OpenLicenses == nil {
+			return nil, errors.New("license file unavailable")
+		}
+		return nil, s.Host.OpenLicenses()
 	case "app.update":
 		if s.Host.Update == nil {
 			return nil, errors.New("there's no update to install")

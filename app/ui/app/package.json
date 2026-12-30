@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "tsc --noEmit && prettier --check src test index.html && node --test --test-force-exit test/store.test.js test/markdown.test.js",
+    "test": "tsc --noEmit && prettier --check src test licenses/index.js index.html && node --test --test-force-exit test/store.test.js test/markdown.test.js test/licenses.test.js",
     "format": "prettier --write src test index.html"
   },
   "dependencies": {

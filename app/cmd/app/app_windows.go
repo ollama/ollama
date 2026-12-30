@@ -273,6 +273,14 @@ func (link loginShortcut) SetEnabled(enabled bool) error {
 func LaunchNewApp() {
 }
 
+func openLicenses() error {
+	path, err := windows.UTF16PtrFromString(filepath.Join(appPath, "lib", "ollama", licensesFile))
+	if err != nil {
+		return err
+	}
+	return windows.ShellExecute(0, nil, path, nil, nil, windows.SW_SHOWNORMAL)
+}
+
 // revealCommand shows a folder, or a file in its folder. File Explorer reads
 // its command line its own way: only the path can be in quotes.
 func revealCommand(path string, folder bool) *exec.Cmd {

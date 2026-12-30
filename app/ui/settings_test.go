@@ -15,6 +15,28 @@ import (
 	"github.com/ollama/ollama/app/store"
 )
 
+func TestOpenLicenses(t *testing.T) {
+	s := &Server{}
+	if _, err := s.Handle(t.Context(), "app.licenses", nil); err == nil {
+		t.Fatal("expected an error when the host cannot open licenses")
+	}
+
+	var calls int
+	var openErr error
+	s.Host.OpenLicenses = func() error {
+		calls++
+		return openErr
+	}
+	handle[any](t, s, "app.licenses", nil)
+	openErr = os.ErrNotExist
+	if _, err := s.Handle(t.Context(), "app.licenses", nil); !errors.Is(err, openErr) {
+		t.Fatalf("open error = %v, want %v", err, openErr)
+	}
+	if calls != 2 {
+		t.Fatalf("opened licenses %d times, want 2", calls)
+	}
+}
+
 type testLoginItem struct {
 	status LoginStatus
 	err    error

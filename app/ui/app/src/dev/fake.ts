@@ -706,6 +706,7 @@ export function fake(emit: (e: Event) => void) {
       return { enabled };
     },
     "folder.pick": () => ({ path: "/Users/alex/Documents" }),
+    "app.licenses": () => null,
     "onboarding.finish": () => (state.onboarding = false),
     "model.list": () => ({ models }),
     "model.here": () =>
