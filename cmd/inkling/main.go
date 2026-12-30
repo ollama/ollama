@@ -176,7 +176,7 @@ func main() {
 	if *listen == "" && (flag.NArg() == 0 || *n < 1) {
 		log.Fatal("provide a prompt and positive -n, or use -listen")
 	}
-	if *ctx < 0 || *ctx > 1048576 || *parallel < 1 || *parallel > batch {
+	if *ctx < 0 || *ctx > 1048576 || *parallel < 1 || *parallel > maxSlots {
 		log.Fatal("invalid context or parallelism")
 	}
 	r := newRunner(*name)
@@ -184,7 +184,7 @@ func main() {
 	if err := r.load(*name, *ctx, *parallel); err != nil {
 		log.Fatal(err)
 	}
-	go schedule(r.queue, *parallel, r.step, r.tok.IsEOS)
+	go r.run(*parallel)
 	if *listen != "" {
 		http.HandleFunc("POST /api/chat", r.serve)
 		log.Printf("serving %s on %s with %d slots of %d tokens", *name, *listen, *parallel, r.capacity)

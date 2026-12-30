@@ -1,8 +1,10 @@
 #include "weights.h"
+#include "schedule.h"
 
 // The only execution plan is the forward pass below. No model-provided code.
 struct Runner {
     Device gpu;
+    Scheduler scheduler;
     Weights weights{gpu, false, {}};
     string error;
     Step s{};
@@ -15,8 +17,9 @@ struct Runner {
         down, combine, head, argmax;
 
     void init(const char *src, bool gguf, uint ctx, uint parallel) {
-        if (ctx > 1048576 || !parallel || parallel > Batch) throw runtime_error("invalid capacity");
+        if (ctx > 1048576 || !parallel || parallel > InkSlots) throw runtime_error("invalid capacity");
         slots = parallel;
+        scheduler.slots.resize(slots);
         gpu.init(src);
         start = gpu.compile("start");
         carry = gpu.compile("carry");
@@ -163,6 +166,23 @@ const char *load(Runner *r, const char *src, int gguf, int ctx, int slots) {
     return checked(r, [&] { r->init(src, gguf, ctx, slots); });
 }
 int capacity(Runner *r) { return r->context; }
-const char *forward(Runner *r, const Token *in, int n, int outputs, int32_t *out) {
-    return checked(r, [&] { r->step(in, n, outputs, out); });
+const char *submit(Runner *r, const int32_t *ids, int n, int limit, int *slot, int *reused) {
+    return checked(r, [&] {
+        if (n < 1 || limit < 1 || int64_t(n)+limit > r->context) throw runtime_error("invalid request length");
+        *slot = r->scheduler.submit(ids, n, limit, *reused);
+        if (*slot < 0) throw runtime_error("no free slot");
+    });
+}
+const char *advance(Runner *r, uint64_t cancelled, Completion *out, int *count) {
+    return checked(r, [&] {
+        try {
+            *count = r->scheduler.advance(cancelled, out, [&](Token *in, int n, int h, int32_t *ids) {
+                r->step(in, n, h, ids);
+            });
+        } catch (...) {
+            // A partial GPU step invalidates every attached cache.
+            for (auto &slot : r->scheduler.slots) slot = Slot{};
+            throw;
+        }
+    });
 }

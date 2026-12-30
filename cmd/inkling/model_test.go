@@ -25,7 +25,7 @@ func TestInkling(t *testing.T) {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		schedule(r.queue, 1, r.step, r.tok.IsEOS)
+		r.run(1)
 	}()
 	defer func() { close(r.queue); <-stopped }()
 

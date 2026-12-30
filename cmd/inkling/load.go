@@ -28,8 +28,7 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
-const batch = C.InkBatch
-const rewind = C.InkRewind
+const maxSlots = C.InkSlots
 
 //go:embed runner.h
 var header string
@@ -49,7 +48,7 @@ type runner struct {
 }
 
 func newRunner(name string) *runner {
-	return &runner{ptr: C.create(), name: name, queue: make(chan *request, batch)}
+	return &runner{ptr: C.create(), name: name, queue: make(chan *request, maxSlots)}
 }
 
 func (r *runner) close() { C.destroy(r.ptr) }
@@ -206,10 +205,4 @@ func (r *runner) load(name string, context, slots int) error {
 	}
 	r.capacity = int(C.capacity(r.ptr))
 	return nil
-}
-
-func (r *runner) step(rows []token, n int) ([]int32, error) {
-	var out [batch]int32
-	err := check(C.forward(r.ptr, (*C.Token)(unsafe.Pointer(&rows[0])), C.int(len(rows)), C.int(n), (*C.int32_t)(&out[0])))
-	return out[:n], err
 }

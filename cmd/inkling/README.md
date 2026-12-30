@@ -1,8 +1,8 @@
 # Inkling 2 Mini
 
 A standalone, experimental text runner. Go reads local Ollama weights and handles
-tokenization, batching and streaming. C++ runs a fixed forward pass over local
-GPU kernels. The command leaves `ollama serve` and its runner selection unchanged.
+tokenization and streaming. C++ batches requests, manages each slot’s cache
+and runs a fixed forward pass over local GPU kernels. The command leaves `ollama serve` and its runner selection unchanged.
 
 Build from the repository root with cgo enabled. On Apple Silicon use Metal.
 
@@ -42,7 +42,7 @@ request's limit. Slots can rewind up to 256 tokens. Earlier edits cause a
 fresh prompt evaluation. Prompt lookup checks proposed tokens against the
 target model. There is no separate draft network.
 
-Start with `Runner::step` in [engine.h](engine.h). Weight names live in
+Start with `Scheduler::advance` in [schedule.h](schedule.h) and `Runner::step` in [engine.h](engine.h). Weight names live in
 [weights.h](weights.h), GPU data structures in [model.h](model.h), and
 shared CUDA and Metal kernels in [kernels.inc](kernels.inc). When adding a
 model, keep weight bindings separate from execution and allocate history by
