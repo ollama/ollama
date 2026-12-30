@@ -232,3 +232,33 @@ func TestDarwinAppProcessRunningReportsExitedProcess(t *testing.T) {
 		t.Fatal("nonexistent process reported as running")
 	}
 }
+
+func TestIsOllamaLoginItemName(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{name: "Ollama", want: true},
+		{name: "Ollama.app", want: true},
+		{name: "Ollama 2", want: true},
+		{name: "Ollama 2.app", want: true},
+		{name: "Ollama 12", want: true},
+		{name: "", want: false},
+		{name: "Ollama Models", want: false},
+		{name: "Ollama Models 2", want: false},
+		{name: "Ollama 2 Backup", want: false},
+		{name: "Ollama ", want: false},
+		{name: "Ollama2", want: false},
+		{name: "Ollama-share", want: false},
+		{name: "ollama", want: false},
+		{name: "My Ollama", want: false},
+		{name: ".app", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isOllamaLoginItemName(tt.name); got != tt.want {
+				t.Fatalf("isOllamaLoginItemName(%q) = %v, want %v", tt.name, got, tt.want)
+			}
+		})
+	}
+}

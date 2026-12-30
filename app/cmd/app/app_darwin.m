@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 extern NSString *SystemWidePath;
+extern bool isOllamaLoginItemNameC(const char *name);
 
 @interface AppDelegate ()
 @property(strong, nonatomic) NSStatusItem *statusItem;
@@ -517,7 +518,9 @@ static NSImage *ollamaApplicationIcon(void) {
 
     for (id item in (__bridge NSArray *)currentItems) {
         CFURLRef itemURL = NULL;
-        if (LSSharedFileListItemResolve((LSSharedFileListItemRef)item, 0,
+        // Don't trigger a synchronous mount for login items on unmounted volumes.
+        if (LSSharedFileListItemResolve((LSSharedFileListItemRef)item,
+                                        kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes,
                                         &itemURL, NULL) == noErr) {
             CFStringRef loginPath = CFURLCopyFileSystemPath(itemURL, kCFURLPOSIXPathStyle);
             // Compare the prefix to match against "keep existing" flow, e.g. // "/Applications/Ollama.app" vs "/Applications/Ollama 2.app"
@@ -530,12 +533,12 @@ static NSImage *ollamaApplicationIcon(void) {
                 CFRelease(itemURL);
             }
         } else if (!itemURL) {
-            // If the user has removed the App that has a current login item, we can't use
-            // LSSharedFileListItemResolve to get the file path, since it doesn't "resolve"
+            // Unresolved items may be deleted apps or apps on unmounted volumes;
+            // match only the app's own names so we don't remove unrelated items.
             CFStringRef displayName = LSSharedFileListItemCopyDisplayName((LSSharedFileListItemRef)item);
             if (displayName) {
                 NSString *name = (__bridge NSString *)displayName;
-                if ([name hasPrefix:@"Ollama"]) {
+                if (isOllamaLoginItemNameC(name.UTF8String)) {
                     LSSharedFileListItemRemove(loginItems, (LSSharedFileListItemRef)item);
                     appLogInfo([NSString stringWithFormat:@"removing dangling login item %@", displayName]);
                 }

@@ -510,6 +510,30 @@ func handleConnectURL() {
 // checkAndHandleExistingInstance is not needed on non-Windows platforms
 func checkAndHandleExistingInstance(_ string) {}
 
+// isOllamaLoginItemName matches the app's own login item names: "Ollama" or a
+// Finder "keep both" copy like "Ollama 2", with an optional ".app" suffix.
+func isOllamaLoginItemName(name string) bool {
+	name = strings.TrimSuffix(name, ".app")
+	if name == "Ollama" {
+		return true
+	}
+	digits, ok := strings.CutPrefix(name, "Ollama ")
+	if !ok || digits == "" {
+		return false
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+//export isOllamaLoginItemNameC
+func isOllamaLoginItemNameC(name *C.char) C.bool {
+	return C.bool(isOllamaLoginItemName(C.GoString(name)))
+}
+
 // installUpdate installs the downloaded update and starts the new version,
 // as Restart to update in the menu does.
 func installUpdate() {
