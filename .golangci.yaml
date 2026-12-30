@@ -5,6 +5,7 @@ linters:
     - bidichk
     - bodyclose
     - containedctx
+    - depguard
     - gocheckcompilerdirectives
     - intrange
     - makezero
@@ -20,6 +21,37 @@ linters:
     - errcheck
     - usestdlibvars
   settings:
+    depguard:
+      rules:
+        agent-core:
+          files:
+            - "**/agent/*.go"
+            - "**/agent/**/*.go"
+          deny:
+            - pkg: github.com/ollama/ollama/cmd
+              desc: Keep command and terminal dependencies in the CLI adapter
+            - pkg: github.com/charmbracelet/
+              desc: Send events through the agent interfaces instead of rendering them
+            - pkg: github.com/spf13/cobra
+              desc: Parse CLI flags in cmd
+        chat-ui:
+          files:
+            - "**/cmd/tui/chat/*.go"
+          deny:
+            - pkg: github.com/ollama/ollama/agent/tools
+              desc: Register and execute concrete tools outside the chat UI
+        test-only-packages:
+          files:
+            - $all
+            - "!$test"
+            - "!**/mlx/mlxtest/*.go"
+          deny:
+            - pkg: github.com/ollama/ollama/internal/testutil
+              desc: test helpers may only be imported by test files
+            - pkg: github.com/ollama/ollama/mlx/mlxtest
+              desc: test helpers may only be imported by test files
+            - pkg: github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest
+              desc: test helpers may only be imported by test files
     govet:
       disable:
         - unusedresult

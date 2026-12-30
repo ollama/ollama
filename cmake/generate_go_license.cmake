@@ -36,6 +36,16 @@ endif()
 set(_staging_dir "${BINARY_DIR}/go-license-files")
 file(REMOVE_RECURSE "${_staging_dir}")
 
+# go-licenses can't classify Chroma's combined MIT and OFL-1.1 notices.
+set(_chroma "github.com/alecthomas/chroma/v2")
+execute_process(
+    COMMAND "${GO_EXECUTABLE}" list -mod=readonly -find -f "{{.Dir}}" "${_chroma}"
+    WORKING_DIRECTORY "${SOURCE_DIR}"
+    OUTPUT_VARIABLE _chroma_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+file(COPY "${_chroma_dir}/COPYING" DESTINATION "${_staging_dir}/${_chroma}")
+
 foreach(_target IN LISTS TARGETS)
     list(FIND _supported_targets "${_target}" _target_index)
     if(_target_index EQUAL -1)
@@ -55,29 +65,13 @@ foreach(_target IN LISTS TARGETS)
     execute_process(
         COMMAND "${CMAKE_COMMAND}" -E env
             "GOOS=${_goos}" "GOARCH=${_goarch}" "CGO_ENABLED=1"
-            "${_tool}" save ${_packages}
+            "${_tool}" save ${_packages} --ignore "${_chroma}"
             --save_path "${_target_staging_dir}" --force
-            --ignore github.com/apache/arrow/go/arrow
         WORKING_DIRECTORY "${SOURCE_DIR}"
         COMMAND_ERROR_IS_FATAL ANY)
 
     file(COPY "${_target_staging_dir}/" DESTINATION "${_staging_dir}")
 endforeach()
-
-# Arrow's aggregate license includes a license that go-licenses cannot classify.
-execute_process(
-    COMMAND "${GO_EXECUTABLE}" list -m -f "{{.Dir}}" github.com/apache/arrow/go/arrow
-    WORKING_DIRECTORY "${SOURCE_DIR}"
-    OUTPUT_VARIABLE _arrow_dir
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    COMMAND_ERROR_IS_FATAL ANY)
-if(NOT EXISTS "${_arrow_dir}/LICENSE.txt")
-    message(FATAL_ERROR "failed to locate the Apache Arrow license")
-endif()
-
-set(_arrow_output_dir "${_staging_dir}/github.com/apache/arrow/go/arrow")
-file(MAKE_DIRECTORY "${_arrow_output_dir}")
-file(COPY "${_arrow_dir}/LICENSE.txt" DESTINATION "${_arrow_output_dir}")
 
 file(GLOB_RECURSE _license_files
     LIST_DIRECTORIES FALSE

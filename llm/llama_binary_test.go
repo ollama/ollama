@@ -146,7 +146,7 @@ func TestLlamaCppBinaryCandidates(t *testing.T) {
 	}
 }
 
-func TestFindLlamaCppBinaryPrefersPlatformBuildOutput(t *testing.T) {
+func TestLlamaCppBinarySearchPrefersPlatformBuildOutput(t *testing.T) {
 	root := t.TempDir()
 	cpuDir := filepath.Join(root, "build", "llama-server-cpu", "bin")
 	cudaDir := filepath.Join(root, "build", "llama-server-cuda", "bin")
@@ -156,7 +156,7 @@ func TestFindLlamaCppBinaryPrefersPlatformBuildOutput(t *testing.T) {
 		}
 	}
 
-	name := llamaCppBinaryName("llama-quantize", runtime.GOOS)
+	name := llamaCppBinaryName("llama-server", runtime.GOOS)
 	cpuBin := filepath.Join(cpuDir, name)
 	cudaBin := filepath.Join(cudaDir, name)
 	for _, path := range []string{cpuBin, cudaBin} {
@@ -165,7 +165,7 @@ func TestFindLlamaCppBinaryPrefersPlatformBuildOutput(t *testing.T) {
 		}
 	}
 
-	got, _, err := findLlamaCppBinary("llama-quantize", llamaCppBinarySearch{workingDir: root})
+	got, _, err := findLlamaCppBinary("llama-server", llamaCppBinarySearch{workingDir: root})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -37,25 +38,25 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/term"
 
+	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/config"
 	"github.com/ollama/ollama/cmd/launch"
 	"github.com/ollama/ollama/cmd/tui"
+	"github.com/ollama/ollama/create"
 	"github.com/ollama/ollama/discover"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/logutil"
+	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/mlxrunner"
 	"github.com/ollama/ollama/parser"
 	"github.com/ollama/ollama/progress"
 	"github.com/ollama/ollama/readline"
-	"github.com/ollama/ollama/runner"
 	"github.com/ollama/ollama/server"
 	"github.com/ollama/ollama/types/model"
-	"github.com/ollama/ollama/types/syncmap"
 	"github.com/ollama/ollama/version"
-	xcreate "github.com/ollama/ollama/x/create"
-	xcreateclient "github.com/ollama/ollama/x/create/client"
 )
 
 func init() {
@@ -82,14 +83,6 @@ func init() {
 			return "", launch.ErrCancelled
 		}
 		return userName, err
-	}
-
-	launch.DefaultUpgrade = func(modelName, requiredPlan string) (string, error) {
-		plan, err := tui.RunUpgrade(modelName, requiredPlan)
-		if errors.Is(err, tui.ErrCancelled) {
-			return "", launch.ErrCancelled
-		}
-		return plan, err
 	}
 
 	launch.DefaultConfirmPrompt = tui.RunConfirmWithOptions
@@ -138,11 +131,11 @@ func convertSelectionItemUpdates(updates <-chan []launch.SelectionItem) <-chan [
 const ConnectInstructions = "If your browser did not open, navigate to:\n    %s\n\n"
 
 // ensureThinkingSupport emits a warning if the model does not advertise thinking support
-func ensureThinkingSupport(ctx context.Context, client *api.Client, name string) {
+func ensureThinkingSupport(ctx context.Context, client *api.Client, name, runner string) {
 	if name == "" {
 		return
 	}
-	resp, err := client.Show(ctx, &api.ShowRequest{Model: name})
+	resp, err := client.Show(ctx, &api.ShowRequest{Model: name, Runner: runner})
 	if err != nil {
 		return
 	}
@@ -151,8 +144,6 @@ func ensureThinkingSupport(ctx context.Context, client *api.Client, name string)
 	}
 	fmt.Fprintf(os.Stderr, "warning: model %q does not support thinking output\n", name)
 }
-
-var errModelfileNotFound = errors.New("specified Modelfile wasn't found")
 
 func getModelfileName(cmd *cobra.Command) (string, error) {
 	filename, _ := cmd.Flags().GetString("file")
@@ -185,37 +176,134 @@ func isLocalhost() bool {
 	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
 }
 
-func resolveExperimentalLocalModelDir(ref, filename string) string {
+func resolveCreateLocalModelDir(ref, filename string) string {
 	if ref == "" || filepath.IsAbs(ref) || filename == "" {
 		return ref
 	}
 
 	candidate := filepath.Join(filepath.Dir(filename), ref)
-	if xcreate.IsSafetensorsModelDir(candidate) {
+	if create.IsSafetensorsModelDir(candidate) {
 		return candidate
 	}
 
 	return ref
 }
 
-func resolveExperimentalDraftDir(ref, filename string) (string, error) {
+func resolveCreateDraftDir(ref, filename string) (string, error) {
 	if ref == "" {
 		return "", nil
 	}
 	if filepath.IsAbs(ref) {
-		if xcreate.IsSafetensorsModelDir(ref) {
+		if create.IsSafetensorsModelDir(ref) {
 			return ref, nil
 		}
 		return "", fmt.Errorf("draft %s is not a supported safetensors model directory", ref)
 	}
 	if filename != "" {
 		candidate := filepath.Join(filepath.Dir(filename), ref)
-		if xcreate.IsSafetensorsModelDir(candidate) {
+		if create.IsSafetensorsModelDir(candidate) {
 			return candidate, nil
 		}
 	}
 
-	return "", fmt.Errorf("DRAFT model references are not supported with --experimental yet: %s", ref)
+	return "", fmt.Errorf("DRAFT model references must be local safetensors directories for safetensors create: %s", ref)
+}
+
+func readCreateModelfile(cmd *cobra.Command) (*parser.Modelfile, string, error) {
+	var reader io.Reader
+	filename, err := getModelfileName(cmd)
+	if errors.Is(err, os.ErrNotExist) || filename == "" {
+		reader = strings.NewReader("FROM .\n")
+	} else if err != nil {
+		return nil, "", err
+	} else {
+		f, err := os.Open(filename)
+		if err != nil {
+			return nil, "", err
+		}
+		defer f.Close()
+		reader = f
+	}
+
+	modelfile, err := parser.ParseFile(reader)
+	if err != nil {
+		return nil, "", err
+	}
+	return modelfile, filename, nil
+}
+
+func safetensorsCreateOptions(modelfile *parser.Modelfile, filename, modelName string) (createOptions, bool, error) {
+	modelDir, mfConfig, err := configFromModelfile(modelfile)
+	if err != nil {
+		return createOptions{}, false, err
+	}
+
+	modelDir = resolveCreateLocalModelDir(modelDir, filename)
+	isSafetensors := create.IsSafetensorsModelDir(modelDir)
+	isBaseModelWithDraft := mfConfig.Draft != "" && !isSafetensors && create.IsSafetensorsLLMModel(modelDir)
+	if !isSafetensors && !isBaseModelWithDraft {
+		return createOptions{}, false, nil
+	}
+
+	if mfConfig.Draft != "" {
+		draftDir, err := resolveCreateDraftDir(mfConfig.Draft, filename)
+		if err != nil {
+			if isSafetensors {
+				return createOptions{}, false, err
+			}
+			// Existing safetensors models may still use a GGUF DRAFT layer;
+			// leave that combination on the standard create path.
+			return createOptions{}, false, nil
+		}
+		mfConfig.Draft = draftDir
+	}
+
+	var modelCount, draftCount int
+	for _, command := range modelfile.Commands {
+		switch command.Name {
+		case "model":
+			modelCount++
+		case "draft":
+			draftCount++
+		}
+	}
+	if modelCount != 1 {
+		return createOptions{}, false, errors.New("safetensors imports require exactly one FROM source")
+	}
+	if draftCount > 1 {
+		return createOptions{}, false, errors.New("safetensors imports support at most one DRAFT source")
+	}
+
+	return createOptions{
+		ModelName: modelName,
+		ModelDir:  modelDir,
+		Modelfile: mfConfig,
+	}, true, nil
+}
+
+var (
+	errAdaptersUnsupported = errors.New("LoRA adapters are no longer supported")
+	errForceLocalOnly      = errors.New("--force is only supported for local MLX safetensors imports")
+	errTypicalPDeprecated  = errors.New("typical_p is deprecated and cannot be set as a model parameter; pass it as a request option instead")
+)
+
+// createSafetensorsModel imports in-process when the server is local and
+// otherwise uploads the source files for the server to import.
+func createSafetensorsModel(cmd *cobra.Command, args []string, opts createOptions, p *progress.Progress) error {
+	if !envconfig.CreateRemote() && isLocalhost() {
+		return createModel(cmd.Context(), opts, p)
+	}
+	if opts.Force {
+		return errForceLocalOnly
+	}
+	if err := checkServerHeartbeat(cmd, args); err != nil {
+		return err
+	}
+	client, err := api.ClientFromEnvironment()
+	if err != nil {
+		return err
+	}
+	return createModelRemote(cmd.Context(), client, opts, p)
 }
 
 func CreateHandler(cmd *cobra.Command, args []string) error {
@@ -229,88 +317,74 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("invalid model name: %s", modelName)
 	}
 
-	// Check for --experimental flag for safetensors model creation.
-	experimental, _ := cmd.Flags().GetBool("experimental")
+	list, _ := cmd.Flags().GetStringSlice("combine")
+	if len(list) > 0 {
+		if quantize, _ := cmd.Flags().GetString("quantize"); quantize != "" {
+			return errors.New("--combine cannot be used with --quantize")
+		}
+		if cmd.Flags().Changed("file") {
+			return errors.New("--combine cannot be used with --file")
+		}
+
+		client, err := api.ClientFromEnvironment()
+		if err != nil {
+			return err
+		}
+
+		req := &api.CreateRequest{
+			Model: modelName,
+			List:  list,
+		}
+
+		status := "creating manifest list"
+		spinner := progress.NewSpinner(status)
+		p.Add(status, spinner)
+
+		fn := func(resp api.ProgressResponse) error {
+			if status != resp.Status {
+				spinner.Stop()
+				status = resp.Status
+				spinner = progress.NewSpinner(status)
+				p.Add(status, spinner)
+			}
+			return nil
+		}
+
+		return client.Create(cmd.Context(), req, fn)
+	}
+
 	draftQuantize, _ := cmd.Flags().GetString("draft-quantize")
-	if experimental {
-		if !isLocalhost() {
-			return errors.New("remote safetensor model creation not yet supported")
-		}
-
-		// Get Modelfile content - either from -f flag or default to "FROM ."
-		var reader io.Reader
-		filename, err := getModelfileName(cmd)
-		if os.IsNotExist(err) || filename == "" {
-			// No Modelfile specified or found - use default
-			reader = strings.NewReader("FROM .\n")
-		} else if err != nil {
-			return err
-		} else {
-			f, err := os.Open(filename)
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			reader = f
-		}
-
-		// Parse the Modelfile
-		modelfile, err := parser.ParseFile(reader)
-		if err != nil {
-			return fmt.Errorf("failed to parse Modelfile: %w", err)
-		}
-
-		modelDir, mfConfig, err := xcreateclient.ConfigFromModelfile(modelfile)
-		if err != nil {
-			return err
-		}
-
-		modelDir = resolveExperimentalLocalModelDir(modelDir, filename)
-		if mfConfig.Draft != "" {
-			draftDir, err := resolveExperimentalDraftDir(mfConfig.Draft, filename)
-			if err != nil {
-				return err
-			}
-			mfConfig.Draft = draftDir
-		}
-
-		quantize, _ := cmd.Flags().GetString("quantize")
-		return xcreateclient.CreateModel(xcreateclient.CreateOptions{
-			ModelName:     modelName,
-			ModelDir:      modelDir,
-			Quantize:      quantize,
-			DraftQuantize: draftQuantize,
-			Modelfile:     mfConfig,
-		}, p)
-	}
-
-	// Standard Modelfile + API path
-	var reader io.Reader
-
-	filename, err := getModelfileName(cmd)
-	if os.IsNotExist(err) {
-		if filename == "" {
-			reader = strings.NewReader("FROM .\n")
-		} else {
-			return errModelfileNotFound
-		}
-	} else if err != nil {
-		return err
-	} else {
-		f, err := os.Open(filename)
-		if err != nil {
-			return err
-		}
-
-		reader = f
-		defer f.Close()
-	}
-
-	modelfile, err := parser.ParseFile(reader)
+	quantize, _ := cmd.Flags().GetString("quantize")
+	force, _ := cmd.Flags().GetBool("force")
+	modelfile, filename, err := readCreateModelfile(cmd)
 	if err != nil {
 		return err
 	}
+	if slices.ContainsFunc(modelfile.Commands, func(c parser.Command) bool { return c.Name == "adapter" }) {
+		return errAdaptersUnsupported
+	}
+	if slices.ContainsFunc(modelfile.Commands, func(c parser.Command) bool { return c.Name == "typical_p" }) {
+		return errTypicalPDeprecated
+	}
 
+	opts, isSafetensorsCreate, err := safetensorsCreateOptions(modelfile, filename, modelName)
+	if err != nil {
+		return err
+	}
+	if isSafetensorsCreate {
+		opts.Quantize = quantize
+		opts.DraftQuantize = draftQuantize
+		opts.Force = force
+		return createSafetensorsModel(cmd, args, opts, p)
+	}
+	if quantize != "" {
+		return errors.New("create-time quantization is only supported for safetensors imports; quantize GGUF models before importing")
+	}
+	if force {
+		return errForceLocalOnly
+	}
+
+	// Standard Modelfile + API path
 	status := "gathering model components"
 	spinner := progress.NewSpinner(status)
 	p.Add(status, spinner)
@@ -322,71 +396,42 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 	spinner.Stop()
 
 	req.Model = modelName
-	quantize, _ := cmd.Flags().GetString("quantize")
-	if quantize != "" {
-		req.Quantize = quantize
-	}
 	if draftQuantize != "" {
 		if len(req.DraftFiles) == 0 {
 			return errors.New("--draft-quantize requires a DRAFT model")
 		}
-		req.DraftQuantize = draftQuantize
+		return errors.New("draft quantization during create is only supported for safetensors imports; quantize GGUF draft models before importing")
 	}
-
+	if err := checkServerHeartbeat(cmd, args); err != nil {
+		return err
+	}
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
 		return err
 	}
+	// A FROM-only create has nothing to transfer, so skip the store probe.
+	local := len(req.Files)+len(req.DraftFiles) > 0 && sharedBlobStore(cmd.Context(), client)
 
 	var g errgroup.Group
 	g.SetLimit(max(runtime.GOMAXPROCS(0)-1, 1))
 
-	files := syncmap.NewSyncMap[string, string]()
-	fileNames := createRequestFileNames(req.Files)
-	for f, digest := range req.Files {
-		g.Go(func() error {
-			if _, err := createBlob(cmd, client, f, digest, p); err != nil {
-				return err
-			}
-
-			files.Store(fileNames[f], digest)
-			return nil
-		})
+	queueBlobs := func(files map[string]string) map[string]string {
+		names := createRequestFileNames(files)
+		digests := make(map[string]string, len(files))
+		for path, digest := range files {
+			digests[names[path]] = digest
+			g.Go(func() error {
+				return createBlob(cmd, client, path, digest, p, local)
+			})
+		}
+		return digests
 	}
 
-	adapters := syncmap.NewSyncMap[string, string]()
-	adapterNames := createRequestFileNames(req.Adapters)
-	for f, digest := range req.Adapters {
-		g.Go(func() error {
-			if _, err := createBlob(cmd, client, f, digest, p); err != nil {
-				return err
-			}
-
-			adapters.Store(adapterNames[f], digest)
-			return nil
-		})
-	}
-
-	draftFiles := syncmap.NewSyncMap[string, string]()
-	draftFileNames := createRequestFileNames(req.DraftFiles)
-	for f, digest := range req.DraftFiles {
-		g.Go(func() error {
-			if _, err := createBlob(cmd, client, f, digest, p); err != nil {
-				return err
-			}
-
-			draftFiles.Store(draftFileNames[f], digest)
-			return nil
-		})
-	}
-
+	req.Files = queueBlobs(req.Files)
+	req.DraftFiles = queueBlobs(req.DraftFiles)
 	if err := g.Wait(); err != nil {
 		return err
 	}
-
-	req.Files = files.Items()
-	req.Adapters = adapters.Items()
-	req.DraftFiles = draftFiles.Items()
 
 	bars := make(map[string]*progress.Bar)
 	fn := func(resp api.ProgressResponse) error {
@@ -483,22 +528,57 @@ func commonFileRoot(files map[string]string) (string, bool) {
 	return root, root != ""
 }
 
-func createBlob(cmd *cobra.Command, client *api.Client, path string, digest string, p *progress.Progress) (string, error) {
+// sharedBlobStore reports whether the server reads blobs from this process's
+// models directory, in which case create can write blobs there directly
+// instead of streaming them over HTTP. A throwaway blob is written and the
+// server asked whether it can see it, so a server with a different
+// OLLAMA_MODELS (a systemd-managed install, for example) falls back to upload.
+func sharedBlobStore(ctx context.Context, client *api.Client) bool {
+	if envconfig.CreateRemote() || !isLocalhost() {
+		return false
+	}
+	probe := make([]byte, 32)
+	if _, err := rand.Read(probe); err != nil {
+		return false
+	}
+	layer, err := manifest.NewLayer(bytes.NewReader(probe), "")
+	if err != nil {
+		return false
+	}
+	defer func() {
+		if blob, err := manifest.BlobsPath(layer.Digest); err == nil {
+			os.Remove(blob)
+		}
+	}()
+	exists, err := client.HeadBlob(ctx, layer.Digest)
+	return err == nil && exists
+}
+
+// createBlob makes the file at path available to the server under digest,
+// writing it straight into the shared blob store when local is set and
+// uploading it otherwise. Blobs the server already has are skipped.
+func createBlob(cmd *cobra.Command, client *api.Client, path string, digest string, p *progress.Progress, local bool) error {
+	if exists, err := client.HeadBlob(cmd.Context(), digest); err != nil {
+		return err
+	} else if exists {
+		return nil
+	}
+
 	realPath, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", err
+		return err
 	}
 
 	bin, err := os.Open(realPath)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer bin.Close()
 
 	// Get file info to retrieve the size
 	fileInfo, err := bin.Stat()
 	if err != nil {
-		return "", err
+		return err
 	}
 	fileSize := fileInfo.Size()
 
@@ -525,10 +605,18 @@ func createBlob(cmd *cobra.Command, client *api.Client, path string, digest stri
 		}
 	}()
 
-	if err := client.CreateBlob(cmd.Context(), digest, io.TeeReader(bin, &pw)); err != nil {
-		return "", err
+	reader := io.TeeReader(bin, &pw)
+	if local {
+		layer, err := manifest.NewLayer(reader, "")
+		if err != nil {
+			return err
+		}
+		if layer.Digest != digest {
+			return fmt.Errorf("%s changed during create: expected digest %s, got %s", path, digest, layer.Digest)
+		}
+		return nil
 	}
-	return digest, nil
+	return client.CreateBlob(cmd.Context(), digest, reader)
 }
 
 type progressWriter struct {
@@ -554,7 +642,7 @@ func loadOrUnloadModel(cmd *cobra.Command, opts *runOptions) error {
 
 	requestedCloud := modelref.HasExplicitCloudSource(opts.Model)
 
-	if info, err := client.Show(cmd.Context(), &api.ShowRequest{Model: opts.Model}); err != nil {
+	if info, err := client.Show(cmd.Context(), &api.ShowRequest{Model: opts.Model, Runner: opts.Runner}); err != nil {
 		return err
 	} else if info.RemoteHost != "" || requestedCloud {
 		// Cloud model, no need to load/unload
@@ -586,6 +674,7 @@ func loadOrUnloadModel(cmd *cobra.Command, opts *runOptions) error {
 
 	req := &api.GenerateRequest{
 		Model:     opts.Model,
+		Runner:    opts.Runner,
 		KeepAlive: opts.KeepAlive,
 
 		// pass Think here so we fail before getting to the chat prompt if the model doesn't support it
@@ -666,25 +755,26 @@ func handleCloudAuthorizationError(err error) bool {
 // TEMP(drifkin): To match legacy `ollama run some-model:cloud` behavior, we
 // best-effort pull cloud stub files for any explicit cloud source models.
 // Remove this once `/api/tags` is cloud-aware.
-func ensureCloudStub(ctx context.Context, client *api.Client, modelName string) {
+// Return the installed list for the chat picker only if no pull changed it.
+func ensureCloudStub(ctx context.Context, client *api.Client, modelName string) *api.ListResponse {
 	if !modelref.HasExplicitCloudSource(modelName) {
-		return
+		return nil
 	}
 
 	normalizedName, _, err := modelref.NormalizePullName(modelName)
 	if err != nil {
 		slog.Warn("failed to normalize pull name", "model", modelName, "error", err, "normalizedName", normalizedName)
-		return
+		return nil
 	}
 
 	listResp, err := client.List(ctx)
 	if err != nil {
 		slog.Warn("failed to list models", "error", err)
-		return
+		return nil
 	}
 
 	if hasListedModelName(listResp.Models, modelName) || hasListedModelName(listResp.Models, normalizedName) {
-		return
+		return listResp
 	}
 
 	logutil.Trace("pulling cloud stub", "model", modelName, "normalizedName", normalizedName)
@@ -696,6 +786,7 @@ func ensureCloudStub(ctx context.Context, client *api.Client, modelName string) 
 	if err != nil {
 		slog.Warn("failed to pull cloud stub", "model", modelName, "error", err)
 	}
+	return nil
 }
 
 func hasListedModelName(models []api.ListModelResponse, name string) bool {
@@ -713,8 +804,15 @@ func hasListedModelName(models []api.ListModelResponse, name string) bool {
 // pullWithCloudSuggestion), in which case the returned name is the cloud
 // name the caller should continue with. verb is the user-facing command
 // ("run" or "pull") used in hint text.
-func showOrPullModel(cmd *cobra.Command, client *api.Client, name string, insecure bool, verb string) (*api.ShowResponse, string, error) {
-	info, err := client.Show(cmd.Context(), &api.ShowRequest{Model: name})
+func showOrPullModel(cmd *cobra.Command, client *api.Client, name, runner string, insecure bool, verb string) (*api.ShowResponse, string, error) {
+	var info *api.ShowResponse
+	var err error
+	if experimentalChat(cmd) {
+		info, name, err = showRunModel(cmd.Context(), client, name, runner, true)
+	} else {
+		// Without -x, cloud/ is a registry namespace like any other.
+		info, err = client.Show(cmd.Context(), &api.ShowRequest{Model: name, Runner: runner})
+	}
 	if err == nil {
 		return info, name, nil
 	}
@@ -724,23 +822,41 @@ func showOrPullModel(cmd *cobra.Command, client *api.Client, name string, insecu
 		return nil, name, err
 	}
 
-	resolved, err := pullWithCloudSuggestion(cmd.Context(), client, name, insecure, verb)
+	resolved, err := pullWithCloudSuggestion(cmd.Context(), client, name, runner, insecure, verb)
 	if err != nil {
 		return nil, name, err
 	}
 
-	info, err = client.Show(cmd.Context(), &api.ShowRequest{Model: resolved})
+	info, err = client.Show(cmd.Context(), &api.ShowRequest{Model: resolved, Runner: runner})
 	return info, resolved, err
 }
 
 func RunHandler(cmd *cobra.Command, args []string) error {
-	interactive := true
+	if len(args) == 0 {
+		if !experimentalChat(cmd) || !isInteractiveTerminal() {
+			return errors.New("ollama run needs a model, like: ollama run gemma4")
+		}
+		name, err := launch.ResolveRunModel(cmd.Context(), launch.RunModelRequest{ForcePicker: true})
+		if errors.Is(err, tui.ErrCancelled) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		args = []string{name}
+	}
 
 	opts := runOptions{
-		Model:       args[0],
-		WordWrap:    os.Getenv("TERM") == "xterm-256color",
-		Options:     map[string]any{},
-		ShowConnect: true,
+		Model:   args[0],
+		Options: map[string]any{},
+	}
+
+	if flag := cmd.Flags().Lookup("runner"); flag != nil {
+		runner, err := cmd.Flags().GetString("runner")
+		if err != nil {
+			return err
+		}
+		opts.Runner = runner
 	}
 
 	format, err := cmd.Flags().GetString("format")
@@ -763,10 +879,8 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 			opts.Think = &api.ThinkValue{Value: true}
 		case "false":
 			opts.Think = &api.ThinkValue{Value: false}
-		case "high", "medium", "low", "max":
-			opts.Think = &api.ThinkValue{Value: thinkStr}
 		default:
-			return fmt.Errorf("invalid value for --think: %q (must be true, false, high, medium, low, or max)", thinkStr)
+			opts.Think = &api.ThinkValue{Value: thinkStr}
 		}
 	} else {
 		opts.Think = nil
@@ -788,38 +902,31 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		}
 		opts.KeepAlive = &api.Duration{Duration: d}
 	}
+	var taskFlag string
+	for _, name := range taskFlags {
+		if f := cmd.Flags().Lookup(name); f != nil && f.Changed && (f.Value.Type() != "bool" || f.Value.String() == "true") {
+			taskFlag = name
+			break
+		}
+	}
+	if mode, _ := cmd.Flags().GetString("permission-mode"); !slices.Contains([]string{"", "ask", "auto", "full"}, mode) {
+		return fmt.Errorf("--permission-mode takes ask, auto or full, not %q", mode)
+	}
 
 	prompts := args[1:]
-	// prepend stdin to the prompt if provided
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		in, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return err
-		}
-
-		// Only prepend stdin content if it's not empty
-		stdinContent := string(in)
-		if len(stdinContent) > 0 {
-			prompts = append([]string{stdinContent}, prompts...)
-		}
-		opts.ShowConnect = false
-		opts.WordWrap = false
-		interactive = false
-	}
-	opts.Prompt = strings.Join(prompts, " ")
-	if len(prompts) > 0 {
-		interactive = false
-	}
-	// Be quiet if we're redirecting to a pipe or file
-	if !term.IsTerminal(int(os.Stdout.Fd())) {
-		interactive = false
-	}
+	stdinPiped := !term.IsTerminal(int(os.Stdin.Fd()))
+	stdoutTTY := term.IsTerminal(int(os.Stdout.Fd()))
+	terminal := !stdinPiped && stdoutTTY
+	interactive := terminal && len(prompts) == 0
+	opts.ShowConnect = !stdinPiped
 
 	nowrap, err := cmd.Flags().GetBool("nowordwrap")
 	if err != nil {
 		return err
 	}
-	opts.WordWrap = !nowrap
+	// Wrapping rewrites the line with cursor escapes, which only a terminal
+	// can interpret; piped or redirected output stays plain text.
+	opts.WordWrap = !nowrap && stdoutTTY
 
 	// Fill out the rest of the options based on information about the
 	// model.
@@ -833,7 +940,7 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	info, name, err := showOrPullModel(cmd, client, args[0], insecure, "run")
+	info, name, err := showOrPullModel(cmd, client, opts.Model, opts.Runner, insecure, "run")
 	if err != nil {
 		if handleCloudAuthorizationError(err) {
 			return nil
@@ -844,36 +951,58 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	// variant), so make sure downstream requests use it.
 	opts.Model = name
 
-	ensureCloudStub(cmd.Context(), client, name)
-
-	opts.Think, err = inferThinkingOption(&info.Capabilities, &opts, thinkFlag.Changed)
-	if err != nil {
-		return err
-	}
-
-	audioCapable := slices.Contains(info.Capabilities, model.CapabilityAudio)
-	opts.MultiModal = slices.Contains(info.Capabilities, model.CapabilityVision) || audioCapable
-
-	// TODO: remove the projector info and vision info checks below,
-	// these are left in for backwards compatibility with older servers
-	// that don't have the capabilities field in the model info
-	if len(info.ProjectorInfo) != 0 {
-		opts.MultiModal = true
-	}
-	for k := range info.ModelInfo {
-		if strings.Contains(k, ".vision.") {
-			opts.MultiModal = true
-			break
-		}
-	}
+	installed := ensureCloudStub(cmd.Context(), client, name)
 
 	applyShowResponseToRunOptions(&opts, info)
 
-	// Check if this is an embedding model
-	isEmbeddingModel := slices.Contains(info.Capabilities, model.CapabilityEmbedding)
+	capability := runCapability(info.Capabilities, cmd.Flags().Changed("voice"))
+	// Speech streams stdin. The other handlers consume a text prompt.
+	if stdinPiped && capability != model.CapabilitySpeech {
+		in, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
 
-	// If it's an embedding model, handle embedding generation
-	if isEmbeddingModel {
+		// Only prepend stdin content if it's not empty
+		stdinContent := string(in)
+		if len(stdinContent) > 0 {
+			prompts = append([]string{stdinContent}, prompts...)
+		}
+	}
+	opts.Prompt = strings.Join(prompts, " ")
+
+	if cmd.Flags().Changed("ask") && capability != model.CapabilityDecision {
+		return fmt.Errorf("%s is not a decision model, so it can't answer --ask questions", name)
+	}
+	if cmd.Flags().Changed("voice") && capability != model.CapabilityDecision && !slices.Contains(info.Capabilities, model.CapabilitySpeech) {
+		return fmt.Errorf("%s is not a speech model, so it can't use --voice", name)
+	}
+
+	mode := runPermissionMode(cmd, interactive)
+	agentChat := mode != "off" && capability == model.CapabilityCompletion && useAgentSession(interactive, opts, info)
+	if !agentChat || !interactive {
+		opts.Think, err = inferThinkingOption(&info.Capabilities, &opts, thinkFlag.Changed)
+		if err != nil {
+			return err
+		}
+	}
+	tools := opts.Format == "" && agent.SupportsTasks(info.Capabilities)
+	if taskFlag != "" && !(agentChat && tools) {
+		if taskFlag == "x-auto-verify" && mode == "off" && tools {
+			return errors.New("enable tools with --permission-mode, --auto or --yolo to use --x-auto-verify for a one-shot run")
+		}
+		if taskFlag == "review-model" && mode == "off" && tools {
+			return errors.New("use --auto with --review-model for a one-shot run")
+		}
+		return fmt.Errorf("--%s requires a tool-capable task session", taskFlag)
+	}
+	if agentChat {
+		return runAgentSession(cmd, client, opts, info, mode, installed)
+	}
+	switch capability {
+	case model.CapabilityDecision:
+		return runDecision(cmd, opts, interactive)
+	case model.CapabilityEmbedding:
 		if opts.Prompt == "" {
 			return errors.New("embedding models require input text. Usage: ollama run " + name + " \"your text here\"")
 		}
@@ -890,9 +1019,17 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 		}
 
 		return generateEmbedding(cmd, name, opts.Prompt, opts.KeepAlive, truncate, dimensions)
-	}
-
-	if slices.Contains(info.Capabilities, model.CapabilityImage) {
+	case model.CapabilitySpeech:
+		voice, err := cmd.Flags().GetString("voice")
+		if err != nil {
+			return err
+		}
+		var input io.Reader
+		if stdinPiped {
+			input = os.Stdin
+		}
+		return runSpeech(cmd.Context(), name, voice, opts.Prompt, input, interactive)
+	case model.CapabilityImage:
 		return errors.New("image generation models are not currently supported")
 	}
 
@@ -933,6 +1070,21 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+func runCapability(caps []model.Capability, voice bool) model.Capability {
+	switch {
+	case slices.Contains(caps, model.CapabilityDecision):
+		return model.CapabilityDecision
+	case slices.Contains(caps, model.CapabilityEmbedding):
+		return model.CapabilityEmbedding
+	case slices.Contains(caps, model.CapabilitySpeech) && (voice || !slices.Contains(caps, model.CapabilityCompletion)):
+		return model.CapabilitySpeech
+	case slices.Contains(caps, model.CapabilityImage):
+		return model.CapabilityImage
+	default:
+		return model.CapabilityCompletion
+	}
+}
+
 func SigninHandler(cmd *cobra.Command, args []string) error {
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
@@ -947,7 +1099,9 @@ func SigninHandler(cmd *cobra.Command, args []string) error {
 			fmt.Println()
 
 			if aErr.SigninURL != "" {
-				_ = browser.OpenURL(aErr.SigninURL)
+				if launch.ShouldOpenBrowser() {
+					_ = browser.OpenURL(aErr.SigninURL)
+				}
 				fmt.Printf(ConnectInstructions, aErr.SigninURL)
 			}
 			return nil
@@ -1157,13 +1311,16 @@ func ListRunningHandler(cmd *cobra.Command, args []string) error {
 			} else {
 				until = format.HumanTime(m.ExpiresAt, "Never")
 			}
-			ctxStr := strconv.Itoa(m.ContextLength)
-			data = append(data, []string{m.Name, m.Digest[:12], format.HumanBytes(m.Size), procStr, ctxStr, until})
+			ctxStr := "-"
+			if m.ContextLength > 0 {
+				ctxStr = strconv.Itoa(m.ContextLength)
+			}
+			data = append(data, []string{m.Name, m.Digest[:12], format.HumanBytes(m.Size), procStr, ctxStr, m.Runner, until})
 		}
 	}
 
 	table := tablewriter.NewWriter(os.Stdout)
-	table.SetHeader([]string{"NAME", "ID", "SIZE", "PROCESSOR", "CONTEXT", "UNTIL"})
+	table.SetHeader([]string{"NAME", "ID", "SIZE", "PROCESSOR", "CONTEXT", "RUNNER", "UNTIL"})
 	table.SetHeaderAlignment(tablewriter.ALIGN_LEFT)
 	table.SetAlignment(tablewriter.ALIGN_LEFT)
 	table.SetHeaderLine(false)
@@ -1265,7 +1422,7 @@ func ShowHandler(cmd *cobra.Command, args []string) error {
 	if flagsSet == 1 {
 		switch showType {
 		case "license":
-			fmt.Println(resp.License)
+			printLicense(os.Stdout, resp)
 		case "modelfile":
 			fmt.Println(resp.Modelfile)
 		case "parameters":
@@ -1280,6 +1437,37 @@ func ShowHandler(cmd *cobra.Command, args []string) error {
 	}
 
 	return showInfo(resp, verbose, os.Stdout)
+}
+
+// showLicenses returns the license layers to display. Older servers send
+// only the joined License string and no list, so fall back to it.
+func showLicenses(resp *api.ShowResponse) []string {
+	if len(resp.Licenses) > 0 {
+		return resp.Licenses
+	}
+	if resp.License != "" {
+		return []string{resp.License}
+	}
+	return nil
+}
+
+// printLicense writes the license text. When a model carries more than one
+// license, each is printed under its own header so the boundaries are clear.
+func printLicense(w io.Writer, resp *api.ShowResponse) {
+	licenses := showLicenses(resp)
+	if len(licenses) > 1 {
+		for i, license := range licenses {
+			if i > 0 {
+				fmt.Fprintln(w)
+			}
+			fmt.Fprintf(w, "License %d of %d\n\n", i+1, len(licenses))
+			fmt.Fprintln(w, strings.TrimRight(license, "\n"))
+		}
+		return
+	}
+	if len(licenses) == 1 {
+		fmt.Fprintln(w, licenses[0])
+	}
 }
 
 func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
@@ -1344,6 +1532,23 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 		if resp.Requires != "" {
 			rows = append(rows, []string{"", "requires", resp.Requires})
 		}
+		if resp.Renderer != "" {
+			rows = append(rows, []string{"", "renderer", resp.Renderer})
+		}
+		if resp.Parser != "" {
+			rows = append(rows, []string{"", "parser", resp.Parser})
+		}
+		if resp.TemplateSource != "" && resp.TemplateSource != "none" {
+			rows = append(rows, []string{"", "template source", resp.TemplateSource})
+		}
+		if len(resp.Manifests) > 0 {
+			if runner, ok := showSelectedRunner(resp.Manifests); ok {
+				rows = append(rows, []string{"", "runner", runner})
+			}
+			if runners := showAvailableRunners(resp.Manifests); runners != "" {
+				rows = append(rows, []string{"", "available runners", runners})
+			}
+		}
 		return
 	})
 
@@ -1351,6 +1556,25 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 		tableRender("Capabilities", func() (rows [][]string) {
 			for _, capability := range resp.Capabilities {
 				rows = append(rows, []string{"", capability.String()})
+				if capability == model.CapabilityThinking && resp.Thinking.Valid() {
+					values := make([]string, len(resp.Thinking.Values))
+					for i, value := range resp.Thinking.Values {
+						values[i] = fmt.Sprint(value)
+					}
+					rows = append(rows,
+						[]string{"", "    levels", strings.Join(values, ", ")},
+						[]string{"", "    default", fmt.Sprint(resp.Thinking.Default)},
+					)
+				}
+			}
+			return
+		})
+	}
+
+	if len(resp.Voices) > 0 {
+		tableRender("Voices", func() (rows [][]string) {
+			for _, voice := range resp.Voices {
+				rows = append(rows, []string{"", voice})
 			}
 			return
 		})
@@ -1455,13 +1679,18 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 		})
 	}
 
-	if len(resp.Tensors) > 0 && verbose {
-		tableRender("Tensors", func() (rows [][]string) {
-			for _, t := range resp.Tensors {
-				rows = append(rows, []string{"", t.Name, t.Type, fmt.Sprint(t.Shape)})
+	if verbose && len(resp.Tensors) > 0 {
+		var rows [][]string
+		for _, t := range resp.Tensors {
+			if resp.Details.Format == manifest.FormatSafetensors && len(t.Shape) == 1 &&
+				(strings.HasSuffix(t.Name, ".bias") || strings.HasSuffix(t.Name, ".gamma")) {
+				continue
 			}
-			return
-		})
+			rows = append(rows, []string{"", t.Name, t.Type, fmt.Sprint(t.Shape)})
+		}
+		if len(rows) > 0 {
+			tableRender("Tensors", func() [][]string { return rows })
+		}
 	}
 
 	head := func(s string, n int) (rows [][]string) {
@@ -1489,13 +1718,78 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 		})
 	}
 
-	if resp.License != "" {
-		tableRender("License", func() [][]string {
-			return head(resp.License, 2)
+	if licenses := showLicenses(resp); len(licenses) > 0 {
+		tableRender("License", func() (rows [][]string) {
+			if len(licenses) == 1 {
+				return head(licenses[0], 2)
+			}
+			for _, license := range licenses {
+				line, _, _ := strings.Cut(strings.TrimSpace(license), "\n")
+				if line != "" {
+					rows = append(rows, []string{"", line})
+				}
+			}
+			return rows
 		})
 	}
 
 	return nil
+}
+
+func showSelectedRunner(manifests []api.ManifestSummary) (string, bool) {
+	for _, m := range manifests {
+		if m.Selected {
+			return showRunnerName(m), true
+		}
+	}
+	if len(manifests) == 1 {
+		return showRunnerName(manifests[0]), true
+	}
+	return "", false
+}
+
+func showAvailableRunners(manifests []api.ManifestSummary) string {
+	parts := make([]string, 0, len(manifests))
+	for _, m := range manifests {
+		if m.Selected {
+			parts = append(parts, showRunnerSummary(m))
+		}
+	}
+	for _, m := range manifests {
+		if m.Selected {
+			continue
+		}
+		parts = append(parts, showRunnerSummary(m))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func showRunnerName(m api.ManifestSummary) string {
+	if m.Runner != "" {
+		return m.Runner
+	}
+	return "runner"
+}
+
+func showRunnerSummary(m api.ManifestSummary) string {
+	label := showRunnerName(m)
+	digest := showDigestSummary(m.Digest)
+	if digest != "" {
+		label += ":" + digest
+	}
+	return label
+}
+
+func showDigestSummary(digest string) string {
+	digest = strings.ToLower(strings.Replace(digest, "-", ":", 1))
+	algo, value, ok := strings.Cut(digest, ":")
+	if !ok || algo == "" || value == "" {
+		return ""
+	}
+	if len(value) > 12 {
+		value = value[:12]
+	}
+	return algo + ":" + value
 }
 
 func CopyHandler(cmd *cobra.Command, args []string) error {
@@ -1505,10 +1799,12 @@ func CopyHandler(cmd *cobra.Command, args []string) error {
 	}
 
 	req := api.CopyRequest{Source: args[0], Destination: args[1]}
-	if err := client.Copy(cmd.Context(), &req); err != nil {
+	resp, err := client.Copy(cmd.Context(), &req)
+	if err != nil {
 		return err
 	}
 	fmt.Printf("copied '%s' to '%s'\n", args[0], args[1])
+	fmt.Fprintln(os.Stderr, resp.Status)
 	return nil
 }
 
@@ -1517,13 +1813,20 @@ func PullHandler(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	runner := ""
+	if flag := cmd.Flags().Lookup("runner"); flag != nil {
+		runner, err = cmd.Flags().GetString("runner")
+		if err != nil {
+			return err
+		}
+	}
 
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
 		return err
 	}
 
-	_, err = pullWithCloudSuggestion(cmd.Context(), client, args[0], insecure, "pull")
+	_, err = pullWithCloudSuggestion(cmd.Context(), client, args[0], runner, insecure, "pull")
 	return err
 }
 
@@ -1531,7 +1834,7 @@ func PullHandler(cmd *cobra.Command, args []string) error {
 // clearNotFound is set and the pull fails because the model doesn't exist,
 // the progress display is erased rather than left behind; callers set it
 // when a ":cloud" suggestion prompt may immediately follow the failure.
-func pullModelWithProgress(ctx context.Context, client *api.Client, name string, insecure, clearNotFound bool) error {
+func pullModelWithProgress(ctx context.Context, client *api.Client, name, runner string, insecure, clearNotFound bool) error {
 	p := progress.NewProgress(os.Stderr)
 	defer p.Stop()
 
@@ -1592,7 +1895,7 @@ func pullModelWithProgress(ctx context.Context, client *api.Client, name string,
 		return nil
 	}
 
-	request := api.PullRequest{Name: name, Insecure: insecure}
+	request := api.PullRequest{Name: name, Runner: runner, Insecure: insecure}
 	err := client.Pull(ctx, &request, fn)
 	if clearNotFound && isPullNotFoundErr(err) {
 		// The deferred Stop becomes a no-op after this.
@@ -1604,21 +1907,26 @@ func pullModelWithProgress(ctx context.Context, client *api.Client, name string,
 type generateContextKey string
 
 type runOptions struct {
-	Model          string
-	ParentModel    string
-	LoadedMessages []api.Message
-	Prompt         string
-	Messages       []api.Message
-	WordWrap       bool
-	Format         string
-	System         string
-	Images         []api.ImageData
-	Options        map[string]any
-	MultiModal     bool
-	KeepAlive      *api.Duration
-	Think          *api.ThinkValue
-	HideThinking   bool
-	ShowConnect    bool
+	Model            string
+	Runner           string
+	ParentModel      string
+	LoadedMessages   []api.Message
+	Prompt           string
+	Messages         []api.Message
+	WordWrap         bool
+	Format           string
+	System           string
+	Images           []api.ImageData
+	Options          map[string]any
+	MultiModal       bool
+	KeepAlive        *api.Duration
+	Think            *api.ThinkValue
+	ThinkingControls *model.Thinking
+	NoThinking       bool
+	HideThinking     bool
+	ShowConnect      bool
+	Decision         bool
+	Questions        *api.SystemOneQuestions
 }
 
 func (r runOptions) Copy() runOptions {
@@ -1655,32 +1963,80 @@ func (r runOptions) Copy() runOptions {
 	}
 
 	return runOptions{
-		Model:          r.Model,
-		ParentModel:    r.ParentModel,
-		LoadedMessages: loadedMessages,
-		Prompt:         r.Prompt,
-		Messages:       messages,
-		WordWrap:       r.WordWrap,
-		Format:         r.Format,
-		System:         r.System,
-		Images:         images,
-		Options:        opts,
-		MultiModal:     r.MultiModal,
-		KeepAlive:      r.KeepAlive,
-		Think:          think,
-		HideThinking:   r.HideThinking,
-		ShowConnect:    r.ShowConnect,
+		Model:            r.Model,
+		Runner:           r.Runner,
+		ParentModel:      r.ParentModel,
+		LoadedMessages:   loadedMessages,
+		Prompt:           r.Prompt,
+		Messages:         messages,
+		WordWrap:         r.WordWrap,
+		Format:           r.Format,
+		System:           r.System,
+		Images:           images,
+		Options:          opts,
+		MultiModal:       r.MultiModal,
+		KeepAlive:        r.KeepAlive,
+		Think:            think,
+		ThinkingControls: r.ThinkingControls.Clone(),
+		NoThinking:       r.NoThinking,
+		HideThinking:     r.HideThinking,
+		ShowConnect:      r.ShowConnect,
+		Decision:         r.Decision,
+		Questions:        r.Questions,
 	}
 }
 
 func applyShowResponseToRunOptions(opts *runOptions, info *api.ShowResponse) {
 	opts.ParentModel = info.Details.ParentModel
 	opts.LoadedMessages = slices.Clone(info.Messages)
+	opts.ThinkingControls = nil
+	if info.Thinking.Valid() {
+		opts.ThinkingControls = info.Thinking.Clone()
+	}
+	opts.NoThinking = len(info.Capabilities) > 0 && !slices.Contains(info.Capabilities, model.CapabilityThinking)
+	if opts.ThinkingControls != nil && len(opts.ThinkingControls.Values) == 1 && opts.ThinkingControls.Supports(false) {
+		opts.NoThinking = true
+	}
+	opts.MultiModal = slices.Contains(info.Capabilities, model.CapabilityVision) ||
+		slices.Contains(info.Capabilities, model.CapabilityAudio)
+
+	// Keep media input working with older servers that do not report capabilities.
+	if len(info.ProjectorInfo) != 0 {
+		opts.MultiModal = true
+	}
+	for key := range info.ModelInfo {
+		if strings.Contains(key, ".vision.") {
+			opts.MultiModal = true
+			break
+		}
+	}
 }
 
 type displayResponseState struct {
-	lineLength int
-	wordBuffer string
+	lineLength      int
+	wordBuffer      string
+	thinking        bool
+	thinkingNewline bool
+}
+
+func (s *displayResponseState) showThinking(text string, wordWrap, plainText bool) {
+	if !s.thinking {
+		fmt.Print(thinkingOutputOpeningText(plainText))
+		s.thinking = true
+	}
+	s.thinkingNewline = strings.HasSuffix(text, "\n")
+	displayResponse(text, wordWrap, s)
+}
+
+func (s *displayResponseState) endThinking(plainText bool) {
+	if !s.thinking {
+		return
+	}
+	if !s.thinkingNewline {
+		fmt.Println()
+	}
+	fmt.Print(thinkingOutputClosingText(plainText))
+	*s = displayResponseState{}
 }
 
 func displayResponse(content string, wordWrap bool, state *displayResponseState) {
@@ -1755,6 +2111,21 @@ func thinkingOutputClosingText(plainText bool) string {
 	return readline.ColorGrey + readline.ColorBold + text + readline.ColorDefault
 }
 
+func (opts runOptions) chatRequest() api.ChatRequest {
+	if opts.Format == "json" {
+		opts.Format = `"json"`
+	}
+	return api.ChatRequest{
+		Model:     opts.Model,
+		Runner:    opts.Runner,
+		Messages:  opts.Messages,
+		Format:    json.RawMessage(opts.Format),
+		Options:   opts.Options,
+		Think:     opts.Think,
+		KeepAlive: opts.KeepAlive,
+	}
+}
+
 func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
@@ -1782,8 +2153,6 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 	var thinkingContent strings.Builder
 	var latest api.ChatResponse
 	var fullResponse strings.Builder
-	var thinkTagOpened bool = false
-	var thinkTagClosed bool = false
 
 	role := "assistant"
 
@@ -1796,24 +2165,13 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 
 		role = response.Message.Role
 		if response.Message.Thinking != "" && !opts.HideThinking {
-			if !thinkTagOpened {
-				fmt.Print(thinkingOutputOpeningText(false))
-				thinkTagOpened = true
-				thinkTagClosed = false
-			}
 			thinkingContent.WriteString(response.Message.Thinking)
-			displayResponse(response.Message.Thinking, opts.WordWrap, state)
+			state.showThinking(response.Message.Thinking, opts.WordWrap, false)
 		}
 
 		content := response.Message.Content
-		if thinkTagOpened && !thinkTagClosed && (content != "" || len(response.Message.ToolCalls) > 0) {
-			if !strings.HasSuffix(thinkingContent.String(), "\n") {
-				fmt.Println()
-			}
-			fmt.Print(thinkingOutputClosingText(false))
-			thinkTagOpened = false
-			thinkTagClosed = true
-			state = &displayResponseState{}
+		if content != "" || len(response.Message.ToolCalls) > 0 {
+			state.endThinking(false)
 		}
 		// purposefully not putting thinking blocks in the response, which would
 		// only be needed if we later added tool calling to the cli (they get
@@ -1833,23 +2191,8 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 		return nil
 	}
 
-	if opts.Format == "json" {
-		opts.Format = `"` + opts.Format + `"`
-	}
-
-	req := &api.ChatRequest{
-		Model:    opts.Model,
-		Messages: opts.Messages,
-		Format:   json.RawMessage(opts.Format),
-		Options:  opts.Options,
-		Think:    opts.Think,
-	}
-
-	if opts.KeepAlive != nil {
-		req.KeepAlive = opts.KeepAlive
-	}
-
-	if err := client.Chat(cancelCtx, req, fn); err != nil {
+	req := opts.chatRequest()
+	if err := client.Chat(cancelCtx, &req, fn); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, nil
 		}
@@ -1912,9 +2255,6 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 	}()
 
 	var state *displayResponseState = &displayResponseState{}
-	var thinkingContent strings.Builder
-	var thinkTagOpened bool = false
-	var thinkTagClosed bool = false
 
 	plainText := !term.IsTerminal(int(os.Stdout.Fd()))
 
@@ -1927,23 +2267,10 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 		}
 
 		if response.Thinking != "" && !opts.HideThinking {
-			if !thinkTagOpened {
-				fmt.Print(thinkingOutputOpeningText(plainText))
-				thinkTagOpened = true
-				thinkTagClosed = false
-			}
-			thinkingContent.WriteString(response.Thinking)
-			displayResponse(response.Thinking, opts.WordWrap, state)
+			state.showThinking(response.Thinking, opts.WordWrap, plainText)
 		}
-
-		if thinkTagOpened && !thinkTagClosed && (content != "" || len(response.ToolCalls) > 0) {
-			if !strings.HasSuffix(thinkingContent.String(), "\n") {
-				fmt.Println()
-			}
-			fmt.Print(thinkingOutputClosingText(plainText))
-			thinkTagOpened = false
-			thinkTagClosed = true
-			state = &displayResponseState{}
+		if content != "" || len(response.ToolCalls) > 0 {
+			state.endThinking(plainText)
 		}
 
 		displayResponse(content, opts.WordWrap, state)
@@ -1971,6 +2298,7 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 
 	request := api.GenerateRequest{
 		Model:     opts.Model,
+		Runner:    opts.Runner,
 		Prompt:    opts.Prompt,
 		Context:   generateContext,
 		Images:    opts.Images,
@@ -2128,34 +2456,19 @@ Environment Variables:
 }
 
 func launchInteractiveModel(cmd *cobra.Command, modelName string) error {
-	client, err := api.ClientFromEnvironment()
+	run, _, err := cmd.Root().Find([]string{"run"})
 	if err != nil {
 		return err
 	}
-
-	opts := agentTUIOptions{
-		Model:   modelName,
-		Options: map[string]any{},
-	}
-	info, err := prepareAgentModel(cmd, client, &opts, false)
-	if err != nil {
-		if handleCloudAuthorizationError(err) {
-			return nil
+	run.SetContext(cmd.Context())
+	for _, name := range []string{"verbose", "nowordwrap", experimentalChatFlag} {
+		if flag := cmd.Flags().Lookup(name); flag != nil && flag.Changed {
+			if err := run.Flags().Set(name, flag.Value.String()); err != nil {
+				return err
+			}
 		}
-		return err
 	}
-	opts.System = info.System
-
-	if err := saveLastAgentModel(opts.Model); err != nil {
-		return err
-	}
-	if err := GenerateAgentTUI(cmd, client, opts); err != nil {
-		if handleCloudAuthorizationError(err) {
-			return nil
-		}
-		return fmt.Errorf("error running agent: %w", err)
-	}
-	return nil
+	return RunHandler(run, []string{modelName})
 }
 
 // runInteractiveTUI runs the main interactive TUI menu.
@@ -2292,38 +2605,45 @@ func NewCLI() *cobra.Command {
 		CompletionOptions: cobra.CompletionOptions{
 			DisableDefaultCmd: true,
 		},
-		Run: func(cmd *cobra.Command, args []string) {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			if version, _ := cmd.Flags().GetBool("version"); version {
 				versionHandler(cmd, args)
-				return
+				return nil
+			}
+			if !isInteractiveTerminal() {
+				return cmd.Help()
 			}
 
+			if err := runWelcome(); err != nil {
+				if !errors.Is(err, launch.ErrCancelled) {
+					fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				}
+				return nil
+			}
 			runInteractiveTUI(cmd)
+			return nil
 		},
 	}
 
 	rootCmd.Flags().BoolP("version", "v", false, "Show version information")
 	rootCmd.Flags().Bool("verbose", false, "Show timings for response")
 	rootCmd.Flags().Bool("nowordwrap", false, "Don't wrap words to the next line automatically")
+	rootCmd.Flags().BoolP(experimentalChatFlag, "x", false, "Use experimental chat when running a model")
 
 	createCmd := &cobra.Command{
 		Use:   "create MODEL",
 		Short: "Create a model",
 		Args:  cobra.ExactArgs(1),
-		PreRunE: func(cmd *cobra.Command, args []string) error {
-			// Skip server check for experimental mode (writes directly to disk)
-			if experimental, _ := cmd.Flags().GetBool("experimental"); experimental {
-				return nil
-			}
-			return checkServerHeartbeat(cmd, args)
-		},
-		RunE: CreateHandler,
+		RunE:  CreateHandler,
 	}
 
 	createCmd.Flags().StringP("file", "f", "", "Name of the Modelfile (default \"Modelfile\")")
-	createCmd.Flags().StringP("quantize", "q", "", "Quantize model to this level (e.g. q4_K_M)")
-	createCmd.Flags().String("draft-quantize", "", "Quantize draft model to this level")
-	createCmd.Flags().Bool("experimental", false, "Enable experimental safetensors model creation")
+	createCmd.Flags().StringP("quantize", "q", "", "Quantize safetensors model to this level (e.g. nvfp4)")
+	createCmd.Flags().StringSlice("combine", nil, "Create a manifest list from comma-separated local models")
+	createCmd.Flags().String("draft-quantize", "", "Quantize safetensors draft model to this level")
+	createCmd.Flags().Bool("force", false, "Continue local creation when MLX validation fails")
+	createCmd.Flags().Bool("experimental", false, "Deprecated no-op")
+	createCmd.Flags().MarkHidden("experimental")
 
 	showCmd := &cobra.Command{
 		Use:     "show MODEL",
@@ -2341,9 +2661,19 @@ func NewCLI() *cobra.Command {
 	showCmd.Flags().BoolP("verbose", "v", false, "Show detailed model information")
 
 	runCmd := &cobra.Command{
-		Use:     "run MODEL [PROMPT]",
-		Short:   "Run a model",
-		Args:    cobra.MinimumNArgs(1),
+		Use:   "run MODEL [PROMPT]",
+		Short: "Run a model",
+		Example: `  ollama run gemma4
+  ollama run gemma4 "Why is the sky blue?"
+  ollama run nimble --ask "Is a refund being requested?" < ticket.txt
+  ollama run nimble --ask "Which team should handle this?" \
+    --choice billing="Payments and refunds" \
+    --choice technical="Software problems" < ticket.txt
+  ollama run nimble --ask "How urgent is this?" \
+    --level "Routine" \
+    --level "Soon" \
+    --level "Immediate" < ticket.txt`,
+		Args:    validateRunArgs,
 		PreRunE: checkServerHeartbeat,
 		RunE:    RunHandler,
 	}
@@ -2353,11 +2683,19 @@ func NewCLI() *cobra.Command {
 	runCmd.Flags().Bool("insecure", false, "Use an insecure registry")
 	runCmd.Flags().Bool("nowordwrap", false, "Don't wrap words to the next line automatically")
 	runCmd.Flags().String("format", "", "Response format (e.g. json)")
-	runCmd.Flags().String("think", "", "Enable thinking mode: true/false or high/medium/low for supported models")
+	runCmd.Flags().String("runner", "", "Runner to use for manifest list selection (mlx, ggml, llamacpp)")
+	runCmd.Flags().MarkHidden("runner")
+	runCmd.Flags().String("think", "", "Set thinking to true, false, or a level supported by the model")
 	runCmd.Flags().Lookup("think").NoOptDefVal = "true"
 	runCmd.Flags().Bool("hidethinking", false, "Hide thinking output (if provided)")
 	runCmd.Flags().Bool("truncate", false, "For embedding models: truncate inputs exceeding context length (default: true). Set --truncate=false to error instead")
 	runCmd.Flags().Int("dimensions", 0, "Truncate output embeddings to specified dimension (embedding models only)")
+	runCmd.Flags().String("voice", "", "Voice to speak with (speech models only)")
+	var asked []askedQuestion
+	runCmd.Flags().Var(questionFlag{"ask", &asked}, "ask", "Ask a decision model a question, answered yes or no unless --choice or --level follow")
+	runCmd.Flags().Var(questionFlag{"choice", &asked}, "choice", `Add a label for the preceding --ask to choose from, e.g. billing="Payments and refunds"`)
+	runCmd.Flags().Var(questionFlag{"level", &asked}, "level", "Add a level to score the preceding --ask on, from lowest to highest")
+	addTaskFlags(runCmd)
 
 	stopCmd := &cobra.Command{
 		Use:     "stop MODEL",
@@ -2384,6 +2722,8 @@ func NewCLI() *cobra.Command {
 	}
 
 	pullCmd.Flags().Bool("insecure", false, "Use an insecure registry")
+	pullCmd.Flags().String("runner", "", "Runner to use for manifest list selection (mlx, ggml, llamacpp)")
+	pullCmd.Flags().MarkHidden("runner")
 
 	pushCmd := &cobra.Command{
 		Use:     "push MODEL",
@@ -2463,12 +2803,12 @@ func NewCLI() *cobra.Command {
 		Use:    "runner",
 		Hidden: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runner.Execute(os.Args[1:])
+			return mlxrunner.Execute(os.Args[2:])
 		},
 		FParseErrWhitelist: cobra.FParseErrWhitelist{UnknownFlags: true},
 	}
 	runnerCmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
-		_ = runner.Execute(args[1:])
+		_ = mlxrunner.Execute([]string{"--help"})
 	})
 
 	var gpuDiscoverLibDirs []string

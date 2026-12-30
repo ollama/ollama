@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/types/model"
 )
 
 type mockRenderer struct{}
@@ -17,6 +18,7 @@ func (m *mockRenderer) LeadingBOS() string {
 }
 
 func TestRegisterCustomRenderer(t *testing.T) {
+	t.Cleanup(func() { delete(registry.renderers, "custom-renderer") })
 	// Register a custom renderer
 	Register("custom-renderer", func() Renderer {
 		return &mockRenderer{}
@@ -41,6 +43,7 @@ func TestBuiltInRendererStillWorks(t *testing.T) {
 		{name: "qwen3.8"},
 		{name: "nemotron-3-nano"},
 		{name: "nemotron-3.5-nano"},
+		{name: "nemotron-cascade-3"},
 	}
 
 	messages := []api.Message{
@@ -68,6 +71,7 @@ func TestLeadingBOSForRenderer(t *testing.T) {
 		{name: "gemma4", want: "<bos>"},
 		{name: "gemma4-small", want: "<bos>"},
 		{name: "gemma4-large", want: "<bos>"},
+		{name: "gemma4-nemotron", want: "<bos>"},
 		{name: "functiongemma", want: "<bos>"},
 		{name: "lfm2", want: "<|startoftext|>"},
 		{name: "lfm2-thinking", want: "<|startoftext|>"},
@@ -89,6 +93,7 @@ func TestLeadingBOSForRenderer(t *testing.T) {
 }
 
 func TestOverrideBuiltInRenderer(t *testing.T) {
+	t.Cleanup(func() { delete(registry.renderers, "qwen3-coder") })
 	// Override the built-in renderer
 	Register("qwen3-coder", func() Renderer {
 		return &mockRenderer{}
@@ -110,3 +115,5 @@ func TestUnknownRendererReturnsError(t *testing.T) {
 		t.Error("expected error for unknown renderer")
 	}
 }
+
+func (m *mockRenderer) Thinking() *model.Thinking { return nil }

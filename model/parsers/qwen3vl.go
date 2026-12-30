@@ -27,7 +27,6 @@ const (
 type Qwen3VLParser struct {
 	state              qwenParserState
 	buffer             strings.Builder
-	tools              []api.Tool
 	callIndex          int
 	hasThinkingSupport bool
 }
@@ -38,6 +37,13 @@ func (p *Qwen3VLParser) HasToolSupport() bool {
 
 func (p *Qwen3VLParser) HasThinkingSupport() bool {
 	return p.hasThinkingSupport
+}
+
+func (p *Qwen3VLParser) ThinkingClose() []string {
+	if p.state == CollectingThinkingContent {
+		return []string{thinkingCloseTag}
+	}
+	return nil
 }
 
 func (p *Qwen3VLParser) PreservedTokens() []string {
@@ -64,7 +70,6 @@ func (p *Qwen3VLParser) setInitialState(lastMessage *api.Message) {
 }
 
 func (p *Qwen3VLParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
-	p.tools = tools
 	p.callIndex = 0
 	p.setInitialState(lastMessage)
 	return tools
@@ -85,7 +90,7 @@ func (p *Qwen3VLParser) Add(s string, done bool) (content string, thinking strin
 	for _, event := range events {
 		switch event := event.(type) {
 		case qwenEventRawToolCall:
-			toolCall, err := parseJSONToolCall(event, p.tools)
+			toolCall, err := parseJSONToolCall(event)
 			if err != nil {
 				slog.Warn("qwen tool call parsing failed", "error", err)
 				return "", "", nil, err
@@ -256,14 +261,11 @@ func (p *Qwen3VLParser) eat() ([]qwenEvent, bool) {
 	}
 }
 
-func parseJSONToolCall(raw qwenEventRawToolCall, tools []api.Tool) (api.ToolCall, error) {
+func parseJSONToolCall(raw qwenEventRawToolCall) (api.ToolCall, error) {
 	var toolCallFunction api.ToolCallFunction
 	if err := json.Unmarshal([]byte(raw.raw), &toolCallFunction); err != nil {
 		return api.ToolCall{}, err
 	}
 
-	toolCall := api.ToolCall{}
-	toolCall.Function = toolCallFunction
-
-	return toolCall, nil
+	return api.ToolCall{Function: toolCallFunction}, nil
 }

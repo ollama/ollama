@@ -171,6 +171,31 @@ func GetTestEndpoint() (*api.Client, string) {
 		http.DefaultClient), fmt.Sprintf("%s:%s", host, port)
 }
 
+func skipIfRemote(t *testing.T) {
+	t.Helper()
+
+	ollamaHost := os.Getenv("OLLAMA_HOST")
+	if ollamaHost == "" {
+		return
+	}
+	if !strings.Contains(ollamaHost, "://") {
+		ollamaHost = "http://" + ollamaHost
+	}
+	u, err := url.Parse(ollamaHost)
+	if err != nil {
+		t.Skipf("skipping local-server test with unparseable OLLAMA_HOST=%q", os.Getenv("OLLAMA_HOST"))
+	}
+
+	host := u.Hostname()
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		return
+	}
+	t.Skipf("skipping local-server test with remote OLLAMA_HOST=%q", os.Getenv("OLLAMA_HOST"))
+}
+
 // Server lifecycle management
 var (
 	serverMutex sync.Mutex
@@ -180,7 +205,7 @@ var (
 	serverCmd   *exec.Cmd
 )
 
-func startServer(t *testing.T, ctx context.Context, ollamaHost string) error {
+func startServer(t *testing.T, ollamaHost string) error {
 	// Make sure the server has been built
 	CLIName, err := filepath.Abs("../ollama")
 	if err != nil {
@@ -253,10 +278,15 @@ func PullIfMissing(ctx context.Context, client *api.Client, modelName string) er
 	}
 	slog.Info("model missing", "model", modelName)
 
-	stallDuration := 2 * time.Minute // Includes checksum verification, which can take a while on larger models and slower systems.
+	var maxTotal int64
+	stallDuration := pullStallDuration(maxTotal)
 	stallTimer := time.NewTimer(stallDuration)
 	fn := func(resp api.ProgressResponse) error {
 		// fmt.Print(".")
+		if resp.Total > maxTotal {
+			maxTotal = resp.Total
+			stallDuration = pullStallDuration(maxTotal)
+		}
 		if !stallTimer.Reset(stallDuration) {
 			return errors.New("stall was detected, aborting status reporting")
 		}
@@ -276,13 +306,23 @@ func PullIfMissing(ctx context.Context, client *api.Client, modelName string) er
 
 	select {
 	case <-stallTimer.C:
-		return errors.New("download stalled")
+		return fmt.Errorf("download stalled after %s without progress", stallDuration)
 	case <-done:
 		return pullError
 	}
 }
 
-var serverProcMutex sync.Mutex
+func pullStallDuration(total int64) time.Duration {
+	const gibiByte = 1 << 30
+
+	// The base includes checksum verification, which can take a while on
+	// larger models and slower systems.
+	timeout := 2 * time.Minute
+	if total > 0 {
+		timeout += time.Duration((total+gibiByte-1)/gibiByte) * 4 * time.Second
+	}
+	return min(timeout, 15*time.Minute)
+}
 
 // Returns an Client, the testEndpoint, and a cleanup function, fails the test on errors
 // Starts the server if needed
@@ -290,9 +330,7 @@ func InitServerConnection(ctx context.Context, t *testing.T) (*api.Client, strin
 	client, testEndpoint := GetTestEndpoint()
 	cleanup := func() {}
 	if os.Getenv("OLLAMA_TEST_EXISTING") == "" && runtime.GOOS != "windows" {
-		var err error
-		err = startServer(t, ctx, testEndpoint)
-		if err != nil {
+		if err := startServer(t, testEndpoint); err != nil {
 			t.Fatal(err)
 		}
 		cleanup = func() {
@@ -356,13 +394,50 @@ func ChatTestHelper(ctx context.Context, t *testing.T, req api.ChatRequest, anyR
 	DoChat(ctx, t, client, req, anyResp, 30*time.Second, 10*time.Second)
 }
 
+// logThinkingOnFailure collects streamed thinking separately from answer checks.
+func logThinkingOnFailure(t *testing.T) func(string) {
+	var mu sync.Mutex
+	var thinking strings.Builder
+	t.Cleanup(func() {
+		if t.Failed() {
+			mu.Lock()
+			defer mu.Unlock()
+			if thinking.Len() > 0 {
+				t.Logf("thinking output: %s", thinking.String())
+			}
+		}
+	})
+	return func(text string) {
+		mu.Lock()
+		defer mu.Unlock()
+		thinking.WriteString(text)
+	}
+}
+
+// defaultNumPredict bounds requests that do not set num_predict, so thinking loops fail instead of generating to the context limit.
+const defaultNumPredict = 8192
+
 func DoGenerate(ctx context.Context, t *testing.T, client *api.Client, genReq api.GenerateRequest, anyResp []string, initialTimeout, streamTimeout time.Duration) []int {
+	capped := false
+	if _, set := genReq.Options["num_predict"]; !set {
+		capped = true
+		if genReq.Options == nil {
+			genReq.Options = map[string]any{}
+		}
+		genReq.Options["num_predict"] = defaultNumPredict
+	}
+	thinking := logThinkingOnFailure(t)
 	stallTimer := time.NewTimer(initialTimeout)
 	var buf bytes.Buffer
 	var context []int
+	var doneReason string
 	fn := func(response api.GenerateResponse) error {
 		// fmt.Print(".")
+		thinking(response.Thinking)
 		buf.Write([]byte(response.Response))
+		if response.Done {
+			doneReason = response.DoneReason
+		}
 		if !stallTimer.Reset(streamTimeout) {
 			return errors.New("stall was detected while streaming response, aborting")
 		}
@@ -385,6 +460,9 @@ func DoGenerate(ctx context.Context, t *testing.T, client *api.Client, genReq ap
 	verify := func() {
 		// Verify the response contains the expected data
 		response = buf.String()
+		if capped && doneReason == "length" {
+			t.Fatalf("%s: never stopped and hit the default num_predict cap of %d tokens (done_reason %q) in %s request prompt %s", genReq.Model, defaultNumPredict, doneReason, response, genReq.Prompt)
+		}
 		if !containsExpectedResponse(response, anyResp) {
 			t.Fatalf("%s: none of %v found in %s", genReq.Model, anyResp, response)
 		}
@@ -497,13 +575,27 @@ func summarizeMessages(msgs []api.Message) string {
 }
 
 func DoChat(ctx context.Context, t *testing.T, client *api.Client, req api.ChatRequest, anyResp []string, initialTimeout, streamTimeout time.Duration) *api.Message {
+	capped := false
+	if _, set := req.Options["num_predict"]; !set {
+		capped = true
+		if req.Options == nil {
+			req.Options = map[string]any{}
+		}
+		req.Options["num_predict"] = defaultNumPredict
+	}
+	thinking := logThinkingOnFailure(t)
 	stallTimer := time.NewTimer(initialTimeout)
 	var buf bytes.Buffer
 	role := "assistant"
+	var doneReason string
 	fn := func(response api.ChatResponse) error {
 		// fmt.Print(".")
+		thinking(response.Message.Thinking)
 		role = response.Message.Role
 		buf.Write([]byte(response.Message.Content))
+		if response.Done {
+			doneReason = response.DoneReason
+		}
 		if !stallTimer.Reset(streamTimeout) {
 			return errors.New("stall was detected while streaming response, aborting")
 		}
@@ -523,6 +615,9 @@ func DoChat(ctx context.Context, t *testing.T, client *api.Client, req api.ChatR
 	verify := func() {
 		// Verify the response contains the expected data
 		response = buf.String()
+		if capped && doneReason == "length" {
+			t.Fatalf("%s: never stopped and hit the default num_predict cap of %d tokens (done_reason %q) in %q -- request was:%s", req.Model, defaultNumPredict, doneReason, response, summarizeMessages(req.Messages))
+		}
 		if !containsExpectedResponse(response, anyResp) {
 			t.Fatalf("%s: none of %v found in \"%s\" -- request was:%s", req.Model, anyResp, response, summarizeMessages(req.Messages))
 		}
@@ -609,7 +704,7 @@ func preloadGenerateModel(ctx context.Context, t *testing.T, client *api.Client,
 // through and fail the test — we never want to mask a real Mac regression.
 //
 // The fingerprints are the exact wrapper strings produced by the MLX code
-// paths (see x/mlxrunner/server.go, x/mlxrunner/mlx/dynamic.go). Model-level errors
+// paths (see mlxrunner/server.go, mlx/dynamic.go). Model-level errors
 // (unsupported architecture, tensor mismatches, runtime failures) do not
 // contain these strings, so this helper will not mask them.
 func skipIfMLXUnsupported(t *testing.T, err error) {
@@ -618,10 +713,19 @@ func skipIfMLXUnsupported(t *testing.T, err error) {
 		return
 	}
 	targetGOOS, targetGOARCH := targetPlatform()
-	if targetGOOS == "darwin" && targetGOARCH == "arm64" {
-		return
+	if mlxUnsupported(err.Error(), targetGOOS, targetGOARCH, os.Getenv("OLLAMA_TEST_HOST_NVIDIA")) {
+		t.Skipf("MLX not available on target %s/%s (runner %s/%s): %v", targetGOOS, targetGOARCH, runtime.GOOS, runtime.GOARCH, err)
 	}
-	msg := err.Error()
+}
+
+func mlxUnsupported(msg, goos, goarch, nvidia string) bool {
+	if (goos == "darwin" && goarch == "arm64") || strings.Contains(msg, "panic:") {
+		return false
+	}
+	// A broken driver can hide a GPU. Require independent hardware evidence.
+	if strings.Contains(msg, "MLX CUDA initialization failed: no CUDA device available") {
+		return goos == "windows" && nvidia == "absent"
+	}
 	for _, s := range []string{
 		"MLX not available:",
 		"failed to load MLX dynamic library",
@@ -630,7 +734,34 @@ func skipIfMLXUnsupported(t *testing.T, err error) {
 		"MLX is not supported on",
 	} {
 		if strings.Contains(msg, s) {
-			t.Skipf("MLX not available on target %s/%s (runner %s/%s): %v", targetGOOS, targetGOARCH, runtime.GOOS, runtime.GOARCH, err)
+			return true
+		}
+	}
+	return false
+}
+
+func TestMLXUnsupported(t *testing.T) {
+	const missing = "mlx runner failed: Error: MLX CUDA initialization failed: no CUDA device available"
+	const noLibrary = "MLX not available: failed to load MLX dynamic library"
+
+	for _, tc := range []struct {
+		goos, arch, nvidia, msg string
+		skip                    bool
+	}{
+		{"windows", "amd64", "absent", missing, true},
+		{"windows", "amd64", "present", missing, false},
+		{"windows", "amd64", "", missing, false},
+		{"windows", "amd64", "unknown", missing, false},
+		{"linux", "amd64", "absent", missing, false},
+		{"darwin", "arm64", "absent", noLibrary, false},
+		{"windows", "amd64", "absent", "panic: mlx: string pointer is null", false},
+		{"windows", "amd64", "absent", "panic: " + missing, false},
+		{"windows", "amd64", "absent", "CUDA driver version is insufficient for CUDA runtime version", false},
+		{"windows", "amd64", "absent", "MLX CUDA initialization failed: CUDA device sm_61 is not supported", false},
+		{"windows", "amd64", "", noLibrary, true},
+	} {
+		if got := mlxUnsupported(tc.msg, tc.goos, tc.arch, tc.nvidia); got != tc.skip {
+			t.Errorf("%s/%s NVIDIA=%q: %q: skip = %v, want %v", tc.goos, tc.arch, tc.nvidia, tc.msg, got, tc.skip)
 		}
 	}
 }
@@ -691,10 +822,14 @@ func skipIfModelTooLargeForVRAM(ctx context.Context, t *testing.T, client *api.C
 		t.Fatalf("list models failed %v", err)
 	}
 	for _, m := range resp.Models {
-		if m.Name == modelName && float32(m.Size)*0.75 > float32(maxVram) {
+		if sameModelName(m.Name, modelName) && float32(m.Size)*0.75 > float32(maxVram) {
 			t.Skipf("model %s is too large %s for available VRAM %s", modelName, format.HumanBytes(m.Size), format.HumanBytes(int64(maxVram)))
 		}
 	}
+}
+
+func sameModelName(a, b string) bool {
+	return a == b || strings.TrimSuffix(a, ":latest") == strings.TrimSuffix(b, ":latest")
 }
 
 func skipUnderMinVRAM(t *testing.T, gb uint64) {

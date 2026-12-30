@@ -1,6 +1,12 @@
-#include <winver.h>
+// The app's name and icon, for Windows to show. They're built into the app from
+// cmd/app/ollama_windows_*.syso, made here with llvm-mingw's windres:
+//
+//	windres -F pe-x86-64 ollama.rc cmd/app/ollama_windows_amd64.syso
+//	windres -F aarch64-w64-mingw32 ollama.rc cmd/app/ollama_windows_arm64.syso
 
-VS_VERSION_INFO VERSIONINFO
+1 ICON "assets/app.ico"
+
+1 VERSIONINFO
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L

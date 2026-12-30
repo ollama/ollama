@@ -17,11 +17,10 @@ import (
 )
 
 func TestWebToolsRequireApproval(t *testing.T) {
-	if !coreagent.ToolRequiresApproval((&WebSearch{}), map[string]any{"query": "ollama"}) {
-		t.Fatal("web search should require approval")
-	}
-	if !coreagent.ToolRequiresApproval((&WebFetch{}), map[string]any{"url": "https://ollama.com"}) {
-		t.Fatal("web fetch should require approval")
+	for _, tc := range webToolCases {
+		if !tc.tool.RequiresApproval(tc.args, "") || tc.tool.ApprovalScopeIn(tc.args, "") != tc.tool.Name() {
+			t.Errorf("%s should prompt with a grant scoped to that web tool", tc.tool.Name())
+		}
 	}
 }
 
@@ -36,9 +35,7 @@ var webToolCases = []struct {
 	{"fetch", &WebFetch{}, map[string]any{"url": "https://ollama.com"}, "/api/experimental/web_fetch", "web fetch is unavailable"},
 }
 
-// enableWebToolsForTest isolates web tool tests from the runner's cloud
-// policy. In particular, Windows can inherit both OLLAMA_NO_CLOUD and a
-// server.json from USERPROFILE.
+// Windows runners may inherit cloud settings from both the environment and USERPROFILE.
 func enableWebToolsForTest(t *testing.T) {
 	t.Helper()
 
@@ -53,8 +50,6 @@ func enableWebToolsForTest(t *testing.T) {
 	envconfig.ReloadServerConfig()
 }
 
-// runWebTool executes tool against a stub server that responds to every
-// request with status and body, returning the resulting error.
 func runWebTool(t *testing.T, tool coreagent.Tool, args map[string]any, path string, status int, body string) error {
 	t.Helper()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -103,8 +98,7 @@ func TestWebToolsPreserveNonAuthenticationErrors(t *testing.T) {
 }
 
 func TestWebToolsIgnoreInheritedCloudPolicy(t *testing.T) {
-	// This cleanup is registered before the test environment, so it restores
-	// the server config cache after t.Setenv restores the runner's values.
+	// Restore the cached config after t.Setenv restores the environment.
 	t.Cleanup(envconfig.ReloadServerConfig)
 
 	home := t.TempDir()
@@ -148,10 +142,6 @@ func TestWebFetchRejectsUnsupportedScheme(t *testing.T) {
 			if tt.wantErr && err == nil {
 				t.Fatal("expected unsupported scheme to be rejected")
 			}
-			// For allowed schemes we expect an error only from the missing
-			// server/auth path, not from scheme validation. The http/https
-			// cases reach the client and may fail on connection/auth; we only
-			// assert that the error is NOT a scheme error.
 			if !tt.wantErr && err != nil && strings.Contains(err.Error(), "unsupported URL scheme") {
 				t.Fatalf("http/https rejected as unsupported: %v", err)
 			}

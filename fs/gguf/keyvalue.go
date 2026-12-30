@@ -18,6 +18,11 @@ type Value struct {
 	value any
 }
 
+// Any returns Value as stored, without conversion. If it is not set, it returns nil.
+func (v Value) Any() any {
+	return v.value
+}
+
 func value[T any](v Value, kinds ...reflect.Kind) (t T) {
 	vv := reflect.ValueOf(v.value)
 	if slices.Contains(kinds, vv.Kind()) {
@@ -83,12 +88,6 @@ func (v Value) Uints() (u64s []uint64) {
 // Float returns Value as a float. If it is not a float, it returns 0.
 func (v Value) Float() float64 {
 	return value[float64](v, reflect.Float32, reflect.Float64)
-}
-
-// FloatOK converts a float value to float64 and reports whether the underlying
-// type was a float.
-func (v Value) FloatOK() (float64, bool) {
-	return valueOK[float64](v, reflect.Float32, reflect.Float64)
 }
 
 // Floats returns Value as a float slice. If it is not a float slice, it returns nil.

@@ -7,20 +7,28 @@ description: Use Ollama models in Claude on macOS.
 ## Prerequisites
 
 - [Ollama](https://ollama.com/download/). Windows support coming soon.
-- To use a local model, [download it](/quickstart#3-start-a-chat) before setup.
+- To use a local model, [download it](/quickstart#run-a-model-locally) before setup.
 - To use a cloud model, sign in to Ollama and enable cloud models. Some models require a [paid plan](https://ollama.com/pricing).
 
 If Claude is not installed, Ollama offers to download it during setup.
 
 ## Set up Claude
 
-1. Open Ollama and select **Apps**.
-2. Toggle Claude to On.
-3. If Claude is not installed, Ollama will download and finish the installation.
+On macOS, run this command in a terminal. You can also copy it from **Apps** in Ollama.
+
+```shell
+ollama launch claude-desktop
+```
+
+Follow the prompts to install or restart Claude. If cloud models are disabled, specify a local model as shown below.
 
 ## Switch models
 
-Open Ollama **Settings**. Under **Apps**, choose a model you want to use, then select **Restart Claude**. You can assign the same Ollama model to more than one option.
+Choose an available model in Claude. To add a specific model, replace `<model>` with its name and run the following command. Restart Claude when prompted.
+
+```shell
+ollama launch claude-desktop --model <model>
+```
 
 ## Supported features
 
@@ -31,12 +39,8 @@ Open Ollama **Settings**. Under **Apps**, choose a model you want to use, then s
 
 ## Disconnect Claude
 
-Open Ollama **Apps** and turn Claude off. Ollama restores Claude's previous configuration. If Claude is open, Ollama asks to restart it so the change takes effect.
-
-You can also restore Claude from the terminal:
+Claude stays configured to use Ollama after you quit Ollama. To restore Claude's previous settings, run the following command and restart Claude when prompted.
 
 ```shell
 ollama launch claude-desktop --restore
 ```
-
-Quitting Ollama while Claude is connected also restores Claude's usual configuration.

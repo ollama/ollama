@@ -197,8 +197,8 @@ var (
 	cudaRuntimeSORegex = regexp.MustCompile(`^libcudart\.so\.(\d+)(?:\.(\d+))?`)
 	// CUDA 11 and earlier put the minor version in the runtime DLL name
 	// (cudart64_110.dll). CUDA 12 and later only carry the major
-	// (cudart64_12.dll), so the minor is not knowable from the file layout.
-	cudaRuntimeDLLRegex = regexp.MustCompile(`^cudart64_(\d{2})(\d)?\.dll$`)
+	// (cudart64_12.dll), so the minor is not knowable from the DLL name.
+	cudaRuntimeDLLRegex = regexp.MustCompile(`^cudart64_(\d{2})(\d?)\.dll$`)
 	cudaRuntimeDirRegex = regexp.MustCompile(`^cuda_v(\d+)$`)
 )
 
@@ -268,7 +268,7 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 	for _, arch := range cudaArchs {
 		cudaArchSet[strings.TrimSpace(arch)] = true
 	}
-	cudaRuntimeMajor, cudaRuntimeMinor, hasCUDARuntime := cudaRuntimeVersion(libDirs)
+	cuda := readCUDABuild(libDirs)
 
 	// Parse stdout device lines
 	var devices []ml.DeviceInfo
@@ -363,10 +363,10 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 			setROCmGFXTarget(&dev, nativeDevice.GFXTarget)
 		}
 		setROCmGFXTarget(&dev, rocmGFXOverride)
-		if library == "CUDA" && dev.DriverMajor == 0 && hasCUDARuntime {
-			dev.DriverMajor = cudaRuntimeMajor
-			if cudaRuntimeMinor != cudaRuntimeMinorUnknown {
-				dev.DriverMinor = cudaRuntimeMinor
+		if library == "CUDA" && dev.DriverMajor == 0 {
+			dev.DriverMajor = cuda.Major
+			if cuda.Minor != cudaRuntimeMinorUnknown {
+				dev.DriverMinor = cuda.Minor
 			}
 		}
 
