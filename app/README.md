@@ -38,16 +38,6 @@ The app loads the UI from http://localhost:5173. Use the desktop window to test 
 
 ## Build
 
-### Third-party notices
-
-**Settings → Open source licenses** opens `THIRD_PARTY_NOTICES.txt` from
-`Contents/Resources` on macOS or `lib\ollama` on Windows. Desktop packaging
-combines the existing Go and native notices with the bundled UI licenses
-collected by Vite.
-
-If a package omits its license text or embeds separately licensed assets,
-include the upstream notice in `ui/app/licenses/` and reference it from
-`ui/app/licenses/index.js`.
 
 ### Windows
 
