@@ -5,21 +5,15 @@ import ReactMarkdown, {
   type Options,
 } from "react-markdown";
 import rehypeKatex from "rehype-katex";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
 import { Guard } from "./Guard";
 import { Highlight } from "./Highlight";
-import { markup } from "./markup";
+import { plugins } from "./markup";
 import { CopyButton } from "./ui";
 
 // These stay the same from one drawing to the next, so a reply streaming in
 // keeps the links and code it has rather than making them again. A formula
 // that can't be drawn shows as it was written.
-const plugins: Options["remarkPlugins"] = [
-  remarkGfm,
-  [remarkMath, { singleDollarTextMath: false }],
-];
 const formulas: Options["rehypePlugins"] = [
   [rehypeKatex, { errorColor: "inherit", strict: false, maxSize: 40 }],
 ];
@@ -104,7 +98,8 @@ function Code({ children }: { children?: ReactNode }) {
 // would tell its site whatever the model put in the address.
 //
 // A reply streaming in (live) shows at a steady pace however its words
-// arrive, with unfinished markup hidden. Once it ends, show what was written.
+// arrive, with unfinished markup hidden. A link cut off mid-address shows
+// only its label, even if the reply stops there.
 export const Markdown = memo(function Markdown({
   text,
   live = false,
@@ -142,11 +137,11 @@ const Piece = memo(function Piece({
 }) {
   return (
     <ReactMarkdown
-      remarkPlugins={plugins}
+      remarkPlugins={plugins(text, live)}
       rehypePlugins={formulas}
       components={components}
     >
-      {markup(text, live)}
+      {text}
     </ReactMarkdown>
   );
 });
@@ -160,6 +155,11 @@ const Piece = memo(function Piece({
 const enough = 1000;
 const whole = /^ {0,3}\[[^\]]+\]:|<(?:!--|pre|script|style|textarea)/i;
 export function pieces(text: string): string[] {
+  if (
+    text.length < enough ||
+    whole.test(text.slice(text.lastIndexOf("\n") + 1))
+  )
+    return [text];
   const out: string[] = [];
   let from = 0;
   let fence = "";

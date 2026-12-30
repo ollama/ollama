@@ -1,150 +1,195 @@
-import { parse, postprocess, preprocess } from "micromark";
-import { gfm } from "micromark-extension-gfm";
-import { math } from "./math";
+import type { PhrasingContent, Root } from "mdast";
+import type {} from "micromark-extension-math";
+import { markdownLineEnding } from "micromark-util-character";
+import type {
+  Construct,
+  Extension,
+  State,
+  TokenType,
+} from "micromark-util-types";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import remarkParse from "remark-parse";
+import { unified, type Plugin, type PluggableList } from "unified";
+import { visit } from "unist-util-visit";
 
-const extensions = [gfm()];
-const literal = new Set([
-  "codeText",
-  "codeFenced",
-  "codeIndented",
-  "resource",
-  "definition",
-  "reference",
-  "autolink",
-  "literalAutolink",
-]);
-
-// Use the same Markdown tokenizer as react-markdown. Only prose can contain
-// formulas. While a reply streams in, keep code, addresses and whole formulas
-// out of the way of tidy, even in a list or quote or an unfinished fence.
-export function markup(text: string, live: boolean): string {
-  if (!live && !/[$\\]/.test(text)) return text;
-  // A long code block can arrive a few characters per frame. If the piece
-  // starts with a fence and there's no possible closer, it's all code.
-  const fence = /^ {0,3}(`{3,}|~{3,})[\w.+-]*\r?\n/.exec(text);
-  if (fence && !text.includes(fence[1], fence[0].length)) return text;
-
-  const kept: string[] = [];
-  const keep = (s: string) => {
-    kept.push(s);
-    return `\uE000${kept.length - 1}\uE001`;
-  };
-  const restore = (s: string) =>
-    s.replace(/\uE000(\d+)\uE001/g, (_, n: string) => kept[Number(n)]);
-  // Escape the marker itself when it occurs in the reply.
-  const plain = (s: string) => s.replace(/\uE000/g, keep);
-  let pending = "";
-  const prose = (s: string, last: boolean) => {
-    const rendered = math(pending + plain(s), live && last);
-    pending = "";
-    // A formula can contain a saved link destination. Restore it before
-    // setting the whole formula aside for streaming cleanup.
-    return live
-      ? rendered.replace(/\$\$[\s\S]*?\$\$/g, (tex) => keep(restore(tex)))
-      : rendered;
-  };
-  let out = "";
-  let from = 0;
-  let afterCode = 0;
-  // A single trailing newline doesn't end a paragraph.
-  let inlineStart = text.lastIndexOf("\n", text.length - 2) + 1;
-  // Skip the extra parse for plain text.
-  if (/[`<\]\t@]|~~~| {4}|https?:\/\/|www\./i.test(text)) {
-    const chunks = preprocess()(text, undefined, true);
-    const events = postprocess(parse({ extensions }).document().write(chunks));
-    for (const [kind, token] of events) {
-      if (kind !== "enter") continue;
-      // An inline code span can cross lines within a paragraph.
-      if (token.type === "paragraph" && token.end.offset >= inlineStart) {
-        inlineStart = token.start.offset;
-      }
-      if (!literal.has(token.type)) continue;
-      const start = token.start.offset;
-      if (start < from) continue;
-      const before = text.slice(from, start);
-      from = token.end.offset;
-      const value = text.slice(start, from);
-      // Markdown reads [f](x) in $T[f](x)$ as a link. Hide its destination
-      // without separating the opening and closing formula delimiters.
-      if (token.type === "resource" || token.type === "reference") {
-        pending += plain(before) + keep(value);
-        continue;
-      }
-      out += prose(before, false) + keep(value);
-      if (token.type === "codeFenced" || token.type === "codeIndented") {
-        afterCode = out.length;
-      }
-    }
-  }
-  // The parser only recognizes a code span once both ends have arrived.
-  // While streaming, supply any missing closing backticks.
-  const tail = Math.max(from, inlineStart);
-  const open = live && /(?<![\\`])`+/.exec(text.slice(tail));
-  if (open) {
-    const start = tail + open.index;
-    out += prose(text.slice(from, start), false);
-    const code = text.slice(start + open[0].length).replace(/`+$/, "");
-    if (code) out += keep(open[0] + code + open[0]);
-  } else {
-    out += prose(text.slice(from), true);
-  }
-  if (live) out = out.slice(0, afterCode) + tidy(out.slice(afterCode));
-  return restore(out);
+export function plugins(text: string, live: boolean): PluggableList {
+  return [
+    remarkGfm,
+    [remarkMath, { singleDollarTextMath: false }],
+    [reply, text, live],
+  ];
 }
 
-// begun says a reply streaming in has something to show yet.
+const reply: Plugin<[string, boolean], Root> = function (text, live) {
+  const split: RegExpExecArray[] = [];
+  this.data("micromarkExtensions")!.push(syntax(text, live, split));
+  return (tree) => {
+    // Markdown reads blocks first. If a table divider or list marker split
+    // a formula, retry this piece with the bar or line break written as TeX.
+    if (split.length) {
+      for (const match of split.reverse()) {
+        const tex = match[0]
+          .replace(/(?<!\\)\|/g, "\\vert{}")
+          .replace(/\r?\n[ \t]*(?=[+-]\s)/g, " ");
+        text =
+          text.slice(0, match.index) +
+          tex +
+          text.slice(match.index + match[0].length);
+      }
+      tree = unified().use(remarkParse).use(plugins(text, live)).parse(text);
+    }
+    const end = text.trimEnd().length;
+    visit(tree, (node, _, parent) => {
+      if (node.type === "inlineMath") {
+        const at = node.position!.start.offset!;
+        const mark = text.slice(at, at + 2);
+        const alone =
+          parent?.type === "paragraph" && parent.children.length === 1;
+        if (mark === "\\[" || (alone && (mark === "$$" || mark === "\\("))) {
+          node.data!.hProperties = { className: ["math-display"] };
+        }
+      }
+      // Only the last block can be unfinished, including inside a quote or list.
+      if (!live || !parent || (node.position?.end.offset ?? 0) < end) return;
+      if (node.type === "paragraph") tidy(node.children);
+      if (node.type === "math" && !/\n[ \t]*\${2,}\s*$/.test(text))
+        parent.children.pop();
+      if (
+        (node.type === "listItem" ||
+          node.type === "heading" ||
+          node.type === "paragraph") &&
+        !node.children.length
+      )
+        parent.children.pop();
+    });
+    return tree;
+  };
+};
+
+// Extend an open bold or struck span over the remaining inline nodes.
+function tidy(children: PhrasingContent[]) {
+  for (let i = children.length - 1; i >= 0; i--) {
+    const part = children[i];
+    if (part.type !== "text") continue;
+    if (children.length === 1 && !begun(part.value)) {
+      children.pop();
+      return;
+    }
+    const open = /(\*\*|~~)(\S.*)?$/.exec(part.value);
+    if (!open) continue;
+    part.value = part.value.slice(0, open.index);
+    const rest = children.splice(i + 1);
+    if (open[2]) rest.unshift({ type: "text", value: open[2] });
+    const type = open[1] === "**" ? "strong" : "delete";
+    if (rest.length) children.push({ type, children: rest });
+  }
+  const last = children.at(-1);
+  if (last?.type === "text") last.value = last.value.trimEnd();
+}
+
+// A heading, list item or table waits until there's something to show.
 export function begun(text = ""): boolean {
-  const first = text.trimStart();
-  return first !== "`" && first !== "``" && !!tidy(first).trim();
+  return (
+    !!text.trim() &&
+    !/^\s*(?:`{1,2}|\*\*|~~|[-*+>]|\d+[.)]|#{1,6}|\|[^\n]*)\s*$/.test(text)
+  );
 }
 
-// Only the last paragraph can be unfinished. Close bold and struck spans,
-// show a link's text while its address arrives, and wait for the rest of
-// a list item, heading or table before showing its marker.
-function tidy(text: string): string {
-  const gap = text.lastIndexOf("\n\n");
-  const cut = gap < 0 ? 0 : gap + 2;
-  const head = text.slice(0, cut);
-  let tail = text.slice(cut);
+const content = {
+  mathText: "mathTextData",
+  codeText: "codeTextData",
+  labelMarker: "chunkText",
+} as const;
 
-  // A table's top waits until the line under it says it's a table.
-  if (/^ {0,3}\|/.test(tail) && !/^ {0,3}\|? *:?-+:? *\|/m.test(tail)) {
-    return head.trimEnd();
+// Recognize TeX wherever Markdown allows inline syntax. A formula takes
+// precedence over links in its contents, but never starts in code or a URL.
+function syntax(
+  source: string,
+  live: boolean,
+  split: RegExpExecArray[],
+): Extension {
+  const dollar =
+    /(?<![\\$\w])\$(?![\s$])((?:\\.|[^$\\\n])+?)(?<!\s)\$(?![\w$])/dy;
+  const parens = /\\\(\s*(\S.*?)(?<!\s)\s*\\\)/dsy;
+  const brackets = /\\\[\s*(\S.*?)(?<!\s)\s*\\\]/dsy;
+  const dollars = [span(dollar)];
+  const slashes = [span(parens), span(brackets)];
+  if (live) {
+    // Wait for unfinished math, except for prices and names like $PATH.
+    const pending = /(?<![\\$\w])\$(?![\s$\d]|[A-Z]{2})[^$\n]{0,200}$/dy;
+    dollars.push(span(pending), span(/\$\$(?:(?!\$\$).)*$/dsy));
+    slashes.push(span(/\\[[(].*$/dsy));
   }
-  tail = unlinked(tail);
-  // A last line that's only a mark, or one and the start of its box or of
-  // bold text.
-  tail = tail.replace(
-    /(^|\n)[ \t]*([-*+]|\d+[.)]|#{1,6}|>)([ \t]+(\[[ xX]\][ \t]*)?[*_~`]*)?$/,
-    "$1",
-  );
-  for (const mark of ["**", "~~"]) {
-    if (tail.split(mark).length % 2 === 0) {
-      tail = tail.trimEnd();
-      tail = tail.endsWith(mark) ? tail.slice(0, -mark.length) : tail + mark;
-    }
-  }
-  return head + tail;
-}
+  // A reply can stop mid-address. Parse the label and omit the partial URL
+  // before GFM can turn it into a working link.
+  const address = /!?\[((?:[^\[\]\n]|\[[^\]\n]*\])*)\]\([^)\n]*\r?\n?$/dy;
+  const link = span(address, "labelMarker");
+  return {
+    text: {
+      33: link, // !
+      36: dollars, // $
+      91: link, // [
+      92: slashes, // backslash
+      96: live ? [span(/`+(.*?)`*$/dsy, "codeText")] : [], // backtick
+    },
+  };
 
-// unlinked has a link or image that isn't finished as only its text.
-function unlinked(text: string): string {
-  const bare = (at: number, end: number) =>
-    text.slice(0, text[at - 1] === "!" ? at - 1 : at) + text.slice(at + 1, end);
-  const line = text.lastIndexOf("\n") + 1;
-  // The first with an address that's still open.
-  let to = text.indexOf("](", Math.max(line, text.lastIndexOf(")") + 1));
-  for (; to >= 0; to = text.indexOf("](", to + 2)) {
-    const from = Math.max(line, to && text.lastIndexOf("]", to - 1) + 1);
-    const at = text.slice(from, to).indexOf("[");
-    if (at < 0) continue;
-    text = bare(from + at, to);
-    break;
+  // A sticky pattern matches only at the parser's cursor. Its first capture
+  // holds the content, if any. Markdown decides where the block ends.
+  function span(
+    pattern: RegExp,
+    type: keyof typeof content = "mathText",
+  ): Construct {
+    return {
+      // Prefer Markdown's own code span when the closing ticks have arrived.
+      add: type === "codeText" ? "after" : "before",
+      tokenize(effects, ok, nok) {
+        pattern.lastIndex = this.now().offset;
+        const match = pattern.exec(source);
+        if (!match) return nok;
+        const end = pattern.lastIndex;
+        const [from, to] = match.indices![1] ?? [-1, -1];
+        // A delimiter has no visible content. A pending formula consists
+        // entirely of a delimiter until its other end arrives.
+        const outer = from === to ? "mathTextSequence" : type;
+        effects.enter(outer);
+        let token: TokenType | undefined;
+        const read: State = (code) => {
+          const at = this.now().offset;
+          const done = at >= end || code === null;
+          const next =
+            at >= from && at < to ? content[type] : "mathTextSequence";
+          if (token && (done || next !== token)) effects.exit(token);
+          if (done) {
+            if (at < end && !/^\r?\n?$/.test(source.slice(at))) {
+              if (
+                outer === "mathText" &&
+                /^[ \t]*(?:\||\r?\n[ \t]*[+-]\s)/.test(source.slice(at))
+              )
+                split.push(match);
+              return nok(code);
+            }
+            effects.exit(outer);
+            return ok(code);
+          }
+          if (token !== next) {
+            effects.enter(
+              next,
+              next === "chunkText" ? { contentType: "text" } : undefined,
+            );
+            token = next;
+          }
+          effects.consume(code);
+          // Each line must end on a token boundary.
+          if (markdownLineEnding(code)) {
+            effects.exit(next);
+            token = undefined;
+          }
+          return read;
+        };
+        return read;
+      },
+    };
   }
-  // A bracket before a closing parenthesis may be an interval like [0, 1).
-  const at = text.indexOf(
-    "[",
-    Math.max(line, text.lastIndexOf("]") + 1, text.lastIndexOf(")") + 1),
-  );
-  return at < 0 ? text : bare(at, text.length);
 }
