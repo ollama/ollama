@@ -207,6 +207,21 @@ test("prices and shell variables stay literal while unfinished math waits", () =
   }
 });
 
+test("a dollar sign in parentheses isn't part of a formula", () => {
+  const text = "The price ($) and the cost ($) are listed.";
+  for (const live of [true, false]) {
+    assert.equal(render(text, live), "<p>" + text + "</p>");
+    const table = render(
+      "| Price ($) | Cost ($) |\n|---|---|\n| $5 | A ($) |",
+      live,
+    );
+    assert.match(table, /<th>Price \(\$\)<\/th><th>Cost \(\$\)<\/th>/);
+    assert.match(table, /<td>\$5<\/td><td>A \(\$\)<\/td>/);
+  }
+  assert.equal(render("The price ($) is", true), "<p>The price ($) is</p>");
+  assert.deepEqual(formulas(render("so ($x$) and ($f(x)$)")), ["x", "f(x)"]);
+});
+
 test("a bar in a formula never adds a column to a table header or row", () => {
   for (const header of ["Symbol", "$P(A|B)$"]) {
     const table =

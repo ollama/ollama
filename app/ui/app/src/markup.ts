@@ -175,14 +175,14 @@ function syntax(
   // A pipe in a header can prevent GFM from recognizing the table at all.
   const table = /^[ \t>]*(?:\|[ \t]*:?-+|:?-+:?[ \t]*\|)/m.test(source);
   const dollar =
-    /(?<![\\$\w])\$(?![\s$])((?:\\.|[^$\\\n])+?)(?<!\s)\$(?![\w$])/dy;
+    /(?<![\\$\w])\$(?![\s$)])((?:\\.|[^$\\\n])+?)(?<![\s(])\$(?![\w$])/dy;
   const parens = /\\\(\s*(\S.*?)(?<!\s)\s*\\\)/dsy;
   const brackets = /\\\[\s*(\S.*?)(?<!\s)\s*\\\]/dsy;
   const dollars = [span(dollar)];
   const slashes = [span(parens), span(brackets)];
   if (live) {
     // Wait for unfinished math, except for prices and names like $PATH.
-    const pending = /(?<![\\$\w])\$(?![\s$\d]|[A-Z]{2})[^$\n]{0,200}$/dy;
+    const pending = /(?<![\\$\w])\$(?![\s$)\d]|[A-Z]{2})[^$\n]{0,200}$/dy;
     dollars.push(span(pending), span(/\$\$(?:(?!\$\$).)*$/dsy));
     slashes.push(span(/\\[[(].*$/dsy));
   }
