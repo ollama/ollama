@@ -1499,6 +1499,49 @@ func TestSchedAlreadyCanceled(t *testing.T) {
 	require.Empty(t, scenario1a.req.successCh)
 }
 
+func TestSchedZeroQueueDoesNotBlockExpiration(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_QUEUE", "0")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	s := InitScheduler(ctx)
+	runner := &runnerRef{
+		modelKey:        "model",
+		refCount:        1,
+		sessionDuration: 0,
+	}
+	s.loaded["model"] = runner
+	unloaded := make(chan struct{})
+	runner.unloaded = func() {
+		close(unloaded)
+	}
+
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	reqCancel()
+	req := &LlmRequest{
+		ctx:   reqCtx,
+		model: &Model{ModelPath: "model"},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		s.processCompleted(ctx)
+		close(done)
+	}()
+
+	s.finishedReqCh <- req
+
+	select {
+	case <-unloaded:
+	case <-time.After(100 * time.Millisecond):
+		cancel()
+		t.Fatal("scheduler completion loop blocked while expiring an idle runner")
+	}
+	<-s.unloadedCh
+	cancel()
+	<-done
+}
+
 // hasLoadedRunner is a test helper that checks if any runner is loaded.
 func hasLoadedRunner(s *Scheduler) bool {
 	s.loadedMu.Lock()

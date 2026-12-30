@@ -123,11 +123,12 @@ var ErrMaxQueue = errors.New("server busy, please try again.  maximum pending re
 
 func InitScheduler(ctx context.Context) *Scheduler {
 	maxQueue := envconfig.MaxQueue()
+	internalQueue := max(1, maxQueue)
 	sched := &Scheduler{
 		pendingReqCh:    make(chan *LlmRequest, maxQueue),
-		finishedReqCh:   make(chan *LlmRequest, maxQueue),
-		expiredCh:       make(chan *runnerRef, maxQueue),
-		unloadedCh:      make(chan any, maxQueue),
+		finishedReqCh:   make(chan *LlmRequest, internalQueue),
+		expiredCh:       make(chan *runnerRef, internalQueue),
+		unloadedCh:      make(chan any, internalQueue),
 		cachePruneCh:    make(chan struct{}, 1),
 		loaded:          make(map[string]*runnerRef),
 		newServerFn:     llm.NewLlamaServer,
