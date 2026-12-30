@@ -46,6 +46,7 @@ import {
   amount,
   askCard,
   base,
+  elapsed,
   isCloud,
   modelName,
   tilde,
@@ -1291,10 +1292,10 @@ function ProblemCard({
 const stepButton =
   "inline-flex max-w-full items-center gap-1.5 text-[15px] leading-6 text-muted hover:enabled:text-ink disabled:opacity-100";
 
-// Thinking opens like a tool step. Only developer mode shows the time.
+// Thinking opens like a tool step. Only developer mode shows a running timer.
 function Thinking({
   text,
-  from = 0,
+  from,
   until,
   live,
 }: {
@@ -1307,11 +1308,12 @@ function Thinking({
   const developer = useStore((s) => !!s.app?.prefs.developer);
   const now = useNow(developer && !!live);
   if (!live && !text.trim()) return null;
-  const secs =
-    developer && from
-      ? Math.max(0, Math.round(((live ? now : (until ?? from)) - from) / 1000))
-      : 0;
-  const label = live ? "Thinking" : secs ? `Thought for ${secs}s` : "Thought";
+  const duration = elapsed(from, live ? now : until);
+  const label = live
+    ? "Thinking"
+    : duration
+      ? `Thought for ${duration}`
+      : "Thought";
   return (
     <div className="flex flex-col items-start gap-2">
       <div className="flex items-center gap-2.5 text-[13px] text-muted">
@@ -1328,7 +1330,9 @@ function Thinking({
             weight="semibold"
           />
         </button>
-        {live && secs > 0 && <span className="tabular-nums">{secs}s</span>}
+        {live && developer && duration && (
+          <span className="tabular-nums">{duration}</span>
+        )}
       </div>
       {open && (
         <div className="max-h-[260px] w-full overflow-y-auto border-l-2 border-line pl-3 text-[13.5px] leading-[1.55] whitespace-pre-wrap text-muted select-text">

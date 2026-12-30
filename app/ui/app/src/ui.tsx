@@ -410,6 +410,17 @@ export function tokens(n: number, k = 1000): string {
   return (x < 100 ? x.toFixed(1).replace(/\.0$/, "") : x.toFixed(0)) + unit;
 }
 
+// elapsed formats the time between two block timestamps, when known.
+export function elapsed(from?: number, until?: number): string {
+  if (!from || !until || until <= from) return "";
+  if (until - from < 1000) return "<1s";
+  const seconds = Math.round((until - from) / 1000);
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor(seconds / 60) % 60;
+  const s = seconds % 60;
+  return (h ? `${h}h` : "") + (m ? `${m}m` : "") + (s ? `${s}s` : "");
+}
+
 // when is a day and time, as between the messages of a chat: Today 8:44
 // PM, then Yesterday, then the date.
 export function when(at: number): string {

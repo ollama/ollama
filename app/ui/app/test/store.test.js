@@ -37,7 +37,8 @@ Object.assign(globalThis, {
   document: { documentElement: { dataset: {} }, getElementById: () => null },
   localStorage: { getItem: () => null, setItem: nothing },
   getComputedStyle: () => ({ getPropertyValue: () => "" }),
-  matchMedia: () => ({ matches: true }),
+  devicePixelRatio: 1,
+  matchMedia: () => ({ matches: true, addEventListener: nothing }),
   CSS: { supports: () => false },
 });
 
@@ -65,6 +66,20 @@ test("thinking is shown by default and respects an explicit opt-out", async (t) 
   );
   const hidden = await vite.ssrLoadModule("/src/store.ts?hidden");
   assert.equal(hidden.get().thinking, false);
+});
+
+test("thinking durations use compact units and require both timestamps", async () => {
+  const { elapsed } = await vite.ssrLoadModule("/src/ui.tsx");
+  const start = 1000;
+  assert.equal(elapsed(start, start + 240), "<1s");
+  assert.equal(elapsed(start, start + 10_000), "10s");
+  assert.equal(elapsed(start, start + 59_800), "1m");
+  assert.equal(elapsed(start, start + 181_000), "3m1s");
+  assert.equal(elapsed(start, start + 3_601_000), "1h1s");
+  assert.equal(elapsed(start, undefined), "");
+  assert.equal(elapsed(undefined, start), "");
+  assert.equal(elapsed(start, start), "");
+  assert.equal(elapsed(start, start - 1), "");
 });
 
 test("the sidebar shows the update banner three minor versions behind", () => {
