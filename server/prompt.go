@@ -79,7 +79,7 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 				}
 			}
 
-			if ctxLen <= opts.NumCtx {
+			if chatPromptFits(m, opts, msgs[i:], ctxLen) {
 				currMsgIdx = i
 				break
 			}
@@ -131,6 +131,22 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 	}
 
 	return p, media, nil, nil
+}
+
+// chatPromptFits reports whether msgs, ctxLen tokens long, can be sent as is.
+// Without context shift the answer must fit too, so an eighth is kept free
+// unless that would drop the last user message.
+func chatPromptFits(m *Model, opts *api.Options, msgs []api.Message, ctxLen int) bool {
+	limit := opts.NumCtx
+	isUser := func(msg api.Message) bool { return msg.Role == "user" }
+	if !resolveContextShift(nil, m) && slices.ContainsFunc(msgs[1:], isUser) {
+		reserve := opts.NumCtx / 8
+		if opts.NumPredict > 0 {
+			reserve = min(reserve, opts.NumPredict)
+		}
+		limit -= reserve
+	}
+	return ctxLen <= limit
 }
 
 // renderPromptSegments returns nil unless the model's renderer provides

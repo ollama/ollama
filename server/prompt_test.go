@@ -912,3 +912,63 @@ func TestChatPromptNemoChonkDeveloperIsSystem(t *testing.T) {
 		t.Errorf("developer prompt %q, system prompt %q", dev, sys)
 	}
 }
+
+func TestChatTruncationLeavesRoomForAnswer(t *testing.T) {
+	tmpl, err := template.Parse(`{{ range .Messages }}{{ .Content }} {{ end }}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := Model{Template: tmpl}
+	vision := Model{Template: tmpl, ProjectorPaths: []string{"vision"}}
+	deepseek2 := Model{Template: tmpl, Config: model.ConfigV2{ModelFamily: "deepseek2"}}
+
+	// mockRunner counts words, so each chat has 60 tokens.
+	chat := []api.Message{
+		{Role: "user", Content: strings.Repeat("old ", 20)},
+		{Role: "assistant", Content: strings.Repeat("reply ", 20)},
+		{Role: "user", Content: strings.Repeat("new ", 20)},
+	}
+
+	toolLoop := []api.Message{
+		{Role: "user", Content: strings.Repeat("question ", 20)},
+		{Role: "assistant", Content: strings.Repeat("call ", 20)},
+		{Role: "tool", Content: strings.Repeat("result ", 20)},
+	}
+
+	cases := []struct {
+		name       string
+		model      Model
+		msgs       []api.Message
+		numPredict int
+		want       int
+	}{
+		{name: "context shift", model: text, msgs: chat, numPredict: -1, want: 3},
+		{name: "no context shift", model: vision, msgs: chat, numPredict: -1, want: 2},
+		{name: "family without context shift", model: deepseek2, msgs: chat, numPredict: -1, want: 2},
+		{name: "no context shift with short answer", model: vision, msgs: chat, numPredict: 4, want: 3},
+		{name: "no context shift in tool loop", model: vision, msgs: toolLoop, numPredict: -1, want: 3},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := api.Options{Runner: api.Runner{NumCtx: 64}, NumPredict: tt.numPredict}
+			prompt, _, _, err := chatPrompt(t.Context(), &tt.model, promptTokenizer(&mockRunner{}), &opts, tt.msgs, nil, nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(strings.Fields(prompt)) / 20; got != tt.want {
+				t.Errorf("chatPrompt kept %d messages, want %d", got, tt.want)
+			}
+
+			r := &mockRunner{TemplateFn: func(_ context.Context, req llm.ChatRequest) (string, error) {
+				return renderPrompt(&tt.model, req.Messages, nil, nil)
+			}}
+			native, err := truncateNativeChatMessages(t.Context(), &tt.model, r, &opts, llm.ChatRequest{Messages: tt.msgs}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(native); got != tt.want {
+				t.Errorf("truncateNativeChatMessages kept %d messages, want %d", got, tt.want)
+			}
+		})
+	}
+}
