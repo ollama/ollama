@@ -66,6 +66,7 @@ type mockRunner struct {
 	Template     string
 	TemplateFn   func(context.Context, llm.ChatRequest) (string, error)
 	DetokenizeFn func(context.Context, []int) (string, error)
+	EmbeddingFn  func(context.Context, string, [][]byte) ([]float32, int, error)
 	// TokenizeSegmentsFn, if set, tokenizes segmented prompts; otherwise
 	// they are tokenized whole.
 	TokenizeSegmentsFn func(context.Context, string, []llm.PromptSegment) ([]int, error)
@@ -110,6 +111,10 @@ func (m *mockRunner) Detokenize(ctx context.Context, tokens []int) (string, erro
 		return m.DetokenizeFn(ctx, tokens)
 	}
 	return "", nil
+}
+
+func (m *mockRunner) Embedding(ctx context.Context, input string, media [][]byte) ([]float32, int, error) {
+	return m.EmbeddingFn(ctx, input, media)
 }
 
 func (mockRunner) Tokenize(_ context.Context, s string) (tokens []int, err error) {
@@ -383,6 +388,59 @@ func TestEmbeddingHandlersUseRunnerSelection(t *testing.T) {
 				t.Fatal("timed out waiting for scheduler")
 			}
 		})
+	}
+}
+
+func TestEmbedHandlerCancelsBatchOnError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	writeShowManifestVariant(t, "embed-batch", manifest.RunnerMLX, manifest.FormatSafetensors, model.ConfigV2{
+		ModelFormat:  manifest.FormatSafetensors,
+		ContextLen:   32,
+		Capabilities: []string{string(model.CapabilityEmbedding)},
+	}, nil)
+
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	const failure = "embedding input failed"
+	mock := &mockRunner{
+		EmbeddingFn: func(ctx context.Context, input string, _ [][]byte) ([]float32, int, error) {
+			if input == "fail" {
+				select {
+				case <-started:
+					return nil, 0, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: failure}
+				case <-ctx.Done():
+					return nil, 0, ctx.Err()
+				}
+			}
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return nil, 0, ctx.Err()
+		},
+	}
+	s := newServerWithMockRunner(t, mock)
+	router := gin.New()
+	router.POST("/api/embed", s.EmbedHandler)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/embed", strings.NewReader(
+		`{"model":"embed-batch","input":["fail","pending"]}`,
+	))
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("embedding batch waited for the HTTP request to expire: %v", err)
+	}
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), failure) {
+		t.Fatalf("expected the original embedding error, got %d: %s", w.Code, w.Body.String())
+	}
+	select {
+	case <-canceled:
+	default:
+		t.Fatal("pending embedding was not canceled")
 	}
 }
 

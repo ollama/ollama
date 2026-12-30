@@ -1258,7 +1258,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
+	g, ctx := errgroup.WithContext(c.Request.Context())
 
 	adjustTokenLimit := func(tokens []int, limit int) int {
 		if bos := m.metadata.Int("tokenizer.ggml.bos_token_id"); len(tokens) > 0 && tokens[0] != int(bos) && m.metadata.Bool("add_bos_token", true) {
@@ -1377,7 +1377,6 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return r.Embedding(ctx, truncated, item.media)
 	}
 
-	var g errgroup.Group
 	embeddings := make([][]float32, len(input))
 	var totalTokens uint64
 	for i, item := range input {
@@ -1433,7 +1432,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
-	metrics.FromContext(ctx).Done(int(totalTokens), 0, 0, 0)
+	metrics.FromContext(c.Request.Context()).Done(int(totalTokens), 0, 0, 0)
 	resp := api.EmbedResponse{
 		Model:           req.Model,
 		Embeddings:      embeddings,
