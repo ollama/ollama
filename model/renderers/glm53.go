@@ -9,6 +9,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/toolargs"
+	"github.com/ollama/ollama/internal/toolsearch"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -34,13 +35,8 @@ func (r *glm53Renderer) Render(messages []api.Message, tools []api.Tool, think *
 	out.WriteString("[gMASK]<sop><|system|>Reasoning Effort: " + effort)
 	if len(tools) > 0 {
 		out.WriteString(glmToolHeader)
-		for _, tool := range tools {
-			text, err := PythonJSON(tool.Function, 0)
-			if err != nil {
-				return "", fmt.Errorf("render GLM tool %q: %w", tool.Function.Name, err)
-			}
-			out.WriteString(text)
-			out.WriteByte('\n')
+		if err := writeGLM53Definitions(&out, tools); err != nil {
+			return "", err
 		}
 		out.WriteString(glmToolFooter)
 	}
@@ -51,7 +47,13 @@ func (r *glm53Renderer) Render(messages []api.Message, tools []api.Tool, think *
 			var results []glm53ToolResult
 			for i < len(messages) && messages[i].Role == "tool" {
 				msg := messages[i]
-				results = append(results, glm53ToolResult{msg.ToolCallID, r.content(msg, imageOffset)})
+				content, definitions := toolsearch.Split(msg)
+				msg.Content = content
+				results = append(results, glm53ToolResult{
+					id:      msg.ToolCallID,
+					content: r.content(msg, imageOffset),
+					tools:   definitions,
+				})
 				imageOffset += len(msg.Images)
 				i++
 			}
@@ -64,6 +66,16 @@ func (r *glm53Renderer) Render(messages []api.Message, tools []api.Tool, think *
 			for _, result := range results {
 				out.WriteString("<tool_response>")
 				out.WriteString(result.content)
+				if len(result.tools) > 0 {
+					if result.content != "" {
+						out.WriteString("</tool_response><tool_response>")
+					}
+					out.WriteString("<tools>\n")
+					if err := writeGLM53Definitions(&out, result.tools); err != nil {
+						return "", err
+					}
+					out.WriteString("</tools>")
+				}
 				out.WriteString("</tool_response>")
 			}
 			continue
@@ -162,7 +174,20 @@ func (r *glm53Renderer) imageTag(index int) string {
 	return "<|begin_of_image|><|image|><|end_of_image|>"
 }
 
+func writeGLM53Definitions(out *strings.Builder, tools []api.Tool) error {
+	for _, tool := range tools {
+		text, err := PythonJSON(tool.Function, 0)
+		if err != nil {
+			return fmt.Errorf("render GLM tool %q: %w", tool.Function.Name, err)
+		}
+		out.WriteString(text)
+		out.WriteByte('\n')
+	}
+	return nil
+}
+
 type glm53ToolResult struct {
+	tools   []api.Tool
 	id      string
 	content string
 }

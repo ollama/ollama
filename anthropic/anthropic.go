@@ -425,10 +425,10 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 
 	var tools api.Tools
 	hasBuiltinWebSearch := hasToolType(r.Tools, "web_search")
-	honorDefer := !hasToolType(r.Tools, "tool_search_tool")
 
 	for _, t := range r.Tools {
-		if t.DeferLoading && honorDefer && !conv.loaded[t.Name] {
+		deferred := t.DeferLoading && conv.honorDefer
+		if deferred && !conv.called[t.Name] && !conv.referenced[t.Name] {
 			logutil.Trace("anthropic: deferred tool kept out of tool list", "tool", t.Name)
 			continue
 		}
@@ -444,6 +444,11 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 		tool, _, err := convertTool(t)
 		if err != nil {
 			return nil, err
+		}
+		// Validate discovered schemas, but declare them only at the search result.
+		// A past call without its discovery still needs the fallback after compaction.
+		if deferred && conv.referenced[t.Name] {
+			continue
 		}
 		tools = append(tools, tool)
 	}
@@ -497,8 +502,10 @@ func FromMessagesRequest(r MessagesRequest, thinking ...*model.Thinking) (*api.C
 }
 
 type messageConverter struct {
-	tools  map[string]Tool
-	loaded map[string]bool
+	honorDefer bool
+	tools      map[string]Tool
+	called     map[string]bool
+	referenced map[string]bool
 }
 
 func newMessageConverter(tools []Tool) *messageConverter {
@@ -508,7 +515,12 @@ func newMessageConverter(tools []Tool) *messageConverter {
 			byName[t.Name] = t
 		}
 	}
-	return &messageConverter{tools: byName, loaded: map[string]bool{}}
+	return &messageConverter{
+		honorDefer: !hasToolType(tools, "tool_search_tool"),
+		tools:      byName,
+		called:     make(map[string]bool),
+		referenced: make(map[string]bool),
+	}
 }
 
 func hasToolType(tools []Tool, prefix string) bool {
@@ -571,7 +583,7 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 				logutil.Trace("anthropic: tool_use block missing name", "role", role)
 				return nil, errors.New("tool_use block missing required 'name' field")
 			}
-			c.loaded[block.Name] = true
+			c.called[block.Name] = true
 			toolCalls = append(toolCalls, api.ToolCall{
 				ID: block.ID,
 				Function: api.ToolCallFunction{
@@ -595,15 +607,9 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 				ToolCallID: block.ToolUseID,
 			}
 			if len(refs) > 0 {
-				defs, err := c.renderToolReferences(refs)
-				if err != nil {
+				if err := c.appendToolReferences(&result, refs); err != nil {
 					logutil.Trace("anthropic: invalid tool_reference", "role", role, "error", err)
 					return nil, err
-				}
-				if resultContent == "" {
-					result.Content = defs
-				} else if defs != "" {
-					result.Content = resultContent + "\n\n" + defs
 				}
 			}
 			toolResults = append(toolResults, result)
@@ -1208,7 +1214,7 @@ type toolSearchDefinition struct {
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
 }
 
-func (c *messageConverter) renderToolReferences(names []string) (string, error) {
+func (c *messageConverter) appendToolReferences(result *api.Message, names []string) error {
 	defs := make([]toolSearchDefinition, 0, len(names))
 	for _, name := range names {
 		t, ok := c.tools[name]
@@ -1216,28 +1222,36 @@ func (c *messageConverter) renderToolReferences(names []string) (string, error) 
 			logutil.Trace("anthropic: tool_reference names an undeclared tool", "tool", name)
 			continue
 		}
-		c.loaded[name] = true
+		if c.honorDefer && t.DeferLoading {
+			// Mark client discovery like Responses and keep the original name on tool_use.
+			result.ToolName = "tool_search"
+			c.referenced[name] = true
+		}
 		def := toolSearchDefinition{Type: "function", Name: name, Description: t.Description}
 		if len(t.InputSchema) > 0 {
 			var b bytes.Buffer
 			if err := json.Compact(&b, t.InputSchema); err != nil {
-				return "", fmt.Errorf("invalid input_schema for tool %q: %w", name, err)
+				return fmt.Errorf("invalid input_schema for tool %q: %w", name, err)
 			}
 			def.Parameters = b.Bytes()
 		}
 		defs = append(defs, def)
 	}
 	if len(defs) == 0 {
-		return "", nil
+		return nil
 	}
 
 	var out bytes.Buffer
 	enc := json.NewEncoder(&out)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(defs); err != nil {
-		return "", err
+		return err
 	}
-	return strings.TrimSuffix(out.String(), "\n"), nil
+	if result.Content != "" {
+		result.Content += "\n\n"
+	}
+	result.Content += strings.TrimSuffix(out.String(), "\n")
+	return nil
 }
 
 // ptr returns a pointer to the given string value

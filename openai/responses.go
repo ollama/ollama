@@ -1040,6 +1040,11 @@ func WebSearchFunctionTool() api.Tool {
 // convertTools converts one Responses API tool declaration to api.Tools.
 func convertTools(t ResponsesTool) ([]api.Tool, error) {
 	if t.Type != "namespace" {
+		// Search output is a separate history item. Only eager declarations
+		// belong in the initial prompt, even after a tool has been found.
+		if t.DeferLoading != nil && *t.DeferLoading {
+			return nil, nil
+		}
 		tool, err := convertTool(t)
 		if err != nil {
 			return nil, err
@@ -1049,6 +1054,9 @@ func convertTools(t ResponsesTool) ([]api.Tool, error) {
 
 	var tools []api.Tool
 	for _, member := range t.Tools {
+		if member.DeferLoading == nil {
+			member.DeferLoading = t.DeferLoading
+		}
 		expanded, err := convertTools(member)
 		if err != nil {
 			return nil, err
@@ -1123,7 +1131,7 @@ func modelToolSearchTools(tools []json.RawMessage) ([]json.RawMessage, error) {
 			if err := json.Unmarshal(member["name"], &name); err != nil || name == "" {
 				return nil, fmt.Errorf("tool search namespace %q has a member without a name", tool.Name)
 			}
-			qualifiedName, err := json.Marshal(tool.Name + "." + name)
+			qualifiedName, err := json.Marshal(qualifyNamespaceToolName(tool.Name, name))
 			if err != nil {
 				return nil, fmt.Errorf("failed to encode tool search namespace %q member name: %w", tool.Name, err)
 			}

@@ -864,7 +864,7 @@ func TestFromResponsesRequest_ToolSearchOutputFlattensNamespaceMembers(t *testin
 	if got := content[0]["x_client_field"]; got != true {
 		t.Fatalf("docs custom field = %#v", got)
 	}
-	if got := content[1]["name"]; got != "mcp__codex_apps__github._search" {
+	if got := content[1]["name"]; got != "mcp__codex_apps__github_search" {
 		t.Fatalf("app tool name = %#v", got)
 	}
 	if got := content[2]["name"]; got != "plain" {
