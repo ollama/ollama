@@ -84,8 +84,9 @@ const (
 )
 
 const (
-	llamaArgFitTargetEnv = "LLAMA_ARG_FIT_TARGET"
-	bytesPerMiB          = 1 << 20
+	llamaArgFitTargetEnv     = "LLAMA_ARG_FIT_TARGET"
+	llamaArgMMProjOffloadEnv = "LLAMA_ARG_MMPROJ_OFFLOAD"
+	bytesPerMiB              = 1 << 20
 
 	// mmprojOffloadHeadroom leaves 1 GiB for backend buffers beyond projector weights.
 	mmprojOffloadHeadroom = 1 << 30
@@ -832,9 +833,22 @@ func appendMMProjArgs(params []string, launch llamaServerLaunchConfig) []string 
 	if disable, reason := launch.mmprojOffloadDisabled(); disable {
 		slog.Info("disabling multimodal projector offload", "reason", reason, "model", launch.modelPath, "projector", launch.projectors[0])
 		params = append(params, "--no-mmproj-offload")
+	} else if mmprojOffloadDisabledByEnv() {
+		// A model preference or required GPU placement takes precedence over
+		// an inherited llama-server setting.
+		params = append(params, "--mmproj-offload")
 	}
 
 	return params
+}
+
+// Match llama.cpp's false values so fit does not reserve VRAM for a CPU projector.
+func mmprojOffloadDisabledByEnv() bool {
+	switch os.Getenv(llamaArgMMProjOffloadEnv) {
+	case "0", "off", "false", "disabled":
+		return true
+	}
+	return false
 }
 
 func (launch llamaServerLaunchConfig) mmprojOffloadDisabled() (bool, string) {
@@ -843,6 +857,13 @@ func (launch llamaServerLaunchConfig) mmprojOffloadDisabled() (bool, string) {
 	}
 	if launch.forceNoMMProjOffload {
 		return true, "startup-oom-retry"
+	}
+	if offload := launch.opts.MMProjOffload; offload != nil {
+		if !*offload {
+			return true, "model-option"
+		}
+	} else if mmprojOffloadDisabledByEnv() {
+		return true, "environment"
 	}
 	return shouldDisableMMProjOffload(launch.opts, launch.gpus, launch.modelLayers, launch.mmprojMemory)
 }

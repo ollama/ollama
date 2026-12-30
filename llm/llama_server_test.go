@@ -2446,6 +2446,7 @@ func TestAppendLoadModeArgs(t *testing.T) {
 }
 
 func TestAppendMMProjArgs(t *testing.T) {
+	t.Setenv(llamaArgMMProjOffloadEnv, "")
 	defaultOpts := api.DefaultOptions()
 	partialOpts := api.DefaultOptions()
 	partialOpts.NumGPU = 10
@@ -2593,6 +2594,7 @@ func TestAppendMMProjArgs(t *testing.T) {
 }
 
 func TestShouldRetryMMProjCPUOffload(t *testing.T) {
+	t.Setenv(llamaArgMMProjOffloadEnv, "")
 	launch := func(modelArch string) llamaServerLaunchConfig {
 		return llamaServerLaunchConfig{
 			modelArch:    modelArch,
@@ -2631,7 +2633,62 @@ func TestShouldRetryMMProjCPUOffload(t *testing.T) {
 	}
 }
 
+func TestMMProjCPUPlacement(t *testing.T) {
+	t.Setenv(llamaArgFitTargetEnv, "")
+	if err := os.Unsetenv(llamaArgFitTargetEnv); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name     string
+		option   any
+		env      string
+		arch     string
+		wantFlag string
+	}{
+		{name: "automatic"},
+		{name: "model opts out", option: false, wantFlag: "--no-mmproj-offload"},
+		{name: "model allows offload", option: true},
+		{name: "inherited CPU placement", env: "0", wantFlag: "--no-mmproj-offload"},
+		{name: "model overrides environment", option: true, env: "off", wantFlag: "--mmproj-offload"},
+		{name: "GPU required", option: false, arch: "gemma3n"},
+		{name: "GPU required despite environment", env: "false", arch: "gemma3n", wantFlag: "--mmproj-offload"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(llamaArgMMProjOffloadEnv, tt.env)
+			opts := api.DefaultOptions()
+			if tt.option != nil {
+				if err := opts.FromMap(map[string]any{"mmproj_offload": tt.option}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			launch := llamaServerLaunchConfig{
+				opts:         opts,
+				modelArch:    tt.arch,
+				modelLayers:  53,
+				projectors:   []string{"vision.gguf"},
+				mmprojMemory: 1638 * bytesPerMiB,
+				gpus:         []ml.DeviceInfo{{FreeMemory: 30927 * bytesPerMiB}},
+			}
+			wantArgs := []string{"--mmproj", "vision.gguf"}
+			if tt.wantFlag != "" {
+				wantArgs = append(wantArgs, tt.wantFlag)
+			}
+			if got := appendMMProjArgs(nil, launch); !slices.Equal(got, wantArgs) {
+				t.Errorf("projector args = %v, want %v", got, wantArgs)
+			}
+			want := "2662"
+			if tt.wantFlag == "--no-mmproj-offload" {
+				want = ""
+			}
+			if got := launch.extraEnvsForStart()[llamaArgFitTargetEnv]; got != want {
+				t.Errorf("fit target = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 func TestMMProjFitTargetExtraEnvs(t *testing.T) {
+	t.Setenv(llamaArgMMProjOffloadEnv, "")
 	t.Setenv(llamaArgFitTargetEnv, "")
 	_ = os.Unsetenv(llamaArgFitTargetEnv)
 
