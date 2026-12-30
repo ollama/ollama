@@ -4,12 +4,9 @@
 // two of them starts and ends without a space and no letter or digit is
 // against them from outside, so "$5 and $10" and "$HOME/$USER" stay as they
 // are. While a reply streams in, a formula shows once it's whole.
-const code =
-  /(^ {0,3}(?:```|~~~)[\s\S]*?(?:^ {0,3}(?:```|~~~)[^\n]*$|$(?![\s\S]))|`[^`\n]*`)/gm;
-
 export function math(text: string, live: boolean): string {
   if (!/[$\\]/.test(text)) return text;
-  const parts = text.split(code);
+  const parts = splitCode(text);
   const out = parts.map((part, i) => {
     // Every other part is code.
     if (i % 2) return part;
@@ -34,6 +31,33 @@ export function math(text: string, live: boolean): string {
     return at < 0 ? part : part.slice(0, at);
   });
   return out.join("");
+}
+
+// A Markdown example can contain shorter fences or fences of the other kind.
+// Until a matching fence closes the block, even a partial reply is all code.
+function splitCode(text: string): string[] {
+  const parts: string[] = [];
+  let fence = "";
+  let from = 0;
+  for (const match of text.matchAll(/^ {0,3}(`{3,}|~{3,}).*|`[^`\n]*`/gm)) {
+    const [span, mark] = match;
+    if (fence) {
+      if (!mark?.startsWith(fence) || span.trim() !== mark) continue;
+      fence = "";
+    } else {
+      parts.push(text.slice(from, match.index));
+      from = match.index;
+      if (mark) {
+        fence = mark;
+        continue;
+      }
+    }
+    const end = match.index + span.length;
+    parts.push(text.slice(from, end));
+    from = end;
+  }
+  parts.push(text.slice(from));
+  return parts;
 }
 
 // between draws what's between each \[ and \], or \( and \). With nothing to
