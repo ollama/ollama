@@ -187,6 +187,10 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(llama_cpp)
 
+if(WIN32)
+    target_sources(llama-server PRIVATE rocm_windows.cpp)
+endif()
+
 if(NOT COMMAND license_add_file)
     message(FATAL_ERROR "llama.cpp license registry (cmake/license.cmake) not found; check the llama.cpp update")
 endif()

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/llm"
 	"golang.org/x/sys/windows"
 )
@@ -32,16 +33,19 @@ func runPlatformNativeProbe(ctx context.Context, libDirs []string) ([]nativeProb
 	default:
 	}
 
-	ggmlDevices, ggmlErr := probeGGMLDevicesWindows(libDirs)
+	// Preload the runtime before GGML resolves ggml-hip's imports and reuse
+	// its handle for the native probe. Loading it later can load two copies.
+	hip, rocmErr := loadHIPRuntimeWindows(libDirs)
+	ggmlDevices, ggmlErr := probeGGMLDevicesWindows(libDirs, hip != nil)
 	var cudaDevices []nativeProbeDevice
 	var cudaErr error
 	if nativeProbeHasCUDA(libDirs) {
 		cudaDevices, cudaErr = probeCUDADriverWindows()
 	}
 	var rocmDevices []nativeProbeDevice
-	var rocmErr error
-	if nativeProbeHasROCm(libDirs) {
-		rocmDevices, rocmErr = probeHIPRuntimeWindows(libDirs)
+	if hip != nil {
+		rocmDevices, rocmErr = probeHIPRuntimeWindows(hip)
+		logLoadedROCmDLLs()
 	}
 
 	devices := mergeNativeProbeDevices(mergeNativeProbeDevices(ggmlDevices, cudaDevices), rocmDevices)
@@ -58,7 +62,7 @@ func runPlatformNativeProbe(ctx context.Context, libDirs []string) ([]nativeProb
 	return nil, cudaErr
 }
 
-func probeGGMLDevicesWindows(libDirs []string) ([]nativeProbeDevice, error) {
+func probeGGMLDevicesWindows(libDirs []string, hipLoaded bool) ([]nativeProbeDevice, error) {
 	if len(libDirs) == 0 || libDirs[0] == "" {
 		return nil, errors.New("empty GGML library directory")
 	}
@@ -95,6 +99,9 @@ func probeGGMLDevicesWindows(libDirs []string) ([]nativeProbeDevice, error) {
 
 	var devices []nativeProbeDevice
 	for _, backendPath := range nativeProbeBackendFiles(libDirs) {
+		if !hipLoaded && strings.EqualFold(filepath.Base(backendPath), "ggml-hip.dll") {
+			continue
+		}
 		cpath, err := windows.BytePtrFromString(backendPath)
 		if err != nil {
 			return nil, err
@@ -239,15 +246,47 @@ func probeCUDADriverWindows() ([]nativeProbeDevice, error) {
 	return devices, nil
 }
 
-func probeHIPRuntimeWindows(libDirs []string) ([]nativeProbeDevice, error) {
-	hipPath, err := llm.WindowsROCmRuntimeDLLPath(libDirs)
-	if err != nil {
-		return nil, err
+func loadHIPRuntimeWindows(libDirs []string) (*windows.DLL, error) {
+	for _, dir := range libDirs {
+		if dir == "" || !nativeProbeHasROCm([]string{dir}) {
+			continue
+		}
+		hipPath, comgrPath, err := llm.WindowsROCmRuntimeDLLs(dir)
+		if err != nil {
+			return nil, err
+		}
+		hip, err := loadDLLFromPath(hipPath)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := loadDLLFromPath(comgrPath); err != nil {
+			return nil, err
+		}
+		return hip, nil
 	}
-	hip, err := loadDLLFromPath(hipPath)
-	if err != nil {
-		return nil, err
+	return nil, nil
+}
+
+func logLoadedROCmDLLs() {
+	if envconfig.LogLevel() > slog.LevelDebug {
+		return
 	}
+	// Enumerate after both probes so duplicate copies are visible too.
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPMODULE, 0)
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(snapshot)
+	module := windows.ModuleEntry32{Size: uint32(windows.SizeofModuleEntry32)}
+	for err := windows.Module32First(snapshot, &module); err == nil; err = windows.Module32Next(snapshot, &module) {
+		name := strings.ToLower(windows.UTF16ToString(module.Module[:]))
+		if strings.HasPrefix(name, "amdhip64") || strings.HasPrefix(name, "amd_comgr") {
+			fmt.Fprintf(os.Stderr, "gpu-discover: loaded Windows ROCm DLL %s\n", windows.UTF16ToString(module.ExePath[:]))
+		}
+	}
+}
+
+func probeHIPRuntimeWindows(hip *windows.DLL) ([]nativeProbeDevice, error) {
 	hipGetDeviceCount, err := findProc(hip, "hipGetDeviceCount")
 	if err != nil {
 		return nil, err
