@@ -102,6 +102,7 @@ const (
 	mbOKCancel      = 0x00000001
 	mbIconWarning   = 0x00000030
 	mbSetForeground = 0x00010000
+	mbTopmost       = 0x00040000
 	idOK            = 1
 
 	dwmwaUseImmersiveDarkMode   = 20

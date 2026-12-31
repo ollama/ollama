@@ -120,7 +120,7 @@ Name: "{userprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFile
 Type: files; Name: "{%LOCALAPPDATA}\Ollama\updates"
 
 [Run]
-Filename: "{cmd}"; Parameters: "/C set PATH={app};%PATH% & ""{app}\{#MyAppExeName}"""; Flags: postinstall nowait runhidden
+Filename: "{cmd}"; Parameters: "/C set PATH={app};%PATH% & ""{app}\{#MyAppExeName}"""; Flags: postinstall nowait runhidden; Check: ShouldLaunchApp
 
 [UninstallRun]
 ; Filename: "{cmd}"; Parameters: "/C ""taskkill /im ''{#MyAppExeName}'' /f /t"; Flags: runhidden
@@ -164,6 +164,12 @@ Root: HKCU; Subkey: "Software\Classes\ollama"; ValueType: string; ValueName: "UR
 Root: HKCU; Subkey: "Software\Classes\ollama\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
 
 [Code]
+
+function ShouldLaunchApp(): Boolean;
+begin
+  { Only the new updater waits for Setup and relaunches the app itself. }
+  Result := ExpandConstant('{param:OLLAMAUPDATE|0}') <> '1';
+end;
 
 function NeedsAddPath(Param: string): boolean;
 var

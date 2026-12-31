@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -141,6 +142,155 @@ func TestTransientVerifyKeepsStageOnInstall(t *testing.T) {
 	}
 }
 
+func TestWaitForRelaunch(t *testing.T) {
+	t.Run("ready", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			err := waitForRelaunchLoop(5*time.Second, 50*time.Millisecond, 200*time.Millisecond, func() relaunchState {
+				switch {
+				case time.Since(start) >= 150*time.Millisecond:
+					return relaunchReady
+				case time.Since(start) >= 100*time.Millisecond:
+					return relaunchSettling
+				default:
+					return relaunchPending
+				}
+			}, func() (bool, uint32) { return false, 0 })
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := time.Since(start); got != 150*time.Millisecond {
+				t.Fatalf("waited %v, want 150ms", got)
+			}
+		})
+	})
+	t.Run("settling completes without focus", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			err := waitForRelaunchLoop(5*time.Second, 50*time.Millisecond, 200*time.Millisecond, func() relaunchState {
+				if time.Since(start) >= 100*time.Millisecond {
+					return relaunchSettling
+				}
+				return relaunchPending
+			}, func() (bool, uint32) { return false, 0 })
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := time.Since(start); got != 300*time.Millisecond {
+				t.Fatalf("waited %v, want 300ms", got)
+			}
+		})
+	})
+	t.Run("early exit fails", func(t *testing.T) {
+		// A clean exit means another copy is running, so nobody took over.
+		for _, code := range []uint32{0, 1} {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				err := waitForRelaunchLoop(5*time.Second, 50*time.Millisecond, 200*time.Millisecond, func() relaunchState {
+					return relaunchPending
+				}, func() (bool, uint32) {
+					return time.Since(start) >= 100*time.Millisecond, code
+				})
+				if !errors.Is(err, errRelaunchExited) {
+					t.Fatalf("exit %d: expected errRelaunchExited, got %v", code, err)
+				}
+			})
+		}
+	})
+	t.Run("timeout succeeds while running", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			err := waitForRelaunchLoop(time.Second, 50*time.Millisecond, 200*time.Millisecond, func() relaunchState {
+				return relaunchPending
+			}, func() (bool, uint32) {
+				return false, 0
+			})
+			if err != nil {
+				t.Fatalf("unexpected error on timeout: %v", err)
+			}
+			if got := time.Since(start); got != time.Second {
+				t.Fatalf("waited %v, want 1s", got)
+			}
+		})
+	})
+}
+
+func TestRestartedAppReportsFailure(t *testing.T) {
+	setup := errors.New("exit status 4")
+	for _, tt := range []struct {
+		name        string
+		interactive bool
+		result      error
+		want        error
+	}{
+		{"manual success", true, nil, nil},
+		{"manual setup failure", true, setup, ErrSetupFailed},
+		{"manual shutdown timeout", true, fmt.Errorf("%w: %w", ErrShutdownTimeout, setup), ErrShutdownTimeout},
+		{"login setup failure", false, setup, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(installErrorEnv, "")
+			for _, env := range relaunchEnv(tt.interactive, tt.result) {
+				name, value, _ := strings.Cut(env, "=")
+				t.Setenv(name, value)
+			}
+			if err := TakeInstallError(); err != tt.want {
+				t.Fatalf("reported %v, want %v", err, tt.want)
+			}
+			// The next update must not inherit this one's failure.
+			if _, ok := os.LookupEnv(installErrorEnv); ok {
+				t.Fatal("failure outlived the launch that reports it")
+			}
+		})
+	}
+}
+
+func TestFinishInstall(t *testing.T) {
+	for _, outcome := range []string{"success", "setup error", "shutdown timeout", "relaunch error"} {
+		t.Run(outcome, func(t *testing.T) {
+			u := testUpdater(t)
+			path := filepath.Join(u.stageDir, "update-1", installerName)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("installer"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			publishFixture(t, u, path)
+
+			var result error
+			switch outcome {
+			case "setup error":
+				result = errors.New("exit status 4")
+			case "shutdown timeout":
+				result = ErrShutdownTimeout
+			}
+			relaunched := false
+			err := u.finishInstall(mustPending(t, u), result, func() error {
+				relaunched = true
+				if _, err := os.Stat(u.markerFile()); (err == nil) != (result == nil) {
+					t.Fatalf("success marker: %v, setup result: %v", err, result)
+				}
+				if outcome == "relaunch error" {
+					return errors.New("launch failed")
+				}
+				return nil
+			})
+			if errors.Is(err, ErrSetupFailed) != (outcome == "setup error") ||
+				errors.Is(err, ErrShutdownTimeout) != (outcome == "shutdown timeout") ||
+				errors.Is(err, ErrRelaunchFailed) != (outcome == "relaunch error") {
+				t.Fatalf("unexpected result for %s: %v", outcome, err)
+			}
+			if _, markerErr := os.Stat(u.markerFile()); (markerErr == nil) != (outcome == "success") {
+				t.Fatalf("unexpected upgrade marker after %s: %v", outcome, markerErr)
+			}
+			if !relaunched || (err == nil) != (outcome == "success") || hasPending(t, u) != (result != nil) {
+				t.Fatalf("relaunched=%v, pending=%v, error=%v", relaunched, hasPending(t, u), err)
+			}
+		})
+	}
+}
+
 // Keep Setup open without delete sharing, as a running installer would.
 func runningInstaller(t *testing.T, u *Updater) *os.File {
 	t.Helper()
@@ -159,20 +309,36 @@ func runningInstaller(t *testing.T, u *Updater) *os.File {
 func TestCleanupRunningInstaller(t *testing.T) {
 	u := testUpdater(t)
 	setup := runningInstaller(t, u)
-	path := setup.Name()
+	legacy := setup.Name()
+	helper := filepath.Join(u.stageDir, helperName)
+	if err := os.WriteFile(helper, []byte("helper"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	helperFile, err := os.Open(helper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer helperFile.Close()
 	synctest.Test(t, func(t *testing.T) {
 		go u.cleanupInstallFiles(t.Context())
 		synctest.Wait()
-		if _, err := os.Stat(path); err != nil {
-			t.Fatal(err)
+		for _, path := range []string{legacy, helper} {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := setup.Close(); err != nil {
 			t.Fatal(err)
 		}
+		if err := helperFile.Close(); err != nil {
+			t.Fatal(err)
+		}
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("previous installer file %s still present after exit: %v", path, err)
+		for _, path := range []string{legacy, helper} {
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("previous installer file %s still present after exit: %v", path, err)
+			}
 		}
 	})
 }
@@ -215,5 +381,71 @@ func TestCleanupLockedInstallerOnNextLaunch(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestHelperAcknowledgment(t *testing.T) {
+	if reply := os.Getenv("OLLAMA_TEST_HELPER_REPLY"); reply != "" {
+		switch reply {
+		case "waiting":
+			fmt.Fprintln(os.Stdout, "ready")
+			_, _ = os.Stdin.Read(make([]byte, 1))
+		case "hang":
+			// The parent keeps stdin open. Only the handshake timeout can stop us.
+			_, _ = os.Stdin.Read(make([]byte, 1))
+		case "eof":
+		default:
+			fmt.Fprintln(os.Stdout, reply)
+		}
+		os.Exit(0)
+	}
+	for _, reply := range []string{"eof", "verification failed", "ready"} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperAcknowledgment$")
+		cmd.Env = append(os.Environ(), "OLLAMA_TEST_HELPER_REPLY="+reply)
+		if err := new(Updater).startHelper(cmd, time.Minute, true); (err == nil) != (reply == "ready") {
+			t.Errorf("reply=%s, err=%v", reply, err)
+		}
+	}
+	if err := new(Updater).startHelper(exec.Command(filepath.Join(t.TempDir(), "missing.exe")), time.Minute, false); err == nil {
+		t.Fatal("missing helper permitted shutdown")
+	}
+}
+
+func TestHelperDefersToWindow(t *testing.T) {
+	u := new(Updater)
+	u.WindowOpening()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperAcknowledgment$")
+	cmd.Env = append(os.Environ(), "OLLAMA_TEST_HELPER_REPLY=waiting")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	if err := u.startHelper(cmd, time.Minute, false); !errors.Is(err, errWindowOpened) {
+		t.Fatalf("startup handed off despite window opening: %v", err)
+	}
+	if cmd.ProcessState == nil || cmd.ProcessState.Success() {
+		t.Fatal("deferred helper was not stopped and reaped")
+	}
+	manual := exec.Command(os.Args[0], "-test.run=^TestHelperAcknowledgment$")
+	manual.Env = append(os.Environ(), "OLLAMA_TEST_HELPER_REPLY=ready")
+	if err := u.startHelper(manual, time.Minute, true); err != nil {
+		t.Fatalf("manual handoff failed: %v", err)
+	}
+}
+
+func TestHelperTimeout(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperAcknowledgment$")
+	cmd.Env = append(os.Environ(), "OLLAMA_TEST_HELPER_REPLY=hang")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	if err := new(Updater).startHelper(cmd, 100*time.Millisecond, false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected helper timeout, got %v", err)
+	}
+	if cmd.ProcessState == nil || cmd.ProcessState.Success() {
+		t.Fatal("timed out helper was not terminated and reaped")
 	}
 }
