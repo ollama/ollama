@@ -191,38 +191,36 @@ function apply(e: Event) {
       forget(e.id);
       if (state.open?.chat.id === e.id) newChat();
       return;
-    case "chat.block": {
-      // One that was changed takes its own place as it lands.
-      if (e.block.kind === "user" && state.editing) {
-        landed.add(`${e.id}:${e.block.id}`);
-      }
-      return edit(e.seq, e.id, (blocks) =>
-        upsert(
-          e.block.kind === "user"
-            ? blocks.filter((b) => b.id !== state.editing)
-            : blocks,
-          e.block,
-        ),
-      );
-    }
+    case "chat.block":
+      return edit(e, (blocks) => {
+        const last = blocks.at(-1);
+        if (e.block.kind === "user" && last && replacing.delete(last)) {
+          landed.add(`${e.id}:${e.block.id}`);
+          return [...blocks.slice(0, -1), e.block];
+        }
+        return upsert(blocks, e.block);
+      });
     case "chat.text":
-      return edit(e.seq, e.id, (blocks) =>
+      return edit(e, (blocks) =>
         blocks.map((b) =>
           b.id === e.block ? { ...b, text: (b.text ?? "") + e.delta } : b,
         ),
       );
     case "chat.output":
-      return edit(e.seq, e.id, (blocks) =>
+      return edit(e, (blocks) =>
         blocks.map((b) => (b.id === e.block ? { ...b, output: e.output } : b)),
       );
     case "chat.replaced":
-      // What's left of the chat is on screen already.
-      for (const b of e.blocks) landed.add(`${e.id}:${b.id}`);
-      // A message being changed stays until it's there anew, right after.
-      return edit(e.seq, e.id, (blocks) => [
-        ...e.blocks,
-        ...blocks.filter((b) => b.id === state.editing),
-      ]);
+      return edit(e, (blocks) => {
+        // What's left of the chat is on screen already.
+        for (const b of e.blocks) landed.add(`${e.id}:${b.id}`);
+        // Go cuts the chat just before the message it replaces. Keep its
+        // editor in place until the new message arrives.
+        const held = blocks[e.blocks.length];
+        if (held?.id !== state.editing) return e.blocks;
+        replacing.add(held);
+        return [...e.blocks, held];
+      });
     case "chat.queued": {
       const open = state.open;
       if (!open || e.seq <= open.seq || open.chat.id !== e.id) return;
@@ -339,11 +337,22 @@ function changed(chat: Summary) {
 // already on screen, so they don't arrive again.
 export const landed = new Set<string>();
 
+// Only a message held across chat.replaced gives way to the next user
+// block. A follow-up can arrive while an edit is still unsent.
+const replacing = new WeakSet<Block>();
+
 // edit changes the blocks of the open chat.
-function edit(seq: number, id: string, f: (blocks: Block[]) => Block[]) {
+function edit(e: Event & { id: string }, f: (blocks: Block[]) => Block[]) {
   const open = state.open;
-  if (!open || seq <= open.seq || open.chat.id !== id) return;
-  set({ open: { ...open, blocks: f(open.blocks) } });
+  if (!open || e.seq <= open.seq || open.chat.id !== e.id) return;
+  const blocks = f(open.blocks);
+  // The reply to chat.edit can come before or after the new blocks.
+  // Close the editor when its message leaves the chat.
+  let { editing } = state;
+  if (editing && (e.type === "chat.replaced" || e.type === "chat.block")) {
+    if (!blocks.some((b) => b.id === editing)) editing = null;
+  }
+  set({ open: { ...open, blocks }, editing });
 }
 
 function upsert(blocks: Block[], block: Block): Block[] {
@@ -886,7 +895,7 @@ export async function editMessage(
     const { model, effort } = (await forMessage(id)) ?? {};
     if (open.queued?.length) putBack(id, await call("chat.unqueue", { id }));
     await call("chat.edit", { id, block, text, model, effort });
-    if (state.open?.chat.id === id) set({ editing: null, reply: null });
+    if (state.open?.chat.id === id) set({ reply: null });
     return true;
   } catch (err) {
     toast(err);
@@ -896,6 +905,9 @@ export async function editMessage(
 
 // again has the reply to a message written again.
 export function again(block: string) {
+  // A retry, even one after signing in, would discard the unsent edit.
+  if (state.editing === block)
+    return toast("Send or cancel your edit before trying again");
   const b = state.open?.blocks.find((b) => b.id === block);
   if (b) editMessage(block, b.text ?? "");
 }

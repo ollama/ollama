@@ -508,6 +508,97 @@ test("a failed model switch returns the draft without sending it", async () => {
   assert.deepEqual(page.draftOf("b"), { text: "", files: [] });
 });
 
+test("a follow-up keeps the message being edited and its reply", () => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  const reply = { id: "reply", kind: "text", text: "Hi" };
+  const next = { id: "next", kind: "user", text: "One more thing" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  ollama.event({ type: "chat.block", id: "a", seq: 2, block: reply });
+  page.startEditing(first.id);
+  ollama.event({ type: "chat.block", id: "a", seq: 3, block: next });
+
+  assert.deepEqual(page.get().open.blocks, [first, reply, next]);
+  assert.equal(page.get().editing, first.id);
+  assert.equal(page.landed.has("a:next"), false);
+});
+
+test("an edit can finish before its replacement arrives", async () => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  const revised = { id: "revised", kind: "user", text: "Hello again" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  page.startEditing(first.id);
+  assert.equal(await page.editMessage(first.id, revised.text), true);
+  ollama.event({ type: "chat.replaced", id: "a", seq: 2, blocks: [] });
+  assert.deepEqual(page.get().open.blocks, [first]);
+  assert.equal(page.get().editing, first.id);
+
+  ollama.event({ type: "chat.block", id: "a", seq: 3, block: revised });
+  assert.deepEqual(page.get().open.blocks, [revised]);
+  assert.equal(page.get().editing, null);
+  assert.equal(page.landed.has("a:revised"), true);
+});
+
+test("replacing a message closes an editor removed with the rest of the chat", async (t) => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  const later = { id: "later", kind: "user", text: "One more thing" };
+  const revised = { id: "new", kind: "user", text: "Hello again" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  ollama.event({ type: "chat.block", id: "a", seq: 2, block: later });
+  page.startEditing(first.id);
+  let finish;
+  go["chat.edit"] = () => new Promise((resolve) => (finish = resolve));
+  t.after(() => delete go["chat.edit"]);
+  const saved = page.editMessage(first.id, revised.text);
+  await new Promise(setImmediate);
+
+  page.startEditing(later.id);
+  ollama.event({ type: "chat.replaced", id: "a", seq: 3, blocks: [] });
+  ollama.event({ type: "chat.block", id: "a", seq: 4, block: revised });
+  assert.deepEqual(page.get().open.blocks, [revised]);
+  assert.equal(page.get().editing, null);
+  finish();
+  await saved;
+  assert.equal(page.get().editing, null);
+});
+
+test("a retry skips the message being edited until the edit is canceled", async (t) => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  const sent = [];
+  go["chat.edit"] = ({ text }) => sent.push(text);
+  t.after(() => delete go["chat.edit"]);
+
+  page.startEditing(first.id);
+  page.again(first.id);
+  await new Promise(setImmediate);
+  assert.deepEqual(sent, []);
+  assert.equal(page.get().editing, first.id);
+
+  page.startEditing(null);
+  page.again(first.id);
+  await new Promise(setImmediate);
+  assert.deepEqual(sent, [first.text]);
+});
+
+test("retrying a later message leaves an earlier edit open", async (t) => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  const later = { id: "later", kind: "user", text: "One more thing" };
+  const retry = { ...later, id: "retry" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  ollama.event({ type: "chat.block", id: "a", seq: 2, block: later });
+  page.startEditing(first.id);
+  go["chat.edit"] = () => {
+    ollama.event({ type: "chat.replaced", id: "a", seq: 3, blocks: [first] });
+    ollama.event({ type: "chat.block", id: "a", seq: 4, block: retry });
+  };
+  t.after(() => delete go["chat.edit"]);
+
+  page.again(later.id);
+  await new Promise(setImmediate);
+  assert.deepEqual(page.get().open.blocks, [first, retry]);
+  assert.equal(page.get().editing, first.id);
+});
+
 test("an edit waits for a model named with /model to be found", async () => {
   go["app.state"] = () => ({ prefs: { model: "old:cloud" } });
   await page.refreshState();
