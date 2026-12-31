@@ -506,7 +506,8 @@ static BOOL isOllamaApplication(NSRunningApplication *app) {
     }
     return [bundleId isEqualToString:[[NSBundle mainBundle] bundleIdentifier]] ||
         [bundleId isEqualToString:@"ai.ollama.ollama"] ||
-        [bundleId isEqualToString:@"com.electron.ollama"];
+        [bundleId isEqualToString:@"com.electron.ollama"] ||
+        [bundleId isEqualToString:@"com.ollama.ollama"];
 }
 
 static int appProcessStartTime(pid_t pid, int64_t *startedAt) {

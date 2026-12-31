@@ -96,87 +96,52 @@ AuthorizationRef getAppInstallAuthorization() {
         @"systemApplication");
 }
 
-bool chownWithAuthorization(const char *user) {
-    AuthorizationRef authRef = getAppInstallAuthorization();
-    if (authRef == NULL) {
-        return NO;
-    }
-    const char *chownTool = "/usr/sbin/chown";
-    const char *chownArgs[] = {"-R", user, [SystemWidePath UTF8String], NULL};
+// Submit a one-time installer only when the user chose Restart to update.
+// No daemon plist or persistent authorization is installed.
+OSStatus submitUpdateHelper(const char *socketPath, const char *script, const char *requirement) {
+    @autoreleasepool {
+        AuthorizationItem right = {kSMRightModifySystemDaemons, 0, NULL, 0};
+        AuthorizationRights rights = {1, &right};
+        const char *prompt = "Ollama needs administrator approval to install this update.";
+        AuthorizationItem item = {kAuthorizationEnvironmentPrompt, strlen(prompt), (void *)prompt, 0};
+        AuthorizationEnvironment environment = {1, &item};
+        AuthorizationRef auth = NULL;
+        OSStatus status = AuthorizationCreate(&rights, &environment,
+            kAuthorizationFlagInteractionAllowed | kAuthorizationFlagExtendRights, &auth);
+        if (status != errAuthorizationSuccess)
+            return status;
 
-    FILE *pipe = NULL;
+        // Stop here if the installed bundle is damaged. The script checks the
+        // helper again before running it.
+        status = verifySystemBundleForHelper(SystemWidePath.fileSystemRepresentation);
+        if (status == errSecSuccess) {
+            NSString *label = @"com.ollama.ollama.update";
+            NSString *helper = [SystemWidePath stringByAppendingPathComponent:@"Contents/Helpers/OllamaUpdate"];
+            NSDictionary *job = @{
+                @"Label": label,
+                @"ProgramArguments": @[@"/bin/sh", @"-c", @(script), @"OllamaUpdate", helper,
+                    @(requirement), @(socketPath), @(getpid()).stringValue],
+                @"RunAtLoad": @YES,
+                @"LaunchOnlyOnce": @YES,
+                @"EnvironmentVariables": @{@"HOME": @"/var/root"}
+            };
+            CFErrorRef error = NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    OSStatus err = AuthorizationExecuteWithPrivileges(
-        authRef, chownTool, kAuthorizationFlagDefaults,
-        (char *const *)chownArgs, &pipe);
+            // LaunchOnlyOnce keeps the job registered in launchd until reboot.
+            // Remove any prior registration so repeat updates can submit again.
+            CFErrorRef removeErr = NULL;
+            if (!SMJobRemove(kSMDomainSystemLaunchd, (__bridge CFStringRef)label, auth, true, &removeErr) && removeErr) {
+                CFRelease(removeErr);
+            }
+            if (!SMJobSubmit(kSMDomainSystemLaunchd, (__bridge CFDictionaryRef)job, auth, &error)) {
+                status = error ? (OSStatus)CFErrorGetCode(error) : errAuthorizationInternal;
+                if (error)
+                    CFRelease(error);
+            }
 #pragma clang diagnostic pop
-
-    if (err != errAuthorizationSuccess) {
-        appLogInfo([NSString
-            stringWithFormat:@"Failed to update ownership of %@  Status = %d",
-                             SystemWidePath, err]);
-        AuthorizationFree(authRef, kAuthorizationFlagDestroyRights);
-        return NO;
+        }
+        AuthorizationFree(auth, kAuthorizationFlagDestroyRights);
+        return status;
     }
-
-    // wait for the command to finish
-    while (pipe && !feof(pipe)) {
-        fgetc(pipe);
-    }
-    if (pipe) {
-        fclose(pipe);
-    }
-    appLogDebug([NSString stringWithFormat:@"XXX finished chown"]);
-    AuthorizationFree(authRef, kAuthorizationFlagDestroyRights);
-    return true;
-}
-
-// nil if bundle is good, error string otherwise
-const char *verifyExtractedBundle(char *path) {
-    NSString *p = [NSString stringWithFormat:@"%s", path];
-
-    appLogDebug([NSString stringWithFormat:@"verifyExtractedBundle: %@", p]);
-    SecStaticCodeRef staticCode = NULL;
-
-    OSStatus result = SecStaticCodeCreateWithPath(
-        CFURLCreateFromFileSystemRepresentation(
-            (__bridge CFAllocatorRef)(kCFAllocatorSystemDefault),
-            (const UInt8 *)path, strlen(path), kCFStringEncodingMacRoman),
-        kSecCSDefaultFlags, &staticCode);
-
-    if (result != noErr) {
-        NSString *failureReason =
-            CFBridgingRelease(SecCopyErrorMessageString(result, NULL));
-        appLogDebug([NSString
-            stringWithFormat:@"Failed to get static code for bundle: %@",
-                             failureReason]);
-        if (staticCode != NULL)
-            CFRelease(staticCode);
-        return [[NSString
-            stringWithFormat:@"Failed to get static code for bundle:  %@",
-                             failureReason] UTF8String];
-    }
-
-    CFErrorRef validityError = NULL;
-    result = SecStaticCodeCheckValidityWithErrors(
-        staticCode, kSecCSCheckAllArchitectures, NULL, &validityError);
-
-    if (result != noErr) {
-        NSString *failureReason =
-            CFBridgingRelease(SecCopyErrorMessageString(result, NULL));
-        appLogDebug([NSString
-            stringWithFormat:@"Signatures did not verify on bundle: %@",
-                             failureReason]);
-
-        // TODO - consider extracting additional details from validityError
-
-        if (validityError != NULL)
-            CFRelease(validityError);
-        return [[NSString
-            stringWithFormat:@"Signatures did not verify on bundle: %@",
-                             failureReason] UTF8String];
-    }
-    appLogDebug([NSString stringWithFormat:@"bundle passed verification"]);
-    return NULL;
 }
