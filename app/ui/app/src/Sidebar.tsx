@@ -217,7 +217,9 @@ export function Sidebar() {
 
 function UpdateButton() {
   const restarting = useStore((s) => s.restarting);
-  const label = restarting ? "Restarting…" : "Restart to update";
+  // Windows hands off to its own progress window.
+  const showSpinner = restarting && !windows;
+  const label = showSpinner ? "Restarting…" : "Restart to update";
   return (
     <button
       type="button"
@@ -227,7 +229,7 @@ function UpdateButton() {
       onClick={restartToUpdate}
       className="mr-2 grid size-7 shrink-0 animate-fade place-items-center rounded-full bg-black text-white hover:enabled:opacity-90 dark:ring-1 dark:ring-white/20"
     >
-      {restarting ? (
+      {showSpinner ? (
         <span className="size-3.5 animate-spin rounded-full border-2 border-white/40 border-t-white" />
       ) : (
         <Icon name="square.and.arrow.down" size={14} weight="medium" />
@@ -261,7 +263,7 @@ function UpdateBanner() {
         onClick={restartToUpdate}
         className="mt-3 h-7 w-full rounded-full bg-black text-[13px] font-medium text-white hover:enabled:opacity-90 dark:ring-1 dark:ring-white/20"
       >
-        {restarting ? "Restarting…" : "Restart to update"}
+        {restarting && !windows ? "Restarting…" : "Restart to update"}
       </button>
     </div>
   );

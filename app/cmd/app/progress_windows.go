@@ -68,6 +68,7 @@ func (p *updateProgress) open() (uintptr, error) {
 	const (
 		iccProgressClass = 0x20
 		dlgWindowExtra   = 30
+		csNoClose        = 0x0200
 	)
 	controls := struct{ size, classes uint32 }{8, iccProgressClass}
 	if ok, _, err := procInitCommonControlsEx.Call(uintptr(unsafe.Pointer(&controls))); ok == 0 {
@@ -77,6 +78,7 @@ func (p *updateProgress) open() (uintptr, error) {
 	instance, _, _ := procGetModuleHandleW.Call(0)
 	cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
 	wc := wndClassEx{
+		style:     csNoClose,
 		wndProc:   procDefDlgProcW.Addr(),
 		wndExtra:  dlgWindowExtra,
 		instance:  windows.Handle(instance),
@@ -109,9 +111,8 @@ func (p *updateProgress) dialogProc(hwnd, message, wp, lp uintptr) uintptr {
 	case wmProgress:
 		p.advance(wp)
 	case wmClose:
-		// Closing the dialog minimizes it. Setup can't be canceled.
-		const swMinimize = 6
-		procShowWindow.Call(hwnd, swMinimize)
+		// Setup can't be canceled. Only the helper closes this dialog.
+		return 1
 	case wmProgressDone:
 		procDestroyWindow.Call(hwnd)
 	case wmDestroy:
