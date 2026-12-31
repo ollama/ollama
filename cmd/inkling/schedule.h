@@ -56,6 +56,21 @@ struct Slot {
     }
 };
 
+// The final prompt rows may be separated from their slots by other prompts.
+inline int historyRows(Token *in, int n) {
+    int slots[InkSlots] = {}, count = 0;
+    for (int i=0; i<n; ++i) {
+        int &index = slots[in[i].slot];
+        if (!index) {
+            in[count].slotFirst = i;
+            in[count].slotCount = 0;
+            index = ++count;
+        }
+        ++in[index-1].slotCount;
+    }
+    return count;
+}
+
 struct Scheduler {
     std::vector<Slot> slots;
     Token rows[InkBatch], heads[InkBatch];

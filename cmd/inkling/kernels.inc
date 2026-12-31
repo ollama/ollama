@@ -56,7 +56,7 @@ FN uint simd_min(uint x) { return __reduce_min_sync(0xffffffff,x); }
 #define KEY(slotID,head,position) ((GPU bf *)(s.cache+(slotID)*s.stride)+((head)*2*s.stride+(position)%s.stride)*128)
 #define VALUE(k) ((k)+s.stride*128)
 #define DK(slot,layer,pos) s.draftCache[layer][(slot)*s.draftStride[layer]+(pos)%s.draftStride[layer]]
-#define FEATURE(slot,pos) (s.feature+((slot)*s.tail+(pos)%s.tail)*D)
+#define FEATURE(slot,pos) (s.feature+((slot)*s.promptStride+(pos)%s.promptStride)*D)
 #define PART(j) L.input[s.mlp ? 3 : (j)]
 
 FN float rms(GPU const bf *x, uint lane, LOCAL float *partial) {

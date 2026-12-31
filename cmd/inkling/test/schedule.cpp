@@ -45,6 +45,14 @@ static void testBlocks() {
 
 int main() {
     testBlocks();
+    // The first two prompt tails return for logits after a third slot.
+    // Rows of a slot are ordered by position but can be separated in memory.
+    Token mixed[] = {{1,5,63}, {2,6,63}, {3,3,0}, {4,0,7}, {5,7,63}, {6,4,0}};
+    assert(historyRows(mixed,6)==3);
+    assert(mixed[0].slotFirst==0 && mixed[0].slotCount==3);
+    assert(mixed[1].slotFirst==2 && mixed[1].slotCount==2);
+    assert(mixed[2].slotFirst==3 && mixed[2].slotCount==1);
+
     Scheduler s;
     s.slots.resize(2);
     Completion out[InkBatch];

@@ -117,6 +117,13 @@ ring buffers for the sliding windows and convolutions. Slots can rewind
 up to 256 tokens. Earlier edits trigger a fresh prefill. The cache lives
 only for the lifetime of the process. There is no disk cache, paged KV
 allocator or sharing of physical KV pages between slots.
+
+The 48 layer visits share a temporary convolution buffer for prompt
+batches larger than 128 tokens. Each visit keeps only 387 rows per slot
+between steps. Those rows cover three prior inputs, the 256-token rewind
+and up to 128 unverified edit tokens. Smaller batches write directly to
+the saved history. The attention KV buffers are independent of this space.
+
 With `-parallel` above one, an idle runner allows 500 microseconds for more
 requests to join the first batch. When at least 1,024 uncached prompt
 tokens remain, the window grows to 4 ms so other requests for the same

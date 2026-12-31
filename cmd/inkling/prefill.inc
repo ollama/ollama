@@ -238,6 +238,20 @@ FN void copyRow(GPU T &dst, GPU const T &src, uint lane) {
         ((GPU uint *)&dst)[i] = ((GPU const uint *)&src)[i];
 }
 
+// Seed the three convolution taps before a prompt, then keep its suffix.
+KERNEL(transfer_history) {
+    Token first = s.tokens[TOK.slotFirst];
+    uint pos = first.pos, slot = first.slot;
+    if (groupCount == 3) {
+        if (pos <= groupX) return;
+        pos -= 1+groupX;
+        copyRow(s.history[slot*s.tail+pos%s.tail], s.saved[slot*InkTail+pos%InkTail], t);
+    } else if (groupX<TOK.slotCount) {
+        pos += TOK.slotCount-1-groupX;
+        copyRow(s.saved[slot*InkTail+pos%InkTail], s.history[slot*s.tail+pos%s.tail], t);
+    }
+}
+
 KERNEL(replicate) {
     uint slot = groupX, pos = TOK.pos;
     if (!(s.followers[slot/32] & (1u<<(slot%32)))) return;
@@ -251,7 +265,7 @@ KERNEL(replicate) {
         uint remaining = s.rowsN-rowID;
         if (!L.globalAttn && remaining > 1024+InkRewind) return;
         if (remaining <= 3+InkRewind)
-            copyRow(s.history[slot*s.tail+pos%s.tail], HIST(pos), t);
+            copyRow(s.saved[slot*InkTail+pos%InkTail], HIST(pos), t);
         for (uint h=t/64; h<8; h+=4) {
             GPU bf *dst = KEY(slot,h,pos), *src = KEY(TOK.slot,h,pos);
             for (uint i=t%64; i<128; i+=64) {

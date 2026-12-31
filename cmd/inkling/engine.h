@@ -9,11 +9,11 @@ struct Runner {
     string error;
     Step s{};
     Layer *layers;
-    History *history[48];
+    History *history[48], *temp;
     KV *cache[48];
     uint context, slots, window;
     int linearHistory = -1;
-    Device::Kernel start, replicate, carry, prepare, compress, control, normalize, project,
+    Device::Kernel start, transfer, replicate, carry, prepare, compress, control, normalize, project,
         prologue, attend, bias, prefill, merge, output, residual, router, route, pack, up, activate,
         down, combine, head, maxima, argmax;
     Device::Kernel gather, matrix, sort, capture, linear, norm, conv, rope, gate, choose, mix, recurrent, shift, pick;
@@ -24,6 +24,7 @@ struct Runner {
         scheduler.slots.resize(slots);
         gpu.init(src);
         start = gpu.compile("start");
+        transfer = gpu.compile("transfer_history");
         replicate = gpu.compile("replicate");
         carry = gpu.compile("carry");
         prepare = gpu.compile("prepare");
@@ -95,8 +96,9 @@ struct Runner {
             uint keep = batch+InkRewind;
             size_t kv = 8*pages(n) + 40*std::min(pages(n),1024+keep);
             for (uint i=0; i<d.count; ++i) kv += draftStride(i,n,keep);
-            size_t history = 48*sizeof(History)+(d.fuse ? D*sizeof(bf) : 0);
-            return work+slots*(kv*sizeof(KV)+history*std::min(n,3+keep)) <= available;
+            size_t history = 48*InkTail*sizeof(History);
+            history += (sizeof(History)+(d.fuse ? D*sizeof(bf) : 0))*std::min(n,3+keep);
+            return work+slots*(kv*sizeof(KV)+history) <= available;
         };
         while (batch>128 && !fits(ctx ? ctx : 1048576)) batch/=2;
         uint capacity = 0;
@@ -110,10 +112,11 @@ struct Runner {
         scheduler.capacity = context;
         scheduler.batch = batch;
         uint keep = batch+InkRewind;
-        s.tail = std::min(context,3+keep);
+        s.promptStride = std::min(context,3+keep);
+        temp = (History *)gpu.allocate(sizeof(History)*s.promptStride*slots, nullptr);
         window = std::min(pages(context),1024+keep);
         if (s.draft) s.dr = (DraftRow *)gpu.allocate(sizeof(DraftRow)*batch, nullptr);
-        if (d.fuse) s.feature = (bf *)gpu.allocate(sizeof(bf)*D*s.tail*slots, nullptr);
+        if (d.fuse) s.feature = (bf *)gpu.allocate(sizeof(bf)*D*s.promptStride*slots, nullptr);
         for (uint i=0; i<d.count; ++i) {
             s.draftStride[i] = draftStride(i,context,keep);
             s.draftCache[i] = (KV *)gpu.allocate(sizeof(KV)*s.draftStride[i]*slots, nullptr);
@@ -121,7 +124,7 @@ struct Runner {
         for (int i=0; i<48; ++i) {
             size_t stride = i%6 == 5 ? pages(context) : window;
             cache[i] = (KV *)gpu.allocate(sizeof(KV)*stride*slots, nullptr);
-            history[i] = (History *)gpu.allocate(sizeof(History)*s.tail*slots, nullptr);
+            history[i] = (History *)gpu.allocate(sizeof(History)*InkTail*slots, nullptr);
         }
         s.routes = (Routes *)gpu.allocate(sizeof(Routes), nullptr);
         s.rows = (Row *)gpu.allocate(sizeof(Row)*(batch+15), nullptr);
@@ -267,16 +270,6 @@ struct Runner {
         s.weights=w; s.from=x; s.dest=dest; s.width=width; s.columns=cols; s.pitch=pitch;
         gpu.launch(matrix,s,(cols+63)/64,128,(s.rowsN+63)/64);
 #else
-        if (pitch == sizeof(History)/2) {
-            uint start = linearHistory%s.tail;
-            uint first = s.tail-start;
-            if (first < s.rowsN) {
-                gpu.multiply(w,x,dest,width,cols,first,false,sizeof(Row)/2,pitch);
-                gpu.multiply(w,x+first*(sizeof(Row)/2),dest-start*pitch,width,cols,
-                             s.rowsN-first,false,sizeof(Row)/2,pitch);
-                return;
-            }
-        }
         gpu.multiply(w,x,dest,width,cols,s.rowsN,false,sizeof(Row)/2,pitch);
 #endif
     }
@@ -331,11 +324,16 @@ struct Runner {
         }
         bool tiled = n >= tiles*4 && (n >= 64 || (n > outputs && n >= 16 && in[0].pos >= 256));
 
+        // Long prompts share one workspace across the 48 layer visits.
+        // Decode writes directly into the per-layer history.
+        int spans = n>InkCopy ? historyRows(in,n) : 0;
+        s.tail = spans ? s.promptStride : InkTail;
+
         // Consecutive positions can write the convolution ring directly.
         uint base = in[0].pos%s.tail;
         bool contiguous = std::all_of(in, in+n, [&](Token x) { return x.slot == in[0].slot; });
-        uint rows = (n+63)&~63u; // Metal projects whole tiles, including their padding.
-        linearHistory = contiguous && (Tile==8 || base+rows <= s.tail) ? int(in[0].slot*s.tail+base) : -1;
+        uint rows = Tile==8 ? n : (n+63)&~63u; // Metal writes whole tiles, including padding.
+        linearHistory = contiguous && base+rows <= s.tail ? int(in[0].slot*s.tail+base) : -1;
         s.rowsN = n;
         s.outputs = outputs;
         s.drafts = drafts;
@@ -355,7 +353,9 @@ struct Runner {
             int i = v < 18 ? v : v < 42 ? 6+(v-6)%12 : v-24;
             bool global = i%6 == 5;
             s.layer = layers+i;
-            s.history = history[v];
+            s.saved = history[v];
+            s.history = spans ? temp : s.saved;
+            if (spans && (in[0].pos || !contiguous)) gpu.launch(transfer,s,3,256,spans);
             s.cache = cache[v];
             s.stride = global ? pages(context) : window;
             s.loop = v >= 18 && v < 42;
@@ -419,6 +419,7 @@ struct Runner {
             experts(down, packed);
             run(combine, D/128);
             run(residual, D/128);
+            if (spans) gpu.launch(transfer,s,InkTail,256,spans);
             if (scheduler.followers) run(replicate, slots, 256);
         }
         if (outputs || s.draft) {

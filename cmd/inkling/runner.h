@@ -8,10 +8,14 @@ enum { InkBatch = 8192 };
 #endif
 enum { InkSlots = 64, InkRewind = 256, InkCopy = 128, InkEOS = 200006, InkMask = 200056 };
 
+// Three preceding rows, a rewind, and one uncommitted edit block.
+enum { InkTail = 3+InkRewind+InkCopy };
+
 typedef struct {
     unsigned int id, pos, slot;
     // The first entries also describe the attention tiles of this batch.
     unsigned short first, count;
+    unsigned short slotFirst, slotCount;
 } Token;
 
 #if !defined(__METAL_VERSION__) && !defined(__CUDACC__)

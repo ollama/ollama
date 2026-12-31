@@ -123,8 +123,8 @@ struct Step {
     GPU DraftRow *dr;
     GPU KV *draftCache[5];
     GPU bf *feature, *fold;
-    uint op, di, drafts, tail, draftStride[5];
-    GPU History *history;
+    uint op, di, drafts, tail, promptStride, draftStride[5];
+    GPU History *history, *saved;
     GPU KV *cache;
     GPU float *logits;
     GPU uint *result;
