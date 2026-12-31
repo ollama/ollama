@@ -18,17 +18,32 @@ func TestPowerShell(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "é.txt"), []byte("naïve ✓\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, tt := range []struct{ name, command, want string }{
-		{"utf-8", "Get-ChildItem -Name; Get-Content é.txt", "é.txt\r\nnaïve ✓\r\n"},
-		{"to a file", "'✓' > out.txt; Get-Content out.txt; Remove-Item out.txt", "✓\r\n"},
-		{"to a program", "'✓' | findstr .", "✓\r\n"},
-		{"quotes", "'it''s'; ‘curly’; \"a ’ b\"", "it's\r\ncurly\r\na ’ b\r\n"},
-		{"unknown command", "nosuchcommand", "The term 'nosuchcommand' is not recognized"},
-		{"bad syntax", "if ($true) {", "Missing closing '}'"},
-		{"thrown", "throw 'boom'", "boom\r\nAt line:1 char:1"},
+	for _, tt := range []struct {
+		name, command, want string
+		errColumn           int
+	}{
+		{"utf-8", "Get-ChildItem -Name; Get-Content é.txt", "é.txt\r\nnaïve ✓\r\n", 0},
+		{"to a file", "'✓' > out.txt; Get-Content out.txt; Remove-Item out.txt", "✓\r\n", 0},
+		{"to a program", "'✓' | findstr .", "✓\r\n", 0},
+		{"quotes", "'it''s'; ‘curly’; \"a ’ b\"", "it's\r\ncurly\r\na ’ b\r\n", 0},
+		{"unknown command", "nosuchcommand", "CommandNotFoundException", 1},
+		{"bad syntax", "if ($true) {", "}", 12},
+		{"thrown", "throw 'boom'", "stderr:\nboom\r\n", 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			r, _ := (&Bash{}).Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, map[string]any{"command": tt.command})
+			r, err := (&Bash{}).Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, map[string]any{"command": tt.command})
+			wantErr := tt.errColumn != 0
+			if (err != nil) != wantErr {
+				t.Errorf("err = %v, wantErr = %t", err, wantErr)
+			}
+			// PowerShell localizes the message and location labels, but
+			// underlines the offending part of the original command.
+			if wantErr {
+				marker := "+ " + tt.command + "\r\n+ " + strings.Repeat(" ", tt.errColumn-1) + "~"
+				if !strings.Contains(r.Content, marker) {
+					t.Errorf("content = %q, want %q", r.Content, marker)
+				}
+			}
 			if !strings.Contains(r.Content, tt.want) || strings.Contains(r.Content, "__ollama") {
 				t.Errorf("content = %q, want %q and nothing of ours", r.Content, tt.want)
 			}
