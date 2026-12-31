@@ -1049,6 +1049,22 @@ func TestExternalFilesRequireApprovalForEachAction(t *testing.T) {
 	}
 }
 
+func TestFileForDiffRequiresApprovedActionAndPath(t *testing.T) {
+	project, dir := t.TempDir(), t.TempDir()
+	path := filepath.Join(dir, "notes.md")
+	tc := agent.ToolContext{WorkingDir: project}
+	if _, _, err := FileForDiff(tc, "write", path); err == nil {
+		t.Error("got a reader without approval")
+	}
+	tc.ApprovedScope = (&Write{}).ApprovalScopeIn(map[string]any{"path": path}, project)
+	if _, _, err := FileForDiff(tc, "edit", path); err == nil {
+		t.Error("got an edit reader with a write approval")
+	}
+	if _, _, err := FileForDiff(tc, "write", filepath.Join(dir, "other.md")); err == nil {
+		t.Error("got a reader for another file")
+	}
+}
+
 func TestFileApprovalScopesUseResolvedTargets(t *testing.T) {
 	dir := t.TempDir()
 	root, err := workingDirAbs(dir)

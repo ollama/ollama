@@ -499,6 +499,9 @@ function FileDiff({
 }) {
   const [open, setOpen] = useState(!folded);
   const canReveal = useStore((s) => s.app?.host.reveal);
+  // folder.reveal only accepts paths inside the chat's folder.
+  const outside =
+    f.path.startsWith("/") || (windows && /^[a-z]:\//i.test(f.path));
   const at = f.path.lastIndexOf("/") + 1;
   return (
     <div className="group">
@@ -532,7 +535,7 @@ function FileDiff({
             </span>
           )}
         </button>
-        {canReveal && f.state !== "deleted" && (
+        {canReveal && !outside && f.state !== "deleted" && (
           <button
             type="button"
             title={windows ? "Show in File Explorer" : "Show in Finder"}

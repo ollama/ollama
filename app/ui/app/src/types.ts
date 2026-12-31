@@ -68,8 +68,8 @@ export type Stats = {
   total?: number;
 };
 
-// Changed is a file that changed: by a reply, in the folder it worked in, or in a
-// Git repository, since the last commit (ui.Changed).
+// A reply uses absolute paths for files outside its folder. Git changes
+// are relative to the chat's folder (ui.Changed).
 export type Changed = {
   folder?: string;
   path: string;

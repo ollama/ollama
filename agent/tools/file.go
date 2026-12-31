@@ -729,20 +729,28 @@ func (t fileTarget) scope(toolName string) string {
 	return scope
 }
 
+func approvedFileTarget(tc agent.ToolContext, toolName, path string) (fileTarget, error) {
+	target, err := resolveToolPath(tc.WorkingDir, path)
+	if err != nil {
+		return fileTarget{}, err
+	}
+	if target.external && tc.ApprovedScope == "" {
+		return fileTarget{}, fmt.Errorf("path escapes working directory")
+	}
+	if tc.ApprovedScope != "" && tc.ApprovedScope != target.scope(toolName) {
+		return fileTarget{}, fmt.Errorf("file target changed after approval")
+	}
+	return target, nil
+}
+
 // Recheck the approved action and path at execution, then use the same
 // directory handle for the entire operation, including atomic replacements.
 // create allows write to add the directories that were missing from an
 // external target when it was approved.
 func openFileRoot(tc agent.ToolContext, toolName, path string, create bool) (*os.Root, string, error) {
-	target, err := resolveToolPath(tc.WorkingDir, path)
+	target, err := approvedFileTarget(tc, toolName, path)
 	if err != nil {
 		return nil, "", err
-	}
-	if target.external && tc.ApprovedScope == "" {
-		return nil, "", fmt.Errorf("path escapes working directory")
-	}
-	if tc.ApprovedScope != "" && tc.ApprovedScope != target.scope(toolName) {
-		return nil, "", fmt.Errorf("file target changed after approval")
 	}
 	root, rel, err := target.openRoot(create)
 	if errors.Is(err, errTargetChanged) {
@@ -752,6 +760,38 @@ func openFileRoot(tc agent.ToolContext, toolName, path string, create bool) (*os
 		return nil, "", rootPathError(path, err)
 	}
 	return root, rel, nil
+}
+
+// FileForDiff returns the path of an edit or write, absolute only outside
+// the working directory. Each read reopens the same approved target without
+// creating missing directories or following a replacement symlink.
+func FileForDiff(tc agent.ToolContext, toolName, path string) (name string, read func(limit int) ([]byte, error), err error) {
+	target, err := approvedFileTarget(tc, toolName, path)
+	if err != nil {
+		return "", nil, err
+	}
+	name = target.rel
+	if target.external {
+		name = filepath.Join(target.root, target.rel)
+	}
+	return name, target.read, nil
+}
+
+func (t fileTarget) read(limit int) ([]byte, error) {
+	root, rel, err := t.openRoot(false)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	file, info, err := openRegularFile(root, rel, t.rel)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	if info.Size() > int64(limit) {
+		return nil, fmt.Errorf("%s is too large to read (%d bytes)", t.rel, info.Size())
+	}
+	return readAllWithinLimit(file, limit)
 }
 
 var errTargetChanged = errors.New("target changed while opening")

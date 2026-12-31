@@ -167,6 +167,48 @@ func TestApprovedEdits(t *testing.T) {
 		}
 	})
 
+	t.Run("ask mode outside the chat folder", func(t *testing.T) {
+		s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+		defer s.Close()
+		chat := handle[Summary](t, s, "chat.new", nil)
+		handle[any](t, s, "chat.mode", map[string]string{"id": chat.ID, "mode": "ask"})
+		path := filepath.Join(chat.Folder, "..", "notes", "todo.md")
+		file := filepath.ToSlash(leadsTo(path))
+		made := Changed{Path: file, State: "new", Added: 1, Patch: "@@ -0,0 +1 @@\n+one\n"}
+		edited := Changed{Path: file, Added: 1, Removed: 1, Patch: "@@ -1 +1 @@\n-one\n+two\n"}
+		both := Changed{Path: file, State: "new", Added: 2, Removed: 1, Patch: made.Patch + edited.Patch}
+		for _, step := range []struct {
+			text, content string
+			reply, all    Changed
+		}{
+			{"write " + path + " one", "one", made, made},
+			// The relative path names the same file, but an edit needs its own approval.
+			{"edit ../notes/todo.md one two", "two", edited, both},
+		} {
+			handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": step.text})
+			b := waitFor(t, s, chat.ID, func(b Block) bool { return b.State == "waiting" })
+			if b.Always != "Always allow for this file" {
+				t.Errorf("external approval = %q", b.Always)
+			}
+			handle[any](t, s, "chat.approve", map[string]any{"id": chat.ID, "block": b.ID, "allow": true, "always": true})
+			snap := waitDone(t, s, chat.ID)
+			if got := content(t, path); got != step.content {
+				t.Fatalf("after %q, file = %q, want %q", step.text, got, step.content)
+			}
+			end := snap.Blocks[len(snap.Blocks)-1]
+			if diff := cmp.Diff([]Changed{step.reply}, end.Changes); diff != "" {
+				t.Errorf("after %q, reply changes (-want +got):\n%s", step.text, diff)
+			}
+			if snap.Chat.Changed != 1 {
+				t.Errorf("after %q, %d files changed, want 1", step.text, snap.Chat.Changed)
+			}
+			all := handle[[]Changed](t, s, "chat.changes", map[string]string{"id": chat.ID})
+			if diff := cmp.Diff([]Changed{step.all}, all); diff != "" {
+				t.Errorf("after %q, chat changes (-want +got):\n%s", step.text, diff)
+			}
+		}
+	})
+
 	t.Run("ask mode approval and protected files", func(t *testing.T) {
 		s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 		defer s.Close()
@@ -217,6 +259,47 @@ func TestApprovedEdits(t *testing.T) {
 			t.Fatalf("AGENTS.md = %q, want %q", got, "hi")
 		}
 	})
+}
+
+// At the end of a reply, pick up later changes to the approved file, but
+// never use a replacement link to read a different file into the diff.
+func TestExternalChangeAtReplyEnd(t *testing.T) {
+	for _, swap := range []string{"none", "file", "parent"} {
+		t.Run(swap, func(t *testing.T) {
+			project, dir := t.TempDir(), t.TempDir()
+			path := filepath.Join(dir, "notes", "todo.md")
+			v := &view{conversation: conversation{turn: &turn{}}}
+			w := &writeTool{keeper: keeper{newChats(&Events{}, nil, nil, nil), v, v.turn}}
+			args := map[string]any{"path": path, "content": "written"}
+			tc := agent.ToolContext{WorkingDir: project, ApprovedScope: w.ApprovalScopeIn(args, project)}
+			if _, err := w.Execute(t.Context(), tc, args); err != nil {
+				t.Fatal(err)
+			}
+
+			want := "written"
+			if swap == "none" {
+				put(t, path, "later")
+				want = "later"
+			} else {
+				from, to := path, "other.md"
+				if swap == "parent" {
+					from, to = filepath.Dir(path), t.TempDir()
+					put(t, filepath.Join(to, "todo.md"), "other")
+				} else {
+					put(t, filepath.Join(filepath.Dir(path), to), "other")
+				}
+				if err := os.Rename(from, from+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(to, from); err != nil {
+					t.Skip(err)
+				}
+			}
+			if got := v.settled(); len(got) != 1 || got[0].Patch != "@@ -0,0 +1 @@\n+"+want+"\n" {
+				t.Errorf("settled changes = %+v, want only %q", got, want)
+			}
+		})
+	}
 }
 
 // TestChanges checks a reply says which files it changed and how, that the chat

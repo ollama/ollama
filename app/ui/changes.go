@@ -30,6 +30,8 @@ import (
 type change struct {
 	folder, path  string
 	before, after []byte
+	// For absolute and ../ paths, readFile keeps the agent's resolved target.
+	readFile func(int) ([]byte, error)
 }
 
 // maxRead is the biggest file read to see how it changed, and maxDiff the biggest
@@ -42,7 +44,8 @@ const (
 // Changed is a file that changed: by a reply, or in a Git repository, since the
 // last commit.
 type Changed struct {
-	// Folder is the one a reply changed it in, and Path where it is in that.
+	// Path is relative to Folder for a reply, or absolute for a file
+	// outside the chat's folder.
 	Folder  string `json:"folder,omitempty"`
 	Path    string `json:"path"`
 	Added   int    `json:"added"`
@@ -66,9 +69,7 @@ type editTool struct {
 }
 
 func (e *editTool) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
-	return e.keep(tc, args, func() (agent.ToolResult, error) {
-		return e.Edit.Execute(ctx, editContext(tc, e.Edit.ApprovalScopeIn(args, tc.WorkingDir), args), args)
-	})
+	return e.keep(ctx, tc, args, &e.Edit)
 }
 
 type writeTool struct {
@@ -77,9 +78,7 @@ type writeTool struct {
 }
 
 func (w *writeTool) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
-	return w.keep(tc, args, func() (agent.ToolResult, error) {
-		return w.Write.Execute(ctx, editContext(tc, w.Write.ApprovalScopeIn(args, tc.WorkingDir), args), args)
-	})
+	return w.keep(ctx, tc, args, &w.Write)
 }
 
 // ApprovalScopeIn has always allowing an edit allow the chat's edits to
@@ -164,13 +163,23 @@ func private(path string) bool {
 }
 
 // keep runs a call that changes a file, and notes how it was before and after.
-func (k keeper) keep(tc agent.ToolContext, args map[string]any, run func() (agent.ToolResult, error)) (agent.ToolResult, error) {
+func (k keeper) keep(ctx context.Context, tc agent.ToolContext, args map[string]any, tool agent.Tool) (agent.ToolResult, error) {
 	path, _ := args["path"].(string)
-	c := &change{folder: tc.WorkingDir, path: filepath.Clean(strings.TrimSpace(path))}
-	err := c.read(&c.before)
-	result, ran := run()
+	c := &change{folder: tc.WorkingDir, path: filepath.Clean(path)}
+	var err error
+	if !filepath.IsLocal(path) {
+		c.path, c.readFile, err = tools.FileForDiff(tc, tool.Name(), path)
+		if filepath.IsAbs(c.path) {
+			c.folder = ""
+		}
+	}
+	if err == nil {
+		err = c.read(&c.before)
+	}
+	tc = editContext(tc, tool.ApprovalScopeIn(args, tc.WorkingDir), args)
+	result, ran := tool.Execute(ctx, tc, args)
 	if err != nil {
-		slog.Debug("couldn't read a file before a change", "path", c.path, "error", err)
+		slog.Debug("couldn't read a file before a change", "path", path, "error", err)
 		return result, ran
 	}
 	if ran != nil || c.read(&c.after) != nil {
@@ -189,9 +198,16 @@ func (k keeper) keep(tc agent.ToolContext, args map[string]any, run func() (agen
 	return result, ran
 }
 
-// read reads the change's file into data, or nil if there isn't one. Like
-// the agent's tools, it stays in the folder.
+// read reads the change's file into data, or nil if there isn't one.
 func (c *change) read(data *[]byte) error {
+	if c.readFile != nil {
+		b, err := c.readFile(maxRead)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		*data = b
+		return nil
+	}
 	root, err := os.OpenRoot(c.folder)
 	if err != nil {
 		return err
