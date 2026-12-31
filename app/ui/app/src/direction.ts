@@ -71,6 +71,9 @@ export function estimateDirection(
   if (!RTL_LETTER.test(text)) return LETTER.test(text) ? "ltr" : undefined;
   const { first, rtl, total, sentence } = countWords(text);
   if (!total) return;
+  // An English article followed by a lowercase word introduces prose even
+  // without markup. A name like "The Beatles" can still start RTL text.
+  if (/^\s*(?:[Tt]he|[Aa]n?)\s+\p{Ll}+\s/u.test(text)) return "ltr";
   // A phrase being explained can be longer than the explanation. Two
   // unmarked words alone could also be a command like "Ollama run".
   if (sentence && (total - rtl > 2 || emphasized || /\*\*|__/.test(text)))

@@ -64,11 +64,12 @@ test("translation prompts follow the surrounding language", () => {
   }
 });
 
-test("a Latin product name can still introduce an Arabic sentence", () => {
+test("Latin names and commands can still introduce an Arabic sentence", () => {
   for (const text of [
     "Apple macOS هو نظام تشغيل",
     "GPT-4o mini هو نموذج صغير",
     "Ollama run هو أمر يستخدم لتشغيل النماذج.",
+    "The Beatles فرقة موسيقية بريطانية",
     'Ollama "local chat" هو برنامج محلي',
     "Ollama https://example.org هو برنامج محلي",
   ]) {
@@ -160,6 +161,18 @@ test("a greeting in bold doesn't reverse the explanation around it", () => {
     render("הביטוי **good morning to all of you** פירושו ״בוקר טוב״"),
     /<p dir="rtl">/,
   );
+});
+
+test("an English article can introduce a translation without markup", () => {
+  for (const opening of ["The phrase", "An example", "A greeting"]) {
+    const text =
+      opening + " السلام عليكم ورحمة الله وبركاته means peace be upon you.";
+    for (let end = opening.length; end <= text.length; end++) {
+      const part = text.slice(0, end);
+      assert.equal(messageDirection(part), "ltr", part);
+      assert.match(render(part, true), /<p dir="ltr">/, part);
+    }
+  }
 });
 
 test("each line of a message goes its own way when they differ", () => {
