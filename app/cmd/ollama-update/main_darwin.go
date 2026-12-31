@@ -5,14 +5,14 @@ import (
 	"log"
 	"os"
 
-	"github.com/ollama/ollama/app/updater"
+	"github.com/ollama/ollama/app/internal/macupdate"
 )
 
 func main() {
 	if len(os.Args) != 3 || os.Geteuid() != 0 {
 		os.Exit(1)
 	}
-	if err := updater.RunAuthorizedInstall(os.Args[1], os.Args[2]); err != nil {
+	if err := macupdate.RunAuthorizedInstall(os.Args[1], os.Args[2]); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -1,7 +1,9 @@
-package updater
+package macupdate
 
 import (
+	"archive/zip"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,6 +13,39 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+type testPayload struct {
+	Name string
+	Body []byte
+	Mode fs.FileMode
+}
+
+func versionPlist(version string) []byte {
+	return []byte("<plist version=\"1.0\"><dict><key>CFBundleVersion</key><string>" + version + "</string></dict></plist>")
+}
+
+func writeTestZip(filename string, files []testPayload) error {
+	fd, err := os.Create(filename)
+	if err != nil {
+		return err
+	}
+	defer fd.Close()
+	w := zip.NewWriter(fd)
+	for _, file := range files {
+		fh := &zip.FileHeader{Name: file.Name}
+		if file.Mode != 0 {
+			fh.SetMode(file.Mode)
+		}
+		f, err := w.CreateHeader(fh)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(file.Body); err != nil {
+			return err
+		}
+	}
+	return w.Close()
+}
 
 func TestUpdatePeerPreservesDeadlines(t *testing.T) {
 	// A full temporary path can exceed the macOS Unix socket path limit.
@@ -60,7 +95,7 @@ func TestAuthorizedInstall(t *testing.T) {
 				}
 			}
 			parent := t.TempDir()
-			installed := filepath.Join(parent, updateArchiveRoot)
+			installed := filepath.Join(parent, ArchiveRoot)
 			create := func(version string) {
 				check(os.MkdirAll(filepath.Join(installed, "Contents/MacOS"), 0o755))
 				build := "1.0.0"
@@ -74,7 +109,7 @@ func TestAuthorizedInstall(t *testing.T) {
 			before, err := os.Lstat(installed)
 			check(err)
 			archive := filepath.Join(t.TempDir(), "update.zip")
-			check(zipCreationHelper(archive, []testPayload{
+			check(writeTestZip(archive, []testPayload{
 				{Name: "Ollama.app/Contents/Info.plist", Body: versionPlist("2.0.0"), Mode: 0o644},
 				{Name: "Ollama.app/" + binary, Body: []byte("new"), Mode: 0o755},
 				{Name: "Ollama.app/Contents/link", Body: []byte("MacOS/Ollama"), Mode: os.ModeSymlink},
@@ -85,7 +120,7 @@ func TestAuthorizedInstall(t *testing.T) {
 
 			if tc == "cancelled" {
 				cancelled := errors.New("cancelled")
-				err := requestAuthorizedInstall(file, before, func(string) error { return cancelled })
+				err := RequestAuthorizedInstall(file, before, func(string) error { return cancelled })
 				if !errors.Is(err, cancelled) {
 					t.Fatalf("cancelled authorization: %v", err)
 				}
@@ -106,8 +141,8 @@ func TestAuthorizedInstall(t *testing.T) {
 				}
 				if tc == "success" {
 					// Simulate a leftover staging directory from an interrupted privileged install.
-					stale := filepath.Join(parent, bundleTempPrefix+"99")
-					check(os.MkdirAll(filepath.Join(stale, updateArchiveRoot, "Contents"), 0o700))
+					stale := filepath.Join(parent, TempPrefix+"99")
+					check(os.MkdirAll(filepath.Join(stale, ArchiveRoot, "Contents"), 0o700))
 					check(os.Chmod(stale, 0o700))
 				}
 				desktop, installer := updateSockets(t)
@@ -134,10 +169,10 @@ func TestAuthorizedInstall(t *testing.T) {
 				if (err == nil) != (tc == "success") || (helperErr == nil) != (tc == "success" || tc == "helper exit") {
 					t.Fatalf("desktop: %v, helper: %v", err, helperErr)
 				}
-				if errors.Is(err, errInvalidBundle) != (tc == "invalid signature") {
+				if errors.Is(err, ErrInvalidBundle) != (tc == "invalid signature") {
 					t.Fatalf("wrong failure classification: %v", err)
 				}
-				if errors.Is(err, ErrUpdateObsolete) != (tc == "downgrade" || tc == "replaced during prompt" || tc == "replaced during verification") {
+				if errors.Is(err, ErrObsolete) != (tc == "downgrade" || tc == "replaced during prompt" || tc == "replaced during verification") {
 					t.Fatalf("wrong obsolete result: %v", err)
 				}
 				if verified != (tc != "replaced during prompt" && tc != "helper exit") {
@@ -166,7 +201,7 @@ func TestAuthorizedInstall(t *testing.T) {
 			if string(data) != want {
 				t.Fatalf("installed %q, want %q", data, want)
 			}
-			left, err := filepath.Glob(filepath.Join(parent, bundleTempPrefix+"*"))
+			left, err := filepath.Glob(filepath.Join(parent, TempPrefix+"*"))
 			check(err)
 			if len(left) != 0 {
 				t.Fatalf("left staging directories: %v", left)

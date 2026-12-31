@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,43 +14,6 @@ import (
 
 func versionPlist(version string) []byte {
 	return []byte("<plist version=\"1.0\"><dict><key>CFBundleVersion</key><string>" + version + "</string></dict></plist>")
-}
-
-func TestBundleVersion(t *testing.T) {
-	dir := t.TempDir()
-	write := func(name, version string) string {
-		t.Helper()
-		path := filepath.Join(dir, name+".app")
-		if err := os.MkdirAll(filepath.Join(path, "Contents"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(path, "Contents", "Info.plist"), versionPlist(version), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-
-	// Reuse both paths throughout to catch cached bundle metadata.
-	for _, tc := range []struct {
-		old, next string
-		want      error
-	}{
-		{"0.40.25-rc2", "0.40.25-rc10", nil},
-		{"0.40.25-rc10", "0.40.25-rc2", ErrUpdateObsolete},
-		{"0.40.25-rc10", "0.40.25", nil},
-		{"0.40.25", "0.40.25-rc10", ErrUpdateObsolete},
-		{"v0.40.25", "0.40.25", ErrUpdateObsolete},
-		{"0.41.0-rc0", "0.40.25-rc0", ErrUpdateObsolete},
-		{"0.40.25", "bad", errInvalidBundle},
-	} {
-		err := checkBundleVersion(write("next", tc.next), write("old", tc.old))
-		if !errors.Is(err, tc.want) {
-			t.Errorf("%s -> %s: %v, want %v", tc.old, tc.next, err, tc.want)
-		}
-	}
-	if err := checkBundleVersion(write("next", "1.0.0"), write("old", "")); err == nil || errors.Is(err, errInvalidBundle) {
-		t.Fatalf("unreadable installed version must leave the update for retry: %v", err)
-	}
 }
 
 func TestInstallBundle(t *testing.T) {
@@ -165,16 +127,6 @@ func TestInstallBundle(t *testing.T) {
 	}
 }
 
-func TestRejectLinkOutsideAppBundle(t *testing.T) {
-	link := filepath.Join(t.TempDir(), "Ollama.app")
-	if err := os.Symlink(t.TempDir(), link); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := resolveBundlePath(link); err == nil {
-		t.Fatal("accepted a link to a non-app directory")
-	}
-}
-
 func TestAuthorizeOnlyInteractiveSystemReplacement(t *testing.T) {
 	if !mayAuthorizeReplacement(SystemWidePath, true, os.ErrPermission) ||
 		mayAuthorizeReplacement(SystemWidePath, false, os.ErrPermission) ||
@@ -183,55 +135,6 @@ func TestAuthorizeOnlyInteractiveSystemReplacement(t *testing.T) {
 		mayAuthorizeReplacement(SystemWidePath, true, errors.Join(errInvalidBundle, os.ErrPermission)) ||
 		mayAuthorizeReplacement(SystemWidePath, true, os.ErrNotExist) {
 		t.Fatal("unexpected authorization decision")
-	}
-}
-
-func TestCleanupBundleDirs(t *testing.T) {
-	parent := t.TempDir()
-	target := filepath.Join(parent, "Ollama.app")
-	if err := os.Mkdir(target, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	installed := filepath.Join(t.TempDir(), "Ollama.app")
-	if err := os.Symlink(target, installed); err != nil {
-		t.Fatal(err)
-	}
-	makeDir := func(name string) string {
-		t.Helper()
-		path := filepath.Join(parent, name)
-		if err := os.MkdirAll(filepath.Join(path, updateArchiveRoot, "Contents"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
-	stale := makeDir(bundleTempPrefix + "1")
-	busy := makeDir(bundleTempPrefix + "2")
-	other := makeDir(bundleTempPrefix + "3")
-	unrelated := makeDir(bundleTempPrefix + "notes")
-	if err := os.WriteFile(filepath.Join(other, "keep"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(parent, bundleTempPrefix+"4")
-	if err := os.Symlink(unrelated, link); err != nil {
-		t.Fatal(err)
-	}
-	lock, err := lockBundleDir(busy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cleanupBundleDirs(installed)
-	lock.Close()
-	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("abandoned bundle still present: %v", err)
-	}
-	for _, path := range []string{busy, other, unrelated, link} {
-		if _, err := os.Stat(filepath.Join(path, updateArchiveRoot, "Contents")); err != nil {
-			t.Fatalf("removed active or unrelated directory: %v", err)
-		}
-	}
-	cleanupBundleDirs(installed)
-	if _, err := os.Stat(busy); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unlocked directory still present: %v", err)
 	}
 }
 
@@ -258,33 +161,6 @@ func TestDoUpgradeAtStartupRejectsInvalidSignature(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unexpected %s: %v", path, err)
 		}
-	}
-}
-
-func TestRejectAdHocSignature(t *testing.T) {
-	app := filepath.Join(t.TempDir(), "Ollama.app")
-	if err := os.MkdirAll(filepath.Join(app, "Contents/MacOS"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, file := range []struct{ src, dst string }{
-		{"/usr/bin/true", "MacOS/Ollama"},
-		{"../darwin/Ollama.app/Contents/Info.plist", "Info.plist"},
-	} {
-		data, err := os.ReadFile(file.src)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(app, "Contents", file.dst), data, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, args := range [][]string{{"--force", "--sign", "-", app}, {"--verify", "--strict", app}} {
-		if out, err := exec.Command("/usr/bin/codesign", args...).CombinedOutput(); err != nil {
-			t.Fatalf("codesign: %s: %v", out, err)
-		}
-	}
-	if err := verifyExtractedBundle(app); err == nil {
-		t.Fatal("accepted a valid ad hoc signature with Ollama's identifier")
 	}
 }
 

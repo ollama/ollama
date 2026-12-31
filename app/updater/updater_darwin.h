@@ -5,6 +5,7 @@ void appLogInfo(NSString *msg);
 void appLogDebug(NSString *msg);
 void goLogInfo(const char *msg); 
 void goLogDebug(const char *msg); 
+OSStatus verifySystemBundleForHelper(const char *path);
 
 
 AuthorizationRef getAuthorization(NSString *authorizationPrompt,
@@ -12,6 +13,4 @@ AuthorizationRef getAuthorization(NSString *authorizationPrompt,
 
 AuthorizationRef getAppInstallAuthorization();
 
-char *readBundleVersion(const char *path);
-OSStatus verifyExtractedBundle(const char *path);
 OSStatus submitUpdateHelper(const char *socketPath);
