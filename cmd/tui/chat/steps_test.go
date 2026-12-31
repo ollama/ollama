@@ -123,6 +123,27 @@ func TestApprovalShowsExternalReadPath(t *testing.T) {
 	}
 }
 
+func TestApprovalPreviewsParentOfSymlinkedWorkingDir(t *testing.T) {
+	base := t.TempDir()
+	project := filepath.Join(base, "project")
+	if err := os.Mkdir(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "notes.txt"), []byte("Monday\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req := agent.ApprovalRequest{WorkingDir: filepath.Join(t.TempDir(), "alias")}
+	if err := os.Symlink(project, req.WorkingDir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	req.AddToolCall("1", "write", "file", map[string]any{"path": "../notes.txt", "content": "Tuesday\n"})
+	p := newApprovalPrompt(approvalMsg{req: req})
+	shown := stripChatANSI(strings.Join(p.lines(80, 20), "\n"))
+	if !strings.Contains(shown, "Replace ../notes.txt?") || !strings.Contains(shown, "- Monday") {
+		t.Fatal(shown)
+	}
+}
+
 func TestApprovalWrapsLongFileTargets(t *testing.T) {
 	const width = 48
 	const path = "packages/front-end/src/views/settings/profile/notes.txt"

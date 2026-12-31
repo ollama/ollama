@@ -721,6 +721,24 @@ func TestReadDefaultsToEntireFile(t *testing.T) {
 	}
 }
 
+func TestReadMissingFile(t *testing.T) {
+	project, outside := t.TempDir(), t.TempDir()
+	read := &Read{}
+	for _, path := range []string{
+		"src/missing.ts",
+		"../notes/missing.ts",
+		filepath.Join(outside, "missing.ts"),
+		filepath.Join(outside, "src", "missing.ts"),
+	} {
+		args := map[string]any{"path": path}
+		tc := agent.ToolContext{WorkingDir: project, ApprovedScope: read.ApprovalScopeIn(args, project)}
+		_, err := read.Execute(t.Context(), tc, args)
+		if !errors.Is(err, os.ErrNotExist) || err.Error() != path+": file does not exist" {
+			t.Errorf("read %q: %v", path, err)
+		}
+	}
+}
+
 func TestReadAllowsAbsolutePathInsideWorkingDir(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "note.txt")
@@ -1057,7 +1075,16 @@ func TestFileApprovalScopesUseResolvedTargets(t *testing.T) {
 		t.Fatalf("absolute edit scope = %q, want the same scope as the relative edit", got)
 	}
 
-	for _, path := range []string{"", "../a", "../b"} {
+	for _, tool := range []agent.Tool{read, edit, &Write{}} {
+		const path = "../notes/todo.md"
+		scope := tool.ApprovalScopeIn(map[string]any{"path": path}, dir)
+		absolute := tool.ApprovalScopeIn(map[string]any{"path": filepath.Join(root, path)}, dir)
+		if scope != absolute || !strings.HasPrefix(scope, externalFilePrefix) {
+			t.Errorf("%s scope for %q = %q, want external scope %q", tool.Name(), path, scope, absolute)
+		}
+	}
+
+	for _, path := range []string{"", " ", ".", ".."} {
 		if got := read.ApprovalScopeIn(map[string]any{"path": path}, dir); got != "" {
 			t.Errorf("invalid read path %q has a remembered scope %q", path, got)
 		}
