@@ -20,6 +20,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
 	"github.com/ollama/ollama/app/store"
+	"github.com/ollama/ollama/internal/toolargs"
 )
 
 // History keeps chats in the app's database, in the tables the Ollama app
@@ -342,7 +343,7 @@ func toBlocks(messages []store.Message, web pages) []Block {
 			}
 			for _, call := range m.ToolCalls {
 				b := Block{Kind: "tool", Name: call.Function.Name, State: "done"}
-				json.Unmarshal([]byte(call.Function.Arguments), &b.Args)
+				toolargs.Unmarshal([]byte(call.Function.Arguments), &b.Args)
 				if raw, ok := call.Function.Result.(*json.RawMessage); ok && raw != nil {
 					var r toolResult
 					if json.Unmarshal(*raw, &r) == nil && r.State != "" {
@@ -482,8 +483,8 @@ func (p pages) name(b *Block) {
 		}
 	case "browser.find":
 		b.Name = "web_fetch"
-		n, _ := b.Args["cursor"].(float64)
-		b.Args = map[string]any{"url": p.url(int(n))}
+		n, _, _ := agent.OptionalIntArg(b.Args, "cursor")
+		b.Args = map[string]any{"url": p.url(n)}
 	}
 }
 
