@@ -258,7 +258,10 @@ func (u *Updater) downloadAttempt(ctx context.Context, release Release) error {
 	if err := os.Rename(partial, stage.path()); err != nil {
 		return err
 	}
-	if err := u.verify(stage.path()); err != nil {
+	if err := u.verify(ctx, stage.path()); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		err = fmt.Errorf("verify download: %w", err)
 		// A corrected artifact gets a new ETag. Retry local file errors,
 		// transient verification errors, and untagged downloads on the next check.

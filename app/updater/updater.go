@@ -35,7 +35,7 @@ type Updater struct {
 	checkURL string
 	client   *http.Client
 	sign     func(context.Context, []byte) (string, error)
-	verify   func(string) error
+	verify   func(context.Context, string) error
 
 	reenabled      chan struct{}
 	startupCleanup sync.Once

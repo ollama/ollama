@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -109,9 +108,18 @@ func (app *appCallbacks) Quit() {
 	terminateUI()
 }
 
-// TODO - reconcile with above for consistency between mac/windows
 func quit() {
-	terminateUI()
+	app.Quit()
+}
+
+// Keep the tray responsive while the helper verifies the installer.
+// Only ask the UI thread to quit once the helper is ready to take over.
+func prepareWindowsUpdate(prepare func() bool, requestQuit func()) {
+	go func() {
+		if prepare() {
+			requestQuit()
+		}
+	}()
 }
 
 func (app *appCallbacks) EndSession() {
@@ -157,16 +165,6 @@ func osRun(startUpdates func(), startHidden bool, urlSchemeRequest string) {
 		log.Fatalf("Failed to start: %s", err)
 	}
 	app.tray.Store(tray)
-
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-
-	// TODO - can this be generalized?
-	go func() {
-		<-signals
-		slog.Debug("shutting down due to signal")
-		app.Quit()
-	}()
 
 	// On windows, we run the final tasks in the main thread
 	// before starting the tray event loop.  These final tasks

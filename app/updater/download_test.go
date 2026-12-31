@@ -48,7 +48,7 @@ func TestDownloadRetries(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				u := testUpdater(t)
 				var attempts, verified int
-				u.verify = func(string) error {
+				u.verify = func(context.Context, string) error {
 					verified++
 					if tt.name == "verify" {
 						return errors.New("rejected")
@@ -125,7 +125,7 @@ func TestDownloadRetryAfter(t *testing.T) {
 		t.Run(tc.method, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				u := testUpdater(t)
-				u.verify = func(string) error { return nil }
+				u.verify = func(context.Context, string) error { return nil }
 				start := time.Now()
 				var calls int
 				u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -193,7 +193,7 @@ func (r *slowFinalRead) Read(p []byte) (int, error) {
 func TestCompletedTransferIgnoresLateIdleTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		u := testUpdater(t)
-		u.verify = func(string) error { return nil }
+		u.verify = func(context.Context, string) error { return nil }
 		u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if req.Method == http.MethodHead {
 				return response(200, ""), nil

@@ -3,6 +3,7 @@
 package updater
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -44,7 +45,7 @@ func publishFixture(t *testing.T, u *Updater, path string) {
 
 func TestDiscardUpdateFromPreviousInstallation(t *testing.T) {
 	u := testUpdater(t)
-	u.verify = func(string) error { return nil }
+	u.verify = func(context.Context, string) error { return nil }
 	u.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return response(200, "installer"), nil
 	})
@@ -85,7 +86,7 @@ func TestOnlyVerifiedDownloadsBecomePending(t *testing.T) {
 	}
 	var previous string
 	reject := false
-	u.verify = func(path string) error {
+	u.verify = func(_ context.Context, path string) error {
 		if hasPending(t, u) != (previous != "") {
 			t.Fatal("unverified update was published")
 		}
@@ -132,7 +133,7 @@ func TestOnlyVerifiedDownloadsBecomePending(t *testing.T) {
 func TestRejectedDownload(t *testing.T) {
 	u := testUpdater(t)
 	var rejected error = errors.New("invalid signature")
-	u.verify = func(string) error { return rejected }
+	u.verify = func(context.Context, string) error { return rejected }
 	gets := 0
 	etag := "original"
 	u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -178,7 +179,7 @@ func TestRejectedDownload(t *testing.T) {
 func TestRejectedDownloadExpires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		u := testUpdater(t)
-		u.verify = func(string) error { return errors.New("invalid signature") }
+		u.verify = func(context.Context, string) error { return errors.New("invalid signature") }
 		gets := 0
 		u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if req.Method == http.MethodGet {
@@ -204,7 +205,7 @@ func TestRejectedDownloadExpires(t *testing.T) {
 
 func TestUntaggedVersionedReleaseSkipsRedownload(t *testing.T) {
 	u := testUpdater(t)
-	u.verify = func(string) error { return nil }
+	u.verify = func(context.Context, string) error { return nil }
 	gets := 0
 	u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.Method == http.MethodGet {
@@ -336,7 +337,7 @@ func TestInvalidStageRecord(t *testing.T) {
 // should reuse the ready record without hashing a multi-gigabyte file.
 func TestMatchingETagDefersHashUntilInstall(t *testing.T) {
 	u := testUpdater(t)
-	u.verify = func(string) error { return nil }
+	u.verify = func(context.Context, string) error { return nil }
 	gets := 0
 	u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.Method == http.MethodGet {

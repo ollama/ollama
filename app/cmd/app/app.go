@@ -278,16 +278,6 @@ func main() {
 	<-done
 }
 
-// Keep the tray responsive while the helper verifies the installer.
-// Only ask the UI thread to quit once the helper is ready to take over.
-func prepareWindowsUpdate(prepare func() bool, requestQuit func()) {
-	go func() {
-		if prepare() {
-			requestQuit()
-		}
-	}()
-}
-
 func runInitialWindowsUI(
 	startHidden bool,
 	urlSchemeRequest string,

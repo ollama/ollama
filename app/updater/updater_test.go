@@ -119,7 +119,7 @@ func TestCheckServerResponses(t *testing.T) {
 
 func TestDownloadIgnoresHeaderFilename(t *testing.T) {
 	u := testUpdater(t)
-	u.verify = func(string) error { return nil }
+	u.verify = func(context.Context, string) error { return nil }
 	u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		resp := response(200, "payload")
 		resp.Header.Set("ETag", `"safe"`)
@@ -141,7 +141,7 @@ func TestDownloadReusesMatchingETagAndSize(t *testing.T) {
 	t.Parallel()
 	u := testUpdater(t)
 	gets, verified := 0, 0
-	u.verify = func(path string) error {
+	u.verify = func(_ context.Context, path string) error {
 		verified++
 		return nil
 	}
@@ -221,7 +221,7 @@ func TestRunDisabledAndReenabled(t *testing.T) {
 			}
 			return response(200, "payload"), nil
 		})
-		u.verify = func(string) error { return nil }
+		u.verify = func(context.Context, string) error { return nil }
 		var notifications []string
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -251,7 +251,7 @@ func TestRunDisabledAndReenabled(t *testing.T) {
 func TestLongDownloadKeepsChecking(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		u := testUpdater(t)
-		u.verify = func(string) error { return nil }
+		u.verify = func(context.Context, string) error { return nil }
 		var checks, gets int
 		u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/api/update" {

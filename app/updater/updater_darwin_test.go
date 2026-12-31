@@ -30,6 +30,7 @@ func TestFailedRelaunchAllowsWindow(t *testing.T) {
 		t.Fatal("failed relaunch left this copy blocked or the next launch hidden")
 	}
 }
+
 func TestInstallBundle(t *testing.T) {
 	const binary = "Contents/MacOS/Ollama"
 	for _, test := range []string{
@@ -311,6 +312,7 @@ func TestInstallCancelsDownload(t *testing.T) {
 		})
 	}
 }
+
 func TestVerifyDownloadFailures(t *testing.T) {
 	u := testUpdater(t)
 	tmpDir := t.TempDir()
@@ -382,7 +384,7 @@ func TestVerifyDownloadFailures(t *testing.T) {
 			if err := zipCreationHelper(bundle, tt.in); err != nil {
 				t.Fatal(err)
 			}
-			err := u.verifyDownload(bundle)
+			err := u.verifyDownload(t.Context(), bundle)
 			if err == nil || !strings.Contains(err.Error(), tt.expected) {
 				t.Fatalf("expected \"%s\" got %s", tt.expected, err)
 			}
@@ -392,6 +394,25 @@ func TestVerifyDownloadFailures(t *testing.T) {
 				t.Fatalf("unexpected stat error for invalid file: %s", err)
 			}
 		})
+	}
+}
+
+func TestVerifyDownloadCancelsDuringExtraction(t *testing.T) {
+	u := testUpdater(t)
+	bundle := filepath.Join(u.stageDir, "update-1", installerName)
+	if err := os.MkdirAll(filepath.Dir(bundle), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := zipCreationHelper(bundle, []testPayload{{
+		Name: "Ollama.app/Contents/MacOS/Ollama",
+		Body: []byte("payload"),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := u.verifyDownload(ctx, bundle); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled verifyDownload returned %v, want context.Canceled", err)
 	}
 }
 

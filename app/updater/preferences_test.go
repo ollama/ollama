@@ -57,7 +57,7 @@ func TestPreferenceChangeCancelsActiveDownload(t *testing.T) {
 func TestReenableWhileDownloadStops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		u := testUpdater(t)
-		u.verify = func(string) error { return nil }
+		u.verify = func(context.Context, string) error { return nil }
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		release := make(chan struct{})
@@ -148,7 +148,7 @@ func TestDisableDuringVerification(t *testing.T) {
 	u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return response(200, "payload"), nil
 	})
-	u.verify = func(string) error {
+	u.verify = func(context.Context, string) error {
 		u.store = testStore{}
 		u.PreferencesChanged()
 		return nil
@@ -161,7 +161,7 @@ func TestDisableDuringVerification(t *testing.T) {
 // A click on a stale tray item must leave a download in progress alone.
 func TestInstallWithoutPendingUpdate(t *testing.T) {
 	u := testUpdater(t)
-	u.verify = func(string) error { return nil }
+	u.verify = func(context.Context, string) error { return nil }
 	started := make(chan struct{})
 	finish := make(chan struct{})
 	u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {

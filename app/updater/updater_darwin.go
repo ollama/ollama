@@ -178,13 +178,13 @@ func (u *Updater) cleanupLegacyUpgrade() error {
 	return os.RemoveAll(filepath.Join(filepath.Dir(u.stageDir), "backup"))
 }
 
-func (p paths) verifyDownload(bundle string) error {
+func (p paths) verifyDownload(ctx context.Context, bundle string) error {
 	dir, err := os.MkdirTemp("", "ollama_update_verify")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	if err := mapBundleError(macupdate.ExtractAndVerify(context.Background(), bundle, dir, macupdate.Verify)); err != nil {
+	if err := mapBundleError(macupdate.ExtractAndVerify(ctx, bundle, dir, macupdate.Verify)); err != nil {
 		return err
 	}
 	if p.bundlePath != "" {

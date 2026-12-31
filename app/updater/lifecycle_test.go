@@ -44,7 +44,7 @@ func TestUpdateAcrossRestarts(t *testing.T) {
 				return nil, fmt.Errorf("unexpected request to %s", r.URL)
 			}
 		})
-		u.verify = func(string) error { verified++; return nil }
+		u.verify = func(context.Context, string) error { verified++; return nil }
 		notified := make(chan string, 3)
 		notify := func(version string) error {
 			notified <- version
@@ -90,7 +90,7 @@ func TestUpdateAcrossRestarts(t *testing.T) {
 func TestStalledReplacementRetriesOnNextCheck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		u := testUpdater(t)
-		u.verify = func(string) error { return nil }
+		u.verify = func(context.Context, string) error { return nil }
 		var attempts int
 		u.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Path == "/api/update" {
@@ -132,7 +132,7 @@ func TestStalledReplacementRetriesOnNextCheck(t *testing.T) {
 
 func TestRestartAfterInterruptedStaging(t *testing.T) {
 	u := testUpdater(t)
-	u.verify = func(string) error { return nil }
+	u.verify = func(context.Context, string) error { return nil }
 	u.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return response(200, "verified"), nil
 	})

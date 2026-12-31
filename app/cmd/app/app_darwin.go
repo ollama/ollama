@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -601,6 +602,11 @@ func showUpdateError(message string) {
 	C.showUpdateError(text)
 }
 
+var (
+	handoffStopped  = make(chan struct{})
+	stopHandoffOnce sync.Once
+)
+
 func osRun(startUpdates func(), startHidden bool, _ string) {
 	handoffSignal := make(chan os.Signal, 1)
 	handoffDone := make(chan struct{})
@@ -611,8 +617,10 @@ func osRun(startUpdates func(), startHidden bool, _ string) {
 		select {
 		case <-handoffSignal:
 			slog.Info("received app handoff signal, shutting down")
+			stopHandoffOnce.Do(func() { close(handoffStopped) })
 			quit()
 		case <-handoffDone:
+			stopHandoffOnce.Do(func() { close(handoffStopped) })
 		}
 	}()
 
@@ -635,11 +643,85 @@ func quit() {
 func restartAfterUpdate() error {
 	appName := C.CString(appUpdater.BundlePath())
 	defer C.free(unsafe.Pointer(appName))
-	if !bool(C.launchApp(appName)) {
+	pid := int(C.launchApp(appName))
+	if pid <= 0 {
 		appUpdater.RelaunchFailed()
 		return errors.New("could not launch the updated app")
 	}
+	launched, err := darwinProcessIdentityForPID(pid)
+	if err != nil {
+		appUpdater.RelaunchFailed()
+		return fmt.Errorf("updated app exited before taking over: %w", err)
+	}
+	if err := waitForReplacementHandoff(launched, darwinAppProcessRunning, stopDarwinAppProcess, handoffStopped, 15*time.Second, 100*time.Millisecond); err != nil {
+		appUpdater.RelaunchFailed()
+		return err
+	}
 	return nil
+}
+
+// Wait for the replacement app to send SIGUSR1. If it stalls past timeout,
+// stop the replacement process before recovering the original UI so a delayed
+// launch cannot unexpectedly terminate the recovered app later.
+func waitForReplacementHandoff(
+	launched appProcessIdentity,
+	running func(appProcessIdentity) (bool, error),
+	stop func(appProcessIdentity, appProcessStopMode) error,
+	handoff <-chan struct{},
+	timeout, poll time.Duration,
+) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-handoff:
+			return nil
+		case <-timer.C:
+			select {
+			case <-handoff:
+				return nil
+			default:
+			}
+			stopStalledReplacement(launched, running, stop, poll)
+			return errors.New("timed out waiting for the updated app to take over")
+		case <-ticker.C:
+			alive, err := running(launched)
+			if err == nil && !alive {
+				return errors.New("the updated app exited before taking over")
+			}
+		}
+	}
+}
+
+func stopStalledReplacement(
+	launched appProcessIdentity,
+	running func(appProcessIdentity) (bool, error),
+	stop func(appProcessIdentity, appProcessStopMode) error,
+	poll time.Duration,
+) {
+	if stop == nil {
+		return
+	}
+	controller := appProcessController{running: running}
+	for _, step := range []struct {
+		mode appProcessStopMode
+		wait time.Duration
+	}{
+		{appProcessStopGracefully, 3 * time.Second},
+		{appProcessStopForcefully, 2 * time.Second},
+	} {
+		if alive, err := running(launched); err == nil && !alive {
+			return
+		}
+		if err := stop(launched, step.mode); err != nil {
+			slog.Warn("could not stop stalled replacement app", "pid", launched.pid, "error", err)
+		}
+		if exited, _ := waitForAppProcesses([]appProcessIdentity{launched}, controller, time.Now().Add(step.wait), poll); exited {
+			return
+		}
+	}
 }
 
 func openLicenses() error {

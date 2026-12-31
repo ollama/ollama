@@ -28,7 +28,7 @@ func TestVerifyDownloadRejectsUnsignedWindowsInstaller(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := u.verifyDownload(bundle)
+	err := u.verifyDownload(t.Context(), bundle)
 	if err == nil || !strings.Contains(err.Error(), "signature verification failed") {
 		t.Fatalf("expected signature verification failure, got %v", err)
 	}
@@ -82,7 +82,7 @@ func TestTransientVerifyKeepsStageOnInstall(t *testing.T) {
 	}
 	publishFixture(t, u, bundle)
 
-	u.verify = func(string) error {
+	u.verify = func(context.Context, string) error {
 		return fmt.Errorf("signature verification failed: %w: revocation offline", errTransientVerify)
 	}
 	err := u.installPending(&installRequest{})

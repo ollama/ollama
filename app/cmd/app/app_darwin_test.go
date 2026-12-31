@@ -439,3 +439,83 @@ func TestDarwinAppProcessRunningReportsExitedProcess(t *testing.T) {
 		t.Fatal("nonexistent process reported as running")
 	}
 }
+
+func TestWaitForReplacementHandoff(t *testing.T) {
+	launched := appProcessIdentity{pid: 42, startedAt: 100}
+	noStop := func(appProcessIdentity, appProcessStopMode) error {
+		t.Fatal("unexpected stop call")
+		return nil
+	}
+	t.Run("handoff received", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handoff := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- waitForReplacementHandoff(launched, func(appProcessIdentity) (bool, error) { return true, nil }, noStop, handoff, 15*time.Second, 100*time.Millisecond)
+			}()
+			time.Sleep(200 * time.Millisecond)
+			close(handoff)
+			if err := <-done; err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	})
+	t.Run("early exit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			polls := 0
+			err := waitForReplacementHandoff(launched, func(appProcessIdentity) (bool, error) {
+				polls++
+				return polls < 2, nil
+			}, noStop, make(chan struct{}), 15*time.Second, 100*time.Millisecond)
+			if err == nil {
+				t.Fatal("expected error when replacement exits early")
+			}
+		})
+	})
+	t.Run("timeout stops gracefully", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			alive := true
+			var stops []appProcessStopMode
+			err := waitForReplacementHandoff(launched, func(appProcessIdentity) (bool, error) {
+				return alive, nil
+			}, func(p appProcessIdentity, mode appProcessStopMode) error {
+				if p != launched {
+					t.Fatalf("stopped unexpected process: %+v", p)
+				}
+				stops = append(stops, mode)
+				if mode == appProcessStopGracefully {
+					alive = false
+				}
+				return nil
+			}, make(chan struct{}), time.Second, 100*time.Millisecond)
+			if err == nil {
+				t.Fatal("expected timeout error when replacement never hands off")
+			}
+			if !slices.Equal(stops, []appProcessStopMode{appProcessStopGracefully}) || alive {
+				t.Fatalf("stops=%v alive=%v, want graceful stop only", stops, alive)
+			}
+		})
+	})
+	t.Run("timeout escalates to force kill", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			alive := true
+			var stops []appProcessStopMode
+			err := waitForReplacementHandoff(launched, func(appProcessIdentity) (bool, error) {
+				return alive, nil
+			}, func(p appProcessIdentity, mode appProcessStopMode) error {
+				stops = append(stops, mode)
+				if mode == appProcessStopForcefully {
+					alive = false
+				}
+				return nil
+			}, make(chan struct{}), time.Second, 100*time.Millisecond)
+			if err == nil {
+				t.Fatal("expected timeout error when replacement never hands off")
+			}
+			want := []appProcessStopMode{appProcessStopGracefully, appProcessStopForcefully}
+			if !slices.Equal(stops, want) || alive {
+				t.Fatalf("stops=%v alive=%v, want %v", stops, alive, want)
+			}
+		})
+	})
+}

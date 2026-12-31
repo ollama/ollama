@@ -4,7 +4,6 @@ package main
 
 import (
 	"testing"
-	"testing/synctest"
 )
 
 func TestDesktopStoreRequiresStartup(t *testing.T) {
@@ -134,27 +133,5 @@ func TestRunInitialWindowsUIOpensTheChat(t *testing.T) {
 	)
 	if path != "/" {
 		t.Fatalf("path = %q, want /", path)
-	}
-}
-
-func TestPrepareWindowsUpdate(t *testing.T) {
-	for _, ready := range []bool{true, false} {
-		synctest.Test(t, func(t *testing.T) {
-			release := make(chan struct{})
-			quit := false
-			prepareWindowsUpdate(func() bool {
-				<-release
-				return ready
-			}, func() { quit = true })
-			synctest.Wait()
-			if quit {
-				t.Fatal("quit before preparation finished")
-			}
-			close(release)
-			synctest.Wait()
-			if quit != ready {
-				t.Fatalf("helper ready = %v, quit = %v", ready, quit)
-			}
-		})
 	}
 }

@@ -46,9 +46,9 @@ func TestLiveAppUpdate(t *testing.T) {
 	u.stageDir = filepath.Join(t.TempDir(), "updates")
 	u.version = spoofedVersion
 	verifyCalled := false
-	u.verify = func(path string) error {
+	u.verify = func(ctx context.Context, path string) error {
 		verifyCalled = true
-		return u.verifyDownload(path)
+		return u.verifyDownload(ctx, path)
 	}
 	updateResp, err := u.Check(ctx)
 	if err != nil {

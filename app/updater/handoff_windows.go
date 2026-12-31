@@ -422,7 +422,7 @@ func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent win
 		return nil, false, err
 	}
 	defer windows.CloseHandle(h)
-	if err := u.verify(stage.path()); err != nil {
+	if err := u.verify(context.Background(), stage.path()); err != nil {
 		if errors.Is(err, errTransientVerify) {
 			return nil, false, err
 		}

@@ -99,7 +99,10 @@ func (u *Updater) cleanupInstallFiles(ctx context.Context) {
 
 func (u *Updater) cleanupLegacyUpgrade() error { return nil }
 
-func (paths) verifyDownload(bundle string) error {
+func (paths) verifyDownload(ctx context.Context, bundle string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	slog.Debug("verifying update", "bundle", bundle)
 
 	if err := verifyWindowsInstallerSignature(bundle); err != nil {
