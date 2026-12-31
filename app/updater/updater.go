@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -311,25 +310,19 @@ func (u *Updater) downloadAttempt(ctx context.Context, release UpdateResponse) e
 		return err
 	}
 	head.Body.Close()
-	_, params, err := mime.ParseMediaType(head.Header.Get("Content-Disposition"))
-	if err == nil && params["filename"] != "" {
-		if _, err := safeUpdateFilename(params["filename"]); err != nil {
-			return err
-		}
-	}
 
 	// The regular check only needs metadata. Installation checks the
 	// contents again under the stage lock before using the file.
 	etag := head.Header.Get("ETag")
 	if rejected := u.rejected; rejected != nil {
-		if rejected.release == release && rejected.etag == etag {
+		if rejected.release == release && rejected.etag == etag && time.Now().Before(rejected.until) {
 			return rejected.err
 		}
 		u.rejected = nil
 	}
 	pending, _ := readPending()
-	if etag != "" && pending != nil &&
-		pending.UpdateResponse == release && pending.ETag == etag {
+	if pending != nil && pending.UpdateResponse == release &&
+		(etag != "" && pending.ETag == etag || etag == "" && pending.ETag == "" && release.UpdateVersion != "") {
 		return nil
 	}
 
@@ -390,11 +383,11 @@ func (u *Updater) downloadAttempt(ctx context.Context, release UpdateResponse) e
 	}
 	if err := VerifyDownload(stage.path()); err != nil {
 		err = fmt.Errorf("verify download: %w", err)
-		// A corrected artifact gets a new ETag. Retry local file errors
-		// and untagged downloads on the next check.
+		// A corrected artifact gets a new ETag. Retry local file errors,
+		// transient verification errors, and untagged downloads on the next check.
 		var pathErr *os.PathError
-		if stage.ETag != "" && ctx.Err() == nil && !errors.As(err, &pathErr) {
-			u.rejected = &rejectedDownload{release, stage.ETag, err}
+		if stage.ETag != "" && ctx.Err() == nil && !errors.As(err, &pathErr) && !errors.Is(err, errTransientVerify) {
+			u.rejected = &rejectedDownload{release, stage.ETag, err, time.Now().Add(rejectedDownloadTTL)}
 		}
 		return err
 	}
@@ -409,25 +402,16 @@ func (u *Updater) downloadAttempt(ctx context.Context, release UpdateResponse) e
 	return nil
 }
 
-func safeUpdateFilename(filename string) (string, error) {
-	filename = strings.TrimSpace(filename)
-	if filename == "" {
-		return "", errors.New("missing update filename")
-	}
-	if filename == "." || filename == ".." ||
-		filepath.IsAbs(filename) || path.IsAbs(filename) ||
-		strings.ContainsAny(filename, `/\:`) ||
-		filepath.Base(filename) != filename || path.Base(filename) != filename {
-		return "", fmt.Errorf("unsafe update filename %q", filename)
-	}
-	return filename, nil
-}
+var errTransientVerify = errors.New("temporary verification error")
+
+const rejectedDownloadTTL = 24 * time.Hour
 
 // Only the active download reads or writes this. Retry from scratch on restart.
 type rejectedDownload struct {
 	release UpdateResponse
 	etag    string
 	err     error
+	until   time.Time
 }
 
 type Updater struct {

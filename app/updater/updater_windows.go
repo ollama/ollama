@@ -232,6 +232,9 @@ func verifyWindowsInstallerSignature(filename string) error {
 	data.StateAction = windows.WTD_STATEACTION_CLOSE
 	closeErr := windows.WinVerifyTrustEx(windows.InvalidHWND, &windows.WINTRUST_ACTION_GENERIC_VERIFY_V2, data)
 	if verifyErr != nil {
+		if isTransientWindowsVerifyError(verifyErr) {
+			return fmt.Errorf("%w: %w", errTransientVerify, verifyErr)
+		}
 		return verifyErr
 	}
 	if closeErr != nil {
@@ -244,6 +247,19 @@ func verifyWindowsInstallerSignature(filename string) error {
 	}
 	slog.Debug("verified update signature", "subject", subject)
 	return nil
+}
+
+func isTransientWindowsVerifyError(err error) bool {
+	const (
+		cryptENoRevocationCheck = syscall.Errno(0x80092012)
+		cryptERevocationOffline = syscall.Errno(0x80092013)
+		certERevocationFailure  = syscall.Errno(0x800B010E)
+	)
+	return errors.Is(err, cryptENoRevocationCheck) ||
+		errors.Is(err, cryptERevocationOffline) ||
+		errors.Is(err, certERevocationFailure) ||
+		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
 
 func windowsInstallerSignerSubject(filename string) (string, error) {

@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ollama/ollama/app/version"
 )
@@ -165,6 +167,103 @@ func TestRejectedDownload(t *testing.T) {
 	rejected = &os.PathError{Op: "open", Path: "update", Err: os.ErrPermission}
 	check(7)
 	check(8)
+	rejected = fmt.Errorf("%w: offline revocation check", errTransientVerify)
+	check(9)
+	check(10)
+}
+
+func TestRejectedDownloadExpires(t *testing.T) {
+	setupUpdateTest(t)
+	synctest.Test(t, func(t *testing.T) {
+		VerifyDownload = func(string) error { return errors.New("invalid signature") }
+		gets := 0
+		u := &Updater{client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodGet {
+				gets++
+			}
+			resp := response(200, "payload")
+			resp.Header.Set("ETag", `"same"`)
+			return resp, nil
+		})}}
+		release := UpdateResponse{UpdateURL: "https://example.invalid/download", UpdateVersion: "1.0"}
+		if err := u.DownloadNewRelease(t.Context(), release); err == nil || gets != 1 {
+			t.Fatalf("first attempt: gets=%d err=%v", gets, err)
+		}
+		if err := u.DownloadNewRelease(t.Context(), release); err == nil || gets != 1 {
+			t.Fatalf("cached attempt: gets=%d err=%v", gets, err)
+		}
+		time.Sleep(rejectedDownloadTTL)
+		if err := u.DownloadNewRelease(t.Context(), release); err == nil || gets != 2 {
+			t.Fatalf("expired attempt: gets=%d err=%v", gets, err)
+		}
+	})
+}
+
+func TestUntaggedVersionedReleaseSkipsRedownload(t *testing.T) {
+	setupUpdateTest(t)
+	VerifyDownload = func(string) error { return nil }
+	gets := 0
+	u := &Updater{client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			gets++
+		}
+		return response(200, "payload"), nil
+	})}}
+	release := UpdateResponse{UpdateURL: "https://example.invalid/v2/file", UpdateVersion: "2.0.0"}
+	if err := u.DownloadNewRelease(t.Context(), release); err != nil || gets != 1 {
+		t.Fatalf("first download: gets=%d err=%v", gets, err)
+	}
+	if err := u.DownloadNewRelease(t.Context(), release); err != nil || gets != 1 {
+		t.Fatalf("second download without ETag: gets=%d err=%v", gets, err)
+	}
+}
+
+func TestCorruptOrMissingStageSelfHeals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		heal func(t *testing.T)
+	}{
+		{"startup cleanup", func(t *testing.T) { cleanupPartialDownloads() }},
+		{"install", func(t *testing.T) {
+			if err := DoUpgrade(false); !errors.Is(err, errInvalidStage) {
+				t.Fatalf("DoUpgrade returned %v, want errInvalidStage", err)
+			}
+		}},
+	} {
+		for _, mode := range []string{"corrupt record", "missing installer", "truncated installer"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				setupUpdateTest(t)
+				staged := filepath.Join(UpdateStageDir, "update-1", Installer)
+				if err := os.MkdirAll(filepath.Dir(staged), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(staged, []byte("installer"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				publishFixture(t, staged)
+				switch mode {
+				case "corrupt record":
+					if err := os.WriteFile(filepath.Join(UpdateStageDir, "ready.json"), []byte("{"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "missing installer":
+					if err := os.Remove(staged); err != nil {
+						t.Fatal(err)
+					}
+				case "truncated installer":
+					if err := os.WriteFile(staged, []byte("x"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				tc.heal(t)
+				for _, path := range []string{filepath.Join(UpdateStageDir, "ready.json"), filepath.Dir(staged)} {
+					if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("broken stage artifact %s still present: %v", path, err)
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestPendingSurvivesRestartAndRejectsChanges(t *testing.T) {

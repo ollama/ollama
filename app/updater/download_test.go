@@ -195,7 +195,7 @@ func (r *slowFinalRead) Read(p []byte) (int, error) {
 func TestCompletedTransferIgnoresLateIdleTimeout(t *testing.T) {
 	setupUpdateTest(t)
 	synctest.Test(t, func(t *testing.T) {
-		VerifyDownload = func() error { return nil }
+		VerifyDownload = func(string) error { return nil }
 		u := &Updater{client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if req.Method == http.MethodHead {
 				return response(200, ""), nil

@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestVerifyDownloadRejectsUnsignedWindowsInstaller(t *testing.T) {
@@ -71,5 +74,22 @@ func TestDoUpgradeAtStartupRejectsUnsignedWindowsInstaller(t *testing.T) {
 	}
 	if _, err := os.Stat(bundle); !os.IsNotExist(err) {
 		t.Fatalf("unsigned staged installer was not removed after verification failure: %v", err)
+	}
+}
+
+func TestTransientWindowsVerifyErrors(t *testing.T) {
+	for _, err := range []error{
+		syscall.Errno(0x80092012),
+		syscall.Errno(0x80092013),
+		syscall.Errno(0x800B010E),
+		windows.ERROR_SHARING_VIOLATION,
+		windows.ERROR_LOCK_VIOLATION,
+	} {
+		if !isTransientWindowsVerifyError(err) {
+			t.Errorf("expected %v to be transient", err)
+		}
+	}
+	if isTransientWindowsVerifyError(syscall.Errno(0x800B0100)) {
+		t.Error("TRUST_E_NOSIGNATURE should not be treated as transient")
 	}
 }

@@ -18,7 +18,10 @@ import (
 	"github.com/ollama/ollama/app/version"
 )
 
-var errUpdateBusy = errors.New("an update is already in progress")
+var (
+	errUpdateBusy   = errors.New("an update is already in progress")
+	errInvalidStage = errors.New("invalid staged update")
+)
 
 // Keep one lock file across generations. The OS releases the lock on crash.
 // Readers only look at the atomically published ready record.
@@ -101,11 +104,11 @@ func readPending() (*stagedUpdate, error) {
 	}
 	var s stagedUpdate
 	if err := json.Unmarshal(data, &s); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errInvalidStage, err)
 	}
 	digest, err := hex.DecodeString(s.SHA256)
 	if !stageDirectory(s.Dir) || s.Size <= 0 || err != nil || len(digest) != sha256.Size || s.UpdateURL == "" {
-		return nil, errors.New("invalid staged update record")
+		return nil, fmt.Errorf("%w: invalid record", errInvalidStage)
 	}
 	// A manual install may have superseded this download. Only the build
 	// that staged it may offer or install it. Startup cleanup holds the
@@ -114,12 +117,24 @@ func readPending() (*stagedUpdate, error) {
 		return nil, nil
 	}
 	dir, err := os.Lstat(filepath.Join(UpdateStageDir, s.Dir))
-	if err != nil || !dir.IsDir() {
-		return nil, errors.New("missing or invalid staged update directory")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: missing directory", errInvalidStage)
+		}
+		return nil, err
+	}
+	if !dir.IsDir() {
+		return nil, fmt.Errorf("%w: invalid directory", errInvalidStage)
 	}
 	info, err := os.Lstat(s.path())
-	if err != nil || !info.Mode().IsRegular() || info.Size() != s.Size {
-		return nil, errors.New("missing or invalid staged update")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: missing installer", errInvalidStage)
+		}
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() != s.Size {
+		return nil, fmt.Errorf("%w: invalid installer", errInvalidStage)
 	}
 	return &s, nil
 }
@@ -172,6 +187,9 @@ func DoUpgrade(interactive bool) error {
 	defer lock.Close()
 	s, err := readPending()
 	if err != nil {
+		if errors.Is(err, errInvalidStage) {
+			cleanupStage(nil)
+		}
 		return err
 	}
 	if s == nil {
@@ -195,7 +213,9 @@ func cleanupPartialDownloads() {
 	pending, err := readPending()
 	if err != nil {
 		slog.Warn("read pending update", "error", err)
-		return
+		if !errors.Is(err, errInvalidStage) {
+			return
+		}
 	}
 	cleanupStage(pending)
 }
