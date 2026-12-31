@@ -694,12 +694,7 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	seen := map[string]bool{}
 	var candidates []string
 	addCandidate := func(candidate string, allowMissingObjectClose bool) {
-		original := candidate
-		candidate = repairGemma4SingleQuotedValues(candidate)
-		candidate = repairGemma4MissingStringDelimiter(candidate)
-		if allowMissingObjectClose || candidate != original {
-			candidate = repairGemma4MissingObjectClose(candidate)
-		}
+		candidate = normalizeGemma4RepairCandidate(candidate, allowMissingObjectClose)
 		if !seen[candidate] {
 			candidates = append(candidates, candidate)
 			seen[candidate] = true
@@ -713,6 +708,18 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	return candidates
+}
+
+// normalizeGemma4RepairCandidate applies the same repairs to a candidate
+// argument list and to the suffix checked during raw-string recovery.
+func normalizeGemma4RepairCandidate(candidate string, allowMissingObjectClose bool) string {
+	original := candidate
+	candidate = repairGemma4SingleQuotedValues(candidate)
+	candidate = repairGemma4MissingStringDelimiter(candidate)
+	if allowMissingObjectClose || candidate != original {
+		candidate = repairGemma4MissingObjectClose(candidate)
+	}
+	return candidate
 }
 
 // repairGemma4MissingBrackets adds the "}" the model left out when it closes a
@@ -1008,10 +1015,11 @@ func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) 
 			if s[i] == '"' {
 				// A quote in malformed raw text can pair with the opening
 				// quote of a real sibling. Only recover such a boundary if
-				// the entire remaining argument list parses independently.
+				// the entire remaining argument list parses independently
+				// after the same repairs allowed for the raw candidate.
 				for j := i + 1; j < stringEnd; j++ {
 					if s[j] == ',' && gemma4DeclaredKeyFollows(s, j+1, props) &&
-						json.Valid([]byte(gemma4ArgsToJSON("{"+s[j+1:]))) {
+						json.Valid([]byte(gemma4ArgsToJSON(normalizeGemma4RepairCandidate("{"+s[j+1:], true)))) {
 						return j
 					}
 				}

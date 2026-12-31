@@ -2015,3 +2015,54 @@ func TestParseGemma4ToolCall_RawUnpairedQuoteBeforeMultipleSiblings(t *testing.T
 		t.Fatalf("arguments mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestGemma4Parser_RawQuoteBeforeRepairedSiblingList(t *testing.T) {
+	tests := []struct {
+		name, raw, args, tail string
+		wantMode              bool
+	}{
+		{"single_quoted_mode", `a 5" pipe`, `content:a 5" pipe,path:"a.js",mode:'append'`, "}<tool_call|>", true},
+		{"single_quote_and_quoted_key", `a 5" pipe`, `content:a 5" pipe,"path":"a.js",mode:'append'`, "}<tool_call|>", true},
+		{"single_quote_and_escaped_key", `a 5" pipe`, `content:a 5" pipe,"p\u0061th":"a.js",mode:'append'`, "}<tool_call|>", true},
+		{"missing_object_close", `a 5" pipe`, `content:a 5" pipe,path:"a.js"`, "<tool_call|>", false},
+		{"single_quote_and_missing_close", `a 5" pipe`, `content:a 5" pipe,path:"a.js",mode:'append'`, "<tool_call|>", true},
+		{"paired_quote_control", `print("text, path: 5");`, `content:print("text, path: 5");,path:"a.js",mode:'append'`, "}<tool_call|>", true},
+		{"embedded_object_control", `const cfg = {"path":"fake"};`, `content:const cfg = {"path":"fake"};,path:"a.js",mode:'append'`, "}<tool_call|>", true},
+		{"ordinary_json_control", `a 5" pipe`, `content:a 5" pipe,path:"a.js",mode:"append"`, "}<tool_call|>", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := "<|tool_call>call:write{" + tt.args + tt.tail
+			args := map[string]any{"content": tt.raw, "path": "a.js"}
+			if tt.wantMode {
+				args["mode"] = "append"
+			}
+			want := []api.ToolCall{{Function: api.ToolCallFunction{Name: "write", Arguments: testArgs(args)}}}
+			check := func(chunks []string) {
+				t.Helper()
+				parser := &Gemma4Parser{hasThinkingSupport: true}
+				parser.Init([]api.Tool{gemma4TestStringTool("write", "content", "path", "mode")}, nil, &api.ThinkValue{Value: false})
+				var calls []api.ToolCall
+				for i, chunk := range chunks {
+					_, _, got, err := parser.Add(chunk, i == len(chunks)-1)
+					if err != nil {
+						t.Fatalf("chunks %q: %v", chunks, err)
+					}
+					calls = append(calls, got...)
+				}
+				if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+					t.Fatalf("chunks %q: tool calls mismatch (-want +got):\n%s", chunks, diff)
+				}
+			}
+			check([]string{input})
+			for i := 1; i < len(input); i++ {
+				check([]string{input[:i], input[i:]})
+			}
+			chunks := make([]string, len(input))
+			for i := range chunks {
+				chunks[i] = input[i : i+1]
+			}
+			check(chunks)
+		})
+	}
+}
