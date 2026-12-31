@@ -640,24 +640,27 @@ func quit() {
 	C.quit()
 }
 
-func restartAfterUpdate() error {
+// restartAfterUpdate closes the window and opens the new version, which takes
+// over from this one. If it can't, this copy stays open.
+func restartAfterUpdate() (err error) {
+	hideForRestart(true)
+	defer func() {
+		if err != nil {
+			appUpdater.RelaunchFailed()
+			hideForRestart(false)
+		}
+	}()
 	appName := C.CString(appUpdater.BundlePath())
 	defer C.free(unsafe.Pointer(appName))
 	pid := int(C.launchApp(appName))
 	if pid <= 0 {
-		appUpdater.RelaunchFailed()
 		return errors.New("could not launch the updated app")
 	}
 	launched, err := darwinProcessIdentityForPID(pid)
 	if err != nil {
-		appUpdater.RelaunchFailed()
 		return fmt.Errorf("updated app exited before taking over: %w", err)
 	}
-	if err := waitForReplacementHandoff(launched, darwinAppProcessRunning, stopDarwinAppProcess, handoffStopped, 15*time.Second, 100*time.Millisecond); err != nil {
-		appUpdater.RelaunchFailed()
-		return err
-	}
-	return nil
+	return waitForReplacementHandoff(launched, darwinAppProcessRunning, stopDarwinAppProcess, handoffStopped, 15*time.Second, 100*time.Millisecond)
 }
 
 // Wait for the replacement app to send SIGUSR1. If it stalls past timeout,

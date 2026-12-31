@@ -59,6 +59,8 @@ func closeUI() {
 	C.quitToMenuBar()
 }
 
+func hideForRestart(hide bool) { C.hideForRestart(C.bool(hide)) }
+
 // sendToPage sends the page an event.
 func sendToPage(event json.RawMessage) {
 	e := C.CString(string(event))
