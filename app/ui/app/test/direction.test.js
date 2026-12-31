@@ -105,6 +105,8 @@ test("a bilingual list stays on the same side as each word arrives", () => {
       "1. ثبّت Docker Desktop\n2. افتح Visual Studio Code\n3. ابدأ",
       "rtl",
     ],
+    ["بعض الكلمات", "1. Hello – أهلاً وسهلاً بك\n2. نعم\n3. شكراً", "ltr"],
+    ["Some words", "1. شكراً – Thank you very much\n2. Yes\n3. No", "rtl"],
   ]) {
     const text = intro + "\n\n" + words;
     for (let end = text.indexOf("1. ") + 4; end <= text.length; end++) {
@@ -390,24 +392,48 @@ test("numeric paragraphs and lists follow the preceding text", () => {
   }
 });
 
-test("Latin names stay on the right of an RTL reply, in their own order", () => {
-  for (const [text, names] of [
-    [
-      "أشهر اللغات:\n\n### 1. C++\n\nلغة سريعة.\n\n- Visual Studio Code\n- C#\n\n**GraphQL**\n\nDocker Compose أداة مفيدة.",
-      ["1. C++", "Visual Studio Code", "C#", "<strong>GraphQL</strong>"],
-    ],
-    [
-      "השלבים:\n\n" + "טקסט ".repeat(250) + "\n\n### React\n\nספרייה.",
-      ["React"],
-    ],
-  ]) {
-    for (let end = text.indexOf("\n\n") + 3; end <= text.length; end++) {
-      const html = render(text.slice(0, end), true);
-      assert.doesNotMatch(html, /<(?:p|h3|ul) dir="ltr"/);
+test("Latin names keep their own order inside an RTL list", () => {
+  const text =
+    "أشهر اللغات:\n\n- بايثون\n- C++\n- Visual Studio Code\n- C#\n- **GraphQL**";
+  const html = render(text);
+  assert.match(html, /<ul dir="rtl">/);
+  for (const name of [
+    "C++",
+    "Visual Studio Code",
+    "C#",
+    "<strong>GraphQL</strong>",
+  ])
+    assert.ok(html.includes(`<bdi dir="ltr">${name}</bdi>`), html);
+});
+
+test("a blank line between items keeps each label with its marker", () => {
+  const label = "1. Hello – أهلاً وسهلاً بك";
+  const more = "\n\n2. Another greeting";
+  for (let end = 1; end <= more.length; end++) {
+    const html = render(label + more.slice(0, end), true);
+    assert.match(html, /<ol dir="ltr">/);
+    assert.doesNotMatch(html, /<p dir="rtl">Hello/);
+  }
+  const rtl = render("- العربية\n\n- C++\n\n  An English explanation.");
+  assert.match(rtl, /<p dir="rtl"><bdi dir="ltr">C\+\+<\/bdi>/);
+  assert.match(rtl, /<p dir="ltr">An English explanation/);
+});
+
+test("a Latin heading or paragraph starts on the left even after RTL text", () => {
+  for (const intro of ["إليك الترجمة:\n\n", "טקסט ".repeat(250) + "\n\n"]) {
+    for (const [prefix, text, expected] of [
+      ["# ", "Healthy Habits", /<h1 dir="ltr">H/],
+      ["### ", "React", /<h3 dir="ltr">R/],
+      ["### ", "1. C++", /<h3 dir="ltr">1\. C/],
+      ["", "How are you?", /<p dir="ltr">H/],
+      ["", "Open the Settings app.", /<p dir="ltr">O/],
+    ]) {
+      for (let end = text.search(/\p{L}/u) + 1; end <= text.length; end++) {
+        const part = intro + prefix + text.slice(0, end);
+        assert.match(render(part, true), expected, part);
+      }
+      assert.match(render(intro + prefix + text + "\n\nلغة سريعة."), expected);
     }
-    const html = render(text);
-    for (const name of names)
-      assert.ok(html.includes(`<bdi dir="ltr">${name}</bdi>`), html);
   }
 });
 
@@ -427,21 +453,40 @@ test("the title of a text in English goes with the text", () => {
   assert.match(html, /<h1 dir="ltr">Healthy Habits/);
 });
 
-test("short instructions after Arabic prose keep their English markers", () => {
+test("English steps after Arabic prose stay on the left from the first character", () => {
   const intro = "إليك قائمة بالخطوات:\n\n";
   const steps =
     "1. Open the Settings app.\n2. Click the button.\n3. Quit the program.";
-  for (let end = steps.indexOf("app."); end <= steps.length; end++) {
-    const html = render(intro + steps.slice(0, end), true);
-    assert.match(html, /<ol dir="ltr">/);
+  // The native app showed "Ope" on the right, then jumped left at "Open t".
+  for (let end = 1; end <= steps.length; end++) {
+    const part = steps.slice(0, end);
+    const html = render(intro + part, true);
+    if (end <= "1. ".length) {
+      assert.doesNotMatch(html, /<li>|1/, part);
+    } else {
+      assert.match(html, /<ol dir="ltr">\s*<li>O/, part);
+    }
   }
   assert.match(render(intro + steps), /<ol dir="ltr">/);
-  assert.match(render(intro + "- Click Save.\n- Try again."), /<ul dir="ltr">/);
   assert.match(render(intro + "Open the Settings app."), /<p dir="ltr">Open/);
-  assert.match(
-    render(intro + "- Visual Studio Code\n- Docker Desktop"),
-    /<ul dir="rtl">/,
-  );
+});
+
+test("a Latin bullet starts on the left whether it becomes a name or a sentence", () => {
+  const intro = "إليك القائمة:\n\n";
+  for (const list of [
+    "- Open Settings.\n- Try again.",
+    "- Visual Studio Code\n- Docker Desktop",
+  ]) {
+    for (let end = 3; end <= list.length; end++) {
+      const part = list.slice(0, end);
+      assert.match(
+        render(intro + part, true),
+        /<ul dir="ltr">\s*<li>[OV]/,
+        part,
+      );
+    }
+    assert.match(render(intro + list), /<ul dir="ltr">/);
+  }
 });
 
 test("splitting a long reply doesn't separate an English heading from its text", () => {

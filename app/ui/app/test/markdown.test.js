@@ -302,6 +302,15 @@ test("an operator at the start of a line can continue a formula", () => {
   }
 });
 
+test("a possible list marker waits for its delimiter without dropping numbers", () => {
+  assert.equal(render("Steps\n\n12) Go", true), render("Steps\n\n12) Go"));
+  assert.equal(render("Answer\n\n12", true), "<p>Answer</p>");
+  assert.equal(render("Answer\n\n12\n", true), render("Answer\n\n12"));
+  assert.equal(render("Answer\n\n12"), "<p>Answer</p>\n<p>12</p>");
+  assert.equal(render("12", true), "<p>12</p>");
+  assert.equal(render("- 12", true), render("- 12"));
+});
+
 test("streaming cleanup only touches the unfinished paragraph", () => {
   assert.equal(render("Use `", true), "<p>Use</p>");
   assert.equal(render("Use **bold", true), "<p>Use <strong>bold</strong></p>");

@@ -83,34 +83,6 @@ export function estimateDirection(
   return rtl * 2 > total ? "rtl" : "ltr";
 }
 
-// Keep short names with RTL prose, but let instructions like "Click Save."
-// go their own way.
-function isName(text: string) {
-  if (RTL_LETTER.test(text) || /[.!?…]\s*$/u.test(text)) return false;
-  const { total, sentence } = countWords(text);
-  return total <= 4 && !sentence;
-}
-
-// A list goes the way most of its items start. Counting all the words would
-// move a list of translations each time one was longer than what it translates.
-// In RTL text, an item can start with a Latin name, or be one.
-function listDirection(labels: string[], context?: Direction) {
-  const all = labels.join(" ");
-  if (context !== "rtl" && !RTL_LETTER.test(all)) return estimateDirection(all);
-  let first: Direction | undefined;
-  let balance = 0;
-  for (const label of labels) {
-    const words = countWords(label);
-    if (!words.first) continue;
-    const right =
-      words.first === "rtl" ||
-      (context === "rtl" && (words.rtl > 0 || isName(label)));
-    first ??= right ? "rtl" : "ltr";
-    balance += right ? 1 : -1;
-  }
-  return balance ? (balance > 0 ? "rtl" : "ltr") : first;
-}
-
 // Use the reply parser to leave out code and formulas, which say nothing about
 // the language of the text around them. Text made to break the parser, which
 // has no Guard here, is left as it is.
@@ -181,15 +153,27 @@ function inline(node: Element): ElementContent[] {
   return end < 0 ? node.children : node.children.slice(0, end);
 }
 
-// A loose list wraps its labels in paragraphs. In a tight list the inline
-// text sits directly in the item.
-function itemLabel(item: ElementContent): string {
-  if (item.type !== "element" || item.tagName !== "li") return "";
-  const label = inline(item);
-  const next = item.children[label.length];
-  return next?.type === "element" && TEXT_BLOCKS.has(next.tagName)
-    ? proseText(next)
-    : label.map(proseText).join("");
+// A blank line between items wraps each label in its own paragraph.
+// It still belongs with the marker, unlike any paragraphs that follow.
+function labelBlock(item: Element) {
+  const first = item.children.find(
+    (child) => child.type !== "text" || child.value.trim(),
+  );
+  if (first?.type === "element" && TEXT_BLOCKS.has(first.tagName)) return first;
+}
+
+// The first letter in a list label sets the side of the markers. Later
+// words, translations and new items can't move them while the list streams.
+function listDirection(list: Element): Direction | undefined {
+  for (const item of list.children) {
+    if (item.type !== "element" || item.tagName !== "li") continue;
+    const block = labelBlock(item);
+    const text = block
+      ? proseText(block)
+      : inline(item).map(proseText).join("");
+    const letter = text.match(LETTER)?.[0];
+    if (letter) return RTL_LETTER.test(letter) ? "rtl" : "ltr";
+  }
 }
 
 function isNumeric(text: string) {
@@ -245,6 +229,7 @@ function setDirection(
   node: RootContent | ElementContent,
   outerList?: Direction,
   inherited?: Direction,
+  isLabel = false,
 ) {
   if (node.type !== "element") return;
 
@@ -255,13 +240,13 @@ function setDirection(
 
   const { tagName } = node;
   let direction: Direction | undefined;
-  if (tagName === "ul" || tagName === "ol") {
+  if (isLabel) {
+    direction = outerList;
+  } else if (tagName === "ul" || tagName === "ol") {
     // Nested lists share the outer markers. Only look at the full contents
     // when the labels themselves have no words.
     outerList ??=
-      listDirection(node.children.map(itemLabel), inherited) ??
-      estimateDirection(proseText(node)) ??
-      inherited;
+      listDirection(node) ?? estimateDirection(proseText(node)) ?? inherited;
     direction = outerList;
   } else if (tagName === "table") {
     // Translated cells can outnumber the words in the header as rows arrive.
@@ -281,23 +266,21 @@ function setDirection(
     if (node.properties.align === "left") delete node.properties.align;
   } else if (TEXT_BLOCKS.has(tagName) || tagName === "blockquote") {
     const text = proseText(node);
-    const name =
-      inherited === "rtl" && tagName !== "blockquote" && isName(text);
     const emphasized = node.children.some(
       (child) =>
         child.type === "element" &&
         (child.tagName === "strong" || child.tagName === "em"),
     );
-    direction = name
-      ? "rtl"
-      : (estimateDirection(text, inherited, emphasized) ?? inherited);
+    direction = estimateDirection(text, inherited, emphasized) ?? inherited;
   }
   if (direction) node.properties.dir = direction;
 
   inherited = direction ?? inherited;
   if (inherited === "rtl" && (tagName === "li" || TEXT_BLOCKS.has(tagName)))
     keepOrder(node);
-  for (const child of node.children) setDirection(child, outerList, inherited);
+  const label = tagName === "li" ? labelBlock(node) : undefined;
+  for (const child of node.children)
+    setDirection(child, outerList, inherited, child === label);
   return direction;
 }
 
@@ -315,20 +298,12 @@ export default function rehypeTextDirection(
   ended?: (language: Language) => void,
 ) {
   return (tree: Root) => {
-    const blocks = tree.children.filter((child) => child.type === "element");
-    for (const [i, block] of blocks.entries()) {
-      const text = proseText(block);
+    for (const block of tree.children) {
+      if (block.type !== "element") continue;
       const prose = TEXT_BLOCKS.has(block.tagName);
-      // Numbers go with the text before them, and so do names in an RTL reply.
-      const own =
-        RTL_LETTER.test(text) || (reply === "ltr" && LETTER.test(text));
-      let context = own ? reply : last;
-      if (context === "rtl" && prose && isName(text)) {
-        // The title of a text in English goes with the sentence under it.
-        const next = blocks[i + 1];
-        const under = next?.tagName === "p" ? proseText(next) : "";
-        if (!RTL_LETTER.test(under) && !isName(under)) context = "ltr";
-      }
+      // Use the reply's language for mixed prose. Numbers follow the last
+      // paragraph, and a new heading or paragraph can stand on its own.
+      const context = LETTER.test(proseText(block)) ? reply : last;
       const direction = setDirection(block, undefined, context);
       reply ??= direction;
       // A list or a quotation can be in another language than the text.

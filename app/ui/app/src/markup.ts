@@ -93,7 +93,19 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
         )
           parent.children.pop();
       }
-      if (node.type === "paragraph") tidy(node.children, text);
+      if (node.type === "paragraph") {
+        // A new paragraph's first digits may become an ordered list marker.
+        // Don't flash them as a separate paragraph before the "." or ")".
+        if (
+          parent.type === "root" &&
+          index &&
+          /^\d{1,9}$/.test(text.slice(node.position!.start.offset))
+        ) {
+          parent.children.pop();
+          return;
+        }
+        tidy(node.children, text);
+      }
       if (
         (node.type === "heading" || node.type === "paragraph") &&
         !node.children.length
