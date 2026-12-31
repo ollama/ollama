@@ -132,6 +132,12 @@ func restartAfterUpdate() error {
 func showUpdateError(message string) {
 	text, _ := windows.UTF16PtrFromString(message)
 	title, _ := windows.UTF16PtrFromString("Ollama update")
+	// Without this, Windows stretches the message on scaled displays and it
+	// looks blurry.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	previous, _, _ := procSetThreadDpiAwarenessContext.Call(dpiAwarenessPerMonitorV2)
+	defer procSetThreadDpiAwarenessContext.Call(previous)
 	// Stay above our own window, which can finish loading after this opens.
 	_, _ = windows.MessageBox(0, text, title, mbIconWarning|mbSetForeground|mbTopmost)
 }
