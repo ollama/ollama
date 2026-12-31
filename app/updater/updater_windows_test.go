@@ -215,6 +215,59 @@ func TestWaitForRelaunch(t *testing.T) {
 	})
 }
 
+func TestInstallWaitTimeout(t *testing.T) {
+	guard, err := acquireInstallMutex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+
+	// Poll the held mutex without waiting out the five-minute startup limit.
+	if err := waitForInstall(0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("launch during update: %v, want deadline exceeded", err)
+	}
+	guard.Close()
+	if err := waitForInstall(0); err != nil {
+		t.Fatalf("launch after update: %v", err)
+	}
+}
+
+func TestInstallMutexAndWait(t *testing.T) {
+	guard, err := acquireInstallMutex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+
+	// The helper's own relaunched child must bypass the mutex.
+	t.Setenv(updateRelaunchEnv, "1")
+	if err := WaitForInstall(); err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv(updateRelaunchEnv) != "" {
+		t.Fatal("relaunch bypass did not consume env")
+	}
+
+	// Concurrent launches wait until the install mutex is released.
+	done := make(chan error, 1)
+	go func() { done <- WaitForInstall() }()
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-done:
+		t.Fatal("WaitForInstall returned while install mutex was still held")
+	default:
+	}
+	guard.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitForInstall did not unblock after install mutex closed")
+	}
+}
+
 func TestRestartedAppReportsFailure(t *testing.T) {
 	setup := errors.New("exit status 4")
 	for _, tt := range []struct {
@@ -229,10 +282,14 @@ func TestRestartedAppReportsFailure(t *testing.T) {
 		{"login setup failure", false, setup, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(updateRelaunchEnv, "")
 			t.Setenv(installErrorEnv, "")
 			for _, env := range relaunchEnv(tt.interactive, tt.result) {
 				name, value, _ := strings.Cut(env, "=")
 				t.Setenv(name, value)
+			}
+			if os.Getenv(updateRelaunchEnv) == "" {
+				t.Fatal("restarted app would wait for its own update")
 			}
 			if err := TakeInstallError(); err != tt.want {
 				t.Fatalf("reported %v, want %v", err, tt.want)

@@ -29,6 +29,9 @@ const (
 
 var errInvalidBundle = macupdate.ErrInvalidBundle
 
+// The Mac swaps bundles atomically and doesn't need a separate Setup process.
+func WaitForInstall() error { return nil }
+
 type installRequest struct {
 	interactive bool
 }
