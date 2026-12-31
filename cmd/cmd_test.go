@@ -2504,6 +2504,56 @@ func TestCreateHandlerRejectsForceForRemoteSafetensors(t *testing.T) {
 	}
 }
 
+func TestCreateFromDirectory(t *testing.T) {
+	t.Run("missing explicit source", func(t *testing.T) {
+		cmd := &cobra.Command{}
+		cmd.Flags().String("file", "", "")
+		if err := cmd.Flags().Set("file", filepath.Join(t.TempDir(), "missing")); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := readCreateModelfile(cmd); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected missing file error, got %v", err)
+		}
+	})
+	for _, file := range []string{"model.safetensors", "model.gguf"} {
+		t.Run(file, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "model with spaces")
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, file), []byte("GGUF\x03\x00\x00\x00"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if file == "model.safetensors" {
+				if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{}"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := &cobra.Command{}
+			cmd.Flags().String("file", dir, "")
+			dir, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, name, err := readCreateModelfile(cmd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts, st, err := safetensorsCreateOptions(m, name, "test")
+			if err != nil || st != (file == "model.safetensors") {
+				t.Fatalf("Safetensors detection = %t, %v", st, err)
+			}
+			if st {
+				if opts.ModelDir != dir {
+					t.Fatalf("source = %q, want %q", opts.ModelDir, dir)
+				}
+			} else if req, err := m.CreateRequest(filepath.Dir(name)); err != nil || len(req.Files) != 1 || req.Files[filepath.Join(dir, file)] == "" {
+				t.Fatalf("GGUF import = %#v, %v", req, err)
+			}
+		})
+	}
+}
+
 func TestResolveCreateLocalModelDir(t *testing.T) {
 	dir := t.TempDir()
 	modelfile := filepath.Join(dir, "Modelfile")

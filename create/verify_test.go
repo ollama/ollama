@@ -6,6 +6,13 @@ import (
 	"testing"
 )
 
+func TestInklingMiniImportWithoutMLX(t *testing.T) {
+	cfg := sourceModelConfig{Architectures: []string{inkling2MiniArchitecture}}
+	if err := validateMLXSource(cfg, false, MLXValidationOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestValidateMLXModelRejectsUnsupportedArchitecture(t *testing.T) {
 	err := validateMLXSource(sourceModelConfig{Architectures: []string{"UnsupportedForCausalLM"}}, false, MLXValidationOptions{})
 	if !errors.Is(err, ErrUnsupportedMLXArchitecture) {

@@ -37,6 +37,11 @@ func validateMLXSource(cfg sourceModelConfig, draft bool, opts MLXValidationOpti
 		architectureErr = fmt.Errorf("%w: model %q", ErrUnsupportedMLXArchitecture, arch)
 	}
 
+	// Inkling Mini stores the publisher's already packed banks byte for
+	// byte. Importing them for a CUDA host needs no MLX device or library.
+	if !draft && arch == inkling2MiniArchitecture && architectureErr == nil {
+		return nil
+	}
 	for _, checkErr := range []error{architectureErr, mlxrunner.CheckRuntime()} {
 		if checkErr == nil {
 			continue

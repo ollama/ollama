@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -77,6 +79,7 @@ func TestInkling2ExpertBankImport(t *testing.T) {
 					t.Errorf("imported %s differs from the expected safetensors header or payload", name)
 				}
 			}
+			checkInklingReimport(t, store.blobs)
 		})
 	}
 }
@@ -126,6 +129,28 @@ func TestInkling2Int8AttentionImport(t *testing.T) {
 	}
 	if len(store.blobs) != len(want)+1 { // plus config.json
 		t.Fatalf("got blobs %v, want the int8 weight, the norm and config.json", store.names())
+	}
+	checkInklingReimport(t, store.blobs)
+}
+
+func checkInklingReimport(t *testing.T, blobs map[string][]byte) {
+	t.Helper()
+	dir := t.TempDir()
+	for name, data := range blobs {
+		if name != "config.json" {
+			name += ".safetensors"
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := newCaptureStore()
+	write := func(context.Context, string, ManifestInfo) error { return nil }
+	if err := Create(t.Context(), "reimport", dir, testPipelineOptions(), got, write, func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+	if !maps.EqualFunc(got.blobs, blobs, bytes.Equal) {
+		t.Errorf("reimport changed packed layers, got %v", got.names())
 	}
 }
 

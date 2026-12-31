@@ -212,11 +212,20 @@ func resolveCreateDraftDir(ref, filename string) (string, error) {
 func readCreateModelfile(cmd *cobra.Command) (*parser.Modelfile, string, error) {
 	var reader io.Reader
 	filename, err := getModelfileName(cmd)
-	if errors.Is(err, os.ErrNotExist) || filename == "" {
+	if errors.Is(err, os.ErrNotExist) && !cmd.Flags().Changed("file") {
 		reader = strings.NewReader("FROM .\n")
 	} else if err != nil {
 		return nil, "", err
 	} else {
+		// Treat a directory as a FROM source. Resolve its root just like
+		// the files the parser checks for containment in that directory.
+		if info, err := os.Stat(filename); err == nil && info.IsDir() {
+			dir, err := filepath.EvalSymlinks(filename)
+			if err != nil {
+				return nil, "", err
+			}
+			return &parser.Modelfile{Commands: []parser.Command{{Name: "model", Args: dir}}}, dir, nil
+		}
 		f, err := os.Open(filename)
 		if err != nil {
 			return nil, "", err
@@ -2637,7 +2646,7 @@ func NewCLI() *cobra.Command {
 		RunE:  CreateHandler,
 	}
 
-	createCmd.Flags().StringP("file", "f", "", "Name of the Modelfile (default \"Modelfile\")")
+	createCmd.Flags().StringP("file", "f", "", "Modelfile or model directory (default \"Modelfile\")")
 	createCmd.Flags().StringP("quantize", "q", "", "Quantize safetensors model to this level (e.g. nvfp4)")
 	createCmd.Flags().StringSlice("combine", nil, "Create a manifest list from comma-separated local models")
 	createCmd.Flags().String("draft-quantize", "", "Quantize safetensors draft model to this level")
