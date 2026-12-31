@@ -33,10 +33,8 @@ type Prefs struct {
 	Appearance string `json:"appearance"`
 }
 
-// auto says whether Auto works with a model. What one in the cloud does is
-// reviewed there. What one on this computer does stays on it, so the model
-// reviews its own, which takes a context length of
-// agent.LocalReviewerMinContext. Without that, Auto asks as Ask does.
+// auto says whether Auto works with a model. Cloud models use a cloud reviewer.
+// A local model needs enough parameters and context to review its own calls.
 func (s *Server) auto(ctx context.Context, model string) bool {
 	if catalog.IsCloud(model) {
 		return true
@@ -54,7 +52,7 @@ func (s *Server) auto(ctx context.Context, model string) bool {
 		}
 		allocated = min(window, cmp.Or(o.ContextLength, o.DefaultContextLength))
 	}
-	return allocated >= agent.LocalReviewerMinContext
+	return agent.DefaultReviewer(model, false, allocated, show) != ""
 }
 
 // prefs reads the saved prefs, with defaults for anything missing. With no

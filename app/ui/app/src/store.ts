@@ -1311,8 +1311,9 @@ export function answer(allow: boolean, always = false) {
   approve(state.open!.chat.id, b.id, allow, always && !!b.always);
 }
 
-// autoWorks says whether Auto runs with the model in use: one in Ollama Cloud,
-// or one here with enough context to review its own calls.
+export const autoRequirements = "20B+ parameters and 128K+ context";
+
+// autoWorks says whether Auto can use a cloud reviewer or the local model.
 export const autoWorks = (s: State) => {
   const model = selectedModel(s);
   return isCloud(model) || (!!model && s.autoHere === model);
@@ -1337,7 +1338,7 @@ export async function setMode(mode: Summary["mode"]) {
   if (!chat || !agentMode(state) || state.page !== "chat") return;
   const { id } = chat;
   if (mode === "auto" && !autoWorks(state))
-    return toast("Auto needs a 128k context window with this model");
+    return toast(`Auto needs ${autoRequirements} for local models`);
   const previous = changingMode.get(id);
   const save = () => call<void>("chat.mode", { id, mode });
   const saved = previous ? previous.saved.then(save, save) : save();

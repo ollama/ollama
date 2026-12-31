@@ -48,7 +48,8 @@ type model struct {
 	// vision says the model sees images.
 	vision atomic.Bool
 	// loaded is the context length it's loaded with, or 0 if it isn't.
-	loaded atomic.Int64
+	loaded     atomic.Int64
+	parameters atomic.Int64
 	// evals is how many tokens it says a reply took, if it does.
 	evals int
 	// system is its own system prompt.
@@ -67,7 +68,7 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if m.vision.Load() {
 			capabilities += `,"vision"`
 		}
-		fmt.Fprintf(w, `{"capabilities":[%s],"model_info":{"general.architecture":"fake","fake.context_length":8192},"system":%q}`, capabilities, m.system)
+		fmt.Fprintf(w, `{"capabilities":[%s],"model_info":{"general.architecture":"fake","general.parameter_count":%d,"fake.context_length":8192},"system":%q}`, capabilities, m.parameters.Load(), m.system)
 		return
 	case "/api/ps":
 		models := []api.ProcessModelResponse{}

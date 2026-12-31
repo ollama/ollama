@@ -9,6 +9,7 @@ import (
 
 	"github.com/ollama/ollama/agent"
 	chatui "github.com/ollama/ollama/cmd/tui/chat"
+	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/internal/modelref"
 )
 
@@ -136,6 +137,10 @@ func reviewerStatus(mode, effective agent.ApprovalMode, reviewer string, usage b
 		text += "   reviewer " + reviewer
 	} else if effective == agent.ApprovalModeReview && mode == agent.ApprovalModeAuto {
 		text += ". Auto resumes when a reviewer is available."
+		if usage {
+			text += fmt.Sprintf("\nLocal models default to Ask below %s parameters or %dK allocated context.",
+				format.HumanNumber(agent.LocalReviewerMinParameters), agent.LocalReviewerMinContext/1024)
+		}
 	}
 	if usage {
 		if effective == agent.ApprovalModeReview {
