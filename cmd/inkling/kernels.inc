@@ -89,9 +89,7 @@ FN float product(GPU const bf *x, GPU const bf *w, uint lane) {
 // Place each E2M1 nibble directly into a half. The common exponent
 // adjustment (2^14) can be applied once after the dot product.
 #ifdef __METAL_VERSION__
-FN float4 unpack4(uint packed) {
-    uint v = packed | (packed<<12);
-    uint2 pair(v,v>>8);
+FN float4 unpack4(uint2 pair) {
     return float4(as_type<half4>(((pair & 0x00070007u)<<9) | ((pair & 0x00080008u)<<12)));
 }
 #endif
@@ -170,7 +168,7 @@ FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint col
         }
         #pragma unroll
         for (uint m=0; m<groups; ++m) {
-            ushort4 nv;
+            uint2 nv;
             float4 scales;
             uint4 mx;
             uint col = base+m*16;
@@ -181,7 +179,7 @@ FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint col
                     uchar2 power = ((device const uchar2 *)bank->scales)[index/32*8+r];
                     scales.xy = as_type<float2>(uint2(power)<<23);
                 } else {
-                    nv = ((device const ushort4 *)bank->data)[index];
+                    nv = ((device const uint2 *)bank->data)[index];
                     uchar4 exp = ((device const uchar4 *)bank->scales)[index/32*8+r];
                     scales = float4(as_type<half4>(ushort4(exp)<<7))*4194304.f;
                 }
@@ -199,7 +197,7 @@ FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint col
                         ushort4 m = (ushort4(q&127)<<7) | (ushort4(q&128)<<8);
                         wv = bfloat4(float4(as_type<half4>(m))*(256.f*scales[h%2]));
                     } else {
-                        wv = bfloat4(unpack4(nv[h])*scales[h]);
+                        wv = bfloat4(unpack4(nv>>(4*h))*scales[h]);
                     }
                 } else if constexpr (Screen) {
                     uchar4 q = *(device const uchar4 *)((device const uchar *)w+i*W+j);
@@ -696,33 +694,37 @@ FN bool omitted(PARAM s, uint row) {
 
 KERNEL(route) {
     if (omitted(s,rowID)) return;
-    float rank[4], value[4], selected[8], sum = 0;
+    float rank[4], value[4], weight = 0, sum = 0;
+    uint expert = 0;
+    #pragma unroll
     for (uint j=0; j<4; j++) {
         value[j] = 1.f/(1.f+exp(-X.scores[t+32*j]));
         rank[j] = value[j]+L.bias[t+32*j];
     }
-    for (uint k=0; k<8; k++) {
+    // Pick all eight winners before publishing the routes. Each of
+    // the first eight lanes owns one choice and its original weight.
+    #pragma unroll
+    for (uint k=0; k<8; ++k) {
         uint pick = 0;
         for (uint j=1; j<4; j++) if (rank[j]>rank[pick]) pick = j;
         float best = simd_max(rank[pick]);
         uint e = simd_min(rank[pick]==best ? t+32*pick : 128u);
-        selected[k] = broadcast(value[pick],e%32);
-        sum += selected[k];
+        float w = broadcast(value[pick],e%32);
+        sum += w;
         if (t == e%32) rank[pick] = -INFINITY;
-        if (t == k) {
-            e = min(e,127u);
-            X.ids[k] = e;
-            if (s.grouped) {
-                uint offset = INC(s.routes->count[e]);
-                if (offset < Batch) {
-                    s.routes->pairs[e][offset] = 8*rowID+k;
-                    if (s.grouped==1 && offset%Tile == 0)
-                        s.routes->tile[INC(s.routes->size)] = offset*128+e;
-                }
-            }
+        if (t == k) { expert = min(e,127u); weight = w; }
+    }
+    if (t>=8) return;
+    X.ids[t] = expert;
+    X.routes[t] = sum ? 8.f*weight/sum : 1.f;
+    if (s.grouped) {
+        uint offset = INC(s.routes->count[expert]);
+        if (offset < Batch) {
+            s.routes->pairs[expert][offset] = 8*rowID+t;
+            if (s.grouped==1 && offset%Tile == 0)
+                s.routes->tile[INC(s.routes->size)] = offset*128+expert;
         }
     }
-    if (!t) for (uint k=0; k<8; k++) X.routes[k] = sum ? 8.f*selected[k]/sum : 1.f;
 }
 
 // Adjacent tiles of a busy expert reuse its weights from L2.
@@ -814,19 +816,26 @@ KERNEL(pack_input) {
         }
         return;
     }
-    float peak = 0;
-    for (uint i=t; i<width; i+=256) peak = max(peak,abs(float(src[i])));
-    peak = simd_max(peak);
+    // Keep one 16-value block per thread. The block maxima also
+    // give the row maximum, so both scale trials share the same load.
+    uint i = t*16;
+    uint4 data[2];
+    const bf *block = (const bf *)data;
+    float m = 0;
+    if (i < width) {
+        data[0] = ((const uint4 *)src)[2*t];
+        data[1] = ((const uint4 *)src)[2*t+1];
+        #pragma unroll
+        for (uint j=0; j<16; j++) m = max(m,abs(float(block[j])));
+    }
+    float peak = simd_max(m);
     SHARED float partial[8];
     if (!LANE) partial[t/32] = peak;
     SYNC();
     peak = simd_max(LANE < 8 ? partial[LANE] : 0.f);
     if (!t) X.outer[groupX] = peak;
-    uint i = t*16;
     if (i >= width) return;
     float normalizer = peak ? 1536.f/peak : 1.f;
-    float m = 0;
-    for (uint j=0; j<16; j++) m = max(m,abs(float(src[i+j])));
     float best = INFINITY;
     for (uint c=0; c<2; c++) {
         float scale = round8(m*(normalizer/(c ? 4.f : 6.f)));
@@ -834,7 +843,7 @@ KERNEL(pack_input) {
         float err = 0;
 #if __CUDA_ARCH__ == 1200
         // Score the exact FP4 codes we will give the tensor cores.
-        uint2 codes = make_uint2(e2(src+i,inv),e2(src+i+8,inv));
+        uint2 codes = make_uint2(e2(block,inv),e2(block+8,inv));
         #pragma unroll
         for (uint j=0; j<8; ++j) {
             uint v = (j<4 ? codes.x : codes.y)>>(8*(j%4));
@@ -842,13 +851,13 @@ KERNEL(pack_input) {
             asm("{ .reg .b8 a,b,c,d; mov.b32 {a,b,c,d},%1; cvt.rn.f16x2.e2m1x2 %0,a; }"
                 : "=r"(pair) : "r"(v));
             float x = float(ashalf(pair&65535)), y = float(ashalf(pair>>16));
-            err += abs(float(src[i+2*j])-x*scale*(peak/1536.f));
-            err += abs(float(src[i+2*j+1])-y*scale*(peak/1536.f));
+            err += abs(float(block[2*j])-x*scale*(peak/1536.f));
+            err += abs(float(block[2*j+1])-y*scale*(peak/1536.f));
         }
 #else
         float v[16];
         for (uint j=0; j<16; j++) {
-            float a = float(src[i+j]);
+            float a = float(block[j]);
             v[j] = round4(a*inv)*scale;
             err += abs(a-v[j]*(peak/1536.f));
         }

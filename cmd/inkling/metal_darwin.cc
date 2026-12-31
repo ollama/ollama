@@ -77,8 +77,18 @@ struct Device {
                         for (uint a=0; a<8; ++a) {
                             uint lane = (j%4)*2+(j%8)/4*16+(a%2)+(a/2%2)*8;
                             uint index = 4*lane+j/8+(a/4)*2;
-                            if (size==16) ((uint16_t *)out)[index] = ((const uint16_t *)p)[a];
-                            else ((uint *)out)[index] = ((const uint *)p)[a];
+                            if (size==32) {
+                                ((uint *)out)[index] = ((const uint *)p)[a];
+                                continue;
+                            }
+                            // Transpose each lane's 4x4 FP4 codes. A shift
+                            // then selects the same nibble in four halfwords.
+                            uint codes = ((const uint16_t *)p)[a];
+                            for (uint u=0; u<4; ++u) {
+                                auto &word = ((uint16_t *)out)[4*lane+u];
+                                if (index%4 == 0) word = 0;
+                                word |= ((codes>>(4*u))&15) << (4*(index%4));
+                            }
                         }
                     }
                 }
