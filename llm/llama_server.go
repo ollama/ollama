@@ -192,7 +192,8 @@ type llamaServerRunner struct {
 	rawEmbeddings bool
 	splitDirs     []string
 
-	sem *semaphore.Weighted
+	sem      *semaphore.Weighted
+	affinity slotAffinity
 
 	launch                  llamaServerLaunchConfig
 	mmprojOffloadOOMRetried bool
@@ -1571,6 +1572,7 @@ func (s *llamaServerRunner) lastErrMsg() string {
 
 // llamaServerCompletionRequest is the request format for llama-server's POST /completion endpoint.
 type llamaServerCompletionRequest struct {
+	SlotID          *int            `json:"id_slot,omitempty"`
 	Prompt          any             `json:"prompt"`
 	Stream          bool            `json:"stream"`
 	CachePrompt     bool            `json:"cache_prompt"`
@@ -1726,6 +1728,7 @@ type llamaServerMultimodalPrompt struct {
 
 // llamaServerCompletionResponse is the response format from llama-server's /completion endpoint.
 type llamaServerCompletionResponse struct {
+	SlotID                  int                    `json:"id_slot"`
 	Content                 string                 `json:"content"`
 	Stop                    bool                   `json:"stop"`
 	StopType                string                 `json:"stop_type"`
@@ -1923,6 +1926,19 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		}
 	}
 
+	// A follow-up can arrive before llama-server releases the previous slot.
+	// An explicit slot lets it defer briefly instead of prefilling on a cold slot.
+	parallel := s.launch.numParallel
+	var unpinned *unpinnedSlot
+	if parallel > 1 {
+		if len(req.Media) == 0 {
+			lsReq.SlotID = s.affinity.take(req.Prompt)
+		}
+		if lsReq.SlotID == nil {
+			unpinned = s.affinity.beginUnpinned()
+			defer unpinned.done()
+		}
+	}
 	res, err := s.postCompletion(ctx, lsReq)
 	// If llama-server can't parse the tool grammar, try once more without it.
 	if statusErr, ok := err.(api.StatusError); autoGrammar && ok && statusErr.StatusCode == http.StatusBadRequest &&
@@ -1947,6 +1963,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	var tokenRepeat int
 	var finalResp CompletionResponse
 	var hasFinalResp bool
+	var slot *slotPrompt
 
 	for scanner.Scan() {
 		select {
@@ -1966,12 +1983,19 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 				evt = line
 			}
 
-			var lsResp llamaServerCompletionResponse
+			lsResp := llamaServerCompletionResponse{SlotID: -1}
 			if err := json.Unmarshal(evt, &lsResp); err != nil {
 				return fmt.Errorf("error unmarshalling llama-server response: %v", err)
 			}
 			if lsResp.Error != nil {
 				return llamaServerStreamEventError("completion", evt)
+			}
+
+			if parallel > 1 && slot == nil && lsResp.SlotID >= 0 {
+				slot = s.affinity.observe(lsResp.SlotID, parallel)
+				if slot != nil {
+					unpinned.assigned()
+				}
 			}
 
 			// Token repeat detection
@@ -2034,6 +2058,9 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 			return fmt.Errorf("error closing llama-server response: %v", err)
 		}
 
+		if slot != nil && len(req.Media) == 0 {
+			s.affinity.remember(slot, req.Prompt)
+		}
 		fn(finalResp)
 		return nil
 	}
