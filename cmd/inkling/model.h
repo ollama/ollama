@@ -19,13 +19,13 @@ typedef unsigned char uchar;
 #endif
 
 #if defined(__METAL_VERSION__) || defined(__APPLE__)
-enum { Tile = 16 };
+enum { Tile = 16, QueryRows = 16, ExpertRows = 32, Gemm = 64 };
 #else
-enum { Tile = 8 };
+enum { Tile = 8, QueryRows = 32, ExpertRows = 32, Gemm = 4 };
 #endif
 
-enum { D = 2304, Vocab = 200058, Batch = InkBatch, Tail = 3 + Batch + InkRewind,
-       Window = 1024 + Batch + InkRewind, NV = 0, MX = 1, IQ = 2, Q8, Q4, Q4K, Q5K, Q6K };
+enum { Splits = 8, SplitAt = 512, D = 2304, Vocab = 200058, LogitStride = (Vocab+63)/64*64, Batch = InkBatch,
+       NV = 0, MX = 1, IQ = 2, Q8, Q4, Q5, Q4K, Q5K, Q6K };
 
 struct Input {
     GPU const float *query, *message;
@@ -46,7 +46,6 @@ struct Layer {
     uint globalAttn;
 };
 
-enum { DraftWindow = 2048+Batch+InkRewind };
 enum { ContextFC = 1, ContextKV, Taps, QKV, GateUp, Selector };
 
 struct DraftLayer {
@@ -66,17 +65,29 @@ struct DraftRow {
     uint choices[16];
 };
 
-struct Row {
-    float blocks[7][D], mix[3][D], message[3][D];
+struct alignas(128) Row {
+    // Only the partial sum between attention and the MLP needs FP32.
+    bf blocks[7][D];
+    float current[D], mix[3][D], message[3][D];
     bf pair[3][2*D], down[3][64], input[3][D];
-    bf q[3072], rel[384], gate[3072], sink[24], dyn[2][32];
-    bf attended[3072];
-    float partial[24][16][130];
+    bf q[3072], rel[384], gate[3072], sink[24];
+#if !defined(__APPLE__) && !defined(__METAL_VERSION__)
+    bf padding[104]; // Align the fused Q, relative, gate and sink product to 128 columns.
+#endif
+    bf dyn[2][32];
+    alignas(128) bf attended[3072];
+    // Attention, loop controllers and experts run in separate phases.
+    union {
+        float partial[24][Splits][130];
+        float control[3][2*D];
+        float quant[8][D];
+        struct { uint packed[4096], staged[72*4*72]; } bank;
+    };
     uint winners[4*((Vocab+1023)/1024)];
     float scores[128], routes[8];
     uint ids[8];
-    float quant[8][D], outer[8];
-    bf output[8][D], active[8][1152];
+    float outer[8];
+    alignas(128) bf output[8][D], active[8][1152];
 };
 
 struct History {
@@ -102,7 +113,7 @@ struct Step {
     GPU const Draft *draft;
     GPU const bf *from, *weights;
     GPU bf *dest;
-    uint width;
+    uint width, columns, pitch;
     GPU DraftRow *dr;
     GPU KV *draftCache;
     uint op, di, drafts, tail, draftStride;

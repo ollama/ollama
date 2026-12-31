@@ -14,6 +14,15 @@ static void testBlocks() {
     a[19] = 0x40;
     assert(ggValue(a,Q4,32) == -16);
 
+    uchar five[44]{};
+    five[23] = 0x3c;
+    five[24] = 1;
+    five[27] = 0x80;
+    five[28] = 0xf2;
+    five[43] = 0xf0;
+    assert(ggValue(five,Q5,32) == 2 && ggValue(five,Q5,48) == -1);
+    assert(ggValue(five,Q5,47) == -16 && ggValue(five,Q5,63) == 15);
+
     // Groups 0 and 4 share the high bits of their scales and minima.
     uchar k[176]{};
     k[1] = k[3] = 0x3c;
@@ -40,7 +49,7 @@ int main() {
     s.slots.resize(2);
     Completion out[InkBatch];
     int32_t shortPrompt[] = {9}, longPrompt[InkBatch+1]{};
-    assert(s.submit(47, shortPrompt, 1, 2) > 0);
+    assert(s.submit(47, shortPrompt, 1, 2) == 500);
     assert(s.submit(74, longPrompt, InkBatch+1, 1) == 0);
     int calls = 0;
     auto step = [&](Token *x, int n, int h, int, int32_t *ids) {
@@ -54,9 +63,12 @@ int main() {
     assert(s.advance(out, step) == 1 && out[0].id == 10 && out[0].request == 47);
     assert(s.advance(out, step) == 1 && out[0].reason == InkLength);
     assert(s.advance(out, step) == 1 && out[0].id == 1 && out[0].request == 74);
-    s.submit(99, longPrompt, InkBatch+1, 1);
+    assert(s.submit(99, longPrompt, InkBatch+1, 1) == 500);
     assert(s.slots[1].reused == InkBatch);
     s.cancel(99);
+    longPrompt[0] = 42;
+    assert(s.submit(100, longPrompt, InkBatch+1, 1) == 4000);
+    s.cancel(100);
     assert(s.advance(out, step) == 0 && calls == 3);
 
     Slot slot;
@@ -118,10 +130,38 @@ int main() {
     }
     assert(stopped == 402 && limited == 401);
 
+    // A confidence cut can discard a suffix even when its first token
+    // would have matched. The next anchor must be the target's token.
+    both.submit(403, shortPrompt, 1, 9);
+    auto cut = [](Token *x, int n, int h, int drafts, int32_t *ids) {
+        if (!drafts) { ids[0] = 10; return; }
+        assert(n == 8 && h == 8 && drafts == 8 && x[0].id == 10);
+        for (int i=0; i<8; ++i) {
+            ids[h+i] = i<2 ? 10+i : -1;
+            ids[i] = 11+i;
+        }
+    };
+    assert(both.advance(out,cut) == 1);
+    assert(both.advance(out,cut) == 2 && out[1].id == 12);
+    assert(both.advance(out,[](Token *x, int, int, int, int32_t *ids) {
+        assert(x[0].id == 12 && x[0].pos == 3);
+        ids[8] = 12;
+        ids[0] = InkEOS;
+    }) == 1 && out[0].reason == InkStop);
+
+    // A frame boundary can end a direct answer without ending a tool turn.
+    both.submit(501, shortPrompt, 1, 2, 200010);
+    both.submit(502, shortPrompt, 1, 2);
+    assert(both.advance(out, [](Token *, int, int, int, int32_t *ids) {
+        ids[0] = ids[1] = 200010;
+    }) == 2);
+    for (int i=0; i<2; ++i) assert(out[i].reason == (out[i].request==501 ? InkStop : InkMore));
+
     // Share only the common input, then resume independent prompts.
     Scheduler share;
     share.slots.resize(2);
-    std::vector<int32_t> a(InkBatch+81, 7), b = a;
+    share.batch = 128;
+    std::vector<int32_t> a(share.batch+81, 7), b = a;
     b.back() = 8;
     share.submit(1, a.data(), a.size(), 1);
     share.submit(2, b.data(), b.size(), 1);
@@ -130,8 +170,8 @@ int main() {
         assert(!drafts);
         if (++calls <= 2) {
             assert(!h && share.followers == 2);
-            assert(n == (calls == 1 ? InkBatch : 80));
-            assert(x[0].slot == 0 && x[0].pos == (calls-1)*InkBatch);
+            assert(n == (calls == 1 ? share.batch : 80));
+            assert(x[0].slot == 0 && x[0].pos == (calls-1)*share.batch);
         } else {
             assert(n == 2 && h == 2 && !share.followers);
             ids[0] = x[0].id;

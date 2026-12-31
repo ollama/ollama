@@ -11,9 +11,9 @@
 #define LOCAL threadgroup
 #define SYNC() threadgroup_barrier(mem_flags::mem_threadgroup)
 #define KERNEL(name) kernel void name(constant Step &s [[buffer(0)]], uint2 grid [[threadgroup_position_in_grid]], uint2 groups [[threadgroups_per_grid]], uint t [[thread_index_in_threadgroup]])
-#define groupX grid.y
-#define rowID grid.x
-#define groupCount groups.y
+#define groupX grid.x
+#define rowID grid.y
+#define groupCount groups.x
 #define broadcast(x,i) simd_broadcast(x, ushort(i))
 #define bits(x) as_type<uint>(x)
 #define asfloat(x) as_type<float>(x)
@@ -26,9 +26,9 @@
 #define LOCAL
 #define SYNC() __syncthreads()
 #define KERNEL(name) extern "C" __global__ void name(Step s)
-#define groupX blockIdx.y
-#define rowID blockIdx.x
-#define groupCount gridDim.y
+#define groupX blockIdx.x
+#define rowID blockIdx.y
+#define groupCount gridDim.x
 #define t threadIdx.x
 #define broadcast(x,i) __shfl_sync(0xffffffff,x,i)
 #define bits(x) __float_as_uint(x)
@@ -52,14 +52,18 @@ FN uint simd_min(uint x) { return __reduce_min_sync(0xffffffff,x); }
 #define TOK s.tokens[rowID]
 #define L (*s.layer)
 #define HIST(posn) s.history[TOK.slot*s.tail+((posn)%s.tail)]
-#define CACHE(posn) s.cache[TOK.slot*s.stride+((posn)%s.stride)]
+// Contiguous keys and values per KV head, each with its own ring.
+#define KEY(slotID,head,position) ((GPU bf *)(s.cache+(slotID)*s.stride)+((head)*2*s.stride+(position)%s.stride)*128)
+#define VALUE(k) ((k)+s.stride*128)
 #define PART(j) L.input[s.mlp ? 3 : (j)]
 
-template<typename T>
-FN float rms(GPU const T *x, uint lane) {
+FN float rms(GPU const bf *x, uint lane, LOCAL float *partial) {
     float sq = 0;
-    for (uint i=lane; i<D; i+=32) sq += float(x[i])*float(x[i]);
-    return rsqrt(simd_sum(sq)/D + 1.e-6f);
+    for (uint i=lane; i<D; i+=256) sq += float(x[i])*float(x[i]);
+    sq = simd_sum(sq);
+    if (!(lane%32)) partial[lane/32] = sq;
+    SYNC();
+    return rsqrt(simd_sum(lane%32<8 ? partial[lane%32] : 0.f)/D + 1.e-6f);
 }
 
 template<int W>
@@ -102,7 +106,7 @@ enum { Results = 8 };
 enum { Results = 4 };
 #endif
 struct Product {
-    float v[16];
+    float v[32];
     FN uint row(uint i, uint lane) const {
 #ifdef __METAL_VERSION__
         return lane/2%4+lane/16*4+i/4*8;
@@ -134,60 +138,73 @@ FN GPU const bf *ggInput(GPU const Row *rows, uint pair) {
 template<int W, bool Bank = false, bool Mx = false, uint Tiles = 1, bool GG = false>
 FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint cols, uint lane,
                  GPU const Row *rows = nullptr, GPU const uint *pairs = nullptr,
-                 GPU const Expert *bank = nullptr, uint base = 0) {
+                 GPU const Expert *bank = nullptr, uint base = 0, uint tile = 0) {
     Product p = {};
 #ifdef __METAL_VERSION__
+    constexpr int groups = Bank && Tiles>1 ? 2 : 1;
     constexpr auto spec = mpp::tensor_ops::matmul2d_descriptor(
-        16*Tiles,16,32,false,true,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        16*Tiles,16*groups,32,false,true,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<spec,execution_simdgroup> mul;
     auto a = mul.template get_left_input_cooperative_tensor<bf,bf,float>();
     auto b = mul.template get_right_input_cooperative_tensor<bf,bf,float>();
     auto d = mul.template get_destination_cooperative_tensor<
         remove_addrspace_t<decltype(a)>,remove_addrspace_t<decltype(b)>,float>();
-    for (uint i=0; i<8*Tiles; i++) d[i] = 0;
+    for (uint i=0; i<8*Tiles*groups; i++) d[i]=0;
     uint r = p.row(0,lane), c = p.col(0,lane);
-    #pragma unroll 4
+    device const bf *src[2*Tiles];
+    for (uint j=0; j<2*Tiles; ++j) {
+        uint i = min(n-1,r+j*8);
+        if constexpr (GG || Bank) src[j] = ggInput<W>(rows,pairs[i])+c;
+        else src[j] = x+i*stride+c;
+    }
+    constexpr int unroll = groups==2 ? 2 : 4;
+    #pragma clang loop unroll_count(unroll)
     for (uint k=0; k<W; k+=32) {
         #pragma unroll
-        for (uint h=0; h<4; h++) {
-            uint i = r+(h%2)*8, j = k+(h/2)*16+c;
-            bfloat4 xv, wv;
-            if constexpr (GG) {
-                uint off = ggRow<W>(base+i)*W+j;
-                xv = *(device const bfloat4 *)(ggInput<W>(rows,pairs[min(n-1,i)])+j);
-                for (uint u=0; u<4; ++u) wv[u] = bf(ggValue(bank->data,bank->format,off+u));
-                if constexpr (Tiles == 2) {
-                    uint next = pairs[min(n-1,i+16)];
-                    bfloat4 v = *(device const bfloat4 *)(ggInput<W>(rows,next)+j);
-                    for (uint u=0; u<4; ++u) a[16+4*h+u] = v[u];
-                }
-            } else if constexpr (Bank) {
-                uint pair = pairs[min(n-1,i)], off = (base+i)*W+j;
-                device const float *src = rows[pair/8].quant[W == D ? 0 : pair%8];
-                xv = bfloat4(*(device const float4 *)(src+j));
-                if constexpr (Tiles == 2) {
-                    uint next = pairs[min(n-1,i+16)];
-                    device const float *more = rows[next/8].quant[W == D ? 0 : next%8];
-                    bfloat4 v = bfloat4(*(device const float4 *)(more+j));
-                    for (uint u=0; u<4; ++u) a[16+4*h+u] = v[u];
-                }
+        for (uint i=0; i<4*Tiles; ++i) {
+            bfloat4 xv = *(device const bfloat4 *)(src[i/4*2+i%2]+k+i/2%2*16);
+            for (uint u=0; u<4; u++) a[4*i+u] = xv[u];
+        }
+        #pragma unroll
+        for (uint m=0; m<groups; ++m) {
+            ushort4 nv;
+            float4 scales;
+            uint4 mx;
+            uint col = base+m*16;
+            if constexpr (Bank) {
+                uint index = (col*W+k*16)/16+lane;
                 if constexpr (Mx) {
-                    uchar4 q = *(device const uchar4 *)(bank->data+off);
-                    float scale = asfloat(uint(bank->scales[off/32])<<23);
-                    for (uint z=0; z<4; z++) wv[z] = bf(fp8(q[z])*scale);
+                    mx = ((device const uint4 *)bank->data)[index];
+                    uchar2 power = ((device const uchar2 *)bank->scales)[index/32*8+r];
+                    scales.xy = as_type<float2>(uint2(power)<<23);
                 } else {
-                    uint q = *(device const ushort *)(bank->data+off/2);
-                    wv = bfloat4(unpack4(q)*(16384.f*fp8(bank->scales[off/16])));
+                    nv = ((device const ushort4 *)bank->data)[index];
+                    uchar4 exp = ((device const uchar4 *)bank->scales)[index/32*8+r];
+                    scales = float4(as_type<half4>(ushort4(exp)<<7))*4194304.f;
                 }
-            } else {
-                xv = *(device const bfloat4 *)(x+min(n-1,i)*stride+j);
-                wv = *(device const bfloat4 *)(w+min(cols-1,i)*W+j);
             }
-            for (uint u=0; u<4; u++) { a[4*h+u] = xv[u]; b[4*h+u] = wv[u]; }
+            #pragma unroll
+            for (uint h=0; h<4; h++) {
+                uint i = r+(h%2)*8, j = k+(h/2)*16+c;
+                bfloat4 wv;
+                if constexpr (GG) {
+                    uint off = ggRow<W>(col+i)*W+j;
+                    for (uint u=0; u<4; ++u) wv[u] = bf(ggValue(bank->data,bank->format,off+u));
+                } else if constexpr (Bank) {
+                    if constexpr (Mx) {
+                        uchar4 q = as_type<uchar4>(mx[h]);
+                        ushort4 m = (ushort4(q&127)<<7) | (ushort4(q&128)<<8);
+                        wv = bfloat4(float4(as_type<half4>(m))*(256.f*scales[h%2]));
+                    } else {
+                        wv = bfloat4(unpack4(nv[h])*scales[h]);
+                    }
+                } else wv = *(device const bfloat4 *)(w+min(cols-1,i)*W+j);
+                for (uint u=0; u<4; u++) b[8*(h/2*groups+m)+4*(h%2)+u] = wv[u];
+            }
         }
         mul.run(a,b,d);
     }
-    for (uint i=0; i<8*Tiles; i++) p.v[i] = d[i];
+    for (uint i=0; i<8*Tiles*groups; ++i) p.v[i]=d[(i/(8*Tiles))*8+(i/8%Tiles)*8*groups+i%8];
 #else
 #if __CUDA_ARCH__ == 1200
     if constexpr (Bank) {
@@ -198,31 +215,47 @@ FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint col
         #pragma unroll
         for (uint z=0; z<Tiles; ++z) {
             uint pair = pairs[min(n-1,g+z*8)];
-            src[z] = rows[pair/8].quant[W == D ? 0 : pair%8];
+            src[z] = (const float *)rows[pair/8].bank.packed+(W == D ? 0 : pair%8*320);
         }
         const uint4 *codes = (const uint4 *)(bank->data+base*bytes)+lane;
         const uchar *sw = bank->scales+(base*steps+g*2+j%2)*(Mx ? 1 : 4);
-        #pragma unroll 6
+        constexpr int groups = Tiles>1 ? 2 : 1;
+        #pragma unroll 3
         for (uint i=0; i<steps; i++) {
             uint k = i*8;
-            uint4 chunk = codes[i*32];
-            uint ws = Mx ? sw[i*16] : ((const uint *)sw)[i*16];
+
             #pragma unroll
             for (uint z=0; z<Tiles; ++z) {
-            const uint *input = (const uint *)src[z]+j;
-            const uchar *sx = (const uchar *)src[z]+W;
-            uint xs = Mx ? sx[i] : ((const uint *)sx)[i];
-            float *acc = p.v+4*z;
+                uint lo, hi, xs;
+                if constexpr (Tiles>1) {
+                    const uint *block = rows[tile].bank.staged + (i*Tiles+z)*72;
+                    lo = block[lane];
+                    hi = block[32+lane];
+                    xs = block[64+g];
+                } else {
+                    const uint *input = (const uint *)src[z]+j;
+                    const uchar *sx = (const uchar *)src[z]+W;
+                    xs = Mx ? sx[i] : ((const uint *)sx)[i];
+                    lo = input[k];
+                    hi = input[k+4];
+                }
+                #pragma unroll
+                for (uint m=0; m<groups; ++m) {
+                    uint v = m*steps+i;
+                    uint4 chunk = codes[v*32];
+                    uint ws = Mx ? sw[v*16] : ((const uint *)sw)[v*16];
+                    float *acc = p.v+4*(m*Tiles+z);
 #define BLOCK_MMA(instruction) asm(instruction \
     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};" \
     : "+f"(acc[0]),"+f"(acc[1]),"+f"(acc[2]),"+f"(acc[3]) \
-    : "r"(chunk.x),"r"(chunk.y),"r"(chunk.z),"r"(chunk.w),"r"(input[k]),"r"(input[k+4]),"r"(ws),"r"(xs))
-            if constexpr (Mx) {
-                BLOCK_MMA("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 ");
-            } else {
-                BLOCK_MMA("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 ");
-            }
+    : "r"(chunk.x),"r"(chunk.y),"r"(chunk.z),"r"(chunk.w),"r"(lo),"r"(hi),"r"(ws),"r"(xs))
+                    if constexpr (Mx) {
+                        BLOCK_MMA("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 ");
+                    } else {
+                        BLOCK_MMA("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 ");
+                    }
 #undef BLOCK_MMA
+                }
             }
         }
         return p;
@@ -266,12 +299,13 @@ FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint col
 KERNEL(start) {
     if (rowID == 0) {
         if (!t) s.routes->size = 0;
-        for (uint i=t; i<128; i+=32) s.routes->count[i] = 0;
+        if (t<128) s.routes->count[t] = 0;
     }
     GPU const bf *x = s.embed + TOK.id*D;
-    float scale = rms(x,t);
-    for (uint i=t; i<D; i+=32)
-        X.blocks[0][i] = float(bf(float(x[i])*scale*float(s.embedNorm[i])));
+    SHARED float partial[8];
+    float scale = rms(x,t,partial);
+    for (uint i=t; i<D; i+=256)
+        X.blocks[0][i] = bf(float(x[i])*scale*float(s.embedNorm[i]));
 }
 
 KERNEL(carry) {
@@ -285,18 +319,22 @@ KERNEL(carry) {
 KERNEL(prepare) {
     uint j = s.loop ? groupX/2 : groupX;
     bool cross = s.loop && groupX%2;
+    // Local attention reuses the same current mix for Q, K and V.
+    bool shared = s.loop && !L.globalAttn && !s.mlp && !cross;
+    if (shared && j) return;
     uint base = cross ? 5 : 0, n = cross ? 2 : s.blocks;
     GPU const Input &p = PART(j);
     GPU const float *q = cross ? p.message : p.query;
     SHARED float scale[5], score[5], reduce[8];
     uint warp = t/32;
+    uint partial = !cross && s.mlp ? n-1 : n;
     if (warp < n) {
-        GPU const float *v = X.blocks[base+warp];
         float sq = 0, a = 0;
         #pragma unroll 12
         for (uint i=LANE; i<D; i+=32) {
-            sq += v[i]*v[i];
-            a += v[i]*q[i];
+            float v = warp==partial ? X.current[i] : float(X.blocks[base+warp][i]);
+            sq += v*v;
+            a += v*q[i];
         }
         float r = n == 1 ? 1.f : rsqrt(simd_sum(sq)/D+1.e-6f);
         float z = simd_sum(a)*r/48.f;
@@ -310,7 +348,11 @@ KERNEL(prepare) {
         float prob = exp(score[b]-peak);
         sum += prob;
         #pragma unroll
-        for (uint k=0; k<9; k++) data[k] += X.blocks[base+b][t+256*k]*(scale[b]*prob);
+        for (uint k=0; k<9; k++) {
+            uint i = t+256*k;
+            float v = b==partial ? X.current[i] : float(X.blocks[base+b][i]);
+            data[k] += v*(scale[b]*prob);
+        }
     }
     float sq = 0;
     for (uint k=0; k<9; k++) { data[k] /= sum; sq += data[k]*data[k]; }
@@ -321,8 +363,10 @@ KERNEL(prepare) {
     for (uint k=0; k<9; k++) {
         uint i = t+256*k;
         if (s.loop) {
-            (cross ? X.message[j] : X.mix[j])[i] = data[k];
-            X.pair[j][i+(cross ? D : 0)] = bf(data[k]*r);
+            for (uint a=j; a<(shared ? 3 : j+1); ++a) {
+                (cross ? X.message[a] : X.mix[a])[i] = data[k];
+                X.pair[a][i+(cross ? D : 0)] = bf(data[k]*r);
+            }
         } else X.input[j][i] = bf(data[k]*r*float(p.norm[i]));
     }
 }
@@ -343,6 +387,29 @@ KERNEL(compress) {
 }
 
 KERNEL(control) {
+#ifndef __METAL_VERSION__
+    if (s.rowsN>=4) {
+        SHARED float partial[8];
+        uint j = groupX;
+        const float *v = X.control[j];
+        float sq = 0, y[9];
+        #pragma unroll
+        for (uint k=0; k<9; ++k) {
+            uint c = t+256*k;
+            y[k] = X.mix[j][c]*(1.f-tanh(v[c+D]))+X.message[j][c]*tanh(v[c]);
+            sq += y[k]*y[k];
+        }
+        sq = simd_sum(sq);
+        if (!LANE) partial[t/32] = sq;
+        SYNC();
+        float r = rsqrt(simd_sum(LANE<8 ? partial[LANE] : 0.f)/D + 1.e-6f);
+        for (uint k=0; k<9; ++k) {
+            uint c = t+256*k;
+            X.input[j][c] = bf(y[k]*r*float(PART(j).norm[c]));
+        }
+        return;
+    }
+#endif
     if (s.rowsN>=16) {
         uint first = rowID*Tile, n = min(uint(Tile),s.rowsN-first), index = COL*16/D, col = COL*16%D;
         GPU const bf *x = s.rows[first].down[index];
@@ -410,44 +477,74 @@ FN void projection(PARAM s, uint first, uint col, uint lane) {
     }
 }
 
+#ifdef __METAL_VERSION__
+// Full prompt projections share both matrices across four SIMD groups.
+// Rows are allocated to a multiple of 64. A partial tile can write its padding.
+template<int W>
+FN void linearBlock(PARAM s, uint first, uint col) {
+    using namespace mpp::tensor_ops;
+    constexpr int stride = sizeof(Row)/2;
+    constexpr auto shape = matmul2d_descriptor(64,64,W,false,true,false);
+    matmul2d<shape,execution_simdgroups<4>> op;
+    auto a = tensor(const_cast<device bf *>(s.from+first*stride),extents<int,W,64>(),array<int,2>{1,stride});
+    auto b = tensor(const_cast<device bf *>(s.weights+col*W),extents<int,W,64>(),array<int,2>{1,W});
+    auto v = tensor(s.dest+first*s.pitch+col,extents<int,64,64>(),array<int,2>{1,int(s.pitch)});
+    op.run(a,b,v);
+}
+KERNEL(prompt_linear) {
+    uint first = rowID*64, col = groupX*64;
+    constexpr int stride = sizeof(Row)/2;
+    if (s.columns<64) {
+        uint c = t/32;
+        for (uint a=first; a<min(s.rowsN,first+64); a+=16) {
+            uint rows = min(16u,s.rowsN-a);
+            if (c*16>=s.columns) return;
+            Product p = dense<D>(s.from+a*stride,stride,s.weights+c*16*D,rows,s.columns-c*16,LANE);
+            for (uint j=0; j<8; ++j) {
+                uint i = p.row(j,LANE), k = c*16+p.col(j,LANE);
+                if (i<rows && k<s.columns) s.dest[(a+i)*stride+k] = bf(p.v[j]);
+            }
+        }
+        return;
+    }
+    if (s.width==D) linearBlock<D>(s,first,col);
+    else linearBlock<3072>(s,first,col);
+}
+#endif
+
 KERNEL(project) {
-#ifndef __METAL_VERSION__
-    if (s.rowsN >= 4) {
+    if (s.rowsN >= Gemm) {
         uint i = groupX*128+t;
         HIST(TOK.pos).kv[i/1024][i%1024] = X.output[i/1024][i%1024];
         return;
     }
-#endif
     projection<false>(s,Tile*rowID,COL,LANE);
 }
 KERNEL(output_proj) {
-#ifndef __METAL_VERSION__
-    if (s.rowsN >= 4) {
+    if (s.rowsN >= Gemm) {
         uint i = groupX*128+t;
         HIST(TOK.pos).residual[0][i] = X.output[0][i];
         return;
     }
-#endif
     projection<true>(s,Tile*rowID,COL,LANE);
 }
 
 KERNEL(prologue) {
     uint h = groupX;
     float temp = L.globalAttn ? 1.f + .1f*log(max(1.f,float(TOK.pos+1)/8192.f)) : 1.f;
-    float q = 0;
-    for (uint i=t; i<128; i+=32) {
-        float v = float(X.q[h*128+i]);
-        q += v*v;
+    // Learned scales are part of the vectors whose lengths are clipped.
+    float q[4], sq = 0;
+    for (uint j=0; j<4; j++) {
+        uint i = h*128+t+j*32;
+        q[j] = float(X.q[i])*float(L.qScale[i]);
+        sq += q[j]*q[j];
     }
-    float qs = min(1.f,sqrt(512.f)/(sqrt(simd_sum(q))+1.e-6f));
-    for (uint i=t; i<128; i+=32) {
-        uint k = h*128+i;
-        X.q[k] = bf(float(X.q[k])*float(L.qScale[k])*qs*temp);
-    }
+    float qs = min(1.f,sqrt(512.f)/(sqrt(simd_sum(sq))+1.e-6f));
+    for (uint j=0; j<4; j++) X.q[h*128+t+j*32] = bf(q[j]*qs*temp);
     uint r = h*16+t;
-    float rel = t<16 ? float(X.rel[r]) : 0;
+    float rel = t<16 ? float(X.rel[r])*float(L.rScale[r]) : 0;
     float rs = min(1.f,8.f/(sqrt(simd_sum(rel*rel))+1.e-6f));
-    if (t<16) X.rel[r] = bf(rel*float(L.rScale[r])*rs*temp);
+    if (t<16) X.rel[r] = bf(rel*rs*temp);
     if (h >= 8) return;
     for (uint j=0; j<2; j++) {
         float v[4], sq = 0;
@@ -464,8 +561,9 @@ KERNEL(prologue) {
         }
         sq = simd_sum(sq);
         float scale = j ? rsqrt(sq/128+1.e-6f) : min(1.f,sqrt(512.f)/(sqrt(sq)+1.e-6f));
-        GPU bf *dst = j ? CACHE(TOK.pos).v : CACHE(TOK.pos).k;
-        for (uint c=0; c<4; c++) dst[h*128+c*32+t] = bf(v[c]*scale);
+        GPU bf *dst = KEY(TOK.slot,h,TOK.pos);
+        if (j) dst = VALUE(dst);
+        for (uint c=0; c<4; c++) dst[c*32+t] = bf(v[c]*scale);
     }
 }
 
@@ -474,8 +572,8 @@ KERNEL(prologue) {
 KERNEL(attend) {
     bool draft = s.op == QKV;
     uint h = draft ? groupX : groupX%24, chunk = draft ? 0 : groupX/24;
-    uint part = t/32, d = LANE*4, offset = (draft ? h/4 : h/3)*128+d;
-    uint splits = draft || groupCount == 24 || TOK.pos < 256 ? 1 : 16;
+    uint part = t/32, d = LANE*4, offset = (draft ? h/4 : 0)*128+d;
+    uint splits = draft || groupCount == 24 || TOK.pos < SplitAt ? 1 : Splits;
     if (chunk >= splits) return;
     uint anchor = TOK.pos-rowID%8;
     uint n = draft ? 8+min(anchor,2048u) : L.globalAttn ? TOK.pos+1 : min(TOK.pos+1,1024u);
@@ -490,10 +588,12 @@ KERNEL(attend) {
         if (draft && lag<8) {
             GPU const DraftRow &z = s.dr[rowID/8*8+lag];
             key = z.k; value = z.v;
-        } else {
-            GPU const KV &kv = draft ? s.draftCache[(TOK.slot*5+s.di)*s.draftStride+(anchor+7-lag)%s.draftStride]
-                                     : CACHE(TOK.pos-lag);
+        } else if (draft) {
+            GPU const KV &kv = s.draftCache[(TOK.slot*5+s.di)*s.draftStride+(anchor+7-lag)%s.draftStride];
             key = kv.k; value = kv.v;
+        } else {
+            key = KEY(TOK.slot,h/3,TOK.pos-lag);
+            value = VALUE(key);
         }
         float dot = 0;
         for (uint c=0; c<4; c++) dot += q[c]*float(key[offset+c]);
@@ -534,11 +634,11 @@ KERNEL(attend) {
 }
 
 KERNEL(merge_attention) {
-    if (TOK.pos < 256) return;
+    if (TOK.pos < SplitAt) return;
     uint i = groupX*128+t;
     float peak = -INFINITY, sum = 0, v = 0;
-    for (uint j=0; j<16; j++) peak = max(peak,X.partial[groupX][j][128]);
-    for (uint j=0; j<16; j++) {
+    for (uint j=0; j<Splits; j++) peak = max(peak,X.partial[groupX][j][128]);
+    for (uint j=0; j<Splits; j++) {
         GPU const float *p = X.partial[groupX][j];
         float w = exp(p[128]-peak);
         v += p[t]*w;
@@ -553,17 +653,34 @@ KERNEL(residual) {
     for (uint k=0; k<4; k++)
         if (TOK.pos >= 3-k) sum += float(L.conv[2+s.mlp][4*i+k])*float(HIST(TOK.pos+k-3).residual[s.mlp][i]);
     float add = float(bf((sum+float(HIST(TOK.pos).residual[s.mlp][i]))*rsqrt(5.f)));
-    GPU float &x = X.blocks[s.blocks-1][i];
-    if (!s.mlp && s.boundary) x = add;
-    else x = s.mlp ? float(bf(x+add)) : x+add;
+    GPU bf &x = X.blocks[s.blocks-1][i];
+    if (s.mlp) x = bf(X.current[i]+add);
+    else X.current[i] = s.boundary ? add : float(x)+add;
 }
 
 KERNEL(router) {
+#ifdef __METAL_VERSION__
+    if (s.rowsN>=16) {
+        uint first = rowID*16, col = COL*16, n = min(16u,s.rowsN-first);
+        Product p = dense<D>(s.rows[first].input[0],sizeof(Row)/2,L.router+col*D,n,16,LANE);
+        for (uint i=0; i<8; ++i) {
+            uint r = p.row(i,LANE);
+            if (r<n) s.rows[first+r].scores[col+p.col(i,LANE)]=p.v[i];
+        }
+        return;
+    }
+#endif
     float v = product<D>(X.input[0],L.router+COL*D,LANE);
     if (!LANE) X.scores[COL] = v;
 }
 
+FN bool omitted(PARAM s, uint row) {
+    uint base = s.rowsN-s.drafts;
+    return s.grouped && row >= base && s.result[s.outputs+row-base]==~0u;
+}
+
 KERNEL(route) {
+    if (omitted(s,rowID)) return;
     float rank[4], value[4], selected[8], sum = 0;
     for (uint j=0; j<4; j++) {
         value[j] = 1.f/(1.f+exp(-X.scores[t+32*j]));
@@ -584,13 +701,26 @@ KERNEL(route) {
                 uint offset = INC(s.routes->count[e]);
                 if (offset < Batch) {
                     s.routes->pairs[e][offset] = 8*rowID+k;
-                    if (offset%(Tile*s.grouped) == 0)
+                    if (s.grouped==1 && offset%Tile == 0)
                         s.routes->tile[INC(s.routes->size)] = offset*128+e;
                 }
             }
         }
     }
     if (!t) for (uint k=0; k<8; k++) X.routes[k] = sum ? 8.f*selected[k]/sum : 1.f;
+}
+
+// Adjacent tiles of a busy expert reuse its weights from L2.
+KERNEL(sort_routes) {
+    uint step = Tile*s.grouped;
+    uint count = (s.routes->count[t]+step-1)/step;
+    SHARED uint sizes[128];
+    sizes[t] = count;
+    SYNC();
+    uint first = 0;
+    for (uint i=0; i<t; ++i) first += sizes[i];
+    for (uint i=0; i<count; ++i) s.routes->tile[first+i] = step*i*128+t;
+    if (t==127) s.routes->size = first+count;
 }
 
 FN float round8(float x) {
@@ -610,10 +740,14 @@ extern "C" __global__ void reorder(const uint *src, const uchar *scales, uint4 *
                                    uint bytes, uint format) {
     uint i = blockIdx.x*256+t, lane = LANE, steps = bytes/32;
     uint first = i/32/steps*16, k = i/32%steps;
-    uint j = (first+lane/4)*bytes/4+k*8+lane%4;
-    dst[i] = make_uint4(src[j],src[j+2*bytes],src[j+4],src[j+2*bytes+4]);
+    // Put each gate beside its corresponding up value in the same
+    // thread's accumulators, so the epilogue can apply the activation.
+    bool gate = bytes*(format==MX ? 1 : 2)==D;
+    uint stride = gate ? 1 : 8;
+    uint j = (first+lane/4*(gate ? 2 : 1))*bytes/4+k*8+lane%4, off = stride*bytes/4;
+    dst[i] = make_uint4(src[j],src[j+off],src[j+4],src[j+off+4]);
     if (lane<16) {
-        uint r = (first+lane/2+(lane%2)*8)*steps+k;
+        uint r = (first+(gate ? lane : lane/2+(lane%2)*8))*steps+k;
         uint a = i/32*16+lane;
         if (format == MX) sw[a] = scales[r];
         else ((uint *)sw)[a] = ((const uint *)scales)[r];
@@ -638,11 +772,17 @@ FN uint e2(GPU const bf *x, float inv) {
 }
 #endif
 
+FN bf gated(float g, float u, float weight) {
+    return bf(4.f*tanh(g/4.f)/(1.f+exp(-g))*(25.f*tanh(u/25.f))*weight);
+}
+
+#ifndef __METAL_VERSION__
 KERNEL(pack_input) {
+    if (omitted(s,rowID)) return;
     bool down = groupCount > 1;
     uint width = down ? 1152 : D;
-    GPU bf *src = down ? X.active[groupX] : X.input[0];
-    GPU float *dst = X.quant[groupX];
+    bf *src = down ? X.active[groupX] : X.input[0];
+    GPU float *dst = s.grouped ? (float *)X.bank.packed+groupX*320 : X.quant[groupX];
     if (L.up.format == MX) {
         for (uint i=t; i<width; i+=256) {
             float v = float(src[i]);
@@ -695,32 +835,51 @@ KERNEL(pack_input) {
     }
 }
 
+#endif
+#if __CUDA_ARCH__ == 1200
+// Gather each routed row once, in the order consumed by all 144 warps.
+KERNEL(gather) {
+    if (rowID >= s.routes->size) return;
+    uint info = s.routes->tile[rowID], e = info%128;
+    uint row = groupX*4+t/32, offset = info/128+row;
+    if (offset >= s.routes->count[e]) return;
+    uint pair = s.routes->pairs[e][offset];
+    bool up = s.op==0, mx = L.up.format==MX;
+    uint width = up ? D : 1152;
+    uint steps = width/(mx ? 32 : 64);
+    const uint *v = s.rows[pair/8].bank.packed + (up ? 0 : pair%8*320);
+    const uchar *scales = (const uchar *)v+width;
+    for (uint i=LANE/8; i<steps; i+=4) {
+        uint *dst = X.bank.staged+72*(4*i+row/8);
+        dst[LANE%4+4*(row%8)+32*(LANE/4%2)] = v[8*i+LANE%8];
+        if (!(LANE%8)) dst[64+row%8] = mx ? scales[i] : ((const uint *)scales)[i];
+    }
+}
+#endif
+
 template<bool Down>
 FN float expert(GPU Row &x, GPU const Expert &w, uint format, uint col, uint lane) {
     const uint width = Down ? 1152 : D;
     uint route = col/D, e = x.ids[route], row = e*D+col%D;
     uint a = Down ? route : 0;
     float sum = 0;
+#ifdef INK_GGUF
     if (format >= IQ) {
         GPU const bf *input = Down ? x.active[route] : x.input[0];
         row = ggRow<width>(row);
         for (uint j=lane; j<width; j+=32)
             sum += float(input[j])*ggValue(w.data,format,row*width+j);
-    } else if (format == MX) {
+    } else
+#endif
+#ifdef __METAL_VERSION__
+    return simd_sum(sum);
+#else
+    if (format == MX) {
         for (uint j=lane; j<width; j+=32) {
             uint k = row*width+j;
             sum += x.quant[a][j]*fp8(w.data[k])*asfloat(uint(w.scales[k/32])<<23);
         }
     } else {
-#ifdef __METAL_VERSION__
-        GPU const float4 *input = (GPU const float4 *)x.quant[a];
-        for (uint j=lane; j<width/8; j+=32) {
-            uint k = row*(width/8)+j;
-            uint v = ((GPU const uint *)w.data)[k];
-            float dot8 = dot(input[2*j],unpack4(v & 65535u)) + dot(input[2*j+1],unpack4(v>>16));
-            sum += dot8*fp8(w.scales[k/2]);
-        }
-#else
         #pragma unroll 6
         for (uint j=lane; j<width/2; j+=32) {
             uint k = row*(width/2)+j;
@@ -730,9 +889,9 @@ FN float expert(GPU Row &x, GPU const Expert &w, uint format, uint col, uint lan
             float2 v = ((const float2 *)x.quant[a])[j];
             sum += (v.x*b.x+v.y*b.y)*fp8(w.scales[k/8]);
         }
-#endif
         sum *= 16384.f;
     }
+#endif
     sum = simd_sum(sum);
     if (format == NV) sum *= (x.outer[a]*w.amax[e])/(w.denom[0]*1536.f);
     return sum;
@@ -748,38 +907,62 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
     GPU const uint *pairs = s.routes->pairs[e]+offset;
     GPU const Expert *w = Down ? &L.down : &L.up;
     constexpr int width = Down ? 1152 : D;
+    uint groups = Tiles>1 && w->format <= MX ? 2 : 1;
+    col *= groups;
     uint base = e*D+col;
-    Product p = w->format >= IQ ?
-        dense<width,false,false,Tiles,true>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base) :
+    Product p =
+#ifdef INK_GGUF
+        w->format >= IQ ?
+        dense<width,false,false,Tiles,true>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base,tile) :
+#endif
         w->format == MX ?
-        dense<width,true,true,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base) :
-        dense<width,true,false,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base);
+        dense<width,true,true,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base,tile) :
+        dense<width,true,false,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base,tile);
     #pragma unroll
-    for (uint i=0; i<Results*Tiles; ++i) {
-        uint r = p.row(i%Results,lane)+i/Results*Tile;
+    for (uint i=0; i<Results*Tiles*groups; i+=Tile==16 && !Down && Tiles>1 ? 2 : 1) {
+        uint r = p.row(i%Results,lane)+i/Results%Tiles*Tile;
         if (r >= n) continue;
         uint pair = pairs[r];
         GPU Row &x = s.rows[pair/8];
         float v = p.v[i];
-        if (L.up.format == NV) v *= x.outer[Down ? pair%8 : 0]*w->amax[e]/(w->denom[0]*1536.f);
-        x.output[pair%8][col+p.col(i%Results,lane)] = bf(v);
+#ifdef __METAL_VERSION__
+        float scale = w->format == NV ? w->amax[e]/w->denom[0] : 1.f;
+        v *= scale;
+        if constexpr (!Down && Tiles>1) {
+            uint c = col+p.col(i%Results,lane)+i/(Results*Tiles)*16;
+            x.active[pair%8][c/2] = gated(float(bf(v)),float(bf(p.v[i+1]*scale)),x.routes[pair%8]);
+            continue;
+        }
+#else
+        float scale = w->format == NV ? x.outer[Down ? pair%8 : 0]*w->amax[e]/(w->denom[0]*1536.f) : 1.f;
+        v *= scale;
+        if (!Down && w->format<=MX) {
+            if (i%4<2) {
+                uint c = col/2+lane/4+i/(Results*Tiles)*8;
+                x.active[pair%8][c] = gated(float(bf(v)),float(bf(p.v[i+2]*scale)),x.routes[pair%8]);
+            }
+            continue;
+        }
+#endif
+        x.output[pair%8][col+p.col(i%Results,lane)+i/(Results*Tiles)*16] = bf(v);
     }
 }
 
 KERNEL(expert_up) {
-    if (s.grouped>1) return grouped<false,32/Tile>(s,groupX,rowID*64+t/32*16,LANE);
-    if (s.grouped) return grouped<false,1>(s,groupX,rowID*64+t/32*16,LANE);
+    if (s.grouped>1) return grouped<false,ExpertRows/Tile>(s,rowID,groupX*64+t/32*16,LANE);
+    if (s.grouped) return grouped<false,1>(s,rowID,groupX*64+t/32*16,LANE);
     float v = expert<false>(X,L.up,L.up.format,COL,LANE);
     if (!LANE) X.output[COL/D][COL%D] = bf(v);
 }
 KERNEL(activate) {
+    if (omitted(s,rowID)) return;
     uint i = groupX*128+t, r = i/1152, j = (i%1152)*2;
     float g = float(X.output[r][j]), u = float(X.output[r][j+1]);
-    X.active[r][j/2] = bf(4.f*tanh(g/4.f)/(1.f+exp(-g))*(25.f*tanh(u/25.f))*X.routes[r]);
+    X.active[r][j/2] = gated(g,u,X.routes[r]);
 }
 KERNEL(expert_down) {
-    if (s.grouped>1) return grouped<true,32/Tile>(s,groupX,rowID*64+t/32*16,LANE);
-    if (s.grouped) return grouped<true,1>(s,groupX,rowID*64+t/32*16,LANE);
+    if (s.grouped>1) return grouped<true,ExpertRows/Tile>(s,rowID,groupX*64+t/32*16,LANE);
+    if (s.grouped) return grouped<true,1>(s,rowID,groupX*64+t/32*16,LANE);
     float v = expert<true>(X,L.down,L.down.format,COL,LANE);
     if (!LANE) X.output[COL/D][COL%D] = bf(v);
 }
@@ -790,7 +973,7 @@ KERNEL(combine) {
     }
     uint i = groupX*128+t;
     float sum = 0;
-    for (uint j=0; j<8; j++) sum += float(X.output[j][i]);
+    if (!omitted(s,rowID)) for (uint j=0; j<8; j++) sum += float(X.output[j][i]);
     HIST(TOK.pos).residual[1][i] = bf(sum);
 }
 
@@ -808,7 +991,7 @@ KERNEL(head) {
     Product p = dense<D>(x,sizeof(Row)/2,s.head+i*D,n,16,LANE);
     for (uint u=0; u<Results; u++) {
         uint r = p.row(u,LANE), c = i+p.col(u,LANE);
-        if (r < n && c < Vocab) s.logits[(first+r)*Vocab+c] = p.v[u];
+        if (r < n && c < Vocab) s.logits[(first+r)*LogitStride+c] = p.v[u];
     }
 }
 
@@ -831,7 +1014,7 @@ KERNEL(logit_max) {
     SHARED float scores[8];
     SHARED uint ids[8];
     uint id = groupX*256+t;
-    float v = id < Vocab ? s.logits[rowID*Vocab+id] : -INFINITY;
+    float v = id < Vocab ? s.logits[rowID*LogitStride+id] : -INFINITY;
     uint pick = bestIndex(v,id,scores,ids,t);
     if (!t) X.winners[groupX] = pick;
 }
@@ -839,7 +1022,7 @@ KERNEL(logit_max) {
 KERNEL(argmax) {
     SHARED float scores[8];
     SHARED uint ids[8], winners[Shards];
-    GPU const float *logits = s.logits+rowID*Vocab;
+    GPU const float *logits = s.logits+rowID*LogitStride;
     for (uint i=t; i<Shards; i+=256) winners[i] = X.winners[i];
     SYNC();
     for (uint rank=0; rank<16; ++rank) {

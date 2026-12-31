@@ -52,10 +52,16 @@ func (r *runner) chat(ctx context.Context, q api.ChatRequest, emit func(api.Chat
 	if err != nil {
 		return err
 	}
+	stop := int32(-1)
 	// Explicit no-thinking requests can start directly in the answer frame.
 	// Tool calls need to choose their own frame.
 	if q.Think != nil && q.Think.Value == false && len(q.Tools) == 0 {
 		const answer = "<|message_model|><|content_text|>"
+		// The end of this single answer frame is terminal. Tool and
+		// reasoning turns may contain more frames before the model EOS.
+		if ids := r.tok.Encode("<|end_message|>", false); len(ids) == 1 {
+			stop = ids[0]
+		}
 		text += answer
 		if _, _, _, err = p.Add(answer, false); err != nil {
 			return err
@@ -75,7 +81,7 @@ func (r *runner) chat(ctx context.Context, q api.ChatRequest, emit func(api.Chat
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	req := &request{ctx: ctx, ids: ids, maxNew: min(n, limit-len(ids)), out: make(chan result, responseBuffer)}
+	req := &request{ctx: ctx, ids: ids, stop: stop, maxNew: min(n, limit-len(ids)), out: make(chan result, responseBuffer)}
 	select {
 	case r.queue <- req:
 	case <-ctx.Done():
@@ -205,7 +211,7 @@ func (r *runner) serve(w http.ResponseWriter, req *http.Request) {
 
 func main() {
 	name := flag.String("model", "", "Ollama name, model directory or GGUF file (prefers installed DFlash2)")
-	draft := flag.String("draft", "", "Ollama package supplying DFlash2 (default bundled, none disables)")
+	draft := flag.String("draft", "", "DFlash2 directory or Ollama package (default bundled, none disables)")
 	n := flag.Int("n", 128, "maximum generated tokens")
 	ctx := flag.Int("ctx", 8192, "tokens per slot (0 to fit device memory)")
 	parallel := flag.Int("parallel", 1, "concurrent requests")

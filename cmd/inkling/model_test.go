@@ -4,6 +4,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,7 +23,11 @@ func TestInkling(t *testing.T) {
 	}
 	r := newRunner(name)
 	defer r.close()
-	if err := r.load(name, 512, 1); err != nil {
+	ctx := 512
+	if os.Getenv("INKLING_TEST_LONG") != "" {
+		ctx = 8192
+	}
+	if err := r.load(name, ctx, 1); err != nil {
 		t.Fatal(err)
 	}
 	stopped := make(chan struct{})
@@ -53,6 +60,23 @@ func TestInkling(t *testing.T) {
 	check(prefix+"\nReply only with a lowercase \"yes\".", "yes", 512)
 	if reused := check(prefix+"\nReply only with a lowercase \"no\".", "no", 512); reused <= 128 {
 		t.Fatalf("only reused %d tokens after a smaller request", reused)
+	}
+	if ctx == 8192 {
+		// The first lookup catches clipping the query before applying
+		// its learned scale. The second rewinds across a draft suffix.
+		hash := func(i int) [32]byte { return sha256.Sum256(fmt.Appendf(nil, "parallel-1-%d", i)) }
+		var dir strings.Builder
+		fmt.Fprintf(&dir, "%.4x Service directory. Respond with only the five digit port for the named service.\n", hash(1))
+		for i := range 460 {
+			key := hash(i)
+			port := 10000 + (binary.BigEndian.Uint32(key[4:])>>12)%40000
+			fmt.Fprintf(&dir, "svc-%07x.internal.example.com = %d\n", binary.BigEndian.Uint32(key[:])>>4, port)
+		}
+		prompt := dir.String() + "Port for svc-"
+		check(prompt+"7fa4203.internal.example.com?", "41308", 8192)
+		if reused := check(prompt+"f1f981c.internal.example.com?", "37612", 8192); reused < 7500 {
+			t.Fatalf("reused only %d tokens of the directory", reused)
+		}
 	}
 }
 

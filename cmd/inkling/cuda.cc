@@ -20,14 +20,44 @@ static void check(CUresult r) {
 struct Device {
     CUcontext ctx = nullptr;
     CUmodule module;
+    CUstream stream = nullptr;
     cublasHandle_t blas = nullptr;
-    void multiply(const bf *w, const bf *x, void *out, int width, int cols, int rows, bool logits=false, int stride=sizeof(Row)/2) {
+    void multiply(const bf *w, const bf *x, void *out, int width, int cols, int rows, bool fp32=false, int stride=sizeof(Row)/2, int pitch=0) {
         float alpha = 1, beta = 0;
         auto err = cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cols, rows, width,
             &alpha, w, CUDA_R_16BF, width, x, CUDA_R_16BF, stride, &beta,
-            out, logits ? CUDA_R_32F : CUDA_R_16BF, logits ? Vocab : stride,
+            out, fp32 ? CUDA_R_32F : CUDA_R_16BF, pitch ? pitch : cols==LogitStride ? LogitStride : fp32 ? stride/2 : stride,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         if (err) throw std::runtime_error("CUDA matrix multiplication failed");
+    }
+
+    // One 1024 x 16 relative-position table shared by the 24 heads.
+    void relative(const bf *w, Row *x, int n) {
+        float alpha = 1, beta = 0;
+        auto err = cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, 1024, n, 16,
+            &alpha, w, CUDA_R_16BF, 1024, 0, x->rel, CUDA_R_16BF, sizeof(Row)/2, 16, &beta,
+            x->quant, CUDA_R_16BF, sizeof(Row)/2, 1024, 24, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (err) throw std::runtime_error("CUDA relative projection failed");
+    }
+
+    // Projections on a common input can use a single cuBLAS call.
+    void join(bf *dst, const bf *&src, size_t count) {
+        check(cuMemcpyDtoD((CUdeviceptr)dst,(CUdeviceptr)src,count*2));
+        check(cuMemFree((CUdeviceptr)src));
+        src=dst;
+    }
+    void fuse(Layer &layer, const int *widths) {
+        auto dst = (bf *)allocate(6656*D*2,nullptr);
+        check(cuMemsetD8((CUdeviceptr)(dst+6552*D),0,104*D*2));
+        for (int j=0; j<4; ++j) {
+            join(dst,layer.proj[j],widths[j]*D);
+            dst+=widths[j]*D;
+        }
+        for (auto &c : layer.input) if (c.gain) {
+            auto dst = (bf *)allocate(2*D*64*2,nullptr);
+            join(dst,c.gain,D*64);
+            join(dst+D*64,c.forget,D*64);
+        }
     }
 
     // Reorder once at load. A warp reads the 16 weight rows and their
@@ -49,6 +79,7 @@ struct Device {
     ~Device() {
         if (ctx) cuCtxSetCurrent(ctx);
         if (blas) cublasDestroy(blas);
+        if (stream) cuStreamDestroy(stream);
         if (ctx) cuCtxDestroy(ctx);
     }
     void init(const char *src) {
@@ -61,6 +92,8 @@ struct Device {
         check(cuCtxCreate(&ctx, 0, dev));
 #endif
         if (cublasCreate(&blas)) throw std::runtime_error("cannot initialize cuBLAS");
+        check(cuStreamCreate(&stream, CU_STREAM_DEFAULT));
+        if (cublasSetStream(blas,stream)) throw std::runtime_error("cannot set cuBLAS stream");
         int major, minor;
         check(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev));
         check(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev));
@@ -115,7 +148,7 @@ struct Device {
     }
     void launch(Kernel k, const Step &s, uint groups, uint threads, uint rows) {
         void *params[] = {(void *)&s};
-        check(cuLaunchKernel(k, rows, groups, 1, threads, 1, 1, 0, nullptr, params, nullptr));
+        check(cuLaunchKernel(k, groups, rows, 1, threads, 1, 1, 0, stream, params, nullptr));
     }
     void finish(const Step &s, int32_t *out) {
         check(cuMemcpyDtoH(out, (CUdeviceptr)s.result, (s.outputs+s.drafts)*sizeof(int32_t)));

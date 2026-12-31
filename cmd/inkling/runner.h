@@ -1,7 +1,12 @@
 #ifndef INKLING_RUNNER_H
 #define INKLING_RUNNER_H
 
-enum { InkSlots = 64, InkBatch = 1024, InkRewind = 256, InkCopy = 128, InkEOS = 200006, InkMask = 200056 };
+#if defined(__APPLE__) || defined(__METAL_VERSION__)
+enum { InkBatch = 4096 };
+#else
+enum { InkBatch = 8192 };
+#endif
+enum { InkSlots = 64, InkRewind = 256, InkCopy = 128, InkEOS = 200006, InkMask = 200056 };
 
 typedef struct {
     unsigned int id, pos, slot;
@@ -25,7 +30,7 @@ typedef struct {
     int id, reason, reused, generated;
     int64_t prompt_ns, decode_ns;
 } Completion;
-const char *submit(Runner *, uint64_t request, const int32_t *ids, int n, int max_tokens, int *wait_us);
+const char *submit(Runner *, uint64_t request, const int32_t *ids, int n, int max_tokens, int stop, int *wait_us);
 void cancel_request(Runner *, uint64_t request);
 const char *advance(Runner *, Completion *out, int *count);
 void destroy(Runner *);

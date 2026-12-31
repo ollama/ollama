@@ -14,6 +14,7 @@ type request struct {
 	ctx    context.Context
 	ids    []int32
 	maxNew int
+	stop   int32
 	out    chan result
 }
 
@@ -65,7 +66,7 @@ func (r *runner) run(parallel int) {
 			}
 			var wait C.int
 			seq++
-			if err := check(C.submit(r.ptr, seq, (*C.int32_t)(&q.ids[0]), C.int(len(q.ids)), C.int(q.maxNew), &wait)); err != nil {
+			if err := check(C.submit(r.ptr, seq, (*C.int32_t)(&q.ids[0]), C.int(len(q.ids)), C.int(q.maxNew), C.int(q.stop), &wait)); err != nil {
 				q.send(result{err: err})
 				continue
 			}

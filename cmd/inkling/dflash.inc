@@ -27,15 +27,17 @@ KERNEL(draft_linear) {
 #endif
 
 KERNEL(draft_norm) {
+    SHARED float partial[8];
     if (!s.op) {
         GPU const bf *x = s.embed+TOK.id*D;
-        float scale = rms(x,t);
-        for (uint i=t; i<D; i+=32) DR.h[i] = bf(float(x[i])*scale*float(s.embedNorm[i]));
+        float scale = rms(x,t,partial);
+        for (uint i=t; i<D; i+=256) DR.h[i] = bf(float(x[i])*scale*float(s.embedNorm[i]));
+        SYNC();
     }
     GPU const bf *w = s.op == ContextFC ? s.draft->hidden :
                       s.op == Selector ? s.draft->norm : DL.norm[s.mlp];
-    float scale = rms(DR.h,t);
-    for (uint i=t; i<D; i+=32) {
+    float scale = rms(DR.h,t,partial);
+    for (uint i=t; i<D; i+=256) {
         DR.normalized[i] = bf(float(DR.h[i])*scale*float(w[i]));
         if (s.op == Selector) X.input[0][i] = DR.normalized[i];
     }
@@ -89,6 +91,7 @@ KERNEL(draft_choose) {
     uint start = rowID*8;
     uint prev = s.tokens[start].id;
     SHARED float logits[16];
+    float confidence=1.f;
     if (!t) s.result[start] = prev;
     for (uint i=1; i<8; ++i) {
         GPU const DraftRow &z = s.dr[start+i];
@@ -102,7 +105,14 @@ KERNEL(draft_choose) {
         float best = simd_max(LANE<16 ? logits[LANE] : -INFINITY);
         uint pick = simd_min(LANE<16 && logits[LANE]==best ? LANE : 16u);
         prev = z.choices[min(pick,15u)];
-        if (!t) s.result[start+i] = s.tokens[start+i].id = prev;
+        // A low-probability tail rarely survives verification. Exclude it
+        // from expert dispatch and mark the first omitted proposal invalid.
+        float w = LANE<16 ? exp(30.f*(tanh(logits[LANE]/30.f)-tanh(best/30.f))) : 0.f;
+        confidence /= simd_sum(w);
+        if (!t) {
+            s.tokens[start+i].id = prev;
+            s.result[start+i] = confidence>=0.32f || i==1 ? prev : ~0u;
+        }
         SYNC();
     }
 }

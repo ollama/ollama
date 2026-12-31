@@ -12,7 +12,7 @@ struct Slot {
     using Clock = std::chrono::steady_clock;
     uint64_t request = 0;
     Clock::time_point start, first;
-    int reused = 0, generated = 0;
+    int reused = 0, generated = 0, stop = -1;
     int32_t before = -1, after = -1;
     int copyOffset = 0;
     std::vector<int32_t> ids;
@@ -57,6 +57,7 @@ struct Scheduler {
     std::vector<Slot> slots;
     Token rows[InkBatch], heads[InkBatch];
     int32_t predictions[2*InkBatch];
+    int capacity = 0, batch = InkBatch;
     bool dflash = false;
     uint64_t followers = 0;
 
@@ -75,7 +76,7 @@ struct Scheduler {
             end = std::min(end, s.prompt-1);
             mask |= uint64_t(1)<<i;
         }
-        end = std::min(end, begin+InkBatch);
+        end = std::min(end, begin+batch);
         auto ids = slots[src].ids.begin();
         for (auto &s : slots) {
             if (!s.remaining || &s == &slots[src]) continue;
@@ -91,7 +92,7 @@ struct Scheduler {
         return end-begin;
     }
 
-    int submit(uint64_t request, const int32_t *ids, int n, int limit) {
+    int submit(uint64_t request, const int32_t *ids, int n, int limit, int stop = -1) {
         int best = -1, reused = -1;
         bool idle = true;
         for (int i = 0; i < int(slots.size()); ++i) {
@@ -106,6 +107,7 @@ struct Scheduler {
         if (best < 0) throw std::runtime_error("no free slot");
         auto &s = slots[best];
         s.request = request;
+        s.stop = stop;
         s.start = Slot::Clock::now();
         s.generated = 0;
         s.before = -1;
@@ -115,9 +117,10 @@ struct Scheduler {
         s.prompt = n;
         s.cached = s.reused = reused;
         if (!reused) s.floor = 0;
-        // Give a burst a single admission window when waking an idle GPU.
-        // A running stream never waits for another request to arrive.
-        return idle && slots.size() > 1 ? 500 : 0;
+        // On an idle GPU let requests still tokenizing the same long
+        // document catch up. A running stream never waits for admission.
+        if (!idle || slots.size() == 1) return 0;
+        return n-reused >= 1024 ? 4000 : 500;
     }
 
     void cancel(uint64_t request) {
@@ -143,7 +146,7 @@ struct Scheduler {
         }
 
         // Keep all rows requiring the vocabulary projection at the end.
-        int n = 0, h = 0, drafts = 0, budget = InkBatch/active;
+        int n = 0, h = 0, drafts = 0, budget = batch/active;
         for (unsigned i = 0; i < slots.size(); ++i) {
             auto &s = slots[i];
             if (!s.remaining) continue;
@@ -158,7 +161,7 @@ struct Scheduler {
                 }
                 int limit = std::min({InkCopy-1, budget-1, s.remaining-1});
                 int copied = s.generated && limit ? s.propose(heads+h+1, i, limit, dflash) : 0;
-                if (!copied && dflash && s.generated && limit >= 7) {
+                if (!copied && dflash && s.generated && budget >= 8 && (limit >= 7 || (limit >= 1 && j+8<=capacity))) {
                     // Anchor plus seven mask tokens, contiguous at the end.
                     drafts += 8;
                     for (unsigned k=0; k<8; ++k)
@@ -195,11 +198,12 @@ struct Scheduler {
             s.commit(s.ids.size());
             int id = predictions[j];
             --s.remaining;
-            if (id == InkEOS) s.remaining = 0;
+            bool stopped = id == InkEOS || id == s.stop;
+            if (stopped) s.remaining = 0;
             if (!s.generated) s.first = now;
             ++s.generated;
             using namespace std::chrono;
-            int reason = id == InkEOS ? InkStop : s.remaining ? InkMore : InkLength;
+            int reason = stopped ? InkStop : s.remaining ? InkMore : InkLength;
             out[count++] = {s.request, id, reason, s.reused, s.generated,
                 duration_cast<nanoseconds>(s.first-s.start).count(),
                 duration_cast<nanoseconds>(now-s.first).count()};

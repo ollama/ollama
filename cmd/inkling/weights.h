@@ -15,13 +15,14 @@ static uint ggType(const string &name) {
     if (name=="IQ4_NL") return IQ;
     if (name=="Q8_0") return Q8;
     if (name=="Q4_0") return Q4;
+    if (name=="Q5_0") return Q5;
     if (name=="Q4_K") return Q4K;
     if (name=="Q5_K") return Q5K;
     if (name=="Q6_K") return Q6K;
     throw runtime_error("unsupported GGUF format "+name);
 }
 static size_t ggBytes(uint fmt, size_t n) {
-    const uint bytes[] = {0,0,18,34,18,144,176,210};
+    const uint bytes[] = {0,0,18,34,18,22,144,176,210};
     uint blockSize = fmt < Q4K ? 32 : 256;
     if (n%blockSize) throw runtime_error("invalid GGUF block");
     return n/blockSize*bytes[fmt];
@@ -151,9 +152,7 @@ struct Weights {
                 e.denom = read<float>(key+"_outer_scale_denominator", 1, "F32");
             }
         }
-#ifndef __APPLE__
         if (e.format<=MX) gpu.reorder(e,width,e.format);
-#endif
         return e;
     }
 
@@ -184,7 +183,7 @@ struct Weights {
 
     Draft *draft() {
         if (!files.count("draft.fc.weight")) return nullptr;
-        auto linear = [&](string name, size_t n) { return affine(prefix+name+".weight", n); };
+        auto linear = [&](string name, size_t n) { return weight(name+".weight","",n); };
         Draft &d = drafter;
         prefix = "draft.";
         d.fc = linear("fc",4*D*D);
@@ -261,6 +260,9 @@ struct Weights {
             int sizes[] = {3072,384,3072,24,1024,1024,32,32};
             for (int j = 0; j < (global ? 8 : 6); j++)
                 l.proj[j] = weight("attn."+names[j], "attn_"+gg[j], sizes[j]*D);
+#ifndef __APPLE__
+            gpu.fuse(l,sizes);
+#endif
             for (int j = 0; j < 2; j++) {
                 string c = j ? "v" : "k";
                 l.conv[j] = weight("attn."+c+"_sconv."+(global ? "static_w" : "weight"), "attn_"+c+"_conv", 4096);

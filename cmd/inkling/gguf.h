@@ -22,11 +22,16 @@ GG float ggHalf(GPU const uchar *p) {
 
 GG float ggValue(GPU const uchar *data, uint fmt, uint i) {
     if (fmt < Q4K) {
-        GPU const uchar *b = data+(i/32)*(fmt==Q8 ? 34 : 18);
+        GPU const uchar *b = data+(i/32)*(fmt==Q8 ? 34 : fmt==Q5 ? 22 : 18);
         float d = ggHalf(b);
         uint j = i%32;
         if (fmt==Q8) return d*float((signed char)b[2+j]);
-        uint q = (b[2+j%16]>>(4*(j/16)))&15;
+        uint q = (b[(fmt==Q5 ? 6 : 2)+j%16]>>(4*(j/16)))&15;
+        if (fmt==Q5) {
+            // The 32 high bits precede the two packed halves.
+            q |= ((b[2+j/8]>>(j%8))&1)<<4;
+            return d*(int(q)-16);
+        }
         if (fmt==Q4) return d*(int(q)-8);
         const int levels[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
         return d*levels[q];

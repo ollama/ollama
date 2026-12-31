@@ -40,18 +40,21 @@ A GGUF directory must contain one decoder. Projectors are ignored.
 
 ```sh
 build/inkling -model ./Inkling-2-Mini "What is 17 times 23?"
+build/inkling -model ./Inkling-2-Mini -draft ./Inkling-2-Mini-DFlash2 "What is 17 times 23?"
 build/inkling -model inkling-2-mini:26b-a5b-dflash2-nvfp4 "What is 17 times 23?"
 build/inkling -model ./gguf/Inkling-2-Mini-UD-Q4_K_M.gguf "What is 17 times 23?"
 ```
 
 The decoder reads the publisher's NVFP4 and MXFP8 banks and Ollama's MLX
 Safetensors layers, including group-64 int8 attention. Both use the same
-kernels. For GGUF, [gguf.h](gguf.h) implements IQ4_NL, Q8_0, Q4_0, Q4_K,
-Q5_K and Q6_K blocks. Tested files include Ollama IQ4_NL and Unsloth
-UD-Q4_K_M. The latter mixes NVFP4, Q5_K and Q8_0 experts. The loader
+kernels. For GGUF, [gguf.h](gguf.h) implements IQ4_NL, Q8_0, Q4_0, Q5_0, Q4_K,
+Q5_K and Q6_K blocks. Tested files include Ollama IQ4_NL, Q4_K_M with
+Q5_0 tensors, and Unsloth UD-Q4_K_M. The latter mixes NVFP4, Q5_K and
+Q8_0 experts. The loader
 reorders NVFP4 once and keeps the expert weights packed.
 
-By default, the runner uses a bundled DFlash2 draft when present. Pass
+By default, the runner uses a bundled DFlash2 draft when present. A separate
+publisher draft directory needs `config.json` and `model.safetensors`. Pass
 `-draft inkling-2-mini:26b-a5b-dflash2-nvfp4` to use that installed draft
 with any target above. Use `-draft none` to disable DFlash2. The older MTP
 head is ignored. With no model argument the runner tries the local DFlash2
@@ -83,8 +86,8 @@ OLLAMA_HOST=127.0.0.1:11435 build/ollama run proof-native --think=false "What is
 
 The runner serves one model name. It supports greedy text requests at
 `POST /api/chat` and the chat-style subset of `POST /api/generate` used by
-`ollama run`. Set `think` to false to start directly in the answer frame
-when no tools are present.
+`ollama run`. With `think` set to false and no tools, the runner starts
+in the answer frame and stops when that frame ends.
 
 For distribution, the existing manifest list can contain both an MLX
 Safetensors and a GGUF child. When both are installed, this command prefers
@@ -99,11 +102,15 @@ build/inkling -model proof-list "What is 17 times 23?"
 ## Parallel requests
 
 Each slot has its own context. Use `-ctx 0` to fit all slots after loading
-weights. A smaller request-level `num_ctx` applies to that request alone.
+weights. The runner reduces the prompt batch from up to 8,192 tokens on
+CUDA or 4,096 on Metal to as few as 128 to fit the requested context.
+A smaller request-level `num_ctx` applies to that request alone.
 Slots can rewind up to 256 tokens. Earlier edits trigger a fresh prefill.
 With `-parallel` above one, an idle runner allows 500 microseconds for more
-requests to join the first batch. Active streams skip that wait. While a
-stream is decoding, each new prompt advances by up to 32 tokens per step.
+requests to join the first batch. When at least 1,024 uncached prompt
+tokens remain, the window grows to 4 ms so other requests for the same
+document can join. Active streams skip that wait. While a stream is
+decoding, each new prompt advances by up to 32 tokens per step.
 When all active prompts share a long prefix, the runner evaluates that
 prefix once and copies KV and convolution state into each slot. The cache
 counter counts reuse from earlier requests, excluding work shared within a batch.
@@ -111,15 +118,17 @@ counter counts reuse from earlier requests, excluding work shared within a batch
 ## Execution
 
 Go handles the HTTP API, chat templates, tokenization and streaming. It submits
-a request ID, token IDs and a generation limit through [runner.h](runner.h).
+a request ID, token IDs, a generation limit and an optional stop token
+through [runner.h](runner.h).
 One call per step returns all verified tokens by request, finish reasons and
 timings. Prompt timing starts at native admission and ends at the first token.
 
 Start with [Scheduler::advance](schedule.h) for batching, cache reuse and
 speculative verification. For edits, it can propose a continuation from the
 same request. With DFlash2, the five-layer draft can propose seven tokens from
-one anchor. Only target predictions are emitted. The next step overwrites
-rejected positions in the cache.
+one anchor. Low-confidence proposals skip expert computation. The target
+verifies the remaining proposals and supplies every emitted token. The next
+step overwrites rejected positions in the cache.
 
 [Runner::step](engine.h) executes a fixed sequence of local kernels. See
 [weights.h](weights.h) for tensor bindings, [model.h](model.h) for the GPU
@@ -129,4 +138,5 @@ visits share weights and have independent KV and convolution history.
 
 Run `go test ./cmd/inkling` for scheduler and block decoding tests. Set
 `INKLING_TEST_MODEL` to a local model name to include device inference and
-prompt reuse. On CUDA, add `-tags cuda`.
+prompt reuse. Add `INKLING_TEST_LONG=1` for two lookups in the same roughly
+8,000-token document. On CUDA, add `-tags cuda`.

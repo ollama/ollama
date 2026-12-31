@@ -95,7 +95,7 @@ func (r *runner) tensor(key, typ, file string, offset, size int64) error {
 
 // A release shard and an Ollama tensor layer both describe byte ranges.
 // Only the names and storage dtypes differ. Pass the original offsets to C++.
-func (r *runner) shard(path, prefix string) error {
+func (r *runner) readShard(path, prefix, namespace string) error {
 	f, err := safetensors.OpenForExtraction(path)
 	if err != nil {
 		return err
@@ -116,7 +116,7 @@ func (r *runner) shard(path, prefix string) error {
 		if strings.HasSuffix(key, ".biases") {
 			key = strings.TrimSuffix(key, "es")
 		}
-		if err := r.tensor(key, t.Dtype, path, t.Offset(), t.Size); err != nil {
+		if err := r.tensor(namespace+key, t.Dtype, path, t.Offset(), t.Size); err != nil {
 			return err
 		}
 	}
@@ -134,7 +134,7 @@ func (r *runner) layers(m *manifest.Manifest, prefix string) error {
 			return err
 		}
 		hasDraft = hasDraft || l.Name == "draft.fc.weight"
-		if err := r.shard(path, prefix); err != nil {
+		if err := r.readShard(path, prefix, ""); err != nil {
 			return err
 		}
 	}
@@ -144,18 +144,11 @@ func (r *runner) layers(m *manifest.Manifest, prefix string) error {
 	return nil
 }
 
-// An installed draft can also propose tokens for the publisher or GGUF
-// target. It contributes no target weights, tokenizer or chat settings.
+// The draft can come from a separate tag or the publisher’s directory.
+// It contributes no target weights, tokenizer or chat settings.
 func (r *runner) loadDraft(m *manifest.Manifest) error {
 	if r.draft == "none" || (m == nil && r.draft == "") {
 		return nil
-	}
-	if r.draft != "" {
-		var err error
-		m, err = manifest.ParseNamedManifestForRunner(model.ParseName(r.draft), manifest.RunnerMLX)
-		if err != nil {
-			return err
-		}
 	}
 	var cfg struct {
 		Architectures []string
@@ -165,21 +158,43 @@ func (r *runner) loadDraft(m *manifest.Manifest) error {
 			Layers []int `json:"target_layer_ids"`
 		} `json:"dflash_config"`
 	}
-	if _, ok := m.ConfigLayer("draft/config.json"); !ok && r.draft == "" {
-		return nil
-	}
-	if err := m.ReadConfigJSON("draft/config.json", &cfg); err != nil {
-		return err
+	dir, err := os.Stat(r.draft)
+	raw := err == nil && dir.IsDir()
+	if raw {
+		b, err := os.ReadFile(filepath.Join(r.draft, "config.json"))
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(b, &cfg); err != nil {
+			return err
+		}
+	} else {
+		if r.draft != "" {
+			var err error
+			m, err = manifest.ParseNamedManifestForRunner(model.ParseName(r.draft), manifest.RunnerMLX)
+			if err != nil {
+				return err
+			}
+		}
+		if _, ok := m.ConfigLayer("draft/config.json"); !ok && r.draft == "" {
+			return nil
+		}
+		if err := m.ReadConfigJSON("draft/config.json", &cfg); err != nil {
+			return err
+		}
 	}
 	if len(cfg.Architectures) != 1 || cfg.Architectures[0] != "DFlash2DraftModel" {
 		// Older NVFP4 packages bundle an MTP head. Their target works on its own.
 		if r.draft == "" {
 			return nil
 		}
-		return errors.New("expected an installed Inkling 2 Mini DFlash2 package")
+		return errors.New("expected an Inkling 2 Mini DFlash2 draft")
 	}
 	if cfg.Flash.Block != 8 || cfg.Flash.Mask != C.InkMask || !slices.Equal(cfg.Flash.Layers, []int{5, 23, 41, 48}) {
 		return errors.New("incompatible Inkling 2 Mini draft")
+	}
+	if raw {
+		return r.readShard(filepath.Join(r.draft, "model.safetensors"), "", "draft.")
 	}
 	return r.layers(m, "draft.")
 }
@@ -210,7 +225,7 @@ func (r *runner) safetensors(m *manifest.Manifest, dir string, shards []string) 
 		}
 	} else {
 		for _, path := range shards {
-			if err := r.shard(path, "model.llm."); err != nil {
+			if err := r.readShard(path, "model.llm.", ""); err != nil {
 				return err
 			}
 		}
@@ -361,7 +376,11 @@ func (r *runner) load(name string, context, slots int) error {
 	if eos := r.tok.EOSTokens(); len(eos) != 1 || eos[0] != C.InkEOS {
 		return errors.New("unexpected Inkling end token")
 	}
-	src := C.CString(header + layout + "\n" + blocks + "\n" + kernels + "\n" + dflash + "\n" + prefill)
+	var defines string
+	if gg != 0 {
+		defines = "#define INK_GGUF 1\n"
+	}
+	src := C.CString(defines + header + layout + "\n" + blocks + "\n" + kernels + "\n" + dflash + "\n" + prefill)
 	defer C.free(unsafe.Pointer(src))
 	if err := check(C.load(r.ptr, src, gg, C.int(context), C.int(slots))); err != nil {
 		return err
