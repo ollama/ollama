@@ -140,7 +140,6 @@ const (
 	notifyIconVersion4 = 4
 
 	mfString    = 0x0000
-	mfGrayed    = 0x0001
 	mfSeparator = 0x0800
 
 	tpmRightAlign  = 0x0008
