@@ -378,7 +378,22 @@ func (q *Qwen) configPath() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("could not determine config path")
 	}
-	return filepath.Join(home, ".qwen", "settings.json"), nil
+
+	dir := os.Getenv("QWEN_HOME")
+	switch {
+	case dir == "":
+		dir = filepath.Join(home, ".qwen")
+	case dir == "~":
+		dir = home
+	case strings.HasPrefix(dir, "~/"), strings.HasPrefix(dir, `~\`):
+		dir = filepath.Join(home, dir[2:])
+	}
+
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("could not determine config path: %w", err)
+	}
+	return filepath.Join(dir, "settings.json"), nil
 }
 
 func (q *Qwen) readConfig() (map[string]any, error) {
