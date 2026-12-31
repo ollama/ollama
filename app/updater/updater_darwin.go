@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ollama/ollama/app/internal/macupdate"
 	"golang.org/x/sys/unix"
@@ -135,27 +137,39 @@ func (u *Updater) installBundle(archive, installed string, interactive bool, ver
 	}
 	defer file.Close()
 
+	replace := func(candidate string) error {
+		if !interactive && !u.automaticUpdatesEnabled() {
+			return errAutomaticUpdatesDisabled
+		}
+		// A writable parent can allow a swap even when cleanup would fail.
+		if err := unix.Access(filepath.Join(installed, "Contents"), unix.W_OK); errors.Is(err, os.ErrPermission) {
+			return err
+		}
+		if !interactive && !u.beginStartupRestart() {
+			return errWindowOpened
+		}
+		err := macupdate.Swap(candidate, installed, original)
+		if err != nil && !interactive {
+			u.startup.Store(startupHidden)
+		}
+		return err
+	}
+	swap := func() error {
+		// The download was unpacked when it was checked. Unpack it again only
+		// if that copy is gone or changed, or is on another volume.
+		unpacked := filepath.Join(filepath.Dir(archive), macupdate.ArchiveRoot)
+		if _, err := os.Lstat(unpacked); err == nil && verify(unpacked) == nil {
+			if err := replace(unpacked); !errors.Is(err, unix.EXDEV) {
+				return err
+			}
+		}
+		return macupdate.WithPreparedBundle(file, installed, verify, replace)
+	}
 	if installed == SystemWidePath && original.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 		// Only the installer can preserve the owner of a managed copy.
 		err = os.ErrPermission
 	} else {
-		err = mapBundleError(macupdate.WithPreparedBundle(file, installed, verify, func(candidate string) error {
-			if !interactive && !u.automaticUpdatesEnabled() {
-				return errAutomaticUpdatesDisabled
-			}
-			// A writable parent can allow a swap even when cleanup would fail.
-			if err := unix.Access(filepath.Join(installed, "Contents"), unix.W_OK); errors.Is(err, os.ErrPermission) {
-				return err
-			}
-			if !interactive && !u.beginStartupRestart() {
-				return errWindowOpened
-			}
-			err := macupdate.Swap(candidate, installed, original)
-			if err != nil && !interactive {
-				u.startup.Store(startupHidden)
-			}
-			return err
-		}))
+		err = mapBundleError(swap())
 	}
 	if mayAuthorizeReplacement(installed, interactive, err) {
 		return requestAuthorizedInstall(file, original, submitUpdateHelper)
@@ -175,17 +189,25 @@ func mayAuthorizeReplacement(installed string, interactive bool, err error) bool
 	return interactive && installed == SystemWidePath && errors.Is(err, os.ErrPermission) && !errors.Is(err, errInvalidBundle)
 }
 
+// verifyDownload leaves the app unpacked next to its archive, so installing it
+// only takes a signature check and a swap.
 func (p paths) verifyDownload(ctx context.Context, bundle string) error {
-	dir, err := os.MkdirTemp("", "ollama_update_verify")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
+	dir := filepath.Dir(bundle)
 	if err := mapBundleError(macupdate.ExtractAndVerify(ctx, bundle, dir, macupdate.Verify)); err != nil {
 		return err
 	}
+	app := filepath.Join(dir, macupdate.ArchiveRoot)
 	if p.bundlePath != "" {
-		return mapBundleError(macupdate.CheckVersion(filepath.Join(dir, macupdate.ArchiveRoot), p.bundlePath))
+		if err := mapBundleError(macupdate.CheckVersion(app, p.bundlePath)); err != nil {
+			return err
+		}
+	}
+	// macOS scans an app the first time it runs. Do that now rather than
+	// while the person waits for Ollama to reopen.
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if err := exec.CommandContext(ctx, filepath.Join(app, "Contents", "MacOS", "Ollama"), "--version").Run(); err != nil {
+		slog.Debug("start unpacked update", "error", err)
 	}
 	return nil
 }

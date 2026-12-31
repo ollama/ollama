@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ollama/ollama/app/internal/macupdate"
 	"golang.org/x/sys/unix"
 )
 
@@ -36,7 +37,7 @@ func TestInstallBundle(t *testing.T) {
 	for _, test := range []string{
 		"success", "symlink", "newer installed", "same version", "corrupt archive",
 		"invalid signature", "failed exchange", "read-only contents", "protected parent",
-		"disabled during verification", "window during verification",
+		"disabled during verification", "window during verification", "unpacked", "unpacked copy changed",
 	} {
 		t.Run(test, func(t *testing.T) {
 			dir := t.TempDir()
@@ -97,9 +98,24 @@ func TestInstallBundle(t *testing.T) {
 				}
 				t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 			}
+			unpacked := filepath.Join(filepath.Dir(archive), "Ollama.app")
+			if strings.HasPrefix(test, "unpacked") {
+				if err := macupdate.ExtractAndVerify(t.Context(), archive, filepath.Dir(archive), func(string) error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test == "unpacked" {
+				// Installing must not need the archive's contents again.
+				if err := os.Truncate(archive, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
 			u := testUpdater(t)
 			verified := false
 			err := u.installBundle(archive, entry, false, func(candidate string) error {
+				if test == "unpacked copy changed" && candidate == unpacked {
+					return errors.New("signature rejected")
+				}
 				check(filepath.Join(installed, binary), "old")
 				check(filepath.Join(candidate, "Contents/Resources/link"), "new")
 				verified = true
@@ -129,7 +145,7 @@ func TestInstallBundle(t *testing.T) {
 				}
 				return nil
 			})
-			success := test == "success" || test == "symlink"
+			success := test == "success" || test == "symlink" || strings.HasPrefix(test, "unpacked")
 			if (err == nil) != success || verified != (test != "corrupt archive" && test != "protected parent") {
 				t.Fatalf("installBundle error = %v, verified = %v", err, verified)
 			}
@@ -316,10 +332,6 @@ func TestInstallCancelsDownload(t *testing.T) {
 func TestVerifyDownloadFailures(t *testing.T) {
 	u := testUpdater(t)
 	tmpDir := t.TempDir()
-	bundle := filepath.Join(u.stageDir, "foo", "ollama-darwin.zip")
-	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
-		t.Fatal("failed to create empty dirs")
-	}
 	tests := []struct {
 		n        string
 		in       []testPayload
@@ -380,7 +392,7 @@ func TestVerifyDownloadFailures(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.n, func(t *testing.T) {
-			_ = os.Remove(bundle)
+			bundle := filepath.Join(t.TempDir(), "ollama-darwin.zip")
 			if err := zipCreationHelper(bundle, tt.in); err != nil {
 				t.Fatal(err)
 			}
