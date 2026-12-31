@@ -508,6 +508,54 @@ test("a failed model switch returns the draft without sending it", async () => {
   assert.deepEqual(page.draftOf("b"), { text: "", files: [] });
 });
 
+test("a follow-up keeps the message being edited and its reply", () => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  const reply = { id: "reply", kind: "text", text: "Hi" };
+  const next = { id: "next", kind: "user", text: "One more thing" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  ollama.event({ type: "chat.block", id: "a", seq: 2, block: reply });
+  page.startEditing(first.id);
+  ollama.event({ type: "chat.block", id: "a", seq: 3, block: next });
+
+  assert.deepEqual(page.get().open.blocks, [first, reply, next]);
+  assert.equal(page.get().editing, first.id);
+  assert.equal(page.landed.has("a:next"), false);
+});
+
+test("an edited message stays in place until its replacement arrives", () => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  const revised = { id: "revised", kind: "user", text: "Hello again" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  page.startEditing(first.id);
+  ollama.event({ type: "chat.replaced", id: "a", seq: 2, blocks: [] });
+  assert.deepEqual(page.get().open.blocks, [first]);
+
+  // The edit can finish before the page gets the new block.
+  page.startEditing(null);
+  ollama.event({ type: "chat.block", id: "a", seq: 3, block: revised });
+  assert.deepEqual(page.get().open.blocks, [revised]);
+  assert.equal(page.landed.has("a:revised"), true);
+});
+
+test("retrying a later message leaves an earlier edit open", async (t) => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  const later = { id: "later", kind: "user", text: "One more thing" };
+  const retry = { ...later, id: "retry" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  ollama.event({ type: "chat.block", id: "a", seq: 2, block: later });
+  page.startEditing(first.id);
+  go["chat.edit"] = () => {
+    ollama.event({ type: "chat.replaced", id: "a", seq: 3, blocks: [first] });
+    ollama.event({ type: "chat.block", id: "a", seq: 4, block: retry });
+  };
+  t.after(() => delete go["chat.edit"]);
+
+  page.again(later.id);
+  await new Promise(setImmediate);
+  assert.deepEqual(page.get().open.blocks, [first, retry]);
+  assert.equal(page.get().editing, first.id);
+});
+
 test("an edit waits for a model named with /model to be found", async () => {
   go["app.state"] = () => ({ prefs: { model: "old:cloud" } });
   await page.refreshState();

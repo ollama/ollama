@@ -191,20 +191,15 @@ function apply(e: Event) {
       forget(e.id);
       if (state.open?.chat.id === e.id) newChat();
       return;
-    case "chat.block": {
-      // One that was changed takes its own place as it lands.
-      if (e.block.kind === "user" && state.editing) {
-        landed.add(`${e.id}:${e.block.id}`);
-      }
-      return edit(e.seq, e.id, (blocks) =>
-        upsert(
-          e.block.kind === "user"
-            ? blocks.filter((b) => b.id !== state.editing)
-            : blocks,
-          e.block,
-        ),
-      );
-    }
+    case "chat.block":
+      return edit(e.seq, e.id, (blocks) => {
+        const last = blocks.at(-1);
+        if (e.block.kind === "user" && last && replacing.delete(last)) {
+          landed.add(`${e.id}:${e.block.id}`);
+          return [...blocks.slice(0, -1), e.block];
+        }
+        return upsert(blocks, e.block);
+      });
     case "chat.text":
       return edit(e.seq, e.id, (blocks) =>
         blocks.map((b) =>
@@ -216,13 +211,16 @@ function apply(e: Event) {
         blocks.map((b) => (b.id === e.block ? { ...b, output: e.output } : b)),
       );
     case "chat.replaced":
-      // What's left of the chat is on screen already.
-      for (const b of e.blocks) landed.add(`${e.id}:${b.id}`);
-      // A message being changed stays until it's there anew, right after.
-      return edit(e.seq, e.id, (blocks) => [
-        ...e.blocks,
-        ...blocks.filter((b) => b.id === state.editing),
-      ]);
+      return edit(e.seq, e.id, (blocks) => {
+        // What's left of the chat is on screen already.
+        for (const b of e.blocks) landed.add(`${e.id}:${b.id}`);
+        // Go cuts the chat just before the message it replaces. Keep its
+        // editor in place until the new message arrives.
+        const held = blocks[e.blocks.length];
+        if (held?.id !== state.editing) return e.blocks;
+        replacing.add(held);
+        return [...e.blocks, held];
+      });
     case "chat.queued": {
       const open = state.open;
       if (!open || e.seq <= open.seq || open.chat.id !== e.id) return;
@@ -338,6 +336,10 @@ function changed(chat: Summary) {
 // landed are messages that were changed, by their chat and block: they're
 // already on screen, so they don't arrive again.
 export const landed = new Set<string>();
+
+// Only a message held across chat.replaced gives way to the next user
+// block. A follow-up can arrive while an edit is still unsent.
+const replacing = new WeakSet<Block>();
 
 // edit changes the blocks of the open chat.
 function edit(seq: number, id: string, f: (blocks: Block[]) => Block[]) {
@@ -886,7 +888,13 @@ export async function editMessage(
     const { model, effort } = (await forMessage(id)) ?? {};
     if (open.queued?.length) putBack(id, await call("chat.unqueue", { id }));
     await call("chat.edit", { id, block, text, model, effort });
-    if (state.open?.chat.id === id) set({ editing: null, reply: null });
+    // Retrying a later message leaves an earlier edit open.
+    if (state.open?.chat.id === id) {
+      set({
+        editing: state.editing === block ? null : state.editing,
+        reply: null,
+      });
+    }
     return true;
   } catch (err) {
     toast(err);
