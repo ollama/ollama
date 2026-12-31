@@ -114,9 +114,10 @@ OSStatus submitUpdateHelper(const char *socketPath) {
         // Check the installed bundle, including its nested helper, after the prompt.
         status = verifyExtractedBundle(SystemWidePath.fileSystemRepresentation);
         if (status == errSecSuccess) {
+            NSString *label = @"com.ollama.ollama.update";
             NSString *helper = [SystemWidePath stringByAppendingPathComponent:@"Contents/Helpers/OllamaUpdate"];
             NSDictionary *job = @{
-                @"Label": @"com.ollama.ollama.update",
+                @"Label": label,
                 @"ProgramArguments": @[helper, @(socketPath), @(getpid()).stringValue],
                 @"RunAtLoad": @YES,
                 @"LaunchOnlyOnce": @YES,
@@ -125,6 +126,12 @@ OSStatus submitUpdateHelper(const char *socketPath) {
             CFErrorRef error = NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            // LaunchOnlyOnce keeps the job registered in launchd until reboot.
+            // Remove any prior registration so repeat updates can submit again.
+            CFErrorRef removeErr = NULL;
+            if (!SMJobRemove(kSMDomainSystemLaunchd, (__bridge CFStringRef)label, auth, true, &removeErr) && removeErr) {
+                CFRelease(removeErr);
+            }
             if (!SMJobSubmit(kSMDomainSystemLaunchd, (__bridge CFDictionaryRef)job, auth, &error)) {
                 status = error ? (OSStatus)CFErrorGetCode(error) : errAuthorizationInternal;
                 if (error)

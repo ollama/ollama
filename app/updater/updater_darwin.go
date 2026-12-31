@@ -1,7 +1,7 @@
 package updater
 
 // #cgo CFLAGS: -x objective-c
-// #cgo LDFLAGS: -framework Webkit -framework Cocoa -framework LocalAuthentication -framework ServiceManagement
+// #cgo LDFLAGS: -framework Cocoa -framework Security -framework ServiceManagement
 // #include "updater_darwin.h"
 // typedef const char cchar_t;
 import "C"
@@ -547,13 +547,26 @@ func alreadyMoved() string {
 	return ""
 }
 
-func translocatedFrom(exe, bundle string, mount *unix.Statfs_t) bool {
+// TranslocatedSource returns the original bundle path when bundle is running
+// from a read-only macOS App Translocation nullfs mount.
+func TranslocatedSource(bundle string, mount *unix.Statfs_t) (string, bool) {
 	if mount.Flags&unix.MNT_RDONLY == 0 ||
-		unix.ByteSliceToString(mount.Fstypename[:]) != "nullfs" ||
-		unix.ByteSliceToString(mount.Mntfromname[:]) != bundle {
-		return false
+		unix.ByteSliceToString(mount.Fstypename[:]) != "nullfs" {
+		return "", false
 	}
 	root := unix.ByteSliceToString(mount.Mntonname[:])
-	return filepath.Base(filepath.Dir(root)) == "AppTranslocation" &&
-		exe == filepath.Join(root, "d", filepath.Base(bundle), "Contents", "MacOS", "Ollama")
+	source := unix.ByteSliceToString(mount.Mntfromname[:])
+	if filepath.Base(filepath.Dir(root)) != "AppTranslocation" ||
+		!filepath.IsAbs(source) ||
+		bundle != filepath.Join(root, "d", filepath.Base(source)) {
+		return "", false
+	}
+	return source, true
+}
+
+func translocatedFrom(exe, bundle string, mount *unix.Statfs_t) bool {
+	running := filepath.Dir(filepath.Dir(filepath.Dir(exe)))
+	source, ok := TranslocatedSource(running, mount)
+	return ok && source == bundle &&
+		exe == filepath.Join(running, "Contents", "MacOS", "Ollama")
 }

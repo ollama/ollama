@@ -178,6 +178,9 @@ func receiveUpdate(conn *net.UnixConn, installed string, verify func(string) err
 		return ErrUpdateObsolete
 	}
 
+	// Clean up any root-owned staging directory left by an interrupted privileged install.
+	cleanupBundleDirs(installed)
+
 	// Only change ownership of the verified copy inside the private staging
 	// directory. Leave the installed bundle untouched until the exchange.
 	return withPreparedBundle(archive, installed, verify, func(candidate string) error {

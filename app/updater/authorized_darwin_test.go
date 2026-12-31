@@ -104,6 +104,12 @@ func TestAuthorizedInstall(t *testing.T) {
 				if tc == "replaced during prompt" {
 					replace()
 				}
+				if tc == "success" {
+					// Simulate a leftover staging directory from an interrupted privileged install.
+					stale := filepath.Join(parent, bundleTempPrefix+"99")
+					check(os.MkdirAll(filepath.Join(stale, updateArchiveRoot, "Contents"), 0o700))
+					check(os.Chmod(stale, 0o700))
+				}
 				desktop, installer := updateSockets(t)
 				result := make(chan error, 1)
 				go func() {
