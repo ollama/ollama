@@ -400,6 +400,15 @@ func TestHistoryReadsBrowsing(t *testing.T) {
 	}
 }
 
+func TestMixedCitationLinks(t *testing.T) {
+	p := pages{Stack: []string{"search_results", "https://example.com/a", "https://example.com/b"}}
+	got := p.link("See 【1†L3】 and 【2†L4-L9】.")
+	want := "See [[1]](<https://example.com/a>) and [[2]](<https://example.com/b>)."
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 // TestHistoryNamesOldChats checks a chat that was kept without a name has the
 // same one in the list and once it's open: its first message.
 func TestHistoryNamesOldChats(t *testing.T) {
