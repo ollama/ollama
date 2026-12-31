@@ -229,6 +229,28 @@ func TestOllamaEditsOnlyChangeSuppliedSettings(t *testing.T) {
 	}
 }
 
+func TestSettingsNotifyAutoUpdateAfterSave(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	var changes []bool
+	s.Host.AutoUpdate = func(enabled bool) {
+		saved, err := s.Store.Settings()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.AutoUpdateEnabled != enabled {
+			t.Fatalf("notified %v before saving the preference", enabled)
+		}
+		changes = append(changes, enabled)
+	}
+	for _, enabled := range []bool{false, false, true} {
+		handle[Ollama](t, s, "ollama.set", map[string]any{"ollama": map[string]bool{"autoUpdate": enabled}})
+	}
+	if len(changes) != 2 || changes[0] || !changes[1] {
+		t.Fatalf("saved preferences = %v, want [false true]", changes)
+	}
+}
+
 func TestRetrySettingsAfterConfigReadFailure(t *testing.T) {
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()

@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -70,8 +69,7 @@ func installSymlink() {}
 
 // appCallbacks is what the tray asks of the app.
 type appCallbacks struct {
-	tray     atomic.Pointer[trayIcon] // set once the tray is up
-	shutdown func()
+	tray atomic.Pointer[trayIcon] // set once the tray is up
 }
 
 var app = &appCallbacks{}
@@ -87,9 +85,18 @@ func (app *appCallbacks) Quit() {
 	terminateUI()
 }
 
-// TODO - reconcile with above for consistency between mac/windows
 func quit() {
-	terminateUI()
+	app.Quit()
+}
+
+// Keep the tray responsive while the installer is verified. Only ask the UI
+// thread to quit once Setup has started.
+func prepareWindowsUpdate(prepare func() bool, requestQuit func()) {
+	go func() {
+		if prepare() {
+			requestQuit()
+		}
+	}()
 }
 
 func (app *appCallbacks) EndSession() {
@@ -98,26 +105,13 @@ func (app *appCallbacks) EndSession() {
 }
 
 func (app *appCallbacks) DoUpdate() {
-	// Replies under way are stopped and kept, before the server goes.
-	closeChats()
-
-	// Safeguard in case we have requests in flight that need to drain...
-	slog.Info("Waiting for server to shutdown")
-
-	app.shutdown()
-
-	if err := updater.DoUpgrade(true); err != nil { //nolint:staticcheck,nolintlint // DoUpgrade may always return non-nil on Windows
-		slog.Warn(fmt.Sprintf("upgrade attempt failed: %s", err))
-		// Everything's stopped by now, so Ollama starts again as it was.
-		exe, err := os.Executable()
-		if err == nil {
-			err = exec.Command(exe).Start()
+	prepareWindowsUpdate(func() bool {
+		if err := appUpdater.Install(); err != nil {
+			slog.Warn("update failed", "error", err)
+			return false
 		}
-		if err != nil {
-			slog.Error("failed to start Ollama again", "error", err)
-		}
-		os.Exit(1)
-	}
+		return true
+	}, app.Quit)
 }
 
 // HandleURLScheme opens an ollama:// URL another instance was given.
@@ -139,31 +133,12 @@ func UpdateAvailable(ver string) error {
 	return nil
 }
 
-func osRun(shutdown func(), startHidden bool, urlSchemeRequest string) {
-	app.shutdown = shutdown
+func osRun(startUpdates func(), startHidden bool, urlSchemeRequest string) {
 	tray, err := newTrayIcon(app)
 	if err != nil {
 		log.Fatalf("Failed to start: %s", err)
 	}
 	app.tray.Store(tray)
-
-	// Check for pending updates now that the tray is initialized.
-	// The platform-independent check in app.go fires before osRun,
-	// before the tray is up, so we must re-check here.
-	if updater.IsUpdatePending() {
-		slog.Debug("update pending on startup, showing tray notification")
-		UpdateAvailable("")
-	}
-
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-
-	// TODO - can this be generalized?
-	go func() {
-		<-signals
-		slog.Debug("shutting down due to signal")
-		app.Quit()
-	}()
 
 	// On windows, we run the final tasks in the main thread
 	// before starting the tray event loop.  These final tasks
@@ -184,8 +159,14 @@ func osRun(shutdown func(), startHidden bool, urlSchemeRequest string) {
 			}
 		}
 	}
-	runInitialWindowsUI(startHidden, urlSchemeRequest, startHiddenTasks, handleURLSchemeInCurrentInstance, openUI)
+	if !startHidden || urlSchemeRequest != "" {
+		appUpdater.NotifyPending(UpdateAvailable)
+	}
+	runInitialWindowsUI(startHidden, urlSchemeRequest, func() {
+		prepareWindowsUpdate(startHiddenTasks, app.Quit)
+	}, handleURLSchemeInCurrentInstance, openUI)
 
+	startUpdates()
 	tray.Run() // This will block the main thread
 }
 
@@ -270,9 +251,6 @@ func (link loginShortcut) SetEnabled(enabled bool) error {
 	return err
 }
 
-func LaunchNewApp() {
-}
-
 func openLicenses() error {
 	path, err := windows.UTF16PtrFromString(filepath.Join(appPath, "lib", "ollama", licensesFile))
 	if err != nil {
@@ -294,7 +272,7 @@ func revealCommand(path string, folder bool) *exec.Cmd {
 }
 
 func logStartup() {
-	slog.Info("starting Ollama", "app", appPath, "version", version.Version, "OS", updater.UserAgentOS)
+	slog.Info("starting Ollama", "app", appPath, "version", version.Version, "OS", updater.UserAgentOS())
 }
 
 func runInBackground() {
