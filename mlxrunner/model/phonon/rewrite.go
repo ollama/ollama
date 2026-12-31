@@ -394,6 +394,10 @@ func splitScale(amount string) (string, string, bool) {
 }
 
 func withScale(amount, scale string, symbol rune) (string, bool) {
+	// A comma before one or two digits is a decimal mark here: "€1,5 billion".
+	if i := strings.LastIndexByte(amount, ','); i > 0 && isASCIIDigit(rune(amount[i-1])) && len(amount)-i <= 3 && allDigits(amount[i+1:]) {
+		amount = amount[:i] + "." + amount[i+1:]
+	}
 	s, rest, ok := numberWords(amount)
 	if !ok || rest != "" {
 		return "", false
