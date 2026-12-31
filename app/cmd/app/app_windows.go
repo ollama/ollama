@@ -43,7 +43,7 @@ func init() {
 				}
 			}
 		}
-		if err := updater.RunHelper(os.Args[2], report); err != nil {
+		if err := updater.RunHelper(os.Args[2], showUpdateProgress, report); err != nil {
 			if interactive && errors.Is(err, updater.ErrRelaunchFailed) {
 				showUpdateError("Ollama couldn’t restart. Open Ollama again.")
 			}

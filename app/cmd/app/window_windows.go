@@ -237,14 +237,7 @@ func runUI() {
 
 	w.startWebView()
 
-	var m msg
-	for {
-		if r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0); int32(r) <= 0 {
-			return
-		}
-		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
-	}
+	runMessageLoop()
 }
 
 // The window.

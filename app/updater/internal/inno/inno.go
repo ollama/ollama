@@ -8,16 +8,21 @@ import (
 	"path/filepath"
 )
 
-func Command(installer, log string, interactive bool) *exec.Cmd {
+func Command(installer, log string, interactive, helperProgress bool) *exec.Cmd {
 	args := []string{
 		"/SP-", "/NOCANCEL", "/NORESTART", "/NORESTARTAPPLICATIONS",
 		"/LOG=" + filepath.Base(log),
 		"/OLLAMAUPDATE=1", // The updater owns relaunch, including on failure.
 	}
-	if interactive {
+	// Keep Setup's progress window as a fallback. Only login updates
+	// suppress prompts, even when the helper shows progress itself.
+	if interactive && !helperProgress {
 		args = append(args, "/SILENT")
 	} else {
-		args = append(args, "/VERYSILENT", "/SUPPRESSMSGBOXES")
+		args = append(args, "/VERYSILENT")
+	}
+	if !interactive {
+		args = append(args, "/SUPPRESSMSGBOXES")
 	}
 	cmd := exec.Command(installer, args...)
 	cmd.Dir = filepath.Dir(log)

@@ -41,8 +41,10 @@ var (
 )
 
 type installRequest struct {
-	interactive bool
-	reportError func(error)
+	interactive     bool
+	reportError     func(error)
+	closeProgress   func()
+	showingProgress bool
 }
 
 // installMutex holds a per-session named mutex for the duration of a Windows
@@ -226,10 +228,11 @@ func (u *Updater) upgradeLogFile() string {
 
 // RunHelper runs before normal desktop startup. The helper holds the stage
 // lock from selection through verification, installation and relaunch.
-// For manual updates, reportError surfaces post-handoff failures before the
-// desktop relaunches so the dialog is not buried and does not keep the helper
-// executable locked during a retry.
-func RunHelper(mode string, reportError func(error)) error {
+// For manual updates, showProgress returns a function to close the window
+// or nil to use Setup's progress window instead, and reportError surfaces
+// post-handoff failures before the desktop relaunches so the dialog is not
+// buried and does not keep update-helper.exe locked during a retry.
+func RunHelper(mode string, showProgress func() func(), reportError func(error)) error {
 	st := &store.Store{}
 	defer st.Close()
 	u := New(st)
@@ -251,11 +254,31 @@ func RunHelper(mode string, reportError func(error)) error {
 	}
 	defer log.Close()
 	slog.SetDefault(slog.New(slog.NewTextHandler(log, nil)))
-	if err := u.installPending(req); err != nil {
+	if err := u.installWithProgress(req, showProgress); err != nil {
 		slog.Error("update failed", "error", err)
 		return err
 	}
 	return nil
+}
+
+func (u *Updater) installWithProgress(req *installRequest, showProgress func() func()) error {
+	if req.interactive {
+		if closeWindow := showProgress(); closeWindow != nil {
+			var once sync.Once
+			req.showingProgress = true
+			req.closeProgress = func() {
+				once.Do(func() {
+					req.showingProgress = false
+					closeWindow()
+				})
+			}
+			defer func() {
+				req.closeProgress()
+				req.closeProgress = nil
+			}()
+		}
+	}
+	return u.installPending(req)
 }
 
 func (u *Updater) installPlatform(stage *stagedUpdate, req *installRequest) error {
@@ -273,7 +296,7 @@ func (u *Updater) installPlatform(stage *stagedUpdate, req *installRequest) erro
 	}
 	app := windows.UTF16ToString(buf[:size])
 
-	guard, exited, result := u.runInstaller(stage, req.interactive, parent)
+	guard, exited, result := u.runInstaller(stage, req, parent)
 	if guard != nil {
 		defer guard.Close()
 	}
@@ -287,7 +310,16 @@ func (u *Updater) installPlatform(stage *stagedUpdate, req *installRequest) erro
 		// Another installer owns relaunch.
 		return result
 	}
-	return u.finishInstall(stage, result, req.reportError, func() error {
+	var beforeRelaunch func(error)
+	if req.reportError != nil {
+		beforeRelaunch = func(err error) {
+			if req.closeProgress != nil {
+				req.closeProgress()
+			}
+			req.reportError(err)
+		}
+	}
+	return u.finishInstall(stage, result, beforeRelaunch, func() error {
 		// Fast startup avoids immediately retrying a failed update.
 		relaunch := exec.Command(app, "hidden", "--fast-startup")
 		relaunch.Dir = filepath.Dir(app)
@@ -411,7 +443,7 @@ func waitForRelaunchLoop(
 }
 
 // runInstaller reports whether the app was told to exit and needs recovery/relaunch.
-func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent windows.Handle) (*installMutex, bool, error) {
+func (u *Updater) runInstaller(stage *stagedUpdate, req *installRequest, parent windows.Handle) (*installMutex, bool, error) {
 	path, err := windows.UTF16PtrFromString(stage.path())
 	if err != nil {
 		return nil, false, err
@@ -431,10 +463,10 @@ func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent win
 	if err := inno.CheckRunning(); err != nil {
 		return nil, false, err
 	}
-	if !interactive && !u.automaticUpdatesEnabled() {
+	if !req.interactive && !u.automaticUpdatesEnabled() {
 		return nil, false, errAutomaticUpdatesDisabled
 	}
-	cmd := inno.Command(stage.path(), u.upgradeLogFile(), interactive)
+	cmd := inno.Command(stage.path(), u.upgradeLogFile(), req.interactive, req.showingProgress)
 	guard, err := acquireInstallMutex()
 	if err != nil {
 		return nil, false, err

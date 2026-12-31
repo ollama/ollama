@@ -165,6 +165,30 @@ Root: HKCU; Subkey: "Software\Classes\ollama\shell\open\command"; ValueType: str
 
 [Code]
 
+{ The desktop helper shows progress across verification, installation and restart.
+  Only post changes, so Setup never waits for the window to process a message. }
+var
+  ProgressWindow: HWND;
+  LastProgress: Integer;
+
+procedure InitializeWizard();
+begin
+  if ExpandConstant('{param:OLLAMAUPDATE|0}') = '1' then
+    ProgressWindow := FindWindowByClassName('OllamaUpdateProgress');
+end;
+
+procedure CurInstallProgressChanged(CurProgress, MaxProgress: Integer);
+var
+  Progress: Integer;
+begin
+  if (ProgressWindow = 0) or (MaxProgress <= 0) then exit;
+  Progress := MulDiv(CurProgress, 1000, MaxProgress);
+  if Progress > LastProgress then begin
+    LastProgress := Progress;
+    PostMessage(ProgressWindow, $8002, Progress, 0);
+  end;
+end;
+
 function ShouldLaunchApp(): Boolean;
 begin
   { Only the new updater waits for Setup and relaunches the app itself. }

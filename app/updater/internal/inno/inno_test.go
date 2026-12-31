@@ -12,15 +12,22 @@ import (
 )
 
 func TestCommand(t *testing.T) {
-	for _, interactive := range []bool{false, true} {
+	for _, tt := range []struct {
+		name                                       string
+		interactive, helperProgress, setupProgress bool
+	}{
+		{"login", false, false, false},
+		{"manual", true, true, false},
+		{"manual fallback", true, false, true},
+	} {
 		log := filepath.Join(t.TempDir(), "upgrade.log")
-		cmd := Command(filepath.Join(t.TempDir(), "OllamaSetup.exe"), log, interactive)
+		cmd := Command(filepath.Join(t.TempDir(), "OllamaSetup.exe"), log, tt.interactive, tt.helperProgress)
 		if cmd.Dir != filepath.Dir(log) || !slices.Contains(cmd.Args, "/LOG=upgrade.log") ||
 			!slices.Contains(cmd.Args, "/OLLAMAUPDATE=1") || !slices.Contains(cmd.Args, "/NORESTART") ||
-			slices.Contains(cmd.Args, "/SILENT") != interactive ||
-			slices.Contains(cmd.Args, "/VERYSILENT") == interactive ||
-			slices.Contains(cmd.Args, "/SUPPRESSMSGBOXES") == interactive {
-			t.Fatalf("interactive = %v: dir %s, args %v", interactive, cmd.Dir, cmd.Args)
+			slices.Contains(cmd.Args, "/SILENT") != tt.setupProgress ||
+			slices.Contains(cmd.Args, "/VERYSILENT") == tt.setupProgress ||
+			slices.Contains(cmd.Args, "/SUPPRESSMSGBOXES") == tt.interactive {
+			t.Fatalf("%s: dir %s, args %v", tt.name, cmd.Dir, cmd.Args)
 		}
 	}
 }
@@ -53,7 +60,7 @@ func TestRunWaitsForExit(t *testing.T) {
 			t.Fatalf("exit %d: %v", status, err)
 		}
 	}
-	cmd := Command(filepath.Join(t.TempDir(), "missing.exe"), filepath.Join(t.TempDir(), "upgrade.log"), false)
+	cmd := Command(filepath.Join(t.TempDir(), "missing.exe"), filepath.Join(t.TempDir(), "upgrade.log"), false, false)
 	if err := Run(cmd); err == nil || cmd.ProcessState != nil {
 		t.Fatalf("failed start: %v", err)
 	}

@@ -170,6 +170,17 @@ type msg struct {
 	lPrivate uint32
 }
 
+func runMessageLoop() {
+	var m msg
+	for {
+		if r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0); int32(r) <= 0 {
+			return
+		}
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+	}
+}
+
 type wndClassEx struct {
 	size       uint32
 	style      uint32
