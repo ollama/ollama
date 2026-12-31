@@ -142,6 +142,7 @@ const Piece = memo(function Piece({
           rehypeTextDirection,
           languages[at - 1],
           (language: Language) => (languages[at] = language),
+          live ? text : undefined,
         ],
       ]}
       components={components}

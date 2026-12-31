@@ -86,26 +86,19 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
       if (node.type === "math" && openMath) parent.children.pop();
       if (node.type === "listItem") {
         const first = node.children[0];
+        const label =
+          first?.type === "paragraph"
+            ? text.slice(first.position!.start.offset)
+            : "";
+        // A leading symbol alone can't place the first marker yet.
         if (
           !first ||
-          (first.type === "paragraph" &&
-            /^\[[ xX]\]\s*$/.test(text.slice(first.position!.start.offset)))
+          /^\[[ xX]\]\s*$/.test(label) ||
+          (index === 0 && /^[^\p{L}\p{N}\r\n]+$/u.test(label))
         )
           parent.children.pop();
       }
-      if (node.type === "paragraph") {
-        // A new paragraph's first digits may become an ordered list marker.
-        // Don't flash them as a separate paragraph before the "." or ")".
-        if (
-          parent.type === "root" &&
-          index &&
-          /^\d{1,9}$/.test(text.slice(node.position!.start.offset))
-        ) {
-          parent.children.pop();
-          return;
-        }
-        tidy(node.children, text);
-      }
+      if (node.type === "paragraph") tidy(node.children, text);
       if (
         (node.type === "heading" || node.type === "paragraph") &&
         !node.children.length
@@ -187,14 +180,14 @@ function syntax(
   // A pipe in a header can prevent GFM from recognizing the table at all.
   const table = /^[ \t>]*(?:\|[ \t]*:?-+|:?-+:?[ \t]*\|)/m.test(source);
   const dollar =
-    /(?<![\\$\w])\$(?![\s$)])((?:\\.|[^$\\\n])+?)(?<![\s(])\$(?![\w$])/dy;
+    /(?<![\\$\w])\$(?![\s$])((?:\\.|[^$\\\n])+?)(?<!\s)\$(?![\w$])/dy;
   const parens = /\\\(\s*(\S.*?)(?<!\s)\s*\\\)/dsy;
   const brackets = /\\\[\s*(\S.*?)(?<!\s)\s*\\\]/dsy;
   const dollars = [span(dollar)];
   const slashes = [span(parens), span(brackets)];
   if (live) {
     // Wait for unfinished math, except for prices and names like $PATH.
-    const pending = /(?<![\\$\w])\$(?![\s$)\d]|[A-Z]{2})[^$\n]{0,200}$/dy;
+    const pending = /(?<![\\$\w])\$(?![\s$\d]|[A-Z]{2})[^$\n]{0,200}$/dy;
     dollars.push(span(pending), span(/\$\$(?:(?!\$\$).)*$/dsy));
     slashes.push(span(/\\[[(].*$/dsy));
   }
@@ -226,6 +219,12 @@ function syntax(
         const match = pattern.exec(source);
         if (!match) return nok;
         const end = pattern.lastIndex;
+        // The dollar in "Price ($)" can neither open nor close a formula.
+        if (
+          source.startsWith("($)", match.index - 1) ||
+          source.startsWith("($)", end - 2)
+        )
+          return nok;
         const [from, to] = match.indices![1] ?? [-1, -1];
         // A delimiter has no visible content. A pending formula consists
         // entirely of a delimiter until its other end arrives.

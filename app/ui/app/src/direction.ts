@@ -1,4 +1,4 @@
-import type { Element, ElementContent, Root, RootContent } from "hast";
+import type { Element, ElementContent, Root } from "hast";
 import { visit } from "unist-util-visit";
 import { parseMarkup } from "./markup";
 
@@ -24,70 +24,50 @@ const BLOCK = /^(p|h\d|ul|ol|blockquote|table|pre)$/;
 const QUOTED =
   /"[^"\n]*"|(?<![\p{L}\d])"[^"\n]*$|“[^”\n]*”?|«[^»\n]*»?|(?<![\p{L}\d])'(?:[^'\n]|'(?=\p{L}))*(?:'|$)|‘(?:[^’\n]|’(?=\p{L}))*’?/gu;
 
-function countWords(text: string) {
-  // A command like "لخص" can be followed by several URLs.
-  text = text.replace(URLS, " ");
-  // Count quoted words only if there's nothing else.
-  const outside = text.replace(QUOTED, " ");
-  if (LETTER.test(outside)) text = outside;
-
-  let first: Direction | undefined;
-  let rtl = 0;
-  let total = 0;
-  let capitalized = false;
-  let sentence = false;
-  for (const word of text.split(/\s+/)) {
-    const letter = word.match(LETTER)?.[0];
-    if (!letter) continue;
-    const right = RTL_LETTER.test(letter);
-    // "The Arabic phrase" and "Open the Settings app" start like sentences.
-    // "Visual Studio Code" and "Apple macOS" can still introduce RTL prose.
-    if (!first) {
-      first = right ? "rtl" : "ltr";
-      capitalized = /^\p{Lu}\p{Ll}+$/u.test(word);
-    } else if (
-      capitalized &&
-      !rtl &&
-      !right &&
-      /^(?:\p{Ll}+|\p{L}+,)$/u.test(word)
-    ) {
-      sentence = true;
-    }
-    total++;
-    if (right) rtl++;
-  }
-  return { first, rtl, total, sentence };
-}
-
-// The browser's own dir="auto" only looks at the first letter, so it gets
-// sentences like "Ollama هو برنامج" wrong. Count the words instead. RTL text
-// often has Latin names in it, so a quarter of the words is enough where the
-// context is RTL, or without one, where the text starts in RTL.
+// Count words in mixed prose so "Ollama هو برنامج" can start with a Latin
+// name. Ignore links and quoted translations when there's other text.
 export function estimateDirection(
   text: string,
   context?: Direction,
-  emphasized = false,
+  live = false,
 ): Direction | undefined {
   if (!RTL_LETTER.test(text)) return LETTER.test(text) ? "ltr" : undefined;
-  const { first, rtl, total, sentence } = countWords(text);
-  if (!total) return;
-  // An English article followed by a lowercase word introduces prose even
-  // without markup. A name like "The Beatles" can still start RTL text.
-  if (/^\s*(?:[Tt]he|[Aa]n?)\s+\p{Ll}+\s/u.test(text)) return "ltr";
-  // A phrase being explained can be longer than the explanation. Two
-  // unmarked words alone could also be a command like "Ollama run".
-  if (sentence && (total - rtl > 2 || emphasized || /\*\*|__/.test(text)))
+  text = text.replace(URLS, " ");
+  const outside = text.replace(QUOTED, " ");
+  if (LETTER.test(outside)) text = outside;
+
+  const opening = text.split(RTL_LETTER, 1)[0].trim();
+  const first = LETTER.test(opening) ? "ltr" : "rtl";
+  // A label like "Translate:" introduces the text that follows.
+  if (first === "ltr" && /[:–—](?:\s|$)|,\P{L}*$/u.test(opening)) return first;
+
+  let ltr = 0;
+  let rtl = 0;
+  for (const word of text.split(/\s+/)) {
+    const letter = word.match(LETTER)?.[0];
+    if (!letter) continue;
+    if (RTL_LETTER.test(letter)) rtl++;
+    else ltr++;
+  }
+  if (!rtl) return ltr ? "ltr" : undefined;
+  // A phrase like "What does … mean?" can start with just two words
+  // while streaming. A title like "Visual Studio Code" needn't be prose.
+  if (
+    (live || ltr > 2 || /^(?:the|an?)\s/i.test(opening)) &&
+    /\p{L}\s+\p{Ll}+(?:\s|$)/u.test(opening)
+  )
     return "ltr";
-  if ((context ?? first) === "rtl") return rtl * 4 >= total ? "rtl" : "ltr";
-  if (rtl * 2 === total) return first;
-  return rtl * 2 > total ? "rtl" : "ltr";
+
+  // In RTL prose, one word in four suffices to allow for embedded names.
+  if ((context ?? first) === "rtl") return rtl * 3 >= ltr ? "rtl" : "ltr";
+  if (rtl === ltr) return first;
+  return rtl > ltr ? "rtl" : "ltr";
 }
 
-// Use the reply parser to leave out code and formulas, which say nothing about
-// the language of the text around them. Text made to break the parser, which
-// has no Guard here, is left as it is.
-function withoutCode(text: string) {
-  if (!/[`$]|~~~|\\[[(]/.test(text)) return text;
+// Ignore inline code and math. Keep pasted blocks so each line of code
+// can choose its own direction in the text box.
+function withoutInlineCode(text: string) {
+  if (!/[`$]|\\[[(]/.test(text)) return text;
   let tree;
   try {
     tree = parseMarkup(text, false);
@@ -96,8 +76,9 @@ function withoutCode(text: string) {
   }
   let prose = "";
   let from = 0;
-  visit(tree, ["code", "inlineCode", "math", "inlineMath"], (node) => {
+  visit(tree, ["inlineCode", "inlineMath"], (node) => {
     const { start, end } = node.position!;
+    if (start.line !== end.line) return;
     prose += text.slice(from, start.offset) + " ";
     from = end.offset!;
   });
@@ -110,7 +91,7 @@ function withoutCode(text: string) {
 export function messageDirection(text: string): Direction | "auto" {
   if (!RTL_LETTER.test(text)) return LETTER.test(text) ? "ltr" : "auto";
   let direction: Direction | undefined;
-  const prose = withoutCode(text).replace(URLS, " ");
+  const prose = withoutInlineCode(text).replace(URLS, " ");
   for (const line of prose.split("\n")) {
     const own = estimateDirection(line);
     if (own && direction && own !== direction) return "auto";
@@ -119,7 +100,9 @@ export function messageDirection(text: string): Direction | "auto" {
   return direction ?? "auto";
 }
 
-function isMath(node: Element): boolean {
+// Code and math are left-to-right and don't contribute words to prose.
+function isAlwaysLtr(node: Element): boolean {
+  if (node.tagName === "code" || node.tagName === "pre") return true;
   const classes = node.properties.className;
   return (
     Array.isArray(classes) &&
@@ -127,13 +110,7 @@ function isMath(node: Element): boolean {
   );
 }
 
-// Code and math are always left-to-right and say nothing about the language
-// of the text around them.
-function isAlwaysLtr(node: Element): boolean {
-  return node.tagName === "code" || node.tagName === "pre" || isMath(node);
-}
-
-function proseText(node: RootContent | ElementContent): string {
+function proseText(node: ElementContent): string {
   if (node.type === "text") return node.value;
   if (node.type !== "element" || isAlwaysLtr(node)) return " ";
   // Markdown displays the description in place of the image.
@@ -162,17 +139,15 @@ function labelBlock(item: Element) {
   if (first?.type === "element" && TEXT_BLOCKS.has(first.tagName)) return first;
 }
 
-// The first letter in a list label sets the side of the markers. Later
-// words, translations and new items can't move them while the list streams.
+// The first letter or command in a label sets the side of all the markers.
 function listDirection(list: Element): Direction | undefined {
   for (const item of list.children) {
     if (item.type !== "element" || item.tagName !== "li") continue;
-    const block = labelBlock(item);
-    const text = block
-      ? proseText(block)
-      : inline(item).map(proseText).join("");
-    const letter = text.match(LETTER)?.[0];
-    if (letter) return RTL_LETTER.test(letter) ? "rtl" : "ltr";
+    for (const child of labelBlock(item)?.children ?? inline(item)) {
+      if (child.type === "element" && isAlwaysLtr(child)) return "ltr";
+      const letter = proseText(child).match(LETTER)?.[0];
+      if (letter) return RTL_LETTER.test(letter) ? "rtl" : "ltr";
+    }
   }
 }
 
@@ -195,19 +170,19 @@ const NUMBER =
 // A number after RTL text keeps its sign in front, but not the punctuation
 // before it: the colon of "**السعر**: 500" belongs next to the label. One after
 // a Latin name, as in "**Python** 3.12", already goes with the name.
-function isolateNumbers(
-  child: ElementContent,
-  at: number,
-  all: ElementContent[],
-): ElementContent[] {
-  if (child.type !== "text" || !isNumeric(child.value)) return [child];
-  const before = all.slice(0, at).map(proseText).join("").match(/\p{L}/gu);
-  if (before && !RTL_LETTER.test(before.at(-1)!)) return [child];
-  return child.value
-    .split(NUMBER)
-    .map((value, i) =>
-      i % 2 ? ltr([{ type: "text", value }]) : { type: "text", value },
-    );
+function isolateNumbers(children: ElementContent[]): ElementContent[] {
+  let afterLtr = false;
+  return children.flatMap((child) => {
+    const last = proseText(child).match(/(\p{L})\P{L}*$/u)?.[1];
+    if (last) afterLtr = !RTL_LETTER.test(last);
+    if (afterLtr || child.type !== "text" || !isNumeric(child.value))
+      return [child];
+    return child.value
+      .split(NUMBER)
+      .map((value, i) =>
+        i % 2 ? ltr([{ type: "text", value }]) : { type: "text", value },
+      );
+  });
 }
 
 // Text without RTL letters, such as "C++" or "12 × 5 = 60", keeps its own order
@@ -216,7 +191,7 @@ function keepOrder(node: Element) {
   const label = inline(node);
   const text = label.map(proseText).join("");
   if (RTL_LETTER.test(text)) {
-    node.children = node.children.flatMap(isolateNumbers);
+    node.children = isolateNumbers(node.children);
   } else if (/[\p{L}\p{N}]/u.test(text)) {
     // A checkbox stays next to the edge.
     const box = label[0].type === "element" && label[0].tagName === "input";
@@ -226,10 +201,10 @@ function keepOrder(node: Element) {
 }
 
 function setDirection(
-  node: RootContent | ElementContent,
-  outerList?: Direction,
+  node: ElementContent,
   inherited?: Direction,
-  isLabel = false,
+  outerList?: Direction,
+  direction?: Direction,
 ) {
   if (node.type !== "element") return;
 
@@ -239,11 +214,8 @@ function setDirection(
   }
 
   const { tagName } = node;
-  let direction: Direction | undefined;
-  if (isLabel) {
-    direction = outerList;
-  } else if (tagName === "ul" || tagName === "ol") {
-    // Nested lists share the outer markers. Only look at the full contents
+  if (tagName === "ul" || tagName === "ol") {
+    // Nested lists share the outer markers. Use the full contents only
     // when the labels themselves have no words.
     outerList ??=
       listDirection(node) ?? estimateDirection(proseText(node)) ?? inherited;
@@ -265,13 +237,7 @@ function setDirection(
     // :--- is the start of a column, which is on the right in an RTL table.
     if (node.properties.align === "left") delete node.properties.align;
   } else if (TEXT_BLOCKS.has(tagName) || tagName === "blockquote") {
-    const text = proseText(node);
-    const emphasized = node.children.some(
-      (child) =>
-        child.type === "element" &&
-        (child.tagName === "strong" || child.tagName === "em"),
-    );
-    direction = estimateDirection(text, inherited, emphasized) ?? inherited;
+    direction ??= estimateDirection(proseText(node), inherited) ?? inherited;
   }
   if (direction) node.properties.dir = direction;
 
@@ -279,8 +245,10 @@ function setDirection(
   if (inherited === "rtl" && (tagName === "li" || TEXT_BLOCKS.has(tagName)))
     keepOrder(node);
   const label = tagName === "li" ? labelBlock(node) : undefined;
-  for (const child of node.children)
-    setDirection(child, outerList, inherited, child === label);
+  for (const child of node.children) {
+    const fixed = child === label ? outerList : undefined;
+    setDirection(child, inherited, outerList, fixed);
+  }
   return direction;
 }
 
@@ -296,6 +264,7 @@ export type Language = { reply?: Direction; last?: Direction };
 export default function rehypeTextDirection(
   { reply, last }: Language = {},
   ended?: (language: Language) => void,
+  live?: string,
 ) {
   return (tree: Root) => {
     for (const block of tree.children) {
@@ -303,8 +272,22 @@ export default function rehypeTextDirection(
       const prose = TEXT_BLOCKS.has(block.tagName);
       // Use the reply's language for mixed prose. Numbers follow the last
       // paragraph, and a new heading or paragraph can stand on its own.
-      const context = LETTER.test(proseText(block)) ? reply : last;
-      const direction = setDirection(block, undefined, context);
+      const text = proseText(block);
+      const context = LETTER.test(text) ? reply : last;
+      const pending = !!live && block === tree.children.at(-1);
+      // A number may introduce an English heading, list or paragraph.
+      // Wait only on the first line, never hide an earlier list item.
+      if (
+        pending &&
+        last === "rtl" &&
+        /^\d{1,9}[.)]?$/.test(text.trim()) &&
+        !/[\p{L}\r\n]/u.test(live.slice(block.position?.start.offset))
+      ) {
+        tree.children.pop();
+        break;
+      }
+      const own = prose ? estimateDirection(text, context, pending) : undefined;
+      const direction = setDirection(block, context, undefined, own);
       reply ??= direction;
       // A list or a quotation can be in another language than the text.
       if (prose || !last) last = direction ?? last;

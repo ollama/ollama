@@ -18,6 +18,8 @@ test("the composer and the sent message read in the same direction", async (t) =
     ["Ollama هو برنامج", "rtl"],
     ["لخص https://example.org https://example.com", "rtl"],
     ["Translate مرحبا", "ltr"],
+    ["Translate: السلام عليكم", "ltr"],
+    ["اشرح هذا الكود:\n```js\nconst value = read();\n```", "auto"],
   ]) {
     draft("", { text, files: [] });
     const form = renderToStaticMarkup(

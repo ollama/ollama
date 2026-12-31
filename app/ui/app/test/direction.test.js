@@ -46,6 +46,9 @@ test("sent messages use the same direction as replies", () => {
 test("translation prompts follow the surrounding language", () => {
   for (const [text, direction] of [
     ["Translate مرحبا", "ltr"],
+    ["Translate: السلام عليكم ورحمة الله", "ltr"],
+    ["translate to english: مرحبا بكم في المكتبة", "ltr"],
+    ["What does السلام عليكم ورحمة الله وبركاته mean?", "ltr"],
     ["Translate to English: مرحبا بكم في المكتبة", "ltr"],
     [
       "In Arabic, **السلام عليكم ورحمة الله وبركاته** means “Peace be upon you.”",
@@ -67,6 +70,7 @@ test("translation prompts follow the surrounding language", () => {
 test("Latin names and commands can still introduce an Arabic sentence", () => {
   for (const text of [
     "Apple macOS هو نظام تشغيل",
+    "Visual Studio Code هو محرر نصوص مجاني مفتوح المصدر.",
     "GPT-4o mini هو نموذج صغير",
     "Ollama run هو أمر يستخدم لتشغيل النماذج.",
     "The Beatles فرقة موسيقية بريطانية",
@@ -241,11 +245,11 @@ test("translation rows don't reverse the column order as a table grows", () => {
   assert.match(rtl, /<div class="table-wrap" dir="rtl"><table dir="rtl">/);
 });
 
-test("commands in sent messages are shown but don't determine direction", () => {
+test("inline commands follow the prose and fenced code gets its own lines", () => {
   for (const [text, direction] of [
     ["شغّل `ollama run gemma3 --verbose`", "rtl"],
-    ["شغّل\n\n```sh\nollama run gemma3 --verbose\n```", "rtl"],
-    ["~~~sh\nollama run gemma3 --verbose\n~~~\nشغّل", "rtl"],
+    ["شغّل\n\n```sh\nollama run gemma3 --verbose\n```", "auto"],
+    ["~~~sh\nollama run gemma3 --verbose\n~~~\nشغّل", "auto"],
     ["Run `echo مرحبا بالعالم`", "ltr"],
   ]) {
     const html = renderToStaticMarkup(createElement(Sent, { text }));
@@ -274,7 +278,7 @@ test("formulas in sent messages stay visible without setting the direction", () 
     ["اشرح $$x + y = z$$", "rtl"],
     ["اشرح \\(x + y = z\\)", "rtl"],
     ["اشرح \\[x + y = z\\]", "rtl"],
-    ["اشرح\n\n$$\nx + y = z\n$$", "rtl"],
+    ["اشرح\n\n$$\nx + y = z\n$$", "auto"],
     ["Explain $\\text{أهلا بكم في الدرس}$", "ltr"],
   ]) {
     const sent = renderToStaticMarkup(createElement(Sent, { text }));
@@ -380,6 +384,11 @@ test("signed numbers read left-to-right inside right-aligned Arabic columns", ()
 });
 
 test("numeric paragraphs and lists follow the preceding text", () => {
+  assert.match(render("Answer\n\n42", true), /<p dir="ltr">42<\/p>/);
+  const answer = "النتيجة\n\n42";
+  assert.doesNotMatch(render(answer, true), /42/);
+  for (const html of [render(answer + "\n", true), render(answer)])
+    assert.match(html, /<p dir="rtl"><bdi dir="ltr">42<\/bdi><\/p>/);
   for (const intro of ["هذه هي النتائج", "النتائج ".repeat(150)]) {
     const html = render(
       intro +
@@ -453,6 +462,20 @@ test("the title of a text in English goes with the text", () => {
   assert.match(html, /<h1 dir="ltr">Healthy Habits/);
 });
 
+test("an unquoted translation doesn't move its English introduction", () => {
+  for (const text of [
+    "What does كيف حالك اليوم mean?",
+    "Translate: السلام عليكم ورحمة الله",
+    "Good morning — صباح الخير يا صديقي",
+    "In Arabic, السلام عليكم ورحمة الله وبركاته means “Peace be upon you.”",
+    "Que signifie السلام عليكم ورحمة الله en français ?",
+  ]) {
+    for (let end = 1; end <= text.length; end++)
+      assert.match(render(text.slice(0, end), true), /<p dir="ltr">/, text);
+    assert.match(render(text), /<p dir="ltr">/, text);
+  }
+});
+
 test("English steps after Arabic prose stay on the left from the first character", () => {
   const intro = "إليك قائمة بالخطوات:\n\n";
   const steps =
@@ -469,6 +492,41 @@ test("English steps after Arabic prose stay on the left from the first character
   }
   assert.match(render(intro + steps), /<ol dir="ltr">/);
   assert.match(render(intro + "Open the Settings app."), /<p dir="ltr">Open/);
+  for (const label of [
+    "`npm install` installs dependencies.",
+    "✅ Open Settings.",
+  ]) {
+    for (let end = 1; end <= label.length; end++) {
+      const html = render(intro + "1. " + label.slice(0, end), true);
+      assert.doesNotMatch(html, /<ol dir="rtl">\s*<li>/, label.slice(0, end));
+    }
+    assert.match(render(intro + "1. " + label), /<ol dir="ltr">/);
+  }
+});
+
+test("a leading check mark waits for the first word of a list", () => {
+  const start = "إليك الخطوات:\n\n1. ✅";
+  assert.doesNotMatch(render(start, true), /<li>/);
+  assert.match(render(start + " ا", true), /<ol dir="rtl">\s*<li>✅ ا/);
+  assert.match(render(start + " O", true), /<ol dir="ltr">\s*<li>✅ O/);
+  assert.match(render(start + "\n", true), /<li>✅/);
+  assert.match(render(start), /<li>✅/);
+});
+
+test("a numeric prefix after Arabic waits for the first letter or a newline", () => {
+  for (const [prefix, start] of [
+    ["2026 ", /<p dir="ltr">2026 R/],
+    ["### 1. ", /<h3 dir="ltr">1\. R/],
+    ["1. 2 ", /<ol dir="ltr">\s*<li>2 R/],
+  ]) {
+    const text = "النتائج\n\n" + prefix;
+    assert.doesNotMatch(render(text, true), /[12]/);
+    assert.match(render(text + "R", true), start);
+    assert.match(render(text + "\n", true), /[12]/);
+  }
+  const items = "النتائج\n\n1. 123\n2. ";
+  assert.match(render(items, true), /123/);
+  assert.match(render(items + "`npm`", true), /123[\s\S]*npm/);
 });
 
 test("a Latin bullet starts on the left whether it becomes a name or a sentence", () => {

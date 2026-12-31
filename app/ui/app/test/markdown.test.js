@@ -220,6 +220,12 @@ test("a dollar sign in parentheses isn't part of a formula", () => {
   }
   assert.equal(render("The price ($) is", true), "<p>The price ($) is</p>");
   assert.deepEqual(formulas(render("so ($x$) and ($f(x)$)")), ["x", "f(x)"]);
+  for (const live of [true, false]) {
+    assert.deepEqual(formulas(render("Use $($ and $)$ as delimiters.", live)), [
+      "(",
+      ")",
+    ]);
+  }
 });
 
 test("a bar in a formula never adds a column to a table header or row", () => {
@@ -302,9 +308,9 @@ test("an operator at the start of a line can continue a formula", () => {
   }
 });
 
-test("a possible list marker waits for its delimiter without dropping numbers", () => {
+test("a new paragraph can start with a number while streaming", () => {
   assert.equal(render("Steps\n\n12) Go", true), render("Steps\n\n12) Go"));
-  assert.equal(render("Answer\n\n12", true), "<p>Answer</p>");
+  assert.equal(render("Answer\n\n12", true), render("Answer\n\n12"));
   assert.equal(render("Answer\n\n12\n", true), render("Answer\n\n12"));
   assert.equal(render("Answer\n\n12"), "<p>Answer</p>\n<p>12</p>");
   assert.equal(render("12", true), "<p>12</p>");
