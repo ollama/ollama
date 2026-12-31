@@ -133,13 +133,13 @@ func (r *runner) layers(m *manifest.Manifest, prefix string) error {
 		if err != nil {
 			return err
 		}
-		hasDraft = hasDraft || l.Name == "draft.fc.weight"
+		hasDraft = hasDraft || l.Name == "draft.fc.weight" || l.Name == "draft.fuse_weight"
 		if err := r.readShard(path, prefix, ""); err != nil {
 			return err
 		}
 	}
 	if prefix == "draft." && !hasDraft {
-		return errors.New("missing draft.fc.weight")
+		return errors.New("missing draft weights")
 	}
 	return nil
 }
@@ -150,13 +150,20 @@ func (r *runner) loadDraft(m *manifest.Manifest) error {
 	if r.draft == "none" || (m == nil && r.draft == "") {
 		return nil
 	}
+	type block struct {
+		Block  int   `json:"block_size"`
+		Mask   int   `json:"mask_token_id"`
+		Layers []int `json:"target_layer_ids"`
+	}
 	var cfg struct {
 		Architectures []string
-		Flash         struct {
-			Block  int   `json:"block_size"`
-			Mask   int   `json:"mask_token_id"`
-			Layers []int `json:"target_layer_ids"`
-		} `json:"dflash_config"`
+		Flash         block `json:"dflash_config"`
+		block
+		Local  []int   `json:"local_layer_ids"`
+		Window int     `json:"sliding_window_size"`
+		Rank   int     `json:"markov_rank"`
+		Head   string  `json:"markov_head_type"`
+		Theta  float64 `json:"rope_theta"`
 	}
 	dir, err := os.Stat(r.draft)
 	raw := err == nil && dir.IsDir()
@@ -183,18 +190,34 @@ func (r *runner) loadDraft(m *manifest.Manifest) error {
 			return err
 		}
 	}
-	if len(cfg.Architectures) != 1 || cfg.Architectures[0] != "DFlash2DraftModel" {
-		// Older NVFP4 packages bundle an MTP head. Their target works on its own.
+	file := "model.safetensors"
+	switch {
+	case slices.Equal(cfg.Architectures, []string{"DFlash2DraftModel"}):
+		if cfg.Flash.Mask != C.InkMask {
+			return errors.New("incompatible Inkling 2 Mini mask token")
+		}
+		cfg.block = cfg.Flash
+	case slices.Equal(cfg.Architectures, []string{"Inkling2ForConditionalGenerationMTP"}):
+		if cfg.Rank != 256 || cfg.Head != "rnn_hidden" || cfg.Window != 1024 ||
+			cfg.Theta != 1e6 || !slices.Equal(cfg.Local, []int{0, 2}) {
+			return errors.New("incompatible Inkling 2 Mini DSpark draft")
+		}
+		if raw {
+			if _, err := os.Stat(filepath.Join(r.draft, "mtp.safetensors")); err == nil {
+				file = "mtp.safetensors"
+			}
+		}
+	default:
 		if r.draft == "" {
 			return nil
 		}
-		return errors.New("expected an Inkling 2 Mini DFlash2 draft")
+		return errors.New("expected an Inkling 2 Mini DFlash2 or DSpark draft")
 	}
-	if cfg.Flash.Block != 8 || cfg.Flash.Mask != C.InkMask || !slices.Equal(cfg.Flash.Layers, []int{5, 23, 41, 48}) {
+	if cfg.Block != 8 || !slices.Equal(cfg.Layers, []int{5, 23, 41, 48}) {
 		return errors.New("incompatible Inkling 2 Mini draft")
 	}
 	if raw {
-		return r.readShard(filepath.Join(r.draft, "model.safetensors"), "", "draft.")
+		return r.readShard(filepath.Join(r.draft, file), "", "draft.")
 	}
 	return r.layers(m, "draft.")
 }

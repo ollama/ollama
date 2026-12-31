@@ -53,12 +53,19 @@ Q5_0 tensors, and Unsloth UD-Q4_K_M. The latter mixes NVFP4, Q5_K and
 Q8_0 experts. The loader
 reorders NVFP4 once and keeps the expert weights packed.
 
-By default, the runner uses a bundled DFlash2 draft when present. A separate
-publisher draft directory needs `config.json` and `model.safetensors`. Pass
-`-draft inkling-2-mini:26b-a5b-dflash2-nvfp4` to use that installed draft
-with any target above. Use `-draft none` to disable DFlash2. The older MTP
-head is ignored. With no model argument the runner tries the local DFlash2
-tag, then the NVFP4 tag, then `inkling-2-mini`.
+The runner uses the DFlash2 or DSpark draft bundled with an installed
+model. With no model argument it tries the DFlash2 tag first, then the
+NVFP4 tag with DSpark, then `inkling-2-mini`. Use `-draft none` to disable
+the neural draft. A separate draft directory needs the draft's own
+`config.json` and `model.safetensors` (or `mtp.safetensors` for DSpark).
+
+To compare both drafts on the same target, pass an installed draft by name.
+This works with GGUF targets too.
+
+```sh
+build/inkling -model ./Inkling-2-Mini -draft inkling-2-mini:26b-a5b-dflash2-nvfp4 "What is 17 times 23?"
+build/inkling -model ./Inkling-2-Mini -draft inkling-2-mini:26b-a5b-nvfp4 "What is 17 times 23?"
+```
 
 ## Create and run by name
 
@@ -105,7 +112,11 @@ Each slot has its own context. Use `-ctx 0` to fit all slots after loading
 weights. The runner reduces the prompt batch from up to 8,192 tokens on
 CUDA or 4,096 on Metal to as few as 128 to fit the requested context.
 A smaller request-level `num_ctx` applies to that request alone.
-Slots can rewind up to 256 tokens. Earlier edits trigger a fresh prefill.
+Each slot reserves GPU memory for the full attention layers and uses
+ring buffers for the sliding windows and convolutions. Slots can rewind
+up to 256 tokens. Earlier edits trigger a fresh prefill. The cache lives
+only for the lifetime of the process. There is no disk cache, paged KV
+allocator or sharing of physical KV pages between slots.
 With `-parallel` above one, an idle runner allows 500 microseconds for more
 requests to join the first batch. When at least 1,024 uncached prompt
 tokens remain, the window grows to 4 ms so other requests for the same
@@ -125,10 +136,18 @@ timings. Prompt timing starts at native admission and ends at the first token.
 
 Start with [Scheduler::advance](schedule.h) for batching, cache reuse and
 speculative verification. For edits, it can propose a continuation from the
-same request. With DFlash2, the five-layer draft can propose seven tokens from
-one anchor. Low-confidence proposals skip expert computation. The target
-verifies the remaining proposals and supplies every emitted token. The next
-step overwrites rejected positions in the cache.
+same request. Both drafts propose up to seven tokens from one anchor.
+DFlash2 uses five sliding windows and rescores 16 candidates. DSpark uses
+two sliding windows and a full-context layer whose KV history grows with
+the prompt. Its recurrent head corrects the entire vocabulary before each
+pick. Low-confidence proposals skip expert computation. The target
+verifies the remaining proposals and supplies every emitted token. The
+next step overwrites rejected positions in the cache.
+
+A single verification block can reuse the prompt attention kernel. Each
+workgroup handles part of the history for all eight queries. The GPU
+combines the partial results before the output projection. This uses
+the space reserved for logits until the final layer needs it.
 
 [Runner::step](engine.h) executes a fixed sequence of local kernels. See
 [weights.h](weights.h) for tensor bindings, [model.h](model.h) for the GPU

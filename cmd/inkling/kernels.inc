@@ -55,6 +55,8 @@ FN uint simd_min(uint x) { return __reduce_min_sync(0xffffffff,x); }
 // Contiguous keys and values per KV head, each with its own ring.
 #define KEY(slotID,head,position) ((GPU bf *)(s.cache+(slotID)*s.stride)+((head)*2*s.stride+(position)%s.stride)*128)
 #define VALUE(k) ((k)+s.stride*128)
+#define DK(slot,layer,pos) s.draftCache[layer][(slot)*s.draftStride[layer]+(pos)%s.draftStride[layer]]
+#define FEATURE(slot,pos) (s.feature+((slot)*s.tail+(pos)%s.tail)*D)
 #define PART(j) L.input[s.mlp ? 3 : (j)]
 
 FN float rms(GPU const bf *x, uint lane, LOCAL float *partial) {
@@ -571,12 +573,15 @@ KERNEL(prologue) {
 // partition includes the learned sink in its denominator.
 KERNEL(attend) {
     bool draft = s.op == QKV;
-    uint h = draft ? groupX : groupX%24, chunk = draft ? 0 : groupX/24;
-    uint part = t/32, d = LANE*4, offset = (draft ? h/4 : 0)*128+d;
-    uint splits = draft || groupCount == 24 || TOK.pos < SplitAt ? 1 : Splits;
+    bool spark = draft && s.feature;
+    uint heads = draft && !spark ? 32 : 24;
+    uint h = groupX%heads, chunk = groupX/heads;
+    uint part = t/32, d = LANE*4, offset = (draft ? h/(spark ? 3 : 4) : 0)*128+d;
+    uint splits = groupCount==heads || TOK.pos<SplitAt ? 1 : Splits;
     if (chunk >= splits) return;
     uint anchor = TOK.pos-rowID%8;
-    uint n = draft ? 8+min(anchor,2048u) : L.globalAttn ? TOK.pos+1 : min(TOK.pos+1,1024u);
+    uint window = spark ? (s.di==1 ? anchor : 1024u) : 2048u;
+    uint n = draft ? 8+min(anchor,window) : L.globalAttn ? TOK.pos+1 : min(TOK.pos+1,1024u);
     float peak = draft ? -INFINITY : float(X.sink[h]), sum = (draft || part || chunk) ? 0.f : 1.f;
     float values[4] = {0}, q[4];
     GPU const bf *query = draft ? s.dr[rowID].q : X.q;
@@ -589,7 +594,7 @@ KERNEL(attend) {
             GPU const DraftRow &z = s.dr[rowID/8*8+lag];
             key = z.k; value = z.v;
         } else if (draft) {
-            GPU const KV &kv = s.draftCache[(TOK.slot*5+s.di)*s.draftStride+(anchor+7-lag)%s.draftStride];
+            GPU const KV &kv = DK(TOK.slot,s.di,anchor+7-lag);
             key = kv.k; value = kv.v;
         } else {
             key = KEY(TOK.slot,h/3,TOK.pos-lag);
@@ -621,7 +626,7 @@ KERNEL(attend) {
         sum += sums[j]*f;
     }
     if (splits > 1) {
-        GPU float *dst = X.partial[h][chunk];
+        GPU float *dst = X.partial[h]+chunk*130;
         for (uint c=0; c<4; c++) dst[d+c] = values[c];
         if (!t) { dst[128] = peak; dst[129] = sum; }
         return;
@@ -634,17 +639,18 @@ KERNEL(attend) {
 }
 
 KERNEL(merge_attention) {
-    if (TOK.pos < SplitAt) return;
+    if (!s.slices && TOK.pos < SplitAt) return;
     uint i = groupX*128+t;
-    float peak = -INFINITY, sum = 0, v = 0;
-    for (uint j=0; j<Splits; j++) peak = max(peak,X.partial[groupX][j][128]);
-    for (uint j=0; j<Splits; j++) {
-        GPU const float *p = X.partial[groupX][j];
-        float w = exp(p[128]-peak);
-        v += p[t]*w;
-        sum += p[129]*w;
-    }
-    X.attended[i] = bf(float(bf(v/sum))/(1.f+exp(-float(X.gate[i]))));
+    float v = 0;
+    bool draft = s.op == QKV;
+    uint count = s.slices ? s.slices : Splits;
+    GPU const float *parts = s.slices ? s.logits+rowID*LogitStride+groupX*count*130 : X.partial[groupX];
+    float peak = simd_max(LANE<count ? parts[LANE*130+128] : -INFINITY);
+    float w = LANE<count ? exp(parts[LANE*130+128]-peak) : 0.f;
+    float sum = simd_sum(LANE<count ? parts[LANE*130+129]*w : 0.f);
+    for (uint j=0; j<count; j++) v += parts[j*130+t]*broadcast(w,j);
+    if (draft) s.dr[rowID].att[i] = bf(v/sum);
+    else X.attended[i] = bf(float(bf(v/sum))/(1.f+exp(-float(X.gate[i]))));
 }
 
 KERNEL(residual) {
@@ -919,7 +925,7 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
         dense<width,true,true,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base,tile) :
         dense<width,true,false,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base,tile);
     #pragma unroll
-    for (uint i=0; i<Results*Tiles*groups; i+=Tile==16 && !Down && Tiles>1 ? 2 : 1) {
+    for (uint i=0; i<Results*Tiles*groups; i+=Tile==16 && !Down ? 2 : 1) {
         uint r = p.row(i%Results,lane)+i/Results%Tiles*Tile;
         if (r >= n) continue;
         uint pair = pairs[r];
@@ -928,7 +934,7 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
 #ifdef __METAL_VERSION__
         float scale = w->format == NV ? w->amax[e]/w->denom[0] : 1.f;
         v *= scale;
-        if constexpr (!Down && Tiles>1) {
+        if constexpr (!Down) {
             uint c = col+p.col(i%Results,lane)+i/(Results*Tiles)*16;
             x.active[pair%8][c/2] = gated(float(bf(v)),float(bf(p.v[i+1]*scale)),x.routes[pair%8]);
             continue;
@@ -995,7 +1001,7 @@ KERNEL(head) {
     }
 }
 
-// First reduce the vocabulary in parallel. For DFlash2, finding each
+// First reduce the vocabulary in parallel. For drafts, finding each
 // subsequent candidate only requires revisiting the last winning group.
 enum { Shards = (Vocab+255)/256 };
 FN uint bestIndex(float v, uint id, LOCAL float *scores, LOCAL uint *ids, uint lane) {

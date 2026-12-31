@@ -182,34 +182,64 @@ struct Weights {
     }
 
     Draft *draft() {
-        if (!files.count("draft.fc.weight")) return nullptr;
+        bool spark = files.count("draft.fuse_weight");
+        if (!spark && !files.count("draft.fc.weight")) return nullptr;
         auto linear = [&](string name, size_t n) { return weight(name+".weight","",n); };
         Draft &d = drafter;
         prefix = "draft.";
-        d.fc = linear("fc",4*D*D);
-        d.hidden = weight("hidden_norm.weight","",D);
-        d.norm = weight("norm.weight","",D);
-        d.selector = linear("candidate_selector.hidden_projection",256*D);
-        d.pred = weight("candidate_selector.predecessor_codebook","",201024*256);
-        d.succ = weight("candidate_selector.successor_codebook","",201024*256);
-        for (int i=0; i<5; i++) {
+        d.norm = linear("norm",D);
+        d.count = spark ? 3 : 5;
+        d.heads = spark ? 24 : 32;
+        d.intermediate = spark ? 4*D : 3*D;
+        if (spark) {
+            d.fuse = weight("fuse_weight","",16);
+            d.mask = weight("mask_embed","",D);
+            prefix += "markov_head.";
+            d.mixNorm[3] = linear("dflare_norm",D);
+            d.pred = linear("markov_w1",201024*256);
+            d.recurrent = linear("rnn_proj",768*(512+2*D));
+            d.recurrentBias = weight("rnn_proj.bias","",768);
+            // Transpose once so both the projection and its bias fold
+            // into the shared vocabulary head with a single multiplication.
+            auto w = raw(prefix+"hidden_out.weight",D*256*2,"BF16");
+            auto b = raw(prefix+"hidden_out.bias",D*2,"BF16");
+            std::vector<bf> shift(FoldWidth*D);
+            for (uint i=0; i<D*256; ++i) shift[i%256*D+i/256] = ((bf *)w.data())[i];
+            memcpy(shift.data()+256*D,b.data(),D*2);
+            d.shift = (bf *)gpu.allocate(shift.size()*2,shift.data());
+        } else {
+            d.fc = linear("fc",4*D*D);
+            d.hidden = linear("hidden_norm",D);
+            d.selector = linear("candidate_selector.hidden_projection",256*D);
+            d.pred = weight("candidate_selector.predecessor_codebook","",201024*256);
+            d.succ = weight("candidate_selector.successor_codebook","",201024*256);
+        }
+        for (uint i=0; i<d.count; i++) {
             auto &l = d.layers[i];
             prefix = "draft.layers."+to_string(i)+".";
-            for (int j=0; j<2; ++j) {
-                string c = j ? "mlp_conv." : "attention_conv.";
-                l.base[j] = weight(c+"base_kernel","",4*D);
-                l.taps[j] = linear(c+"kernel_projection",576*D);
-                l.norm[j] = weight(j ? "post_attention_layernorm.weight" : "input_layernorm.weight","",D);
+            l.norm[0] = linear("input_layernorm",D);
+            l.norm[1] = linear("post_attention_layernorm",D);
+            if (spark) {
+                d.mixNorm[i] = linear("dflare_norm",D);
+                l.ctxK = linear("self_attn.k_proj_ctx",1024*D);
+                l.ctxV = linear("self_attn.v_proj_ctx",1024*D);
+                l.ctxNorm = linear("self_attn.k_norm_ctx",128);
+            } else {
+                for (int j=0; j<2; ++j) {
+                    string c = j ? "mlp_conv." : "attention_conv.";
+                    l.base[j] = weight(c+"base_kernel","",4*D);
+                    l.taps[j] = linear(c+"kernel_projection",576*D);
+                }
             }
-            l.q = linear("self_attn.q_proj",4096*D);
+            l.q = linear("self_attn.q_proj",d.heads*128*D);
             l.k = linear("self_attn.k_proj",1024*D);
             l.v = linear("self_attn.v_proj",1024*D);
-            l.qn = weight("self_attn.q_norm.weight","",128);
-            l.kn = weight("self_attn.k_norm.weight","",128);
-            l.o = linear("self_attn.o_proj",4096*D);
-            l.up = linear("mlp.up_proj",6912*D);
-            l.gate = linear("mlp.gate_proj",6912*D);
-            l.down = linear("mlp.down_proj",6912*D);
+            l.qn = linear("self_attn.q_norm",128);
+            l.kn = linear("self_attn.k_norm",128);
+            l.o = linear("self_attn.o_proj",d.heads*128*D);
+            l.up = linear("mlp.up_proj",d.intermediate*D);
+            l.gate = linear("mlp.gate_proj",d.intermediate*D);
+            l.down = linear("mlp.down_proj",d.intermediate*D);
         }
         return (Draft *)gpu.allocate(sizeof(d),&d);
     }

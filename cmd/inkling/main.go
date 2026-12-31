@@ -211,7 +211,7 @@ func (r *runner) serve(w http.ResponseWriter, req *http.Request) {
 
 func main() {
 	name := flag.String("model", "", "Ollama name, model directory or GGUF file (prefers installed DFlash2)")
-	draft := flag.String("draft", "", "DFlash2 directory or Ollama package (default bundled, none disables)")
+	draft := flag.String("draft", "", "DFlash2 or DSpark directory or Ollama package (default bundled, none disables)")
 	n := flag.Int("n", 128, "maximum generated tokens")
 	ctx := flag.Int("ctx", 8192, "tokens per slot (0 to fit device memory)")
 	parallel := flag.Int("parallel", 1, "concurrent requests")

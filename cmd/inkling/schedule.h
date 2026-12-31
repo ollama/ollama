@@ -58,7 +58,7 @@ struct Scheduler {
     Token rows[InkBatch], heads[InkBatch];
     int32_t predictions[2*InkBatch];
     int capacity = 0, batch = InkBatch;
-    bool dflash = false;
+    bool hasDraft = false;
     uint64_t followers = 0;
 
     // A burst of questions about the same document needs one prefill.
@@ -160,8 +160,8 @@ struct Scheduler {
                     continue;
                 }
                 int limit = std::min({InkCopy-1, budget-1, s.remaining-1});
-                int copied = s.generated && limit ? s.propose(heads+h+1, i, limit, dflash) : 0;
-                if (!copied && dflash && s.generated && budget >= 8 && (limit >= 7 || (limit >= 1 && j+8<=capacity))) {
+                int copied = s.generated && limit ? s.propose(heads+h+1, i, limit, hasDraft) : 0;
+                if (!copied && hasDraft && s.generated && budget >= 8 && (limit >= 7 || (limit >= 1 && j+8<=capacity))) {
                     // Anchor plus seven mask tokens, contiguous at the end.
                     drafts += 8;
                     for (unsigned k=0; k<8; ++k)

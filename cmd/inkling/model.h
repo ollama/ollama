@@ -24,7 +24,7 @@ enum { Tile = 16, QueryRows = 16, ExpertRows = 32, Gemm = 64 };
 enum { Tile = 8, QueryRows = 32, ExpertRows = 32, Gemm = 4 };
 #endif
 
-enum { Splits = 8, SplitAt = 512, D = 2304, Vocab = 200058, LogitStride = (Vocab+63)/64*64, Batch = InkBatch,
+enum { Splits = 4, SplitAt = 512, D = 2304, Vocab = 200058, LogitStride = (Vocab+63)/64*64, Batch = InkBatch,
        NV = 0, MX = 1, IQ = 2, Q8, Q4, Q5, Q4K, Q5K, Q6K };
 
 struct Input {
@@ -49,18 +49,24 @@ struct Layer {
 enum { ContextFC = 1, ContextKV, Taps, QKV, GateUp, Selector };
 
 struct DraftLayer {
+    GPU const bf *ctxK, *ctxV, *ctxNorm;
     GPU const bf *norm[2], *taps[2], *base[2], *q, *k, *v, *qn, *kn, *o, *gate, *up, *down;
 };
 
+// 256 recurrent outputs and their bias rounded to a matrix tile.
+enum { FoldWidth = 272 };
+
 struct Draft {
     GPU const bf *fc, *hidden, *norm, *selector, *pred, *succ;
+    GPU const bf *fuse, *mixNorm[4], *mask, *recurrent, *recurrentBias, *shift;
+    uint count, heads, intermediate;
     DraftLayer layers[5];
 };
 
 struct DraftRow {
     bf ctx[5][2][1024];
     bf taps[4*D], h[D], normalized[D], dynamic[576], conv[D], out[D];
-    bf q[4096], k[1024], v[1024], att[4096], gate[6912], up[6912], selector[256];
+    bf q[4096], k[1024], v[1024], att[4096], gate[4*D], up[4*D], selector[256];
     float scores[16];
     uint choices[16];
 };
@@ -78,7 +84,7 @@ struct alignas(128) Row {
     alignas(128) bf attended[3072];
     // Attention, loop controllers and experts run in separate phases.
     union {
-        float partial[24][Splits][130];
+        float partial[32][Splits*130];
         float control[3][2*D];
         float quant[8][D];
         struct { uint packed[4096], staged[72*4*72]; } bank;
@@ -115,12 +121,13 @@ struct Step {
     GPU bf *dest;
     uint width, columns, pitch;
     GPU DraftRow *dr;
-    GPU KV *draftCache;
-    uint op, di, drafts, tail, draftStride;
+    GPU KV *draftCache[5];
+    GPU bf *feature, *fold;
+    uint op, di, drafts, tail, draftStride[5];
     GPU History *history;
     GPU KV *cache;
     GPU float *logits;
     GPU uint *result;
     uint followers[2];
-    uint grouped, rowsN, outputs, stride, blocks, loop, mlp, boundary;
+    uint slices, grouped, rowsN, outputs, stride, blocks, loop, mlp, boundary;
 };

@@ -99,10 +99,10 @@ int main() {
     assert(s.advance(out, predict) == 1 && out[0].reason == InkStop);
     assert(out[0].request == 23 && out[0].generated == 4 && out[0].decode_ns >= 0);
 
-    // DFlash verification handles each request independently, even when
+    // Speculative verification handles each request independently, even when
     // a different request stops in the middle of its eight-row block.
     Scheduler both;
-    both.dflash = true;
+    both.hasDraft = true;
     both.slots.resize(2);
     both.submit(401, shortPrompt, 1, 9);
     both.submit(402, shortPrompt, 1, 9);

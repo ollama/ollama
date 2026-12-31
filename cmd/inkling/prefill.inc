@@ -35,6 +35,7 @@ FN uint tileColumn(uint lane, uint j) {
 
 KERNEL(relative_bias) {
     uint head = groupX/2, lag = (groupX%2)*512+t*4;
+    if (lag>TOK.pos) return;
     GPU bf *dst = (GPU bf *)X.quant;
     float y[4] = {};
     for (uint i=0; i<16; ++i) {
@@ -70,9 +71,9 @@ struct KvPage {
 KERNEL(prefill) {
     uint first = TOK.first, limit = first+TOK.count;
 #ifdef __METAL_VERSION__
-    uint g = t/2%4+t/16*4, h = groupX;
+    uint g = t/2%4+t/16*4, h = groupX%24;
 #else
-    uint g = LANE/4+(t/96)*16, h = groupX*3+t/32%3;
+    uint g = LANE/4+(t/96)*16, h = groupX%8*3+t/32%3;
     SHARED KvPage stage[2][2];
 #endif
     Token base = s.tokens[first];
@@ -99,7 +100,13 @@ KERNEL(prefill) {
 #endif
     constexpr uint Keys=32;
     begin &= ~31u;
-    float peak[2], sum[2]={1,1};
+    uint slice = groupX/(Tile==8 ? 8 : 24);
+    if (s.slices) {
+        uint pages = (end-begin+Keys-1)/Keys;
+        end = min(end,begin+(pages*(slice+1)/s.slices)*Keys);
+        begin += pages*slice/s.slices*Keys;
+    }
+    float peak[2], sum[2]={slice ? 0.f : 1.f,slice ? 0.f : 1.f};
     for (uint r=0; r<2; ++r) {
         GPU const Row &x = s.rows[min(first+g+8*r,limit-1)];
         peak[r] = float(x.sink[h]);
@@ -212,7 +219,13 @@ KERNEL(prefill) {
 #else
             float v=result[d].x[4*r+j];
 #endif
-            x.attended[i] = bf(float(bf(v/sum[r]))/(1.f+exp(-float(x.gate[i]))));
+            if (s.slices) {
+                // A verify row's logits are scratch until the final layer.
+                static_assert(24*32*130 <= LogitStride, "attention workspace");
+                GPU float *part = s.logits+row*LogitStride+(h*s.slices+slice)*130;
+                part[i%128] = v;
+                if (!(i%128)) { part[128] = peak[r]; part[129] = sum[r]; }
+            } else x.attended[i] = bf(float(bf(v/sum[r]))/(1.f+exp(-float(x.gate[i]))));
         }
     }
 }
@@ -228,7 +241,9 @@ KERNEL(replicate) {
     uint slot = groupX, pos = TOK.pos;
     if (!(s.followers[slot/32] & (1u<<(slot%32)))) return;
     if (s.op == ContextKV) {
-        for (uint i=0; i<5; ++i) copyRow(DK(slot,i,pos), DK(TOK.slot,i,pos), t);
+        for (uint i=0; i<s.draft->count; ++i) copyRow(DK(slot,i,pos), DK(TOK.slot,i,pos), t);
+        if (s.feature && s.rowsN-rowID <= 1+InkRewind)
+            for (uint i=t; i<D; i+=256) FEATURE(slot,pos)[i] = FEATURE(TOK.slot,pos)[i];
     } else {
         // Followers only need the part of each window they can still
         // read after the largest permitted rewind.

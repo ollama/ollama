@@ -7,12 +7,14 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/fs/safetensors"
 )
 
 // Set INKLING_TEST_MODEL to exercise the real device with local weights.
@@ -23,6 +25,7 @@ func TestInkling(t *testing.T) {
 	}
 	r := newRunner(name)
 	defer r.close()
+	r.draft = os.Getenv("INKLING_TEST_DRAFT")
 	ctx := 512
 	if os.Getenv("INKLING_TEST_LONG") != "" {
 		ctx = 8192
@@ -76,6 +79,33 @@ func TestInkling(t *testing.T) {
 		check(prompt+"7fa4203.internal.example.com?", "41308", 8192)
 		if reused := check(prompt+"f1f981c.internal.example.com?", "37612", 8192); reused < 7500 {
 			t.Fatalf("reused only %d tokens of the directory", reused)
+		}
+	}
+}
+
+func TestDSparkDirectory(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `{"architectures":["Inkling2ForConditionalGenerationMTP"],"block_size":8,
+		"target_layer_ids":[5,23,41,48],"local_layer_ids":[0,2],"sliding_window_size":1024,
+		"markov_rank":256,"markov_head_type":"rnn_hidden","rope_theta":1000000}`
+	w := safetensors.NewTensorDataFromBytes("fuse_weight", "BF16", []int32{4, 4}, make([]byte, 32))
+	b, err := io.ReadAll(safetensors.BuildPackedSafetensorsReader([]*safetensors.TensorData{w}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mtp.safetensors"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, config := range []string{cfg, strings.Replace(cfg, "256", "128", 1), strings.Replace(cfg, "41", "42", 1)} {
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := newRunner("test")
+		r.draft = dir
+		err := r.loadDraft(nil)
+		r.close()
+		if (err == nil) != (config == cfg) {
+			t.Fatalf("unexpected result for %s with error %v", config, err)
 		}
 	}
 }

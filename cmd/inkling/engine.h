@@ -16,7 +16,7 @@ struct Runner {
     Device::Kernel start, replicate, carry, prepare, compress, control, normalize, project,
         prologue, attend, bias, prefill, merge, output, residual, router, route, pack, up, activate,
         down, combine, head, maxima, argmax;
-    Device::Kernel gather, matrix, sort, capture, linear, norm, conv, rope, gate, choose;
+    Device::Kernel gather, matrix, sort, capture, linear, norm, conv, rope, gate, choose, mix, recurrent, shift, pick;
 
     void init(const char *src, bool gguf, uint ctx, uint parallel) {
         if (ctx > 1048576 || !parallel || parallel > InkSlots) throw runtime_error("invalid capacity");
@@ -59,7 +59,15 @@ struct Runner {
         weights.gguf = gguf;
         layers = weights.bind(s);
         s.draft = weights.draft();
-        scheduler.dflash = s.draft != nullptr;
+        scheduler.hasDraft = s.draft != nullptr;
+        auto &d = weights.drafter;
+        if (d.fuse) {
+            mix = gpu.compile("draft_mix");
+            recurrent = gpu.compile("recurrent");
+            shift = gpu.compile("shift");
+            pick = gpu.compile("pick");
+            s.fold = (bf *)gpu.allocate(sizeof(bf)*LogitStride*FoldWidth,nullptr);
+        }
         if (s.draft) {
             capture = gpu.compile("capture");
 #ifdef __APPLE__
@@ -69,12 +77,16 @@ struct Runner {
             conv = gpu.compile("draft_conv");
             rope = gpu.compile("draft_rope");
             gate = gpu.compile("draft_gate");
-            choose = gpu.compile("draft_choose");
+            if (!d.fuse) choose = gpu.compile("draft_choose");
         }
         // Prefer the requested context to a wide prompt chunk. Each slot
         // has eight full histories, forty sliding ones and 48 short filters.
         size_t available = gpu.remaining();
         uint batch = Batch;
+        auto draftStride = [&](uint layer, uint n, uint keep) {
+            if (!d.fuse) return std::min(n,2048+keep);
+            return layer==1 ? n : std::min(n,1024+keep);
+        };
         auto fits = [&](uint n) {
             uint outputs = std::min(batch, slots*InkCopy);
             size_t work = sizeof(Routes)+15*sizeof(Row)+Batch*(sizeof(Token)+2*sizeof(uint))
@@ -82,8 +94,9 @@ struct Runner {
                         + size_t(outputs)*LogitStride*sizeof(float);
             uint keep = batch+InkRewind;
             size_t kv = 8*pages(n) + 40*std::min(pages(n),1024+keep);
-            if (s.draft) kv += 5*std::min(n,2048+keep);
-            return work+slots*(kv*sizeof(KV)+48*sizeof(History)*std::min(n,3+keep)) <= available;
+            for (uint i=0; i<d.count; ++i) kv += draftStride(i,n,keep);
+            size_t history = 48*sizeof(History)+(d.fuse ? D*sizeof(bf) : 0);
+            return work+slots*(kv*sizeof(KV)+history*std::min(n,3+keep)) <= available;
         };
         while (batch>128 && !fits(ctx ? ctx : 1048576)) batch/=2;
         uint capacity = 0;
@@ -99,9 +112,12 @@ struct Runner {
         uint keep = batch+InkRewind;
         s.tail = std::min(context,3+keep);
         window = std::min(pages(context),1024+keep);
-        s.draftStride = std::min(context,2048+keep);
         if (s.draft) s.dr = (DraftRow *)gpu.allocate(sizeof(DraftRow)*batch, nullptr);
-        if (s.draft) s.draftCache = (KV *)gpu.allocate(sizeof(KV)*5*s.draftStride*slots, nullptr);
+        if (d.fuse) s.feature = (bf *)gpu.allocate(sizeof(bf)*D*s.tail*slots, nullptr);
+        for (uint i=0; i<d.count; ++i) {
+            s.draftStride[i] = draftStride(i,context,keep);
+            s.draftCache[i] = (KV *)gpu.allocate(sizeof(KV)*s.draftStride[i]*slots, nullptr);
+        }
         for (int i=0; i<48; ++i) {
             size_t stride = i%6 == 5 ? pages(context) : window;
             cache[i] = (KV *)gpu.allocate(sizeof(KV)*stride*slots, nullptr);
@@ -112,6 +128,14 @@ struct Runner {
         uint outputs = std::min(batch, slots*InkCopy);
         s.logits = (float *)gpu.allocate(sizeof(float)*outputs*LogitStride, nullptr);
         gpu.allocateIO(s);
+        if (d.fuse) {
+            Token in{};
+            int32_t out{};
+            s.rowsN = 1;
+            gpu.begin(s, &in);
+            gpu.launch(gpu.compile("fold"),s,FoldWidth/16,32,LogitStride/Tile);
+            gpu.finish(s, &out);
+        }
     }
 
     static uint pages(uint n) { return (n+31)&~31u; }
@@ -178,49 +202,63 @@ struct Runner {
         } else
 #endif
         gpu.launch(head, s, s.outputs == 1 ? (Vocab+3)/4 : (Vocab+63)/64, 128, (s.outputs+Tile-1)/Tile);
+        if (s.op==Selector && s.fold) return;
         gpu.launch(maxima, s, (Vocab+255)/256, 256, s.outputs);
         gpu.launch(argmax, s, 1, 256, s.outputs);
     }
 
     // Draft and verify in one submission. Both the proposals and the
     // target predictions come back in the same small result buffer.
-    void propose() {
+    void propose(bool split) {
         Step target = s;
         s.tokens += s.rowsN-s.drafts;
         s.result += s.outputs;
         s.rowsN = s.outputs = s.drafts;
         s.op = 0;
         auto &x = *s.dr;
-        for (s.di=0; s.di<5; ++s.di) {
-            auto &l = weights.drafter.layers[s.di];
+        auto &d = weights.drafter;
+        uint width = d.heads*128;
+        for (s.di=0; s.di<d.count; ++s.di) {
+            auto &l = d.layers[s.di];
             for (s.mlp=0; s.mlp<2; ++s.mlp) {
                 run(norm, 1, 256);
-                s.op = Taps;
-                draftLinear(x.normalized,l.taps[s.mlp],x.dynamic,D,576);
-                run(conv, D/128);
+                auto input = x.normalized;
+                if (l.taps[s.mlp]) {
+                    s.op = Taps;
+                    draftLinear(input,l.taps[s.mlp],x.dynamic,D,576);
+                    run(conv, D/128);
+                    input = x.conv;
+                }
                 if (!s.mlp) {
                     s.op = QKV;
-                    draftLinear(x.conv,l.q,x.q,D,4096);
-                    draftLinear(x.conv,l.k,x.k,D,1024);
-                    draftLinear(x.conv,l.v,x.v,D,1024);
-                    run(rope, 40, 32);
-                    run(attend, 32, 256);
-                    draftLinear(x.att,l.o,x.out,4096,D);
+                    draftLinear(input,l.q,x.q,D,width);
+                    draftLinear(input,l.k,x.k,D,1024);
+                    draftLinear(input,l.v,x.v,D,1024);
+                    run(rope, d.heads+8, 32);
+                    run(attend, d.heads*(split ? Splits : 1), 256);
+                    if (split) run(merge, d.heads);
+                    draftLinear(x.att,l.o,x.out,width,D);
                 } else {
                     s.op = GateUp;
-                    draftLinear(x.conv,l.gate,x.gate,D,6912);
-                    draftLinear(x.conv,l.up,x.up,D,6912);
-                    run(gate, 6912/128);
-                    draftLinear(x.gate,l.down,x.out,6912,D);
+                    draftLinear(input,l.gate,x.gate,D,d.intermediate);
+                    draftLinear(input,l.up,x.up,D,d.intermediate);
+                    run(gate, d.intermediate/128);
+                    draftLinear(x.gate,l.down,x.out,d.intermediate,D);
                 }
                 run(conv, D/128);
             }
         }
         s.op = Selector;
         run(norm, 1, 256);
-        draftLinear(x.normalized,weights.drafter.selector,x.selector,D,256);
+        if (d.selector) draftLinear(x.normalized,d.selector,x.selector,D,256);
         logits();
-        gpu.launch(choose, s, 1, 512, s.drafts/8);
+        if (d.fuse) {
+            for (s.di=1; s.di<8; ++s.di) {
+                gpu.launch(recurrent, s, 256/4, 128, s.drafts/8);
+                gpu.launch(shift, s, (Vocab+255)/256, 256, s.drafts/8);
+                gpu.launch(pick, s, 1, 256, s.drafts/8);
+            }
+        } else gpu.launch(choose, s, 1, 512, s.drafts/8);
         s = target;
     }
 
@@ -301,11 +339,12 @@ struct Runner {
         s.rowsN = n;
         s.outputs = outputs;
         s.drafts = drafts;
+        s.slices = 0;
         s.op = 0;
         s.followers[0] = uint(scheduler.followers);
         s.followers[1] = uint(scheduler.followers>>32);
         gpu.begin(s, in);
-        if (drafts) propose();
+        if (drafts) propose(split);
 #ifdef __APPLE__
         if (drafts) gpu.flush();
 #endif
@@ -331,13 +370,22 @@ struct Runner {
             inputs(false, global || s.loop ? 3 : 1, i);
             denseLayer(i, false);
             run(prologue, 24, 32);
-            if (tiled) {
+            // One verification block shares the keys across its eight
+            // queries. Split the key range to keep the GPU occupied.
+            if (drafts==8 && n==8 && (Tile==8 || in[0].pos>=SplitAt))
+                s.slices = std::min(32u,(in[0].pos+8+31)/32);
+            if (tiled || s.slices) {
 #ifdef __APPLE__
                 run(bias, 48);
+                uint groups = 24, threads = 32;
 #else
-                gpu.relative(weights.layers[i].relative,s.rows,n);
+                if (s.slices) run(bias, 48);
+                else gpu.relative(weights.layers[i].relative,s.rows,n);
+                uint groups = 8, threads = s.slices ? 96 : 192;
 #endif
-                gpu.launch(prefill, s, Tile==8 ? 8 : 24, Tile==8 ? 6*QueryRows : 32, tiles);
+                gpu.launch(prefill, s, groups*std::max(1u,s.slices), threads, tiles);
+                if (s.slices) run(merge, 24);
+                s.slices = 0;
             } else {
                 run(attend, split ? 24*Splits : 24, 256);
                 if (split) run(merge, 24);
@@ -366,7 +414,7 @@ struct Runner {
             if (!packed || !s.grouped) run(activate, 8*1152/128);
             if (packed) run(pack, 8, 256);
 #else
-            if (s.grouped<=1) run(activate, 8*1152/128);
+            if (!s.grouped) run(activate, 8*1152/128);
 #endif
             experts(down, packed);
             run(combine, D/128);
@@ -377,7 +425,8 @@ struct Runner {
             // A single prompt can outgrow the draft's sliding window.
             // Keep the suffix reachable after a rewind, plus any logits.
             Step full = s;
-            if (!drafts && contiguous) {
+            auto &d = weights.drafter;
+            if (!drafts && contiguous && !d.fuse) {
                 uint keep = s.draft ? 2048+InkRewind : 0;
                 uint skip = s.rowsN-std::min(s.rowsN, std::max(keep,s.outputs));
                 s.tokens += skip;
@@ -393,16 +442,20 @@ struct Runner {
                 s.di = 3;
                 run(capture, 1);
                 auto &x = *s.dr;
-                s.op = ContextFC;
-                draftLinear(x.taps,weights.drafter.fc,x.h,4*D,D);
-                run(norm, 1, 256);
-                s.op = ContextKV;
-                for (int j=0; j<5; ++j) {
-                    auto &l = weights.drafter.layers[j];
-                    draftLinear(x.normalized,l.k,x.ctx[j][0],D,1024);
-                    draftLinear(x.normalized,l.v,x.ctx[j][1],D,1024);
+                if (d.fc) {
+                    s.op = ContextFC;
+                    draftLinear(x.taps,d.fc,x.h,4*D,D);
+                    run(norm, 1, 256);
                 }
-                run(rope, 40, 32);
+                s.op = ContextKV;
+                for (s.di=0; s.di<d.count; ++s.di) {
+                    auto &l = d.layers[s.di];
+                    if (d.fuse) run(mix, 1, 256);
+                    draftLinear(x.normalized,d.fuse ? l.ctxK : l.k,x.ctx[s.di][0],D,1024);
+                    draftLinear(x.normalized,d.fuse ? l.ctxV : l.v,x.ctx[s.di][1],D,1024);
+                }
+                if (d.fuse) run(mix, 1, 256); // Last mix conditions the recurrent head.
+                run(rope, 8*d.count, 32);
                 if (scheduler.followers) run(replicate, slots, 256);
             }
             s = full;
