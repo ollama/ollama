@@ -24,7 +24,8 @@ OSStatus verifyExtractedBundle(const char *path) {
         "certificate leaf[subject.OU] = \"3MU9H2V9Y9\" and "
         "info[CFBundleExecutable] = \"Ollama\" and "
         "info[CFBundlePackageType] = \"APPL\" and "
-        "identifier \"com.electron.ollama\" and info[CFBundleIdentifier] = \"com.electron.ollama\"");
+        "((identifier \"com.electron.ollama\" and info[CFBundleIdentifier] = \"com.electron.ollama\") or "
+        "(identifier \"com.ollama.ollama\" and info[CFBundleIdentifier] = \"com.ollama.ollama\"))");
 
     SecRequirementRef expected = NULL;
     OSStatus status = SecRequirementCreateWithString(requirement, kSecCSDefaultFlags, &expected);
