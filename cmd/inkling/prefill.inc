@@ -100,12 +100,11 @@ KERNEL(prefill) {
 #endif
     constexpr uint Keys=32;
     begin &= ~31u;
+    // A key page always belongs to the same reduction, even when the
+    // accepted draft length moves the verification block across a page.
     uint slice = groupX/(Tile==8 ? 8 : 24);
-    if (s.slices) {
-        uint pages = (end-begin+Keys-1)/Keys;
-        end = min(end,begin+(pages*(slice+1)/s.slices)*Keys);
-        begin += pages*slice/s.slices*Keys;
-    }
+    uint step = max(1u,s.slices)*Keys;
+    if (s.slices) begin += ((slice+32-begin/Keys%32)%32)*Keys;
     float peak[2], sum[2]={slice ? 0.f : 1.f,slice ? 0.f : 1.f};
     for (uint r=0; r<2; ++r) {
         GPU const Row &x = s.rows[min(first+g+8*r,limit-1)];
@@ -118,9 +117,9 @@ KERNEL(prefill) {
 #ifndef __METAL_VERSION__
     // The cache is page-aligned. Fetch the next 32 keys and values
     // while the six warps compute on the previous page.
-    auto fetch = [&](uint pos) {
+    auto fetch = [&](uint pos, uint parity) {
         if (pos<end) {
-            auto page = stage[pos/Keys%2];
+            auto page = stage[parity];
             const bf *kv = KEY(base.slot,h/3,pos);
             for (uint i=t; i<512; i+=blockDim.x) {
                 uint r = i/16%16, c = (i%16)*8, off=min(i/16,end-pos-1)*128+c;
@@ -132,9 +131,10 @@ KERNEL(prefill) {
         }
         asm volatile("cp.async.commit_group;");
     };
-    fetch(begin);
+    uint parity=0;
+    fetch(begin,parity);
 #endif
-    for (uint pos=begin; pos<end; pos+=Keys) {
+    for (uint pos=begin; pos<end; pos+=step) {
 #ifdef __METAL_VERSION__
         device bf *kv = KEY(base.slot,h/3,pos);
         auto k=page(kv);
@@ -142,10 +142,11 @@ KERNEL(prefill) {
         qk.run(q,k,scores);
 #else
         SYNC();
-        fetch(pos+Keys);
+        fetch(pos+step,1-parity);
         asm volatile("cp.async.wait_group 1;" ::: "memory");
         SYNC();
-        auto page = stage[pos/Keys%2];
+        auto page = stage[parity];
+        parity=1-parity;
         Matrix scores[2] = {};
         #pragma unroll
         for (uint d=0; d<8; ++d) for (uint i=0; i<2; ++i)

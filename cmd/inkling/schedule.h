@@ -39,9 +39,12 @@ struct Slot {
         // when the three preceding tokens still match.
         int src = end-copyOffset;
         if (src < 4 || src >= stop || !std::equal(ids.end()-4,ids.end()-1,ids.begin()+src-4)) {
+            // Only displace the neural draft for a substantial match.
+            int match = promptOnly ? 16 : 4;
+            int first = std::max(match,end-8192);
             src = std::min(end-1, stop-1);
-            while (src >= std::max(4,end-8192) && !std::equal(ids.end()-4,ids.end(),ids.begin()+src-4)) --src;
-            if (src < std::max(4,end-8192) || (promptOnly && stop-src<16)) return 0;
+            while (src >= first && !std::equal(ids.end()-match,ids.end(),ids.begin()+src-match)) --src;
+            if (src < first || (promptOnly && stop-src<match)) return 0;
         }
         copyOffset = end-src;
         int count = std::min(limit, stop-src);

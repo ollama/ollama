@@ -188,13 +188,15 @@ int main() {
     Slot edit;
     for (int i=0; i<64; ++i) edit.ids.push_back(i);
     edit.prompt = edit.ids.size();
-    edit.ids[25] = 4;
+    edit.ids[25] = 16;
     edit.ids.insert(edit.ids.end(), {0,1,2,3});
     Token proposed[InkCopy];
-    assert(edit.propose(proposed, 0, InkCopy, true) == 60 && proposed[0].id == 4);
-    edit.before = 4;
+    assert(edit.propose(proposed, 0, InkCopy, true) == 0);
+    for (int i=4; i<16; ++i) edit.ids.push_back(i);
+    assert(edit.propose(proposed, 0, InkCopy, true) == 48 && proposed[0].id == 16);
+    edit.before = 16;
     edit.after = 99;
     edit.ids.push_back(99);
-    assert(edit.propose(proposed, 0, InkCopy, true) == 59);
-    assert(proposed[0].id == 5 && proposed[20].id == 99);
+    assert(edit.propose(proposed, 0, InkCopy, true) == 47);
+    assert(proposed[0].id == 17 && proposed[8].id == 99);
 }
