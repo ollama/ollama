@@ -161,17 +161,23 @@ KERNEL(prefill) {
             float logits[Keys/4];
             #pragma unroll
             for (uint j=0; j<Keys/4; ++j) {
-                uint lag = query-(pos+16*(j/4)+tileColumn(t,j%4));
 #ifdef __METAL_VERSION__
                 float a = scores[8*(j/4)+4*r+j%4]*rsqrt(128.f);
 #else
                 float a = scores[j/4].x[4*r+j%4]*rsqrt(128.f);
 #endif
-                if (lag<1024) a += float(bias[h*1024+lag]);
-                else if (!L.globalAttn || lag>query) a = -INFINITY;
                 logits[j] = a;
-                high = max(high,a);
             }
+            // Far keys in global layers need neither a mask nor a learned bias.
+            if (!L.globalAttn || pos+Keys+1023>base.pos) {
+                #pragma unroll
+                for (uint j=0; j<Keys/4; ++j) {
+                    uint lag = query-(pos+16*(j/4)+tileColumn(t,j%4));
+                    if (lag<1024) logits[j] += float(bias[h*1024+lag]);
+                    else if (!L.globalAttn || lag>query) logits[j] = -INFINITY;
+                }
+            }
+            for (uint j=0; j<Keys/4; ++j) high = max(high,logits[j]);
             high = max(high,SHUFFLE(high,1));
             high = max(high,SHUFFLE(high,OtherPair));
             float keep = exp(peak[r]-high), den = 0;
