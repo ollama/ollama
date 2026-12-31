@@ -535,7 +535,7 @@ func (r *ResponsesInput) UnmarshalJSON(data []byte) error {
 	// Try string first
 	var s string
 	if err := json.Unmarshal(data, &s); err == nil {
-		r.Text = s
+		*r = ResponsesInput{Text: s}
 		return nil
 	}
 
@@ -545,7 +545,7 @@ func (r *ResponsesInput) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("input must be a string or array: %w", err)
 	}
 
-	r.Items = make([]ResponsesInputItem, 0, len(rawItems))
+	*r = ResponsesInput{Items: make([]ResponsesInputItem, 0, len(rawItems))}
 	for i, raw := range rawItems {
 		item, err := unmarshalResponsesInputItem(raw)
 		if err != nil {

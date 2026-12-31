@@ -169,6 +169,33 @@ func TestResponsesInput_UnmarshalJSON(t *testing.T) {
 	}
 }
 
+func TestResponsesInputReplacesPreviousForm(t *testing.T) {
+	const text = `{"input":"hello"}`
+	const items = `{"input":[{"type":"message","role":"user","content":"world"}]}`
+	for _, tt := range []struct {
+		name, first, second, want string
+	}{
+		{"text to items", text, items, "world"},
+		{"items to text", items, text, "hello"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var req ResponsesRequest
+			for _, body := range []string{tt.first, tt.second} {
+				if err := json.Unmarshal([]byte(body), &req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			chat, err := FromResponsesRequest(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(chat.Messages) != 1 || chat.Messages[0].Content != tt.want {
+				t.Fatalf("got %+v, want only %q", chat.Messages, tt.want)
+			}
+		})
+	}
+}
+
 func TestUnmarshalResponsesInputItem(t *testing.T) {
 	t.Run("message item", func(t *testing.T) {
 		got, err := unmarshalResponsesInputItem([]byte(`{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}`))
