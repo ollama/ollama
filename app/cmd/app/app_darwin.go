@@ -721,6 +721,8 @@ func handleConnectURL() {
 // checkAndHandleExistingInstance is not needed on non-Windows platforms
 func checkAndHandleExistingInstance(_ string) {}
 
+func waitForPendingUpdate() {}
+
 // installUpdate installs the downloaded update and starts the new version,
 // as Restart to update in the menu does.
 func installUpdate() {

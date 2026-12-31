@@ -10,9 +10,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/ollama/ollama/app/store"
 	"github.com/ollama/ollama/app/updater/internal/inno"
@@ -22,7 +25,104 @@ import (
 const (
 	HelperFlag = "--ollama-update-helper"
 	helperName = "update-helper.exe"
+
+	installMutexName     = `Local\OllamaUpdateInProgress`
+	updateRelaunchEnv    = "OLLAMA_UPDATE_RELAUNCH"
+	installWaitTimeout   = 5 * time.Minute
+	relaunchTrayClass    = "OllamaClass"
+	relaunchReadyTimeout = 5 * time.Second
+	relaunchReadyPoll    = 50 * time.Millisecond
+	relaunchWindowSettle = 200 * time.Millisecond
 )
+
+var (
+	user32          = windows.NewLazySystemDLL("user32.dll")
+	procFindWindowW = user32.NewProc("FindWindowW")
+)
+
+// installMutex holds a per-session named mutex for the duration of a Windows
+// update installation so new desktop launches wait until replacement finishes.
+type installMutex struct {
+	release chan struct{}
+	done    chan struct{}
+	once    sync.Once
+}
+
+func acquireInstallMutex() (*installMutex, error) {
+	mutexName, err := windows.UTF16PtrFromString(installMutexName)
+	if err != nil {
+		return nil, err
+	}
+	acquired := make(chan error, 1)
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		// Win32 mutex ownership belongs to the acquiring OS thread.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		defer close(done)
+
+		h, err := windows.CreateMutex(nil, false, mutexName)
+		if err != nil {
+			acquired <- fmt.Errorf("create update mutex: %w", err)
+			return
+		}
+		defer windows.CloseHandle(h)
+
+		wait, err := windows.WaitForSingleObject(h, 0)
+		if err != nil {
+			acquired <- fmt.Errorf("acquire update mutex: %w", err)
+			return
+		}
+		if wait != windows.WAIT_OBJECT_0 && wait != windows.WAIT_ABANDONED {
+			acquired <- errUpdateBusy
+			return
+		}
+		acquired <- nil
+		<-release
+		_ = windows.ReleaseMutex(h)
+	}()
+	if err := <-acquired; err != nil {
+		<-done
+		return nil, err
+	}
+	return &installMutex{release: release, done: done}, nil
+}
+
+func (m *installMutex) Close() {
+	if m == nil {
+		return
+	}
+	m.once.Do(func() {
+		close(m.release)
+		<-m.done
+	})
+}
+
+// WaitForInstall defers new desktop launches while the update helper is
+// replacing the installation.
+func WaitForInstall() {
+	if os.Getenv(updateRelaunchEnv) != "" {
+		_ = os.Unsetenv(updateRelaunchEnv)
+		return
+	}
+	mutexName, err := windows.UTF16PtrFromString(installMutexName)
+	if err != nil {
+		return
+	}
+	h, err := windows.OpenMutex(windows.SYNCHRONIZE, false, mutexName)
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(h)
+	slog.Info("waiting for in-progress update installation to finish")
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	wait, err := windows.WaitForSingleObject(h, uint32(installWaitTimeout/time.Millisecond))
+	if err == nil && (wait == windows.WAIT_OBJECT_0 || wait == windows.WAIT_ABANDONED) {
+		_ = windows.ReleaseMutex(h)
+	}
+}
 
 // Setup replaces the app and terminates its process tree. A separate copy,
 // outside the install directory, can wait for both the app and Setup to exit.
@@ -147,7 +247,10 @@ func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 	}
 	app := windows.UTF16ToString(buf[:size])
 
-	exited, result := u.runInstaller(stage, interactive, parent)
+	guard, exited, result := u.runInstaller(stage, interactive, parent)
+	if guard != nil {
+		defer guard.Close()
+	}
 	if !exited {
 		if errors.Is(result, errRejectedInstaller) {
 			stage.discard()
@@ -158,15 +261,24 @@ func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 		// Fast startup avoids immediately retrying a failed update.
 		relaunch := exec.Command(app, "hidden", "--fast-startup")
 		relaunch.Dir = filepath.Dir(app)
+		relaunch.Env = append(relaunch.Environ(), updateRelaunchEnv+"=1")
 		if err := relaunch.Start(); err != nil {
 			return fmt.Errorf("relaunch desktop: %w", err)
 		}
-		return relaunch.Process.Release()
+		defer func() { _ = relaunch.Process.Release() }()
+		pid := uint32(relaunch.Process.Pid)
+		return waitForRelaunch(pid, errors.Is(result, ErrShutdownTimeout), func() relaunchState {
+			if probeWindow(relaunchTrayClass, pid, false) != 0 {
+				return relaunchReady
+			}
+			return relaunchPending
+		})
 	})
 }
 
 var (
 	errRejectedInstaller = errors.New("staged update verification failed")
+	errRelaunchExited    = errors.New("relaunched desktop exited before starting")
 	// These failures happen after the helper has acknowledged readiness.
 	// The original desktop process is gone and cannot report them.
 	ErrSetupFailed     = errors.New("setup failed")
@@ -174,42 +286,144 @@ var (
 	ErrRelaunchFailed  = errors.New("could not restart Ollama")
 )
 
+type relaunchState uint8
+
+const (
+	relaunchPending relaunchState = iota
+	relaunchReady
+	relaunchSettling
+)
+
+func probeWindow(className string, pid uint32, requireVisible bool) windows.HWND {
+	class, err := windows.UTF16PtrFromString(className)
+	if err != nil {
+		return 0
+	}
+	hwndPtr, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(class)), 0)
+	hwnd := windows.HWND(hwndPtr)
+	if hwnd == 0 || (requireVisible && !windows.IsWindowVisible(hwnd)) {
+		return 0
+	}
+	var windowPID uint32
+	if _, err := windows.GetWindowThreadProcessId(hwnd, &windowPID); err != nil || windowPID != pid {
+		return 0
+	}
+	return hwnd
+}
+
+func probeProcessExited(handle windows.Handle) (bool, uint32) {
+	event, err := windows.WaitForSingleObject(handle, 0)
+	if err != nil {
+		return true, 1
+	}
+	if event != windows.WAIT_OBJECT_0 {
+		return false, 0
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(handle, &code); err != nil {
+		return true, 1
+	}
+	return true, code
+}
+
+func waitForRelaunch(pid uint32, allowCleanExit bool, probe func() relaunchState) error {
+	child, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return errRelaunchExited
+	}
+	defer windows.CloseHandle(child)
+	return waitForRelaunchLoop(
+		relaunchReadyTimeout,
+		relaunchReadyPoll,
+		relaunchWindowSettle,
+		probe,
+		func() (bool, uint32) { return probeProcessExited(child) },
+		allowCleanExit,
+	)
+}
+
+func waitForRelaunchLoop(
+	timeout, poll, settle time.Duration,
+	probe func() relaunchState,
+	exited func() (bool, uint32),
+	allowCleanExit bool,
+) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	var settlingSince time.Time
+	for {
+		if dead, code := exited(); dead {
+			if allowCleanExit && code == 0 {
+				return nil
+			}
+			return fmt.Errorf("%w (exit %d)", errRelaunchExited, code)
+		}
+		switch probe() {
+		case relaunchReady:
+			return nil
+		case relaunchSettling:
+			if settlingSince.IsZero() {
+				settlingSince = time.Now()
+			} else if time.Since(settlingSince) >= settle {
+				return nil
+			}
+		default:
+			settlingSince = time.Time{}
+		}
+		select {
+		case <-deadline.C:
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
 // runInstaller reports whether the app was told to exit and needs recovery/relaunch.
-func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent windows.Handle) (bool, error) {
+func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent windows.Handle) (*installMutex, bool, error) {
 	path, err := windows.UTF16PtrFromString(stage.path())
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	// Deny writes and deletion between WinVerifyTrust and CreateProcess.
 	h, err := windows.CreateFile(path, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	defer windows.CloseHandle(h)
 	if err := VerifyDownload(stage.path()); err != nil {
-		return false, fmt.Errorf("%w: %w", errRejectedInstaller, err)
+		if errors.Is(err, errTransientVerify) {
+			return nil, false, err
+		}
+		return nil, false, fmt.Errorf("%w: %w", errRejectedInstaller, err)
 	}
 	if err := inno.CheckRunning(); err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if !interactive && !u.automaticUpdatesEnabled() {
-		return false, errAutomaticUpdatesDisabled
+		return nil, false, errAutomaticUpdatesDisabled
 	}
 	cmd := inno.Command(stage.path(), UpgradeLogFile, interactive)
+	guard, err := acquireInstallMutex()
+	if err != nil {
+		return nil, false, err
+	}
 	if _, err := fmt.Fprintln(os.Stdout, "ready"); err != nil {
-		return false, err
+		guard.Close()
+		return nil, false, err
 	}
 	os.Stdout.Close()
 	event, err := windows.WaitForSingleObject(parent, 60000)
 	if err != nil {
-		return true, fmt.Errorf("%w: %w", ErrShutdownTimeout, err)
+		return guard, true, fmt.Errorf("%w: %w", ErrShutdownTimeout, err)
 	}
 	if event != windows.WAIT_OBJECT_0 {
-		return true, ErrShutdownTimeout
+		return guard, true, ErrShutdownTimeout
 	}
 
 	slog.Info("starting installer", "version", stage.UpdateVersion, "log", UpgradeLogFile)
-	return true, inno.Run(cmd)
+	return guard, true, inno.Run(cmd)
 }
 
 func finishInstall(stage *stagedUpdate, result error, beforeRelaunch func(error), relaunch func() error) error {

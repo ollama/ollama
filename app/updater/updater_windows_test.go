@@ -77,6 +77,153 @@ func TestTransientWindowsVerifyErrors(t *testing.T) {
 	}
 }
 
+func TestTransientVerifyKeepsStageOnInstall(t *testing.T) {
+	setupUpdateTest(t)
+	oldVerify := VerifyDownload
+	t.Cleanup(func() { VerifyDownload = oldVerify })
+	bundle := filepath.Join(UpdateStageDir, "update-1", "OllamaSetup.exe")
+	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bundle, []byte("signed installer"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	publishFixture(t, bundle)
+
+	VerifyDownload = func(string) error {
+		return fmt.Errorf("signature verification failed: %w: revocation offline", errTransientVerify)
+	}
+	err := preferenceUpdater(t, true).installPending(false)
+	if !errors.Is(err, errTransientVerify) {
+		t.Fatalf("expected transient verify error, got %v", err)
+	}
+	if errors.Is(err, errRejectedInstaller) {
+		t.Fatalf("transient verify error wrapped as permanent rejection: %v", err)
+	}
+	if _, statErr := os.Stat(bundle); statErr != nil {
+		t.Fatalf("transient verification failure discarded staged installer: %v", statErr)
+	}
+	if !IsUpdatePending() {
+		t.Fatal("transient verification failure discarded ready.json")
+	}
+}
+
+func TestWaitForRelaunch(t *testing.T) {
+	t.Run("ready", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			err := waitForRelaunchLoop(5*time.Second, 50*time.Millisecond, 200*time.Millisecond, func() relaunchState {
+				switch {
+				case time.Since(start) >= 150*time.Millisecond:
+					return relaunchReady
+				case time.Since(start) >= 100*time.Millisecond:
+					return relaunchSettling
+				default:
+					return relaunchPending
+				}
+			}, func() (bool, uint32) { return false, 0 }, false)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := time.Since(start); got != 150*time.Millisecond {
+				t.Fatalf("waited %v, want 150ms", got)
+			}
+		})
+	})
+	t.Run("settling completes without focus", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			err := waitForRelaunchLoop(5*time.Second, 50*time.Millisecond, 200*time.Millisecond, func() relaunchState {
+				if time.Since(start) >= 100*time.Millisecond {
+					return relaunchSettling
+				}
+				return relaunchPending
+			}, func() (bool, uint32) { return false, 0 }, false)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := time.Since(start); got != 300*time.Millisecond {
+				t.Fatalf("waited %v, want 300ms", got)
+			}
+		})
+	})
+	t.Run("early exit fails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			err := waitForRelaunchLoop(5*time.Second, 50*time.Millisecond, 200*time.Millisecond, func() relaunchState {
+				return relaunchPending
+			}, func() (bool, uint32) {
+				return time.Since(start) >= 100*time.Millisecond, 1
+			}, false)
+			if !errors.Is(err, errRelaunchExited) {
+				t.Fatalf("expected errRelaunchExited, got %v", err)
+			}
+		})
+	})
+	t.Run("clean exit allowed on shutdown timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			err := waitForRelaunchLoop(5*time.Second, 50*time.Millisecond, 200*time.Millisecond, func() relaunchState {
+				return relaunchPending
+			}, func() (bool, uint32) {
+				return true, 0
+			}, true)
+			if err != nil {
+				t.Fatalf("expected nil for clean handoff exit on shutdown timeout, got %v", err)
+			}
+		})
+	})
+	t.Run("timeout succeeds while running", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			err := waitForRelaunchLoop(time.Second, 50*time.Millisecond, 200*time.Millisecond, func() relaunchState {
+				return relaunchPending
+			}, func() (bool, uint32) {
+				return false, 0
+			}, false)
+			if err != nil {
+				t.Fatalf("unexpected error on timeout: %v", err)
+			}
+			if got := time.Since(start); got != time.Second {
+				t.Fatalf("waited %v, want 1s", got)
+			}
+		})
+	})
+}
+
+func TestInstallMutexAndWait(t *testing.T) {
+	guard, err := acquireInstallMutex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+
+	// The helper's own relaunched child must bypass the mutex.
+	t.Setenv(updateRelaunchEnv, "1")
+	WaitForInstall()
+	if os.Getenv(updateRelaunchEnv) != "" {
+		t.Fatal("relaunch bypass did not consume env")
+	}
+
+	// Concurrent launches wait until the install mutex is released.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		WaitForInstall()
+	}()
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-done:
+		t.Fatal("WaitForInstall returned while install mutex was still held")
+	default:
+	}
+	guard.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitForInstall did not unblock after install mutex closed")
+	}
+}
+
 func TestFinishInstall(t *testing.T) {
 	for _, outcome := range []string{"success", "setup error", "shutdown timeout", "relaunch error"} {
 		t.Run(outcome, func(t *testing.T) {

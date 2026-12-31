@@ -138,6 +138,8 @@ func main() {
 	slog.SetDefault(slog.New(handler))
 	logStartup()
 
+	waitForPendingUpdate()
+
 	// On Windows, check if another instance is running and send URL to it
 	// Do this after logging is set up so we can debug issues
 	if runtime.GOOS == "windows" && urlSchemeRequest != "" {
