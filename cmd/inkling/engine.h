@@ -19,7 +19,7 @@ struct Runner {
     int linearHistory = -1;
     Device::Kernel start, transfer, carry, prepare, compress, control, normalize, project,
         prologue, attend, bias, prefill, merge, output, residual, router, route, pack, up, activate,
-        down, combine, head, maxima, argmax;
+        down, decodeUp, decodeDown, combine, head, maxima, argmax;
     Device::Kernel gather, matrix, sort, capture, linear, norm, conv, rope, gate, choose, mix, recurrent, shift, pick;
 
     void init(const char *src, bool gguf, uint ctx, uint parallel) {
@@ -51,6 +51,9 @@ struct Runner {
 #ifndef __APPLE__
         pack = gpu.compile("pack_input");
         if (gpu.grouped) gather = gpu.compile("gather");
+#else
+        decodeUp = gpu.compile("decode_up");
+        decodeDown = gpu.compile("decode_down");
 #endif
         up = gpu.compile("expert_up");
         activate = gpu.compile("activate");
@@ -314,6 +317,8 @@ struct Runner {
             gpu.launch(gather, s, 8, 128, tiles);
             s.op = 0;
         }
+#else
+        if (s.grouped==1) kernel = kernel==up ? decodeUp : decodeDown;
 #endif
         gpu.launch(kernel, s, packed && s.grouped>1 ? D/128 : D/64, 128, tiles);
     }
@@ -513,13 +518,13 @@ struct Runner {
             if (tiled || s.slices) {
 #ifdef __APPLE__
                 run(bias, 48);
-                uint groups = 24, threads = 32;
+                // Visit adjacent query tiles of a head together to reuse its KV pages.
+                gpu.launch(prefill, s, tiles, 32, 24*std::max(1u,s.slices));
 #else
                 if (s.slices) run(bias, 48);
                 else gpu.relative(weights.layers[i].relative,s.rows,n);
-                uint groups = 8, threads = s.slices ? 96 : 192;
+                gpu.launch(prefill, s, 8*std::max(1u,s.slices), s.slices ? 96 : 192, tiles);
 #endif
-                gpu.launch(prefill, s, groups*std::max(1u,s.slices), threads, tiles);
                 if (s.slices) run(merge, 24);
                 s.slices = 0;
             } else {

@@ -19,9 +19,9 @@ KERNEL(draft_linear) {
                 s.width == 4096 ? dense<4096>(x,stride,w,n,16,LANE) :
                 s.width == 6912 ? dense<6912>(x,stride,w,n,16,LANE) :
                                   dense<4*D>(x,stride,w,n,16,LANE);
-    for (uint i=0; i<Results; i++) {
+    for (uint i=0; i<Results; i+=ResultWidth) {
         uint r = p.row(i,LANE);
-        if (r<n) s.dest[(first+r)*stride+col+p.col(i,LANE)] = bf(p.v[i]);
+        if (r<n) p.store(s.dest+(first+r)*stride+col+p.col(i,LANE),i);
     }
 }
 #endif
@@ -59,8 +59,21 @@ KERNEL(draft_norm) {
     float scale = rms(DR.h,t,partial);
     for (uint i=t; i<D; i+=256) {
         DR.normalized[i] = bf(float(DR.h[i])*scale*float(w[i]));
-        if (s.op == Selector) X.input[0][i] = DR.normalized[i];
+        if (s.op == Selector && (Tile==16 || !s.screen)) X.input[0][i] = DR.normalized[i];
     }
+#if __CUDA_ARCH__ == 1200
+    // Pack each eight-row draft once for all vocabulary tiles. The expert
+    // workspace is free until the target starts verifying these proposals.
+    if (s.op == Selector && s.screen) {
+        SYNC();
+        uint *packed = s.rows[rowID/8*8].bank.staged;
+        for (uint i=t; i<D/4; i+=256) {
+            const bf *v = DR.normalized+4*i;
+            packed[i/4*32+rowID%8*4+i%4] = e4(float(v[0]),float(v[1])) |
+                (uint(e4(float(v[2]),float(v[3])))<<16);
+        }
+    }
+#endif
 }
 
 // The two-tap convolution resets at the start of every proposal block.

@@ -39,6 +39,11 @@ FN float simd_sum(float x) {
     for (int i=16; i; i/=2) x += __shfl_xor_sync(0xffffffff,x,i);
     return x;
 }
+// Quantization maxima are nonnegative, so their unsigned bits have the
+// same ordering. One warp reduction replaces five shuffle/compare pairs.
+FN float maxMagnitude(float x) {
+    return asfloat(__reduce_max_sync(0xffffffff,bits(x)));
+}
 FN float simd_max(float x) {
     for (int i=16; i; i/=2) x = fmaxf(x,__shfl_xor_sync(0xffffffff,x,i));
     return x;
@@ -102,12 +107,26 @@ FN float fp8(uchar x) {
 // A SIMD group computes 16 columns for a tile of input rows. Keep
 // single-token decoding on the simpler vector path.
 #ifdef __METAL_VERSION__
-enum { Results = 8 };
+enum { Results = 8, ResultWidth = 4 };
 #else
-enum { Results = 4 };
+enum { Results = 4, ResultWidth = 1 };
 #endif
 struct Product {
     float v[32];
+
+    // A Metal lane owns four adjacent columns. CUDA lanes and single
+    // token projections write one value at a time.
+    template<typename T>
+    FN void store(GPU T *dst, uint i, bool tiled = true) const {
+#ifdef __METAL_VERSION__
+        if (tiled) {
+            *(device vec<T,4> *)dst = vec<T,4>(float4(v[i],v[i+1],v[i+2],v[i+3]));
+            return;
+        }
+#endif
+        *dst = T(v[i]);
+    }
+
     FN uint row(uint i, uint lane) const {
 #ifdef __METAL_VERSION__
         return lane/2%4+lane/16*4+i/4*8;
@@ -476,7 +495,7 @@ FN void projection(PARAM s, uint first, uint col, uint lane) {
     if (tile) p = dense<width>(x,sizeof(Row)/2,w,n,cols,lane);
     else p.v[0] = product<width>(x,w,lane);
     #pragma unroll
-    for (uint u=0; u<Results; ++u) {
+    for (uint u=0; u<Results; u+=ResultWidth) {
         if (!tile && (lane || u)) continue;
         uint k = tile ? p.row(u,lane) : 0, c = tile ? p.col(u,lane) : 0;
         if (k >= n || c >= cols) continue;
@@ -485,7 +504,7 @@ FN void projection(PARAM s, uint first, uint col, uint lane) {
         GPU History &hist = s.history[token.slot*s.tail+token.pos%s.tail];
         GPU bf *dst = Output ? hist.residual[0] : j==0 ? row.q : j==1 ? row.rel :
                       j==2 ? row.gate : j==3 ? row.sink : j<6 ? hist.kv[j-4] : row.dyn[j-6];
-        dst[i+c] = bf(p.v[u]);
+        p.store(dst+i+c,u,tile);
     }
 }
 
@@ -818,7 +837,7 @@ KERNEL(pack_input) {
     if (L.up.format == MX) {
         for (uint i=t; i<width; i+=256) {
             float v = float(src[i]);
-            float m = simd_max(abs(v));
+            float m = maxMagnitude(abs(v));
             float scale = m ? exp2(ceil(log2(m/448.f))) : 1.f;
 #if __CUDA_ARCH__ == 1200
             if (s.grouped) {
@@ -843,11 +862,11 @@ KERNEL(pack_input) {
         #pragma unroll
         for (uint j=0; j<16; j++) m = max(m,abs(float(block[j])));
     }
-    float peak = simd_max(m);
+    float peak = maxMagnitude(m);
     SHARED float partial[8];
     if (!LANE) partial[t/32] = peak;
     SYNC();
-    peak = simd_max(LANE < 8 ? partial[LANE] : 0.f);
+    peak = maxMagnitude(LANE < 8 ? partial[LANE] : 0.f);
     if (!t) X.outer[groupX] = peak;
     if (i >= width) return;
     float normalizer = peak ? 1536.f/peak : 1.f;
@@ -978,7 +997,7 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
         dense<width,true,true,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base,tile) :
         dense<width,true,false,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base,tile);
     #pragma unroll
-    for (uint i=0; i<Results*Tiles*groups; i+=Tile==16 ? 4 : 1) {
+    for (uint i=0; i<Results*Tiles*groups; i+=ResultWidth) {
         uint r = p.row(i%Results,lane)+i/Results%Tiles*Tile;
         if (r >= n) continue;
         uint pair = pairs[r];
@@ -1011,9 +1030,15 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
     }
 }
 
+#ifdef __METAL_VERSION__
+// Keep the large prompt tile out of the single-tile Metal pipeline.
+KERNEL(decode_up)   { grouped<false,1>(s,rowID,groupX*64+t/32*16,LANE); }
+KERNEL(decode_down) { grouped<true,1>(s,rowID,groupX*64+t/32*16,LANE); }
+#endif
+
 KERNEL(expert_up) {
     if (s.grouped>1) return grouped<false,ExpertRows/Tile>(s,rowID,groupX*64+t/32*16,LANE);
-    if (s.grouped) return grouped<false,1>(s,rowID,groupX*64+t/32*16,LANE);
+    if (Tile==8 && s.grouped) return grouped<false,1>(s,rowID,groupX*64+t/32*16,LANE);
     float v = expert<false>(X,L.up,L.up.format,COL,LANE);
     if (!LANE) X.output[COL/D][COL%D] = bf(v);
 }
@@ -1025,7 +1050,7 @@ KERNEL(activate) {
 }
 KERNEL(expert_down) {
     if (s.grouped>1) return grouped<true,ExpertRows/Tile>(s,rowID,groupX*64+t/32*16,LANE);
-    if (s.grouped) return grouped<true,1>(s,rowID,groupX*64+t/32*16,LANE);
+    if (Tile==8 && s.grouped) return grouped<true,1>(s,rowID,groupX*64+t/32*16,LANE);
     float v = expert<true>(X,L.down,L.down.format,COL,LANE);
     if (!LANE) X.output[COL/D][COL%D] = bf(v);
 }
@@ -1092,29 +1117,24 @@ KERNEL(head) {
     Product p = {};
     if (s.op==Selector && s.screen) {
 #if __CUDA_ARCH__ == 1200
-        const bf *src = x+LANE/4*(sizeof(Row)/2)+LANE%4*4;
+        const uint *src = s.rows[first].bank.staged+LANE;
         const uint4 *w = (const uint4 *)s.screen+column*D+LANE;
         #pragma unroll 4
         for (uint j=0; j<D; j+=32) {
-            uint4 a=w[j];
-            uint v[2];
-            for (uint k=0; k<2; k++) {
-                auto z=src+j+16*k;
-                v[k]=e4(float(z[0]),float(z[1]))|(uint(e4(float(z[2]),float(z[3])))<<16);
-            }
+            uint4 a = __ldcs(w+j);
             asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                 : "+f"(p.v[0]),"+f"(p.v[1]),"+f"(p.v[2]),"+f"(p.v[3])
-                : "r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(v[0]),"r"(v[1]));
+                : "r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(src[2*j]),"r"(src[2*j+32]));
         }
         for (uint u=0; u<4; u++) p.v[u]*=1.f/256.f;
 #elif defined(__METAL_VERSION__)
         p = dense<D,false,false,1,false,true>(x,sizeof(Row)/2,(device const bf *)(s.screen+i*D),n,16,LANE);
 #endif
     } else p = dense<D>(x,sizeof(Row)/2,s.head+i*D,n,16,LANE);
-    for (uint u=0; u<Results; u++) {
+    for (uint u=0; u<Results; u+=ResultWidth) {
         uint r = p.row(u,LANE), c = i+p.col(u,LANE);
-        if (r < n && c < Vocab) s.logits[(first+r)*LogitStride+c] = p.v[u];
+        if (r < n && c < Vocab) p.store(s.logits+(first+r)*LogitStride+c,u);
     }
 }
 

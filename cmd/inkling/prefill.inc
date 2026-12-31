@@ -69,6 +69,9 @@ struct KvPage {
 #endif
 
 KERNEL(prefill) {
+#ifdef __METAL_VERSION__
+    grid = grid.yx; // Metal dispatches query tiles along x for KV reuse.
+#endif
     uint first = TOK.first, limit = first+TOK.count;
 #ifdef __METAL_VERSION__
     uint g = t/2%4+t/16*4, h = groupX%24;
