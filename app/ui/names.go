@@ -110,18 +110,23 @@ var inJSON = regexp.MustCompile(`^[^{]{0,10}\{\s*"\w+"\s*:\s*"([^"\n]+)`)
 // quotes, a label, or a period, or nothing if it has no words, or so many it's
 // something else the model wrote.
 func cleanName(s string) string {
-	const marks = "\"'“”‘’*#.`"
+	const quotes = "\"'“”‘’*`"
+	// A # at the end can be a name's, as in C#, and so can a period at the
+	// start, as in .NET.
+	trim := func(s string) string {
+		return strings.TrimRight(strings.TrimLeft(strings.TrimSpace(s), quotes+"#"), quotes+".")
+	}
 	s = strings.TrimSpace(s)
 	if m := inJSON.FindStringSubmatch(s); m != nil {
 		s = m[1]
 	}
-	s, _, _ = strings.Cut(strings.TrimSpace(strings.Trim(s, marks)), "\n")
-	s = strings.Trim(strings.TrimSpace(s), marks)
+	s, _, _ = strings.Cut(strings.TrimSpace(trim(s)), "\n")
+	s = trim(s)
 	if !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) {
 		return ""
 	}
 	if label, rest, ok := strings.Cut(s, ":"); ok && strings.EqualFold(strings.TrimSpace(label), "title") {
-		s = strings.Trim(strings.TrimSpace(rest), marks)
+		s = trim(rest)
 	}
 	s = strings.TrimSpace(strings.NewReplacer("**", "", "`", "").Replace(s))
 	if len([]rune(s)) > 60 {
@@ -151,7 +156,8 @@ func sentenceCase(title, said string) string {
 		return title
 	}
 	lower, upper := map[string]bool{}, map[string]bool{}
-	for _, w := range strings.FieldsFunc(said, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+	split := func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }
+	for _, w := range strings.FieldsFunc(said, split) {
 		if strings.ToLower(w) == w {
 			lower[w] = true
 		} else if titled(w) {
@@ -159,8 +165,12 @@ func sentenceCase(title, said string) string {
 		}
 	}
 	for i, w := range words[1:] {
-		if k := strings.ToLower(w); titled(w) && (lower[k] || !upper[k]) {
-			words[i+1] = k
+		if !titled(w) {
+			continue
+		}
+		// "Python," and "Alice's" are Python and Alice in the conversation.
+		if k := strings.ToLower(strings.FieldsFunc(w, split)[0]); lower[k] || !upper[k] {
+			words[i+1] = strings.ToLower(w)
 		}
 	}
 	return strings.Join(words, " ")

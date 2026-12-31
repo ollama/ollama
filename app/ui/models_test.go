@@ -193,6 +193,9 @@ func TestCleanName(t *testing.T) {
 		"{\n}":                                                            "",
 		"None\n\nWait, let me reconsider":                                 "None",
 		"I need to respond to the user. They said they don't have either": "",
+		"Introduction to C#":                                              "Introduction to C#",
+		".NET dependency injection.":                                      ".NET dependency injection",
+		"# .NET basics":                                                   ".NET basics",
 	} {
 		if got := cleanName(in); got != want {
 			t.Errorf("cleanName(%q) = %q, want %q", in, got, want)
