@@ -16,6 +16,10 @@ func TestSentenceCase(t *testing.T) {
 		{"Fix the cart total", "User: Fix The Cart", "Fix the cart total"},
 		{"Set Up iPhone Backup", "User: set up my iPhone backup", "Set up iPhone backup"},
 		{"Plan a Trip to Lisbon", "User: plan a trip to Lisbon", "Plan a trip to Lisbon"},
+		{"Comparing Python, Ruby and Go", "User: compare Python, Ruby and Go", "Comparing Python, Ruby and Go"},
+		{"Planning Alice's Trip To Lisbon", "User: plan Alice's trip to Lisbon", "Planning Alice's trip to Lisbon"},
+		{"Learning C# With Visual Studio", "User: teach me C# with Visual Studio", "Learning C# with Visual Studio"},
+		{"List Of Eggs, Milk And Bread", "User: list eggs, milk and bread", "List of eggs, milk and bread"},
 	} {
 		if got := sentenceCase(c.title, c.said); got != c.want {
 			t.Errorf("sentenceCase(%q) = %q, want %q", c.title, got, c.want)
