@@ -221,41 +221,6 @@ func TestOnboardingVersionDefaultsAndMigration(t *testing.T) {
 	})
 }
 
-func TestClaudeDesktopUsedDefaultsAndMigration(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "claude-history.db")
-	db, err := newDatabase(dbPath)
-	if err != nil {
-		t.Fatalf("failed to create database: %v", err)
-	}
-	defer db.Close()
-
-	settings, err := db.getSettings()
-	if err != nil {
-		t.Fatalf("failed to read settings: %v", err)
-	}
-	if settings.ClaudeDesktopUsed {
-		t.Fatal("expected fresh installs to have no Claude Desktop history")
-	}
-
-	if _, err := db.conn.Exec(`
-		ALTER TABLE settings DROP COLUMN claude_desktop_used;
-		UPDATE settings SET schema_version = 17;
-	`); err != nil {
-		t.Fatalf("failed to seed v17 settings row: %v", err)
-	}
-	if err := db.migrate(); err != nil {
-		t.Fatalf("migration from v17 to v18 failed: %v", err)
-	}
-
-	settings, err = db.getSettings()
-	if err != nil {
-		t.Fatalf("failed to read migrated settings: %v", err)
-	}
-	if settings.ClaudeDesktopUsed {
-		t.Fatal("expected existing installs to start with no inferred Claude Desktop history")
-	}
-}
-
 func TestChatDeletionWithCascade(t *testing.T) {
 	t.Run("chat deletion cascades to related messages", func(t *testing.T) {
 		tmpDir := t.TempDir()
@@ -289,7 +254,7 @@ func TestChatDeletionWithCascade(t *testing.T) {
 		}
 
 		// Save the chat with messages
-		if err := db.saveChat(testChat); err != nil {
+		if err := db.saveChat(testChat, 0); err != nil {
 			t.Fatalf("failed to save test chat: %v", err)
 		}
 
@@ -564,37 +529,71 @@ func loadV2Schema(t *testing.T, dbPath string) *database {
 	return &database{conn: conn}
 }
 
-func TestCodexDesktopUsedMigration(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "codex-intro.db")
-	db, err := newDatabase(dbPath)
+// TestChatColumns checks a chat keeps its folder, and whether it's pinned or
+// archived.
+func TestChatColumns(t *testing.T) {
+	db, err := newDatabase(filepath.Join(t.TempDir(), "db.sqlite"))
 	if err != nil {
-		t.Fatalf("failed to create database: %v", err)
+		t.Fatal(err)
 	}
 	defer db.Close()
+	if err := db.saveChat(Chat{ID: "a", Title: "A", CreatedAt: time.Now(), Folder: "/work", ApprovalMode: "auto", Pinned: true, Messages: []Message{{Role: "user"}}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if chat, err := db.getChat("a"); err != nil || chat.Folder != "/work" || chat.ApprovalMode != "auto" || !chat.Pinned || chat.Archived {
+		t.Errorf("chat = %+v, %v", chat, err)
+	}
+	if list, err := db.getAllChats(); err != nil || len(list) != 1 || list[0].Folder != "/work" || list[0].ApprovalMode != "auto" || !list[0].Pinned || list[0].Archived {
+		t.Errorf("list = %+v, %v", list, err)
+	}
+}
 
-	settings, err := db.getSettings()
+// TestMigrationFromV19 checks that chats and settings survive the upgrade
+// from the last release, while the cached account is removed.
+func TestMigrationFromV19(t *testing.T) {
+	db, err := newDatabase(filepath.Join(t.TempDir(), "db.sqlite"))
 	if err != nil {
-		t.Fatalf("failed to read settings: %v", err)
+		t.Fatal(err)
 	}
-	if settings.CodexDesktopUsed {
-		t.Fatal("expected fresh installs to have no ChatGPT intro acknowledgment")
-	}
-
+	defer db.Close()
 	if _, err := db.conn.Exec(`
-		ALTER TABLE settings DROP COLUMN codex_desktop_used;
-		UPDATE settings SET schema_version = 18;
+		ALTER TABLE settings DROP COLUMN appearance;
+		ALTER TABLE settings DROP COLUMN developer_mode;
+		ALTER TABLE chats DROP COLUMN folder;
+		ALTER TABLE chats DROP COLUMN approval_mode;
+		ALTER TABLE chats DROP COLUMN pinned;
+		ALTER TABLE chats DROP COLUMN archived;
+		CREATE TABLE users (
+			name TEXT NOT NULL DEFAULT '',
+			email TEXT NOT NULL DEFAULT '',
+			plan TEXT NOT NULL DEFAULT '',
+			cached_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		INSERT INTO users (name, email) VALUES ('Sam', 'sam@example.com');
+		INSERT INTO chats (id, title) VALUES ('a', 'A');
+		INSERT INTO messages (chat_id, role, content) VALUES ('a', 'user', 'hi');
+		UPDATE settings SET selected_model = 'llama4', schema_version = 19;
 	`); err != nil {
-		t.Fatalf("failed to seed v18 settings row: %v", err)
+		t.Fatal(err)
 	}
-	if err := db.migrate(); err != nil {
-		t.Fatalf("migration from v18 to v19 failed: %v", err)
+	if err := db.init(); err != nil {
+		t.Fatal(err)
 	}
-
-	settings, err = db.getSettings()
+	settings, err := db.getSettings()
+	if err != nil || settings.SelectedModel != "llama4" || settings.Appearance != "" || settings.DeveloperMode {
+		t.Errorf("settings = %+v, %v", settings, err)
+	}
+	chat, err := db.getChat("a")
 	if err != nil {
-		t.Fatalf("failed to read migrated settings: %v", err)
+		t.Fatal(err)
 	}
-	if settings.CodexDesktopUsed {
-		t.Fatal("expected existing installs to start with no inferred ChatGPT intro acknowledgment")
+	if chat.Title != "A" || chat.Folder != "" || chat.ApprovalMode != "ask" || chat.Pinned || chat.Archived {
+		t.Errorf("chat = %+v", chat)
+	}
+	if len(chat.Messages) != 1 || chat.Messages[0].Content != "hi" {
+		t.Errorf("messages = %+v", chat.Messages)
+	}
+	if n := countRows(t, db, "sqlite_master WHERE name = 'users'"); n != 0 {
+		t.Error("the cached account is still there")
 	}
 }

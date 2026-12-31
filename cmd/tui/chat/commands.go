@@ -2,14 +2,17 @@ package chat
 
 import (
 	"context"
-	"fmt"
+	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/cmd/tui"
 )
 
 type Command struct {
@@ -47,27 +50,18 @@ func (c Catalog) Resolve(text string) Invocation {
 	return cmd.Resolve(cmd.Name, arg)
 }
 
-func (c Catalog) help() string {
-	var b strings.Builder
-	for _, cmd := range c {
-		names := strings.Join(append([]string{cmd.Name}, cmd.Aliases...), " ")
-		fmt.Fprintf(&b, "%-18s  %s\n", names, cmd.Description)
-	}
-	return strings.TrimSuffix(b.String(), "\n")
-}
-
 // Local handlers only see values captured on the event loop.
 type Snapshot struct {
 	Preferences
-	Request                       *api.ChatRequest
-	Width                         int
-	Model, Reviewer, Effort, Help string
-	Mode, EffectiveMode           agent.ApprovalMode
-	SuppressThinking              bool
+	Request                 *api.ChatRequest
+	Width                   int
+	Model, Reviewer, Effort string
+	Mode, EffectiveMode     agent.ApprovalMode
+	SuppressThinking        bool
 }
 
 func (s State) Snapshot() Snapshot {
-	v := Snapshot{Preferences: s.Preferences, Model: s.Model, Reviewer: s.Reviewer, Effort: s.ThinkingEffort, SuppressThinking: s.SuppressThinking, Help: s.Commands.help()}
+	v := Snapshot{Preferences: s.Preferences, Model: s.Model, Reviewer: s.Reviewer, Effort: s.ThinkingEffort, SuppressThinking: s.SuppressThinking}
 	if s.Permissions != nil {
 		v.Mode = s.Permissions.Mode()
 		v.EffectiveMode = s.Permissions.EffectiveMode(s.Reviewer != "")
@@ -85,7 +79,8 @@ type Local struct {
 
 type Work struct {
 	Run         func(context.Context) (Result, error)
-	Picker      bool
+	Opens       bool   // It shows something to look at, and prints nothing.
+	Doing       string // what it does, in a word, while it runs
 	BeforeStart ReplyAction
 }
 
@@ -109,11 +104,17 @@ type DisplayChange struct {
 }
 
 func (d DisplayChange) apply(m *chatModel) tea.Cmd {
-	before := m.state.Preferences
-	m.state.Preferences, m.notice = d.Preferences, d.Notice
-	if before.WordWrap != d.WordWrap || before.HideThinking != d.HideThinking {
-		return m.transcript.reflow(m.state, m.layout)
+	m.state.Preferences = d.Preferences
+	t := &m.transcript
+	if on := !d.HideThinking && !m.state.SuppressThinking; on != t.thinking {
+		t.thinking, t.stale, t.live.held = on, true, false
 	}
+	before := m.layout.text()
+	m.layout.widest = d.Width
+	if t.size = m.layout; m.layout.text() != before {
+		t.resized, t.stale, t.live.held = true, true, false
+	}
+	m.confirm(d.Notice)
 	return nil
 }
 
@@ -154,60 +155,118 @@ func (ReviewerSelected) apply(m *chatModel) tea.Cmd {
 	mode := policy.EffectiveMode(m.state.Reviewer != "")
 	text := "Approval mode: " + mode.String()
 	if mode == agent.ApprovalModeAuto {
-		text += " · reviewer " + m.state.Reviewer
+		text += "   reviewer " + m.state.Reviewer
 	}
-	return m.transcript.commandText(text, m.layout)
+	m.transcript.commandText(text)
+	return nil
 }
 
 type NextEffort string
 
 func (effort NextEffort) apply(m *chatModel) tea.Cmd {
 	m.pendingEffort = string(effort)
-	return Notice("Model effort " + effort + " for the next request").apply(m)
+	return nil
 }
 
 type CopyAnswer struct{}
 
 func (CopyAnswer) apply(m *chatModel) tea.Cmd {
 	if m.transcript.lastAnswer == "" {
-		return Notice("No response to copy").apply(m)
+		return Notice("No response to copy.").apply(m)
 	}
-	return copyCountedCmd(m.ctx, m.transcript.lastAnswer)
+	return copyCmd(m.ctx, m.transcript.lastAnswer)
 }
 
 type Exit struct{}
 
-func (Exit) apply(*chatModel) tea.Cmd { return tea.Quit }
+// Exit stops the answer first, so what it did so far is on screen.
+func (Exit) apply(m *chatModel) tea.Cmd {
+	if m.turn == nil || m.quitting {
+		return m.leave(tea.Quit)
+	}
+	m.quitting = true
+	return m.stop()
+}
 
 // Picker selections and shortcuts keep the composer's existing draft.
 func (m *chatModel) dispatch(in Input, fromComposer bool) tea.Cmd {
-	var invocation Invocation
 	if len(in.Images) == 0 {
-		invocation = m.state.Commands.Resolve(in.Text)
+		in.Command = m.state.Commands.Resolve(in.Text)
 	}
-	if local, ok := invocation.(Local); ok && (!local.IdleOnly || m.turn == nil) {
-		if m.turn != nil || local.WhenIdle == nil {
-			return m.runLocal(local, in.Text, fromComposer)
-		}
-		invocation = *local.WhenIdle
+	if m.back.on && fromComposer && !toModel(in.Command) {
+		m.leaveBack()
+		return m.dispatch(in, true)
 	}
-	if m.turn != nil {
-		if invocation != nil {
-			name, _ := SplitCommand(in.Text)
-			m.notice = "Press enter after this response to run " + name
-		}
+	if name, _ := SplitCommand(in.Text); in.Command == nil && mistyped(name) {
+		m.notice = "No command " + name + "."
 		return nil
 	}
-	in.Command = invocation
-	if !fromComposer {
+	var d draft
+	if fromComposer {
+		d = m.composer.draft
+		m.composer.reset()
+	}
+	local, ok := in.Command.(Local)
+	if m.turn != nil && (!ok || local.IdleOnly) {
+		if !fromComposer {
+			d.input = []rune(in.Text)
+		}
+		m.queued = append(m.queued, queuedInput{d, in})
+		return nil
+	}
+	return m.begin(in, d)
+}
+
+// begin runs an input that's ready, without disturbing a newer draft.
+func (m *chatModel) begin(in Input, d draft) tea.Cmd {
+	if local, ok := in.Command.(Local); ok {
+		if m.turn != nil || local.WhenIdle == nil {
+			return m.runLocal(local, in.Text, len(d.input) > 0)
+		}
+		in.Command = *local.WhenIdle
+	}
+	if len(d.input) == 0 {
 		return m.start(in)
 	}
-	raw := strings.TrimSpace(string(m.composer.input))
-	m.composer.reset()
 	if m.state.History {
 		m.composer.remember(in.Text)
 	}
-	return tea.Sequence(m.transcript.user(raw, m.layout), m.start(in))
+	if work, ok := in.Command.(Work); ok && work.Opens {
+		return m.start(in)
+	}
+	if !toModel(in.Command) {
+		m.transcript.user(strings.TrimSpace(string(d.input)))
+		return m.start(in)
+	}
+	m.sentID++
+	in.ID = m.sentID
+	if m.back.on {
+		in.Back = m.sent[m.back.at].id
+		start := m.start(in)
+		m.turn.replacing = &replacement{at: m.back.at, draft: d}
+		m.back = goingBack{}
+		return start
+	}
+	m.send(d)
+	return m.start(in)
+}
+
+var commandName = regexp.MustCompile(`^/[a-z][a-z_-]*$`)
+
+// mistyped is a command that doesn't exist, rather than a message about a path.
+func mistyped(name string) bool {
+	if !commandName.MatchString(name) {
+		return false
+	}
+	_, err := os.Stat(name)
+	return err != nil
+}
+
+// toModel reports whether the model gets a message, rather than a command
+// running here.
+func toModel(invocation Invocation) bool {
+	_, skill := invocation.(Skill)
+	return invocation == nil || skill
 }
 
 func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cmd {
@@ -220,29 +279,26 @@ func (m *chatModel) runLocal(local Local, text string, fromComposer bool) tea.Cm
 		snapshot.Effort = m.pendingEffort
 	}
 	result := local.Run(snapshot)
-	if fromComposer {
-		m.composer.reset()
-	}
 	m.notice = ""
-	var echo, print, action tea.Cmd
+	// Above an answer that fills the screen, nobody would see it.
+	if m.turn != nil && result.Text != "" && m.transcript.rows+strings.Count(result.Text, "\n")+1 >= m.layout.height {
+		output := tui.TerminalText(result.Text)
+		return m.openPage(tui.TerminalText(text), func(width int) []string {
+			return strings.Split(ansi.Wrap(output, width, ""), "\n")
+		})
+	}
 	if result.Text != "" {
+		m.transcript.commit(m.state.WordWrap) // What's written of the answer comes first.
 		if fromComposer {
 			if m.state.History {
 				m.composer.remember(text)
 			}
-			echo = m.transcript.user(text, m.layout)
+			m.transcript.user(text)
 		}
-		print = m.transcript.commandText(result.Text, m.layout)
-		if m.transcript.live.screen == liveReader && result.Action == nil {
-			name, _ := SplitCommand(text)
-			m.transcript.page = commandPage(name, result.Text)
-		}
+		m.transcript.commandText(result.Text)
 	}
 	if result.Action != nil {
-		action = result.Action.apply(m)
+		return result.Action.apply(m)
 	}
-	if echo == nil && print == nil {
-		return action
-	}
-	return tea.Sequence(echo, print, action)
+	return nil
 }

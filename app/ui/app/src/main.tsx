@@ -1,36 +1,26 @@
 import { StrictMode } from "react";
-import ReactDOM from "react-dom/client";
-import { RouterProvider, createRouter } from "@tanstack/react-router";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { routeTree } from "./routeTree.gen";
-import { queryClient } from "./lib/queryClient";
-import { userQueryOptions } from "./hooks/useUser";
-import { StreamingProvider } from "./contexts/StreamingContext";
+import { createRoot } from "react-dom/client";
+import App from "./App";
+import { showScrollBars } from "./scrollbars";
+import { boot } from "./store";
+import "./index.css";
 
-void queryClient.prefetchQuery(userQueryOptions);
+// A key an input method used, such as the Return that chooses a word in
+// Japanese, is only for the text. WebKit says so by its code alone, as it
+// comes once the word is in.
+window.addEventListener(
+  "keydown",
+  (e) => {
+    if (e.isComposing || e.keyCode === 229) e.stopImmediatePropagation();
+  },
+  true,
+);
 
-const router = createRouter({
-  routeTree,
-  context: { queryClient },
-});
+boot();
+showScrollBars();
 
-// Register the router instance for type safety
-declare module "@tanstack/react-router" {
-  interface Register {
-    router: typeof router;
-  }
-}
-
-const rootElement = document.getElementById("root")!;
-if (!rootElement.innerHTML) {
-  const root = ReactDOM.createRoot(rootElement);
-  root.render(
-    <StrictMode>
-      <QueryClientProvider client={queryClient}>
-        <StreamingProvider>
-          <RouterProvider router={router} />
-        </StreamingProvider>
-      </QueryClientProvider>
-    </StrictMode>,
-  );
-}
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);

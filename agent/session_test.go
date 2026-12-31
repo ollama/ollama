@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/api"
 )
@@ -17,10 +18,12 @@ type fakeClient struct {
 	calls     int
 	responses [][]api.ChatResponse
 	requests  []*api.ChatRequest
+	delay     time.Duration
 	err       error
 }
 
 func (c *fakeClient) Chat(ctx context.Context, req *api.ChatRequest, fn api.ChatResponseFunc) error {
+	time.Sleep(c.delay)
 	c.requests = append(c.requests, req)
 	if c.calls >= len(c.responses) {
 		return nil

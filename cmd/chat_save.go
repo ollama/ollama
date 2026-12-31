@@ -84,7 +84,7 @@ func loadChatJSON(dir, arg string) ([]api.Message, string, error) {
 			return nil, "", fmt.Errorf("invalid message role %q in %s", msg.Role, name)
 		}
 	}
-	return messages, fmt.Sprintf("Loaded %s · %d messages", name, len(messages)), nil
+	return messages, "Loaded " + name, nil
 }
 
 func saveChatJSON(dir, name string, req api.ChatRequest, hideThinking bool) error {

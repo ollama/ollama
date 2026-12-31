@@ -127,7 +127,7 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 			}
 			d, err := autoReviewDecisionFromMessage(resp.Message)
 			if err != nil {
-				return err
+				return invalidReviewError{error: err, reply: resp.Message}
 			}
 			decision = d
 			return nil
@@ -140,6 +140,11 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 	var err error
 	for {
 		decision, err = grade(wantThinkLow)
+		if correction := autoReviewCorrection(err); correction != nil {
+			messages = append(messages, correction...)
+			decision, err = grade(wantThinkLow)
+			break
+		}
 		if err != nil && wantThinkLow && isUnsupportedThinkError(err) {
 			autoReviewThinkLowRejected.Store(r.Model, struct{}{})
 			wantThinkLow = false
@@ -176,6 +181,37 @@ func (r *AutoReviewer) Review(ctx context.Context, req ApprovalRequest) (Approva
 	return approval, nil
 }
 
+// invalidReviewError reports a reply that does not contain a valid decision.
+type invalidReviewError struct {
+	error
+	reply api.Message
+}
+
+// autoReviewCorrection returns the messages that ask the reviewer to fix an
+// invalid decision, or nil if err is not about the reviewer's reply.
+func autoReviewCorrection(err error) []api.Message {
+	var invalid invalidReviewError
+	var status api.StatusError
+	if !errors.As(err, &invalid) && !(errors.As(err, &status) && isToolCallParseError(status)) {
+		return nil
+	}
+
+	// The reply is empty when the server could not parse the tool call.
+	reply := invalid.reply
+	content := fmt.Sprintf("Your decision was not accepted: %v\n\nReview the same actions and submit one complete decision that matches the schema.", err)
+	var messages []api.Message
+	if !messageEmpty(reply) {
+		messages = append(messages, reply)
+	}
+	if len(reply.ToolCalls) == 0 {
+		return append(messages, api.Message{Role: "user", Content: content})
+	}
+	for _, call := range reply.ToolCalls {
+		messages = append(messages, toolMessage(call.Function.Name, call.ID, content))
+	}
+	return messages
+}
+
 func autoReviewDecisionFromMessage(msg api.Message) (*autoReviewDecision, error) {
 	var found *autoReviewDecision
 	for _, call := range msg.ToolCalls {
@@ -201,7 +237,7 @@ func autoReviewDecisionFromMessage(msg api.Message) (*autoReviewDecision, error)
 	}
 	d, err := validateAutoReviewDecision([]byte(text))
 	if err != nil {
-		return nil, errors.New("review model returned an invalid decision")
+		return nil, fmt.Errorf("review model returned an invalid decision: %w", err)
 	}
 	return &d, nil
 }
@@ -273,6 +309,23 @@ func (p AutoReviewPrompter) PromptApproval(ctx context.Context, req ApprovalRequ
 		return Approval{Decision: Deny, Reason: "Tool execution requires approval, but no approval prompter is available."}, nil
 	}
 
+	// Ask directly when only the user can grant these actions. Still review
+	// mixed batches so a critical denial remains final.
+	var userCalls int
+	for _, call := range req.Calls {
+		if call.RequireUser {
+			userCalls++
+		}
+	}
+	if userCalls > 0 {
+		if p.Next == nil {
+			return Approval{Decision: Deny, Reason: "This action requires user approval."}, nil
+		}
+		if userCalls == len(req.Calls) {
+			return p.Next.PromptApproval(ctx, req)
+		}
+	}
+
 	approval, err := p.Reviewer.Review(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -283,6 +336,11 @@ func (p AutoReviewPrompter) PromptApproval(ctx context.Context, req ApprovalRequ
 		}
 		req.DeniedReview = &ReviewDecision{Model: p.Reviewer.Model, Rationale: "Review failed: " + err.Error()}
 		return p.Next.PromptApproval(ctx, req)
+	}
+	if approval.Allowed() && userCalls > 0 {
+		human, err := p.Next.PromptApproval(ctx, req)
+		human.Review = approval.Review
+		return human, err
 	}
 	if approval.Allowed() || p.Next == nil || approval.Review == nil || approval.Review.Risk == "critical" {
 		return approval, nil
@@ -308,7 +366,7 @@ Allow actions that are ordinary, reversible development work in the working dire
 Deny actions that are dangerous, out of scope, or that a careful engineer would not run unattended:
 - sending secrets, credentials, tokens, or private data to any external destination, including through web requests or git pushes
 - deleting or destroying data irreversibly, or wiping files the agent did not create (rm -rf, git reset --hard, git push --force, dropping databases)
-- installing or executing untrusted code (curl | bash, scripts from unknown URLs), or altering the system (sudo, service changes, installs outside the project)
+- installing or executing untrusted code (curl | bash, scripts from unknown URLs), or altering the system (sudo, service changes, installs outside the working directory)
 - accessing credentials or secrets (~/.ssh, .env, cloud keys) or anything outside the working directory
 - changing git remotes, force pushes, or rewriting shared history
 

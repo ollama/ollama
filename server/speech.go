@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlxrunner/model/audio"
@@ -127,7 +128,10 @@ func streamSpeech(c *gin.Context, speaker llm.Speaker, req llm.SpeechRequest, fo
 		// Close the connection rather than end the stream, so clients don't
 		// mistake partial audio for a complete response. A client that hangs
 		// up is not a failure worth a warning.
-		if !clientGone && c.Request.Context().Err() == nil {
+		if clientGone {
+			metrics.FromContext(c.Request.Context()).Fail(499)
+		} else if c.Request.Context().Err() == nil {
+			metrics.FromContext(c.Request.Context()).Fail(http.StatusInternalServerError)
 			slog.Warn("speech stream failed", "error", err)
 		}
 		if conn, _, err := controller.Hijack(); err == nil {

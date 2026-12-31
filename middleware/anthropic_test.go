@@ -27,15 +27,6 @@ func captureAnthropicRequest(capturedRequest any) gin.HandlerFunc {
 	}
 }
 
-// testProps creates ToolPropertiesMap from a map (convenience function for tests)
-func testProps(m map[string]api.ToolProperty) *api.ToolPropertiesMap {
-	props := api.NewToolPropertiesMap()
-	for k, v := range m {
-		props.Set(k, v)
-	}
-	return props
-}
-
 func TestAnthropicMessagesMiddleware(t *testing.T) {
 	type testCase struct {
 		name string
@@ -167,7 +158,7 @@ func TestAnthropicMessagesMiddleware(t *testing.T) {
 							Parameters: api.ToolFunctionParameters{
 								Type:     "object",
 								Required: []string{"location"},
-								Properties: testProps(map[string]api.ToolProperty{
+								Properties: testPropsMap(map[string]api.ToolProperty{
 									"location": {Type: api.PropertyType{"string"}},
 								}),
 							},
@@ -349,6 +340,12 @@ func TestAnthropicMessagesMiddleware(t *testing.T) {
 			if capturedRequest == nil {
 				t.Fatal("request was not captured")
 			}
+			if capturedRequest.Truncate == nil || *capturedRequest.Truncate {
+				t.Error("expected truncate=false")
+			}
+			if capturedRequest.Shift == nil || *capturedRequest.Shift {
+				t.Error("expected shift=false")
+			}
 
 			// Compare relevant fields
 			if capturedRequest.Model != tc.req.Model {
@@ -431,6 +428,82 @@ func TestAnthropicMessagesMiddleware_InvalidJSON(t *testing.T) {
 	}
 	if errResp.Error.Type != "invalid_request_error" {
 		t.Errorf("expected error type 'invalid_request_error', got %q", errResp.Error.Type)
+	}
+}
+
+func TestAnthropicWriterPreservesToolInput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, input := range []string{`{}`, `null`, `{"z":1e400,"a":[{"id":9007199254740993,"b":true}]}`} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		writer := AnthropicWriter{BaseWriter: BaseWriter{ResponseWriter: ctx.Writer}}
+		chunk := `{"message":{"role":"assistant","tool_calls":[{"id":"call_1","function":{"name":"lookup","arguments":` + input + `}}]},"done":true}`
+		if _, err := writer.Write([]byte(chunk)); err != nil {
+			t.Fatalf("input %s: %v", input, err)
+		}
+		var response struct {
+			Content []struct{ Input json.RawMessage }
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if len(response.Content) != 1 || string(response.Content[0].Input) != input {
+			t.Errorf("want tool input %s, got %s", input, recorder.Body)
+		}
+	}
+}
+
+func TestMiddlewareKeepsArgumentNumbers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const args = `{"id":9007199254740993,"ratio":1.0,"items":[{"z":18446744073709551615,"a":1}],"text":"5"}`
+	quoted, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path, history string
+		handler       gin.HandlerFunc
+	}{
+		{"/v1/chat/completions", `"messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"f","arguments":` + string(quoted) + `}}]}]`, ChatMiddleware()},
+		{"/v1/responses", `"input":[{"role":"user","content":"hi"},{"type":"function_call","call_id":"1","name":"f","arguments":` + string(quoted) + `}]`, ResponsesMiddleware()},
+		{"/v1/messages", `"max_tokens":9,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"1","name":"f","input":` + args + `}]}]`, AnthropicMessagesMiddleware()},
+	} {
+		var body []byte
+		router := gin.New()
+		router.POST(tc.path, tc.handler, func(c *gin.Context) { body, _ = io.ReadAll(c.Request.Body) })
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"m",`+tc.history+`}`)))
+		if !strings.Contains(string(body), `"arguments":`+args) {
+			t.Errorf("%s changed the arguments: %s", tc.path, body)
+		}
+	}
+}
+
+func TestFollowUpChatKeepsArgumentNumbers(t *testing.T) {
+	const args = `{"id":9007199254740993,"items":[{"z":1.0,"a":2}],"query":"x"}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"message":{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":`+args+`}}]},"done":true}`+"\n")
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+	t.Setenv("OLLAMA_AUTH", "")
+
+	check := func(response api.ChatResponse) error {
+		call := response.Message.ToolCalls[0]
+		if got := call.Function.Arguments.String(); got != args {
+			t.Errorf("arguments = %s, want %s", got, args)
+		}
+		if query := extractQueryFromToolCall(&call); query != "x" {
+			t.Errorf("query = %q, want x", query)
+		}
+		return nil
+	}
+	response, err := doFollowUpChat(t.Context(), api.ChatRequest{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = check(response)
+	if err := streamFollowUpChat(t.Context(), api.ChatRequest{}, nil, nil, check); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -526,6 +599,14 @@ func TestAnthropicWriter_ErrorFromRoutes(t *testing.T) {
 			errorPayload:  gin.H{"error": "model is required"},
 			wantErrorType: "invalid_request_error",
 			wantMessage:   "model is required",
+		},
+		{
+			name:          "remote prompt overflow with web search",
+			statusCode:    http.StatusBadRequest,
+			errorPayload:  gin.H{"error": "The prompt is too long: 5010, model maximum context length: 4096 (ref: fixture)"},
+			wantErrorType: "invalid_request_error",
+			wantMessage:   "prompt is too long: 5010 tokens > 4096 maximum",
+			webSearch:     true,
 		},
 		{
 			name:          "500 with gin.H error (internal error)",

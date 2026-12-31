@@ -5,12 +5,75 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 )
+
+func renderMarkdownForView(text string, width int) string {
+	return markdownRenderer{width: width}.render(text)
+}
+
+func TestMarkdownCodeColors(t *testing.T) {
+	defer lipgloss.SetColorProfile(lipgloss.ColorProfile())
+	defer lipgloss.SetHasDarkBackground(lipgloss.HasDarkBackground())
+	const source = "Run `go test` here.\n```sh\ngo test -run \"TestChat\" ./cmd && echo 'done'\n```\nNext"
+	seen := map[string]bool{}
+	for _, profile := range []termenv.Profile{termenv.TrueColor, termenv.ANSI256, termenv.Ascii} {
+		lipgloss.SetColorProfile(profile)
+		for _, dark := range []bool{false, true} {
+			lipgloss.SetHasDarkBackground(dark)
+			got := renderMarkdownForView(source, 80)
+			if text := stripChatANSI(got); text != "Run go test here.\n\n    go test -run \"TestChat\" ./cmd && echo 'done'\n\nNext" {
+				t.Errorf("%v dark=%v changed the text: %q", profile, dark, text)
+			}
+			if colored := got != stripChatANSI(got); colored == (profile == termenv.Ascii) || colored && seen[got] {
+				t.Errorf("%v dark=%v: %q", profile, dark, got)
+			}
+			seen[got] = true
+		}
+	}
+}
+
+func TestShellScrollbackPreservesWhitespace(t *testing.T) {
+	defer lipgloss.SetColorProfile(lipgloss.ColorProfile())
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	const source = "```bash\n\tprintf 'first line\nx'\t# keep\ttabs\n\n```"
+	got := (markdownRenderer{width: 15, scrollback: true}).render(source)
+	if stripChatANSI(got) != "        printf 'first line\n    x'    # keep    tabs" {
+		t.Fatalf("shell highlighting changed the copied command: %q", got)
+	}
+}
 
 func TestRenderMarkdownKeepsLastWordWhenLineFits(t *testing.T) {
 	const line = "Oak trees have deeply furrowed bark."
 	if got := stripChatANSI(renderMarkdownForView(line, len(line))); got != line {
 		t.Fatalf("unexpected wrap: %q", got)
+	}
+}
+
+func TestProseWordWrap(t *testing.T) {
+	for _, tc := range []struct {
+		text, want string
+	}{
+		{"1234567890 next", "1234567890\nnext"},
+		{"  indented   text", "  indented\n  text"},
+		{"👩🏽‍💻 界界 **abc** next", "👩🏽‍💻 界界\nabc next"},
+		{"abcde👩🏽‍💻界e\u0301f", "abcde👩🏽‍💻界\ne\u0301f"},
+		{"# This heading", "This\nheading"},
+	} {
+		got := stripChatANSI(renderMarkdownForView(tc.text, 10))
+		if got != tc.want {
+			t.Errorf("%q wrapped to %q, want %q", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestScrollbackPreservesUnbrokenTokensAndInlineCode(t *testing.T) {
+	const url = "https://example.com/very-long-path"
+	const command = "go test -count=1 ./cmd/tui/chat"
+	src := "See " + url + " and run `" + command + "`\n    " + command
+	want := "See\n" + url + "\nand run\n" + command + "\n    " + command
+	if got := stripChatANSI((markdownRenderer{width: 20, scrollback: true}).render(src)); got != want {
+		t.Fatalf("scrollback = %q, want %q", got, want)
 	}
 }
 
@@ -76,7 +139,7 @@ func TestRenderMarkdownUnorderedList(t *testing.T) {
 	if !strings.Contains(rendered, "•") {
 		t.Fatalf("list should render bullets: %q", rendered)
 	}
-	if !strings.Contains(rendered, chatStrongStyle.Render("bold")) {
+	if !strings.Contains(rendered, bold.Render("bold")) {
 		t.Fatalf("inline bold in list should be styled: %q", rendered)
 	}
 	if !strings.Contains(rendered, chatInlineCodeStyle.Render("code")) {
@@ -171,7 +234,7 @@ func TestRenderMarkdownBlockquote(t *testing.T) {
 	if strings.Contains(plain, "> a quoted line") {
 		t.Fatalf("raw quote marker should be stripped: %q", plain)
 	}
-	if !strings.Contains(rendered, chatStrongStyle.Render("emphasis")) {
+	if !strings.Contains(rendered, bold.Render("emphasis")) {
 		t.Fatalf("blockquote inline style lost: %q", rendered)
 	}
 }
@@ -202,20 +265,8 @@ func TestRenderMarkdownThematicBreak(t *testing.T) {
 	for _, hr := range []string{"---", "***", "___", "- - -", "* * *"} {
 		markdown := "above\n" + hr + "\nbelow"
 		plain := stripChatANSI(renderMarkdownForView(markdown, 40))
-		if !strings.Contains(plain, "above") || !strings.Contains(plain, "below") {
-			t.Fatalf("thematic break %q lost surrounding text:\n%s", hr, plain)
-		}
-		if strings.Contains(plain, hr) {
-			t.Fatalf("thematic break %q should not render literally:\n%s", hr, plain)
-		}
-	}
-	rendered := renderMarkdownForView("---", 40)
-	if !strings.Contains(rendered, "─") {
-		t.Fatalf("thematic break should render a rule: %q", rendered)
-	}
-	for _, line := range strings.Split(rendered, "\n") {
-		if got := lipgloss.Width(line); got > 40 {
-			t.Fatalf("hr line width = %d, want <= 40: %q", got, stripChatANSI(line))
+		if plain != "above\n\n\nbelow" {
+			t.Fatalf("thematic break %q isn't two blank rows: %q", hr, plain)
 		}
 	}
 }
@@ -232,6 +283,35 @@ func TestRenderMarkdownLinkRoundTripVisibleWidth(t *testing.T) {
 	for _, line := range strings.Split(rendered, "\n") {
 		if got := lipgloss.Width(line); got > 120 {
 			t.Fatalf("link line width = %d, want <= 120: %q", got, stripChatANSI(line))
+		}
+	}
+}
+
+func TestCodeIsColoredLineByLine(t *testing.T) {
+	inColor(t)
+	const source = "```go\n/* one\ntwo */\nfunc main() {\n\treturn 42\n}\n```\n"
+	m := answering(t, 80, 24, true)
+	stream(m, source, 1, func(sofar string) {
+		if strings.HasSuffix(sofar, "return 42\n") {
+			rows := m.transcript.there(false)
+			if len(rows) == 0 || !strings.Contains(rows[len(rows)-1], "\x1b[") || !strings.Contains(m.transcript.shown(), "return 42") {
+				t.Fatalf("expected a colored return statement, got %q", rows)
+			}
+		}
+	})
+	got := strings.Trim(strings.Join(m.transcript.there(false), "\n"), "\n")
+	if want := renderAnswer(source, 78, true); got != want {
+		t.Fatalf("the colors depend on how it came:\n%q\n%q", got, want)
+	}
+}
+
+func TestNarrowTableWithoutDataKeepsHeaders(t *testing.T) {
+	headers := []string{"Long header text", "Another long heading", "And a third", "Fourth", "Fifth"}
+	table := "| " + strings.Join(headers, " | ") + " |\n|----|----|----|----|----|"
+	got := stripChatANSI(renderMarkdownForView("Results\n\n"+table+"\n\nEnd of results.", 32))
+	for _, header := range headers {
+		if strings.Count(got, header) != 1 {
+			t.Errorf("missing header %q:\n%s", header, got)
 		}
 	}
 }

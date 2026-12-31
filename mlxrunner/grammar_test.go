@@ -161,6 +161,10 @@ func TestPrepareGrammarUnavailable(t *testing.T) {
 		Tokenizer:     newTestTokenizer(t, []int32{7}),
 		contextLength: 32,
 	}
+	auto := &request{CompletionRequest: CompletionRequest{Prompt: "0", ToolGrammar: `root ::= "ok"`}}
+	if err := r.Prepare(auto); err != nil || auto.Grammar != nil {
+		t.Fatalf("expected unconstrained fallback, got grammar %v, error %v", auto.Grammar, err)
+	}
 	request := &request{CompletionRequest: CompletionRequest{
 		Prompt: "0",
 		Format: json.RawMessage(schemaTag(`{"type":"object"}`)),

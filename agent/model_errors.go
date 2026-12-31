@@ -19,6 +19,12 @@ func isToolCallParseError(err api.StatusError) bool {
 		return false
 	}
 	msg := strings.ToLower(err.ErrorMessage)
+	// DeepSeek V4.1 reports which part of the call failed to parse.
+	if strings.Contains(msg, "incomplete deepseek v4.1 tool ") ||
+		strings.Contains(msg, "invalid deepseek v4.1 tool ") ||
+		strings.Contains(msg, "deepseek v4.1 parameter ") {
+		return true
+	}
 	return strings.Contains(msg, "tool call") && (strings.Contains(msg, "pars") || strings.Contains(msg, "invalid"))
 }
 

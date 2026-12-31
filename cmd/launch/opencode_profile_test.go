@@ -65,9 +65,7 @@ func TestOpenCodeProfileLaunch(t *testing.T) {
 					"esac ;;\n" +
 					"*) [ \"$OPENCODE_DB\" = 'sessions ?#.db' ] || exit 1; echo " + version + " \"$@\" > \"$OPENCODE_TEST_MARKER\" ;;\n" +
 					"esac\n"
-				if err := os.WriteFile(filepath.Join(dir, "opencode"), []byte(script), 0o755); err != nil {
-					t.Fatal(err)
-				}
+				linkScript(t, filepath.Join(dir, "opencode"), script)
 			}
 			if tc.primaryVersion != "" {
 				writeCLI(primaryDir, tc.primaryVersion)

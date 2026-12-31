@@ -1,18 +1,12 @@
 package chat
 
 import (
-	"regexp"
+	"math"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/mattn/go-runewidth"
 )
-
-var chatANSISequencePattern = regexp.MustCompile(`\x1b\[[0-9;:]*[A-Za-z]`)
-
-func stripChatANSI(s string) string {
-	return chatANSISequencePattern.ReplaceAllString(s, "")
-}
 
 func truncateRunes(value string, limit int) string {
 	runes := []rune(value)
@@ -22,24 +16,24 @@ func truncateRunes(value string, limit int) string {
 	return string(runes[:limit]) + "..."
 }
 
-func wrapChatText(text string, width int) []string {
-	if width < 20 {
-		width = 20
-	}
-	var out []string
-	for _, rawLine := range strings.Split(text, "\n") {
-		line := strings.TrimRight(rawLine, "\r")
-		for runewidth.StringWidth(line) > width {
-			cut := chatDisplayWidthCut(line, width)
-			out = append(out, strings.TrimSpace(line[:cut]))
-			line = strings.TrimSpace(line[cut:])
+func wrapChatText(text string, width int) []string { return rowTexts(wrapRows(text, width)) }
+
+// wrapRows wraps plain text, and tells where each row ends in it.
+func wrapRows(text string, width int) (rows []rowAt) {
+	at := 0
+	for line := range strings.SplitAfterSeq(text, "\n") {
+		if row := strings.TrimRight(line, "\r\n"); len(row) <= width && !strings.ContainsRune(row, '\t') {
+			rows = append(rows, rowAt{text: row, end: at + len(row)})
+		} else {
+			var runes []markdownInlineRune
+			for i, r := range row {
+				runes = append(runes, markdownInlineRune{r: r, at: at + i})
+			}
+			rows = append(rows, markdownRenderer{}.wrapRunes(runes, at+len(row), math.MaxInt, width)...)
 		}
-		out = append(out, line)
+		at += len(line)
 	}
-	if len(out) == 0 {
-		return []string{""}
-	}
-	return out
+	return rows
 }
 
 func chatDisplayWidthCut(line string, width int) int {
