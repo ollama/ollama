@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"encoding/json"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 )
@@ -27,6 +29,13 @@ func OptionalIntArg(args map[string]any, key string) (int, bool, error) {
 		return v, true, nil
 	case int64:
 		return int(v), true, nil
+	case json.Number:
+		// Whole numbers may also be written as 1.0 or 1e3.
+		n, ok := new(big.Rat).SetString(v.String())
+		if !ok || !n.IsInt() || !n.Num().IsInt64() {
+			return 0, true, fmt.Errorf("%s must be a whole number", key)
+		}
+		return int(n.Num().Int64()), true, nil
 	case float64:
 		if v != float64(int(v)) {
 			return 0, true, fmt.Errorf("%s must be a whole number", key)

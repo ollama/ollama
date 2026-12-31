@@ -45,7 +45,7 @@ func TestDeepSeekV41ParserEverySplit(t *testing.T) {
 		if date, _ := calls[0].Function.Arguments.Get("date"); date != "tomorrow" {
 			t.Fatalf("split %d: date = %v", split, date)
 		}
-		if limit, _ := calls[0].Function.Arguments.Get("limit"); limit != float64(2) {
+		if limit, _ := calls[0].Function.Arguments.Get("limit"); limit != json.Number("2") {
 			t.Fatalf("split %d: limit = %v", split, limit)
 		}
 		if filters, _ := calls[1].Function.Arguments.Get("filters"); !equalDeepSeek41JSON(filters, map[string]any{"private": false}) {
