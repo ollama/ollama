@@ -33,7 +33,7 @@ func MoERouteScatter(x, indices *mlx.Array, topK, experts int) (xSorted, idsSort
 		return nil, nil, nil
 	}
 	routes := indices.Dim(0) * indices.Dim(1)
-	if x.Dim(0)*topK != routes || routes < 1 || routes > math.MaxInt32/256 || x.Dim(1)%8 != 0 {
+	if indices.Dim(1) != topK || x.Dim(0)*topK != routes || routes < 1 || routes > math.MaxInt32/256 || x.Dim(1)%8 != 0 {
 		return nil, nil, nil
 	}
 	ids := indices

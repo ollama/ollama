@@ -138,11 +138,11 @@ unsigned int vals[Per];
 #pragma unroll
 for (unsigned int j = 0; j < Per; ++j) {
     unsigned int e = lane + 32u * j;
-    float score = -INFINITY;
+    float score = -cuda::std::numeric_limits<float>::infinity();
     if (e < static_cast<unsigned int>(Experts)) {
         score = static_cast<float>(logits[static_cast<size_t>(row) * Experts + e]);
         if (isnan(score)) {
-            score = -INFINITY;
+            score = -cuda::std::numeric_limits<float>::infinity();
         } else if (score == 0.0f) {
             score = 0.0f;
         }

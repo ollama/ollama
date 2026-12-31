@@ -101,6 +101,12 @@ func TestMoERouteScatterDeclines(t *testing.T) {
 		if xs, ids, s := MoERouteScatter(x, indices, 2, 4); xs != nil || ids != nil || s != nil {
 			t.Fatal("scatter accepted a hidden width that is not a multiple of eight")
 		}
+		// Indices inner dimension does not match topK.
+		wideIndices := mlx.FromValues([]int32{0, 1, 2, 3, 0, 1, 2, 3}, 1, 8)
+		x4 := mlx.Zeros(mlx.DTypeBFloat16, 4, 8)
+		if xs, ids, s := MoERouteScatter(x4, wideIndices, 2, 4); xs != nil || ids != nil || s != nil {
+			t.Fatal("scatter accepted indices whose inner dimension differs from topK")
+		}
 	})
 }
 

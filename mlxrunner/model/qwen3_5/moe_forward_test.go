@@ -136,8 +136,8 @@ func requireMoEClose(t *mlxtest.T, label string, got, want *mlx.Array, rel float
 // banks shipped without a global scale, the layout of the nvfp4 35b-a3b
 // packages, and over the same banks dequantized at load. The reference is the
 // graph's router and combine around the routed experts in route order. The
-// quantized banks take the fused expert kernels on short forwards and the
-// dense banks the combine kernel; both take the route scatter and the sorted
+// quantized banks take the fused expert kernels on short Metal forwards and
+// the combine kernel otherwise; both take the route scatter and the sorted
 // combine on long ones.
 func TestSparseMoEForwardMatchesGraphPath(t *testing.T) {
 	mlxtest.SkipHeavy(t)
@@ -183,7 +183,7 @@ func TestSparseMoEForwardMatchesGraphPath(t *testing.T) {
 			for _, shape := range [][2]int{{1, 1}, {2, 20}, {1, 64}, {4, 80}} {
 				rows := shape[0] * shape[1]
 				path := "combine"
-				if banks.moe.SwitchMLP.GateUpWeightQ != nil {
+				if banks.moe.SwitchMLP.GateUpWeightQ != nil && mlx.MetalIsAvailable() {
 					path = "fused"
 				}
 				if rows >= 64 {
@@ -196,7 +196,7 @@ func TestSparseMoEForwardMatchesGraphPath(t *testing.T) {
 				want = mlx.Add(want, mlx.Mul(banks.moe.SharedExpert.Forward(x, cfg),
 					mlx.Sigmoid(banks.moe.SharedExpertGate.Forward(x))))
 				requireMoEClose(t, banks.name+" "+path, moeForward(banks.moe, x, cfg), want, 0.01)
-				if path == "fused" && mlx.MetalIsAvailable() {
+				if path == "fused" {
 					// The fused pair itself: the forward's result must come from
 					// it, not from a fallback that happens to agree.
 					fused := banks.moe.fusedExperts(x, indices, scores, banks.moe.SharedExpert.Forward(x, cfg),
