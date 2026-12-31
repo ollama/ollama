@@ -1574,6 +1574,26 @@ func TestSchedLoadCanceledWhenAllRequestsLeave(t *testing.T) {
 	})
 }
 
+func TestSchedLoadNotKeptForRejectedRequest(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_QUEUE", "1")
+	synctest.Test(t, func(t *testing.T) {
+		// B takes the only place in the queue.
+		s, a, b, loadCtx := startSharedLoad(t, api.DefaultOptions().NumCtx)
+		c := newScenarioRequest(t, t.Context(), "ollama-model-1", 10, nil, nil)
+		defer c.ctxDone()
+		_, errCh := s.getRunner(c.ctx, a.req.model, b.req.opts, nil, false, false, nil)
+		require.ErrorIs(t, <-errCh, ErrMaxQueue)
+
+		a.ctxDone()
+		synctest.Wait()
+		require.NoError(t, loadCtx.Err())
+		b.ctxDone()
+		synctest.Wait()
+		require.ErrorIs(t, loadCtx.Err(), context.Canceled)
+		require.NoError(t, c.ctx.Err())
+	})
+}
+
 func TestSchedLoadNotKeptForIncompatibleRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, a, b, _ := startSharedLoad(t, 16)

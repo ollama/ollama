@@ -251,7 +251,8 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 		numBatchAuto:    numBatchAuto,
 		shift:           shift,
 	}
-	s.trackRequest(req)
+	// Track req first: needsReload can block until a load in progress is done.
+	untrack := s.trackRequest(req)
 
 	key := schedulerModelKey(req.model)
 	s.loadedMu.Lock()
@@ -263,24 +264,31 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 		select {
 		case s.pendingReqCh <- req:
 		default:
+			untrack()
 			req.errCh <- ErrMaxQueue
 		}
 	}
 	return req.successCh, req.errCh
 }
 
-func (s *Scheduler) trackRequest(req *LlmRequest) {
+// trackRequest adds req to waiting until its context ends or the returned
+// function is called, which also releases a load that is waiting on req.
+func (s *Scheduler) trackRequest(req *LlmRequest) context.CancelFunc {
+	ctx, untrack := context.WithCancel(req.ctx)
+	snapshot := *req
+	snapshot.ctx = ctx
 	s.waitingMu.Lock()
 	if s.waiting == nil {
 		s.waiting = make(map[*LlmRequest]LlmRequest)
 	}
-	s.waiting[req] = *req
+	s.waiting[req] = snapshot
 	s.waitingMu.Unlock()
-	context.AfterFunc(req.ctx, func() {
+	context.AfterFunc(ctx, func() {
 		s.waitingMu.Lock()
 		delete(s.waiting, req)
 		s.waitingMu.Unlock()
 	})
+	return untrack
 }
 
 // loadContext returns the context for loading runner on behalf of req. It is
