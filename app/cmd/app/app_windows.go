@@ -32,14 +32,21 @@ var (
 
 func init() {
 	if len(os.Args) == 3 && os.Args[1] == updater.HelperFlag {
-		if err := updater.RunHelper(os.Args[2]); err != nil {
-			if os.Args[2] == "true" {
+		interactive := os.Args[2] == "true"
+		var report func(error)
+		if interactive {
+			report = func(err error) {
 				switch {
-				case errors.Is(err, updater.ErrRelaunchFailed):
-					showUpdateError("Ollama couldn’t restart. Open Ollama again.")
+				case errors.Is(err, updater.ErrShutdownTimeout):
+					showUpdateError("Ollama took too long to close before updating. You can try again once Ollama restarts.")
 				case errors.Is(err, updater.ErrSetupFailed):
-					showUpdateError("Setup couldn’t finish installing the update. You can try again from the tray.")
+					showUpdateError("Setup couldn’t finish installing the update. You can try again once Ollama restarts.")
 				}
+			}
+		}
+		if err := updater.RunHelper(os.Args[2], report); err != nil {
+			if interactive && errors.Is(err, updater.ErrRelaunchFailed) {
+				showUpdateError("Ollama couldn’t restart. Open Ollama again.")
 			}
 			fmt.Fprintln(os.Stdout, err)
 			os.Exit(1)

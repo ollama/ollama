@@ -439,6 +439,7 @@ type Updater struct {
 	installing         bool
 	cancelDownloadLock sync.Mutex
 	checkNow           chan struct{}
+	reportError        func(error)
 }
 
 // CancelOngoingDownload cancels any currently running download

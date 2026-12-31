@@ -78,7 +78,7 @@ func TestTransientWindowsVerifyErrors(t *testing.T) {
 }
 
 func TestFinishInstall(t *testing.T) {
-	for _, outcome := range []string{"success", "setup error", "relaunch error"} {
+	for _, outcome := range []string{"success", "setup error", "shutdown timeout", "relaunch error"} {
 		t.Run(outcome, func(t *testing.T) {
 			setupUpdateTest(t)
 			oldMarker := UpgradeMarkerFile
@@ -94,11 +94,20 @@ func TestFinishInstall(t *testing.T) {
 			publishFixture(t, path)
 
 			var result error
-			if outcome == "setup error" {
+			switch outcome {
+			case "setup error":
 				result = errors.New("exit status 4")
+			case "shutdown timeout":
+				result = ErrShutdownTimeout
 			}
+			var reported error
 			relaunched := false
-			err := finishInstall(mustPending(t), result, func() error {
+			err := finishInstall(mustPending(t), result, func(err error) {
+				if relaunched {
+					t.Fatal("reported failure after relaunch")
+				}
+				reported = err
+			}, func() error {
 				relaunched = true
 				if _, err := os.Stat(UpgradeMarkerFile); (err == nil) != (result == nil) {
 					t.Fatalf("success marker: %v, setup result: %v", err, result)
@@ -108,8 +117,13 @@ func TestFinishInstall(t *testing.T) {
 				}
 				return nil
 			})
-			if errors.Is(err, ErrSetupFailed) != (outcome == "setup error") || errors.Is(err, ErrRelaunchFailed) != (outcome == "relaunch error") {
+			if errors.Is(err, ErrSetupFailed) != (outcome == "setup error") ||
+				errors.Is(err, ErrShutdownTimeout) != (outcome == "shutdown timeout") ||
+				errors.Is(err, ErrRelaunchFailed) != (outcome == "relaunch error") {
 				t.Fatalf("unexpected result for %s: %v", outcome, err)
+			}
+			if (reported != nil) != (outcome == "setup error" || outcome == "shutdown timeout") {
+				t.Fatalf("reported = %v for %s", reported, outcome)
 			}
 			if _, markerErr := os.Stat(UpgradeMarkerFile); (markerErr == nil) != (outcome == "success") {
 				t.Fatalf("unexpected upgrade marker after %s: %v", outcome, markerErr)
@@ -123,29 +137,44 @@ func TestFinishInstall(t *testing.T) {
 
 func TestCleanupRunningInstaller(t *testing.T) {
 	setupUpdateTest(t)
-	path := filepath.Join(filepath.Dir(UpdateStageDir), Installer)
-	if err := os.WriteFile(path, []byte("setup"), 0o600); err != nil {
-		t.Fatal(err)
+	legacy := filepath.Join(filepath.Dir(UpdateStageDir), Installer)
+	helper := filepath.Join(UpdateStageDir, helperName)
+	for _, path := range []string{legacy, helper} {
+		if err := os.WriteFile(path, []byte("exe"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	// Hold the file open without delete sharing, as a running Setup would.
-	setup, err := os.Open(path)
+	// Hold both files open without delete sharing, as running executables would.
+	setup, err := os.Open(legacy)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer setup.Close()
+	helperFile, err := os.Open(helper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer helperFile.Close()
 	synctest.Test(t, func(t *testing.T) {
 		go cleanupInstallFiles(t.Context())
 		synctest.Wait()
-		if _, err := os.Stat(path); err != nil {
-			t.Fatal(err)
+		for _, path := range []string{legacy, helper} {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := setup.Close(); err != nil {
 			t.Fatal(err)
 		}
+		if err := helperFile.Close(); err != nil {
+			t.Fatal(err)
+		}
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("previous installer still present after Setup exited: %v", err)
+		for _, path := range []string{legacy, helper} {
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("previous installer file %s still present after exit: %v", path, err)
+			}
 		}
 	})
 }

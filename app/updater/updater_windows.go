@@ -101,18 +101,30 @@ func lockFile(f *os.File) error {
 	return err
 }
 
-// Older updaters moved Setup out of the cache before launching it. The
-// installer can still be running when it starts the new app. Try again on
-// every launch, even after the upgrade marker has been consumed.
+// Older updaters moved Setup out of the cache before launching it, and the
+// current updater copies itself to update-helper.exe. Both can still be exiting
+// when the new app starts. Try again on every launch, even after the upgrade
+// marker has been consumed.
 func cleanupInstallFiles(ctx context.Context) {
-	path := filepath.Join(filepath.Dir(UpdateStageDir), Installer)
-	for attempt := 0; ; attempt++ {
-		err := os.Remove(path)
-		if err == nil || errors.Is(err, os.ErrNotExist) {
-			return
+	paths := []string{
+		filepath.Join(filepath.Dir(UpdateStageDir), Installer),
+		filepath.Join(UpdateStageDir, helperName),
+	}
+	for attempt := 0; len(paths) > 0; attempt++ {
+		var remaining []string
+		for _, path := range paths {
+			err := os.Remove(path)
+			if err == nil || errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if attempt == 10 || !(errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, os.ErrPermission)) {
+				slog.Warn("remove previous installer file", "path", path, "error", err)
+				continue
+			}
+			remaining = append(remaining, path)
 		}
-		if attempt == 10 || !(errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, os.ErrPermission)) {
-			slog.Warn("remove previous installer", "error", err)
+		paths = remaining
+		if len(paths) == 0 {
 			return
 		}
 		select {

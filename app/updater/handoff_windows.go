@@ -101,7 +101,10 @@ func copyHelper(original, helper string) error {
 
 // RunHelper runs before normal desktop startup. The helper holds the stage
 // lock from selection through verification, installation and relaunch.
-func RunHelper(mode string) error {
+// For manual updates, reportError surfaces post-handoff failures before the
+// desktop relaunches so the dialog is not buried and does not keep the helper
+// executable locked during a retry.
+func RunHelper(mode string, reportError func(error)) error {
 	interactive, err := strconv.ParseBool(mode)
 	if err != nil {
 		return err
@@ -119,6 +122,9 @@ func RunHelper(mode string) error {
 	st := &store.Store{}
 	defer st.Close()
 	u := &Updater{Store: st}
+	if interactive {
+		u.reportError = reportError
+	}
 	if err := u.installPending(interactive); err != nil {
 		slog.Error("update failed", "error", err)
 		return err
@@ -148,7 +154,7 @@ func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 		}
 		return result
 	}
-	return finishInstall(stage, result, func() error {
+	return finishInstall(stage, result, u.reportError, func() error {
 		// Fast startup avoids immediately retrying a failed update.
 		relaunch := exec.Command(app, "hidden", "--fast-startup")
 		relaunch.Dir = filepath.Dir(app)
@@ -163,11 +169,12 @@ var (
 	errRejectedInstaller = errors.New("staged update verification failed")
 	// These failures happen after the helper has acknowledged readiness.
 	// The original desktop process is gone and cannot report them.
-	ErrSetupFailed    = errors.New("setup failed")
-	ErrRelaunchFailed = errors.New("could not restart Ollama")
+	ErrSetupFailed     = errors.New("setup failed")
+	ErrShutdownTimeout = errors.New("timed out waiting for desktop shutdown")
+	ErrRelaunchFailed  = errors.New("could not restart Ollama")
 )
 
-// runInstaller reports whether the app exited and needs to be relaunched.
+// runInstaller reports whether the app was told to exit and needs recovery/relaunch.
 func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent windows.Handle) (bool, error) {
 	path, err := windows.UTF16PtrFromString(stage.path())
 	if err != nil {
@@ -195,26 +202,34 @@ func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent win
 	os.Stdout.Close()
 	event, err := windows.WaitForSingleObject(parent, 60000)
 	if err != nil {
-		return false, err
+		return true, fmt.Errorf("%w: %w", ErrShutdownTimeout, err)
 	}
 	if event != windows.WAIT_OBJECT_0 {
-		return false, errors.New("timed out waiting for desktop shutdown")
+		return true, ErrShutdownTimeout
 	}
 
 	slog.Info("starting installer", "version", stage.UpdateVersion, "log", UpgradeLogFile)
 	return true, inno.Run(cmd)
 }
 
-func finishInstall(stage *stagedUpdate, result error, relaunch func() error) error {
+func finishInstall(stage *stagedUpdate, result error, beforeRelaunch func(error), relaunch func() error) error {
 	if result == nil {
 		slog.Info("installation completed", "exit", 0)
 		if err := os.WriteFile(UpgradeMarkerFile, nil, 0o600); err != nil {
 			slog.Warn("write upgrade marker", "error", err)
 		}
 		stage.discard()
-	} else if err := inno.CheckRunning(); err != nil {
-		// Another installer owns relaunch.
-		return result
+	} else {
+		if err := inno.CheckRunning(); err != nil {
+			// Another installer owns relaunch.
+			return result
+		}
+		if !errors.Is(result, ErrShutdownTimeout) {
+			result = errors.Join(ErrSetupFailed, result)
+		}
+		if beforeRelaunch != nil {
+			beforeRelaunch(result)
+		}
 	}
 	if err := relaunch(); err != nil {
 		if result == nil {
@@ -223,8 +238,5 @@ func finishInstall(stage *stagedUpdate, result error, relaunch func() error) err
 		}
 		return errors.Join(ErrRelaunchFailed, result, err)
 	}
-	if result != nil {
-		return errors.Join(ErrSetupFailed, result)
-	}
-	return nil
+	return result
 }
