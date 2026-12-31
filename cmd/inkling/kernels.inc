@@ -224,6 +224,9 @@ FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint col
         }
         const uint4 *codes = (const uint4 *)(bank->data+base*bytes)+lane;
         const uchar *sw = bank->scales+(base*steps+g*2+j%2)*(Mx ? 1 : 4);
+        // Stream a decode tile's one-use weights. During prefill, adjacent
+        // tiles reuse the same expert, so keep the normal cache policy.
+        auto load = [](auto ptr) { return Tiles==1 ? __ldcs(ptr) : *ptr; };
         constexpr int groups = Tiles>1 ? 2 : 1;
         #pragma unroll 3
         for (uint i=0; i<steps; i++) {
@@ -247,8 +250,8 @@ FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint col
                 #pragma unroll
                 for (uint m=0; m<groups; ++m) {
                     uint v = m*steps+i;
-                    uint4 chunk = codes[v*32];
-                    uint ws = Mx ? sw[v*16] : ((const uint *)sw)[v*16];
+                    uint4 chunk = load(codes+v*32);
+                    uint ws = Mx ? load(sw+v*16) : load((const uint *)sw+v*16);
                     float *acc = p.v+4*(m*Tiles+z);
 #define BLOCK_MMA(instruction) asm(instruction \
     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};" \
@@ -539,41 +542,44 @@ KERNEL(output_proj) {
 }
 
 KERNEL(prologue) {
-    uint h = groupX;
-    float temp = L.globalAttn ? 1.f + .1f*log(max(1.f,float(TOK.pos+1)/8192.f)) : 1.f;
-    // Learned scales are part of the vectors whose lengths are clipped.
-    float q[4], sq = 0;
-    for (uint j=0; j<4; j++) {
-        uint i = h*128+t+j*32;
-        q[j] = float(X.q[i])*float(L.qScale[i]);
-        sq += q[j]*q[j];
-    }
-    float qs = min(1.f,sqrt(512.f)/(sqrt(simd_sum(sq))+1.e-6f));
-    for (uint j=0; j<4; j++) X.q[h*128+t+j*32] = bf(q[j]*qs*temp);
-    uint r = h*16+t;
-    float rel = t<16 ? float(X.rel[r])*float(L.rScale[r]) : 0;
-    float rs = min(1.f,8.f/(sqrt(simd_sum(rel*rel))+1.e-6f));
-    if (t<16) X.rel[r] = bf(rel*rs*temp);
-    if (h >= 8) return;
-    for (uint j=0; j<2; j++) {
-        float v[4], sq = 0;
-        for (uint c=0; c<4; c++) {
-            uint i = h*128+c*32+t;
-            float sum = 0;
-            for (uint k=0; k<4; k++) {
-                uint lag = L.globalAttn ? k : 3-k;
-                float w = L.globalAttn ? float(L.conv[j][k*1024+i])+float(X.dyn[j][h*4+k]) : float(L.conv[j][4*i+k]);
-                if (TOK.pos >= lag) sum += w*float(HIST(TOK.pos-lag).kv[j][i]);
-            }
-            v[c] = float(bf((sum + float(HIST(TOK.pos).kv[j][i]))*(L.globalAttn ? 1.f/3.f : rsqrt(5.f))));
-            sq += v[c]*v[c];
+    uint h = COL;
+    if (h < 24) {
+        float temp = L.globalAttn ? 1.f + .1f*log(max(1.f,float(TOK.pos+1)/8192.f)) : 1.f;
+        // Learned scales are part of the vectors whose lengths are clipped.
+        float q[4], sq = 0;
+        for (uint j=0; j<4; j++) {
+            uint i = h*128+LANE+j*32;
+            q[j] = float(X.q[i])*float(L.qScale[i]);
+            sq += q[j]*q[j];
         }
-        sq = simd_sum(sq);
-        float scale = j ? rsqrt(sq/128+1.e-6f) : min(1.f,sqrt(512.f)/(sqrt(sq)+1.e-6f));
-        GPU bf *dst = KEY(TOK.slot,h,TOK.pos);
-        if (j) dst = VALUE(dst);
-        for (uint c=0; c<4; c++) dst[c*32+t] = bf(v[c]*scale);
+        float qs = min(1.f,sqrt(512.f)/(sqrt(simd_sum(sq))+1.e-6f));
+        for (uint j=0; j<4; j++) X.q[h*128+LANE+j*32] = bf(q[j]*qs*temp);
+        uint r = h*16+LANE;
+        float rel = LANE<16 ? float(X.rel[r])*float(L.rScale[r]) : 0;
+        float rs = min(1.f,8.f/(sqrt(simd_sum(rel*rel))+1.e-6f));
+        if (LANE<16) X.rel[r] = bf(rel*rs*temp);
+        return;
     }
+    // Each of the remaining 16 warps prepares one key or value head.
+    uint j = (h-24)/8;
+    h %= 8;
+    float v[4], sq = 0;
+    for (uint c=0; c<4; c++) {
+        uint i = h*128+c*32+LANE;
+        float sum = 0;
+        for (uint k=0; k<4; k++) {
+            uint lag = L.globalAttn ? k : 3-k;
+            float w = L.globalAttn ? float(L.conv[j][k*1024+i])+float(X.dyn[j][h*4+k]) : float(L.conv[j][4*i+k]);
+            if (TOK.pos >= lag) sum += w*float(HIST(TOK.pos-lag).kv[j][i]);
+        }
+        v[c] = float(bf((sum + float(HIST(TOK.pos).kv[j][i]))*(L.globalAttn ? 1.f/3.f : rsqrt(5.f))));
+        sq += v[c]*v[c];
+    }
+    sq = simd_sum(sq);
+    float scale = j ? rsqrt(sq/128+1.e-6f) : min(1.f,sqrt(512.f)/(sqrt(sq)+1.e-6f));
+    GPU bf *dst = KEY(TOK.slot,h,TOK.pos);
+    if (j) dst = VALUE(dst);
+    for (uint c=0; c<4; c++) dst[c*32+LANE] = bf(v[c]*scale);
 }
 
 // Eight independent online softmax reductions per head. Only the first
@@ -692,14 +698,14 @@ FN bool omitted(PARAM s, uint row) {
     return s.grouped && row >= base && s.result[s.outputs+row-base]==~0u;
 }
 
-KERNEL(route) {
-    if (omitted(s,rowID)) return;
+FN void selectRoutes(PARAM s, uint row, uint lane) {
+    if (omitted(s,row)) return;
     float rank[4], value[4], weight = 0, sum = 0;
     uint expert = 0;
     #pragma unroll
     for (uint j=0; j<4; j++) {
-        value[j] = 1.f/(1.f+exp(-X.scores[t+32*j]));
-        rank[j] = value[j]+L.bias[t+32*j];
+        value[j] = 1.f/(1.f+exp(-s.rows[row].scores[lane+32*j]));
+        rank[j] = value[j]+L.bias[lane+32*j];
     }
     // Pick all eight winners before publishing the routes. Each of
     // the first eight lanes owns one choice and its original weight.
@@ -708,24 +714,26 @@ KERNEL(route) {
         uint pick = 0;
         for (uint j=1; j<4; j++) if (rank[j]>rank[pick]) pick = j;
         float best = simd_max(rank[pick]);
-        uint e = simd_min(rank[pick]==best ? t+32*pick : 128u);
+        uint e = simd_min(rank[pick]==best ? lane+32*pick : 128u);
         float w = broadcast(value[pick],e%32);
         sum += w;
-        if (t == e%32) rank[pick] = -INFINITY;
-        if (t == k) { expert = min(e,127u); weight = w; }
+        if (lane == e%32) rank[pick] = -INFINITY;
+        if (lane == k) { expert = min(e,127u); weight = w; }
     }
-    if (t>=8) return;
-    X.ids[t] = expert;
-    X.routes[t] = sum ? 8.f*weight/sum : 1.f;
+    if (lane>=8) return;
+    s.rows[row].ids[lane] = expert;
+    s.rows[row].routes[lane] = sum ? 8.f*weight/sum : 1.f;
     if (s.grouped) {
         uint offset = INC(s.routes->count[expert]);
         if (offset < Batch) {
-            s.routes->pairs[expert][offset] = 8*rowID+t;
+            s.routes->pairs[expert][offset] = 8*row+lane;
             if (s.grouped==1 && offset%Tile == 0)
                 s.routes->tile[INC(s.routes->size)] = offset*128+expert;
         }
     }
 }
+
+KERNEL(route) { selectRoutes(s,rowID,t); }
 
 // Adjacent tiles of a busy expert reuse its weights from L2.
 KERNEL(sort_routes) {
@@ -797,6 +805,9 @@ FN bf gated(float g, float u, float weight) {
 KERNEL(pack_input) {
     if (omitted(s,rowID)) return;
     bool down = groupCount > 1;
+    // The final warp can select the experts while the other warps
+    // quantize the shared input. Down rows already have their routes.
+    if (!down && t>=224) selectRoutes(s,rowID,LANE);
     uint width = down ? 1152 : D;
     bf *src = down ? X.active[groupX] : X.input[0];
     GPU float *dst = s.grouped ? (float *)X.bank.packed+groupX*320 : X.quant[groupX];
@@ -963,7 +974,7 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
         dense<width,true,true,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base,tile) :
         dense<width,true,false,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base,tile);
     #pragma unroll
-    for (uint i=0; i<Results*Tiles*groups; i+=Tile==16 && !Down ? 2 : 1) {
+    for (uint i=0; i<Results*Tiles*groups; i+=Tile==16 ? 4 : 1) {
         uint r = p.row(i%Results,lane)+i/Results%Tiles*Tile;
         if (r >= n) continue;
         uint pair = pairs[r];
@@ -971,11 +982,15 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
         float v = p.v[i];
 #ifdef __METAL_VERSION__
         float scale = w->format == NV ? w->amax[e]/w->denom[0] : 1.f;
-        v *= scale;
-        if constexpr (!Down) {
-            uint c = col+p.col(i%Results,lane)+i/(Results*Tiles)*16;
-            x.active[pair%8][c/2] = gated(float(bf(v)),float(bf(p.v[i+1]*scale)),x.routes[pair%8]);
-            continue;
+        uint c = col+p.col(i%Results,lane)+i/(Results*Tiles)*16;
+        // A Metal lane owns four consecutive columns or two gate/up pairs.
+        bfloat4 data = bfloat4(float4(v,p.v[i+1],p.v[i+2],p.v[i+3])*scale);
+        if constexpr (Down)
+            *(device bfloat4 *)(x.output[pair%8]+c) = data;
+        else {
+            float weight = x.routes[pair%8];
+            *(device bfloat2 *)(x.active[pair%8]+c/2) = bfloat2(
+                gated(float(data.x),float(data.y),weight), gated(float(data.z),float(data.w),weight));
         }
 #else
         float scale = w->format == NV ? x.outer[Down ? pair%8 : 0]*w->amax[e]/(w->denom[0]*1536.f) : 1.f;
@@ -987,8 +1002,8 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
             }
             continue;
         }
-#endif
         x.output[pair%8][col+p.col(i%Results,lane)+i/(Results*Tiles)*16] = bf(v);
+#endif
     }
 }
 

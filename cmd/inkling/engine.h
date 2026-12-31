@@ -505,7 +505,7 @@ struct Runner {
             }
             inputs(false, global || s.loop ? 3 : 1, i);
             denseLayer(i, false);
-            run(prologue, 24, 32);
+            run(prologue, 10);
             // Each verification tile shares keys across eight queries.
             // Short batches need only enough slices for the longest history.
             if (drafts==n && (Tile==8 || n>8 || split))
@@ -540,11 +540,12 @@ struct Runner {
             if (n>=16) gpu.launch(router,s,2,128,(n+15)/16);
 #endif
             else run(router, 128/4);
-            run(route, 1, 32);
-            if (s.grouped>1) gpu.launch(sort,s,1,128,1);
 #ifndef __APPLE__
             if (packed) run(pack, 1, 256);
+            else
 #endif
+                run(route, 1, 32);
+            if (s.grouped>1) gpu.launch(sort,s,1,128,1);
             experts(up, packed);
 #ifndef __APPLE__
             if (!packed || !s.grouped) run(activate, 8*1152/128);
