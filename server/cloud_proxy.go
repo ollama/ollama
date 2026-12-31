@@ -204,6 +204,9 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 	}
 
 	copyProxyHeaders(outReq.Header, c.Request.Header)
+	// Cloud requests are authenticated by signature. Unlike Authorization, which
+	// signing replaces, a client API key would otherwise be sent upstream.
+	outReq.Header.Del("X-Api-Key")
 	transformChat := path == "/api/chat" && c.GetBool(cloudWebSearchOrchestrationKey)
 	if transformChat {
 		// Let net/http negotiate and decode gzip. Client encodings describe the
