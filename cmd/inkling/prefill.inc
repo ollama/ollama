@@ -251,27 +251,3 @@ KERNEL(transfer_history) {
         copyRow(s.saved[slot*InkTail+pos%InkTail], s.history[slot*s.tail+pos%s.tail], t);
     }
 }
-
-KERNEL(replicate) {
-    uint slot = groupX, pos = TOK.pos;
-    if (!(s.followers[slot/32] & (1u<<(slot%32)))) return;
-    if (s.op == ContextKV) {
-        for (uint i=0; i<s.draft->count; ++i) copyRow(DK(slot,i,pos), DK(TOK.slot,i,pos), t);
-        if (s.feature && s.rowsN-rowID <= 1+InkRewind)
-            for (uint i=t; i<D; i+=256) FEATURE(slot,pos)[i] = FEATURE(TOK.slot,pos)[i];
-    } else {
-        // Followers only need the part of each window they can still
-        // read after the largest permitted rewind.
-        uint remaining = s.rowsN-rowID;
-        if (!L.globalAttn && remaining > 1024+InkRewind) return;
-        if (remaining <= 3+InkRewind)
-            copyRow(s.saved[slot*InkTail+pos%InkTail], HIST(pos), t);
-        for (uint h=t/64; h<8; h+=4) {
-            GPU bf *dst = KEY(slot,h,pos), *src = KEY(TOK.slot,h,pos);
-            for (uint i=t%64; i<128; i+=64) {
-                dst[i] = src[i];
-                VALUE(dst)[i] = VALUE(src)[i];
-            }
-        }
-    }
-}

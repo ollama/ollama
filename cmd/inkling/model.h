@@ -104,6 +104,8 @@ struct KV {
     bf k[1024], v[1024];
 };
 
+struct Page { GPU KV *data; };
+
 // The eight routes of a token are distinct, so each expert sees at
 // most Batch rows. Both expert projections share the same gather list.
 struct Routes {
@@ -111,6 +113,7 @@ struct Routes {
 };
 
 struct Step {
+    GPU uchar *screen;
     GPU Routes *routes;
     GPU const bf *embed, *embedNorm, *head;
     GPU const Layer *layer;
@@ -121,13 +124,14 @@ struct Step {
     GPU bf *dest;
     uint width, columns, pitch;
     GPU DraftRow *dr;
-    GPU KV *draftCache[5];
+    uint draftOffset[5];
     GPU bf *feature, *fold;
-    uint op, di, drafts, tail, promptStride, draftStride[5];
+    uint op, di, drafts, tail, promptStride;
     GPU History *history, *saved;
-    GPU KV *cache;
+    uint offset;
     GPU float *logits;
     GPU uint *result;
-    uint followers[2];
-    uint slices, grouped, rowsN, outputs, stride, blocks, loop, mlp, boundary;
+    GPU Page *pages[2];
+    uint pageCount;
+    uint slices, grouped, rowsN, outputs, localKV, blocks, loop, mlp, boundary;
 };

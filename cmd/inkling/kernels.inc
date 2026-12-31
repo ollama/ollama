@@ -52,10 +52,11 @@ FN uint simd_min(uint x) { return __reduce_min_sync(0xffffffff,x); }
 #define TOK s.tokens[rowID]
 #define L (*s.layer)
 #define HIST(posn) s.history[TOK.slot*s.tail+((posn)%s.tail)]
-// Contiguous keys and values per KV head, each with its own ring.
-#define KEY(slotID,head,position) ((GPU bf *)(s.cache+(slotID)*s.stride)+((head)*2*s.stride+(position)%s.stride)*128)
-#define VALUE(k) ((k)+s.stride*128)
-#define DK(slot,layer,pos) s.draftCache[layer][(slot)*s.draftStride[layer]+(pos)%s.draftStride[layer]]
+// The 32-key attention tiles never straddle a physical page.
+#define PAGE(local,slot,pos) s.pages[local][(slot)*s.pageCount+(pos)/InkPage].data
+#define KEY(slotID,head,position) ((GPU bf *)(PAGE(s.localKV,slotID,position)+s.offset)+((head)*2*InkPage+(position)%InkPage)*128)
+#define VALUE(k) ((k)+InkPage*128)
+#define DK(slot,layer,pos) PAGE(!(s.feature && (layer)==1),slot,pos)[s.draftOffset[layer]+(pos)%InkPage]
 #define FEATURE(slot,pos) (s.feature+((slot)*s.promptStride+(pos)%s.promptStride)*D)
 #define PART(j) L.input[s.mlp ? 3 : (j)]
 
@@ -137,7 +138,7 @@ FN GPU const bf *ggInput(GPU const Row *rows, uint pair) {
     return W == D ? rows[pair/8].input[0] : rows[pair/8].active[pair%8];
 }
 
-template<int W, bool Bank = false, bool Mx = false, uint Tiles = 1, bool GG = false>
+template<int W, bool Bank = false, bool Mx = false, uint Tiles = 1, bool GG = false, bool Screen = false>
 FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint cols, uint lane,
                  GPU const Row *rows = nullptr, GPU const uint *pairs = nullptr,
                  GPU const Expert *bank = nullptr, uint base = 0, uint tile = 0) {
@@ -200,6 +201,10 @@ FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint col
                     } else {
                         wv = bfloat4(unpack4(nv[h])*scales[h]);
                     }
+                } else if constexpr (Screen) {
+                    uchar4 q = *(device const uchar4 *)((device const uchar *)w+i*W+j);
+                    uint4 u = uint4(q);
+                    wv = as_type<bfloat4>(ushort4(((u&127u)<<4) + 0x3800u | ((u&128u)<<8)));
                 } else wv = *(device const bfloat4 *)(w+min(cols-1,i)*W+j);
                 for (uint u=0; u<4; u++) b[8*(h/2*groups+m)+4*(h%2)+u] = wv[u];
             }
@@ -983,6 +988,31 @@ KERNEL(combine) {
     HIST(TOK.pos).residual[1][i] = bf(sum);
 }
 
+// Compact copy for speculative proposals only. Target verification always
+// multiplies the original BF16 output rows over the entire vocabulary.
+KERNEL(compress_head) {
+#if __CUDA_ARCH__ == 1200
+    for (uint k=t; k<D; k+=256) {
+        uint j=k%4*4+k/32*32;
+        uint off=(groupX*16+k%32/4)*D+j;
+        uint4 data;
+        for(uint i=0; i<4; ++i) {
+            const bf *v=s.head+off+i%2*8*D+i/2*16;
+            ((uint *)&data)[i]=e4(float(v[0])*256.f,float(v[1])*256.f) |
+                (uint(e4(float(v[2])*256.f,float(v[3])*256.f))<<16);
+        }
+        ((uint4 *)s.screen)[groupX*D+k]=data;
+    }
+#elif defined(__METAL_VERSION__)
+    for (uint j=t; j<16*D; j+=256) {
+        uint i=groupX*16*D+j;
+        uint v=as_type<ushort>(s.head[i]);
+        uint m=clamp((v&32767u)+8u,0x3800u,0x3ff0u);
+        s.screen[i]=uchar((m-0x3800u)/16 | ((v>>8)&128u));
+    }
+#endif
+}
+
 KERNEL(head) {
     uint first = Tile*rowID, n = min(s.outputs-first,uint(Tile));
     GPU const bf *x = s.rows[s.rowsN-s.outputs+first].input[0];
@@ -994,7 +1024,29 @@ KERNEL(head) {
     }
     uint i = COL*16;
     if (i>=Vocab) return;
-    Product p = dense<D>(x,sizeof(Row)/2,s.head+i*D,n,16,LANE);
+    Product p = {};
+    if (s.op==Selector && s.screen) {
+#if __CUDA_ARCH__ == 1200
+        const bf *src = x+LANE/4*(sizeof(Row)/2)+LANE%4*4;
+        const uint4 *w = (const uint4 *)s.screen+COL*D+LANE;
+        #pragma unroll 4
+        for (uint j=0; j<D; j+=32) {
+            uint4 a=w[j];
+            uint v[2];
+            for (uint k=0; k<2; k++) {
+                auto z=src+j+16*k;
+                v[k]=e4(float(z[0]),float(z[1]))|(uint(e4(float(z[2]),float(z[3])))<<16);
+            }
+            asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                : "+f"(p.v[0]),"+f"(p.v[1]),"+f"(p.v[2]),"+f"(p.v[3])
+                : "r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(v[0]),"r"(v[1]));
+        }
+        for (uint u=0; u<4; u++) p.v[u]*=1.f/256.f;
+#elif defined(__METAL_VERSION__)
+        p = dense<D,false,false,1,false,true>(x,sizeof(Row)/2,(device const bf *)(s.screen+i*D),n,16,LANE);
+#endif
+    } else p = dense<D>(x,sizeof(Row)/2,s.head+i*D,n,16,LANE);
     for (uint u=0; u<Results; u++) {
         uint r = p.row(u,LANE), c = i+p.col(u,LANE);
         if (r < n && c < Vocab) s.logits[(first+r)*LogitStride+c] = p.v[u];

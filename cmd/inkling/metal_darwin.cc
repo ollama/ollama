@@ -92,6 +92,20 @@ struct Device {
         s.result = (uint *)allocate(sizeof(uint)*2*Batch, nullptr);
         result = buffers.back();
     }
+    void activate() {}
+    // The cache buffers use shared storage. Resolve their GPU addresses
+    // only between completed command buffers, never during a dispatch.
+    void *host(const void *p, size_t n) {
+        for (auto it=buffers.rbegin(); it!=buffers.rend(); ++it) {
+            id<MTLBuffer> b = *it;
+            auto off = uintptr_t(p)-b.gpuAddress;
+            if (off<b.length && n<=b.length-off) return (char *)b.contents+off;
+        }
+        throw std::runtime_error("invalid cache buffer");
+    }
+    void put(void *dst, const void *src, size_t n) { memcpy(host(dst,n),src,n); }
+    void get(void *dst, const void *src, size_t n) { memcpy(dst,host(src,n),n); }
+    void copy(void *dst, const void *src, size_t n) { put(dst,host(src,n),n); }
     void begin(Step &s, const Token *in) {
         draft = nil;
         memcpy(input.contents, in, s.rowsN*sizeof(Token));

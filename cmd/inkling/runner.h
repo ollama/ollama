@@ -6,7 +6,7 @@ enum { InkBatch = 4096 };
 #else
 enum { InkBatch = 8192 };
 #endif
-enum { InkSlots = 64, InkRewind = 256, InkCopy = 128, InkEOS = 200006, InkMask = 200056 };
+enum { InkPage = 128, InkSlots = 64, InkRewind = 256, InkCopy = 128, InkEOS = 200006, InkMask = 200056 };
 
 // Three preceding rows, a rewind, and one uncommitted edit block.
 enum { InkTail = 3+InkRewind+InkCopy };
@@ -28,6 +28,7 @@ Runner *create(void);
 const char *tensor(Runner *, const char *name, const char *type, const char *path, int64_t offset, int64_t bytes);
 const char *load(Runner *, const char *source, int gguf, int context, int slots);
 int capacity(Runner *);
+const char *disk_cache(Runner *, const char *dir, int64_t bytes);
 enum { InkMore, InkStop, InkLength };
 typedef struct {
     uint64_t request;

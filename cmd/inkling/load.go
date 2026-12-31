@@ -15,12 +15,14 @@ package main
 import "C"
 
 import (
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"unsafe"
@@ -70,6 +72,9 @@ type runner struct {
 	format   string
 	draft    string
 	capacity int
+	cacheDir string
+	cacheGB  int64
+	files    map[string]bool
 }
 
 func newRunner(name string) *runner {
@@ -86,6 +91,9 @@ func check(err *C.char) error {
 }
 
 func (r *runner) tensor(key, typ, file string, offset, size int64) error {
+	if r.cacheDir != "" {
+		r.files[file] = true
+	}
 	name, kind, path := C.CString(key), C.CString(typ), C.CString(file)
 	defer C.free(unsafe.Pointer(name))
 	defer C.free(unsafe.Pointer(kind))
@@ -350,6 +358,7 @@ func modelFiles(dir string) (string, []string, error) {
 }
 
 func (r *runner) load(name string, context, slots int) error {
+	r.files = make(map[string]bool)
 	var path string
 	var shards []string
 	var m *manifest.Manifest
@@ -409,5 +418,34 @@ func (r *runner) load(name string, context, slots int) error {
 		return err
 	}
 	r.capacity = int(C.capacity(r.ptr))
+	if r.cacheDir != "" && r.cacheGB > 0 {
+		// Tags can change in place. Scope disk pages to the model and
+		// draft files, their versions and the compiled GPU layout.
+		h := sha256.New()
+		fmt.Fprint(h, "inkling-kv-1", runtime.GOOS, defines, header, layout, blocks, kernels, dflash, prefill)
+		var paths []string
+		for file := range r.files {
+			paths = append(paths, file)
+		}
+		slices.Sort(paths)
+		for _, file := range paths {
+			path, err := filepath.Abs(file)
+			if err != nil {
+				return err
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(h, "%q %d %d\n", path, info.Size(), info.ModTime().UnixNano())
+		}
+		dir := filepath.Join(r.cacheDir, fmt.Sprintf("%x", h.Sum(nil)))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		key := C.CString(dir)
+		defer C.free(unsafe.Pointer(key))
+		return check(C.disk_cache(r.ptr, key, C.int64_t(r.cacheGB<<30)))
+	}
 	return nil
 }

@@ -1,5 +1,7 @@
 #include "weights.h"
 #include "schedule.h"
+#include "pages.h"
+#include "disk.h"
 
 // The only execution plan is the forward pass below. No model-provided code.
 struct Runner {
@@ -10,10 +12,12 @@ struct Runner {
     Step s{};
     Layer *layers;
     History *history[48], *temp;
-    KV *cache[48];
-    uint context, slots, window;
+    DiskCache disk;
+    PagePool pool[2]; // Full attention, then sliding windows.
+    std::vector<Page> bank[2];
+    uint context, slots;
     int linearHistory = -1;
-    Device::Kernel start, transfer, replicate, carry, prepare, compress, control, normalize, project,
+    Device::Kernel start, transfer, carry, prepare, compress, control, normalize, project,
         prologue, attend, bias, prefill, merge, output, residual, router, route, pack, up, activate,
         down, combine, head, maxima, argmax;
     Device::Kernel gather, matrix, sort, capture, linear, norm, conv, rope, gate, choose, mix, recurrent, shift, pick;
@@ -25,7 +29,6 @@ struct Runner {
         gpu.init(src);
         start = gpu.compile("start");
         transfer = gpu.compile("transfer_history");
-        replicate = gpu.compile("replicate");
         carry = gpu.compile("carry");
         prepare = gpu.compile("prepare");
         compress = gpu.compile("compress");
@@ -84,21 +87,24 @@ struct Runner {
         // has eight full histories, forty sliding ones and 48 short filters.
         size_t available = gpu.remaining();
         uint batch = Batch;
-        auto draftStride = [&](uint layer, uint n, uint keep) {
-            if (!d.fuse) return std::min(n,2048+keep);
-            return layer==1 ? n : std::min(n,1024+keep);
+        uint depth[] = {8u+bool(d.fuse),40u+d.count-bool(d.fuse)};
+        uint window = d.fc ? 2048 : 1024;
+        auto blocks = [&](uint n, uint local) {
+            // A moving window can straddle a page at either end.
+            return PagePool::pages(local ? std::min(n,window+batch+InkRewind+InkPage-1) : n);
         };
-        auto fits = [&](uint n) {
+        auto fits = [&](uint n, size_t extra=0) {
             uint outputs = std::min(batch, slots*InkCopy);
             size_t work = sizeof(Routes)+15*sizeof(Row)+Batch*(sizeof(Token)+2*sizeof(uint))
                         + batch*(sizeof(Row)+(s.draft ? sizeof(DraftRow) : 0))
                         + size_t(outputs)*LogitStride*sizeof(float);
             uint keep = batch+InkRewind;
-            size_t kv = 8*pages(n) + 40*std::min(pages(n),1024+keep);
-            for (uint i=0; i<d.count; ++i) kv += draftStride(i,n,keep);
+            size_t kv = 0;
+            for (uint i=0; i<2; ++i) kv += size_t(blocks(n,i))*depth[i]*InkPage;
+            work += 2*slots*PagePool::pages(n)*sizeof(Page);
             size_t history = 48*InkTail*sizeof(History);
             history += (sizeof(History)+(d.fuse ? D*sizeof(bf) : 0))*std::min(n,3+keep);
-            return work+slots*(kv*sizeof(KV)+history) <= available;
+            return work+slots*(kv*sizeof(KV)+history)+extra <= available;
         };
         while (batch>128 && !fits(ctx ? ctx : 1048576)) batch/=2;
         uint capacity = 0;
@@ -111,19 +117,27 @@ struct Runner {
         context = ctx ? ctx : capacity;
         scheduler.capacity = context;
         scheduler.batch = batch;
+        // A proposal accelerator must not cost a requested context or slot.
+        size_t screen = size_t(LogitStride)*D;
+        if (d.fc && gpu.grouped && fits(context,screen))
+            s.screen = (uchar *)gpu.allocate(screen,nullptr);
         uint keep = batch+InkRewind;
         s.promptStride = std::min(context,3+keep);
         temp = (History *)gpu.allocate(sizeof(History)*s.promptStride*slots, nullptr);
-        window = std::min(pages(context),1024+keep);
         if (s.draft) s.dr = (DraftRow *)gpu.allocate(sizeof(DraftRow)*batch, nullptr);
         if (d.fuse) s.feature = (bf *)gpu.allocate(sizeof(bf)*D*s.promptStride*slots, nullptr);
+        s.pageCount = PagePool::pages(context);
+        for (uint i=0; i<2; ++i) {
+            auto &b = pool[i];
+            b.init(slots, context, blocks(context,i), depth[i], i ? window+InkRewind : context);
+            s.pages[i] = (Page *)gpu.allocate(sizeof(Page)*b.table.size(),nullptr);
+        }
+        uint index[] = {8,40};
         for (uint i=0; i<d.count; ++i) {
-            s.draftStride[i] = draftStride(i,context,keep);
-            s.draftCache[i] = (KV *)gpu.allocate(sizeof(KV)*s.draftStride[i]*slots, nullptr);
+            uint local = !(d.fuse && i==1);
+            s.draftOffset[i] = index[local]++*InkPage;
         }
         for (int i=0; i<48; ++i) {
-            size_t stride = i%6 == 5 ? pages(context) : window;
-            cache[i] = (KV *)gpu.allocate(sizeof(KV)*stride*slots, nullptr);
             history[i] = (History *)gpu.allocate(sizeof(History)*InkTail*slots, nullptr);
         }
         s.routes = (Routes *)gpu.allocate(sizeof(Routes), nullptr);
@@ -131,17 +145,135 @@ struct Runner {
         uint outputs = std::min(batch, slots*InkCopy);
         s.logits = (float *)gpu.allocate(sizeof(float)*outputs*LogitStride, nullptr);
         gpu.allocateIO(s);
-        if (d.fuse) {
+        if (d.fuse || s.screen) {
             Token in{};
             int32_t out{};
             s.rowsN = 1;
             gpu.begin(s, &in);
-            gpu.launch(gpu.compile("fold"),s,FoldWidth/16,32,LogitStride/Tile);
+            if (s.screen) gpu.launch(gpu.compile("compress_head"),s,LogitStride/16,256,1);
+            if (d.fuse) gpu.launch(gpu.compile("fold"),s,FoldWidth/16,32,LogitStride/Tile);
             gpu.finish(s, &out);
         }
     }
 
-    static uint pages(uint n) { return (n+31)&~31u; }
+    // Grow in small slabs. Idle slots and shared prefixes don't require a
+    // private backing allocation. Released pages stay available for reuse.
+    KV *page(uint i, uint id) {
+        auto &b = bank[i];
+        if (id>=pool[i].refs.size()) throw runtime_error("invalid KV page");
+        while (id>=b.size()) {
+            size_t count = std::min<size_t>(8,pool[i].refs.size()-b.size());
+            uint pitch = pool[i].pitch;
+            auto p = (KV *)gpu.allocate(sizeof(KV)*pitch*count,nullptr);
+            for (uint j=0; j<count; ++j) b.push_back({p+j*pitch});
+        }
+        return b.at(id).data;
+    }
+
+    void upload(uint i, uint slot, uint first, uint end) {
+        std::vector<Page> entries(end-first);
+        for (uint j=first; j<end; ++j) entries[j-first].data=page(i,pool[i].row(slot)[j]);
+        gpu.put(s.pages[i]+slot*s.pageCount+first,entries.data(),entries.size()*sizeof(Page));
+    }
+
+    void preparePages(Token *in, int n) {
+        uint begin[InkSlots]{}, end[InkSlots]{};
+        for (int i=0; i<n; ++i) {
+            auto &x=in[i];
+            if (!end[x.slot]) begin[x.slot]=x.pos;
+            end[x.slot]=x.pos+1;
+        }
+        for (uint j=0; j<slots; ++j) if (end[j]) {
+            for (uint i=0; i<2; ++i) {
+                auto detach = [&](uint dst, uint src) {
+                    gpu.copy(page(i,dst),page(i,src),pool[i].pitch*sizeof(KV));
+                };
+                if (pool[i].write(j,begin[j],end[j],detach))
+                    upload(i,j,begin[j]/InkPage,PagePool::pages(end[j]));
+            }
+        }
+    }
+
+    void forkSlot(uint src, uint dst, uint n) {
+        for (uint i=0; i<2; ++i) {
+            pool[i].share(src,dst,n);
+            upload(i,dst,pool[i].live[dst].first,PagePool::pages(n));
+        }
+        // Only the three preceding convolution rows and the last DSpark
+        // feature are needed to continue from this branch point.
+        for (auto ring : history) for (uint j=n-std::min(n,3u); j<n; ++j)
+            gpu.copy(ring+dst*InkTail+j%InkTail,ring+src*InkTail+j%InkTail,sizeof(History));
+        if (s.feature) {
+            auto f = s.feature+(n-1)%s.promptStride*D;
+            gpu.copy(f+dst*s.promptStride*D,f+src*s.promptStride*D,D*sizeof(bf));
+        }
+        scheduler.slots[dst].floor = n;
+    }
+
+    // A checkpoint ends at a page boundary. Only the live window of
+    // local attention, three filter inputs and one recurrent input survive.
+    uint checkpointStart(uint i, uint n) {
+        return i ? n-std::min(n,pool[i].keep-InkRewind) : 0;
+    }
+
+    // DFlash2 sees a longer window than the target. Earlier local pages
+    // only need their draft layers, which follow the 40 target layers.
+    uint skipRows(uint local, uint j, uint n) {
+        return local && (j+1)*InkPage+1024<=n ? 40*InkPage : 0;
+    }
+
+    size_t checkpointSize(uint n) {
+        size_t bytes = n*sizeof(int32_t)+48*3*sizeof(History)+(s.feature ? D*sizeof(bf) : 0);
+        for (uint i=0; i<2; ++i) for (uint j=checkpointStart(i,n)/InkPage; j<n/InkPage; ++j)
+            bytes += (pool[i].pitch-skipRows(i,j,n))*sizeof(KV);
+        return bytes;
+    }
+
+    void checkpoint(uint slot, uint n, char *data, bool restore) {
+        auto transfer = [&](void *ptr, size_t bytes) {
+            if (restore) gpu.put(ptr,data,bytes);
+            else gpu.get(data,ptr,bytes);
+            data += bytes;
+        };
+        for (uint i=0; i<2; ++i) {
+            auto &b = pool[i];
+            uint start = checkpointStart(i,n);
+            if (restore) {
+                b.clear(slot);
+                b.live[slot] = {start/InkPage,start/InkPage};
+                b.write(slot,start,n,[](uint,uint){});
+                upload(i,slot,start/InkPage,n/InkPage);
+            }
+            for (uint j=start/InkPage; j<n/InkPage; ++j) {
+                uint skip = skipRows(i,j,n);
+                transfer(page(i,b.row(slot)[j])+skip,(b.pitch-skip)*sizeof(KV));
+            }
+        }
+        for (auto ring : history) for (uint j=n-3; j<n; ++j)
+            transfer(ring+slot*InkTail+j%InkTail,sizeof(History));
+        if (s.feature) transfer(s.feature+(slot*s.promptStride+(n-1)%s.promptStride)*D,D*sizeof(bf));
+    }
+
+    int submit(uint64_t request, const int32_t *ids, int n, int limit, int stop) {
+        auto &q = scheduler;
+        int delay = q.submit(request,ids,n,limit,stop);
+        auto &slot = q.slots[q.target];
+        try {
+            // Avoid stalling active decoding on a disk read.
+            bool read = disk.limit && std::none_of(q.slots.begin(),q.slots.end(),
+                [](const Slot &x){ return x.remaining && x.generated; });
+            if (read || q.source>=0) gpu.activate();
+            uint restored = !read ? 0 : disk.restore(ids,n,slot.cached,
+                [&](uint k){ return checkpointSize(k); },
+                [&](char *p,uint k){ checkpoint(q.target,k,p,true); });
+            if (restored) slot.floor = slot.cached = slot.reused = restored;
+            else if (q.source>=0) forkSlot(q.source,q.target,slot.cached);
+        } catch (...) {
+            slot = Slot{};
+            throw;
+        }
+        return delay;
+    }
 
     void run(Device::Kernel k, uint groups, uint threads = 128) {
         gpu.launch(k, s, groups, threads, s.rowsN);
@@ -200,7 +332,7 @@ struct Runner {
 
     void logits() {
 #ifndef __APPLE__
-        if (s.outputs >= 4) {
+        if (s.outputs >= 4 && !(s.screen && s.op==Selector)) {
             gpu.multiply(s.head,s.rows[s.rowsN-s.outputs].input[0],s.logits,D,LogitStride,s.outputs,true);
         } else
 #endif
@@ -339,8 +471,8 @@ struct Runner {
         s.drafts = drafts;
         s.slices = 0;
         s.op = 0;
-        s.followers[0] = uint(scheduler.followers);
-        s.followers[1] = uint(scheduler.followers>>32);
+        gpu.activate();
+        preparePages(in,n);
         gpu.begin(s, in);
         if (drafts) propose(split);
 #ifdef __APPLE__
@@ -356,8 +488,8 @@ struct Runner {
             s.saved = history[v];
             s.history = spans ? temp : s.saved;
             if (spans && (in[0].pos || !contiguous)) gpu.launch(transfer,s,3,256,spans);
-            s.cache = cache[v];
-            s.stride = global ? pages(context) : window;
+            s.localKV = !global;
+            s.offset = (global ? v/6 : v-v/6)*InkPage;
             s.loop = v >= 18 && v < 42;
             if (s.loop && i == 6) {
                 run(carry, D/128);
@@ -420,7 +552,6 @@ struct Runner {
             run(combine, D/128);
             run(residual, D/128);
             if (spans) gpu.launch(transfer,s,InkTail,256,spans);
-            if (scheduler.followers) run(replicate, slots, 256);
         }
         if (outputs || s.draft) {
             // A single prompt can outgrow the draft's sliding window.
@@ -457,13 +588,21 @@ struct Runner {
                 }
                 if (d.fuse) run(mix, 1, 256); // Last mix conditions the recurrent head.
                 run(rope, 8*d.count, 32);
-                if (scheduler.followers) run(replicate, slots, 256);
             }
             s = full;
         }
         gpu.finish(s, out);
+        if (scheduler.followers) for (uint j=0; j<slots; ++j)
+            if ((scheduler.followers>>j)&1) forkSlot(in[0].slot,j,in[n-1].pos+1);
         for (int i = 0; i < outputs; ++i)
             if (out[i] < 0 || out[i] >= Vocab) throw runtime_error("invalid model output");
+        if (disk.limit && !drafts) for (uint j=0; j<slots; ++j) {
+            auto &x = scheduler.slots[j];
+            if (!x.remaining || x.generated || x.cached!=x.prompt) continue;
+            uint k = (x.prompt-1)/InkPage*InkPage;
+            if (k>=1024 && k>=uint(x.floor) && k>uint(x.reused))
+                disk.save(x.ids.data(),k,checkpointSize(k),[&](char *p){ checkpoint(j,k,p,false); });
+        }
     }
 };
 
@@ -494,10 +633,16 @@ const char *load(Runner *r, const char *src, int gguf, int ctx, int slots) {
     return checked(r, [&] { r->init(src, gguf, ctx, slots); });
 }
 int capacity(Runner *r) { return r->context; }
+const char *disk_cache(Runner *r, const char *dir, int64_t bytes) {
+    return checked(r,[&] {
+        r->disk.dir = fs::u8path(dir);
+        r->disk.limit = bytes;
+    });
+}
 const char *submit(Runner *r, uint64_t request, const int32_t *ids, int n, int limit, int stop, int *wait_us) {
     return checked(r, [&] {
         if (n < 1 || limit < 1 || int64_t(n)+limit > r->context) throw runtime_error("invalid request length");
-        *wait_us = r->scheduler.submit(request, ids, n, limit, stop);
+        *wait_us = r->submit(request,ids,n,limit,stop);
     });
 }
 void cancel_request(Runner *r, uint64_t request) { r->scheduler.cancel(request); }

@@ -216,7 +216,12 @@ func main() {
 	ctx := flag.Int("ctx", 8192, "tokens per slot (0 to fit device memory)")
 	parallel := flag.Int("parallel", 1, "concurrent requests")
 	listen := flag.String("listen", "", "serve Ollama chat and generation on this address")
+	cacheDir := flag.String("cache-dir", "", "private prefix cache directory (disabled by default)")
+	cacheGB := flag.Int64("cache-gb", 4, "GiB of disk snapshots per model, 0 disables")
 	flag.Parse()
+	if *cacheGB < 0 || *cacheGB > 1<<20 {
+		log.Fatal("invalid disk cache size")
+	}
 	if *listen == "" && (flag.NArg() == 0 || *n < 1) {
 		log.Fatal("provide a prompt and positive -n, or use -listen")
 	}
@@ -228,6 +233,7 @@ func main() {
 	}
 	r := newRunner(*name)
 	r.draft = *draft
+	r.cacheDir, r.cacheGB = *cacheDir, *cacheGB
 	defer r.close()
 	if err := r.load(*name, *ctx, *parallel); err != nil {
 		log.Fatal(err)

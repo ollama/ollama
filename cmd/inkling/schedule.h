@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <vector>
 
-// Each slot owns one sequence's KV and convolution rings. Only [0,cached)
+// Slots share KV pages and own their convolution rings. Only [0,cached)
 // has been evaluated. A generated token becomes an input on the next step.
 struct Slot {
     using Clock = std::chrono::steady_clock;
@@ -78,36 +78,34 @@ struct Scheduler {
     int capacity = 0, batch = InkBatch;
     bool hasDraft = false;
     uint64_t followers = 0;
+    int source = -1, target = -1;
 
-    // A burst of questions about the same document needs one prefill.
-    // Compare actual IDs through the end of the chunk, including any
-    // already-cached prefix. Keep the last prompt token for each slot.
+    // Prefill one common span even when other clients have unrelated
+    // prompts. Each follower keeps its own final token for sampling.
     int sharedPrompt() {
-        unsigned src = 0;
-        int begin = INT32_MAX, end = INT32_MAX, latest = 0;
-        uint64_t mask = 0;
-        for (unsigned i = 0; i < slots.size(); ++i) {
-            auto &s = slots[i];
-            if (!s.remaining) continue;
-            if (s.cached < begin) { begin = s.cached; src = i; }
-            latest = std::max(latest, s.cached);
-            end = std::min(end, s.prompt-1);
-            mask |= uint64_t(1)<<i;
+        for (unsigned src=0; src<slots.size(); ++src) {
+            auto &lead = slots[src];
+            int begin = lead.cached, end = std::min(begin+batch,lead.prompt-1);
+            if (!lead.remaining || end<begin+64) continue;
+            auto ids = lead.ids.begin();
+            for (unsigned i=0; i<slots.size(); ++i) {
+                auto &s = slots[i];
+                if (i==src || !s.remaining || s.cached>begin) continue;
+                int n = std::min(end,s.prompt-1);
+                if (n<begin+64) continue;
+                n = std::mismatch(ids,ids+n,s.ids.begin()).first-ids;
+                if (n<begin+64) continue;
+                followers |= uint64_t(1)<<i;
+                end = n;
+            }
+            if (!followers) continue;
+            for (int j=begin; j<end; ++j) rows[j-begin] = {unsigned(ids[j]), unsigned(j), src};
+            lead.commit(end);
+            for (unsigned i=0; i<slots.size(); ++i)
+                if ((followers>>i)&1) slots[i].commit(end);
+            return end-begin;
         }
-        end = std::min(end, begin+batch);
-        auto ids = slots[src].ids.begin();
-        for (auto &s : slots) {
-            if (!s.remaining || &s == &slots[src]) continue;
-            end = std::mismatch(ids, ids+end, s.ids.begin()).first-ids;
-            if (end < begin+64 || end < latest) return 0;
-        }
-        for (int j=begin; j<end; ++j) rows[j-begin] = {unsigned(ids[j]), unsigned(j), src};
-        followers = mask ^ (uint64_t(1)<<src);
-        for (auto &s : slots) if (s.remaining) {
-            s.reused = std::min(s.reused, begin);
-            s.commit(end);
-        }
-        return end-begin;
+        return 0;
     }
 
     int submit(uint64_t request, const int32_t *ids, int n, int limit, int stop = -1) {
@@ -123,6 +121,14 @@ struct Scheduler {
             }
         }
         if (best < 0) throw std::runtime_error("no free slot");
+        source = -1;
+        target = best;
+        for (int i=0; i<int(slots.size()); ++i) {
+            auto &other = slots[i];
+            if (!other.remaining || other.cached<=reused) continue;
+            int k = other.prefix(ids,n);
+            if (k>reused && k>=InkPage) { source=i; reused=k; }
+        }
         auto &s = slots[best];
         s.request = request;
         s.stop = stop;
@@ -134,7 +140,7 @@ struct Scheduler {
         s.remaining = limit;
         s.prompt = n;
         s.cached = s.reused = reused;
-        if (!reused) s.floor = 0;
+        if (source>=0 || !reused) s.floor = reused;
         // On an idle GPU let requests still tokenizing the same long
         // document catch up. A running stream never waits for admission.
         if (!idle || slots.size() == 1) return 0;

@@ -112,11 +112,17 @@ Each slot has its own context. Use `-ctx 0` to fit all slots after loading
 weights. The runner reduces the prompt batch from up to 8,192 tokens on
 CUDA or 4,096 on Metal to as few as 128 to fit the requested context.
 A smaller request-level `num_ctx` applies to that request alone.
-Each slot reserves GPU memory for the full attention layers and uses
-ring buffers for the sliding windows and convolutions. Slots can rewind
-up to 256 tokens. Earlier edits trigger a fresh prefill. The cache lives
-only for the lifetime of the process. There is no disk cache, paged KV
-allocator or sharing of physical KV pages between slots.
+
+The CUDA and Metal attention kernels read the page tables in
+[pages.h](pages.h). Physical storage grows in groups of eight 128-token
+pages. The full-attention layers and the sliding windows each have a pool.
+The planner budgets for independent contexts. Freed pages stay available
+for subsequent prompts until the process exits.
+
+Requests with a common prefix share the same physical KV pages. The first
+write to a shared partial page copies it. Each branch keeps three private
+convolution inputs and, for DSpark, the last recurrent input. A slot can
+rewind up to 256 tokens, bounded by its branch or restore point.
 
 The 48 layer visits share a temporary convolution buffer for prompt
 batches larger than 128 tokens. Each visit keeps only 387 rows per slot
@@ -129,9 +135,38 @@ requests to join the first batch. When at least 1,024 uncached prompt
 tokens remain, the window grows to 4 ms so other requests for the same
 document can join. Active streams skip that wait. While a stream is
 decoding, each new prompt advances by up to 32 tokens per step.
-When all active prompts share a long prefix, the runner evaluates that
-prefix once and copies KV and convolution state into each slot. The cache
-counter counts reuse from earlier requests, excluding work shared within a batch.
+
+An idle batch evaluates matching prompt spans of at least 64 tokens once.
+A later request can also branch from an active request's evaluated prefix.
+`prompt_eval_cached_count` counts tokens already available at admission,
+including any disk restore. Sharing work inside a new batch is excluded.
+
+## Disk cache
+
+Pass a private directory to keep prompt checkpoints across restarts.
+
+```sh
+build/inkling -model inkling-2-mini:26b-a5b-dflash2-nvfp4 -parallel 4 -ctx 16384 \
+  -cache-dir "$HOME/.cache/inkling" -cache-gb 4 -listen 127.0.0.1:11435
+```
+
+Persistence is off by default. Files contain prompt token IDs and model
+state in plaintext. Use a directory you control, with a separate cache for
+each trust boundary. The default quota is 4 GiB per model and draft
+combination. Set `-cache-gb 0` to disable disk access.
+
+The runner saves a completed prompt through the last full page before
+the final token, starting at 1,024 cached tokens. It saves the full history
+of global layers, only the live suffix of sliding windows, and the inputs
+needed to restart the short filters. [disk.h](disk.h) checks the token IDs,
+file length and checksum before restoring. The model files, modification
+times, platform and kernel layout determine the cache directory.
+
+One background writer publishes snapshots by rename and evicts the oldest
+ones first. Busy writes can skip a checkpoint. Disk reads yield to active
+decoding. A miss or a damaged snapshot falls back to normal prefill.
+Snapshot capture costs device-to-host bandwidth, and recomputing a prompt
+can be faster than a disk hit on a fast GPU.
 
 ## Execution
 
@@ -144,7 +179,9 @@ timings. Prompt timing starts at native admission and ends at the first token.
 Start with [Scheduler::advance](schedule.h) for batching, cache reuse and
 speculative verification. For edits, it can propose a continuation from the
 same request. Both drafts propose up to seven tokens from one anchor.
-DFlash2 uses five sliding windows and rescores 16 candidates. DSpark uses
+DFlash2 uses five sliding windows and rescores 16 candidates. On Metal and
+Blackwell it uses a compact 8-bit head for proposals. The target retains
+the full BF16 head for verification. DSpark uses
 two sliding windows and a full-context layer whose KV history grows with
 the prompt. Its recurrent head corrects the entire vocabulary before each
 pick. Low-confidence proposals skip expert computation. The target

@@ -142,9 +142,12 @@ struct Device {
         if (src) check(cuMemcpyHtoD(p, src, bytes));
         return (void *)p;
     }
+    void activate() { check(cuCtxSetCurrent(ctx)); }
+    void put(void *dst, const void *src, size_t n) { check(cuMemcpyHtoD((CUdeviceptr)dst,src,n)); }
+    void get(void *dst, const void *src, size_t n) { check(cuMemcpyDtoH(dst,(CUdeviceptr)src,n)); }
+    void copy(void *dst, const void *src, size_t n) { check(cuMemcpyDtoD((CUdeviceptr)dst,(CUdeviceptr)src,n)); }
     void begin(Step &s, const Token *in) {
-        check(cuCtxSetCurrent(ctx));
-        check(cuMemcpyHtoD((CUdeviceptr)s.tokens, in, s.rowsN*sizeof(Token)));
+        put(s.tokens,in,s.rowsN*sizeof(Token));
     }
     void launch(Kernel k, const Step &s, uint groups, uint threads, uint rows) {
         void *params[] = {(void *)&s};

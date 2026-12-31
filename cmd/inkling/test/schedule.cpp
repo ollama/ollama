@@ -1,4 +1,6 @@
 #include "../schedule.h"
+#include "../pages.h"
+#include "../disk.h"
 #include <cassert>
 #include <cstring>
 #include "../model.h"
@@ -43,8 +45,64 @@ static void testBlocks() {
     assert(ggValue(q,Q6K,255) == -2*(55-32));
 }
 
-int main() {
+static void testPages() {
+    PagePool pages;
+    pages.init(3,4096,4,8,128);
+    int copies = 0;
+    auto copy = [&](unsigned dst, unsigned src) {
+        assert(src!=dst && pages.refs[src]>1);
+        ++copies;
+    };
+    pages.write(0,0,200,copy);
+    pages.share(0,1,200);
+    pages.share(0,2,200);
+    assert(pages.free.size()==10 && pages.refs[pages.row(0)[1]]==3);
+    // Two followers write different continuations. Only their partial
+    // pages should detach. The leader can still finish its page in place.
+    for (unsigned slot : {2u,1u,0u}) pages.write(slot,200,255,copy);
+    assert(copies==2 && pages.free.size()==8);
+    assert(pages.row(0)[0]==pages.row(2)[0] && pages.row(0)[1]!=pages.row(2)[1]);
+    pages.write(1,100,120,copy);
+    assert(copies==3 && pages.row(1)[0]!=pages.row(0)[0]);
+    // Slide repeatedly with unaligned writes, then reuse every page.
+    for (unsigned i=255; i<3900; i+=115) pages.write(0,i,i+115,copy);
+    for (unsigned i=0; i<3; ++i) pages.clear(i);
+    assert(pages.free.size()==pages.refs.size());
+}
+
+static void testSnapshots(const fs::path &dir) {
+    DiskCache disk;
+    disk.dir = dir;
+    int32_t ids[1030] = {43};
+    auto size = [](unsigned n) { return n*4+32; };
+    auto save = [](char *p) { memset(p,33,32); };
+    auto load = [](char *p,unsigned n) { assert(n==1024 && p[31]==33); };
+    disk.limit = size(1024)+8;
+    disk.save(ids,1024,size(1024),save);
+    disk.writer.get();
+    assert(disk.restore(ids,1030,0,size,load)==1024);
+    assert(!disk.restore(ids,1030,1024,size,load));
+    assert(!disk.restore(ids,1024,0,size,load));
+    auto first = disk.path(ids,1024);
+    ids[100]++;
+    assert(!disk.restore(ids,1030,0,size,load));
+    disk.save(ids,1024,size(1024),save);
+    disk.writer.get();
+    assert(!fs::exists(first));
+    auto path = disk.path(ids,1024);
+    std::fstream(path,std::ios::binary|std::ios::in|std::ios::out).seekp(4100).put('x');
+    assert(!disk.restore(ids,1030,0,size,load));
+    std::ofstream(path,std::ios::binary).put('x');
+    assert(!disk.restore(ids,1030,0,size,load));
+    disk.save(ids,1024,size(1024),save);
+    disk.writer.get();
+    assert(disk.restore(ids,1030,0,size,load)==1024);
+}
+
+int main(int argc, char **argv) {
     testBlocks();
+    testPages();
+    if (argc>1) testSnapshots(fs::u8path(argv[1]));
     // The first two prompt tails return for logits after a third slot.
     // Rows of a slot are ordered by position but can be separated in memory.
     Token mixed[] = {{1,5,63}, {2,6,63}, {3,3,0}, {4,0,7}, {5,7,63}, {6,4,0}};
@@ -190,6 +248,20 @@ int main() {
     assert(share.advance(out,prefill) == 0);
     assert(share.advance(out,prefill) == 2);
     assert(out[0].id == 7 && out[1].id == 8);
+
+    // Matching slots can share a batch even with unrelated requests.
+    share.slots.resize(3);
+    share.slots[0] = share.slots[1] = Slot{};
+    share.submit(3, a.data(), a.size(), 5);
+    share.submit(4, shortPrompt, 1, 2);
+    share.submit(5, b.data(), b.size(), 5);
+    assert(share.advance(out,[](Token *, int n, int h, int, int32_t *) {
+        assert(n==128 && !h);
+    })==0);
+    assert(share.followers==4 && share.slots[1].cached==0);
+    share.cancel(4);
+    share.submit(6,b.data(),b.size(),3);
+    assert(share.source==0 && share.target==1 && share.slots[1].reused==128);
 
     // Learn a one-token substitution, then immediately resume copying.
     // A second occurrence is only a proposal. The target can still reject it.
