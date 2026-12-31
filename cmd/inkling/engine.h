@@ -12,7 +12,7 @@ struct Runner {
     History *history[48];
     KV *cache[48];
     uint context, slots;
-    Device::Kernel start, carry, prepare, compress, control, normalize, project,
+    Device::Kernel start, replicate, carry, prepare, compress, control, normalize, project,
         prologue, attend, bias, prefill, merge, output, residual, router, route, pack, up, activate,
         down, combine, head, maxima, argmax;
     Device::Kernel capture, linear, norm, conv, rope, gate, choose;
@@ -23,6 +23,7 @@ struct Runner {
         scheduler.slots.resize(slots);
         gpu.init(src);
         start = gpu.compile("start");
+        replicate = gpu.compile("replicate");
         carry = gpu.compile("carry");
         prepare = gpu.compile("prepare");
         compress = gpu.compile("compress");
@@ -210,21 +211,30 @@ struct Runner {
         gpu.launch(out ? output : project, s, (columns+cols-1)/cols, 128, (n+Tile-1)/Tile);
     }
 
-    void step(const Token *in, int n, int outputs, int drafts, int32_t *out) {
+    void step(Token *in, int n, int outputs, int drafts, int32_t *out) {
         if (n < 1 || n > Batch || outputs < 0 || outputs > n) throw runtime_error("invalid batch");
-        bool split = false, contiguous = n >= 64;
+        bool split = false;
+        int tiles = 0;
         for (int i = 0; i < n; i++) {
-            contiguous &= in[i].slot == in[0].slot && in[i].pos == in[0].pos+i;
+            // Stop each attention tile at a slot or position boundary.
+            if (!i || in[tiles-1].count == 16 || in[i].slot != in[i-1].slot || in[i].pos != in[i-1].pos+1) {
+                in[tiles].first = i;
+                in[tiles++].count = 0;
+            }
+            ++in[tiles-1].count;
             split |= n < 32 && in[i].pos >= 256;
             if (in[i].id >= Vocab || in[i].pos >= context || in[i].slot >= slots)
                 throw runtime_error("invalid token, position or slot");
         }
+        bool tiled = n >= tiles*4 && (n >= 64 || (n > outputs && n >= 16 && in[0].pos >= 256));
         s.grouped = gpu.grouped && !weights.gguf && (Tile == 8 || n >= 4);
         if (s.grouped && n>=256) s.grouped = 32/Tile;
         s.rowsN = n;
         s.outputs = outputs;
         s.drafts = drafts;
         s.op = 0;
+        s.followers[0] = uint(scheduler.followers);
+        s.followers[1] = uint(scheduler.followers>>32);
         gpu.begin(s, in);
         if (drafts) propose();
         run(start, 1, 32);
@@ -249,9 +259,9 @@ struct Runner {
             inputs(false, global || s.loop ? 3 : 1);
             denseLayer(i, false);
             run(prologue, 24, 32);
-            if (contiguous) {
+            if (tiled) {
                 run(bias, 48);
-                gpu.launch(prefill, s, 24, 32, (n+15)/16);
+                gpu.launch(prefill, s, 24, 32, tiles);
             } else {
                 run(attend, split ? 24*16 : 24, 256);
                 if (split) run(merge, 24);
@@ -270,6 +280,7 @@ struct Runner {
             experts(down);
             run(combine, D/128);
             run(residual, D/128);
+            if (scheduler.followers) run(replicate, slots, 256);
         }
         if (outputs || s.draft) {
             s.layer = layers+24;
@@ -290,6 +301,7 @@ struct Runner {
                     draftLinear(x.normalized,l.v,x.ctx[j][1],D,1024);
                 }
                 run(rope, 40, 32);
+                if (scheduler.followers) run(replicate, slots, 256);
             }
         }
         gpu.finish(s, out);

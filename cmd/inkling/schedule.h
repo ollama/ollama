@@ -58,6 +58,38 @@ struct Scheduler {
     Token rows[InkBatch], heads[InkBatch];
     int32_t predictions[2*InkBatch];
     bool dflash = false;
+    uint64_t followers = 0;
+
+    // A burst of questions about the same document needs one prefill.
+    // Compare actual IDs through the end of the chunk, including any
+    // already-cached prefix. Keep the last prompt token for each slot.
+    int sharedPrompt() {
+        unsigned src = 0;
+        int begin = INT32_MAX, end = INT32_MAX, latest = 0;
+        uint64_t mask = 0;
+        for (unsigned i = 0; i < slots.size(); ++i) {
+            auto &s = slots[i];
+            if (!s.remaining) continue;
+            if (s.cached < begin) { begin = s.cached; src = i; }
+            latest = std::max(latest, s.cached);
+            end = std::min(end, s.prompt-1);
+            mask |= uint64_t(1)<<i;
+        }
+        end = std::min(end, begin+InkBatch);
+        auto ids = slots[src].ids.begin();
+        for (auto &s : slots) {
+            if (!s.remaining || &s == &slots[src]) continue;
+            end = std::mismatch(ids, ids+end, s.ids.begin()).first-ids;
+            if (end < begin+64 || end < latest) return 0;
+        }
+        for (int j=begin; j<end; ++j) rows[j-begin] = {unsigned(ids[j]), unsigned(j), src};
+        followers = mask ^ (uint64_t(1)<<src);
+        for (auto &s : slots) if (s.remaining) {
+            s.reused = std::min(s.reused, begin);
+            s.commit(end);
+        }
+        return end-begin;
+    }
 
     int submit(uint64_t request, const int32_t *ids, int n, int limit) {
         int best = -1, reused = -1;
@@ -101,7 +133,14 @@ struct Scheduler {
             ++active;
             decoding |= s.generated > 0;
         }
+        followers = 0;
         if (!active) return 0;
+        if (active > 1 && !decoding) {
+            if (int n = sharedPrompt()) {
+                forward(rows, n, 0, 0, predictions);
+                return 0;
+            }
+        }
 
         // Keep all rows requiring the vocabulary projection at the end.
         int n = 0, h = 0, drafts = 0, budget = InkBatch/active;

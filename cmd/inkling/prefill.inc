@@ -56,22 +56,24 @@ KERNEL(relative_bias) {
 }
 
 KERNEL(prefill) {
-    uint first = rowID*16, h = groupX, off = h/3*128;
+    uint first = TOK.first, limit = first+TOK.count, h = groupX, off = h/3*128;
 #ifdef __METAL_VERSION__
     uint g = t/2%4+t/16*4;
 #else
     uint g = t/4;
 #endif
     Token base = s.tokens[first];
-    uint end = base.pos+min(16u,s.rowsN-first);
-    uint begin = L.globalAttn || base.pos<1024 ? 0 : base.pos-1023;
+    uint end = base.pos+TOK.count;
+    // Anchor the reduction to the sequence, even when a partial tile
+    // starts in the middle of a block or ends in the logits section.
+    uint begin = L.globalAttn || base.pos<1024 ? 0 : (base.pos & ~15u)-1023;
     GPU KV *cache = s.cache+base.slot*s.stride;
     Fragment q[8];
     Matrix result[8] = {};
     float peak[2], sum[2] = {1.f,1.f};
     #pragma unroll
     for (uint r=0; r<2; ++r) {
-        GPU const Row &x = s.rows[min(first+g+8*r,s.rowsN-1)];
+        GPU const Row &x = s.rows[min(first+g+8*r,limit-1)];
         peak[r] = float(x.sink[h]);
         for (uint d=0; d<8; ++d)
             for (uint j=0; j<4; ++j) q[d].x[4*r+j] = x.q[h*128+d*16+tileColumn(t,j)];
@@ -91,7 +93,7 @@ KERNEL(prefill) {
         #pragma unroll
         for (uint r=0; r<2; ++r) {
             uint row = g+8*r, query = base.pos+row;
-            GPU const bf *bias = (GPU const bf *)s.rows[min(first+row,s.rowsN-1)].quant;
+            GPU const bf *bias = (GPU const bf *)s.rows[min(first+row,limit-1)].quant;
             float high = peak[r];
             for (uint j=0; j<4; ++j) {
                 uint lag = query-(pos+tileColumn(t,j));
@@ -128,11 +130,29 @@ KERNEL(prefill) {
     }
     for (uint r=0; r<2; ++r) {
         uint row = first+g+8*r;
-        if (row>=s.rowsN) continue;
+        if (row>=limit) continue;
         GPU Row &x = s.rows[row];
         for (uint d=0; d<8; ++d) for (uint j=0; j<4; ++j) {
             uint i = h*128+16*d+tileColumn(t,j);
             x.attended[i] = bf(float(bf(result[d].x[4*r+j]/sum[r]))/(1.f+exp(-float(x.gate[i]))));
         }
+    }
+}
+
+// Every slot continues on its own rings, including after a rewind.
+template<typename T>
+FN void copyRow(GPU T &dst, GPU const T &src, uint lane) {
+    for (uint i=lane; i<sizeof(T)/sizeof(uint); i+=256)
+        ((GPU uint *)&dst)[i] = ((GPU const uint *)&src)[i];
+}
+
+KERNEL(replicate) {
+    uint slot = groupX, pos = TOK.pos;
+    if (!(s.followers[slot/32] & (1u<<(slot%32)))) return;
+    if (s.op == ContextKV) {
+        for (uint i=0; i<5; ++i) copyRow(DK(slot,i,pos), DK(TOK.slot,i,pos), t);
+    } else {
+        copyRow(s.history[slot*s.tail+pos%s.tail], HIST(pos), t);
+        copyRow(s.cache[slot*s.stride+pos%s.stride], CACHE(pos), t);
     }
 }

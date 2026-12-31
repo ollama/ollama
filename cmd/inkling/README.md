@@ -48,6 +48,9 @@ Slots can rewind up to 256 tokens. Earlier edits trigger a fresh prefill.
 With `-parallel` above one, an idle runner allows 500 microseconds for more
 requests to join the first batch. Active streams skip that wait. While a
 stream is decoding, each new prompt advances by up to 32 tokens per step.
+When all active prompts share a long prefix, the runner evaluates that
+prefix once and copies KV and convolution state into each slot. The cache
+counter counts reuse from earlier requests, excluding work shared within a batch.
 
 ## Execution
 

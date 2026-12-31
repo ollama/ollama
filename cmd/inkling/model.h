@@ -109,5 +109,6 @@ struct Step {
     GPU KV *cache;
     GPU float *logits;
     GPU uint *result;
+    uint followers[2];
     uint grouped, rowsN, outputs, stride, blocks, loop, mlp, boundary;
 };

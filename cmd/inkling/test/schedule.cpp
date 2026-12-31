@@ -84,6 +84,31 @@ int main() {
     }
     assert(stopped == 402 && limited == 401);
 
+    // Share only the common input, then resume independent prompts.
+    Scheduler share;
+    share.slots.resize(2);
+    std::vector<int32_t> a(InkBatch+81, 7), b = a;
+    b.back() = 8;
+    share.submit(1, a.data(), a.size(), 1);
+    share.submit(2, b.data(), b.size(), 1);
+    calls = 0;
+    auto prefill = [&](Token *x, int n, int h, int drafts, int32_t *ids) {
+        assert(!drafts);
+        if (++calls <= 2) {
+            assert(!h && share.followers == 2);
+            assert(n == (calls == 1 ? InkBatch : 80));
+            assert(x[0].slot == 0 && x[0].pos == (calls-1)*InkBatch);
+        } else {
+            assert(n == 2 && h == 2 && !share.followers);
+            ids[0] = x[0].id;
+            ids[1] = x[1].id;
+        }
+    };
+    assert(share.advance(out,prefill) == 0);
+    assert(share.advance(out,prefill) == 0);
+    assert(share.advance(out,prefill) == 2);
+    assert(out[0].id == 7 && out[1].id == 8);
+
     // Learn a one-token substitution, then immediately resume copying.
     // A second occurrence is only a proposal. The target can still reject it.
     Slot edit;

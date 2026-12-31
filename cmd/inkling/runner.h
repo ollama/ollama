@@ -5,6 +5,8 @@ enum { InkSlots = 64, InkBatch = 1024, InkRewind = 256, InkCopy = 128, InkEOS = 
 
 typedef struct {
     unsigned int id, pos, slot;
+    // The first entries also describe the attention tiles of this batch.
+    unsigned short first, count;
 } Token;
 
 #if !defined(__METAL_VERSION__) && !defined(__CUDACC__)
