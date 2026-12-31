@@ -3,33 +3,41 @@
 package main
 
 import (
+	"runtime"
 	"testing"
-	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
+// Exercise the real dialog resource and common control without showing a window.
 func TestUpdateProgress(t *testing.T) {
-	for _, dpi := range []uint32{96, 120, 144, 192} {
-		var p updateProgress
-		track := progressTrack(dpi)
-		start, end := p.fill(track, 0), p.fill(track, time.Second)
-		if start.Left != track.Left || end.Right != track.Right || start.Right >= end.Left || p.fill(track, 2*time.Second) != start {
-			t.Fatalf("sweep at %d DPI: %v to %v in %v", dpi, start, end, track)
-		}
+	runtime.LockOSThread()
+	var p updateProgress
+	hwnd, err := p.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, _, _ := procGetModuleHandleW.Call(0)
+	class := windows.StringToUTF16Ptr(progressClass)
+	defer user32.NewProc("UnregisterClassW").Call(uintptr(unsafe.Pointer(class)), instance)
+	defer procDestroyWindow.Call(hwnd)
 
-		if !p.advance(500) {
-			t.Fatal("ignored first progress report")
-		}
-		for _, v := range []uintptr{0, 499, 500, 1001, ^uintptr(0)} {
-			if p.advance(v) {
-				t.Fatalf("accepted progress %d after 500", v)
-			}
-		}
-		half := p.fill(track, 0)
-		if half.Left != track.Left || half.Right != (track.Left+track.Right)/2 || p.fill(track, time.Second) != half {
-			t.Fatalf("expected steady half bar at %d DPI, got %v in %v", dpi, half, track)
-		}
-		if !p.advance(1000) || p.fill(track, 0) != track {
-			t.Fatalf("bar didn't fill at %d DPI", dpi)
+	marquee := func() bool {
+		style, _, _ := procGetWindowLongPtrW.Call(p.bar, gwlStyle)
+		return style&pbsMarquee != 0
+	}
+	if !marquee() {
+		t.Fatal("missing animation during preparation")
+	}
+	const pbmGetPos = wmUser + 8
+	for _, tt := range []struct{ report, want uintptr }{
+		{1, 1}, {500, 500}, {500, 500}, {499, 500}, {0, 500}, {1001, 500}, {1000, 1000},
+	} {
+		procSendMessageW.Call(hwnd, wmProgress, tt.report, 0)
+		got, _, _ := procSendMessageW.Call(p.bar, pbmGetPos, 0, 0)
+		if marquee() || got != tt.want {
+			t.Fatalf("report %d: marquee=%v position=%d, want %d", tt.report, marquee(), got, tt.want)
 		}
 	}
 }

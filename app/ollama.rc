@@ -1,10 +1,25 @@
-// The app's name and icon, for Windows to show. They're built into the app from
+// The app's Windows resources. They're built into the app from
 // cmd/app/ollama_windows_*.syso, made here with llvm-mingw's windres:
 //
 //	windres -F pe-x86-64 ollama.rc cmd/app/ollama_windows_amd64.syso
 //	windres -F aarch64-w64-mingw32 ollama.rc cmd/app/ollama_windows_arm64.syso
 
+#include <windows.h>
+#include <commctrl.h>
+
 1 ICON "assets/app.ico"
+1 RT_MANIFEST "ollama.manifest"
+
+// Keep the dialog and progress control IDs in sync with progress_windows.go.
+101 DIALOGEX 0, 0, 228, 52
+STYLE DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CLASS "OllamaUpdateProgress"
+CAPTION "Ollama Updater"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Updating Ollama", -1, 11, 9, 206, 11
+    CONTROL "", 1001, PROGRESS_CLASS, WS_CHILD | WS_VISIBLE | PBS_MARQUEE, 11, 26, 206, 10
+END
 
 1 VERSIONINFO
  FILEFLAGSMASK 0x3fL
