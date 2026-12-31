@@ -673,18 +673,31 @@ func (w *WebSearchAnthropicWriter) closeOpenStreamBlock() error {
 	return nil
 }
 
+func (w *WebSearchAnthropicWriter) writeStreamBlockStart(index int, block anthropic.ContentBlock) error {
+	return writeSSE(w.ResponseWriter, "content_block_start", anthropic.ContentBlockStartEvent{
+		Type:         "content_block_start",
+		Index:        index,
+		ContentBlock: block,
+	})
+}
+
+func (w *WebSearchAnthropicWriter) writeStreamBlockDelta(index int, delta anthropic.Delta) error {
+	return writeSSE(w.ResponseWriter, "content_block_delta", anthropic.ContentBlockDeltaEvent{
+		Type:  "content_block_delta",
+		Index: index,
+		Delta: delta,
+	})
+}
+
 func (w *WebSearchAnthropicWriter) writeStreamContentBlocks(content []anthropic.ContentBlock) error {
 	for _, block := range content {
 		index := w.streamNextIndex
-		if block.Type == "text" {
+		switch block.Type {
+		case "text":
 			emptyText := ""
-			if err := writeSSE(w.ResponseWriter, "content_block_start", anthropic.ContentBlockStartEvent{
-				Type:  "content_block_start",
-				Index: index,
-				ContentBlock: anthropic.ContentBlock{
-					Type: "text",
-					Text: &emptyText,
-				},
+			if err := w.writeStreamBlockStart(index, anthropic.ContentBlock{
+				Type: "text",
+				Text: &emptyText,
 			}); err != nil {
 				return err
 			}
@@ -693,22 +706,58 @@ func (w *WebSearchAnthropicWriter) writeStreamContentBlocks(content []anthropic.
 			if block.Text != nil {
 				text = *block.Text
 			}
-			if err := writeSSE(w.ResponseWriter, "content_block_delta", anthropic.ContentBlockDeltaEvent{
-				Type:  "content_block_delta",
-				Index: index,
-				Delta: anthropic.Delta{
-					Type: "text_delta",
-					Text: text,
-				},
+			if err := w.writeStreamBlockDelta(index, anthropic.Delta{
+				Type: "text_delta",
+				Text: text,
 			}); err != nil {
 				return err
 			}
-		} else {
-			if err := writeSSE(w.ResponseWriter, "content_block_start", anthropic.ContentBlockStartEvent{
-				Type:         "content_block_start",
-				Index:        index,
-				ContentBlock: block,
+		case "thinking":
+			emptyThinking := ""
+			if err := w.writeStreamBlockStart(index, anthropic.ContentBlock{
+				Type:     "thinking",
+				Thinking: &emptyThinking,
 			}); err != nil {
+				return err
+			}
+
+			if block.Thinking != nil && *block.Thinking != "" {
+				if err := w.writeStreamBlockDelta(index, anthropic.Delta{
+					Type:     "thinking_delta",
+					Thinking: *block.Thinking,
+				}); err != nil {
+					return err
+				}
+			}
+			if block.Signature != "" {
+				if err := w.writeStreamBlockDelta(index, anthropic.Delta{
+					Type:      "signature_delta",
+					Signature: block.Signature,
+				}); err != nil {
+					return err
+				}
+			}
+		case "tool_use":
+			argsJSON, err := json.Marshal(block.Input)
+			if err != nil {
+				return err
+			}
+			if err := w.writeStreamBlockStart(index, anthropic.ContentBlock{
+				Type:  "tool_use",
+				ID:    block.ID,
+				Name:  block.Name,
+				Input: api.NewToolCallFunctionArguments(),
+			}); err != nil {
+				return err
+			}
+			if err := w.writeStreamBlockDelta(index, anthropic.Delta{
+				Type:        "input_json_delta",
+				PartialJSON: string(argsJSON),
+			}); err != nil {
+				return err
+			}
+		default:
+			if err := w.writeStreamBlockStart(index, block); err != nil {
 				return err
 			}
 		}

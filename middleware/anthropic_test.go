@@ -3132,6 +3132,432 @@ func TestWebSearchFollowupNon200ReturnsApiError(t *testing.T) {
 	}
 }
 
+func TestWebSearchStreamResponse_ThinkingAndToolUse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("thinking with signature, text, and tool_use with and without args", func(t *testing.T) {
+		thinkingText := "Inspecting search results."
+		text := "Let me check current weather."
+		response := anthropic.MessagesResponse{
+			ID:    "msg_ws_blocks",
+			Type:  "message",
+			Role:  "assistant",
+			Model: "test-model",
+			Content: []anthropic.ContentBlock{
+				{
+					Type:  "server_tool_use",
+					ID:    "srvtoolu_test123",
+					Name:  "web_search",
+					Input: queryArgs("weather seattle"),
+				},
+				{
+					Type:      "web_search_tool_result",
+					ToolUseID: "srvtoolu_test123",
+					Content: []anthropic.WebSearchResult{
+						{Type: "web_search_result", URL: "https://example.com", Title: "Example"},
+					},
+				},
+				{
+					Type:      "thinking",
+					Thinking:  &thinkingText,
+					Signature: "sig_abc",
+				},
+				{
+					Type: "text",
+					Text: &text,
+				},
+				{
+					Type:  "tool_use",
+					ID:    "toolu_weather",
+					Name:  "get_weather",
+					Input: makeArgs("location", "Seattle"),
+				},
+				{
+					Type:  "tool_use",
+					ID:    "toolu_ping",
+					Name:  "ping",
+					Input: api.NewToolCallFunctionArguments(),
+				},
+			},
+			StopReason: "tool_use",
+			Usage:      anthropic.Usage{InputTokens: 20, OutputTokens: 15},
+		}
+
+		rec := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(rec)
+
+		innerWriter := &AnthropicWriter{
+			BaseWriter: BaseWriter{ResponseWriter: ginCtx.Writer},
+			stream:     true,
+			id:         "msg_ws_blocks",
+		}
+		wsWriter := &WebSearchAnthropicWriter{
+			BaseWriter: BaseWriter{ResponseWriter: ginCtx.Writer},
+			inner:      innerWriter,
+			stream:     true,
+			req:        anthropic.MessagesRequest{Model: "test-model"},
+		}
+
+		if err := wsWriter.streamResponse(response); err != nil {
+			t.Fatalf("streamResponse error: %v", err)
+		}
+
+		events := parseSSEEvents(t, rec.Body.String())
+		expectedEventTypes := []string{
+			"message_start",
+			"content_block_start", // 0: server_tool_use
+			"content_block_stop",  // 0
+			"content_block_start", // 1: web_search_tool_result
+			"content_block_stop",  // 1
+			"content_block_start", // 2: thinking
+			"content_block_delta", // 2: thinking_delta
+			"content_block_delta", // 2: signature_delta
+			"content_block_stop",  // 2
+			"content_block_start", // 3: text
+			"content_block_delta", // 3: text_delta
+			"content_block_stop",  // 3
+			"content_block_start", // 4: tool_use (get_weather)
+			"content_block_delta", // 4: input_json_delta
+			"content_block_stop",  // 4
+			"content_block_start", // 5: tool_use (ping)
+			"content_block_delta", // 5: input_json_delta
+			"content_block_stop",  // 5
+			"message_delta",
+			"message_stop",
+		}
+
+		if len(events) != len(expectedEventTypes) {
+			t.Fatalf("expected %d events, got %d.\nEvents: %v", len(expectedEventTypes), len(events), eventNames(events))
+		}
+		for i, expected := range expectedEventTypes {
+			if events[i].event != expected {
+				t.Errorf("event[%d]: expected %q, got %q", i, expected, events[i].event)
+			}
+		}
+
+		var thinkingStartRaw map[string]any
+		if err := json.Unmarshal([]byte(events[5].data), &thinkingStartRaw); err != nil {
+			t.Fatalf("failed to parse thinking start JSON: %v", err)
+		}
+		if int(thinkingStartRaw["index"].(float64)) != 2 {
+			t.Errorf("expected thinking index 2, got %v", thinkingStartRaw["index"])
+		}
+		thinkingCB := thinkingStartRaw["content_block"].(map[string]any)
+		if thinkingCB["type"] != "thinking" {
+			t.Errorf("expected thinking type, got %v", thinkingCB["type"])
+		}
+		if val, ok := thinkingCB["thinking"]; !ok || val != "" {
+			t.Errorf("expected empty 'thinking' field in content_block_start, got ok=%v val=%q", ok, val)
+		}
+		if _, ok := thinkingCB["signature"]; ok {
+			t.Errorf("did not expect signature in thinking content_block_start, got %v", thinkingCB["signature"])
+		}
+
+		var thinkingDelta anthropic.ContentBlockDeltaEvent
+		if err := json.Unmarshal([]byte(events[6].data), &thinkingDelta); err != nil {
+			t.Fatalf("failed to parse thinking_delta: %v", err)
+		}
+		if thinkingDelta.Index != 2 || thinkingDelta.Delta.Type != "thinking_delta" || thinkingDelta.Delta.Thinking != thinkingText {
+			t.Errorf("unexpected thinking_delta: %+v", thinkingDelta)
+		}
+
+		var signatureDelta anthropic.ContentBlockDeltaEvent
+		if err := json.Unmarshal([]byte(events[7].data), &signatureDelta); err != nil {
+			t.Fatalf("failed to parse signature_delta: %v", err)
+		}
+		if signatureDelta.Index != 2 || signatureDelta.Delta.Type != "signature_delta" || signatureDelta.Delta.Signature != "sig_abc" {
+			t.Errorf("unexpected signature_delta: %+v", signatureDelta)
+		}
+
+		var textDelta anthropic.ContentBlockDeltaEvent
+		if err := json.Unmarshal([]byte(events[10].data), &textDelta); err != nil {
+			t.Fatalf("failed to parse text_delta: %v", err)
+		}
+		if textDelta.Index != 3 || textDelta.Delta.Type != "text_delta" || textDelta.Delta.Text != text {
+			t.Errorf("unexpected text_delta: %+v", textDelta)
+		}
+
+		var toolStartRaw map[string]any
+		if err := json.Unmarshal([]byte(events[12].data), &toolStartRaw); err != nil {
+			t.Fatalf("failed to parse tool_use start JSON: %v", err)
+		}
+		if int(toolStartRaw["index"].(float64)) != 4 {
+			t.Errorf("expected tool_use index 4, got %v", toolStartRaw["index"])
+		}
+		toolCB := toolStartRaw["content_block"].(map[string]any)
+		if toolCB["type"] != "tool_use" || toolCB["id"] != "toolu_weather" || toolCB["name"] != "get_weather" {
+			t.Errorf("unexpected tool_use content_block_start: %v", toolCB)
+		}
+		inputObj, ok := toolCB["input"].(map[string]any)
+		if !ok || len(inputObj) != 0 {
+			t.Errorf("expected empty 'input' object in tool_use content_block_start, got ok=%v input=%v", ok, toolCB["input"])
+		}
+
+		var toolDelta anthropic.ContentBlockDeltaEvent
+		if err := json.Unmarshal([]byte(events[13].data), &toolDelta); err != nil {
+			t.Fatalf("failed to parse input_json_delta: %v", err)
+		}
+		if toolDelta.Index != 4 || toolDelta.Delta.Type != "input_json_delta" {
+			t.Fatalf("unexpected tool delta header: %+v", toolDelta)
+		}
+		var parsedArgs map[string]any
+		if err := json.Unmarshal([]byte(toolDelta.Delta.PartialJSON), &parsedArgs); err != nil {
+			t.Fatalf("failed to parse partial_json %q: %v", toolDelta.Delta.PartialJSON, err)
+		}
+		if parsedArgs["location"] != "Seattle" {
+			t.Errorf("expected location=Seattle in partial_json, got %v", parsedArgs)
+		}
+
+		var pingStartRaw map[string]any
+		if err := json.Unmarshal([]byte(events[15].data), &pingStartRaw); err != nil {
+			t.Fatalf("failed to parse ping tool_use start JSON: %v", err)
+		}
+		pingCB := pingStartRaw["content_block"].(map[string]any)
+		pingInput, ok := pingCB["input"].(map[string]any)
+		if !ok || len(pingInput) != 0 {
+			t.Errorf("expected empty 'input' object for empty-args tool_use start, got ok=%v input=%v", ok, pingCB["input"])
+		}
+
+		var pingDelta anthropic.ContentBlockDeltaEvent
+		if err := json.Unmarshal([]byte(events[16].data), &pingDelta); err != nil {
+			t.Fatalf("failed to parse empty-args input_json_delta: %v", err)
+		}
+		if pingDelta.Index != 5 || pingDelta.Delta.Type != "input_json_delta" || pingDelta.Delta.PartialJSON != "{}" {
+			t.Errorf("unexpected empty-args input_json_delta: %+v", pingDelta)
+		}
+	})
+
+	t.Run("empty thinking without signature omits empty delta", func(t *testing.T) {
+		emptyThinking := ""
+		response := anthropic.MessagesResponse{
+			ID:         "msg_ws_empty_think",
+			Type:       "message",
+			Role:       "assistant",
+			Model:      "test-model",
+			Content:    []anthropic.ContentBlock{{Type: "thinking", Thinking: &emptyThinking}},
+			StopReason: "end_turn",
+			Usage:      anthropic.Usage{InputTokens: 5, OutputTokens: 1},
+		}
+
+		rec := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(rec)
+		innerWriter := &AnthropicWriter{
+			BaseWriter: BaseWriter{ResponseWriter: ginCtx.Writer},
+			stream:     true,
+			id:         "msg_ws_empty_think",
+		}
+		wsWriter := &WebSearchAnthropicWriter{
+			BaseWriter: BaseWriter{ResponseWriter: ginCtx.Writer},
+			inner:      innerWriter,
+			stream:     true,
+			req:        anthropic.MessagesRequest{Model: "test-model"},
+		}
+
+		if err := wsWriter.streamResponse(response); err != nil {
+			t.Fatalf("streamResponse error: %v", err)
+		}
+
+		events := parseSSEEvents(t, rec.Body.String())
+		expectedEventTypes := []string{
+			"message_start",
+			"content_block_start",
+			"content_block_stop",
+			"message_delta",
+			"message_stop",
+		}
+		if len(events) != len(expectedEventTypes) {
+			t.Fatalf("expected %d events, got %d.\nEvents: %v", len(expectedEventTypes), len(events), eventNames(events))
+		}
+	})
+}
+
+func TestWebSearchStreamingFollowup_ThinkingAndToolUseDeltas(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	enableCloudForTest(t)
+
+	followupServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := api.ChatResponse{
+			Model: "test-model",
+			Message: api.Message{
+				Role:     "assistant",
+				Thinking: "Thinking about Seattle forecast.",
+				Content:  "Checking local weather.",
+				ToolCalls: []api.ToolCall{
+					{
+						ID: "call_weather_final",
+						Function: api.ToolCallFunction{
+							Name:      "get_weather",
+							Arguments: makeArgs("location", "Seattle"),
+						},
+					},
+				},
+			},
+			Done:       true,
+			DoneReason: "stop",
+			Metrics:    api.Metrics{PromptEvalCount: 25, EvalCount: 7},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer followupServer.Close()
+	t.Setenv("OLLAMA_HOST", followupServer.URL)
+
+	searchServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := anthropic.OllamaWebSearchResponse{
+			Results: []anthropic.OllamaWebSearchResult{
+				{Title: "Seattle Forecast", URL: "https://example.com", Content: "Rain likely"},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer searchServer.Close()
+	originalEndpoint := anthropic.WebSearchEndpoint
+	anthropic.WebSearchEndpoint = searchServer.URL
+	defer func() { anthropic.WebSearchEndpoint = originalEndpoint }()
+
+	router := gin.New()
+	router.Use(AnthropicMessagesMiddleware())
+	router.POST("/v1/messages", func(c *gin.Context) {
+		chunks := []api.ChatResponse{
+			{
+				Model: "test-model",
+				Message: api.Message{
+					Role: "assistant",
+					ToolCalls: []api.ToolCall{
+						{
+							ID: "call_ws_stream_1",
+							Function: api.ToolCallFunction{
+								Name:      "web_search",
+								Arguments: makeArgs("query", "weather seattle"),
+							},
+						},
+					},
+				},
+				Done: false,
+			},
+			{
+				Model:      "test-model",
+				Message:    api.Message{Role: "assistant"},
+				Done:       true,
+				DoneReason: "stop",
+				Metrics:    api.Metrics{PromptEvalCount: 10, EvalCount: 3},
+			},
+		}
+		c.Writer.WriteHeader(http.StatusOK)
+		for _, chunk := range chunks {
+			data, _ := json.Marshal(chunk)
+			_, _ = c.Writer.Write(data)
+		}
+	})
+
+	body := `{
+		"model":"test-model:cloud",
+		"max_tokens":100,
+		"stream":true,
+		"messages":[{"role":"user","content":"Should I take a jacket to Seattle?"}],
+		"tools":[
+			{"type":"web_search_20250305","name":"web_search"},
+			{"type":"custom","name":"get_weather","input_schema":{"type":"object"}}
+		]
+	}`
+	req, _ := http.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, req)
+
+	if resp.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", resp.Code, resp.Body.String())
+	}
+
+	events := parseSSEEvents(t, resp.Body.String())
+
+	var thinkingIndex, textIndex, toolIndex int
+	var foundThinkingStart, foundThinkingDelta bool
+	var foundTextStart, foundTextDelta bool
+	var foundToolStart, foundToolDelta bool
+	var foundServerToolStart bool
+	var stopReason string
+
+	for _, event := range events {
+		switch event.event {
+		case "content_block_start":
+			var raw map[string]any
+			if err := json.Unmarshal([]byte(event.data), &raw); err != nil {
+				t.Fatalf("failed to unmarshal start: %v", err)
+			}
+			idx := int(raw["index"].(float64))
+			cb := raw["content_block"].(map[string]any)
+			switch cb["type"] {
+			case "server_tool_use":
+				foundServerToolStart = true
+			case "thinking":
+				foundThinkingStart = true
+				thinkingIndex = idx
+				if cb["thinking"] != "" {
+					t.Errorf("expected empty thinking in content_block_start, got %v", cb["thinking"])
+				}
+			case "text":
+				foundTextStart = true
+				textIndex = idx
+				if cb["text"] != "" {
+					t.Errorf("expected empty text in content_block_start, got %v", cb["text"])
+				}
+			case "tool_use":
+				foundToolStart = true
+				toolIndex = idx
+				inputObj, ok := cb["input"].(map[string]any)
+				if !ok || len(inputObj) != 0 {
+					t.Errorf("expected empty input object in content_block_start, got ok=%v input=%v", ok, cb["input"])
+				}
+			}
+		case "content_block_delta":
+			var delta anthropic.ContentBlockDeltaEvent
+			if err := json.Unmarshal([]byte(event.data), &delta); err != nil {
+				t.Fatalf("failed to unmarshal delta: %v", err)
+			}
+			switch delta.Delta.Type {
+			case "thinking_delta":
+				if foundThinkingStart && delta.Index == thinkingIndex && delta.Delta.Thinking == "Thinking about Seattle forecast." {
+					foundThinkingDelta = true
+				}
+			case "text_delta":
+				if foundTextStart && delta.Index == textIndex && delta.Delta.Text == "Checking local weather." {
+					foundTextDelta = true
+				}
+			case "input_json_delta":
+				if foundToolStart && delta.Index == toolIndex {
+					var args map[string]any
+					if err := json.Unmarshal([]byte(delta.Delta.PartialJSON), &args); err == nil && args["location"] == "Seattle" {
+						foundToolDelta = true
+					}
+				}
+			}
+		case "message_delta":
+			var msgDelta anthropic.MessageDeltaEvent
+			if err := json.Unmarshal([]byte(event.data), &msgDelta); err != nil {
+				t.Fatalf("failed to unmarshal message_delta: %v", err)
+			}
+			stopReason = msgDelta.Delta.StopReason
+		}
+	}
+
+	if !foundServerToolStart {
+		t.Error("expected server_tool_use content_block_start")
+	}
+	if !foundThinkingStart || !foundThinkingDelta {
+		t.Errorf("expected thinking start+delta, got start=%v delta=%v", foundThinkingStart, foundThinkingDelta)
+	}
+	if !foundTextStart || !foundTextDelta {
+		t.Errorf("expected text start+delta, got start=%v delta=%v", foundTextStart, foundTextDelta)
+	}
+	if !foundToolStart || !foundToolDelta {
+		t.Errorf("expected tool_use start+delta, got start=%v delta=%v", foundToolStart, foundToolDelta)
+	}
+	if stopReason != "tool_use" {
+		t.Errorf("expected stop_reason tool_use, got %q", stopReason)
+	}
+}
+
 func countEventsByName(events []sseEvent, eventName string) int {
 	count := 0
 	for _, event := range events {
