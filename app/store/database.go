@@ -670,7 +670,7 @@ func (db *database) getAllChats() ([]Chat, error) {
 			c.id, 
 			c.title, 
 			c.created_at,
-			COALESCE(first_msg.content, '') as first_user_content,
+			COALESCE((SELECT content FROM messages WHERE chat_id = c.id AND role = 'user' ORDER BY id LIMIT 1), '') as first_user_content,
 			COALESCE(datetime(MAX(m.updated_at)), datetime(c.created_at)) as last_updated,
 			c.folder,
 			c.approval_mode,
@@ -678,14 +678,8 @@ func (db *database) getAllChats() ([]Chat, error) {
 			c.pinned,
 			c.archived
 		FROM chats c
-		LEFT JOIN (
-			SELECT chat_id, content, MIN(id) as min_id
-			FROM messages
-			WHERE role = 'user'
-			GROUP BY chat_id
-		) first_msg ON c.id = first_msg.chat_id
 		JOIN messages m ON c.id = m.chat_id
-		GROUP BY c.id, c.title, c.created_at, first_msg.content
+		GROUP BY c.id
 		ORDER BY last_updated DESC
 	`
 

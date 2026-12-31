@@ -559,3 +559,26 @@ func TestHistoryOrder(t *testing.T) {
 		t.Errorf("the list is %+v", list)
 	}
 }
+
+// TestListOpenAndSaved checks that an open chat appears once, with its
+// current title, alongside chats that are only on disk.
+func TestListOpenAndSaved(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	start := time.Unix(1700000000, 0).UTC()
+	for i, id := range []string{"one", "two"} {
+		at := start.Add(time.Duration(i) * 2 * time.Minute)
+		if err := s.Store.SetChat(store.Chat{ID: id, Title: id, CreatedAt: at, Messages: []store.Message{
+			{Role: "user", Content: "hello", CreatedAt: at, UpdatedAt: at},
+		}}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The latest change to the first chat hasn't been saved yet.
+	s.chats.load(chat{ID: "one", Title: "Revised", Updated: start.Add(time.Minute)}, []Block{{Kind: "user", Text: "hello"}}, nil)
+	list := handle[[]Summary](t, s, "chat.list", nil)
+	if len(list) != 2 || list[0].ID != "two" || list[1].ID != "one" || list[1].Title != "Revised" {
+		t.Fatalf("got %+v, want the newer saved chat followed by the revised open chat", list)
+	}
+}

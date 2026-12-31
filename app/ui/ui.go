@@ -420,11 +420,16 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 // list returns the chats, the latest first: the ones open here, and the
 // rest of history.
 func (s *Server) list() []Summary {
-	list := s.chats.open()
-	for _, c := range s.history.list() {
-		if !slices.ContainsFunc(list, func(o Summary) bool { return o.ID == c.ID }) {
-			list = append(list, c)
+	open := s.chats.open()
+	list := s.history.list()
+	if len(open) > 0 {
+		// History has one row per chat. Keep the open copy of any chat in both.
+		ids := make(map[string]bool, len(open))
+		for _, c := range open {
+			ids[c.ID] = true
 		}
+		list = slices.DeleteFunc(list, func(c Summary) bool { return ids[c.ID] })
+		list = append(open, list...)
 	}
 	list = slices.DeleteFunc(list, func(c Summary) bool { return c.Empty })
 	slices.SortFunc(list, func(a, b Summary) int { return b.Updated.Compare(a.Updated) })
