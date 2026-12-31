@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -27,6 +29,16 @@ func OptionalIntArg(args map[string]any, key string) (int, bool, error) {
 		return v, true, nil
 	case int64:
 		return int(v), true, nil
+	case json.Number:
+		// Whole numbers may also be written as 1.0 or 1e3.
+		if n, err := strconv.Atoi(v.String()); err == nil {
+			return n, true, nil
+		}
+		f, err := v.Float64()
+		if err != nil || math.Abs(f) >= 1<<53 || f != float64(int(f)) {
+			return 0, true, fmt.Errorf("%s must be a whole number", key)
+		}
+		return int(f), true, nil
 	case float64:
 		if v != float64(int(v)) {
 			return 0, true, fmt.Errorf("%s must be a whole number", key)

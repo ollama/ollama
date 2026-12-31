@@ -60,7 +60,7 @@ func TestHistoryKeepsBlocks(t *testing.T) {
 		{Kind: "thinking", Text: "Look first.", Time: at},
 		{Kind: "text", Text: "On it.", Time: at},
 		{Kind: "tool", Name: "bash", Args: map[string]any{"command": "ls"}, State: "denied", Output: "declined", Time: at},
-		{Kind: "tool", Name: "edit", Args: map[string]any{"path": "cart.js"}, State: "done", Output: "Updated cart.js (1 edit, 1 replacement).", Patch: "--- a/cart.js\n+++ b/cart.js\n", Time: at},
+		{Kind: "tool", Name: "edit", Args: map[string]any{"path": "cart.js", "id": json.Number("9007199254740993")}, State: "done", Output: "Updated cart.js (1 edit, 1 replacement).", Patch: "--- a/cart.js\n+++ b/cart.js\n", Time: at},
 		{Kind: "notice", Text: "Summarized earlier messages", State: "done", Output: "So far…", Time: at},
 		{Kind: "text", Text: "Found **2** bugs.", Time: at},
 		{Kind: "error", Text: "The model stopped.", Time: at},
