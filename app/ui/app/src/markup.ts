@@ -1,4 +1,4 @@
-import type { PhrasingContent, Root } from "mdast";
+import type { Link, PhrasingContent, Root } from "mdast";
 import type {} from "micromark-extension-math";
 import { markdownLineEnding } from "micromark-util-character";
 import type {
@@ -21,6 +21,13 @@ export function plugins(text: string, live: boolean): PluggableList {
   ];
 }
 
+export function parseMarkup(text: string, live: boolean) {
+  return unified().use(remarkParse).use(plugins(text, live)).parse(text);
+}
+
+// A letter that looks like a bar.
+const BAR = "\u01C0";
+
 const reply: Plugin<[string, boolean], Root> = function (text, live) {
   const split: RegExpExecArray[] = [];
   this.data("micromarkExtensions")!.push(syntax(text, live, split));
@@ -36,21 +43,31 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
   });
   return (tree) => {
     // Markdown reads blocks first. If a table divider or list marker split
-    // a formula, retry this piece with the bar or line break written as TeX.
+    // a formula, retry this piece without the line break and with letters for
+    // the bars, then put the bars back.
     if (split.length) {
       for (const match of split.reverse()) {
         const tex = match[0]
-          .replace(/(?<!\\)\|/g, "\\vert{}")
+          .replace(/(?<!\\)\|/g, BAR)
           .replace(/\r?\n[ \t]*(?=[+-]\s)/g, " ");
         text =
           text.slice(0, match.index) +
           tex +
           text.slice(match.index + match[0].length);
       }
-      tree = unified().use(remarkParse).use(plugins(text, live)).parse(text);
+      tree = parseMarkup(text, live);
+      visit(tree, "inlineMath", (node) => {
+        node.value = node.value.replaceAll(BAR, "|");
+        node.data!.hChildren = [{ type: "text", value: node.value }];
+      });
     }
     const end = text.trimEnd().length;
-    visit(tree, (node, _, parent) => {
+    visit(tree, (node, index, parent) => {
+      if (node.type === "link" && parent && index !== undefined) {
+        const tail = splitPunctuation(node);
+        if (tail)
+          parent.children.splice(index + 1, 0, { type: "text", value: tail });
+      }
       if (node.type === "inlineMath") {
         const { start, end } = node.position!;
         const at = start.offset!;
@@ -69,10 +86,15 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
       if (node.type === "math" && openMath) parent.children.pop();
       if (node.type === "listItem") {
         const first = node.children[0];
+        const label =
+          first?.type === "paragraph"
+            ? text.slice(first.position!.start.offset)
+            : "";
+        // A leading symbol alone can't place the first marker yet.
         if (
           !first ||
-          (first.type === "paragraph" &&
-            /^\[[ xX]\]\s*$/.test(text.slice(first.position!.start.offset)))
+          /^\[[ xX]\]\s*$/.test(label) ||
+          (index === 0 && /^[^\p{L}\p{N}\r\n]+$/u.test(label))
         )
           parent.children.pop();
       }
@@ -86,6 +108,30 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
     return tree;
   };
 };
+
+const autolinks = unified().use(remarkParse).use(remarkGfm);
+
+function splitPunctuation(link: Link) {
+  if (!/[،؛؟۔]$/.test(link.url)) return;
+  // Only a bare URL starts at its label. Respect explicit links and <URLs>.
+  const label = link.children[0];
+  if (
+    label?.type !== "text" ||
+    label.position?.start.offset !== link.position?.start.offset
+  )
+    return;
+
+  // Let GFM find the boundary with ASCII punctuation. Keep balanced
+  // parentheses in the URL but leave the closing ")" of "(url)؟" out.
+  const block = autolinks.parse(link.url.replace(/[،؛؟۔]/g, ",")).children[0];
+  const bare = block?.type === "paragraph" && block.children[0];
+  if (!bare || bare.type !== "link") return;
+  const tail = link.url.slice(bare.url.length);
+  if (!tail) return;
+  link.url = link.url.slice(0, bare.url.length);
+  label.value = label.value.slice(0, -tail.length);
+  return tail;
+}
 
 // Extend an open bold or struck span over the remaining inline nodes.
 function tidy(children: PhrasingContent[], text: string) {
@@ -173,6 +219,12 @@ function syntax(
         const match = pattern.exec(source);
         if (!match) return nok;
         const end = pattern.lastIndex;
+        // The dollar in "Price ($)" can neither open nor close a formula.
+        if (
+          source.startsWith("($)", match.index - 1) ||
+          source.startsWith("($)", end - 2)
+        )
+          return nok;
         const [from, to] = match.indices![1] ?? [-1, -1];
         // A delimiter has no visible content. A pending formula consists
         // entirely of a delimiter until its other end arrives.

@@ -1,6 +1,7 @@
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -9,6 +10,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { call } from "./bridge";
+import { messageDirection } from "./direction";
 import {
   checkFileCount,
   droppedFiles,
@@ -65,6 +67,7 @@ export function Composer({
 }) {
   const open = useStore((s) => s.open);
   const { text, files } = useStore((s) => draftOf(s.open?.chat.id, s));
+  const direction = useMemo(() => messageDirection(text), [text]);
   const chat = open?.chat.id ?? "";
   const setText = (text: string) => draft(chat, { text });
   const canAdd = useStore((s) => s.app?.host.files);
@@ -255,7 +258,7 @@ export function Composer({
             <textarea
               ref={box}
               id="composer"
-              dir="auto"
+              dir={direction}
               rows={1}
               value={text}
               placeholder={

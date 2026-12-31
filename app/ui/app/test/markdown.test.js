@@ -34,6 +34,46 @@ const formulas = (html) =>
 const url = "https://example.org/$file$/index";
 const href = 'href="' + url + '"';
 
+test("trailing Arabic and Urdu punctuation stays outside a bare URL", () => {
+  for (const live of [true, false]) {
+    for (const [address, prefix, suffix] of [
+      ["https://example.org", "", "،"],
+      ["https://example.org/docs?id=12", "(", ")،"],
+      ["https://example.org/wiki/Plan_(A)", "(", ")،"],
+      ["www.example.org/docs", "", "،"],
+      ["https://example.org/docs", "", "؟"],
+      ["https://example.org/docs?id=12", "", "؛"],
+      ["www.example.org/docs", "", "۔"],
+      ["https://example.org/wiki/Plan_(A)", "(", ")؟"],
+      ["https://example.org/docs", "", "؟،"],
+    ]) {
+      const dest = address.startsWith("www.") ? "http://" + address : address;
+      assert.equal(
+        render(`راجع ${prefix}${address}${suffix} ثم تابع`, live),
+        `<p>راجع ${prefix}<a href="${dest}">${address}</a>${suffix} ثم تابع</p>`,
+      );
+    }
+  }
+});
+
+test("commas in URL data, explicit links and code stay intact", () => {
+  const path = "https://example.org/a";
+  for (const live of [true, false]) {
+    assert.equal(
+      render(`${path}،b،`, live),
+      `<p><a href="${path}%D8%8Cb">${path}،b</a>،</p>`,
+    );
+    assert.equal(
+      render(`[docs](${path}،) <${path}،> \`${path}،\``, live),
+      `<p><a href="${path}%D8%8C">docs</a> <a href="${path}%D8%8C">${path}،</a> <code>${path}،</code></p>`,
+    );
+    assert.equal(
+      render(`See ${path}%D8%8C, then ${path},b.`, live),
+      `<p>See <a href="${path}%D8%8C">${path}%D8%8C</a>, then <a href="${path},b">${path},b</a>.</p>`,
+    );
+  }
+});
+
 test("brackets, URLs and email addresses inside TeX stay in the formula", () => {
   for (const tex of [
     "T[f](x)",
@@ -167,6 +207,27 @@ test("prices and shell variables stay literal while unfinished math waits", () =
   }
 });
 
+test("a dollar sign in parentheses isn't part of a formula", () => {
+  const text = "The price ($) and the cost ($) are listed.";
+  for (const live of [true, false]) {
+    assert.equal(render(text, live), "<p>" + text + "</p>");
+    const table = render(
+      "| Price ($) | Cost ($) |\n|---|---|\n| $5 | A ($) |",
+      live,
+    );
+    assert.match(table, /<th>Price \(\$\)<\/th><th>Cost \(\$\)<\/th>/);
+    assert.match(table, /<td>\$5<\/td><td>A \(\$\)<\/td>/);
+  }
+  assert.equal(render("The price ($) is", true), "<p>The price ($) is</p>");
+  assert.deepEqual(formulas(render("so ($x$) and ($f(x)$)")), ["x", "f(x)"]);
+  for (const live of [true, false]) {
+    assert.deepEqual(formulas(render("Use $($ and $)$ as delimiters.", live)), [
+      "(",
+      ")",
+    ]);
+  }
+});
+
 test("a bar in a formula never adds a column to a table header or row", () => {
   for (const header of ["Symbol", "$P(A|B)$"]) {
     const table =
@@ -177,10 +238,39 @@ test("a bar in a formula never adds a column to a table header or row", () => {
       assert.ok(html.includes("<th>Description</th>"));
       assert.ok(html.endsWith("<td>Norm</td></tr></tbody></table>"));
       const math = formulas(html);
-      assert.equal(math.at(-1), "\\vert{}x\\vert{}");
-      if (header !== "Symbol") assert.equal(math[0], "P(A\\vert{}B)");
+      assert.equal(math.at(-1), "|x|");
+      if (header !== "Symbol") assert.equal(math[0], "P(A|B)");
     }
   }
+});
+
+test("a formula is drawn as written in a table, near one or in a list", () => {
+  const table = "| Name | Value |\n|---|---|\n| one | 1 |";
+  for (const tex of [
+    "\\begin{array}{|c|c|} a & b \\end{array}",
+    "\\left|x\\right|",
+    "\\text{a|b}",
+  ]) {
+    for (const math of ["$" + tex + "$", "\\[" + tex + "\\]"]) {
+      for (const text of [
+        math + "\n\n" + table,
+        math + "\n" + table,
+        table.replace("Name", math),
+        table.replace("one", math),
+      ]) {
+        for (const live of [true, false]) {
+          const html = render(text, live);
+          assert.deepEqual(formulas(html), [tex.replace("&", "&amp;")]);
+          assert.match(html, /<table>/);
+          assert.doesNotMatch(html, /katex-error/);
+        }
+      }
+    }
+  }
+  const cut = render(
+    "\\[\n\\begin{array}{c|c}\na & b \\\\\n- c & d\n\\end{array}\n\\]",
+  );
+  assert.doesNotMatch(cut, /katex-error|<ul>/);
 });
 
 test("a formula on its own line keeps display style next to prose", () => {
@@ -216,6 +306,15 @@ test("an operator at the start of a line can continue a formula", () => {
     assert.deepEqual(formulas(html), ["a + b"]);
     assert.doesNotMatch(html, /<ul>/);
   }
+});
+
+test("a new paragraph can start with a number while streaming", () => {
+  assert.equal(render("Steps\n\n12) Go", true), render("Steps\n\n12) Go"));
+  assert.equal(render("Answer\n\n12", true), render("Answer\n\n12"));
+  assert.equal(render("Answer\n\n12\n", true), render("Answer\n\n12"));
+  assert.equal(render("Answer\n\n12"), "<p>Answer</p>\n<p>12</p>");
+  assert.equal(render("12", true), "<p>12</p>");
+  assert.equal(render("- 12", true), render("- 12"));
 });
 
 test("streaming cleanup only touches the unfinished paragraph", () => {

@@ -834,25 +834,32 @@
   .md a:hover {
     text-decoration-color: currentColor;
   }
-  .md .table {
-    display: block;
+  .md .table-wrap {
     margin: 0 0 12px;
     overflow-x: auto;
   }
   /* Its words stay whole, and a number stays with its unit. */
   .md table {
+    text-align: left;
     overflow-wrap: normal;
     border-collapse: collapse;
     font-variant-numeric: tabular-nums;
   }
   .md :is(th, td) {
     border-bottom: 1px solid var(--color-line);
-    padding: 8px 24px 8px 0;
-    text-align: left;
+    padding: 8px 0;
+    text-align: inherit;
     vertical-align: baseline;
   }
-  .md :is(th, td):last-child {
-    padding-right: 0;
+  /* The gap follows the table's direction, even for a cell in another script. */
+  .md table:not([dir="rtl"]) tr > :not(:last-child) {
+    padding-right: 24px;
+  }
+  .md table[dir="rtl"] {
+    text-align: right;
+  }
+  .md table[dir="rtl"] tr > :not(:last-child) {
+    padding-left: 24px;
   }
   .md :is(th, td)[style*="right"] {
     white-space: nowrap;
