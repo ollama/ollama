@@ -431,9 +431,13 @@ KERNEL(control) {
         return;
     }
     uint j = COL/D, i = COL%D;
-    float a = product<64>(X.down[j],PART(j).gain+i*64,LANE);
-    float b = product<64>(X.down[j],PART(j).forget+i*64,LANE);
-    if (!LANE) X.mix[j][i] = X.mix[j][i]*(1.f-tanh(b)) + X.message[j][i]*tanh(a);
+    // Reuse both projection weights across a short verification batch.
+    for (uint r=0; r<s.rowsN; ++r) {
+        GPU Row &x = s.rows[r];
+        float a = product<64>(x.down[j],PART(j).gain+i*64,LANE);
+        float b = product<64>(x.down[j],PART(j).forget+i*64,LANE);
+        if (!LANE) x.mix[j][i] = x.mix[j][i]*(1.f-tanh(b)) + x.message[j][i]*tanh(a);
+    }
 }
 
 KERNEL(normalize_input) {

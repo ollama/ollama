@@ -122,13 +122,14 @@ for subsequent prompts until the process exits.
 Requests with a common prefix share the same physical KV pages. The first
 write to a shared partial page copies it. Each branch keeps three private
 convolution inputs and, for DSpark, the last recurrent input. A slot can
-rewind up to 256 tokens, bounded by its branch or restore point.
+rewind up to 384 tokens, bounded by its branch or restore point.
 
 The 48 layer visits share a temporary convolution buffer for prompt
 batches larger than 128 tokens. Each visit keeps only 387 rows per slot
-between steps. Those rows cover three prior inputs, the 256-token rewind
-and up to 128 unverified edit tokens. Smaller batches write directly to
-the saved history. The attention KV buffers are independent of this space.
+between steps. Three rows seed the filter. Every row written by the draft
+counts against the remaining 384, even when the target rejects it. This
+leaves room to change a question after a 256-token answer. Smaller batches
+write directly to the saved history. Attention KV uses separate storage.
 
 With `-parallel` above one, an idle runner allows 500 microseconds for more
 requests to join the first batch. When at least 1,024 uncached prompt
@@ -138,6 +139,9 @@ decoding, each new prompt advances by up to 32 tokens per step.
 
 An idle batch evaluates matching prompt spans of at least 64 tokens once.
 A later request can also branch from an active request's evaluated prefix.
+When prompts diverge, a match of less than 64 tokens is ignored so that
+common chat framing does not displace a longer cached document. Exact
+repeats and extensions can reuse shorter spans.
 `prompt_eval_cached_count` counts tokens already available at admission,
 including any disk restore. Sharing work inside a new batch is excluded.
 
@@ -188,8 +192,9 @@ pick. Low-confidence proposals skip expert computation. The target
 verifies the remaining proposals and supplies every emitted token. The
 next step overwrites rejected positions in the cache.
 
-A single verification block can reuse the prompt attention kernel. Each
-workgroup handles part of the history for all eight queries. The GPU
+Verification can reuse the prompt attention kernel for a single stream
+or several long contexts. Each workgroup handles part of one stream's
+history for all eight queries. The GPU
 combines the partial results before the output projection. This uses
 the space reserved for logits until the final layer needs it.
 

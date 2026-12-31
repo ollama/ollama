@@ -22,12 +22,16 @@ struct Slot {
         int i = 0;
         // Re-evaluate the last prompt token to get its logits.
         while (i < cached && i+1 < n && ids[i] == tokens[i]) ++i;
+        // Common chat framing alone should not displace a reusable prompt.
+        // Keep short exact repeats and extensions of an existing sequence.
+        if (i < 64 && i < cached && i+1 < n) return 0;
         return i >= floor ? i : 0;
     }
 
-    void commit(int n) {
+    void commit(int n, int proposed = 0) {
         cached = n;
-        floor = std::max(floor, n-InkRewind);
+        // Rejected proposals still overwrote rows in the history ring.
+        floor = std::max(floor, n+proposed-InkRewind);
     }
 
     // For edits, try copying from an earlier occurrence in this request.
@@ -177,6 +181,7 @@ struct Scheduler {
             // Bound the delay a new prompt can add to a running stream.
             int chunk = decoding && !s.generated ? std::min(32, budget) : budget;
             int end = std::min(int(s.ids.size()), s.cached+chunk);
+            int proposed = 0;
             for (int j = s.cached; j < end; ++j) {
                 Token input{unsigned(s.ids[j]), unsigned(j), i};
                 if (j+1 < int(s.ids.size())) {
@@ -184,18 +189,19 @@ struct Scheduler {
                     continue;
                 }
                 int limit = std::min({InkCopy-1, budget-1, s.remaining-1});
-                int copied = s.generated && limit ? s.propose(heads+h+1, i, limit, hasDraft) : 0;
-                if (!copied && hasDraft && s.generated && budget >= 8 && (limit >= 7 || (limit >= 1 && j+8<=capacity))) {
+                proposed = s.generated && limit ? s.propose(heads+h+1, i, limit, hasDraft) : 0;
+                if (!proposed && hasDraft && s.generated && budget >= 8 && (limit >= 7 || (limit >= 1 && j+8<=capacity))) {
                     // Anchor plus seven mask tokens, contiguous at the end.
+                    proposed = 7;
                     drafts += 8;
                     for (unsigned k=0; k<8; ++k)
                         heads[InkBatch-drafts+k] = {k ? unsigned(InkMask) : input.id, input.pos+k, i};
                 } else {
                     heads[h] = input;
-                    h += 1+copied;
+                    h += 1+proposed;
                 }
             }
-            s.commit(end);
+            s.commit(end,proposed);
         }
         std::copy_n(heads, h, rows+n);
         std::copy_n(heads+InkBatch-drafts, drafts, rows+n+h);

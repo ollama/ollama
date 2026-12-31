@@ -299,7 +299,7 @@ struct Runner {
             uint n = s.rowsN<16 ? s.rowsN : (s.rowsN+Tile-1)/Tile;
             uint cols = s.rowsN<16 ? 4 : 64;
             gpu.launch(compress, s, parts*64/cols, 128, n);
-            gpu.launch(control, s, parts*D/cols, 128, n);
+            gpu.launch(control, s, parts*D/cols, 128, s.rowsN<16 ? 1 : n);
             run(normalize, parts, 256);
         }
     }
@@ -464,8 +464,11 @@ struct Runner {
         // Consecutive positions can write the convolution ring directly.
         uint base = in[0].pos%s.tail;
         bool contiguous = std::all_of(in, in+n, [&](Token x) { return x.slot == in[0].slot; });
-        uint rows = Tile==8 ? n : (n+63)&~63u; // Metal writes whole tiles, including padding.
-        linearHistory = contiguous && base+rows <= s.tail ? int(in[0].slot*s.tail+base) : -1;
+        // Metal's matrix tiles write their padding too. Only the temporary
+        // prompt buffer can discard rows past the end of the actual input.
+        uint rows = Tile==8 || n<Gemm ? n : (n+63)&~63u;
+        linearHistory = contiguous && base+rows<=s.tail && (spans || rows==n)
+                      ? int(in[0].slot*s.tail+base) : -1;
         s.rowsN = n;
         s.outputs = outputs;
         s.drafts = drafts;
@@ -502,10 +505,10 @@ struct Runner {
             inputs(false, global || s.loop ? 3 : 1, i);
             denseLayer(i, false);
             run(prologue, 24, 32);
-            // One verification block shares the keys across its eight
-            // queries. Split the key range to keep the GPU occupied.
-            if (drafts==8 && n==8 && (Tile==8 || in[0].pos>=SplitAt))
-                s.slices = std::min(32u,(in[0].pos+8+31)/32);
+            // Each verification tile shares keys across eight queries.
+            // Use all 32 slices when the streams have different lengths.
+            if (drafts==n && (n==8 ? Tile==8 || in[0].pos>=SplitAt : split))
+                s.slices = n==8 ? std::min(32u,(in[0].pos+8+31)/32) : 32u;
             if (tiled || s.slices) {
 #ifdef __APPLE__
                 run(bias, 48);

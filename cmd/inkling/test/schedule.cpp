@@ -138,11 +138,29 @@ int main(int argc, char **argv) {
     assert(s.advance(out, step) == 0 && calls == 3);
 
     Slot slot;
+    slot.ids.assign(100, 0);
+    slot.commit(100);
+    auto unrelated = slot.ids;
+    unrelated[12] = 1;
+    assert(!slot.prefix(unrelated.data(),100));
+    assert(slot.prefix(unrelated.data(),12)==11);
+    slot.commit(12);
+    assert(slot.prefix(unrelated.data(),100)==12);
     slot.ids.assign(InkRewind+100, 0);
     slot.commit(slot.ids.size());
     assert(slot.prefix(slot.ids.data(), 101) == 100);
     slot.commit(110);
     assert(slot.prefix(slot.ids.data(), 100) == 0);
+
+    // A changed question can follow a full 256-token answer. A rejected
+    // long edit can overwrite those same rows even if no tokens match.
+    slot.ids.assign(8000+257, 0);
+    slot.commit(8256,7);
+    assert(slot.prefix(slot.ids.data(),7957)==7956);
+    slot.commit(8256,InkCopy-1);
+    slot.commit(8257);
+    assert(slot.prefix(slot.ids.data(),7957)==0);
+    assert(slot.prefix(slot.ids.data(),8001)==8000);
 
     // Match one draft token, reject the second, then stop. No later
     // prediction from that same block should be emitted or reused.

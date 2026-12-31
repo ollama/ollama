@@ -6,10 +6,10 @@ enum { InkBatch = 4096 };
 #else
 enum { InkBatch = 8192 };
 #endif
-enum { InkPage = 128, InkSlots = 64, InkRewind = 256, InkCopy = 128, InkEOS = 200006, InkMask = 200056 };
+enum { InkPage = 128, InkSlots = 64, InkRewind = 3*InkPage, InkCopy = 128, InkEOS = 200006, InkMask = 200056 };
 
-// Three preceding rows, a rewind, and one uncommitted edit block.
-enum { InkTail = 3+InkRewind+InkCopy };
+// Unverified rows count against the rewind until they are overwritten.
+enum { InkTail = 3+InkRewind };
 
 typedef struct {
     unsigned int id, pos, slot;
