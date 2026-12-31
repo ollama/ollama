@@ -29,7 +29,7 @@ void CloseChats();
 void StartUpdate();
 void darwinStartHiddenTasks();
 void darwinShowPendingUpdate();
-bool launchApp(const char *appPath);
+pid_t launchApp(const char *appPath);
 void setUpdateAvailable(bool available);
 void showUpdateError(const char *text);
 void quit();

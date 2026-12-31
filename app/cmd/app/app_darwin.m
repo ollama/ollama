@@ -715,7 +715,7 @@ bool launchInstalledApp(const char *source, int moveLock) {
 
     if (flock(moveLock, LOCK_UN) != 0) {
         appLogInfo([NSString stringWithFormat:@"unable to release app move lock: %s", strerror(errno)]);
-    } else if (launchApp(SystemWidePath.UTF8String)) {
+    } else if (launchApp(SystemWidePath.UTF8String) > 0) {
         return true;
     }
     if (trashed && ![files moveItemAtURL:trashed toURL:original error:&error]) {
@@ -724,30 +724,32 @@ bool launchInstalledApp(const char *source, int moveLock) {
     return false;
 }
 
-bool launchApp(const char *appPath) {
+pid_t launchApp(const char *appPath) {
     pid_t pid = getpid();
     appLogInfo([NSString
         stringWithFormat:@"Launching %@ from PID=%d", @(appPath), pid]);
-    __block BOOL launched = NO;
+    __block pid_t launchedPID = 0;
     void (^launch)(void) = ^{
         NSURL *url = [NSURL fileURLWithPath:@(appPath)];
         NSError *error = nil;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        launched = [[NSWorkspace sharedWorkspace] launchApplicationAtURL:url
+        NSRunningApplication *app = [[NSWorkspace sharedWorkspace] launchApplicationAtURL:url
             options:NSWorkspaceLaunchNewInstance | NSWorkspaceLaunchDefault
-            configuration:@{} error:&error] != nil;
+            configuration:@{} error:&error];
 #pragma clang diagnostic pop
-        if (!launched) {
+        if (app == nil) {
             appLogInfo([NSString stringWithFormat:@"Could not relaunch Ollama: %@", error]);
+            return;
         }
+        launchedPID = app.processIdentifier;
     };
     if ([NSThread isMainThread]) {
         launch();
     } else {
         dispatch_sync(dispatch_get_main_queue(), launch);
     }
-    return launched;
+    return launchedPID;
 }
 
 int installSymlink(const char *cliPath) {
