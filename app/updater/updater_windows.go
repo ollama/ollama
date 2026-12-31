@@ -189,6 +189,8 @@ func DoUpgrade(interactive bool) error {
 	return nil
 }
 
+func cleanupInstallFiles() {}
+
 func DoPostUpgradeCleanup() error {
 	cleanupOldDownloads(UpdateStageDir)
 	err := os.Remove(UpgradeMarkerFile)

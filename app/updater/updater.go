@@ -385,6 +385,7 @@ func (u *Updater) startBackgroundUpdaterChecker(ctx context.Context, cb func(str
 	go func() {
 		defer close(done)
 		cleanupPartialDownloads(UpdateStageDir)
+		cleanupInstallFiles()
 		// Don't blast an update message immediately after startup
 		initialDelay := time.NewTimer(UpdateCheckInitialDelay)
 		defer initialDelay.Stop()
