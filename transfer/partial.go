@@ -116,7 +116,9 @@ func randomSuffix() (string, error) {
 
 // open acquires an exclusively owned, OS-locked partial file (resuming an
 // unlocked interrupted partial if one is valid) and prepares lazy part planning.
-func (b *blob) open() error {
+// If candidates is non-nil (even empty), it supplies the pre-scanned partial
+// paths for this blob so large populated caches are only scanned once per pull.
+func (b *blob) open(candidates []string, hasOrphanRecord bool) error {
 	suffix, err := randomSuffix()
 	if err != nil {
 		return err
@@ -124,7 +126,7 @@ func (b *blob) open() error {
 	b.workPath = b.path + "-partial." + suffix
 	b.workRecord = b.workPath + ".json"
 
-	written := b.claimExisting()
+	written := b.claimExisting(candidates, hasOrphanRecord)
 	if b.file == nil {
 		// O_EXCL guarantees a brand-new regular file (never follows symlinks
 		// and never shares an inode with another process).
@@ -157,31 +159,92 @@ func (b *blob) open() error {
 	return nil
 }
 
+type partialIndex struct {
+	files   map[string][]string // blob base name -> partial file paths (legacy first)
+	records map[string]bool     // blob base name -> legacy -partial.json exists
+}
+
+// scanPartials scans dir once without filepath.Glob (so directory names with
+// glob metacharacters such as "[" or "]" work reliably) and indexes any
+// interrupted partial files by their blob filename prefix.
+func scanPartials(dir string) partialIndex {
+	idx := partialIndex{
+		files:   make(map[string][]string),
+		records: make(map[string]bool),
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return idx
+	}
+	for _, e := range entries {
+		name := e.Name()
+		prefix, rest, ok := strings.Cut(name, "-partial")
+		if !ok || prefix == "" {
+			continue
+		}
+		switch {
+		case rest == "":
+			// Prefer the legacy <blob>-partial name first.
+			idx.files[prefix] = append([]string{filepath.Join(dir, name)}, idx.files[prefix]...)
+		case rest == ".json":
+			idx.records[prefix] = true
+		case strings.HasPrefix(rest, ".") && !strings.HasSuffix(name, ".json") && !strings.HasSuffix(name, ".tmp"):
+			idx.files[prefix] = append(idx.files[prefix], filepath.Join(dir, name))
+		}
+	}
+	return idx
+}
+
+// scanPartialsForBlob scans filepath.Dir(blobPath) for partials belonging to a
+// single blob, avoiding filepath.Glob metacharacter pitfalls.
+func scanPartialsForBlob(blobPath string) ([]string, bool) {
+	dir := filepath.Dir(blobPath)
+	base := filepath.Base(blobPath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return []string{}, false
+	}
+	prefix := base + "-partial"
+	candidates := []string{}
+	hasRecord := false
+	for _, e := range entries {
+		name := e.Name()
+		rest, ok := strings.CutPrefix(name, prefix)
+		if !ok {
+			continue
+		}
+		switch {
+		case rest == "":
+			candidates = append([]string{filepath.Join(dir, name)}, candidates...)
+		case rest == ".json":
+			hasRecord = true
+		case strings.HasPrefix(rest, ".") && !strings.HasSuffix(name, ".json") && !strings.HasSuffix(name, ".tmp"):
+			candidates = append(candidates, filepath.Join(dir, name))
+		}
+	}
+	return candidates, hasRecord
+}
+
 // claimExisting looks for an unlocked interrupted partial file for b (either
 // legacy <path>-partial or a prior <path>-partial.<id>), claims exclusive
 // ownership by locking and renaming it to b.workPath, and returns its valid
 // written ranges. Stale, invalid, or oversized unlocked partials are cleaned up.
-func (b *blob) claimExisting() [][2]int64 {
-	var candidates []string
-	if _, err := os.Lstat(b.partial()); err == nil {
-		candidates = append(candidates, b.partial())
-	} else {
-		// Clean up an orphaned legacy record whose partial file is gone.
-		if _, rerr := os.Lstat(b.record()); rerr == nil {
+func (b *blob) claimExisting(candidates []string, hasOrphanRecord bool) [][2]int64 {
+	if candidates == nil {
+		candidates, hasOrphanRecord = scanPartialsForBlob(b.path)
+	}
+	if len(candidates) == 0 {
+		if hasOrphanRecord {
 			os.Remove(b.record())
 			os.Remove(b.record() + ".tmp")
 		}
-	}
-	if matches, err := filepath.Glob(b.path + "-partial.*"); err == nil {
-		for _, m := range matches {
-			if strings.HasSuffix(m, ".json") || strings.HasSuffix(m, ".tmp") || m == b.workPath {
-				continue
-			}
-			candidates = append(candidates, m)
-		}
+		return nil
 	}
 
 	for _, cand := range candidates {
+		if cand == b.workPath {
+			continue
+		}
 		fi, err := os.Lstat(cand)
 		if err != nil || !fi.Mode().IsRegular() {
 			continue

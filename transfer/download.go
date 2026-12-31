@@ -103,10 +103,11 @@ func Download(ctx context.Context, opts DownloadOptions) error {
 	}
 
 	d := &downloader{
-		opts:    opts,
-		base:    base,
-		token:   opts.Token,
-		streams: cmp.Or(max(0, opts.MaxStreams), defaultStreams),
+		opts:     opts,
+		base:     base,
+		token:    opts.Token,
+		streams:  cmp.Or(max(0, opts.MaxStreams), defaultStreams),
+		partials: scanPartials(opts.DestDir),
 	}
 	d.client = d.downloadClient(pending)
 	defer d.client.CloseIdleConnections()
@@ -132,12 +133,13 @@ func Download(ctx context.Context, opts DownloadOptions) error {
 
 // downloader is the state of one Download.
 type downloader struct {
-	opts    DownloadOptions
-	base    *url.URL
-	client  *http.Client
-	streams int
-	workers sync.WaitGroup
-	cancel  context.CancelCauseFunc
+	opts     DownloadOptions
+	base     *url.URL
+	client   *http.Client
+	streams  int
+	partials partialIndex
+	workers  sync.WaitGroup
+	cancel   context.CancelCauseFunc
 
 	tokenMu sync.Mutex
 	token   string
@@ -208,21 +210,25 @@ func (d *downloader) fail(ctx context.Context, b *blob, err error) error {
 var claims sync.Map
 
 // claim waits until no other pull is downloading b, so that this one can use
-// the result or take over from where the other stopped. It leaves b.owner set
-// until the caller initializes b.received so progress never drops on handoff.
-func (b *blob) claim(ctx context.Context) error {
+// the result or take over from where the other stopped. It reports whether it
+// waited on another pull (which may have written a new partial file), and
+// leaves b.owner set until the caller initializes b.received so progress never
+// drops on handoff.
+func (b *blob) claim(ctx context.Context) (bool, error) {
+	waited := false
 	for ctx.Err() == nil {
 		other, busy := claims.LoadOrStore(b.path, b)
 		if !busy {
-			return nil
+			return waited, nil
 		}
+		waited = true
 		b.owner.Store(other.(*blob))
 		select {
 		case <-other.(*blob).released:
 		case <-ctx.Done():
 		}
 	}
-	return context.Cause(ctx)
+	return waited, context.Cause(ctx)
 }
 
 func (b *blob) release() {
@@ -232,7 +238,8 @@ func (b *blob) release() {
 
 // download gets b's parts to the workers and sees it through to its place.
 func (d *downloader) download(ctx context.Context, b *blob) error {
-	if err := b.claim(ctx); err != nil {
+	waited, err := b.claim(ctx)
+	if err != nil {
 		return err
 	}
 	defer b.release()
@@ -241,7 +248,18 @@ func (d *downloader) download(ctx context.Context, b *blob) error {
 		b.owner.Store(nil)
 		return nil
 	}
-	if err := b.open(); err != nil {
+	var candidates []string
+	var hasOrphanRecord bool
+	if !waited {
+		base := filepath.Base(b.path)
+		if c := d.partials.files[base]; len(c) > 0 {
+			candidates = c
+		} else {
+			candidates = []string{}
+		}
+		hasOrphanRecord = d.partials.records[base]
+	}
+	if err := b.open(candidates, hasOrphanRecord); err != nil {
 		b.owner.Store(nil)
 		return d.fail(ctx, b, err)
 	}
@@ -261,7 +279,7 @@ func (d *downloader) download(ctx context.Context, b *blob) error {
 	}
 	d.mu.Unlock()
 
-	err := d.verify(ctx, b)
+	err = d.verify(ctx, b)
 	if err == nil {
 		err = b.publish()
 	}

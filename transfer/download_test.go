@@ -231,7 +231,7 @@ func TestLargeBlobParts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := &blob{Blob: Blob{Size: tc.size}, path: filepath.Join(t.TempDir(), "weights")}
-			if err := b.open(); err != nil {
+			if err := b.open(nil, false); err != nil {
 				t.Fatal(err)
 			}
 			defer b.file.Close()
@@ -262,7 +262,7 @@ func TestLargeBlobResumesSmallerParts(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.save([][2]int64{{chunkSize, 2 * chunkSize}})
-	if err := b.open(); err != nil {
+	if err := b.open(nil, false); err != nil {
 		t.Fatal(err)
 	}
 	defer b.file.Close()
@@ -520,7 +520,7 @@ func TestDownloadOversizedPartial(t *testing.T) {
 		data := testData(1, 4096)
 		dir := t.TempDir()
 		b := &blob{Blob: testBlob(data), path: filepath.Join(dir, digestToPath(testBlob(data).Digest))}
-		if err := b.open(); err != nil {
+		if err := b.open(nil, false); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := b.file.Write(append(bytes.Clone(data), 1)); err != nil {
@@ -1288,7 +1288,7 @@ func TestDownloadExclusivePartialLock(t *testing.T) {
 	data := testData(1, 4096)
 	dir := t.TempDir()
 	b1 := &blob{Blob: testBlob(data), path: filepath.Join(dir, digestToPath(testBlob(data).Digest))}
-	if err := b1.open(); err != nil {
+	if err := b1.open(nil, false); err != nil {
 		t.Fatal(err)
 	}
 	defer b1.abandon(true)
@@ -1300,7 +1300,7 @@ func TestDownloadExclusivePartialLock(t *testing.T) {
 	// A second opener (simulating another process) must not claim b1's locked
 	// working file or share its inode.
 	b2 := &blob{Blob: testBlob(data), path: b1.path}
-	if err := b2.open(); err != nil {
+	if err := b2.open(nil, false); err != nil {
 		t.Fatal(err)
 	}
 	defer b2.abandon(true)
@@ -1552,7 +1552,7 @@ func TestWriteZeroDurationDoesNotSetInfRate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
 		b := &blob{Blob: Blob{Size: minPart}, path: filepath.Join(dir, "blob")}
-		if err := b.open(); err != nil {
+		if err := b.open(nil, false); err != nil {
 			t.Fatal(err)
 		}
 		defer b.abandon(true)
@@ -1596,4 +1596,90 @@ func TestDownloadSmallBlobWithoutRangesWithPeerRate(t *testing.T) {
 		}
 		checkFiles(t, opts.DestDir, big, small)
 	})
+}
+
+func TestDownloadResumeBracketPath(t *testing.T) {
+	smallChunks(t)
+	synctest.Test(t, func(t *testing.T) {
+		data := testData(1, 16*chunkSize)
+		n := newTestNetwork(data)
+		n.link = 1 << 20
+		// Directory name containing glob metacharacters must still resume.
+		dir := filepath.Join(t.TempDir(), "My Models [SSD]", "blobs")
+		opts := n.options(dir)
+		opts.MaxStreams = 4
+
+		// Stop partway through the first pull so a -partial.<id> + .json remain.
+		ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+		defer cancel()
+		if err := Download(ctx, opts); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("first Download() = %v, want DeadlineExceeded", err)
+		}
+
+		// Verify a partial was saved and measure how much is already on disk.
+		bPath := filepath.Join(dir, digestToPath(opts.Blobs[0].Digest))
+		cands, _ := scanPartialsForBlob(bPath)
+		if len(cands) != 1 {
+			t.Fatalf("found %d partial candidates in bracket dir, want 1: %v", len(cands), cands)
+		}
+		fi, err := os.Stat(cands[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var had int64
+		for _, w := range loadRecord(cands[0]+".json", opts.Blobs[0].Size, fi.Size()) {
+			had += w[1] - w[0]
+		}
+		if had == 0 {
+			t.Fatal("expected nonzero resumed bytes")
+		}
+
+		n.sent = 0
+		if err := Download(t.Context(), opts); err != nil {
+			t.Fatalf("resumed Download() = %v", err)
+		}
+		checkFiles(t, dir, data)
+		if extra := n.sent - (opts.Blobs[0].Size - had); extra < 0 || extra > 4*bufferSize {
+			t.Errorf("downloaded %d bytes with %d missing (failed to resume in bracket path)", n.sent, opts.Blobs[0].Size-had)
+		}
+	})
+}
+
+func TestScanPartialsSinglePass(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "My Models [SSD]")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Seed 500 cached blobs + 1 legacy partial + 1 random partial + 1 orphan record.
+	for i := range 500 {
+		name := fmt.Sprintf("sha256-%064x", i)
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d1 := fmt.Sprintf("sha256-%064x", 999)
+	d2 := fmt.Sprintf("sha256-%064x", 1000)
+	for _, f := range []string{
+		d1 + "-partial",
+		d1 + "-partial.abcd1234",
+		d1 + "-partial.abcd1234.json",
+		d1 + "-partial.abcd1234.json.tmp",
+		d2 + "-partial.json",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	idx := scanPartials(dir)
+	if len(idx.files) != 1 {
+		t.Fatalf("indexed %d blobs with partials, want 1", len(idx.files))
+	}
+	wantFiles := []string{filepath.Join(dir, d1+"-partial"), filepath.Join(dir, d1+"-partial.abcd1234")}
+	if !slices.Equal(idx.files[d1], wantFiles) {
+		t.Errorf("files[%s] = %v, want %v", d1, idx.files[d1], wantFiles)
+	}
+	if !idx.records[d2] || idx.records[d1] {
+		t.Errorf("records = %v, want only %s", idx.records, d2)
+	}
 }
