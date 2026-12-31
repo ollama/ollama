@@ -102,12 +102,14 @@ func Download(ctx context.Context, opts DownloadOptions) error {
 		return nil
 	}
 
+	scanStart := time.Now()
 	d := &downloader{
-		opts:     opts,
-		base:     base,
-		token:    opts.Token,
-		streams:  cmp.Or(max(0, opts.MaxStreams), defaultStreams),
-		partials: scanPartials(opts.DestDir),
+		opts:       opts,
+		base:       base,
+		token:      opts.Token,
+		streams:    cmp.Or(max(0, opts.MaxStreams), defaultStreams),
+		partials:   scanPartials(opts.DestDir),
+		partialsAt: scanStart,
 	}
 	d.client = d.downloadClient(pending)
 	defer d.client.CloseIdleConnections()
@@ -133,13 +135,16 @@ func Download(ctx context.Context, opts DownloadOptions) error {
 
 // downloader is the state of one Download.
 type downloader struct {
-	opts     DownloadOptions
-	base     *url.URL
-	client   *http.Client
-	streams  int
-	partials partialIndex
-	workers  sync.WaitGroup
-	cancel   context.CancelCauseFunc
+	opts    DownloadOptions
+	base    *url.URL
+	client  *http.Client
+	streams int
+	workers sync.WaitGroup
+	cancel  context.CancelCauseFunc
+
+	partialsMu sync.Mutex
+	partials   partialIndex
+	partialsAt time.Time
 
 	tokenMu sync.Mutex
 	token   string
@@ -191,8 +196,9 @@ func (d *downloader) run(ctx context.Context, blobs []*blob) error {
 
 	var open errgroup.Group
 	open.SetLimit(d.streams)
-	for _, b := range blobs {
-		open.Go(func() error { return d.download(ctx, b) })
+	for i, b := range blobs {
+		queued := i >= d.streams
+		open.Go(func() error { return d.download(ctx, b, queued) })
 	}
 	err := open.Wait()
 	stop()
@@ -236,28 +242,46 @@ func (b *blob) release() {
 	close(b.released)
 }
 
+func (d *downloader) partialSnapshot(refreshAfter time.Time, force bool) partialIndex {
+	d.partialsMu.Lock()
+	defer d.partialsMu.Unlock()
+	if (force && !d.partialsAt.After(refreshAfter)) || (!force && time.Since(d.partialsAt) >= checkpoint) {
+		start := time.Now()
+		d.partials = scanPartials(d.opts.DestDir)
+		d.partialsAt = start
+	}
+	return d.partials
+}
+
 // download gets b's parts to the workers and sees it through to its place.
-func (d *downloader) download(ctx context.Context, b *blob) error {
+func (d *downloader) download(ctx context.Context, b *blob, queued bool) error {
 	waited, err := b.claim(ctx)
 	if err != nil {
 		return err
 	}
 	defer b.release()
 	if b.exists() {
+		clearAbandoned(b.path)
 		b.received.Store(b.Size)
 		b.owner.Store(nil)
 		return nil
 	}
+	abandoned := abandonedFor(b.path)
 	var candidates []string
 	var hasOrphanRecord bool
 	if !waited {
 		base := filepath.Base(b.path)
-		if c := d.partials.files[base]; len(c) > 0 {
-			candidates = c
-		} else {
-			candidates = []string{}
+		// If this blob waited in open's queue and no in-process checkpoint is
+		// recorded, refresh the directory snapshot for sizable blobs (or after
+		// a checkpoint interval) so checkpoints left by another process are
+		// picked up without slowing small-blob pulls on populated caches.
+		idx := d.partialSnapshot(time.Now(), queued && len(abandoned) == 0 && b.Size >= chunkSize)
+		var legacy []string
+		if _, lerr := os.Lstat(b.partial()); lerr == nil {
+			legacy = []string{b.partial()}
 		}
-		hasOrphanRecord = d.partials.records[base]
+		candidates = mergeCandidates(abandoned, legacy, idx.files[base])
+		hasOrphanRecord = idx.records[base]
 	}
 	if err := b.open(candidates, hasOrphanRecord); err != nil {
 		b.owner.Store(nil)

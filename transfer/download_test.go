@@ -1683,3 +1683,114 @@ func TestScanPartialsSinglePass(t *testing.T) {
 		t.Errorf("records = %v, want only %s", idx.records, d2)
 	}
 }
+
+// When pull A has a shared blob queued (not yet claimed) while pull B downloads
+// part of that shared blob, saves a checkpoint, and cancels, pull A must pick
+// up pull B's checkpoint with zero redundant bytes and zero leftover partials.
+func TestDownloadOverlappingQueuedSharedLayerResumes(t *testing.T) {
+	smallChunks(t)
+	for _, tc := range []struct {
+		name         string
+		sharedChunks int64
+		external     bool // simulate another OS process (no in-process recordAbandoned)
+	}{
+		{name: "in_process_large", sharedChunks: 16},
+		{name: "in_process_small", sharedChunks: 1},
+		{name: "external_process_large", sharedChunks: 16, external: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first := testData(1, 16*chunkSize)
+				shared := testData(2, tc.sharedChunks*chunkSize)
+				if tc.sharedChunks == 1 {
+					// Make shared strictly smaller than chunkSize so the
+					// in-process abandonedPartials fast path is exercised
+					// without any directory rescan.
+					shared = testData(2, chunkSize/2)
+				}
+				n := newTestNetwork(first, shared)
+				n.link = 1 << 20
+				dir := t.TempDir()
+
+				firstBlob := testBlob(first)
+				sharedBlob := testBlob(shared)
+				if tc.sharedChunks == 1 {
+					// Throttle only sharedBlob so pull B saves partial progress
+					// on a blob smaller than chunkSize without mutating n.link.
+					n.answer = func(_ int, r *http.Request) (*http.Response, float64, error) {
+						if path.Base(r.URL.Path) == sharedBlob.Digest {
+							return nil, 16 << 10, nil
+						}
+						return nil, 0, nil
+					}
+				}
+
+				// Pull A has MaxStreams=1 so sharedBlob stays queued in open.Go
+				// while firstBlob is downloading.
+				optsA := n.options(dir, firstBlob, sharedBlob)
+				optsA.MaxStreams = 1
+
+				errA := make(chan error, 1)
+				go func() { errA <- Download(t.Context(), optsA) }()
+				synctest.Wait()
+
+				// While pull A is still downloading firstBlob (and sharedBlob
+				// is queued), pull B downloads part of sharedBlob and cancels.
+				optsB := n.options(dir, sharedBlob)
+				optsB.MaxStreams = 2
+				timeout := 2 * time.Second
+				if tc.sharedChunks == 1 {
+					timeout = 1 * time.Second
+				}
+				ctxB, cancelB := context.WithTimeout(t.Context(), timeout)
+				defer cancelB()
+				if err := Download(ctxB, optsB); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("pull B = %v, want DeadlineExceeded", err)
+				}
+
+				sharedPath := filepath.Join(dir, digestToPath(sharedBlob.Digest))
+				if tc.external {
+					// Drop the in-process hint so pull A must find the
+					// checkpoint on disk just like after an external process.
+					clearAbandoned(sharedPath)
+				}
+
+				cands, _ := scanPartialsForBlob(sharedPath)
+				if len(cands) != 1 {
+					t.Fatalf("expected 1 saved partial from pull B, got %v", cands)
+				}
+				fi, err := os.Stat(cands[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				var savedByB int64
+				for _, w := range loadRecord(cands[0]+".json", sharedBlob.Size, fi.Size()) {
+					savedByB += w[1] - w[0]
+				}
+				if savedByB == 0 {
+					t.Fatal("pull B saved 0 bytes")
+				}
+
+				// Pull A must finish cleanly, reuse pull B's saved bytes, and
+				// leave zero leftover partial files.
+				if err := <-errA; err != nil {
+					t.Fatalf("pull A = %v", err)
+				}
+				checkFiles(t, dir, first, shared)
+				entries, err := os.ReadDir(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, e := range entries {
+					if strings.Contains(e.Name(), "-partial") {
+						t.Errorf("leftover partial file: %s", e.Name())
+					}
+				}
+				wantTotal := firstBlob.Size + sharedBlob.Size
+				if extra := n.sent - wantTotal; extra > 4*bufferSize {
+					t.Errorf("downloaded %d redundant bytes (pull B saved %d)", extra, savedByB)
+				}
+			})
+		})
+	}
+}

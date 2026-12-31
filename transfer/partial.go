@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -247,6 +248,9 @@ func (b *blob) claimExisting(candidates []string, hasOrphanRecord bool) [][2]int
 		}
 		fi, err := os.Lstat(cand)
 		if err != nil || !fi.Mode().IsRegular() {
+			if err != nil {
+				forgetAbandoned(b.path, cand)
+			}
 			continue
 		}
 		recPath := cand + ".json"
@@ -273,6 +277,7 @@ func (b *blob) claimExisting(candidates []string, hasOrphanRecord bool) [][2]int
 				os.Remove(recPath)
 				os.Remove(recPath + ".tmp")
 				f.Close()
+				forgetAbandoned(b.path, cand)
 				continue
 			}
 			if err := os.Rename(cand, b.workPath); err != nil {
@@ -281,6 +286,7 @@ func (b *blob) claimExisting(candidates []string, hasOrphanRecord bool) [][2]int
 			}
 			os.Remove(recPath)
 			os.Remove(recPath + ".tmp")
+			forgetAbandoned(b.path, cand)
 			setSparse(f)
 			b.file = f
 			b.save(written)
@@ -293,6 +299,7 @@ func (b *blob) claimExisting(candidates []string, hasOrphanRecord bool) [][2]int
 		if err := os.Rename(cand, b.workPath); err != nil {
 			continue
 		}
+		forgetAbandoned(b.path, cand)
 		if written == nil {
 			os.Remove(b.workPath)
 			os.Remove(recPath)
@@ -535,6 +542,67 @@ done:
 	return nil
 }
 
+var (
+	abandonedMu       sync.Mutex
+	abandonedPartials = make(map[string][]string) // b.path -> saved workPath candidates
+)
+
+func recordAbandoned(blobPath, workPath string) {
+	if workPath == "" {
+		return
+	}
+	abandonedMu.Lock()
+	defer abandonedMu.Unlock()
+	if !slices.Contains(abandonedPartials[blobPath], workPath) {
+		abandonedPartials[blobPath] = append(abandonedPartials[blobPath], workPath)
+	}
+}
+
+func abandonedFor(blobPath string) []string {
+	abandonedMu.Lock()
+	defer abandonedMu.Unlock()
+	paths := abandonedPartials[blobPath]
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make([]string, len(paths))
+	copy(out, paths)
+	return out
+}
+
+func forgetAbandoned(blobPath, workPath string) {
+	abandonedMu.Lock()
+	defer abandonedMu.Unlock()
+	paths := abandonedPartials[blobPath]
+	if len(paths) == 0 {
+		return
+	}
+	paths = slices.DeleteFunc(paths, func(p string) bool { return p == workPath })
+	if len(paths) == 0 {
+		delete(abandonedPartials, blobPath)
+	} else {
+		abandonedPartials[blobPath] = paths
+	}
+}
+
+func clearAbandoned(blobPath string) {
+	abandonedMu.Lock()
+	delete(abandonedPartials, blobPath)
+	abandonedMu.Unlock()
+}
+
+func mergeCandidates(lists ...[]string) []string {
+	out := []string{}
+	for _, list := range lists {
+		for _, p := range list {
+			if p != "" && !slices.Contains(out, p) {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
 // publish moves the verified, exclusively owned file into place. Later pulls
 // only check its size, so its data has to be synced to disk first.
 func (b *blob) publish() error {
@@ -556,6 +624,7 @@ func (b *blob) publish() error {
 			b.file.Close()
 			os.Remove(b.workRecord)
 			if b.exists() {
+				clearAbandoned(b.path)
 				return nil
 			}
 			return fmt.Errorf("%s was replaced during the download", filepath.Base(b.workPath))
@@ -566,11 +635,13 @@ func (b *blob) publish() error {
 			if b.exists() {
 				os.Remove(b.workPath)
 				os.Remove(b.workRecord)
+				clearAbandoned(b.path)
 				return nil
 			}
 			return renameErr
 		}
 		os.Remove(b.workRecord)
+		clearAbandoned(b.path)
 		return closeErr
 	}
 
@@ -581,6 +652,7 @@ func (b *blob) publish() error {
 		b.replaced = true
 		os.Remove(b.workRecord)
 		if b.exists() {
+			clearAbandoned(b.path)
 			return nil
 		}
 		return fmt.Errorf("%s was replaced during the download", filepath.Base(b.workPath))
@@ -589,11 +661,13 @@ func (b *blob) publish() error {
 		if b.exists() {
 			os.Remove(b.workPath)
 			os.Remove(b.workRecord)
+			clearAbandoned(b.path)
 			return nil
 		}
 		return err
 	}
 	os.Remove(b.workRecord)
+	clearAbandoned(b.path)
 	return nil
 }
 
@@ -612,6 +686,7 @@ func (b *blob) abandon(bad bool) {
 		if b.file != nil {
 			b.file.Close()
 		}
+		recordAbandoned(b.path, b.workPath)
 		return
 	}
 	if canRenameOpen {
