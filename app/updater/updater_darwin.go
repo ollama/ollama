@@ -30,6 +30,13 @@ var ErrUpdateObsolete = errors.New("this update no longer applies to the install
 
 var errInvalidBundle = macupdate.ErrInvalidBundle
 
+// The Mac swaps bundles atomically and doesn't need a separate Setup process.
+func WaitForInstall() error { return nil }
+
+type installRequest struct {
+	interactive bool
+}
+
 func mapBundleError(err error) error {
 	if errors.Is(err, macupdate.ErrObsolete) {
 		return ErrUpdateObsolete
@@ -103,12 +110,12 @@ func lockFile(f *os.File) error {
 }
 
 func (u *Updater) startInstall(interactive bool) error {
-	return u.installPending(interactive)
+	return u.installPending(&installRequest{interactive: interactive})
 }
 
-func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
+func (u *Updater) installPlatform(stage *stagedUpdate, req *installRequest) error {
 	bundle := stage.path()
-	if err := u.installBundle(bundle, BundlePath, interactive, macupdate.Verify); err != nil {
+	if err := u.installBundle(bundle, BundlePath, req.interactive, macupdate.Verify); err != nil {
 		if errors.Is(err, errInvalidBundle) || errors.Is(err, ErrUpdateObsolete) {
 			stage.discard()
 		}

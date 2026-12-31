@@ -51,7 +51,7 @@ func TestDoUpgradeAtStartupRejectsUnsignedWindowsInstaller(t *testing.T) {
 	}
 
 	publishFixture(t, bundle)
-	err := preferenceUpdater(t, true).installPending(false)
+	err := preferenceUpdater(t, true).installPending(&installRequest{})
 	if err == nil || !strings.Contains(err.Error(), "signature verification failed") {
 		t.Fatalf("expected signature verification failure, got %v", err)
 	}
@@ -93,7 +93,7 @@ func TestTransientVerifyKeepsStageOnInstall(t *testing.T) {
 	VerifyDownload = func(string) error {
 		return fmt.Errorf("signature verification failed: %w: revocation offline", errTransientVerify)
 	}
-	err := preferenceUpdater(t, true).installPending(false)
+	err := preferenceUpdater(t, true).installPending(&installRequest{})
 	if !errors.Is(err, errTransientVerify) {
 		t.Fatalf("expected transient verify error, got %v", err)
 	}
@@ -190,6 +190,23 @@ func TestWaitForRelaunch(t *testing.T) {
 	})
 }
 
+func TestInstallWaitTimeout(t *testing.T) {
+	guard, err := acquireInstallMutex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+
+	// Poll the held mutex without waiting out the five-minute startup limit.
+	if err := waitForInstall(0); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("launch during update: %v, want deadline exceeded", err)
+	}
+	guard.Close()
+	if err := waitForInstall(0); err != nil {
+		t.Fatalf("launch after update: %v", err)
+	}
+}
+
 func TestInstallMutexAndWait(t *testing.T) {
 	guard, err := acquireInstallMutex()
 	if err != nil {
@@ -199,17 +216,16 @@ func TestInstallMutexAndWait(t *testing.T) {
 
 	// The helper's own relaunched child must bypass the mutex.
 	t.Setenv(updateRelaunchEnv, "1")
-	WaitForInstall()
+	if err := WaitForInstall(); err != nil {
+		t.Fatal(err)
+	}
 	if os.Getenv(updateRelaunchEnv) != "" {
 		t.Fatal("relaunch bypass did not consume env")
 	}
 
 	// Concurrent launches wait until the install mutex is released.
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		WaitForInstall()
-	}()
+	done := make(chan error, 1)
+	go func() { done <- WaitForInstall() }()
 	time.Sleep(50 * time.Millisecond)
 	select {
 	case <-done:
@@ -218,7 +234,10 @@ func TestInstallMutexAndWait(t *testing.T) {
 	}
 	guard.Close()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("WaitForInstall did not unblock after install mutex closed")
 	}

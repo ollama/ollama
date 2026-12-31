@@ -89,7 +89,7 @@ func TestOnlyVerifiedDownloadsBecomePending(t *testing.T) {
 		if previous != "" && mustPending(t).path() != previous {
 			t.Fatal("replaced the ready update during verification")
 		}
-		if err := (&Updater{}).installPending(true); !errors.Is(err, errUpdateBusy) {
+		if err := (&Updater{}).installPending(&installRequest{interactive: true}); !errors.Is(err, errUpdateBusy) {
 			t.Fatalf("competing install returned %v", err)
 		}
 		if err := (&Updater{}).DownloadNewRelease(t.Context(), UpdateResponse{}); !errors.Is(err, errUpdateBusy) {
@@ -225,7 +225,7 @@ func TestCorruptOrMissingStageSelfHeals(t *testing.T) {
 	}{
 		{"startup cleanup", func(t *testing.T) { cleanupPartialDownloads() }},
 		{"install", func(t *testing.T) {
-			if err := (&Updater{}).installPending(false); !errors.Is(err, errInvalidStage) {
+			if err := (&Updater{}).installPending(&installRequest{}); !errors.Is(err, errInvalidStage) {
 				t.Fatalf("installPending returned %v, want errInvalidStage", err)
 			}
 		}},
@@ -308,7 +308,7 @@ func TestPendingSurvivesRestartAndRejectsChanges(t *testing.T) {
 	if err := os.WriteFile(want, []byte("modified"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&Updater{}).installPending(true); err == nil || IsUpdatePending() {
+	if err := (&Updater{}).installPending(&installRequest{interactive: true}); err == nil || IsUpdatePending() {
 		t.Fatalf("modified installer should be rejected and removed: %v", err)
 	}
 }
@@ -350,7 +350,7 @@ func TestMatchingETagDefersHashUntilInstall(t *testing.T) {
 	if err := u.DownloadNewRelease(t.Context(), release); err != nil || gets != 1 {
 		t.Fatalf("matching update: gets=%d err=%v", gets, err)
 	}
-	if err := u.installPending(true); err == nil || IsUpdatePending() {
+	if err := u.installPending(&installRequest{interactive: true}); err == nil || IsUpdatePending() {
 		t.Fatalf("installation did not discard changed file: %v", err)
 	}
 	if err := u.DownloadNewRelease(t.Context(), release); err != nil || gets != 2 {

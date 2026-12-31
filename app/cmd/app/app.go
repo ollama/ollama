@@ -138,7 +138,10 @@ func main() {
 	slog.SetDefault(slog.New(handler))
 	logStartup()
 
-	waitForPendingUpdate()
+	if err := updater.WaitForInstall(); err != nil {
+		slog.Warn("could not wait for the desktop update, skipping launch", "error", err)
+		return
+	}
 
 	// On Windows, check if another instance is running and send URL to it
 	// Do this after logging is set up so we can debug issues

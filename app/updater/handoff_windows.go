@@ -40,6 +40,11 @@ var (
 	procFindWindowW = user32.NewProc("FindWindowW")
 )
 
+type installRequest struct {
+	interactive bool
+	reportError func(error)
+}
+
 // installMutex holds a per-session named mutex for the duration of a Windows
 // update installation so new desktop launches wait until replacement finishes.
 type installMutex struct {
@@ -100,27 +105,43 @@ func (m *installMutex) Close() {
 }
 
 // WaitForInstall defers new desktop launches while the update helper is
-// replacing the installation.
-func WaitForInstall() {
+// replacing the installation. On error, the caller must exit because Setup
+// may still be replacing files.
+func WaitForInstall() error {
+	return waitForInstall(installWaitTimeout)
+}
+
+func waitForInstall(timeout time.Duration) error {
 	if os.Getenv(updateRelaunchEnv) != "" {
 		_ = os.Unsetenv(updateRelaunchEnv)
-		return
+		return nil
 	}
 	mutexName, err := windows.UTF16PtrFromString(installMutexName)
 	if err != nil {
-		return
+		return err
 	}
 	h, err := windows.OpenMutex(windows.SYNCHRONIZE, false, mutexName)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+		return nil
+	}
 	if err != nil {
-		return
+		return err
 	}
 	defer windows.CloseHandle(h)
 	slog.Info("waiting for in-progress update installation to finish")
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	wait, err := windows.WaitForSingleObject(h, uint32(installWaitTimeout/time.Millisecond))
-	if err == nil && (wait == windows.WAIT_OBJECT_0 || wait == windows.WAIT_ABANDONED) {
-		_ = windows.ReleaseMutex(h)
+	wait, err := windows.WaitForSingleObject(h, uint32(timeout/time.Millisecond))
+	if err != nil {
+		return err
+	}
+	switch wait {
+	case windows.WAIT_OBJECT_0, windows.WAIT_ABANDONED:
+		return windows.ReleaseMutex(h)
+	case uint32(windows.WAIT_TIMEOUT):
+		return context.DeadlineExceeded
+	default:
+		return fmt.Errorf("unexpected update mutex wait result: %d", wait)
 	}
 }
 
@@ -222,17 +243,18 @@ func RunHelper(mode string, reportError func(error)) error {
 	st := &store.Store{}
 	defer st.Close()
 	u := &Updater{Store: st}
+	req := &installRequest{interactive: interactive}
 	if interactive {
-		u.reportError = reportError
+		req.reportError = reportError
 	}
-	if err := u.installPending(interactive); err != nil {
+	if err := u.installPending(req); err != nil {
 		slog.Error("update failed", "error", err)
 		return err
 	}
 	return nil
 }
 
-func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
+func (u *Updater) installPlatform(stage *stagedUpdate, req *installRequest) error {
 	// Resolve the original path from the live parent, including custom
 	// installation locations. Never accept an executable path on the CLI.
 	parent, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(os.Getppid()))
@@ -247,7 +269,7 @@ func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 	}
 	app := windows.UTF16ToString(buf[:size])
 
-	guard, exited, result := u.runInstaller(stage, interactive, parent)
+	guard, exited, result := u.runInstaller(stage, req.interactive, parent)
 	if guard != nil {
 		defer guard.Close()
 	}
@@ -257,7 +279,7 @@ func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
 		}
 		return result
 	}
-	return finishInstall(stage, result, u.reportError, func() error {
+	return finishInstall(stage, result, req.reportError, func() error {
 		// Fast startup avoids immediately retrying a failed update.
 		relaunch := exec.Command(app, "hidden", "--fast-startup")
 		relaunch.Dir = filepath.Dir(app)

@@ -191,7 +191,7 @@ func (u *Updater) install(interactive bool) error {
 	return u.startInstall(interactive)
 }
 
-func (u *Updater) installPending(interactive bool) error {
+func (u *Updater) installPending(req *installRequest) error {
 	lock, err := lockStage()
 	if err != nil {
 		return err
@@ -211,7 +211,7 @@ func (u *Updater) installPending(interactive bool) error {
 		s.discard()
 		return fmt.Errorf("check staged update: %w", err)
 	}
-	return u.installPlatform(s, interactive)
+	return u.installPlatform(s, req)
 }
 
 func cleanupPartialDownloads() {

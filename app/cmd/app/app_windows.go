@@ -80,11 +80,6 @@ func init() {
 	}
 }
 
-// waitForPendingUpdate defers new launches while an update helper is installing.
-func waitForPendingUpdate() {
-	updater.WaitForInstall()
-}
-
 // prepareLaunch focuses the existing instance when the user opens the app.
 func prepareLaunch(opts launchOptions) bool {
 	if focusExistingInstance(!opts.startHidden) {
