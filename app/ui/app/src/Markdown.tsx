@@ -170,15 +170,20 @@ export function pieces(text: string): string[] {
   let fence = "";
   let formula = false;
   let empty = false;
+  let heading = -1;
   for (let at = 0, end; (end = text.indexOf("\n", at)) >= 0; at = end + 1) {
     const line = text.slice(at, end);
     // One in a list may go on with it.
     const starts = empty && /^(?![-*+](\s|$)|\d+[.)])\S/.test(line);
     if (starts && !fence && !formula && at - from >= enough) {
-      out.push(text.slice(from, at));
-      from = at;
+      // A heading takes its direction from the paragraph below it. When
+      // they straddle the boundary, start the next piece at the heading.
+      const split = heading > from ? heading : at;
+      out.push(text.slice(from, split));
+      from = split;
     }
     empty = !line.trim();
+    if (!empty) heading = /^#{1,6}\s/.test(line) ? at : -1;
     const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1] ?? "";
     if (fence) {
       if (mark.startsWith(fence) && line.trim() === mark) fence = "";

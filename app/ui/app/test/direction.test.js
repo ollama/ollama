@@ -46,6 +46,11 @@ test("sent messages use the same direction as replies", () => {
 test("translation prompts follow the surrounding language", () => {
   for (const [text, direction] of [
     ["Translate مرحبا", "ltr"],
+    ["Translate to English: مرحبا بكم في المكتبة", "ltr"],
+    [
+      "In Arabic, **السلام عليكم ورحمة الله وبركاته** means “Peace be upon you.”",
+      "ltr",
+    ],
     ["Translate “صباح الخير”", "ltr"],
     ['What does "איך קוראים לך" mean?', "ltr"],
     ["ترجم Hello", "rtl"],
@@ -56,6 +61,19 @@ test("translation prompts follow the surrounding language", () => {
     const sent = renderToStaticMarkup(createElement(Sent, { text }));
     assert.ok(sent.includes(`dir="${direction}"`), sent);
     assert.ok(render(text).includes(`<p dir="${direction}">`), text);
+  }
+});
+
+test("a Latin product name can still introduce an Arabic sentence", () => {
+  for (const text of [
+    "Apple macOS هو نظام تشغيل",
+    "GPT-4o mini هو نموذج صغير",
+    "Ollama run هو أمر يستخدم لتشغيل النماذج.",
+    'Ollama "local chat" هو برنامج محلي',
+    "Ollama https://example.org هو برنامج محلي",
+  ]) {
+    assert.equal(messageDirection(text), "rtl", text);
+    assert.match(render(text), /<p dir="rtl">/, text);
   }
 });
 
@@ -122,6 +140,26 @@ test("an RTL sentence doesn't move while a Latin name arrives", () => {
     for (let end = 1; end <= text.length; end++)
       assert.equal(estimateDirection(text.slice(0, end)), "rtl", text);
   }
+});
+
+test("a greeting in bold doesn't reverse the explanation around it", () => {
+  for (const opening of ["The Arabic phrase", "The phrase", "In Arabic,"]) {
+    const text =
+      opening +
+      " **السلام عليكم ورحمة الله وبركاته** means “Peace, mercy, and blessings be upon you.”";
+    for (let end = 1; end <= text.length; end++) {
+      const part = text.slice(0, end);
+      assert.match(render(part, true), /<p dir="ltr">/, part);
+      assert.equal(messageDirection(part), "ltr", part);
+    }
+    assert.match(render(text), /<p dir="ltr">.*<strong>السلام/);
+  }
+  assert.match(render("**السلام عليكم ورحمة الله وبركاته**"), /<p dir="rtl">/);
+  assert.match(render("Ollama **هو برنامج مفتوح المصدر**"), /<p dir="rtl">/);
+  assert.match(
+    render("הביטוי **good morning to all of you** פירושו ״בוקר טוב״"),
+    /<p dir="rtl">/,
+  );
 });
 
 test("each line of a message goes its own way when they differ", () => {
@@ -374,6 +412,37 @@ test("the title of a text in English goes with the text", () => {
     "إليك المقال:\n\n# Healthy Habits\n\nHealthy habits are small things we do every day.",
   );
   assert.match(html, /<h1 dir="ltr">Healthy Habits/);
+});
+
+test("short instructions after Arabic prose keep their English markers", () => {
+  const intro = "إليك قائمة بالخطوات:\n\n";
+  const steps =
+    "1. Open the Settings app.\n2. Click the button.\n3. Quit the program.";
+  for (let end = steps.indexOf("app."); end <= steps.length; end++) {
+    const html = render(intro + steps.slice(0, end), true);
+    assert.match(html, /<ol dir="ltr">/);
+  }
+  assert.match(render(intro + steps), /<ol dir="ltr">/);
+  assert.match(render(intro + "- Click Save.\n- Try again."), /<ul dir="ltr">/);
+  assert.match(render(intro + "Open the Settings app."), /<p dir="ltr">Open/);
+  assert.match(
+    render(intro + "- Visual Studio Code\n- Docker Desktop"),
+    /<ul dir="rtl">/,
+  );
+});
+
+test("splitting a long reply doesn't separate an English heading from its text", () => {
+  const intro = "مرحبا ".repeat(164);
+  const text =
+    intro +
+    "\n\n# Healthy Habits\n\nHealthy habits are small things we do every day.";
+  for (const suffix of ["", "\n", "\n\nHere is one example.\n"]) {
+    for (const live of [true, false]) {
+      const html = render(text + suffix, live);
+      assert.match(html, /<h1 dir="ltr">Healthy Habits<\/h1>/);
+      assert.match(html, /<p dir="ltr">Healthy habits/);
+    }
+  }
 });
 
 test("a number after a label keeps its sign and the label its colon", () => {

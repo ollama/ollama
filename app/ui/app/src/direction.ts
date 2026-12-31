@@ -34,15 +34,29 @@ function countWords(text: string) {
   let first: Direction | undefined;
   let rtl = 0;
   let total = 0;
+  let capitalized = false;
+  let sentence = false;
   for (const word of text.split(/\s+/)) {
     const letter = word.match(LETTER)?.[0];
     if (!letter) continue;
     const right = RTL_LETTER.test(letter);
-    first ??= right ? "rtl" : "ltr";
+    // "The Arabic phrase" and "Open the Settings app" start like sentences.
+    // "Visual Studio Code" and "Apple macOS" can still introduce RTL prose.
+    if (!first) {
+      first = right ? "rtl" : "ltr";
+      capitalized = /^\p{Lu}\p{Ll}+$/u.test(word);
+    } else if (
+      capitalized &&
+      !rtl &&
+      !right &&
+      /^(?:\p{Ll}+|\p{L}+,)$/u.test(word)
+    ) {
+      sentence = true;
+    }
     total++;
     if (right) rtl++;
   }
-  return { first, rtl, total };
+  return { first, rtl, total, sentence };
 }
 
 // The browser's own dir="auto" only looks at the first letter, so it gets
@@ -52,18 +66,26 @@ function countWords(text: string) {
 export function estimateDirection(
   text: string,
   context?: Direction,
+  emphasized = false,
 ): Direction | undefined {
   if (!RTL_LETTER.test(text)) return LETTER.test(text) ? "ltr" : undefined;
-  const { first, rtl, total } = countWords(text);
+  const { first, rtl, total, sentence } = countWords(text);
   if (!total) return;
+  // A phrase being explained can be longer than the explanation. Two
+  // unmarked words alone could also be a command like "Ollama run".
+  if (sentence && (total - rtl > 2 || emphasized || /\*\*|__/.test(text)))
+    return "ltr";
   if ((context ?? first) === "rtl") return rtl * 4 >= total ? "rtl" : "ltr";
   if (rtl * 2 === total) return first;
   return rtl * 2 > total ? "rtl" : "ltr";
 }
 
-// In RTL text, a few Latin words are a name, such as "Visual Studio Code".
+// Keep short names with RTL prose, but let instructions like "Click Save."
+// go their own way.
 function isName(text: string) {
-  return !RTL_LETTER.test(text) && countWords(text).total <= 4;
+  if (RTL_LETTER.test(text) || /[.!?…]\s*$/u.test(text)) return false;
+  const { total, sentence } = countWords(text);
+  return total <= 4 && !sentence;
 }
 
 // A list goes the way most of its items start. Counting all the words would
@@ -258,9 +280,14 @@ function setDirection(
     const text = proseText(node);
     const name =
       inherited === "rtl" && tagName !== "blockquote" && isName(text);
+    const emphasized = node.children.some(
+      (child) =>
+        child.type === "element" &&
+        (child.tagName === "strong" || child.tagName === "em"),
+    );
     direction = name
       ? "rtl"
-      : (estimateDirection(text, inherited) ?? inherited);
+      : (estimateDirection(text, inherited, emphasized) ?? inherited);
   }
   if (direction) node.properties.dir = direction;
 
