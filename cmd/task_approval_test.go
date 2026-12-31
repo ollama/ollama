@@ -107,9 +107,13 @@ func TestTaskFilesOutsideWorkingDir(t *testing.T) {
 	if call.Args["path"] != path || call.ApprovalScope == "" {
 		t.Fatalf("expected a prompt for the requested file, got %+v", call)
 	}
+	rel, err := filepath.Rel(s.dir, path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.setMode("auto")
 	human.decision = agent.ApproveScopes{call.ApprovalScope}
-	if got := run("read", path, human); got != "private notes" || len(human.requests) != 2 {
+	if got := run("read", rel, human); got != "private notes" || len(human.requests) != 2 {
 		t.Fatalf("Auto read after one-time approval = %q, prompts = %d", got, len(human.requests))
 	}
 	human.decision = agent.DenyAndContinue

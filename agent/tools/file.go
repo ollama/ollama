@@ -37,7 +37,7 @@ func (fileTool) RequiresUserApproval(scope string) bool {
 	return strings.HasPrefix(scope, externalFilePrefix)
 }
 
-const filePathDescription = "Relative or absolute file path. Use an absolute path to request approval outside the working directory."
+const filePathDescription = "Relative or absolute file path. Access outside the working directory requires approval."
 
 type Read struct {
 	fileTool
@@ -272,7 +272,7 @@ func (projectEdit) RequiresApproval(map[string]any, string) bool { return true }
 
 func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
 	path, _ := args["path"].(string)
-	rel, err := cleanRelativePath(path)
+	rel, err := cleanFilePath(path)
 	if err != nil || !filepath.IsLocal(rel) {
 		return false
 	}
@@ -440,7 +440,7 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, err
 	}
 	if err := writeRootFileAtomic(root, rel, []byte(updated), info.Mode().Perm()); err != nil {
-		return agent.ToolResult{}, err
+		return agent.ToolResult{}, rootPathError(path, err)
 	}
 
 	message := fmt.Sprintf("Updated %s (%d edit%s, %d replacement%s).", path, len(plan.Edits), plural(len(plan.Edits)), replacements, plural(replacements))
@@ -642,15 +642,12 @@ func scanInt(s string) (int, string, bool) {
 	return n, s[end:], true
 }
 
-func cleanRelativePath(path string) (string, error) {
+func cleanFilePath(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path parameter is required")
 	}
-	if filepath.IsAbs(path) {
-		return "", fmt.Errorf("absolute paths are not allowed")
-	}
 	cleaned := filepath.Clean(path)
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
+	if cleaned == "." || cleaned == ".." {
 		return "", fmt.Errorf("path escapes working directory")
 	}
 	return cleaned, nil
@@ -668,12 +665,18 @@ func resolveToolPath(workingDir, path string) (fileTarget, error) {
 	if err != nil {
 		return fileTarget{}, err
 	}
-	if !filepath.IsAbs(path) {
-		rel, err := cleanRelativePath(path)
-		return fileTarget{root: root, rel: rel}, err
+	cleaned, err := cleanFilePath(path)
+	if err != nil {
+		return fileTarget{}, err
+	}
+	// Give parent-relative paths the same approval scope as their absolute form.
+	if strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		cleaned = filepath.Join(root, cleaned)
+	}
+	if !filepath.IsAbs(cleaned) {
+		return fileTarget{root: root, rel: cleaned}, nil
 	}
 
-	cleaned := filepath.Clean(path)
 	// Leave the final component visible so regularRootFileInfo can reject symlinks.
 	parent := filepath.Dir(cleaned)
 	canonicalParent, err := filepath.EvalSymlinks(parent)
@@ -743,7 +746,7 @@ func openFileRoot(tc agent.ToolContext, toolName, path string, create bool) (*os
 		return nil, "", fmt.Errorf("%s changed while opening", path)
 	}
 	if err != nil {
-		return nil, "", fmt.Errorf("%s: %w", path, err)
+		return nil, "", rootPathError(path, err)
 	}
 	return root, rel, nil
 }
@@ -837,7 +840,7 @@ func openRegularFile(root *os.Root, rel, path string) (*os.File, os.FileInfo, er
 	}
 	file, err := root.Open(rel)
 	if err != nil {
-		return nil, nil, rootPathError(err)
+		return nil, nil, rootPathError(path, err)
 	}
 	info, err := file.Stat()
 	if err != nil {
@@ -858,7 +861,7 @@ func openRegularFile(root *os.Root, rel, path string) (*os.File, os.FileInfo, er
 func regularRootFileInfo(root *os.Root, rel, path string) (os.FileInfo, error) {
 	info, err := root.Lstat(rel)
 	if err != nil {
-		return nil, rootPathError(err)
+		return nil, rootPathError(path, err)
 	}
 	// Require the final path component to name the file itself, even for symlinks within the root.
 	if info.Mode()&os.ModeSymlink != 0 {
@@ -894,7 +897,7 @@ func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMod
 			continue
 		}
 		if err != nil {
-			return rootPathError(err)
+			return err
 		}
 		if err := file.Chmod(perm); err != nil {
 			closeErr := file.Close()
@@ -915,7 +918,7 @@ func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMod
 		}
 		if err := root.Rename(candidate, rel); err != nil {
 			_ = root.Remove(candidate)
-			return rootPathError(err)
+			return err
 		}
 		return nil
 	}
@@ -924,7 +927,7 @@ func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMod
 func rejectRootFinalSymlink(root *os.Root, rel, path string) error {
 	info, err := root.Lstat(rel)
 	if err != nil {
-		return rootPathError(err)
+		return rootPathError(path, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%s is a symlink; edit the target file directly", path)
@@ -932,11 +935,22 @@ func rejectRootFinalSymlink(root *os.Root, rel, path string) error {
 	return nil
 }
 
-func rootPathError(err error) error {
-	if err != nil && strings.Contains(err.Error(), "path escapes") {
+// Report the requested path even when the operation used a temporary file
+// or just one component of the path relative to an open directory.
+func rootPathError(path string, err error) error {
+	switch e := err.(type) {
+	case *os.PathError:
+		err = e.Err
+	case *os.LinkError:
+		err = e.Err
+	}
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		err = os.ErrNotExist
+	case strings.Contains(err.Error(), "path escapes"):
 		return fmt.Errorf("path escapes working directory")
 	}
-	return err
+	return fmt.Errorf("%s: %w", path, err)
 }
 
 func openWorkingRoot(workingDir string) (*os.Root, error) {
