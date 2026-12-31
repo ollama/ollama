@@ -168,8 +168,16 @@ KERNEL(prefill) {
 #endif
                 logits[j] = a;
             }
-            // Far keys in global layers need neither a mask nor a learned bias.
-            if (!L.globalAttn || pos+Keys+1023>base.pos) {
+            // Every query sees the entire tile inside the learned window.
+            // Only the edges need per-key checks. Distant global tiles
+            // have neither a mask nor a bias.
+            if (pos+Keys<=base.pos+1 && pos+1024>=base.pos+QueryRows) {
+                #pragma unroll
+                for (uint j=0; j<Keys/4; ++j) {
+                    uint lag = query-(pos+16*(j/4)+tileColumn(t,j%4));
+                    logits[j] += float(bias[h*1024+lag]);
+                }
+            } else if (!L.globalAttn || pos+Keys+1023>base.pos) {
                 #pragma unroll
                 for (uint j=0; j<Keys/4; ++j) {
                     uint lag = query-(pos+16*(j/4)+tileColumn(t,j%4));

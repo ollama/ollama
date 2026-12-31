@@ -831,20 +831,35 @@ KERNEL(pack_input) {
     for (uint c=0; c<2; c++) {
         float scale = round8(m*(normalizer/(c ? 4.f : 6.f)));
         float inv = scale ? normalizer/scale : 0.f;
-        float err = 0, v[16];
+        float err = 0;
+#if __CUDA_ARCH__ == 1200
+        // Score the exact FP4 codes we will give the tensor cores.
+        uint2 codes = make_uint2(e2(src+i,inv),e2(src+i+8,inv));
+        #pragma unroll
+        for (uint j=0; j<8; ++j) {
+            uint v = (j<4 ? codes.x : codes.y)>>(8*(j%4));
+            uint pair;
+            asm("{ .reg .b8 a,b,c,d; mov.b32 {a,b,c,d},%1; cvt.rn.f16x2.e2m1x2 %0,a; }"
+                : "=r"(pair) : "r"(v));
+            float x = float(ashalf(pair&65535)), y = float(ashalf(pair>>16));
+            err += abs(float(src[i+2*j])-x*scale*(peak/1536.f));
+            err += abs(float(src[i+2*j+1])-y*scale*(peak/1536.f));
+        }
+#else
+        float v[16];
         for (uint j=0; j<16; j++) {
             float a = float(src[i+j]);
             v[j] = round4(a*inv)*scale;
             err += abs(a-v[j]*(peak/1536.f));
         }
+#endif
         if (err < best) {
 #if __CUDA_ARCH__ == 1200
-            if (s.grouped) {
-                ((uint2 *)dst)[t] = make_uint2(e2(src+i,inv),e2(src+i+8,inv));
-                ((uchar *)dst)[width+t] = e4(scale,scale);
-            } else
-#endif
+            ((uint2 *)dst)[t] = codes;
+            ((uchar *)dst)[width+t] = e4(scale,scale);
+#else
             for (uint j=0; j<16; j++) dst[i+j] = v[j];
+#endif
             best = err;
         }
     }
@@ -922,7 +937,12 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
     GPU const uint *pairs = s.routes->pairs[e]+offset;
     GPU const Expert *w = Down ? &L.down : &L.up;
     constexpr int width = Down ? 1152 : D;
+    // Metal can unroll the result scatter for the packed expert banks.
+#if defined(__METAL_VERSION__) && !defined(INK_GGUF)
+    constexpr uint groups = Tiles>1 ? 2 : 1;
+#else
     uint groups = Tiles>1 && w->format <= MX ? 2 : 1;
+#endif
     col *= groups;
     uint base = e*D+col;
     Product p =
@@ -1018,21 +1038,23 @@ KERNEL(compress_head) {
 }
 
 KERNEL(head) {
-    uint first = Tile*rowID, n = min(s.outputs-first,uint(Tile));
+    // Put batches reading the same vocabulary rows next to each other.
+    uint column = rowID*4+t/32;
+    uint first = Tile*groupX, n = min(s.outputs-first,uint(Tile));
     GPU const bf *x = s.rows[s.rowsN-s.outputs+first].input[0];
     if (s.outputs == 1) {
-        if (COL >= Vocab) return;
-        float val = product<D>(x,s.head+COL*D,LANE);
-        if (!LANE) s.logits[COL] = val;
+        if (column >= Vocab) return;
+        float val = product<D>(x,s.head+column*D,LANE);
+        if (!LANE) s.logits[column] = val;
         return;
     }
-    uint i = COL*16;
+    uint i = column*16;
     if (i>=Vocab) return;
     Product p = {};
     if (s.op==Selector && s.screen) {
 #if __CUDA_ARCH__ == 1200
         const bf *src = x+LANE/4*(sizeof(Row)/2)+LANE%4*4;
-        const uint4 *w = (const uint4 *)s.screen+COL*D+LANE;
+        const uint4 *w = (const uint4 *)s.screen+column*D+LANE;
         #pragma unroll 4
         for (uint j=0; j<D; j+=32) {
             uint4 a=w[j];

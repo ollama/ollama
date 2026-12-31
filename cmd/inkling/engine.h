@@ -336,7 +336,7 @@ struct Runner {
             gpu.multiply(s.head,s.rows[s.rowsN-s.outputs].input[0],s.logits,D,LogitStride,s.outputs,true);
         } else
 #endif
-        gpu.launch(head, s, s.outputs == 1 ? (Vocab+3)/4 : (Vocab+63)/64, 128, (s.outputs+Tile-1)/Tile);
+        gpu.launch(head, s, (s.outputs+Tile-1)/Tile, 128, s.outputs == 1 ? (Vocab+3)/4 : (Vocab+63)/64);
         if (s.op==Selector && s.fold) return;
         gpu.launch(maxima, s, (Vocab+255)/256, 256, s.outputs);
         gpu.launch(argmax, s, 1, 256, s.outputs);
@@ -441,7 +441,7 @@ struct Runner {
 
     void step(Token *in, int n, int outputs, int drafts, int32_t *out) {
         if (n < 1 || n > scheduler.batch || outputs < 0 || outputs > n) throw runtime_error("invalid batch");
-        bool split = false;
+        uint longest = 0;
         int tiles = 0;
         for (int i = 0; i < n; i++) {
             // Stop each attention tile at a slot or position boundary.
@@ -450,10 +450,11 @@ struct Runner {
                 in[tiles++].count = 0;
             }
             ++in[tiles-1].count;
-            split |= n < 64 && in[i].pos >= SplitAt;
+            longest = std::max(longest,in[i].pos);
             if (in[i].id >= Vocab || in[i].pos >= context || in[i].slot >= slots)
                 throw runtime_error("invalid token, position or slot");
         }
+        bool split = n < 64 && longest >= SplitAt;
         bool tiled = n >= tiles*4 && (n >= 64 || (n > outputs && n >= 16 && in[0].pos >= 256));
 
         // Long prompts share one workspace across the 48 layer visits.
@@ -506,9 +507,9 @@ struct Runner {
             denseLayer(i, false);
             run(prologue, 24, 32);
             // Each verification tile shares keys across eight queries.
-            // Use all 32 slices when the streams have different lengths.
-            if (drafts==n && (n==8 ? Tile==8 || in[0].pos>=SplitAt : split))
-                s.slices = n==8 ? std::min(32u,(in[0].pos+8+31)/32) : 32u;
+            // Short batches need only enough slices for the longest history.
+            if (drafts==n && (Tile==8 || n>8 || split))
+                s.slices = std::min(32u,1+longest/32);
             if (tiled || s.slices) {
 #ifdef __APPLE__
                 run(bias, 48);
