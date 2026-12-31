@@ -23,10 +23,7 @@ func TestOpenRegularFileRejectsFIFO(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		file, _, err := openRegularFile(dir, "pipe", false)
-		if file != nil {
-			file.Close()
-		}
+		_, err := (&Read{}).Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, map[string]any{"path": "pipe"})
 		done <- err
 	}()
 

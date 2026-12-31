@@ -39,6 +39,7 @@ import (
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
 	internalcloud "github.com/ollama/ollama/internal/cloud"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/internal/proxy"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/logutil"
@@ -114,6 +115,7 @@ type Server struct {
 	defaultNumCtx int
 	requestLogger *inferenceRequestLogger
 	modelCaches   *modelCaches
+	metrics       metrics.Metrics
 }
 
 func init() {
@@ -284,12 +286,20 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, err
 	}
 
+	req := metrics.FromContext(ctx)
+	ready := req.Wait()
+	defer ready()
 	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:
 	case err = <-errCh:
+		if ctx.Err() == nil && !errors.Is(err, ErrMaxQueue) {
+			req.ModelLoadFailed()
+		}
 		return nil, nil, nil, err
+	case <-ctx.Done():
+		return nil, nil, nil, ctx.Err()
 	}
 
 	return runner.llama, m, &opts, nil
@@ -382,6 +392,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 	}
 
 	if m.Config.RemoteHost != "" && m.Config.RemoteModel != "" {
+		metrics.FromContext(c.Request.Context()).Discard()
 		if disabled, _ := internalcloud.Status(); disabled {
 			c.JSON(http.StatusForbidden, gin.H{"error": internalcloud.DisabledError(cloudErrRemoteInferenceUnavailable)})
 			return
@@ -794,6 +805,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				},
 				Logprobs: toAPILogprobs(cr.Logprobs),
 			}
+			measureResponse(ctx, cr.Done, res.Metrics)
 
 			if builtinParser != nil {
 				content, thinking, toolCalls, err := builtinParser.Add(cr.Content, cr.Done)
@@ -1421,6 +1433,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
+	metrics.FromContext(ctx).Done(int(totalTokens), 0, 0, 0)
 	resp := api.EmbedResponse{
 		Model:           req.Model,
 		Embeddings:      embeddings,
@@ -1491,13 +1504,14 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 		return
 	}
 
-	embedding, _, err := r.Embedding(c.Request.Context(), req.Prompt, nil)
+	embedding, tokenCount, err := r.Embedding(c.Request.Context(), req.Prompt, nil)
 	if err != nil {
 		s.sched.expireRunnersForRuntimeOOM(m, err)
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": strings.TrimSpace(err.Error())})
 		return
 	}
 
+	metrics.FromContext(c.Request.Context()).Done(tokenCount, 0, 0, 0)
 	var e []float64
 	for _, v := range embedding {
 		e = append(e, float64(v))
@@ -2440,10 +2454,11 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.Use(
 		// Abort after Logger finishes and outside Recovery so net/http sees ErrAbortHandler.
 		abortInterruptedCloudResponse,
-		gin.Logger(),
+		gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/metrics"}, SkipQueryString: true}),
 		gin.Recovery(),
 		cors.New(corsConfig),
 		allowedHostsMiddleware(s.addr),
+		s.measureRequest,
 	)
 
 	// General
@@ -2452,6 +2467,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.HEAD("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": version.Version}) })
 	r.GET("/api/version", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"version": version.Version}) })
 	r.GET("/api/status", s.StatusHandler)
+	r.GET("/metrics", s.MetricsHandler)
 	// Codex uses this existing Ollama listener for both native and Ollama
 	// models. The proxy selects the upstream per request.
 	r.Any(proxy.CodexDesktopPathPrefix+"/*path", gin.WrapH(codexDesktopProxy))
@@ -2505,7 +2521,8 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	r.POST("/v1/audio/speech", s.SpeechHandler)
 
 	// Inference (Anthropic compatibility)
-	r.POST("/v1/messages", s.withInferenceRequestLogging("/v1/messages", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.AnthropicMessagesMiddleware(lookupThinking), s.ChatHandler)...)
+	r.POST("/v1/messages/count_tokens", claudeDesktopCountTokens)
+	r.POST("/v1/messages", s.withInferenceRequestLogging("/v1/messages", claudeDesktopMiddleware, cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.AnthropicMessagesMiddleware(lookupThinking), s.ChatHandler)...)
 
 	return r, nil
 }
@@ -2707,6 +2724,7 @@ func streamResponse(c *gin.Context, ch chan any) {
 				if !ok {
 					status = http.StatusInternalServerError
 				}
+				metrics.FromContext(c.Request.Context()).Fail(status)
 
 				if !c.Writer.Written() {
 					c.Header("Content-Type", "application/json")
@@ -2976,6 +2994,9 @@ func prepareStructuredOutput(parser parsers.Parser, tagParser *thinkingparser.Pa
 	switch string(format) {
 	case "", `null`, `""`:
 	default:
+		if p, ok := parser.(interface{ SetStructuredOutput() }); ok {
+			p.SetStructuredOutput()
+		}
 		if p, ok := parser.(interface {
 			StructuredOutputFrames(string) *model.StructuredOutputFrames
 		}); ok {
@@ -2983,6 +3004,20 @@ func prepareStructuredOutput(parser parsers.Parser, tagParser *thinkingparser.Pa
 		}
 	}
 	return thinkingCloseForCompletion(parser, tagParser), frames
+}
+
+// grammarForCompletion returns the parser's grammar for the response, when it has
+// one. A format already constrains the response, so it wins.
+func grammarForCompletion(parser parsers.Parser, format json.RawMessage) string {
+	switch string(format) {
+	case "", `null`, `""`:
+	default:
+		return ""
+	}
+	if p, ok := parser.(interface{ Grammar() string }); ok {
+		return p.Grammar()
+	}
+	return ""
 }
 
 func leadingBOSForModel(m *Model) string {
@@ -3083,6 +3118,7 @@ func writeChatResponse(c *gin.Context, req api.ChatRequest, ch chan any) {
 				// Retain the original error for in-process chat callers.
 				c.Set(chatErrorKey, t)
 				status := chatError(c.Writer, t)
+				metrics.FromContext(c.Request.Context()).Fail(status.StatusCode)
 				c.JSON(status.StatusCode, gin.H{"error": status.ErrorMessage})
 				return
 			default:
@@ -3200,6 +3236,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 	}
 
 	if m.Config.RemoteHost != "" && m.Config.RemoteModel != "" {
+		metrics.FromContext(c.Request.Context()).Discard()
 		if disabled, _ := internalcloud.Status(); disabled {
 			c.JSON(http.StatusForbidden, gin.H{"error": internalcloud.DisabledError(cloudErrRemoteInferenceUnavailable)})
 			return
@@ -3464,6 +3501,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
+			Grammar:         grammarForCompletion(builtinParser, req.Format),
 		}, func(r llm.CompletionResponse) {
 			if parserErr != nil {
 				return
@@ -3482,6 +3520,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				},
 				Logprobs: toAPILogprobs(r.Logprobs),
 			}
+			measureResponse(ctx, r.Done, res.Metrics)
 
 			if r.Done {
 				res.DoneReason = r.DoneReason.String()
@@ -3643,6 +3682,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 				},
 				Logprobs: toAPILogprobs(r.Logprobs),
 			}
+			measureResponse(c.Request.Context(), r.Done, res.Metrics)
 
 			if res.Message.Role == "" {
 				res.Message.Role = "assistant"

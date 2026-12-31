@@ -48,6 +48,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/types/errtypes"
 )
@@ -1787,6 +1788,21 @@ type llamaServerTokenProb struct {
 	TopProbs    []llamaServerTokenProb `json:"top_probs"`
 }
 
+func (s *llamaServerRunner) acquireSlot(ctx context.Context) (release func(), err error) {
+	req := metrics.FromContext(ctx)
+	ready := req.Wait()
+	err = s.sem.Acquire(ctx, 1)
+	ready()
+	if err != nil {
+		return nil, err
+	}
+	done := req.Work()
+	return func() {
+		s.sem.Release(1)
+		done()
+	}, nil
+}
+
 func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionRequest, fn func(CompletionResponse)) error {
 	slog.Debug("llama-server completion request", "media", len(req.Media), "prompt_len", len(req.Prompt))
 
@@ -1795,13 +1811,14 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		req.Options = &opts
 	}
 
-	if err := s.sem.Acquire(ctx, 1); err != nil {
+	release, err := s.acquireSlot(ctx)
+	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			slog.Info("aborting completion request due to client closing the connection")
 		}
 		return err
 	}
-	defer s.sem.Release(1)
+	defer release()
 
 	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.options.NumCtx)
 
@@ -1871,6 +1888,11 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		lsReq.Grammar = thinkingGrammar(req.ThinkingClose, lsReq.Grammar)
 	}
 
+	autoGrammar := req.Grammar != "" && lsReq.Grammar == "" && lsReq.JsonSchema == nil
+	if autoGrammar {
+		lsReq.Grammar = req.Grammar
+	}
+
 	// Convert media: replace Ollama's stable [img-N] markers with the per-process
 	// llama-server media marker and package the matching payloads as base64.
 	if len(req.Media) > 0 {
@@ -1901,41 +1923,18 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		}
 	}
 
-	buffer := &bytes.Buffer{}
-	enc := json.NewEncoder(buffer)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(lsReq); err != nil {
-		return fmt.Errorf("failed to marshal completion request: %v", err)
+	res, err := s.postCompletion(ctx, lsReq)
+	// If llama-server can't parse the tool grammar, try once more without it.
+	if statusErr, ok := err.(api.StatusError); autoGrammar && ok && statusErr.StatusCode == http.StatusBadRequest &&
+		strings.Contains(strings.ToLower(statusErr.ErrorMessage), "failed to parse grammar") {
+		slog.Warn("Failed to parse tool grammar, continuing without tool constraints", "error", err)
+		lsReq.Grammar = ""
+		res, err = s.postCompletion(ctx, lsReq)
 	}
-
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/completion", s.port)
-	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, buffer)
 	if err != nil {
-		return fmt.Errorf("error creating completion request: %v", err)
-	}
-	serverReq.Header.Set("Content-Type", "application/json")
-
-	res, err := s.httpClient().Do(serverReq)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return err
-		}
-		slog.Error("llama-server completion error", "error", err)
-		if msg := s.lastErrMsg(); msg != "" {
-			return fmt.Errorf("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details: %s", msg)
-		}
-		return errors.New("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details")
+		return err
 	}
 	defer res.Body.Close()
-
-	if res.StatusCode >= 400 {
-		bodyBytes, err := io.ReadAll(res.Body)
-		if err != nil {
-			return fmt.Errorf("failed reading llama-server error response: %w", err)
-		}
-
-		return s.generationError(res.StatusCode, bodyBytes)
-	}
 
 	// Parse SSE stream from llama-server. Delay the final Done callback until
 	// after the response body is closed because routes may tokenize from that
@@ -2072,6 +2071,46 @@ func llamaServerStreamEventError(operation string, event []byte) error {
 		msg = string(event)
 	}
 	return fmt.Errorf("llama-server %s error: %s", operation, msg)
+}
+
+func (s *llamaServerRunner) postCompletion(ctx context.Context, lsReq llamaServerCompletionRequest) (*http.Response, error) {
+	buffer := &bytes.Buffer{}
+	enc := json.NewEncoder(buffer)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(lsReq); err != nil {
+		return nil, fmt.Errorf("failed to marshal completion request: %v", err)
+	}
+
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/completion", s.port)
+	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, buffer)
+	if err != nil {
+		return nil, fmt.Errorf("error creating completion request: %v", err)
+	}
+	serverReq.Header.Set("Content-Type", "application/json")
+
+	res, err := s.httpClient().Do(serverReq)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		slog.Error("llama-server completion error", "error", err)
+		if msg := s.lastErrMsg(); msg != "" {
+			return nil, fmt.Errorf("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details: %s", msg)
+		}
+		return nil, errors.New("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details")
+	}
+
+	if res.StatusCode >= 400 {
+		defer res.Body.Close()
+		bodyBytes, err := io.ReadAll(res.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed reading llama-server error response: %w", err)
+		}
+
+		return nil, s.generationError(res.StatusCode, bodyBytes)
+	}
+
+	return res, nil
 }
 
 func llamaServerStreamLimitError(label string, err error) error {
@@ -2213,13 +2252,14 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 		req.Options = &opts
 	}
 
-	if err := s.sem.Acquire(ctx, 1); err != nil {
+	release, err := s.acquireSlot(ctx)
+	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			slog.Info("aborting chat request due to client closing the connection")
 		}
 		return err
 	}
-	defer s.sem.Release(1)
+	defer release()
 
 	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.options.NumCtx)
 
@@ -2667,10 +2707,11 @@ func llamaServerChatResponseFormat(format json.RawMessage) (map[string]any, erro
 }
 
 func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [][]byte) ([]float32, int, error) {
-	if err := s.sem.Acquire(ctx, 1); err != nil {
+	release, err := s.acquireSlot(ctx)
+	if err != nil {
 		return nil, 0, err
 	}
-	defer s.sem.Release(1)
+	defer release()
 
 	var prompt any = input
 	if len(media) > 0 {

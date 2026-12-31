@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/ollama/ollama/api"
 )
@@ -21,7 +22,17 @@ type toolCallPlan struct {
 	toolName string
 	args     map[string]any
 	// Snapshot the directory at the start of the batch.
-	workingDir string
+	workingDir    string
+	approvalScope string
+	projectEdit   projectEditor
+}
+
+type projectEditor interface {
+	IsProjectEdit(args map[string]any, workingDir string) bool
+}
+
+type userApprovalTool interface {
+	RequiresUserApproval(scope string) bool
 }
 
 func (s *Session) planToolCall(call api.ToolCall, workingDir string) toolCallPlan {
@@ -133,10 +144,11 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 	workingDir := s.currentWorkingDir()
 	plans := make([]toolCallPlan, 0, len(calls))
 	prompted := make([]bool, len(calls))
-	approvalReq := ApprovalRequest{RunID: runID, WorkingDir: workingDir, Task: latestUserMessageContent(opts.NewMessages)}
+	approvalReq := ApprovalRequest{RunID: runID, WorkingDir: workingDir, Task: taskContent(opts.NewMessages)}
 	if approvalReq.Task == "" {
 		approvalReq.Task = latestUserMessageContent(messages)
 	}
+	mode := sync.OnceValue(func() ApprovalMode { return s.effectiveApprovalMode(ctx) })
 	for i, call := range calls {
 		plan := s.planToolCall(call, workingDir)
 		plans = append(plans, plan)
@@ -144,10 +156,18 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 		if wasDenied || plan.tool == nil || !plan.tool.RequiresApproval(plan.args, workingDir) {
 			continue
 		}
+		if editor, ok := plan.tool.(projectEditor); ok && editor.IsProjectEdit(plan.args, workingDir) && mode() == ApprovalModeReview {
+			plans[i].projectEdit = editor
+			continue
+		}
 		scope := plan.tool.ApprovalScopeIn(plan.args, workingDir)
+		plans[i].approvalScope = scope
 		if !s.allows(scope) {
 			prompted[i] = true
-			approvalReq.AddToolCall(call.ID, plan.toolName, scope, plan.args)
+			pending := approvalReq.AddToolCall(call.ID, plan.toolName, scope, plan.args)
+			if tool, ok := plan.tool.(userApprovalTool); ok {
+				pending.RequireUser = tool.RequiresUserApproval(scope)
+			}
 		}
 	}
 
@@ -169,7 +189,13 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 				return toolBatchResult{}, err
 			}
 		}
-		if !approval.Allowed() {
+		if approval.Decision == DenyCalls {
+			for i, plan := range plans {
+				if prompted[i] {
+					denied[toolArgsKey(plan.toolName, plan.args)] = approval.Reason
+				}
+			}
+		} else if !approval.Allowed() {
 			return b.deny(ctx, plans, prompted, approval, denied)
 		}
 	}
@@ -224,6 +250,9 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 	if reason, ok := denied[key]; ok {
 		return b.settle(ctx, plan, toolDenied(reason))
 	}
+	if plan.projectEdit != nil && !plan.projectEdit.IsProjectEdit(plan.args, plan.workingDir) {
+		return b.settle(ctx, plan, toolSkipped("File path changed and now requires approval."))
+	}
 	if err := s.emit(b.meta.event(&ToolStarted{
 		ToolCallID: plan.call.ID,
 		ToolName:   plan.toolName,
@@ -236,6 +265,7 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 	b.result.executed++
 	result, err := s.Tools.Execute(ctx, ToolContext{
 		WorkingDir:     plan.workingDir,
+		ApprovedScope:  plan.approvalScope,
 		SupportsImages: s.SupportsImages,
 		ToolCallID:     plan.call.ID,
 		OutputLimit:    b.budget.previewLimit(plan.toolName, plan.call.ID, b.baseTokens),
