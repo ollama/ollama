@@ -7,7 +7,10 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/ollama/ollama/cmd/internal/fileutil"
+	"github.com/ollama/ollama/types/model"
 )
 
 func TestDroidIntegration(t *testing.T) {
@@ -477,6 +480,68 @@ const testDroidSettingsFixture = `{
   },
   "todoDisplayMode": "pinned"
 }`
+
+func TestDroidEdit_ImageSupport(t *testing.T) {
+	d := &Droid{}
+	tmpDir := t.TempDir()
+	setTestHome(t, tmpDir)
+
+	settingsPath := filepath.Join(tmpDir, ".factory", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settingsPath, []byte(testDroidSettingsFixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	readModels := func(t *testing.T) map[string]map[string]any {
+		t.Helper()
+		settings, err := fileutil.ReadJSON(settingsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		models := make(map[string]map[string]any)
+		for _, raw := range settings["customModels"].([]any) {
+			entry := raw.(map[string]any)
+			models[entry["model"].(string)] = entry
+		}
+		return models
+	}
+
+	userEntry := readModels(t)["gpt-4"]
+
+	tests := []struct {
+		name         string
+		capabilities []model.Capability
+		want         bool
+	}{
+		{"vision", []model.Capability{model.CapabilityCompletion, model.CapabilityVision}, false},
+		{"text only", []model.Capability{model.CapabilityCompletion, model.CapabilityTools}, true},
+		{"vision after text only", []model.Capability{model.CapabilityVision}, false},
+		{"unknown capabilities", nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := d.Edit([]LaunchModel{
+				{Name: "existing-ollama-model", Capabilities: tt.capabilities},
+				{Name: "always-text"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			models := readModels(t)
+			if got := models["existing-ollama-model"]["noImageSupport"]; got != tt.want {
+				t.Errorf("noImageSupport = %v, want %v", got, tt.want)
+			}
+			if got := models["always-text"]["noImageSupport"]; got != true {
+				t.Errorf("text-only model noImageSupport = %v, want true", got)
+			}
+			if diff := cmp.Diff(userEntry, models["gpt-4"]); diff != "" {
+				t.Errorf("user model changed (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
 
 func TestDroidEdit_RoundTrip(t *testing.T) {
 	d := &Droid{}

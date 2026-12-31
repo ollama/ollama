@@ -34,6 +34,7 @@ type modelEntry struct {
 	Provider        string `json:"provider"`
 	MaxOutputTokens int    `json:"maxOutputTokens"`
 	SupportsImages  bool   `json:"supportsImages"`
+	NoImageSupport  bool   `json:"noImageSupport"`
 	ID              string `json:"id"`
 	Index           int    `json:"index"`
 }
@@ -118,6 +119,7 @@ func updateDroidSettings(settingsMap map[string]any, settings droidSettings, mod
 	var newModels []any
 	var defaultModelID string
 	for i, model := range models {
+		vision := model.HasCapability("vision")
 		maxOutput := 64000
 		if model.MaxOutputTokens > 0 {
 			maxOutput = model.MaxOutputTokens
@@ -130,7 +132,8 @@ func updateDroidSettings(settingsMap map[string]any, settings droidSettings, mod
 			APIKey:          "ollama",
 			Provider:        "generic-chat-completion-api",
 			MaxOutputTokens: maxOutput,
-			SupportsImages:  model.HasCapability("vision"),
+			SupportsImages:  vision,
+			NoImageSupport:  !vision,
 			ID:              modelID,
 			Index:           i,
 		})
