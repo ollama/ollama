@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -810,6 +811,21 @@ func TestSchedExpireRunner(t *testing.T) {
 }
 
 // TODO - add one scenario that triggers the bogus finished event with positive ref count
+func TestSchedCanceledWhileQueued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &Server{sched: InitScheduler(t.Context())}
+		ctx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, _, err := s.scheduleRunnerForModel(ctx, &Model{ModelPath: "queued"}, nil, nil, nil, nil)
+			errCh <- err
+		}()
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-errCh, context.Canceled)
+	})
+}
+
 func TestSchedPrematureExpired(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 1000*time.Millisecond)
 	defer done()

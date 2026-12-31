@@ -2019,6 +2019,42 @@ func TestCreateNemotronHDefaultsRendererParser(t *testing.T) {
 	}
 }
 
+func TestCreateNemotronCascade3GGUF(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	var s Server
+
+	_, digest := createBinFile(t, gguftest.KV{
+		"general.architecture":    "nemotron_h_moe",
+		"tokenizer.chat_template": "{%- set render_tool_as_user = render_tool_as_user if render_tool_as_user is defined else False %}",
+	}, nil)
+
+	for _, tc := range []struct {
+		name, renderer, parser, wantRenderer, wantParser string
+	}{
+		{"auto", "", "", "nemotron-cascade-3", "nemotron-3-nano"},
+		{"override-renderer", "custom", "", "custom", "nemotron-3-nano"},
+		{"override-parser", "", "custom", "nemotron-cascade-3", "custom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := createRequest(t, s.CreateHandler, api.CreateRequest{
+				Name:     tc.name,
+				Files:    map[string]string{"model.gguf": digest},
+				Renderer: tc.renderer,
+				Parser:   tc.parser,
+				Stream:   &stream,
+			})
+			if w.Code != http.StatusOK {
+				t.Fatalf("create returned %d: %s", w.Code, w.Body)
+			}
+			cfg := readCreatedModelConfig(t, tc.name)
+			if cfg.Renderer != tc.wantRenderer || cfg.Parser != tc.wantParser {
+				t.Fatalf("renderer/parser = %q/%q, want %q/%q", cfg.Renderer, cfg.Parser, tc.wantRenderer, tc.wantParser)
+			}
+		})
+	}
+}
+
 func TestCreateNemotronHDefaultsKeepExplicitRendererParser(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

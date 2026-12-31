@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -16,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/cmd/tui"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/readline"
@@ -106,12 +106,18 @@ func resetThinkingForLoadedModel(opts *runOptions, caps []model.Capability) erro
 }
 
 func generateInteractive(cmd *cobra.Command, opts runOptions) error {
+	experimental := experimentalChat(cmd)
 	usage := func() {
 		fmt.Fprintln(os.Stderr, "Available Commands:")
 		fmt.Fprintln(os.Stderr, "  /set            Set session variables")
 		fmt.Fprintln(os.Stderr, "  /show           Show model information")
-		fmt.Fprintln(os.Stderr, "  /load <model>   Load a session or model")
-		fmt.Fprintln(os.Stderr, "  /save <model>   Save your current session")
+		if experimental {
+			fmt.Fprintln(os.Stderr, "  /load [name]    "+loadChatHelp)
+			fmt.Fprintln(os.Stderr, "  /save [name]    "+saveChatHelp)
+		} else {
+			fmt.Fprintln(os.Stderr, "  /load <model>   Load a session or model")
+			fmt.Fprintln(os.Stderr, "  /save <name>    Save as a model or export to <name>.json")
+		}
 		fmt.Fprintln(os.Stderr, "  /clear          Clear session context")
 		fmt.Fprintln(os.Stderr, "  /bye            Exit")
 		fmt.Fprintln(os.Stderr, "  /?, /help       Help for a command")
@@ -283,6 +289,25 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			}
 		case strings.HasPrefix(line, "/load"):
 			args := strings.Fields(line)
+			if experimental {
+				if len(args) > 2 || args[0] != "/load" {
+					fmt.Println("Usage:\n  /load [name]")
+					continue
+				}
+				messages, text, err := loadChatJSON(".", strings.TrimSpace(strings.TrimPrefix(line, "/load")))
+				if err != nil {
+					fmt.Printf("error: %v\n", err)
+					continue
+				}
+				decisionState = nil
+				opts.LoadedMessages = nil
+				opts.Messages = messages
+				if opts.System != "" {
+					opts.Messages = slices.Insert(opts.Messages, 0, api.Message{Role: "system", Content: opts.System})
+				}
+				fmt.Println(text)
+				continue
+			}
 			if len(args) != 2 {
 				fmt.Println("Usage:\n  /load <modelname>")
 				continue
@@ -339,8 +364,33 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			continue
 		case strings.HasPrefix(line, "/save"):
 			args := strings.Fields(line)
-			if len(args) != 2 {
-				fmt.Println("Usage:\n  /save <modelname>")
+			if args[0] != "/save" || len(args) > 2 || !experimental && len(args) == 1 {
+				if experimental {
+					fmt.Println("Usage:\n  /save [name]")
+				} else {
+					fmt.Println("Usage:\n  /save <modelname>\n  /save <file>.json")
+				}
+				continue
+			}
+			var name string
+			if len(args) == 2 {
+				name = args[1]
+			}
+			if experimental || isChatJSON(name) {
+				if experimental {
+					name, err = taskChatFilename(name)
+					if err != nil {
+						fmt.Printf("error: %v\n", err)
+						continue
+					}
+				}
+				req := opts.chatRequest()
+				req.Messages = slices.Concat(opts.LoadedMessages, opts.Messages)
+				if err := saveChatJSON(".", name, req, opts.HideThinking); err != nil {
+					fmt.Printf("error: %v\n", err)
+				} else {
+					fmt.Printf("Saved %s\n", name)
+				}
 				continue
 			}
 
@@ -350,20 +400,21 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				return err
 			}
 
-			req := NewCreateRequest(args[1], opts)
+			req := NewCreateRequest(name, opts)
 			fn := func(resp api.ProgressResponse) error { return nil }
 			err = client.Create(cmd.Context(), req, fn)
 			if err != nil {
 				if strings.Contains(err.Error(), errtypes.InvalidModelNameErrMsg) {
-					fmt.Printf("error: The model name '%s' is invalid\n", args[1])
+					fmt.Printf("error: The model name '%s' is invalid\n", name)
 					continue
 				}
 				return err
 			}
-			fmt.Printf("Created new model '%s'\n", args[1])
+			fmt.Printf("Created new model '%s'\n", name)
 			continue
 		case strings.HasPrefix(line, "/clear"):
 			decisionState = nil
+			opts.LoadedMessages = nil
 			opts.Messages = []api.Message{}
 			if opts.System != "" {
 				newMessage := api.Message{Role: "system", Content: opts.System}
@@ -746,26 +797,6 @@ func extractFileData(input string) (string, []api.ImageData, error) {
 }
 
 func editInExternalEditor(content string) (string, error) {
-	editor := envconfig.Editor()
-	if editor == "" {
-		editor = os.Getenv("VISUAL")
-	}
-	if editor == "" {
-		editor = os.Getenv("EDITOR")
-	}
-	if editor == "" {
-		editor = defaultEditor
-	}
-
-	// Check that the editor binary exists
-	args := strings.Fields(editor)
-	if len(args) == 0 {
-		return "", fmt.Errorf("no editor configured, set OLLAMA_EDITOR to the path of your preferred editor")
-	}
-	if _, err := exec.LookPath(args[0]); err != nil {
-		return "", fmt.Errorf("editor %q not found, set OLLAMA_EDITOR to the path of your preferred editor", args[0])
-	}
-
 	tmpFile, err := os.CreateTemp("", "ollama-prompt-*.txt")
 	if err != nil {
 		return "", fmt.Errorf("creating temp file: %w", err)
@@ -780,8 +811,10 @@ func editInExternalEditor(content string) (string, error) {
 	}
 	tmpFile.Close()
 
-	args = append(args, tmpFile.Name())
-	cmd := exec.Command(args[0], args[1:]...)
+	cmd, err := tui.EditorCommand(tmpFile.Name())
+	if err != nil {
+		return "", err
+	}
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

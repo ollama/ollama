@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -102,69 +103,47 @@ func terminated(pid int) (bool, error) {
 }
 
 func ollamaServeProcess(pid int) bool {
-	cmd := exec.Command("wmic", "process", "where", fmt.Sprintf("ProcessId=%d", pid), "get", "CommandLine", "/value")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	output, err := cmd.Output()
+	args, err := commandLine(uint32(pid))
 	if err != nil {
 		slog.Debug("failed to inspect ollama process", "pid", pid, "err", err)
 		return false
 	}
+	return ollamaServeArgs(args)
+}
 
-	for _, line := range strings.Split(string(output), "\n") {
-		line = strings.TrimSpace(line)
-		commandLine, ok := strings.CutPrefix(line, "CommandLine=")
-		if !ok {
-			continue
-		}
-
-		return ollamaServeArgs(strings.Fields(strings.ToLower(commandLine)))
+// commandLine is what a process was started with, in lower case.
+func commandLine(pid uint32) ([]string, error) {
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return nil, err
 	}
+	defer windows.CloseHandle(process)
 
-	return false
+	// A UNICODE_STRING, and then its text.
+	buf := make([]windows.NTUnicodeString, 4<<10)
+	if err := windows.NtQueryInformationProcess(process, windows.ProcessCommandLineInformation, unsafe.Pointer(&buf[0]), uint32(len(buf))*uint32(unsafe.Sizeof(buf[0])), nil); err != nil {
+		return nil, err
+	}
+	return windows.DecomposeCommandLine(strings.ToLower(buf[0].String()))
 }
 
 // reapServers kills external ollama serve processes except our own.
 func reapServers() error {
-	// Get current process ID to avoid killing ourselves
-	currentPID := os.Getpid()
-
-	// Use wmic to find ollama processes
-	cmd := exec.Command("wmic", "process", "where", "name='ollama.exe'", "get", "ProcessId")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	output, err := cmd.Output()
+	processes, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		// No ollama processes found
-		slog.Debug("no ollama processes found")
-		return nil //nolint:nilerr
+		return fmt.Errorf("failed to list processes: %w", err)
 	}
+	defer windows.CloseHandle(processes)
 
-	lines := strings.Split(string(output), "\n")
-	var pids []string
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || line == "ProcessId" {
+	p := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err := windows.Process32First(processes, &p); err == nil; err = windows.Process32Next(processes, &p) {
+		pid := int(p.ProcessID)
+		if !strings.EqualFold(windows.UTF16ToString(p.ExeFile[:]), "ollama.exe") || pid == os.Getpid() || !ollamaServeProcess(pid) {
 			continue
 		}
 
-		if _, err := strconv.Atoi(line); err == nil {
-			pids = append(pids, line)
-		}
-	}
-
-	for _, pidStr := range pids {
-		pid, err := strconv.Atoi(pidStr)
-		if err != nil {
-			continue
-		}
-
-		if pid == currentPID {
-			continue
-		}
-		if !ollamaServeProcess(pid) {
-			continue
-		}
-
-		cmd := exec.Command("taskkill", "/F", "/T", "/PID", pidStr)
+		cmd := exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		if err := cmd.Run(); err != nil {
 			slog.Warn("failed to kill ollama process", "pid", pid, "err", err)
 		}

@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <Security/Security.h>
+#import <ServiceManagement/ServiceManagement.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -7,60 +8,31 @@
 - (void)applicationDidFinishLaunching:(NSNotification *)aNotification;
 @end
 
-enum AppMove
-{
-    CannotMove,
-    UserDeclinedMove,
-    MoveCompleted,
-    AlreadyMoved,
-    LoginSession,
-    PermissionDenied,
-    MoveError,
-};
-
-void run(bool showOnboarding, bool startHidden);
+void run(bool startHidden);
 typedef struct {
     int pid;
     int64_t started_at;
 } AppProcessIdentity;
 bool otherOllamaProcesses(AppProcessIdentity **processes, size_t *count);
-enum AppMove askToMoveToApplications();
+bool askToMoveToApplications(void);
+char *stageAppForMove(void);
+bool moveToApplicationsWithAuthorization(const char *staged);
+bool launchInstalledApp(const char *source, int moveLock);
 int createSymlinkWithAuthorization();
 int installSymlink(const char *cliPath);
 extern void Restart();
 // extern void Quit();
 void StartUI(const char *path);
 void ShowUI();
-bool IsOnboardingActive(void);
 void StopUI();
+void CloseChats();
 void StartUpdate();
 void darwinStartHiddenTasks();
-void launchApp(const char *appPath);
+bool launchApp(const char *appPath);
 void updateAvailable();
+void requestUpdate();
 void quit();
-void uiRequest(char *path);
-void registerSelfAsLoginItem(bool firstTimeRun);
-void unregisterSelfFromLoginItem();
-void setWindowDelegate(void *window);
-void showWindow(uintptr_t wndPtr);
-void hideWindow(uintptr_t wndPtr);
-void styleWindow(uintptr_t wndPtr);
-void setWindowResizable(uintptr_t wndPtr, bool resizable);
-void drag(uintptr_t wndPtr);
-void doubleClick(uintptr_t wndPtr);
+SMAppServiceStatus loginItemStatus(void);
+char *setLoginItemEnabled(bool enabled);
+void removeLegacyLoginItems(void);
 void handleConnectURL();
-bool SetClaudeGatewayInstalled(bool installed, bool restartClaude);
-bool RestoreClaudeGatewayForShutdown(void);
-bool IsClaudeGatewayConfigured(void);
-bool IsClaudeDesktopRunning(void);
-enum ClaudeInstallResult
-{
-    ClaudeInstallCancelled,
-    ClaudeInstallerOpened,
-    ClaudeInstallFailed,
-};
-enum ClaudeInstallResult installClaudeDesktop(void);
-enum ClaudeInstallResult installCodexDesktop(void);
-char *ClaudeDesktopDownloadRequest(char **authorization);
-bool InstallClaudeDesktopArchive(const char *archivePath);
-bool InstallCodexDesktopDiskImage(const char *imagePath);

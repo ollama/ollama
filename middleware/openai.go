@@ -17,6 +17,8 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/orderedmap"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/openai"
 )
 
@@ -91,6 +93,78 @@ func (w *BaseWriter) writeMidStreamError(message string, dataLen int) (int, erro
 	return dataLen, nil
 }
 
+// The SDK decodes tool arguments into float64 values. When forwarding a
+// generated call, that can round IDs or reject a whole response for 1e400.
+// Keep each argument as JSON so nested values retain their order and numbers.
+type responseArguments struct{ api.ToolCallFunctionArguments }
+
+func (a *responseArguments) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(data, []byte("null")) {
+		return a.ToolCallFunctionArguments.UnmarshalJSON(data)
+	}
+	var fields orderedmap.Map[string, json.RawMessage]
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	a.ToolCallFunctionArguments = api.NewToolCallFunctionArguments()
+	for key, raw := range fields.All() {
+		// Server-side tools read string arguments such as web_search's query.
+		if len(raw) > 0 && raw[0] == '"' {
+			var s string
+			if err := json.Unmarshal(raw, &s); err != nil {
+				return err
+			}
+			a.Set(key, s)
+		} else {
+			a.Set(key, raw)
+		}
+	}
+	return nil
+}
+
+// Decode the native chat envelope, overriding only the tool argument decoder.
+func decodeChatResponse(data []byte) (api.ChatResponse, string, error) {
+	type message api.Message // bypass Message.UnmarshalJSON and its tool call decoder
+	type toolCall struct {
+		ID       string `json:"id"`
+		Function struct {
+			api.ToolCallFunction
+			Arguments responseArguments `json:"arguments"`
+		} `json:"function"`
+	}
+	var chunk struct {
+		api.ChatResponse
+		Error   string `json:"error"`
+		Message struct {
+			message
+			ToolCalls []toolCall `json:"tool_calls"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(data, &chunk); err != nil {
+		return api.ChatResponse{}, "", err
+	}
+
+	msg := api.Message(chunk.Message.message)
+	msg.Role = strings.ToLower(msg.Role)
+	for _, call := range chunk.Message.ToolCalls {
+		fn := call.Function.ToolCallFunction
+		fn.Arguments = call.Function.Arguments.ToolCallFunctionArguments
+		msg.ToolCalls = append(msg.ToolCalls, api.ToolCall{ID: call.ID, Function: fn})
+	}
+	chunk.ChatResponse.Message = msg
+	return chunk.ChatResponse, chunk.Error, nil
+}
+
+// KeepArgumentNumbers keeps the numbers in decoded tool calls as they were
+// written, since encoding the messages again would round them.
+func KeepArgumentNumbers(messages ...api.Message) {
+	for _, message := range messages {
+		for i := range message.ToolCalls {
+			toolargs.KeepNumbers(&message.ToolCalls[i].Function.Arguments)
+		}
+	}
+}
+
 func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 	if w.stream {
 		if message, ok := streamErrorMessage(data); ok {
@@ -98,8 +172,7 @@ func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 		}
 	}
 
-	var chatResponse api.ChatResponse
-	err := json.Unmarshal(data, &chatResponse)
+	chatResponse, _, err := decodeChatResponse(data)
 	if err != nil {
 		return 0, err
 	}
@@ -494,6 +567,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 			return
 		}
 
+		KeepArgumentNumbers(chatReq.Messages...)
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
 			return
@@ -553,8 +627,8 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 			return len(data), nil
 		}
 	}
-	var chatResponse api.ChatResponse
-	if err := json.Unmarshal(data, &chatResponse); err != nil {
+	chatResponse, _, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
 
@@ -573,8 +647,6 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 	// Non-streaming response
 	w.ResponseWriter.Header().Set("Content-Type", "application/json")
 	response := openai.ToResponse(w.model, w.responseID, w.itemID, chatResponse, w.request)
-	completedAt := time.Now().Unix()
-	response.CompletedAt = &completedAt
 	return len(data), json.NewEncoder(w.ResponseWriter).Encode(response)
 }
 
@@ -678,8 +750,8 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 		}
 	}
 
-	var response api.ChatResponse
-	if err := json.Unmarshal(data, &response); err != nil {
+	response, _, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
 	if w.inner.stream {
@@ -805,6 +877,7 @@ func (w *WebSearchResponsesWriter) finishStream() error {
 	initial.Message.Thinking = thinkingBuilder.String()
 	initial.Message.ToolCalls = toolCalls
 	initial.Metrics = observed
+	initial.DoneReason = w.buffered[len(w.buffered)-1].DoneReason
 	return w.runAndWrite(initial, call)
 }
 
@@ -819,6 +892,12 @@ func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call ap
 	if err != nil {
 		return w.writeWebSearchError(err, usage)
 	}
+	if final.DoneReason == "length" {
+		// A search requested on a length stop was never executed.
+		final.Message.ToolCalls = slices.DeleteFunc(slices.Clone(final.Message.ToolCalls), func(tc api.ToolCall) bool {
+			return tc.Function.Name == "web_search"
+		})
+	}
 	if w.inner.stream {
 		return w.writeWebSearchStream(final, usage)
 	}
@@ -826,6 +905,15 @@ func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call ap
 }
 
 func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.ChatResponse, call api.ToolCall) (api.ChatResponse, []openai.ResponsesWebSearchCall, api.Metrics, error) {
+	// A search needs another model call even if the tool request stopped normally.
+	limit := optionalIntValue(w.req.MaxOutputTokens)
+	if limit > 0 && initial.EvalCount >= limit {
+		initial.DoneReason = "length"
+	}
+	if initial.DoneReason == "length" {
+		w.finalOutputStreamed = w.streamedInitialOutput
+		return initial, nil, initial.Metrics, nil
+	}
 	messages := append([]api.Message(nil), w.chat.Messages...)
 	tools := append(api.Tools(nil), w.chat.Tools...)
 	usage := initial.Metrics
@@ -949,6 +1037,9 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			buildWebSearchAssistantMessage(current, currentCall),
 			api.Message{Role: "tool", ToolCallID: currentCall.ID, Content: resultContent},
 		)
+		if limit > 0 {
+			w.chat.Options["num_predict"] = limit - usage.EvalCount
+		}
 		var followUp api.ChatResponse
 		var followUpOutputStreamed bool
 		if w.inner.stream {
@@ -959,15 +1050,23 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		if err != nil {
 			return api.ChatResponse{}, calls, usage, err
 		}
-		usage.PromptEvalCount += followUp.Metrics.PromptEvalCount
-		usage.PromptEvalCachedCount = addOptionalInts(usage.PromptEvalCachedCount, followUp.Metrics.PromptEvalCachedCount)
+		// Each follow-up re-sends the whole conversation, so its prompt already
+		// contains every earlier prompt. Report the latest prompt rather than a
+		// sum so input_tokens reflects the context size, which clients use to
+		// decide when to compact. Each call generates new output tokens.
+		if followUp.Metrics.PromptEvalCount > 0 {
+			usage.PromptEvalCount = followUp.Metrics.PromptEvalCount
+		}
 		usage.EvalCount += followUp.Metrics.EvalCount
 
 		next, hasWebSearch, mixed := findWebSearchToolCall(followUp.Message.ToolCalls)
 		if mixed {
 			slog.Debug("preferring web_search tool call over client tool calls in mixed Responses followup")
 		}
-		if !hasWebSearch {
+		if hasWebSearch && limit > 0 && usage.EvalCount >= limit {
+			followUp.DoneReason = "length"
+		}
+		if !hasWebSearch || followUp.DoneReason == "length" {
 			w.preSearchThinking = preSearchThinking.String()
 			w.preSearchContent = preSearchContent.String()
 			w.otherToolCalls = otherToolCalls
@@ -1100,8 +1199,6 @@ func formatResponsesWebSearchResults(results []api.WebSearchResult) string {
 
 func (w *WebSearchResponsesWriter) writeWebSearchResponse(final api.ChatResponse, calls []openai.ResponsesWebSearchCall, usage api.Metrics) error {
 	response := openai.ToResponse(w.inner.model, w.inner.responseID, w.inner.itemID, final, w.req)
-	completedAt := time.Now().Unix()
-	response.CompletedAt = &completedAt
 	response.Output = buildResponsesWebSearchOutput(response.Output, w.preSearchThinking, w.preSearchContent, calls, w.otherToolCalls)
 	if response.Usage != nil {
 		response.Usage.InputTokens = usage.PromptEvalCount
@@ -1283,6 +1380,7 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		// Pass streaming preference to the underlying chat request
 		chatReq.Stream = &streamRequested
 
+		KeepArgumentNumbers(chatReq.Messages...)
 		var b bytes.Buffer
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))

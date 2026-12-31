@@ -168,7 +168,6 @@ func (l *loader) block(spec BlockSpec) *Block {
 	cfg := l.cfg
 	mixer := fmt.Sprintf("layers.%d", spec.MixerIdx)
 	blk := &Block{
-		Spec:      spec,
 		MixerNorm: l.rmsNorm(mixer + ".attention_norm.weight"),
 		MixerConn: l.connection(mixer + ".attention_connection"),
 	}
