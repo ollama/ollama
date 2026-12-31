@@ -163,6 +163,54 @@ func TestDownloadRetryAfter(t *testing.T) {
 	}
 }
 
+func TestRetryAfterCappedAndTrimmed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		for _, header := range []string{
+			" 999999999 ",
+			" " + start.Add(30*24*time.Hour).UTC().Format(http.TimeFormat) + " ",
+		} {
+			got := retryAfter(header)
+			if want := start.Add(maxRetryAfter); !got.Equal(want) {
+				t.Fatalf("retryAfter(%q) = %v, want %v", header, got, want)
+			}
+		}
+	})
+}
+
+type slowFinalRead struct {
+	data string
+	done bool
+}
+
+func (r *slowFinalRead) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	r.done = true
+	time.Sleep(downloadIdleTimeout + time.Second)
+	return copy(p, r.data), io.EOF
+}
+
+func TestCompletedTransferIgnoresLateIdleTimeout(t *testing.T) {
+	setupUpdateTest(t)
+	synctest.Test(t, func(t *testing.T) {
+		VerifyDownload = func() error { return nil }
+		u := &Updater{client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodHead {
+				return response(200, ""), nil
+			}
+			resp := response(200, "")
+			resp.ContentLength = 4
+			resp.Body = io.NopCloser(&slowFinalRead{data: "full"})
+			return resp, nil
+		})}}
+		if err := u.DownloadNewRelease(t.Context(), UpdateResponse{UpdateURL: "https://example.invalid/file"}); err != nil {
+			t.Fatalf("completed transfer failed after late idle timer: %v", err)
+		}
+	})
+}
+
 type stalledBody <-chan struct{}
 
 func (b stalledBody) Read([]byte) (int, error) {

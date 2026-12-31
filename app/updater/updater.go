@@ -221,11 +221,20 @@ func connectionError(err error) error {
 	return err
 }
 
+const maxRetryAfter = 24 * time.Hour
+
 func retryAfter(value string) time.Time {
+	value = strings.TrimSpace(value)
+	now := time.Now()
+	var when time.Time
 	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
-		return time.Now().Add(time.Duration(seconds) * time.Second)
+		when = now.Add(time.Duration(seconds) * time.Second)
+	} else {
+		when, _ = http.ParseTime(value)
 	}
-	when, _ := http.ParseTime(value)
+	if limit := now.Add(maxRetryAfter); when.After(limit) {
+		return limit
+	}
 	return when
 }
 
@@ -331,10 +340,10 @@ func (u *Updater) downloadAttempt(ctx context.Context, address string) error {
 	timer.Stop()
 	closeErr := fp.Close()
 	// Once bytes have arrived, leave a fresh download to the next check.
-	if cause := context.Cause(transferCtx); cause != nil {
-		copyErr = cause
-	}
 	if copyErr != nil {
+		if cause := context.Cause(transferCtx); cause != nil {
+			copyErr = cause
+		}
 		if n == 0 {
 			copyErr = connectionError(copyErr)
 		}
