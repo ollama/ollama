@@ -656,28 +656,29 @@ func cleanFilePath(path string) (string, error) {
 	return cleaned, nil
 }
 
+// FileTarget is a resolved file path verified against a tool's approval scope.
 // Files outside the working directory are rooted at their closest existing
-// parent. A write can create the missing directories after approval.
-type fileTarget struct {
+// parent so a write can create missing directories after approval.
+type FileTarget struct {
 	root, rel string
 	external  bool
 }
 
-func resolveToolPath(workingDir, path string) (fileTarget, error) {
+func resolveToolPath(workingDir, path string) (FileTarget, error) {
 	root, err := workingDirAbs(workingDir)
 	if err != nil {
-		return fileTarget{}, err
+		return FileTarget{}, err
 	}
 	cleaned, err := cleanFilePath(path)
 	if err != nil {
-		return fileTarget{}, err
+		return FileTarget{}, err
 	}
 	// Give parent-relative paths the same approval scope as their absolute form.
 	if strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		cleaned = filepath.Join(root, cleaned)
 	}
 	if !filepath.IsAbs(cleaned) {
-		return fileTarget{root: root, rel: cleaned}, nil
+		return FileTarget{root: root, rel: cleaned}, nil
 	}
 
 	// Leave the final component visible so regularRootFileInfo can reject symlinks.
@@ -688,29 +689,29 @@ func resolveToolPath(workingDir, path string) (fileTarget, error) {
 		canonicalParent, err = filepath.EvalSymlinks(parent)
 	}
 	if err != nil {
-		return fileTarget{}, err
+		return FileTarget{}, err
 	}
 	name, err := filepath.Rel(parent, cleaned)
 	if err != nil {
-		return fileTarget{}, err
+		return FileTarget{}, err
 	}
 	rel, err := filepath.Rel(root, filepath.Join(canonicalParent, name))
 	if err == nil && filepath.IsLocal(rel) {
-		return fileTarget{root: root, rel: rel}, nil
+		return FileTarget{root: root, rel: rel}, nil
 	}
 
 	// A symlink under the working directory cannot grant access elsewhere.
 	// Require the caller to name the file directly.
 	abs, err := filepath.Abs(workingDir)
 	if err != nil {
-		return fileTarget{}, err
+		return FileTarget{}, err
 	}
 	for _, dir := range []string{abs, root} {
 		if rel, err := filepath.Rel(dir, cleaned); err == nil && filepath.IsLocal(rel) {
-			return fileTarget{}, fmt.Errorf("path escapes working directory")
+			return FileTarget{}, errors.New("path escapes working directory")
 		}
 	}
-	return fileTarget{root: canonicalParent, rel: name, external: true}, nil
+	return FileTarget{root: canonicalParent, rel: name, external: true}, nil
 }
 
 func fileApprovalScope(toolName, workingDir, path string) string {
@@ -721,7 +722,7 @@ func fileApprovalScope(toolName, workingDir, path string) string {
 	return target.scope(toolName)
 }
 
-func (t fileTarget) scope(toolName string) string {
+func (t FileTarget) scope(toolName string) string {
 	scope := toolName + "\x00" + filepath.Join(t.root, t.rel)
 	if t.external {
 		return externalFilePrefix + scope
@@ -729,30 +730,56 @@ func (t fileTarget) scope(toolName string) string {
 	return scope
 }
 
-func approvedFileTarget(tc agent.ToolContext, toolName, path string) (fileTarget, error) {
+// ApprovedFileTarget resolves path against tc and verifies it matches the
+// approved scope for toolName.
+func ApprovedFileTarget(tc agent.ToolContext, toolName, path string) (FileTarget, error) {
 	target, err := resolveToolPath(tc.WorkingDir, path)
 	if err != nil {
-		return fileTarget{}, err
+		return FileTarget{}, err
 	}
 	if target.external && tc.ApprovedScope == "" {
-		return fileTarget{}, fmt.Errorf("path escapes working directory")
+		return FileTarget{}, errors.New("path escapes working directory")
 	}
 	if tc.ApprovedScope != "" && tc.ApprovedScope != target.scope(toolName) {
-		return fileTarget{}, fmt.Errorf("file target changed after approval")
+		return FileTarget{}, errors.New("file target changed after approval")
 	}
 	return target, nil
 }
 
-// Recheck the approved action and path at execution, then use the same
-// directory handle for the entire operation, including atomic replacements.
-// create allows write to add the directories that were missing from an
-// external target when it was approved.
-func openFileRoot(tc agent.ToolContext, toolName, path string, create bool) (*os.Root, string, error) {
-	target, err := approvedFileTarget(tc, toolName, path)
-	if err != nil {
-		return nil, "", err
+// Path returns the target path, relative to the working directory when inside
+// it or absolute when outside it.
+func (t FileTarget) Path() string {
+	if t.external {
+		return filepath.Join(t.root, t.rel)
 	}
-	root, rel, err := target.openRoot(create)
+	return t.rel
+}
+
+// ReadFile reopens the approved target without creating missing directories or
+// following a replacement symlink, and returns its contents up to limit bytes.
+func (t FileTarget) ReadFile(limit int) ([]byte, error) {
+	if t.root == "" || t.rel == "" || limit < 0 {
+		return nil, os.ErrInvalid
+	}
+	path := t.Path()
+	root, rel, err := t.open(path, false)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	file, info, err := openRegularFile(root, rel, path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	if info.Size() > int64(limit) {
+		return nil, fmt.Errorf("%s is too large to read (%d bytes)", path, info.Size())
+	}
+	return readAllWithinLimit(file, limit)
+}
+
+func (t FileTarget) open(path string, create bool) (*os.Root, string, error) {
+	root, rel, err := t.openRoot(create)
 	if errors.Is(err, errTargetChanged) {
 		return nil, "", fmt.Errorf("%s changed while opening", path)
 	}
@@ -762,36 +789,16 @@ func openFileRoot(tc agent.ToolContext, toolName, path string, create bool) (*os
 	return root, rel, nil
 }
 
-// FileForDiff returns the path of an edit or write, absolute only outside
-// the working directory. Each read reopens the same approved target without
-// creating missing directories or following a replacement symlink.
-func FileForDiff(tc agent.ToolContext, toolName, path string) (name string, read func(limit int) ([]byte, error), err error) {
-	target, err := approvedFileTarget(tc, toolName, path)
+// Recheck the approved action and path at execution, then use the same
+// directory handle for the entire operation, including atomic replacements.
+// create allows write to add the directories that were missing from an
+// external target when it was approved.
+func openFileRoot(tc agent.ToolContext, toolName, path string, create bool) (*os.Root, string, error) {
+	target, err := ApprovedFileTarget(tc, toolName, path)
 	if err != nil {
-		return "", nil, err
+		return nil, "", err
 	}
-	name = target.rel
-	if target.external {
-		name = filepath.Join(target.root, target.rel)
-	}
-	return name, target.read, nil
-}
-
-func (t fileTarget) read(limit int) ([]byte, error) {
-	root, rel, err := t.openRoot(false)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	file, info, err := openRegularFile(root, rel, t.rel)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	if info.Size() > int64(limit) {
-		return nil, fmt.Errorf("%s is too large to read (%d bytes)", t.rel, info.Size())
-	}
-	return readAllWithinLimit(file, limit)
+	return target.open(path, create)
 }
 
 var errTargetChanged = errors.New("target changed while opening")
@@ -803,7 +810,7 @@ var errTargetChanged = errors.New("target changed while opening")
 // path one component at a time through the parent's handle, confirming each
 // directory is the one just listed. A directory renamed after it was opened
 // keeps serving its files through the handle.
-func (t fileTarget) openRoot(create bool) (*os.Root, string, error) {
+func (t FileTarget) openRoot(create bool) (*os.Root, string, error) {
 	volume := filepath.VolumeName(t.root) + string(filepath.Separator)
 	root, err := os.OpenRoot(volume)
 	if err != nil {

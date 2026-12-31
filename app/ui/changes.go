@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,9 +28,8 @@ import (
 // file wasn't there.
 type change struct {
 	folder, path  string
+	target        tools.FileTarget
 	before, after []byte
-	// For absolute and ../ paths, readFile keeps the agent's resolved target.
-	readFile func(int) ([]byte, error)
 }
 
 // maxRead is the biggest file read to see how it changed, and maxDiff the biggest
@@ -164,27 +162,32 @@ func private(path string) bool {
 
 // keep runs a call that changes a file, and notes how it was before and after.
 func (k keeper) keep(ctx context.Context, tc agent.ToolContext, args map[string]any, tool agent.Tool) (agent.ToolResult, error) {
-	path, _ := args["path"].(string)
-	c := &change{folder: tc.WorkingDir, path: filepath.Clean(path)}
-	var err error
-	if !filepath.IsLocal(path) {
-		c.path, c.readFile, err = tools.FileForDiff(tc, tool.Name(), path)
-		if filepath.IsAbs(c.path) {
-			c.folder = ""
-		}
-	}
-	if err == nil {
-		err = c.read(&c.before)
-	}
 	tc = editContext(tc, tool.ApprovalScopeIn(args, tc.WorkingDir), args)
-	result, ran := tool.Execute(ctx, tc, args)
+	path, _ := args["path"].(string)
+	target, beforeErr := tools.ApprovedFileTarget(tc, tool.Name(), path)
+	var c *change
+	if beforeErr == nil {
+		folder, name := tc.WorkingDir, target.Path()
+		if filepath.IsAbs(name) {
+			folder = ""
+		}
+		c = &change{folder: folder, path: name, target: target}
+		c.before, beforeErr = c.read()
+	}
+	result, err := tool.Execute(ctx, tc, args)
 	if err != nil {
-		slog.Debug("couldn't read a file before a change", "path", path, "error", err)
-		return result, ran
+		return result, err
 	}
-	if ran != nil || c.read(&c.after) != nil {
-		return result, ran
+	if beforeErr != nil {
+		slog.Debug("couldn't read a file before a change", "path", path, "error", beforeErr)
+		return result, nil
 	}
+	after, err := c.read()
+	if err != nil {
+		slog.Debug("couldn't read a file after a change", "path", c.path, "error", err)
+		return result, nil
+	}
+	c.after = after
 	k.cs.mu.Lock()
 	defer k.cs.mu.Unlock()
 	if k.v.turn == k.t {
@@ -195,41 +198,16 @@ func (k keeper) keep(ctx context.Context, tc agent.ToolContext, args map[string]
 		}
 		k.cs.changed(k.v)
 	}
-	return result, ran
+	return result, nil
 }
 
-// read reads the change's file into data, or nil if there isn't one.
-func (c *change) read(data *[]byte) error {
-	if c.readFile != nil {
-		b, err := c.readFile(maxRead)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		*data = b
-		return nil
-	}
-	root, err := os.OpenRoot(c.folder)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	info, err := root.Stat(c.path)
+// read returns the change's file contents, or nil if the file isn't there.
+func (c *change) read() ([]byte, error) {
+	b, err := c.target.ReadFile(maxRead)
 	if errors.Is(err, fs.ErrNotExist) {
-		*data = nil
-		return nil
+		return nil, nil
 	}
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxRead {
-		return fmt.Errorf("%s is too big, or isn't a file", c.path)
-	}
-	b, err := root.ReadFile(c.path)
-	if err != nil {
-		return err
-	}
-	*data = append([]byte{}, b...)
-	return nil
+	return b, err
 }
 
 func same(a, b []byte) bool { return (a == nil) == (b == nil) && bytes.Equal(a, b) }
@@ -239,8 +217,10 @@ func same(a, b []byte) bool { return (a == nil) == (b == nil) && bytes.Equal(a, 
 func (v *view) settled() []Changed {
 	var files []Changed
 	for _, c := range v.changes {
-		if err := c.read(&c.after); err != nil {
+		if after, err := c.read(); err != nil {
 			slog.Debug("couldn't read a changed file", "path", c.path, "error", err)
+		} else {
+			c.after = after
 		}
 		if !same(c.before, c.after) {
 			files = append(files, c.shown())

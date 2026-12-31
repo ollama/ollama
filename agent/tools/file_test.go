@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1049,19 +1050,62 @@ func TestExternalFilesRequireApprovalForEachAction(t *testing.T) {
 	}
 }
 
-func TestFileForDiffRequiresApprovedActionAndPath(t *testing.T) {
+func TestApprovedFileTargetRequiresApprovedActionAndPath(t *testing.T) {
 	project, dir := t.TempDir(), t.TempDir()
-	path := filepath.Join(dir, "notes.md")
+	path := filepath.Join(dir, "notes", "todo.md")
+	write := &Write{}
+
 	tc := agent.ToolContext{WorkingDir: project}
-	if _, _, err := FileForDiff(tc, "write", path); err == nil {
-		t.Error("got a reader without approval")
+	if _, err := ApprovedFileTarget(tc, "write", path); err == nil {
+		t.Error("got a target without approval")
 	}
-	tc.ApprovedScope = (&Write{}).ApprovalScopeIn(map[string]any{"path": path}, project)
-	if _, _, err := FileForDiff(tc, "edit", path); err == nil {
-		t.Error("got an edit reader with a write approval")
+	tc.ApprovedScope = write.ApprovalScopeIn(map[string]any{"path": path}, project)
+	if _, err := ApprovedFileTarget(tc, "edit", path); err == nil {
+		t.Error("got an edit target with a write approval")
 	}
-	if _, _, err := FileForDiff(tc, "write", filepath.Join(dir, "other.md")); err == nil {
-		t.Error("got a reader for another file")
+	if _, err := ApprovedFileTarget(tc, "write", filepath.Join(dir, "other.md")); err == nil {
+		t.Error("got a target for another file")
+	}
+
+	target, err := ApprovedFileTarget(tc, "write", path)
+	if err != nil {
+		t.Fatalf("approved write target failed: %v", err)
+	}
+	wantDir, err := canonicalPath(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPath := filepath.Join(wantDir, "notes", "todo.md")
+	if target.Path() != wantPath {
+		t.Errorf("target.Path() = %q, want %q", target.Path(), wantPath)
+	}
+	if _, err := target.ReadFile(1024); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing file ReadFile err = %v, want ErrNotExist", err)
+	}
+
+	if _, err := write.Execute(t.Context(), tc, map[string]any{"path": path, "content": "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := target.ReadFile(1024)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("ReadFile = (%q, %v), want (%q, nil)", got, err, "hello")
+	}
+	if _, err := target.ReadFile(3); err == nil {
+		t.Error("ReadFile succeeded over byte limit")
+	}
+
+	localRel, err := ApprovedFileTarget(agent.ToolContext{WorkingDir: project}, "write", filepath.Join("sub", "note.md"))
+	if err != nil || localRel.Path() != filepath.Join("sub", "note.md") {
+		t.Errorf("local relative target = (%q, err=%v)", localRel.Path(), err)
+	}
+	localAbs, err := ApprovedFileTarget(agent.ToolContext{WorkingDir: project}, "write", filepath.Join(project, "sub", "note.md"))
+	if err != nil || localAbs.Path() != filepath.Join("sub", "note.md") {
+		t.Errorf("local absolute target = (%q, err=%v)", localAbs.Path(), err)
+	}
+
+	var zero FileTarget
+	if _, err := zero.ReadFile(1024); !errors.Is(err, os.ErrInvalid) {
+		t.Errorf("zero FileTarget.ReadFile err = %v, want ErrInvalid", err)
 	}
 }
 

@@ -243,6 +243,12 @@ func TestApprovedEdits(t *testing.T) {
 		if got := content(t, filepath.Join(home, "a.txt")); got != "two" {
 			t.Fatalf("a.txt = %q, want %q", got, "two")
 		}
+		end := snap.Blocks[len(snap.Blocks)-1]
+		if diff := cmp.Diff([]Changed{{
+			Folder: home, Path: "a.txt", Added: 1, Removed: 1, Patch: "@@ -1 +1 @@\n-one\n+two\n",
+		}}, end.Changes); diff != "" {
+			t.Errorf("remembered edit changes (-want +got):\n%s", diff)
+		}
 
 		// Protected files do not inherit the chat-wide edit grant and still run once approved.
 		handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "write AGENTS.md hi"})
@@ -300,6 +306,62 @@ func TestExternalChangeAtReplyEnd(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("deleted before reply end", func(t *testing.T) {
+		project, dir := t.TempDir(), t.TempDir()
+		path := filepath.Join(dir, "todo.md")
+		put(t, path, "before")
+		v := &view{conversation: conversation{turn: &turn{}}}
+		w := &writeTool{keeper: keeper{newChats(&Events{}, nil, nil, nil), v, v.turn}}
+		args := map[string]any{"path": path, "content": "written"}
+		tc := agent.ToolContext{WorkingDir: project, ApprovedScope: w.ApprovalScopeIn(args, project)}
+		if _, err := w.Execute(t.Context(), tc, args); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		want := []Changed{{
+			Path:    filepath.ToSlash(leadsTo(path)),
+			Removed: 1,
+			State:   "deleted",
+			Patch:   "@@ -1 +0,0 @@\n-before\n",
+		}}
+		if diff := cmp.Diff(want, v.settled()); diff != "" {
+			t.Errorf("settled changes (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("local absolute and relative paths deduplicate", func(t *testing.T) {
+		project := t.TempDir()
+		path := filepath.Join(project, "a.txt")
+		v := &view{conversation: conversation{turn: &turn{}}}
+		k := keeper{newChats(&Events{}, nil, nil, nil), v, v.turn}
+		w, e := &writeTool{keeper: k}, &editTool{keeper: k}
+
+		writeArgs := map[string]any{"path": path, "content": "one"}
+		tc := agent.ToolContext{WorkingDir: project, ApprovedScope: w.ApprovalScopeIn(writeArgs, project)}
+		if _, err := w.Execute(t.Context(), tc, writeArgs); err != nil {
+			t.Fatal(err)
+		}
+		editArgs := map[string]any{
+			"path":  "a.txt",
+			"edits": []any{map[string]any{"old_text": "one", "new_text": "two"}},
+		}
+		if _, err := e.Execute(t.Context(), agent.ToolContext{WorkingDir: project}, editArgs); err != nil {
+			t.Fatal(err)
+		}
+		want := []Changed{{
+			Folder: project,
+			Path:   "a.txt",
+			Added:  1,
+			State:  "new",
+			Patch:  "@@ -0,0 +1 @@\n+two\n",
+		}}
+		if diff := cmp.Diff(want, v.settled()); diff != "" {
+			t.Errorf("settled changes (-want +got):\n%s", diff)
+		}
+	})
 }
 
 // TestChanges checks a reply says which files it changed and how, that the chat
