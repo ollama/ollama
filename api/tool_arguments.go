@@ -14,15 +14,16 @@ import (
 // moves it within an array. The live map holds all values and mutations.
 type argumentOrder map[reflect.Value][]string
 
-func (t *ToolCallFunctionArguments) recordOrder(data []byte) error {
-	if bytes.Count(data, []byte{'{'}) < 2 {
-		return nil
-	}
-	order := make(argumentOrder)
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	if err := order.record(dec, t.om); err != nil {
-		return err
+func (t *ToolCallFunctionArguments) decodeFields(fields *orderedmap.Map[string, json.RawMessage]) error {
+	var order argumentOrder
+	for key, field := range fields.All() {
+		dec := json.NewDecoder(bytes.NewReader(field))
+		dec.UseNumber()
+		value, err := decodeArgumentValue(dec, &order)
+		if err != nil {
+			return err
+		}
+		t.om.Set(key, value)
 	}
 	if len(order) > 0 {
 		t.order = &order
@@ -30,54 +31,57 @@ func (t *ToolCallFunctionArguments) recordOrder(data []byte) error {
 	return nil
 }
 
-// Record only object keys. The argument decoder owns the values.
-func (o argumentOrder) record(dec *json.Decoder, live any) error {
+// Decode values with json.Number while recording nested object key order.
+func decodeArgumentValue(dec *json.Decoder, order *argumentOrder) (any, error) {
 	token, err := dec.Token()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	switch token {
 	case json.Delim('{'):
-		fields, _ := live.(map[string]any)
-		outer, _ := live.(*orderedmap.Map[string, any])
+		fields := make(map[string]any)
 		var keys []string
-		seen := make(map[string]bool, len(fields))
 		for dec.More() {
 			key, err := dec.Token()
 			if err != nil {
-				return err
+				return nil, err
 			}
 			name := key.(string)
-			child := fields[name]
-			if outer != nil {
-				child, _ = outer.Get(name)
-			} else if fields != nil && !seen[name] {
+			if _, exists := fields[name]; !exists {
 				keys = append(keys, name)
-				seen[name] = true
 			}
-			if err := o.record(dec, child); err != nil {
-				return err
+			value, err := decodeArgumentValue(dec, order)
+			if err != nil {
+				return nil, err
 			}
+			fields[name] = value
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
 		}
 		if len(fields) > 0 {
-			o[reflect.ValueOf(fields)] = keys
+			if *order == nil {
+				*order = make(argumentOrder)
+			}
+			(*order)[reflect.ValueOf(fields)] = keys
 		}
+		return fields, nil
 	case json.Delim('['):
-		items, _ := live.([]any)
-		for i := 0; dec.More(); i++ {
-			var child any
-			if i < len(items) {
-				child = items[i]
+		items := make([]any, 0)
+		for dec.More() {
+			item, err := decodeArgumentValue(dec, order)
+			if err != nil {
+				return nil, err
 			}
-			if err := o.record(dec, child); err != nil {
-				return err
-			}
+			items = append(items, item)
 		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
+		}
+		return items, nil
 	default:
-		return nil
+		return token, nil
 	}
-	_, err = dec.Token()
-	return err
 }
 
 // The length distinguishes two views starting at the same slice element.

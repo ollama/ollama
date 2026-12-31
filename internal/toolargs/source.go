@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 )
 
 // Unmarshal decodes exactly one JSON value without converting numbers to float64.
@@ -14,7 +15,10 @@ func Unmarshal(data []byte, dst any) error {
 	if err := dec.Decode(dst); err != nil {
 		return err
 	}
-	if len(bytes.Trim(data[dec.InputOffset():], " \t\r\n")) != 0 {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
 		return errors.New("unexpected data after JSON value")
 	}
 	return nil

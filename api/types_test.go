@@ -1104,10 +1104,12 @@ func TestToolSchemaKeepsUnmodeledKeywords(t *testing.T) {
 			"parameters": {
 				"type": "object",
 				"description": "Search filters.",
+				"$defs": {"id": {"type": "integer", "const": 9007199254740993}},
 				"properties": {
 					"artist": {"type": "string", "description": "Name of the artist performing."},
 					"year": {"type": "integer", "description": "Year of the concert.", "default": 2022, "minimum": 1900},
 					"id": {"type": "integer", "enum": [9007199254740993], "default": 9007199254740993},
+					"ids": {"type": "array", "items": {"type": "integer", "default": 9007199254740993}},
 					"venue": {
 						"type": "object",
 						"properties": {"city": {"type": "string", "default": "Toronto"}},
@@ -1149,6 +1151,11 @@ func TestToolSchemaKeepsUnmodeledKeywords(t *testing.T) {
 	assert.JSONEq(t, input, string(out))
 	assert.Contains(t, string(out), `"default":9007199254740993`)
 	assert.Contains(t, string(out), `"enum":[9007199254740993]`)
+	assert.Contains(t, string(out), `"const":9007199254740993`)
+	ids, ok := params.Properties.Get("ids")
+	require.True(t, ok)
+	assert.Equal(t, json.Number("9007199254740993"), ids.Items.(map[string]any)["default"])
+	assert.Equal(t, json.Number("9007199254740993"), params.Defs.(map[string]any)["id"].(map[string]any)["const"])
 }
 
 func TestToolPropertyExtraMarshalling(t *testing.T) {

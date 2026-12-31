@@ -311,14 +311,7 @@ func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 	if fields.Len() == 0 {
 		return json.Unmarshal(data, t.om) // preserve null versus {}
 	}
-	for key, field := range fields.All() {
-		var value any
-		if err := toolargs.Unmarshal(field, &value); err != nil {
-			return err
-		}
-		t.om.Set(key, value)
-	}
-	return t.recordOrder(data)
+	return t.decodeFields(&fields)
 }
 
 func (t ToolCallFunctionArguments) MarshalJSON() ([]byte, error) {
