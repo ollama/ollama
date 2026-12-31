@@ -45,6 +45,27 @@ func TestDiscoverAndLoadSkills(t *testing.T) {
 	}
 }
 
+func TestDiscoverSkillsIgnoresHiddenDirectories(t *testing.T) {
+	dir := t.TempDir()
+	writeCatalogSkill(t, dir, "release-notes", "do the useful thing")
+	writeCatalogSkill(t, filepath.Join(dir, ".system"), "skill-creator", "bundled with another tool")
+	writeCatalogSkill(t, dir, ".hidden", "---\nname: hidden\ndescription: Not a skill.\n---\nbody")
+	if err := os.MkdirAll(filepath.Join(dir, ".git", "refs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	catalog, err := DiscoverSkills(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list := catalog.List(); len(list) != 1 || list[0].Name != "release-notes" {
+		t.Errorf("skills = %#v, want only release-notes", list)
+	}
+	if diagnostics := catalog.Diagnostics(); len(diagnostics) != 0 {
+		t.Errorf("diagnostics = %v, want none", diagnostics)
+	}
+}
+
 func TestDiscoverSkillsSkipsMalformedEntries(t *testing.T) {
 	dir := t.TempDir()
 	writeCatalogSkill(t, dir, "valid", "do the useful thing")

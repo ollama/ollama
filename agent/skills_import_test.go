@@ -79,6 +79,45 @@ func TestImportSkillsCopiesFixtureAndIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestImportSkillsIgnoresHiddenEntries(t *testing.T) {
+	source := t.TempDir()
+	destination := t.TempDir()
+	writeImportFixtureSkill(t, source)
+	writeCatalogSkill(t, filepath.Join(source, ".system"), "skill-creator", "bundled with Codex")
+	writeCatalogSkill(t, source, ".hidden", "---\nname: hidden\ndescription: Not a skill.\n---\nbody")
+	writeCatalogSkill(t, source, "Bad_Name", "---\nname: bad-name\ndescription: Invalid directory.\n---\nbody")
+	if err := os.Symlink(filepath.Join(source, ".system"), filepath.Join(source, ".linked")); err != nil {
+		t.Logf("symlink not supported: %v", err)
+	}
+
+	for _, want := range []struct{ imported, existing string }{
+		{imported: "release-notes"},
+		{existing: "release-notes"},
+	} {
+		result, err := importSkillsFromDir("codex", source, destination)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(result.Imported, ","); got != want.imported {
+			t.Errorf("imported = %q, want %q", got, want.imported)
+		}
+		if got := strings.Join(result.Existing, ","); got != want.existing {
+			t.Errorf("existing = %q, want %q", got, want.existing)
+		}
+		if len(result.Failures) != 1 || result.Failures[0].Name != "Bad_Name" {
+			t.Errorf("failures = %v, want only Bad_Name", result.Failures)
+		}
+	}
+
+	entries, err := os.ReadDir(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "release-notes" {
+		t.Errorf("destination = %v, want only release-notes", entries)
+	}
+}
+
 func TestImportSkillsLeavesConflictsAndUnsafeSourcesUntouched(t *testing.T) {
 	source := t.TempDir()
 	destination := t.TempDir()
