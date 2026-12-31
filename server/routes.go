@@ -833,6 +833,12 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 				res.DoneReason = cr.DoneReason.String()
 				res.TotalDuration = time.Since(checkpointStart)
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
+				if res.EvalCount > 0 && res.EvalDuration == 0 {
+					res.EvalDuration = time.Nanosecond
+				}
+				if res.PromptEvalCount > 0 && res.PromptEvalDuration == 0 {
+					res.PromptEvalDuration = time.Nanosecond
+				}
 
 				if !req.Raw {
 					var tokens []int
@@ -3526,6 +3532,12 @@ func (s *Server) ChatHandler(c *gin.Context) {
 				res.DoneReason = r.DoneReason.String()
 				res.TotalDuration = time.Since(checkpointStart)
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
+				if res.EvalCount > 0 && res.EvalDuration == 0 {
+					res.EvalDuration = time.Nanosecond
+				}
+				if res.PromptEvalCount > 0 && res.PromptEvalDuration == 0 {
+					res.PromptEvalDuration = time.Nanosecond
+				}
 			}
 
 			if builtinParser != nil {
@@ -3692,6 +3704,12 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 				res.DoneReason = r.DoneReason.String()
 				res.TotalDuration = time.Since(checkpointStart)
 				res.LoadDuration = checkpointLoaded.Sub(checkpointStart)
+				if res.EvalCount > 0 && res.EvalDuration == 0 {
+					res.EvalDuration = time.Nanosecond
+				}
+				if res.PromptEvalCount > 0 && res.PromptEvalDuration == 0 {
+					res.PromptEvalDuration = time.Nanosecond
+				}
 			}
 
 			ch <- res
