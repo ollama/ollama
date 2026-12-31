@@ -221,12 +221,12 @@ func ExtractAndVerify(ctx context.Context, bundle, dir string, verify func(strin
 }
 
 type ctxReader struct {
-	ctx context.Context
-	r   io.Reader
+	check func() error
+	r     io.Reader
 }
 
 func (r ctxReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
+	if err := r.check(); err != nil {
 		return 0, err
 	}
 	return r.r.Read(p)
@@ -341,7 +341,7 @@ func extractBundleFile(ctx context.Context, root *os.Root, f *zip.File, name str
 		return fmt.Errorf("failed to open output file %s: %w", name, err)
 	}
 
-	if _, err := io.Copy(destFile, ctxReader{ctx, src}); err != nil {
+	if _, err := io.Copy(destFile, ctxReader{check: ctx.Err, r: src}); err != nil {
 		destFile.Close()
 		return fmt.Errorf("failed to extract file %s: %w", name, err)
 	}

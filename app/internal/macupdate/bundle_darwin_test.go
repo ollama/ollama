@@ -1,10 +1,12 @@
 package macupdate
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -128,5 +130,23 @@ func TestRejectAdHocSignature(t *testing.T) {
 	}
 	if err := Verify(app); err == nil {
 		t.Fatal("accepted a valid ad hoc signature with Ollama's identifier")
+	}
+}
+
+func TestCancelBetweenBundleReads(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	src := strings.NewReader("ab")
+	r := ctxReader{check: ctx.Err, r: src}
+	var buf [1]byte
+	if n, err := r.Read(buf[:]); n != 1 || err != nil {
+		t.Fatalf("first read = %d, %v", n, err)
+	}
+	cancel()
+	if n, err := r.Read(buf[:]); n != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("read after cancel = %d, %v", n, err)
+	}
+	if src.Len() != 1 {
+		t.Fatal("read past cancellation")
 	}
 }
