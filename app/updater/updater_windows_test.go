@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -345,6 +346,54 @@ func TestRestartedAppReportsFailure(t *testing.T) {
 				t.Fatal("failure outlived the launch that reports it")
 			}
 		})
+	}
+}
+
+func TestRestartFocus(t *testing.T) {
+	helper := windows.GetCurrentProcessId()
+	const state = `{"Page":"chat/second"}`
+	for _, tt := range []struct {
+		name       string
+		reopen     string
+		progress   bool
+		foreground uint32
+		want       bool
+	}{
+		{"active dialog", state, true, helper, true},
+		{"switched away", state, true, helper + 1, false},
+		{"no foreground", state, true, 0, false},
+		{"tray only", "", true, helper, false},
+		{"no dialog", state, false, helper, false},
+		{"login", "", false, helper, false},
+	} {
+		req := installRequest{reopen: tt.reopen, showingProgress: tt.progress}
+		if got := req.shouldPassFocus(tt.foreground); got != tt.want {
+			t.Errorf("%s: pass focus = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestRestartCommand(t *testing.T) {
+	const app = `D:\Custom Folder\ollama app.exe`
+	const state = `{"Page":"chat/second"}`
+	t.Setenv(RestartWindowEnv, state)
+	if TakeRestartWindow() != state || TakeRestartWindow() != "" {
+		t.Fatal("restart state must only survive one handoff")
+	}
+	for _, reopen := range []string{"", state} {
+		cmd := restartCommand(app, reopen, relaunchEnv(true, nil))
+		if cmd.Path != app || cmd.Dir != filepath.Dir(app) || !slices.Contains(cmd.Args, "--fast-startup") {
+			t.Fatalf("wrong restart command: %v", cmd.Args)
+		}
+		if slices.Contains(cmd.Args, "hidden") != (reopen == "") {
+			t.Fatalf("wrong visibility for %q: %v", reopen, cmd.Args)
+		}
+		if !slices.Contains(cmd.Environ(), updateRelaunchEnv+"=1") {
+			t.Fatal("relaunch command must bypass the in-progress install mutex")
+		}
+		if slices.Contains(cmd.Environ(), RestartWindowEnv+"="+state) != (reopen != "") || strings.Contains(cmd.String(), "chat/") {
+			t.Fatal("restart state should only be in the foreground child's environment")
+		}
 	}
 }
 

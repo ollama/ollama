@@ -158,6 +158,7 @@ static UNUserNotificationCenter *noticeCenter(void) {
 @property(retain) NSURL *dev;
 @property(assign) BOOL loaded;
 @property(assign) BOOL wantsShow;
+@property(copy) NSString *reopen;
 @property(assign) BOOL full;
 // replies holds each message's reply handler until Go answers it.
 @property(retain) NSMutableDictionary<NSNumber *, id> *replies;
@@ -182,6 +183,22 @@ static NSColor *pageColor(void) {
 // pageWindow is made on the main thread the first time the window opens,
 // and kept for the app's life.
 static PageWindow *pageWindow;
+
+char *foregroundPage(void) {
+    __block char *result = NULL;
+    void (^read)(void) = ^{
+        NSWindow *window = pageWindow.window;
+        if (NSApp.active && window.keyWindow && window.visible && !window.miniaturized) {
+            result = strdup((pageWindow.reopen ?: @"new").UTF8String);
+        }
+    };
+    if ([NSThread isMainThread]) {
+        read();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), read);
+    }
+    return result;
+}
 
 // pageAppearance is the window's, light or dark, if it isn't the Mac's own. The
 // page takes its colors from the window.
@@ -434,6 +451,9 @@ static void tick(NSInteger tag, id on) {
     // The page says what it shows, so the menus can tick it.
     if ([op isEqualToString:@"window.view"]) {
         NSDictionary *args = [body[@"args"] isKindOfClass:[NSDictionary class]] ? body[@"args"] : nil;
+        if ([args[@"reopen"] isKindOfClass:[NSString class]]) {
+            self.reopen = args[@"reopen"];
+        }
         tick(ShowThinkingMenuTag, args[@"thinking"]);
         tick(DeveloperModeMenuTag, args[@"developer"]);
         replyHandler(nil, nil);

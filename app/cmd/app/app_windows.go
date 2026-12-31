@@ -119,12 +119,12 @@ func (app *appCallbacks) EndSession() {
 	closeChats()
 }
 
-func (app *appCallbacks) DoUpdate() {
-	_ = desktopUpdate.start()
+func (app *appCallbacks) DoUpdate(reopen string) {
+	_ = desktopUpdate.start(reopen)
 }
 
 // The helper has verified Setup and is waiting for this process to exit.
-func restartAfterUpdate() error {
+func restartAfterUpdate(_ string) error {
 	app.Quit()
 	return nil
 }

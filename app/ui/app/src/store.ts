@@ -397,6 +397,20 @@ export function toast(
 
 // Actions.
 
+// The window can ask to reopen this page after an update. An unsaved chat
+// goes away with the process, and an incognito chat leaves no ID behind.
+export function restartPage({ page, open }: State): Page {
+  if (page !== "chat") return page;
+  const chat = open?.chat;
+  return chat && !chat.incognito && !chat.empty ? `chat/${chat.id}` : "new";
+}
+
+export function initialPage(page: AppState["page"], chats: Summary[]): Page {
+  if (page.startsWith("chat/") && !chats.some((c) => c.id === page.slice(5)))
+    return "new";
+  return page || "new";
+}
+
 export async function boot() {
   try {
     const [app, chats] = await Promise.all([
@@ -407,7 +421,7 @@ export async function boot() {
     set({ app, chats });
     // The first time, every chat there is has been seen.
     if (seenBefore === null) see(chats);
-    show(app.page || "new");
+    show(initialPage(app.page, chats));
     prefetch();
     call("window.view", { thinking: state.thinking }).catch(() => {});
   } catch (err) {

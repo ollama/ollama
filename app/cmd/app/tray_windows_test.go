@@ -21,7 +21,7 @@ type fakeApp struct {
 func (a *fakeApp) UIRun(path string)          { a.paths = append(a.paths, path) }
 func (a *fakeApp) Quit()                      {}
 func (a *fakeApp) EndSession()                { a.endSessions++ }
-func (a *fakeApp) DoUpdate()                  { a.updates++ }
+func (a *fakeApp) DoUpdate(string)            { a.updates++ }
 func (a *fakeApp) HandleURLScheme(url string) { a.urls = append(a.urls, url) }
 
 func TestEndSession(t *testing.T) {

@@ -27,6 +27,7 @@ var (
 	procDestroyWindow                = user32.NewProc("DestroyWindow")
 	procDispatchMessageW             = user32.NewProc("DispatchMessageW")
 	procFindWindowW                  = user32.NewProc("FindWindowW")
+	procGetClassNameW                = user32.NewProc("GetClassNameW")
 	procGetClientRect                = user32.NewProc("GetClientRect")
 	procGetDpiForWindow              = user32.NewProc("GetDpiForWindow")
 	procGetForegroundWindow          = user32.NewProc("GetForegroundWindow")
@@ -34,6 +35,7 @@ var (
 	procGetMonitorInfoW              = user32.NewProc("GetMonitorInfoW")
 	procGetSystemMetrics             = user32.NewProc("GetSystemMetrics")
 	procGetSystemMetricsForDpi       = user32.NewProc("GetSystemMetricsForDpi")
+	procGetWindowPlacement           = user32.NewProc("GetWindowPlacement")
 	procIsIconic                     = user32.NewProc("IsIconic")
 	procIsZoomed                     = user32.NewProc("IsZoomed")
 	procKillTimer                    = user32.NewProc("KillTimer")
@@ -45,6 +47,7 @@ var (
 	procRegisterWindowMessageW       = user32.NewProc("RegisterWindowMessageW")
 	procSendMessageW                 = user32.NewProc("SendMessageW")
 	procSetForegroundWindow          = user32.NewProc("SetForegroundWindow")
+	procSetWindowPlacement           = user32.NewProc("SetWindowPlacement")
 	procSetMenuDefaultItem           = user32.NewProc("SetMenuDefaultItem")
 	procSetThreadDpiAwarenessContext = user32.NewProc("SetThreadDpiAwarenessContext")
 	procSetTimer                     = user32.NewProc("SetTimer")
@@ -208,6 +211,13 @@ type monitorInfo struct {
 	monitor windows.Rect
 	work    windows.Rect
 	flags   uint32
+}
+
+// WINDOWPLACEMENT uses workspace coordinates, including on secondary monitors.
+type windowPlacement struct {
+	length, flags, show uint32
+	minPos, maxPos      point
+	normal              windows.Rect
 }
 
 // notifyIconData is NOTIFYICONDATAW.

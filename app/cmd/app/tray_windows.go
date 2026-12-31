@@ -66,7 +66,7 @@ type trayApp interface {
 	// EndSession saves pending chats before Windows can end the process.
 	EndSession()
 	// DoUpdate restarts the app to install the update.
-	DoUpdate()
+	DoUpdate(reopen string)
 	// HandleURLScheme opens an ollama:// URL another instance was given.
 	HandleURLScheme(url string)
 }
@@ -205,7 +205,7 @@ func (t *trayIcon) wndProc(hwnd windows.HWND, message uint32, wparam, lparam uin
 			if t.clicked != nil {
 				t.clicked()
 			} else if t.updateState() == ui.UpdateReady {
-				t.app.DoUpdate()
+				t.app.DoUpdate(windowForUpdate())
 			}
 		}
 		return 0
@@ -510,6 +510,8 @@ func (t *trayIcon) showMenu(x, y int32) {
 	if r, _, _ := procGetSystemMetrics.Call(smMenuDropAlignment); r != 0 {
 		flags |= tpmRightAlign
 	}
+	// Remember which window was in front before the menu takes focus.
+	reopen := windowForUpdate()
 	// The menu closes when the person clicks elsewhere only if its window
 	// is in front, and wmNull lets a second right-click open it again.
 	procSetForegroundWindow.Call(uintptr(t.hwnd))
@@ -522,7 +524,7 @@ func (t *trayIcon) showMenu(x, y int32) {
 	case settingsID:
 		t.app.UIRun("/settings")
 	case updateID:
-		t.app.DoUpdate()
+		t.app.DoUpdate(reopen)
 	case logsID:
 		showLogs()
 	case quitID:

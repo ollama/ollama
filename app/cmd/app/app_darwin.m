@@ -715,7 +715,7 @@ bool launchInstalledApp(const char *source, int moveLock) {
 
     if (flock(moveLock, LOCK_UN) != 0) {
         appLogInfo([NSString stringWithFormat:@"unable to release app move lock: %s", strerror(errno)]);
-    } else if (launchApp(SystemWidePath.UTF8String) > 0) {
+    } else if (launchApp(SystemWidePath.UTF8String, NULL, NULL) > 0) {
         return true;
     }
     if (trashed && ![files moveItemAtURL:trashed toURL:original error:&error]) {
@@ -724,7 +724,9 @@ bool launchInstalledApp(const char *source, int moveLock) {
     return false;
 }
 
-pid_t launchApp(const char *appPath) {
+// Ordinary launches pass NULL. An update passes either the foreground
+// page or an empty string for a background relaunch.
+pid_t launchApp(const char *appPath, const char *pageKey, const char *reopen) {
     pid_t pid = getpid();
     appLogInfo([NSString
         stringWithFormat:@"Launching %@ from PID=%d", @(appPath), pid]);
@@ -734,9 +736,19 @@ pid_t launchApp(const char *appPath) {
         NSError *error = nil;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        NSWorkspaceLaunchOptions options = NSWorkspaceLaunchNewInstance | NSWorkspaceLaunchDefault;
+        NSDictionary *configuration = @{};
+        if (reopen && *reopen) {
+            configuration = @{
+                NSWorkspaceLaunchConfigurationArguments : @[ @"--fast-startup" ],
+                NSWorkspaceLaunchConfigurationEnvironment : @{ @(pageKey) : @(reopen) },
+            };
+        } else if (reopen) {
+            options |= NSWorkspaceLaunchWithoutActivation;
+            configuration = @{ NSWorkspaceLaunchConfigurationArguments : @[ @"hidden", @"--fast-startup" ] };
+        }
         NSRunningApplication *app = [[NSWorkspace sharedWorkspace] launchApplicationAtURL:url
-            options:NSWorkspaceLaunchNewInstance | NSWorkspaceLaunchDefault
-            configuration:@{} error:&error];
+            options:options configuration:configuration error:&error];
 #pragma clang diagnostic pop
         if (app == nil) {
             appLogInfo([NSString stringWithFormat:@"Could not relaunch Ollama: %@", error]);

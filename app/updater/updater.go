@@ -142,6 +142,17 @@ func (u *Updater) NotifyPending(notify func(string) error) bool {
 	return true
 }
 
+// RestartWindowEnv passes window state directly to the replacement process,
+// keeping chat IDs out of command lines and files.
+const RestartWindowEnv = "OLLAMA_RESTART_WINDOW"
+
+// TakeRestartWindow consumes the state before launching Setup or the server.
+func TakeRestartWindow() string {
+	state := os.Getenv(RestartWindowEnv)
+	_ = os.Unsetenv(RestartWindowEnv)
+	return state
+}
+
 func (u *Updater) markerFile() string {
 	return filepath.Join(filepath.Dir(u.stageDir), "upgraded")
 }
