@@ -34,7 +34,7 @@ var (
 
 func init() {
 	if len(os.Args) == 3 && os.Args[1] == updater.HelperFlag {
-		if err := updater.RunHelper(os.Args[2]); err != nil {
+		if err := updater.RunHelper(os.Args[2], showUpdateProgress); err != nil {
 			if os.Args[2] == "true" && errors.Is(err, updater.ErrRelaunchFailed) {
 				showUpdateError(updateErrorMessage(err))
 			}
@@ -161,6 +161,7 @@ func setNativeUpdate(state ui.UpdateState, ver string) {
 	if t := app.tray.Load(); t != nil {
 		t.setUpdate(state, ver)
 	}
+	onUI(false, func(w *pageWindow) { w.setUpdating(state == ui.UpdateInstalling) })
 }
 
 func osRun(startUpdates func(), startHidden bool, urlSchemeRequest string) {

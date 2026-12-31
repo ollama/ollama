@@ -52,6 +52,9 @@ const (
 // openUI shows the window at one of the app's paths, such as /settings, or
 // as it is with "/".
 func openUI(p string) {
+	if t := app.tray.Load(); t != nil && t.updateState() == ui.UpdateInstalling {
+		return
+	}
 	if !appUpdater.WindowOpening() {
 		return
 	}
@@ -237,14 +240,7 @@ func runUI() {
 
 	w.startWebView()
 
-	var m msg
-	for {
-		if r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0); int32(r) <= 0 {
-			return
-		}
-		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
-	}
+	runMessageLoop()
 }
 
 // The window.
@@ -260,6 +256,7 @@ type pageWindow struct {
 	// loaded is set once the page has loaded, or has taken too long to.
 	loaded    bool
 	wantsShow bool
+	updating  bool
 	// failed is set when WebView2 couldn't start.
 	failed bool
 	closed bool
@@ -390,6 +387,9 @@ func (w *pageWindow) setIcons() {
 // show brings the window forward once the page has loaded, so it never
 // flashes blank.
 func (w *pageWindow) show() {
+	if w.updating {
+		return
+	}
 	w.wantsShow = true
 	if w.failed {
 		// Try again: the person may have installed WebView2 since.
@@ -426,6 +426,28 @@ func (w *pageWindow) pageLoaded() {
 	if w.wantsShow && !windows.IsWindowVisible(w.hwnd) {
 		w.show()
 	}
+}
+
+// Hide immediately but keep the page until the helper verifies Setup. Only
+// failed preparation returns here, with the same chat and window placement.
+func (w *pageWindow) setUpdating(updating bool) {
+	if w.closed || w.updating == updating {
+		return
+	}
+	w.updating = updating
+	if !w.wantsShow || !w.loaded {
+		return
+	}
+	if updating {
+		procShowWindow.Call(uintptr(w.hwnd), swHide)
+		w.setWebViewVisible(false)
+		return
+	}
+	// Don't take focus from the error dialog or restore a minimized window.
+	const swShowNA = 8
+	procShowWindow.Call(uintptr(w.hwnd), swShowNA)
+	iconic, _, _ := procIsIconic.Call(uintptr(w.hwnd))
+	w.setWebViewVisible(iconic == 0)
 }
 
 func (w *pageWindow) hide() {

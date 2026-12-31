@@ -146,14 +146,7 @@ func newTrayIcon(app trayApp) (*trayIcon, error) {
 // Run serves the tray's window until Quit. Call it on the goroutine that
 // called New.
 func (t *trayIcon) Run() {
-	var m msg
-	for {
-		if r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0); int32(r) <= 0 {
-			return
-		}
-		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
-	}
+	runMessageLoop()
 }
 
 // Quit removes the icon and ends Run. Any goroutine may call it.

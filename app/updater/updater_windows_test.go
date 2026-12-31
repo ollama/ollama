@@ -268,6 +268,52 @@ func TestInstallMutexAndWait(t *testing.T) {
 	}
 }
 
+func stageTestInstaller(t *testing.T, u *Updater) {
+	t.Helper()
+	path := filepath.Join(u.stageDir, "update-1", installerName)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("installer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	publishFixture(t, u, path)
+}
+
+func TestHelperProgress(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		interactive, window bool
+	}{
+		{"login", false, false},
+		{"manual", true, true},
+		{"window unavailable", true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			u := testUpdater(t)
+			stageTestInstaller(t, u)
+			req := &installRequest{interactive: tt.interactive}
+			opened, closed := false, false
+			u.verify = func(context.Context, string) error {
+				if req.showingProgress != tt.window || closed {
+					t.Fatal("wrong progress state during verification")
+				}
+				return errors.New("verification failed")
+			}
+			err := u.installWithProgress(req, func() func() {
+				opened = true
+				if !tt.window {
+					return nil
+				}
+				return func() { closed = true }
+			})
+			if !errors.Is(err, errRejectedInstaller) || opened != tt.interactive || closed != tt.window || req.showingProgress {
+				t.Fatalf("opened=%v closed=%v showing=%v err=%v", opened, closed, req.showingProgress, err)
+			}
+		})
+	}
+}
+
 func TestRestartedAppReportsFailure(t *testing.T) {
 	setup := errors.New("exit status 4")
 	for _, tt := range []struct {
@@ -306,14 +352,7 @@ func TestFinishInstall(t *testing.T) {
 	for _, outcome := range []string{"success", "setup error", "shutdown timeout", "relaunch error"} {
 		t.Run(outcome, func(t *testing.T) {
 			u := testUpdater(t)
-			path := filepath.Join(u.stageDir, "update-1", installerName)
-			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, []byte("installer"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			publishFixture(t, u, path)
+			stageTestInstaller(t, u)
 
 			var result error
 			switch outcome {
