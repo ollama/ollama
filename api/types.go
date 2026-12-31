@@ -303,7 +303,7 @@ func (t *ToolCallFunctionArguments) String() string {
 
 func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 	*t = NewToolCallFunctionArguments()
-	// The ordered map uses its own decoder. Decode its raw fields with UseNumber.
+	// The ordered map uses its own decoder. Decode all values together with UseNumber.
 	var fields orderedmap.Map[string, json.RawMessage]
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
@@ -311,12 +311,12 @@ func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 	if fields.Len() == 0 {
 		return json.Unmarshal(data, t.om) // preserve null versus {}
 	}
-	for key, field := range fields.All() {
-		var value any
-		if err := toolargs.Unmarshal(field, &value); err != nil {
-			return err
-		}
-		t.om.Set(key, value)
+	var values map[string]any
+	if err := toolargs.Unmarshal(data, &values); err != nil {
+		return err
+	}
+	for key := range fields.All() {
+		t.om.Set(key, values[key])
 	}
 	return t.recordOrder(data)
 }
