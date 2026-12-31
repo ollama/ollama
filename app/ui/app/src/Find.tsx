@@ -284,22 +284,38 @@ export function matchesIn(root: Element, query: string): Match[] {
     block = current;
   }
   for (const run of runs) {
-    const text = run
-      .map((t) => t.data)
-      .join("")
-      .toLocaleLowerCase();
-    for (
-      let i = text.indexOf(needle);
-      i >= 0;
-      i = text.indexOf(needle, i + needle.length)
-    ) {
+    const source = run.map((t) => t.data).join("");
+    const text = source.toLocaleLowerCase();
+    let i = text.indexOf(needle);
+    if (i < 0) continue;
+    const offsets =
+      text.length === source.length ? null : originalOffsets(source);
+    for (; i >= 0; i = text.indexOf(needle, i + needle.length)) {
+      const last = i + needle.length - 1;
       out.push({
-        start: place(run, i),
-        end: place(run, i + query.length - 1, 1),
+        start: place(run, offsets ? offsets.start[i] : i),
+        end: place(run, offsets ? offsets.end[last] : last, 1),
       });
     }
   }
   return out;
+}
+
+// Lowercasing can change the number of UTF-16 units (e.g. İ becomes i
+// plus a dot). Map a match touching a resized grapheme to its whole span.
+function originalOffsets(source: string) {
+  const start: number[] = [];
+  const end: number[] = [];
+  for (const { segment, index } of new Intl.Segmenter().segment(source)) {
+    const length = segment.toLocaleLowerCase().length;
+    for (let i = 0; i < length; i++) {
+      start.push(length === segment.length ? index + i : index);
+      end.push(
+        length === segment.length ? index + i : index + segment.length - 1,
+      );
+    }
+  }
+  return { start, end };
 }
 
 // place is the piece of a run that has its character at i, and where in it,
