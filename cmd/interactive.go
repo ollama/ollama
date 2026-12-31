@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -394,21 +395,13 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 				continue
 			}
 
-			client, err := api.ClientFromEnvironment()
-			if err != nil {
-				fmt.Println("error: couldn't connect to ollama server")
-				return err
-			}
-
-			req := NewCreateRequest(name, opts)
-			fn := func(resp api.ProgressResponse) error { return nil }
-			err = client.Create(cmd.Context(), req, fn)
-			if err != nil {
+			if err := saveChatModel(cmd.Context(), name, opts); err != nil {
 				if strings.Contains(err.Error(), errtypes.InvalidModelNameErrMsg) {
 					fmt.Printf("error: The model name '%s' is invalid\n", name)
-					continue
+				} else {
+					fmt.Printf("error: %v\n", err)
 				}
-				return err
+				continue
 			}
 			fmt.Printf("Created new model '%s'\n", name)
 			continue
@@ -699,6 +692,29 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 			}
 		}
 	}
+}
+
+func saveChatModel(ctx context.Context, name string, opts runOptions) error {
+	client, err := api.ClientFromEnvironment()
+	if err != nil {
+		return err
+	}
+
+	req := NewCreateRequest(name, opts)
+
+	// A layer's parent can be an unpublished tag. If it isn't installed,
+	// save from the running model so /api/create won't try to pull it.
+	if req.From != opts.Model && !modelref.HasExplicitCloudSource(req.From) {
+		_, err := client.Show(ctx, &api.ShowRequest{Model: req.From})
+		var se api.StatusError
+		if errors.As(err, &se) && se.StatusCode == http.StatusNotFound {
+			req.From = opts.Model
+		} else if err != nil {
+			return err
+		}
+	}
+
+	return client.Create(ctx, req, func(api.ProgressResponse) error { return nil })
 }
 
 func NewCreateRequest(name string, opts runOptions) *api.CreateRequest {

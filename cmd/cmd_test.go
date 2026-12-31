@@ -2900,6 +2900,75 @@ func TestNewCreateRequest(t *testing.T) {
 	}
 }
 
+func TestSaveChatModel(t *testing.T) {
+	const (
+		alias  = "nemotron-3.5-lightning:30b"
+		parent = "nemotron3.5:30b-a3b-q4_K_M"
+	)
+	for _, tt := range []struct {
+		name, model, parent string
+		showStatus          int
+		wantFrom            string
+	}{
+		{"missing parent", alias, parent, http.StatusNotFound, alias},
+		{"local parent", alias, parent, http.StatusOK, parent},
+		{"lookup failed", alias, parent, http.StatusInternalServerError, ""},
+		{"no parent", alias, "", 0, alias},
+		{"file parent", alias, "/tmp/model.gguf", 0, alias},
+		{"cloud model", "qwen3.5:cloud", "qwen3.5", 0, "qwen3.5:cloud"},
+		{"cloud parent", "qwen3.5:cloud", "qwen3.5:9b-cloud", 0, "qwen3.5:9b-cloud"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got api.CreateRequest
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/show":
+					var req api.ShowRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Error(err)
+					}
+					if tt.showStatus == 0 || req.Model != tt.parent {
+						t.Errorf("unexpected lookup of %q", req.Model)
+						return
+					}
+					w.WriteHeader(tt.showStatus)
+				case "/api/create":
+					if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+						t.Error(err)
+					}
+					fmt.Fprintln(w, `{"status":"success"}`)
+				default:
+					t.Errorf("unexpected request to %s", r.URL.Path)
+				}
+			}))
+			t.Setenv("OLLAMA_HOST", server.URL)
+			messages := []api.Message{{Role: "assistant", Content: "loaded"}, {Role: "user", Content: "new"}}
+			opts := runOptions{
+				Model:          tt.model,
+				ParentModel:    tt.parent,
+				LoadedMessages: messages[:1],
+				Messages:       messages[1:],
+			}
+			err := saveChatModel(t.Context(), "lightning-test", opts)
+			server.Close()
+			if tt.wantFrom == "" {
+				var se api.StatusError
+				if !errors.As(err, &se) || se.StatusCode != tt.showStatus || got.Model != "" {
+					t.Fatalf("expected lookup error without creating a model, got %v, model %q", err, got.Model)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := api.CreateRequest{Model: "lightning-test", From: tt.wantFrom, Messages: messages}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("create request mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestApplyShowResponseToRunOptions(t *testing.T) {
 	opts := runOptions{}
 	info := &api.ShowResponse{
