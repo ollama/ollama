@@ -140,7 +140,9 @@ func TestApprovedEdits(t *testing.T) {
 
 	t.Run("auto review approves write and edit", func(t *testing.T) {
 		fake.loaded.Store(agent.LocalReviewerMinContext)
+		fake.parameters.Store(agent.LocalReviewerMinParameters)
 		defer fake.loaded.Store(0)
+		defer fake.parameters.Store(0)
 		s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 		defer s.Close()
 		dir := inFolder(t)
@@ -148,8 +150,8 @@ func TestApprovedEdits(t *testing.T) {
 		handle[any](t, s, "chat.mode", map[string]string{"id": chat.ID, "mode": "auto"})
 
 		snap := write(t, s, chat.ID, "a.txt", "one")
-		if b := lastTool(t, snap); b.State != "done" {
-			t.Fatalf("auto write failed: %+v", b)
+		if b := lastTool(t, snap); b.State != "done" || b.Review == nil || b.Review.Outcome != "allow" {
+			t.Fatalf("expected Auto to approve the write, got %+v", b)
 		}
 		if got := content(t, filepath.Join(dir, "a.txt")); got != "one" {
 			t.Fatalf("after auto write, a.txt = %q, want %q", got, "one")
@@ -157,8 +159,8 @@ func TestApprovedEdits(t *testing.T) {
 
 		handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "edit a.txt one two"})
 		snap = waitDone(t, s, chat.ID)
-		if b := lastTool(t, snap); b.State != "done" {
-			t.Fatalf("auto edit failed: %+v", b)
+		if b := lastTool(t, snap); b.State != "done" || b.Review == nil || b.Review.Outcome != "allow" {
+			t.Fatalf("expected Auto to approve the edit, got %+v", b)
 		}
 		if got := content(t, filepath.Join(dir, "a.txt")); got != "two" {
 			t.Fatalf("after auto edit, a.txt = %q, want %q", got, "two")
