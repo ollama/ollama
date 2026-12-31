@@ -417,14 +417,22 @@ function paint() {
 
 // joined makes one box of those side by side, as a match in colored code has
 // one for each color.
-function joined(rects: DOMRectList) {
+export function joined(rects: DOMRectList) {
   const out: DOMRect[] = [];
   for (const r of rects) {
     if (!r.width || !r.height) continue;
     const last = out[out.length - 1];
-    if (last && Math.abs(last.top - r.top) < 1 && last.right > r.left - 1)
-      last.width = r.right - last.left;
-    else out.push(r);
+    // A range can list a right-to-left token before the one to its left.
+    if (
+      last &&
+      Math.abs(last.top - r.top) < 1 &&
+      last.right > r.left - 1 &&
+      r.right > last.left - 1
+    ) {
+      const left = Math.min(last.left, r.left);
+      last.width = Math.max(last.right, r.right) - left;
+      last.x = left;
+    } else out.push(r);
   }
   return out;
 }
