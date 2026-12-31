@@ -3,6 +3,9 @@
 package ui
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -12,6 +15,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/api"
 )
 
 // write has the model write a file in a chat, which doesn't ask, and returns
@@ -59,6 +63,160 @@ func TestAsk(t *testing.T) {
 			t.Errorf("in %s, not allowed, the file is %q", mode, got)
 		}
 	}
+}
+
+// TestApprovedEdits checks prompted writes and edits succeed after approval in
+// Auto and Ask modes, that "Always allow edits in this chat" covers subsequent
+// ordinary files, and that protected files still ask on their own.
+func TestApprovedEdits(t *testing.T) {
+	fake := &model{}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/chat" {
+			fake.ServeHTTP(w, r)
+			return
+		}
+		var req api.ChatRequest
+		json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Tools) == 1 && req.Tools[0].Function.Name == "submit_decision" {
+			call, _ := json.Marshal(map[string]any{
+				"id": "review_1",
+				"function": map[string]any{
+					"name": "submit_decision",
+					"arguments": map[string]any{
+						"risk_level":         "low",
+						"user_authorization": "high",
+						"outcome":            "allow",
+						"rationale":          "Matches the user's request.",
+					},
+				},
+			})
+			fmt.Fprintf(w, `{"model":"fake","message":{"role":"assistant","content":"","tool_calls":[%s]},"done":true,"done_reason":"stop"}`+"\n", call)
+			return
+		}
+		if len(req.Messages) > 0 {
+			if last := req.Messages[len(req.Messages)-1]; last.Role == "user" && strings.HasPrefix(last.Content, "edit ") {
+				f := strings.SplitN(last.Content, " ", 4)
+				call, _ := json.Marshal(map[string]any{
+					"id": "call_1",
+					"function": map[string]any{
+						"name": "edit",
+						"arguments": map[string]any{
+							"path":  f[1],
+							"edits": []map[string]any{{"old_text": f[2], "new_text": f[3]}},
+						},
+					},
+				})
+				fmt.Fprintf(w, `{"model":"fake","message":{"role":"assistant","content":"","tool_calls":[%s]},"done":true,"done_reason":"stop","prompt_eval_count":100,"eval_count":20}`+"\n", call)
+				return
+			}
+			if last := req.Messages[len(req.Messages)-1]; last.Role == "user" && strings.HasPrefix(last.Content, "write ") {
+				f := strings.SplitN(last.Content, " ", 3)
+				call, _ := json.Marshal(map[string]any{
+					"id": "call_1",
+					"function": map[string]any{
+						"name":      "write",
+						"arguments": map[string]any{"path": f[1], "content": f[2]},
+					},
+				})
+				fmt.Fprintf(w, `{"model":"fake","message":{"role":"assistant","content":"","tool_calls":[%s]},"done":true,"done_reason":"stop","prompt_eval_count":100,"eval_count":20}`+"\n", call)
+				return
+			}
+		}
+		fmt.Fprintln(w, `{"model":"fake","message":{"role":"assistant","content":"Hello from the model."},"done":true,"done_reason":"stop"}`)
+	}))
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+
+	lastTool := func(t *testing.T, snap Snapshot) Block {
+		t.Helper()
+		for i := len(snap.Blocks) - 1; i >= 0; i-- {
+			if snap.Blocks[i].Kind == "tool" {
+				return snap.Blocks[i]
+			}
+		}
+		t.Fatalf("no tool block in %+v", snap.Blocks)
+		return Block{}
+	}
+
+	t.Run("auto review approves write and edit", func(t *testing.T) {
+		fake.loaded.Store(agent.LocalReviewerMinContext)
+		fake.parameters.Store(agent.LocalReviewerMinParameters)
+		defer fake.loaded.Store(0)
+		defer fake.parameters.Store(0)
+		s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+		defer s.Close()
+		dir := inFolder(t)
+		chat := handle[Summary](t, s, "chat.new", nil)
+		handle[any](t, s, "chat.mode", map[string]string{"id": chat.ID, "mode": "auto"})
+
+		snap := write(t, s, chat.ID, "a.txt", "one")
+		if b := lastTool(t, snap); b.State != "done" || b.Review == nil || b.Review.Outcome != "allow" {
+			t.Fatalf("expected Auto to approve the write, got %+v", b)
+		}
+		if got := content(t, filepath.Join(dir, "a.txt")); got != "one" {
+			t.Fatalf("after auto write, a.txt = %q, want %q", got, "one")
+		}
+
+		handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "edit a.txt one two"})
+		snap = waitDone(t, s, chat.ID)
+		if b := lastTool(t, snap); b.State != "done" || b.Review == nil || b.Review.Outcome != "allow" {
+			t.Fatalf("expected Auto to approve the edit, got %+v", b)
+		}
+		if got := content(t, filepath.Join(dir, "a.txt")); got != "two" {
+			t.Fatalf("after auto edit, a.txt = %q, want %q", got, "two")
+		}
+	})
+
+	t.Run("ask mode approval and protected files", func(t *testing.T) {
+		s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+		defer s.Close()
+		home, err := os.UserHomeDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		chat := handle[Summary](t, s, "chat.new", nil)
+		// Working in the home folder makes ordinary edits require approval.
+		handle[any](t, s, "chat.folder", map[string]string{"id": chat.ID, "folder": home})
+
+		handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "write a.txt one"})
+		b := waitFor(t, s, chat.ID, func(b Block) bool { return b.State == "waiting" })
+		if b.Always != "Always allow edits in this chat" {
+			t.Errorf("ordinary write always = %q", b.Always)
+		}
+		handle[any](t, s, "chat.approve", map[string]any{"id": chat.ID, "block": b.ID, "allow": true, "always": true})
+		snap := waitDone(t, s, chat.ID)
+		if tool := lastTool(t, snap); tool.State != "done" {
+			t.Fatalf("approved write failed: %+v", tool)
+		}
+		if got := content(t, filepath.Join(home, "a.txt")); got != "one" {
+			t.Fatalf("a.txt = %q, want %q", got, "one")
+		}
+
+		// The remembered chat-wide grant covers a subsequent edit without asking.
+		handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "edit a.txt one two"})
+		snap = waitDone(t, s, chat.ID)
+		if tool := lastTool(t, snap); tool.State != "done" {
+			t.Fatalf("remembered edit failed: %+v", tool)
+		}
+		if got := content(t, filepath.Join(home, "a.txt")); got != "two" {
+			t.Fatalf("a.txt = %q, want %q", got, "two")
+		}
+
+		// Protected files do not inherit the chat-wide edit grant and still run once approved.
+		handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "write AGENTS.md hi"})
+		b = waitFor(t, s, chat.ID, func(b Block) bool { return b.State == "waiting" })
+		if b.Always != "Always allow for this file" {
+			t.Errorf("protected file always = %q, want per-file scope", b.Always)
+		}
+		handle[any](t, s, "chat.approve", map[string]any{"id": chat.ID, "block": b.ID, "allow": true})
+		snap = waitDone(t, s, chat.ID)
+		if tool := lastTool(t, snap); tool.State != "done" {
+			t.Fatalf("approved protected write failed: %+v", tool)
+		}
+		if got := content(t, filepath.Join(home, "AGENTS.md")); got != "hi" {
+			t.Fatalf("AGENTS.md = %q, want %q", got, "hi")
+		}
+	})
 }
 
 // TestChanges checks a reply says which files it changed and how, that the chat
@@ -378,24 +536,187 @@ func TestOpenFolder(t *testing.T) {
 }
 
 // TestEditScopeFollowsLinks checks always allowing edits doesn't cover Git's
-// files, secrets or other folders when a link leads to them.
+// files, secrets, protected configuration files, or other folders when a link
+// leads to them.
 func TestEditScopeFollowsLinks(t *testing.T) {
 	folder := t.TempDir()
 	os.MkdirAll(filepath.Join(folder, ".git"), 0o755)
 	os.MkdirAll(filepath.Join(folder, "src"), 0o755)
-	for name, to := range map[string]string{"docs": ".git", "notes": ".env", "out": t.TempDir(), "lib": "src"} {
+	for name, to := range map[string]string{
+		"docs": ".git", "notes": ".env", "guide": "AGENTS.md", "out": t.TempDir(), "lib": "src",
+	} {
 		if err := os.Symlink(to, filepath.Join(folder, name)); err != nil {
 			t.Skip(err)
 		}
 	}
 	put(t, filepath.Join(folder, ".env"), "KEY=1\n")
+	put(t, filepath.Join(folder, "AGENTS.md"), "rules\n")
+	wantScope := editsScope + leadsTo(folder)
 	for path, covered := range map[string]bool{
 		"a.txt": true, "src/new/b.go": true, "lib/c.go": true,
-		"docs/hooks/pre-commit": false, "notes": false, "out/x": false, ".git/config": false, "../x": false,
+		"docs/hooks/pre-commit": false, "notes": false, "guide": false,
+		"out/x": false, ".git/config": false, "../x": false,
+		"AGENTS.md": false, ".bashrc": false, ".vscode/settings.json": false,
 	} {
 		scope := (&writeTool{}).ApprovalScopeIn(map[string]any{"path": path, "content": "x"}, folder)
-		if got := scope == editsScope+folder; got != covered {
+		if got := scope == wantScope; got != covered {
 			t.Errorf("%s covered = %v, want %v", path, got, covered)
 		}
+	}
+
+	// Files inside an app-managed worktree still use the chat-wide edit scope,
+	// while protected files inside the worktree keep per-file scopes.
+	wt := filepath.Join(t.TempDir(), ".ollama", "worktrees", "repo-chat")
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantWT := editsScope + leadsTo(wt)
+	for path, covered := range map[string]bool{"src/main.go": true, "AGENTS.md": false} {
+		scope := (&writeTool{}).ApprovalScopeIn(map[string]any{"path": path, "content": "x"}, wt)
+		if got := scope == wantWT; got != covered {
+			t.Errorf("worktree %s covered = %v, want %v", path, got, covered)
+		}
+	}
+}
+
+// TestEditScopeValidation checks that folder-wide edit grants are rechecked
+// before execution and cannot be reused across folders, external paths, or
+// symlinks swapped in after approval.
+func TestEditScopeValidation(t *testing.T) {
+	newKeeper := func() keeper {
+		return keeper{cs: newChats(&Events{}, nil, nil, nil), v: &view{}, t: &turn{}}
+	}
+
+	for _, kind := range []string{"write", "edit"} {
+		t.Run(kind, func(t *testing.T) {
+			makeTool := func() agent.Tool {
+				if kind == "edit" {
+					return &editTool{keeper: newKeeper()}
+				}
+				return &writeTool{keeper: newKeeper()}
+			}
+			makeArgs := func(path string) map[string]any {
+				if kind == "edit" {
+					return map[string]any{
+						"path":  path,
+						"edits": []any{map[string]any{"old_text": "before", "new_text": "after"}},
+					}
+				}
+				return map[string]any{"path": path, "content": "after"}
+			}
+			wantRejected := func(t *testing.T, err error, desc string) {
+				t.Helper()
+				if err == nil || !strings.Contains(err.Error(), "file target changed after approval") {
+					t.Fatalf("%s: err = %v, want file target changed after approval", desc, err)
+				}
+			}
+
+			t.Run("rejects wrong folder and external path", func(t *testing.T) {
+				folder, other, outside := t.TempDir(), t.TempDir(), t.TempDir()
+				put(t, filepath.Join(folder, "a.txt"), "before")
+				ext := filepath.Join(outside, "ext.txt")
+				put(t, ext, "before")
+				tool := makeTool()
+
+				folderScope := tool.ApprovalScopeIn(makeArgs("a.txt"), folder)
+				if !strings.HasPrefix(folderScope, editsScope) {
+					t.Fatalf("scope = %q, want prefix %q", folderScope, editsScope)
+				}
+				otherScope := tool.ApprovalScopeIn(makeArgs("a.txt"), other)
+
+				_, err := tool.Execute(t.Context(), agent.ToolContext{WorkingDir: folder, ApprovedScope: otherScope}, makeArgs("a.txt"))
+				wantRejected(t, err, "folder-wide edit grant from another folder")
+				_, err = tool.Execute(t.Context(), agent.ToolContext{WorkingDir: folder, ApprovedScope: folderScope}, makeArgs(ext))
+				wantRejected(t, err, "folder-wide edit grant for an external file")
+				if got := content(t, filepath.Join(folder, "a.txt")); got != "before" {
+					t.Fatalf("local file changed unexpectedly: %q", got)
+				}
+				if got := content(t, ext); got != "before" {
+					t.Fatalf("external file changed unexpectedly: %q", got)
+				}
+
+				if _, err := tool.Execute(t.Context(), agent.ToolContext{WorkingDir: folder, ApprovedScope: folderScope}, makeArgs("a.txt")); err != nil {
+					t.Fatalf("valid folder-wide %s failed: %v", kind, err)
+				}
+				if got := content(t, filepath.Join(folder, "a.txt")); got != "after" {
+					t.Fatalf("a.txt = %q, want %q", got, "after")
+				}
+			})
+
+			for _, swap := range []struct {
+				name   string
+				target func(folder string) string
+			}{
+				{"escaping symlink", func(string) string { return t.TempDir() }},
+				{"git directory", func(folder string) string { return filepath.Join(folder, ".git") }},
+				{"protected directory", func(folder string) string { return filepath.Join(folder, ".vscode") }},
+			} {
+				t.Run("rejects "+swap.name+" swapped in after approval", func(t *testing.T) {
+					folder := t.TempDir()
+					sub := filepath.Join(folder, "sub")
+					dest := swap.target(folder)
+					for _, d := range []string{sub, dest} {
+						if err := os.MkdirAll(d, 0o755); err != nil {
+							t.Fatal(err)
+						}
+					}
+					put(t, filepath.Join(sub, "a.txt"), "before")
+					put(t, filepath.Join(dest, "a.txt"), "before")
+
+					tool := makeTool()
+					args := makeArgs(filepath.Join("sub", "a.txt"))
+					scope := tool.ApprovalScopeIn(args, folder)
+					if !strings.HasPrefix(scope, editsScope) {
+						t.Fatalf("scope = %q, want prefix %q", scope, editsScope)
+					}
+
+					if err := os.RemoveAll(sub); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(dest, sub); err != nil {
+						t.Skip(err)
+					}
+					_, err := tool.Execute(t.Context(), agent.ToolContext{WorkingDir: folder, ApprovedScope: scope}, args)
+					wantRejected(t, err, kind+" after swapping sub to "+swap.name)
+					if got := content(t, filepath.Join(dest, "a.txt")); got != "before" {
+						t.Fatalf("target file changed through swapped symlink: %q", got)
+					}
+				})
+			}
+
+			t.Run("rejects symlinked working folder swapped after approval", func(t *testing.T) {
+				base := t.TempDir()
+				first, second := filepath.Join(base, "first"), filepath.Join(base, "second")
+				for _, d := range []string{first, second} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					put(t, filepath.Join(d, "a.txt"), "before")
+				}
+				link := filepath.Join(base, "work")
+				if err := os.Symlink(first, link); err != nil {
+					t.Skip(err)
+				}
+
+				tool := makeTool()
+				args := makeArgs("a.txt")
+				scope := tool.ApprovalScopeIn(args, link)
+				if !strings.HasPrefix(scope, editsScope) {
+					t.Fatalf("scope = %q, want prefix %q", scope, editsScope)
+				}
+
+				if err := os.Remove(link); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(second, link); err != nil {
+					t.Fatal(err)
+				}
+				_, err := tool.Execute(t.Context(), agent.ToolContext{WorkingDir: link, ApprovedScope: scope}, args)
+				wantRejected(t, err, kind+" after repointing working folder symlink")
+				if got := content(t, filepath.Join(second, "a.txt")); got != "before" {
+					t.Fatalf("repointed folder file changed: %q", got)
+				}
+			})
+		})
 	}
 }

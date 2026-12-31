@@ -130,7 +130,10 @@ func sensitivePath(path string) bool {
 // settings.
 var worktreeDir = regexp.MustCompile(`/\.(?:claude|ollama)/worktrees/([^/]+/)`)
 
-func protectedEdit(path string) bool {
+// ProtectedEdit reports whether path names a file or directory whose changes
+// can affect how other programs run, such as Git settings, shell profiles, or
+// agent instructions.
+func ProtectedEdit(path string) bool {
 	path = worktreeDir.ReplaceAllString(filepath.ToSlash(path), "/$1")
 	return matchesPath(path, protectedEditNames, protectedEditDirs)
 }
@@ -282,7 +285,7 @@ func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
 	}
 	defer root.Close()
 	full := filepath.Join(root.Name(), rel)
-	if holdsHome, err := ContainsHome(root.Name()); err != nil || holdsHome || sensitivePath(full) || protectedEdit(full) {
+	if holdsHome, err := ContainsHome(root.Name()); err != nil || holdsHome || sensitivePath(full) || ProtectedEdit(full) {
 		return false
 	}
 
