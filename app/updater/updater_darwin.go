@@ -12,11 +12,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/user"
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unsafe"
 
 	"github.com/ollama/ollama/app/internal/macupdate"
 	"golang.org/x/sys/unix"
@@ -133,8 +131,11 @@ func installBundle(archive, installed string, interactive bool, verify func(stri
 	}
 	defer file.Close()
 
-	replace := func() error {
-		return mapBundleError(macupdate.WithPreparedBundle(file, installed, verify, func(candidate string) error {
+	if installed == SystemWidePath && original.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		// Only the installer can preserve the owner of a managed copy.
+		err = os.ErrPermission
+	} else {
+		err = mapBundleError(macupdate.WithPreparedBundle(file, installed, verify, func(candidate string) error {
 			// A writable parent can allow a swap even when cleanup would fail.
 			if err := unix.Access(filepath.Join(installed, "Contents"), unix.W_OK); errors.Is(err, os.ErrPermission) {
 				return err
@@ -142,15 +143,8 @@ func installBundle(archive, installed string, interactive bool, verify func(stri
 			return macupdate.Swap(candidate, installed, original)
 		}))
 	}
-	err = replace()
 	if mayAuthorizeReplacement(installed, interactive, err) {
-		u, err := user.Current()
-		if err != nil {
-			return err
-		}
-		if chownWithAuthorization(u.Username) {
-			return replace()
-		}
+		return requestAuthorizedInstall(file, original, submitUpdateHelper)
 	}
 	return err
 }
@@ -211,14 +205,13 @@ func getStagedUpdate() string {
 	return files[0]
 }
 
-func chownWithAuthorization(user string) bool {
-	u := C.CString(user)
-	defer C.free(unsafe.Pointer(u))
-	return bool(C.chownWithAuthorization(u))
-}
-
 func IsUpdatePending() bool {
 	return getStagedUpdate() != ""
+}
+
+//export verifySystemBundleForHelper
+func verifySystemBundleForHelper(path *C.cchar_t) C.OSStatus {
+	return C.OSStatus(macupdate.VerifyStatus(C.GoString(path)))
 }
 
 //export goLogInfo

@@ -10,10 +10,6 @@ import (
 	"testing"
 )
 
-func versionPlist(version string) []byte {
-	return []byte("<plist version=\"1.0\"><dict><key>CFBundleVersion</key><string>" + version + "</string></dict></plist>")
-}
-
 func TestBundleVersion(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, version string) string {
