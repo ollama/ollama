@@ -1958,6 +1958,14 @@ func TestGemma4Parser_RawObjectBeforeQuotedSibling(t *testing.T) {
 		{"nested_objects", `const cfg = {"inner":{"name":"x","path":"y"},"path":"z"};`, `content:const cfg = {"inner":{"name":"x","path":"y"},"path":"z"};,"path":"a.js"`},
 		{"bare_inside_object", `const cfg = {name:"x",path:"y"};`, `content:const cfg = {name:"x",path:"y"};,"path":"a.js"`},
 		{"closed_object_inside_open_block", `try { const cfg = {"name":"x","path":"y"};`, `content:try { const cfg = {"name":"x","path":"y"};,"path":"a.js"`},
+		{"unpaired_quote_before_json_value", `a 5" pipe`, `content:a 5" pipe,path:"a.js"`},
+		{"unpaired_quote_before_gemma_value", `a 5" pipe`, `content:a 5" pipe,path:<|"|>a.js<|"|>`},
+		{"unpaired_quote_before_quoted_key", `a 5" pipe`, `content:a 5" pipe,"path":"a.js"`},
+		{"unpaired_quote_inside_unclosed_block", `try { a 5" pipe`, `content:try { a 5" pipe,path:"a.js"`},
+		{"paired_quotes_in_raw_text", `print("the label, path: fake");`, `content:print("the label, path: fake");,path:"a.js"`},
+		{"paired_quote_with_key_like_literal", `print("the label, path: 5");`, `content:print("the label, path: 5");,path:"a.js"`},
+		{"unpaired_quote_before_escaped_key", `a 5" pipe`, `content:a 5" pipe,"p\u0061th":<|"|>a.js<|"|>`},
+		{"paired_quotes_with_braces_in_raw_text", `print("} ,path: fake");`, `content:print("} ,path: fake");,path:<|"|>a.js<|"|>`},
 		{"unclosed_brace_control", `try {`, `content:try {,"path":"a.js"`},
 	}
 	for _, tt := range tests {
@@ -1993,5 +2001,17 @@ func TestGemma4Parser_RawObjectBeforeQuotedSibling(t *testing.T) {
 			}
 			check(bytes)
 		})
+	}
+}
+
+func TestParseGemma4ToolCall_RawUnpairedQuoteBeforeMultipleSiblings(t *testing.T) {
+	tools := []api.Tool{gemma4TestStringTool("write", "content", "path", "mode")}
+	got, err := parseGemma4ToolCall(`call:write{content:a 5" pipe,path:"a.js",mode:<|"|>append<|"|>}`, tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"content": `a 5" pipe`, "path": "a.js", "mode": "append"}
+	if diff := cmp.Diff(want, got.Function.Arguments.ToMap()); diff != "" {
+		t.Fatalf("arguments mismatch (-want +got):\n%s", diff)
 	}
 }

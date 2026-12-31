@@ -1005,6 +1005,17 @@ func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) 
 	var pending []int
 	for i := start; i < end; i++ {
 		if stringEnd := gemma4StringEnd(s, i); stringEnd != -1 && stringEnd <= end {
+			if s[i] == '"' {
+				// A quote in malformed raw text can pair with the opening
+				// quote of a real sibling. Only recover such a boundary if
+				// the entire remaining argument list parses independently.
+				for j := i + 1; j < stringEnd; j++ {
+					if s[j] == ',' && gemma4DeclaredKeyFollows(s, j+1, props) &&
+						json.Valid([]byte(gemma4ArgsToJSON("{"+s[j+1:]))) {
+						return j
+					}
+				}
+			}
 			i = stringEnd - 1
 			continue
 		}
@@ -1016,36 +1027,15 @@ func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) 
 				pending = pending[:len(pending)-1]
 			}
 		}
-		if s[i] != ',' {
+		if s[i] != ',' || !gemma4DeclaredKeyFollows(s, i+1, props) {
 			continue
 		}
 
-		keyStart := gemma4SkipSpace(s, i+1)
-		var key string
-		var keyEnd int
-		if keyStart < len(s) && s[keyStart] == '"' {
-			keyEnd = gemma4JSONQuotedStringEnd(s, keyStart)
-			if keyEnd < 0 || json.Unmarshal([]byte(s[keyStart:keyEnd]), &key) != nil {
-				continue
-			}
-		} else {
-			keyEnd = gemma4BareKeyEnd(s, keyStart)
-			if keyEnd == keyStart {
-				continue
-			}
-			key = s[keyStart:keyEnd]
+		if len(pending) == 0 {
+			return i
 		}
-
-		colon := gemma4SkipSpace(s, keyEnd)
-		if colon < len(s) && s[colon] == ':' {
-			if _, ok := props.Get(key); ok {
-				if len(pending) == 0 {
-					return i
-				}
-				if last := len(pending) - 1; pending[last] == -1 {
-					pending[last] = i
-				}
-			}
+		if last := len(pending) - 1; pending[last] == -1 {
+			pending[last] = i
 		}
 	}
 
@@ -1055,6 +1045,31 @@ func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) 
 		}
 	}
 	return end
+}
+
+func gemma4DeclaredKeyFollows(s string, start int, props *api.ToolPropertiesMap) bool {
+	keyStart := gemma4SkipSpace(s, start)
+	var key string
+	var keyEnd int
+	if keyStart < len(s) && s[keyStart] == '"' {
+		keyEnd = gemma4JSONQuotedStringEnd(s, keyStart)
+		if keyEnd < 0 || json.Unmarshal([]byte(s[keyStart:keyEnd]), &key) != nil {
+			return false
+		}
+	} else {
+		keyEnd = gemma4BareKeyEnd(s, keyStart)
+		if keyEnd == keyStart {
+			return false
+		}
+		key = s[keyStart:keyEnd]
+	}
+
+	colon := gemma4SkipSpace(s, keyEnd)
+	if colon >= len(s) || s[colon] != ':' {
+		return false
+	}
+	_, ok := props.Get(key)
+	return ok
 }
 
 func gemma4ValueStartsStructured(s string, pos int) bool {
