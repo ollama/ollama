@@ -548,6 +548,42 @@ func TestChatColumns(t *testing.T) {
 	}
 }
 
+// TestChatListExcerpt checks that the first user message supplies the
+// excerpt even when a later message determines the chat's position.
+func TestChatListExcerpt(t *testing.T) {
+	db, err := newDatabase(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	at := time.Unix(1700000000, 0).UTC()
+	latest := at.Add(time.Hour)
+	for _, chat := range []Chat{
+		{ID: "empty"},
+		{ID: "other", Messages: []Message{{Role: "assistant", Content: "hello", UpdatedAt: at}}},
+		{ID: "chat", Messages: []Message{
+			{Role: "system", Content: "instructions", UpdatedAt: at},
+			{Role: "user", Content: "first", UpdatedAt: at},
+			{Role: "assistant", Model: "model", UpdatedAt: latest},
+			{Role: "user", Content: "second", UpdatedAt: at},
+		}},
+	} {
+		if err := db.saveChat(chat, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := db.getAllChats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].ID != "chat" || list[1].ID != "other" || len(list[1].Messages) != 0 {
+		t.Fatalf("list = %+v", list)
+	}
+	if c := list[0]; len(c.Messages) != 1 || c.Messages[0].Content != "first" || c.Model != "model" || !c.UpdatedAt.Equal(latest) {
+		t.Errorf("chat = %+v", c)
+	}
+}
+
 // TestMigrationFromV19 checks that chats and settings survive the upgrade
 // from the last release, while the cached account is removed.
 func TestMigrationFromV19(t *testing.T) {
