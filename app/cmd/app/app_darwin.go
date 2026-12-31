@@ -289,12 +289,10 @@ func appMoveSource(bundle string, running *unix.Stat_t, fs *unix.Statfs_t) (stri
 	if translocated {
 		// App Translocation runs the app at <mount>/d/<name>. The mount
 		// source is the path the user opened in Finder.
-		mount := unix.ByteSliceToString(fs.Mntonname[:])
-		source = unix.ByteSliceToString(fs.Mntfromname[:])
-		if fs.Flags&unix.MNT_RDONLY == 0 ||
-			filepath.Base(filepath.Dir(mount)) != "AppTranslocation" ||
-			!filepath.IsAbs(source) || bundle != filepath.Join(mount, "d", filepath.Base(source)) {
-			return "", fmt.Errorf("unexpected app mount source %q", source)
+		var ok bool
+		source, ok = updater.TranslocatedSource(bundle, fs)
+		if !ok {
+			return "", fmt.Errorf("unexpected app mount source %q", unix.ByteSliceToString(fs.Mntfromname[:]))
 		}
 	} else if fs.Flags&unix.MNT_RDONLY != 0 {
 		// A disk image only needs to be copied.

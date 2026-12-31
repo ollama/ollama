@@ -250,18 +250,52 @@ func alreadyMoved() string {
 		slog.Warn("failed to stat running executable", "path", exe, "error", err)
 		return ""
 	}
-	selfSys := self.Sys().(*syscall.Stat_t)
+
 	for _, installedAppPath := range installedAppPaths {
 		app, err := os.Stat(installedAppPath)
 		if err != nil {
 			slog.Debug("failed to stat installed app path", "path", installedAppPath, "error", err)
 			continue
 		}
-		appSys := app.Sys().(*syscall.Stat_t)
 
-		if appSys.Ino == selfSys.Ino {
-			return filepath.Dir(filepath.Dir(filepath.Dir(installedAppPath)))
+		bundle := filepath.Dir(filepath.Dir(filepath.Dir(installedAppPath)))
+		if os.SameFile(self, app) {
+			return bundle
+		}
+
+		// App Translocation preserves the inode but changes the device ID.
+		// Inodes can repeat on unrelated volumes, so check the mount source.
+		if self.Sys().(*syscall.Stat_t).Ino != app.Sys().(*syscall.Stat_t).Ino {
+			continue
+		}
+		var mount unix.Statfs_t
+		if unix.Statfs(exe, &mount) == nil && translocatedFrom(exe, bundle, &mount) {
+			return bundle
 		}
 	}
 	return ""
+}
+
+// TranslocatedSource returns the original bundle path when bundle is running
+// from a read-only macOS App Translocation nullfs mount.
+func TranslocatedSource(bundle string, mount *unix.Statfs_t) (string, bool) {
+	if mount.Flags&unix.MNT_RDONLY == 0 ||
+		unix.ByteSliceToString(mount.Fstypename[:]) != "nullfs" {
+		return "", false
+	}
+	root := unix.ByteSliceToString(mount.Mntonname[:])
+	source := unix.ByteSliceToString(mount.Mntfromname[:])
+	if filepath.Base(filepath.Dir(root)) != "AppTranslocation" ||
+		!filepath.IsAbs(source) ||
+		bundle != filepath.Join(root, "d", filepath.Base(source)) {
+		return "", false
+	}
+	return source, true
+}
+
+func translocatedFrom(exe, bundle string, mount *unix.Statfs_t) bool {
+	running := filepath.Dir(filepath.Dir(filepath.Dir(exe)))
+	source, ok := TranslocatedSource(running, mount)
+	return ok && source == bundle &&
+		exe == filepath.Join(running, "Contents", "MacOS", "Ollama")
 }
