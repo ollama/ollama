@@ -1,7 +1,7 @@
 #ifndef INKLING_RUNNER_H
 #define INKLING_RUNNER_H
 
-enum { InkSlots = 64, InkBatch = 64, InkRewind = 256 };
+enum { InkSlots = 64, InkBatch = 1024, InkRewind = 256, InkCopy = 128, InkEOS = 200006, InkMask = 200056 };
 
 typedef struct {
     unsigned int id, pos, slot;
@@ -18,9 +18,14 @@ const char *tensor(Runner *, const char *name, const char *type, const char *pat
 const char *load(Runner *, const char *source, int gguf, int context, int slots);
 int capacity(Runner *);
 enum { InkMore, InkStop, InkLength };
-typedef struct { int slot, id, reason; } Completion;
-const char *submit(Runner *, const int32_t *ids, int n, int limit, int *slot, int *reused);
-const char *advance(Runner *, uint64_t cancelled, Completion *out, int *count);
+typedef struct {
+    uint64_t request;
+    int id, reason, reused, generated;
+    int64_t prompt_ns, decode_ns;
+} Completion;
+const char *submit(Runner *, uint64_t request, const int32_t *ids, int n, int max_tokens, int *wait_us);
+void cancel_request(Runner *, uint64_t request);
+const char *advance(Runner *, Completion *out, int *count);
 void destroy(Runner *);
 #ifdef __cplusplus
 }

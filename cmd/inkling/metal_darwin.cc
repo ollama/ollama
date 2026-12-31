@@ -5,6 +5,7 @@
 #include <vector>
 
 struct Device {
+    bool grouped = true;
     id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [gpu newCommandQueue];
     id<MTLLibrary> library;
@@ -23,6 +24,8 @@ struct Device {
     }
     void init(const char *src) {
         if (!queue) throw std::runtime_error("Metal unavailable");
+        if (![gpu supportsFamily:MTLGPUFamilyApple10])
+            throw std::runtime_error("Inkling matrix kernels require an Apple M5 or newer");
         NSError *err = nil;
         library = [gpu newLibraryWithSource:@(src) options:nil error:&err];
         if (!library) throw std::runtime_error(err.localizedDescription.UTF8String);
@@ -52,7 +55,7 @@ struct Device {
     void allocateIO(Step &s) {
         s.tokens = (Token *)allocate(sizeof(Token)*Batch, nullptr);
         input = buffers.back();
-        s.result = (uint *)allocate(sizeof(uint)*Batch, nullptr);
+        s.result = (uint *)allocate(sizeof(uint)*2*Batch, nullptr);
         result = buffers.back();
     }
     void begin(Step &s, const Token *in) {
@@ -71,7 +74,7 @@ struct Device {
         [command commit];
         [command waitUntilCompleted];
         if (command.error) throw std::runtime_error(command.error.localizedDescription.UTF8String);
-        memcpy(out, result.contents, s.outputs*sizeof(int32_t));
+        memcpy(out, result.contents, (s.outputs+s.drafts)*sizeof(int32_t));
     }
 };
 #include "engine.h"

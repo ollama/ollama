@@ -3,6 +3,7 @@
 #include "runner.h"
 #include "model.h"
 #include <cuda.h>
+#include <cublas_v2.h>
 #include <nvrtc.h>
 #include <stdexcept>
 #include <string>
@@ -18,8 +19,37 @@ static void check(CUresult r) {
 struct Device {
     CUcontext ctx = nullptr;
     CUmodule module;
+    cublasHandle_t blas = nullptr;
+    void multiply(const bf *w, const bf *x, void *out, int width, int cols, int rows, bool logits=false, int stride=sizeof(Row)/2) {
+        float alpha = 1, beta = 0;
+        auto err = cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cols, rows, width,
+            &alpha, w, CUDA_R_16BF, width, x, CUDA_R_16BF, stride, &beta,
+            out, logits ? CUDA_R_32F : CUDA_R_16BF, logits ? Vocab : stride,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (err) throw std::runtime_error("CUDA matrix multiplication failed");
+    }
+
+    // Reorder once at load. A warp reads the 16 weight rows and their
+    // block scales in the order expected by one Blackwell instruction.
+    void reorder(Expert &e, uint width, uint format) {
+        if (!grouped) return;
+        uint bytes = width/(format == MX ? 1 : 2), size = 128*D*bytes;
+        uint scales = size/(format == MX ? 32 : 8);
+        CUdeviceptr tmp = (CUdeviceptr)allocate(size+scales,nullptr);
+        CUdeviceptr dst = tmp+size;
+        void *args[] = {&e.data, &e.scales, &tmp, &dst, &bytes, &format};
+        check(cuLaunchKernel(compile("reorder"), size/4096, 1, 1, 256,1,1,0,nullptr,args,nullptr));
+        check(cuMemcpyDtoD((CUdeviceptr)e.data,tmp,size));
+        check(cuMemcpyDtoD((CUdeviceptr)e.scales,dst,scales));
+        check(cuMemFree(tmp));
+    }
+    bool grouped = false;
     using Kernel = CUfunction;
-    ~Device() { if (ctx) cuCtxDestroy(ctx); }
+    ~Device() {
+        if (ctx) cuCtxSetCurrent(ctx);
+        if (blas) cublasDestroy(blas);
+        if (ctx) cuCtxDestroy(ctx);
+    }
     void init(const char *src) {
         check(cuInit(0));
         CUdevice dev;
@@ -29,10 +59,14 @@ struct Device {
 #else
         check(cuCtxCreate(&ctx, 0, dev));
 #endif
+        if (cublasCreate(&blas)) throw std::runtime_error("cannot initialize cuBLAS");
         int major, minor;
         check(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev));
         check(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev));
+        if (major < 8) throw std::runtime_error("requires CUDA compute capability 8.0 or newer");
         std::string arch = "-arch=sm_" + std::to_string(10*major+minor);
+        grouped = major == 12 && minor == 0;
+        if (grouped) arch += "a";
         const char *opts[] = {arch.c_str(), "--use_fast_math", "-I/usr/local/cuda/include"};
         nvrtcProgram p;
         if (nvrtcCreateProgram(&p, src, "inkling.cu", 0, nullptr, nullptr))
@@ -64,7 +98,7 @@ struct Device {
     }
     void allocateIO(Step &s) {
         s.tokens = (Token *)allocate(sizeof(Token)*Batch, nullptr);
-        s.result = (uint *)allocate(sizeof(uint)*Batch, nullptr);
+        s.result = (uint *)allocate(sizeof(uint)*2*Batch, nullptr);
     }
     void *allocate(size_t bytes, const void *src) {
         CUdeviceptr p;
@@ -81,7 +115,7 @@ struct Device {
         check(cuLaunchKernel(k, rows, groups, 1, threads, 1, 1, 0, nullptr, params, nullptr));
     }
     void finish(const Step &s, int32_t *out) {
-        check(cuMemcpyDtoH(out, (CUdeviceptr)s.result, s.outputs*sizeof(int32_t)));
+        check(cuMemcpyDtoH(out, (CUdeviceptr)s.result, (s.outputs+s.drafts)*sizeof(int32_t)));
     }
 };
 #include "engine.h"

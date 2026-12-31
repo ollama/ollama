@@ -19,9 +19,9 @@ typedef unsigned char uchar;
 #endif
 
 #if defined(__METAL_VERSION__) || defined(__APPLE__)
-enum { Tile = 4 };
+enum { Tile = 16 };
 #else
-enum { Tile = 1 };
+enum { Tile = 8 };
 #endif
 
 enum { D = 2304, Vocab = 200058, Batch = InkBatch, Tail = 3 + Batch + InkRewind,
@@ -45,12 +45,33 @@ struct Layer {
     uint format, globalAttn;
 };
 
+enum { DraftWindow = 2048+Batch+InkRewind };
+enum { ContextFC = 1, ContextKV, Taps, QKV, GateUp, Selector };
+
+struct DraftLayer {
+    GPU const bf *norm[2], *taps[2], *base[2], *q, *k, *v, *qn, *kn, *o, *gate, *up, *down;
+};
+
+struct Draft {
+    GPU const bf *fc, *hidden, *norm, *selector, *pred, *succ;
+    DraftLayer layers[5];
+};
+
+struct DraftRow {
+    bf ctx[5][2][1024];
+    bf taps[4*D], h[D], normalized[D], dynamic[576], conv[D], out[D];
+    bf q[4096], k[1024], v[1024], att[4096], gate[6912], up[6912], selector[256];
+    float scores[16];
+    uint choices[16];
+};
+
 struct Row {
     float blocks[7][D], mix[3][D], message[3][D];
     bf pair[3][2*D], down[3][64], input[3][D];
     bf q[3072], rel[384], gate[3072], sink[24], dyn[2][32];
     bf attended[3072];
     float partial[24][16][130];
+    uint winners[4*((Vocab+1023)/1024)];
     float scores[128], routes[8];
     uint ids[8];
     float quant[8][D], outer[8];
@@ -65,14 +86,28 @@ struct KV {
     bf k[1024], v[1024];
 };
 
+// The eight routes of a token are distinct, so each expert sees at
+// most Batch rows. Both expert projections share the same gather list.
+struct Routes {
+    uint size, count[128], tile[128+Batch], pairs[128][Batch];
+};
+
 struct Step {
+    GPU Routes *routes;
     GPU const bf *embed, *embedNorm, *head;
     GPU const Layer *layer;
     GPU Row *rows;
-    GPU const Token *tokens;
+    GPU Token *tokens;
+    GPU const Draft *draft;
+    GPU const bf *from, *weights;
+    GPU bf *dest;
+    uint width;
+    GPU DraftRow *dr;
+    GPU KV *draftCache;
+    uint op, di, drafts, tail, draftStride;
     GPU History *history;
     GPU KV *cache;
     GPU float *logits;
     GPU uint *result;
-    uint rowsN, outputs, stride, blocks, loop, mlp, boundary;
+    uint grouped, rowsN, outputs, stride, blocks, loop, mlp, boundary;
 };

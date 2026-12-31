@@ -1,12 +1,20 @@
 #pragma once
 #include "runner.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 // Each slot owns one sequence's KV and convolution rings. Only [0,cached)
 // has been evaluated. A generated token becomes an input on the next step.
 struct Slot {
+    using Clock = std::chrono::steady_clock;
+    uint64_t request = 0;
+    Clock::time_point start, first;
+    int reused = 0, generated = 0;
+    int32_t before = -1, after = -1;
+    int copyOffset = 0;
     std::vector<int32_t> ids;
     int cached = 0, floor = 0, prompt = 0, remaining = 0;
 
@@ -23,86 +31,139 @@ struct Slot {
     }
 
     // For edits, try copying from an earlier occurrence in this request.
-    int propose(Token *dst, int slot, int limit) const {
+    int propose(Token *dst, int slot, int limit, bool promptOnly) {
         const int end = ids.size();
-        for (int j = end-5; j >= std::max(0, end-8192); --j) {
-            if (!std::equal(ids.end()-4, ids.end(), ids.begin()+j)) continue;
-            int count = std::min(limit, end-j-4);
-            for (int k = 0; k < count; ++k)
-                dst[k] = {unsigned(ids[j+4+k]), unsigned(end+k), unsigned(slot)};
-            return count;
+        int stop = promptOnly ? prompt : end;
+        if (end < 5) return 0;
+        // After a substitution, stay aligned with the same source
+        // when the three preceding tokens still match.
+        int src = end-copyOffset;
+        if (src < 4 || src >= stop || !std::equal(ids.end()-4,ids.end()-1,ids.begin()+src-4)) {
+            src = std::min(end-1, stop-1);
+            while (src >= std::max(4,end-8192) && !std::equal(ids.end()-4,ids.end(),ids.begin()+src-4)) --src;
+            if (src < std::max(4,end-8192) || (promptOnly && stop-src<16)) return 0;
         }
-        return 0;
+        copyOffset = end-src;
+        int count = std::min(limit, stop-src);
+        for (int k=0; k<count; ++k) {
+            int id = ids[src+k];
+            dst[k] = {unsigned(id == before ? after : id), unsigned(end+k), unsigned(slot)};
+        }
+        return count;
     }
 };
 
 struct Scheduler {
     std::vector<Slot> slots;
     Token rows[InkBatch], heads[InkBatch];
-    int32_t predictions[InkBatch];
+    int32_t predictions[2*InkBatch];
+    bool dflash = false;
 
-    int submit(const int32_t *ids, int n, int limit, int &reused) {
-        int best = -1;
-        reused = -1;
+    int submit(uint64_t request, const int32_t *ids, int n, int limit) {
+        int best = -1, reused = -1;
+        bool idle = true;
         for (int i = 0; i < int(slots.size()); ++i) {
             auto &s = slots[i];
-            if (s.remaining) continue;
+            if (s.remaining) { idle = false; continue; }
             int k = s.prefix(ids, n);
             if (k > reused || (k == reused && s.cached < slots[best].cached)) {
                 best = i;
                 reused = k;
             }
         }
-        if (best < 0) return -1;
+        if (best < 0) throw std::runtime_error("no free slot");
         auto &s = slots[best];
+        s.request = request;
+        s.start = Slot::Clock::now();
+        s.generated = 0;
+        s.before = -1;
+        s.copyOffset = 0;
         s.ids.assign(ids, ids+n);
         s.remaining = limit;
         s.prompt = n;
-        s.cached = reused;
+        s.cached = s.reused = reused;
         if (!reused) s.floor = 0;
-        return best;
+        // Give a burst a single admission window when waking an idle GPU.
+        // A running stream never waits for another request to arrive.
+        return idle && slots.size() > 1 ? 500 : 0;
+    }
+
+    void cancel(uint64_t request) {
+        for (auto &s : slots) if (s.request == request) s.remaining = 0;
     }
 
     template<class Forward>
-    int advance(uint64_t cancelled, Completion *out, Forward forward) {
+    int advance(Completion *out, Forward forward) {
         int active = 0;
-        for (unsigned i = 0; i < slots.size(); ++i) {
-            if (cancelled & (uint64_t(1)<<i)) slots[i].remaining = 0;
-            active += slots[i].remaining != 0;
+        bool decoding = false;
+        for (auto &s : slots) {
+            if (!s.remaining) continue;
+            ++active;
+            decoding |= s.generated > 0;
         }
         if (!active) return 0;
 
         // Keep all rows requiring the vocabulary projection at the end.
-        int n = 0, h = 0, budget = InkBatch/active;
+        int n = 0, h = 0, drafts = 0, budget = InkBatch/active;
         for (unsigned i = 0; i < slots.size(); ++i) {
             auto &s = slots[i];
             if (!s.remaining) continue;
-            int end = std::min(int(s.ids.size()), s.cached+budget);
+            // Bound the delay a new prompt can add to a running stream.
+            int chunk = decoding && !s.generated ? std::min(32, budget) : budget;
+            int end = std::min(int(s.ids.size()), s.cached+chunk);
             for (int j = s.cached; j < end; ++j) {
                 Token input{unsigned(s.ids[j]), unsigned(j), i};
-                if (j+1 < int(s.ids.size())) rows[n++] = input;
-                else {
-                    heads[h++] = input;
-                    if (end > s.prompt)
-                        h += s.propose(heads+h, i, std::min({15, budget-1, s.remaining-1}));
+                if (j+1 < int(s.ids.size())) {
+                    rows[n++] = input;
+                    continue;
+                }
+                int limit = std::min({InkCopy-1, budget-1, s.remaining-1});
+                int copied = s.generated && limit ? s.propose(heads+h+1, i, limit, dflash) : 0;
+                if (!copied && dflash && s.generated && limit >= 7) {
+                    // Anchor plus seven mask tokens, contiguous at the end.
+                    drafts += 8;
+                    for (unsigned k=0; k<8; ++k)
+                        heads[InkBatch-drafts+k] = {k ? unsigned(InkMask) : input.id, input.pos+k, i};
+                } else {
+                    heads[h] = input;
+                    h += 1+copied;
                 }
             }
             s.commit(end);
         }
         std::copy_n(heads, h, rows+n);
-        forward(rows, n+h, h, predictions);
+        std::copy_n(heads+InkBatch-drafts, drafts, rows+n+h);
+        h += drafts;
+        forward(rows, n+h, h, drafts, predictions);
+        for (int i=0; i<drafts; ++i) rows[n+h-drafts+i].id = predictions[h+i];
 
+        auto now = Slot::Clock::now();
         int count = 0;
         for (int j = 0; j < h; ++j) {
             auto &x = rows[n+j];
             auto &s = slots[x.slot];
             // One mismatch invalidates this slot's entire speculative suffix.
-            if (!s.remaining || x.pos+1 != s.ids.size() || x.id != unsigned(s.ids.back())) continue;
+            if (!s.remaining || x.pos+1 != s.ids.size()) continue;
+            if (x.id != unsigned(s.ids.back())) {
+                // A repeated edit may make the same substitution later.
+                // Apply it to future copy proposals only, never to the target.
+                if (j < h-drafts) {
+                    s.before = x.id;
+                    s.after = s.ids.back();
+                }
+                continue;
+            }
             s.commit(s.ids.size());
             int id = predictions[j];
             --s.remaining;
-            if (id == 200006) s.remaining = 0;
-            out[count++] = {int(x.slot), id, id == 200006 ? InkStop : s.remaining ? InkMore : InkLength};
+            if (id == InkEOS) s.remaining = 0;
+            if (!s.generated) s.first = now;
+            ++s.generated;
+            using namespace std::chrono;
+            int reason = id == InkEOS ? InkStop : s.remaining ? InkMore : InkLength;
+            out[count++] = {s.request, id, reason, s.reused, s.generated,
+                duration_cast<nanoseconds>(s.first-s.start).count(),
+                duration_cast<nanoseconds>(now-s.first).count()};
             if (s.remaining) s.ids.push_back(id);
         }
         return count;

@@ -1,8 +1,14 @@
 // Inkling 2 Mini, fixed shapes. One workgroup row per input token, one
 // SIMD group per dot product. Both devices use 32 lanes.
 #ifdef __METAL_VERSION__
+#include <metal_tensor>
+#include <metal_cooperative_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define PARAM constant Step &
+#define INC(x) atomic_fetch_add_explicit((device atomic_uint *)&(x),1u,memory_order_relaxed)
 #define FN inline
 #define SHARED threadgroup
+#define LOCAL threadgroup
 #define SYNC() threadgroup_barrier(mem_flags::mem_threadgroup)
 #define KERNEL(name) kernel void name(constant Step &s [[buffer(0)]], uint2 grid [[threadgroup_position_in_grid]], uint2 groups [[threadgroups_per_grid]], uint t [[thread_index_in_threadgroup]])
 #define groupX grid.y
@@ -13,8 +19,11 @@
 #define asfloat(x) as_type<float>(x)
 #define ashalf(x) as_type<half>(x)
 #else
+#define PARAM const Step &
+#define INC(x) atomicAdd(&(x),1u)
 #define FN __device__ __forceinline__
 #define SHARED __shared__
+#define LOCAL
 #define SYNC() __syncthreads()
 #define KERNEL(name) extern "C" __global__ void name(Step s)
 #define groupX blockIdx.y
@@ -42,7 +51,7 @@ FN uint simd_min(uint x) { return __reduce_min_sync(0xffffffff,x); }
 #define X s.rows[rowID]
 #define TOK s.tokens[rowID]
 #define L (*s.layer)
-#define HIST(posn) s.history[TOK.slot*Tail+((posn)%Tail)]
+#define HIST(posn) s.history[TOK.slot*s.tail+((posn)%s.tail)]
 #define CACHE(posn) s.cache[TOK.slot*s.stride+((posn)%s.stride)]
 #define PART(j) L.input[s.mlp ? 3 : (j)]
 
@@ -70,31 +79,153 @@ FN float product(GPU const bf *x, GPU const bf *w, uint lane) {
     return simd_sum(v);
 }
 
-// Read each dense weight once for up to four tokens. The one-token
-// path retains the same reduction order as the tiled path.
-struct Products { float v[4]; };
-template<int W>
-FN Products dense(GPU const Row *x, uint input, GPU const bf *w, uint n, uint lane) {
-    Products p = {};
+// Place each E2M1 nibble directly into a half. The common exponent
+// adjustment (2^14) can be applied once after the dot product.
 #ifdef __METAL_VERSION__
-    if (n>1) {
-        for (uint i=lane; i<W/4; i+=32) {
-            float4 b = float4(((GPU const bfloat4 *)w)[i]);
+FN float4 unpack4(uint packed) {
+    uint v = packed | (packed<<12);
+    uint2 pair(v,v>>8);
+    return float4(as_type<half4>(((pair & 0x00070007u)<<9) | ((pair & 0x00080008u)<<12)));
+}
+#endif
+
+FN float fp8(uchar x) {
+    unsigned short h = ((x&127u)<<7) | ((x&128u)<<8);
+    return float(ashalf(h))*256.f;
+}
+
+// A SIMD group computes 16 columns for a tile of input rows. Keep
+// single-token decoding on the simpler vector path.
+#ifdef __METAL_VERSION__
+enum { Results = 8 };
+#else
+enum { Results = 4 };
+#endif
+struct Product {
+    float v[16];
+    FN uint row(uint i, uint lane) const {
+#ifdef __METAL_VERSION__
+        return lane/2%4+lane/16*4+i/4*8;
+#else
+        return lane%4*2+i%2;
+#endif
+    }
+    FN uint col(uint i, uint lane) const {
+#ifdef __METAL_VERSION__
+        return (lane%2+lane/8%2*2)*4+i%4;
+#else
+        return lane/4+i/2*8;
+#endif
+    }
+};
+
+template<int W, bool Bank = false, bool Mx = false, uint Tiles = 1>
+FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint cols, uint lane,
+                 GPU const Row *rows = nullptr, GPU const uint *pairs = nullptr,
+                 GPU const Expert *bank = nullptr, uint base = 0) {
+    Product p = {};
+#ifdef __METAL_VERSION__
+    constexpr auto spec = mpp::tensor_ops::matmul2d_descriptor(
+        16*Tiles,16,32,false,true,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<spec,execution_simdgroup> mul;
+    auto a = mul.template get_left_input_cooperative_tensor<bf,bf,float>();
+    auto b = mul.template get_right_input_cooperative_tensor<bf,bf,float>();
+    auto d = mul.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(a)>,remove_addrspace_t<decltype(b)>,float>();
+    for (uint i=0; i<8*Tiles; i++) d[i] = 0;
+    uint r = p.row(0,lane), c = p.col(0,lane);
+    #pragma unroll 4
+    for (uint k=0; k<W; k+=32) {
+        #pragma unroll
+        for (uint h=0; h<4; h++) {
+            uint i = r+(h%2)*8, j = k+(h/2)*16+c;
+            bfloat4 xv, wv;
+            if constexpr (Bank) {
+                uint pair = pairs[min(n-1,i)], off = (base+i)*W+j;
+                device const float *src = rows[pair/8].quant[W == D ? 0 : pair%8];
+                xv = bfloat4(*(device const float4 *)(src+j));
+                if constexpr (Tiles == 2) {
+                    uint next = pairs[min(n-1,i+16)];
+                    device const float *more = rows[next/8].quant[W == D ? 0 : next%8];
+                    bfloat4 v = bfloat4(*(device const float4 *)(more+j));
+                    for (uint u=0; u<4; ++u) a[16+4*h+u] = v[u];
+                }
+                if constexpr (Mx) {
+                    uchar4 q = *(device const uchar4 *)(bank->data+off);
+                    float scale = asfloat(uint(bank->scales[off/32])<<23);
+                    for (uint z=0; z<4; z++) wv[z] = bf(fp8(q[z])*scale);
+                } else {
+                    uint q = *(device const ushort *)(bank->data+off/2);
+                    wv = bfloat4(unpack4(q)*(16384.f*fp8(bank->scales[off/16])));
+                }
+            } else {
+                xv = *(device const bfloat4 *)(x+min(n-1,i)*stride+j);
+                wv = *(device const bfloat4 *)(w+min(cols-1,i)*W+j);
+            }
+            for (uint u=0; u<4; u++) { a[4*h+u] = xv[u]; b[4*h+u] = wv[u]; }
+        }
+        mul.run(a,b,d);
+    }
+    for (uint i=0; i<8*Tiles; i++) p.v[i] = d[i];
+#else
+#if __CUDA_ARCH__ == 1200
+    if constexpr (Bank) {
+        // Both block-scaled instructions consume 32 bytes per row.
+        constexpr int bytes = Mx ? W : W/2, steps = bytes/32;
+        uint g = lane/4, j = lane%4;
+        const float *src[Tiles];
+        #pragma unroll
+        for (uint z=0; z<Tiles; ++z) {
+            uint pair = pairs[min(n-1,g+z*8)];
+            src[z] = rows[pair/8].quant[W == D ? 0 : pair%8];
+        }
+        const uint4 *codes = (const uint4 *)(bank->data+base*bytes)+lane;
+        const uchar *sw = bank->scales+(base*steps+g*2+j%2)*(Mx ? 1 : 4);
+        #pragma unroll 6
+        for (uint i=0; i<steps; i++) {
+            uint k = i*8;
+            uint4 chunk = codes[i*32];
+            uint ws = Mx ? sw[i*16] : ((const uint *)sw)[i*16];
             #pragma unroll
-            for (uint j=0; j<4; j++) if (j<n) {
-                GPU const bf *a = W==D ? x[j].input[input] : x[j].attended;
-                p.v[j] += dot(float4(((GPU const bfloat4 *)a)[i]),b);
+            for (uint z=0; z<Tiles; ++z) {
+            const uint *input = (const uint *)src[z]+j;
+            const uchar *sx = (const uchar *)src[z]+W;
+            uint xs = Mx ? sx[i] : ((const uint *)sx)[i];
+            float *acc = p.v+4*z;
+#define BLOCK_MMA(instruction) asm(instruction \
+    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},%10,{0,0},%11,{0,0};" \
+    : "+f"(acc[0]),"+f"(acc[1]),"+f"(acc[2]),"+f"(acc[3]) \
+    : "r"(chunk.x),"r"(chunk.y),"r"(chunk.z),"r"(chunk.w),"r"(input[k]),"r"(input[k+4]),"r"(ws),"r"(xs))
+            if constexpr (Mx) {
+                BLOCK_MMA("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 ");
+            } else {
+                BLOCK_MMA("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 ");
+            }
+#undef BLOCK_MMA
             }
         }
-        for (uint j=0; j<n; j++) p.v[j] = simd_sum(p.v[j]);
         return p;
     }
 #endif
-    p.v[0] = product<W>(W==D ? x->input[input] : x->attended,w,lane);
+    const uint *input = (const uint *)(x+min(n-1,lane/4)*stride)+lane%4;
+    const uint *lo = (const uint *)(w+lane/4*W)+lane%4;
+    const uint *hi = cols >= 16 ? lo+4*W : lo;
+    #pragma unroll 8
+    for (uint k=0; k<W/2; k+=8) {
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+            : "+f"(p.v[0]),"+f"(p.v[1]),"+f"(p.v[2]),"+f"(p.v[3])
+            : "r"(lo[k]),"r"(hi[k]),"r"(lo[k+4]),"r"(hi[k+4]),"r"(input[k]),"r"(input[k+4]));
+    }
+#endif
     return p;
 }
 
 KERNEL(start) {
+    if (rowID == 0) {
+        if (!t) s.routes->size = 0;
+        for (uint i=t; i<128; i+=32) s.routes->count[i] = 0;
+    }
     GPU const bf *x = s.embed + TOK.id*D;
     float scale = rms(x,t);
     for (uint i=t; i<D; i+=32)
@@ -155,12 +286,34 @@ KERNEL(prepare) {
 }
 
 KERNEL(compress) {
+    if (s.rowsN>=16) {
+        uint first = rowID*Tile, n = min(uint(Tile),s.rowsN-first), index = COL/4, col = COL%4*16;
+        Product p = dense<2*D>(s.rows[first].pair[index],sizeof(Row)/2,PART(index).down+col*2*D,n,16,LANE);
+        for (uint i=0; i<Results; ++i) {
+            uint row = p.row(i,LANE);
+            if (row<n) s.rows[first+row].down[index][col+p.col(i,LANE)] = bf(p.v[i]);
+        }
+        return;
+    }
     uint j = COL/64, i = COL%64;
     float v = product<2*D>(X.pair[j],PART(j).down+i*2*D,LANE);
     if (!LANE) X.down[j][i] = bf(v);
 }
 
 KERNEL(control) {
+    if (s.rowsN>=16) {
+        uint first = rowID*Tile, n = min(uint(Tile),s.rowsN-first), index = COL*16/D, col = COL*16%D;
+        GPU const bf *x = s.rows[first].down[index];
+        Product a = dense<64>(x,sizeof(Row)/2,PART(index).gain+col*64,n,16,LANE);
+        Product b = dense<64>(x,sizeof(Row)/2,PART(index).forget+col*64,n,16,LANE);
+        for (uint i=0; i<Results; ++i) {
+            uint row = a.row(i,LANE), c = col+a.col(i,LANE);
+            if (row>=n) continue;
+            GPU Row &z = s.rows[first+row];
+            z.mix[index][c] = z.mix[index][c]*(1.f-tanh(b.v[i]))+z.message[index][c]*tanh(a.v[i]);
+        }
+        return;
+    }
     uint j = COL/D, i = COL%D;
     float a = product<64>(X.down[j],PART(j).gain+i*64,LANE);
     float b = product<64>(X.down[j],PART(j).forget+i*64,LANE);
@@ -180,21 +333,60 @@ KERNEL(normalize_input) {
 }
 
 // All query products, K, V and (on global layers) dynamic convolution taps.
-KERNEL(project) {
-    uint i = COL, j = i<3072 ? 0 : i<3456 ? 1 : i<6528 ? 2 : i<6552 ? 3 :
-                      i<8600 ? 4+(i-6552)/1024 : 6+(i-8600)/32;
-    const uint base[8] = {0,3072,3456,6528,6552,7576,8600,8632};
+// Input and output projections write directly into the appropriate
+// history ring. Pad the 24 sinks to two tiles only in the grid.
+template<bool Output>
+FN void projection(PARAM s, uint first, uint col, uint lane) {
+    bool tile = s.rowsN > 1;
+    uint i = tile ? col*16 : col;
+    if (i >= (Output ? uint(D) : 8608+64*L.globalAttn)) return;
+    uint j = Output ? 8 : i<3072 ? 0 : i<3456 ? 1 : i<6528 ? 2 : i<6560 ? 3 :
+                          i<8608 ? 4+(i-6560)/1024 : 6+(i-8608)/32;
+    const uint base[] = {0,3072,3456,6528,6560,7584,8608,8640,0};
     i -= base[j];
+    if (j == 3 && i>=24) return;
+    uint cols = j == 3 ? 24-i : 16;
     uint part = (j<4 || !(s.loop || L.globalAttn)) ? 0 : 1+j%2;
-    uint first = Tile*rowID, n = min(s.rowsN-first,uint(Tile));
-    Products p = dense<D>(s.rows+first,part,L.proj[j]+i*D,n,LANE);
-    if (!LANE) for (uint k=0; k<n; k++) {
-        GPU Row &x = s.rows[first+k];
+    constexpr int width = Output ? 3072 : D;
+    GPU const bf *w = (Output ? L.out : L.proj[j])+i*width;
+    GPU const bf *x = Output ? s.rows[first].attended : s.rows[first].input[part];
+    uint n = min(s.rowsN-first,uint(Tile));
+    Product p = {};
+    if (tile) p = dense<width>(x,sizeof(Row)/2,w,n,cols,lane);
+    else p.v[0] = product<width>(x,w,lane);
+    #pragma unroll
+    for (uint u=0; u<Results; ++u) {
+        if (!tile && (lane || u)) continue;
+        uint k = tile ? p.row(u,lane) : 0, c = tile ? p.col(u,lane) : 0;
+        if (k >= n || c >= cols) continue;
+        GPU Row &row = s.rows[first+k];
         GPU const Token &token = s.tokens[first+k];
-        GPU bf *dst = j==0 ? x.q : j==1 ? x.rel : j==2 ? x.gate : j==3 ? x.sink :
-                      j<6 ? s.history[token.slot*Tail+token.pos%Tail].kv[j-4] : x.dyn[j-6];
-        dst[i] = bf(p.v[k]);
+        GPU History &hist = s.history[token.slot*s.tail+token.pos%s.tail];
+        GPU bf *dst = Output ? hist.residual[0] : j==0 ? row.q : j==1 ? row.rel :
+                      j==2 ? row.gate : j==3 ? row.sink : j<6 ? hist.kv[j-4] : row.dyn[j-6];
+        dst[i+c] = bf(p.v[u]);
     }
+}
+
+KERNEL(project) {
+#ifndef __METAL_VERSION__
+    if (s.rowsN >= 4) {
+        uint i = groupX*128+t;
+        HIST(TOK.pos).kv[i/1024][i%1024] = X.output[i/1024][i%1024];
+        return;
+    }
+#endif
+    projection<false>(s,Tile*rowID,COL,LANE);
+}
+KERNEL(output_proj) {
+#ifndef __METAL_VERSION__
+    if (s.rowsN >= 4) {
+        uint i = groupX*128+t;
+        HIST(TOK.pos).residual[0][i] = X.output[0][i];
+        return;
+    }
+#endif
+    projection<true>(s,Tile*rowID,COL,LANE);
 }
 
 KERNEL(prologue) {
@@ -238,24 +430,38 @@ KERNEL(prologue) {
 // Eight independent online softmax reductions per head. Only the first
 // partition includes the learned sink in its denominator.
 KERNEL(attend) {
-    uint h = groupX%24, chunk = groupX/24, part = t/32, d = LANE*4, offset = h/3*128+d;
-    uint splits = TOK.pos < 256 ? 1 : 16;
+    bool draft = s.op == QKV;
+    uint h = draft ? groupX : groupX%24, chunk = draft ? 0 : groupX/24;
+    uint part = t/32, d = LANE*4, offset = (draft ? h/4 : h/3)*128+d;
+    uint splits = draft || groupCount == 24 || TOK.pos < 256 ? 1 : 16;
     if (chunk >= splits) return;
-    uint n = L.globalAttn ? TOK.pos+1 : min(TOK.pos+1,1024u);
-    float peak = float(X.sink[h]), sum = (part || chunk) ? 0.f : 1.f;
+    uint anchor = TOK.pos-rowID%8;
+    uint n = draft ? 8+min(anchor,2048u) : L.globalAttn ? TOK.pos+1 : min(TOK.pos+1,1024u);
+    float peak = draft ? -INFINITY : float(X.sink[h]), sum = (draft || part || chunk) ? 0.f : 1.f;
     float values[4] = {0}, q[4];
-    for (uint c=0; c<4; c++) q[c] = float(X.q[h*128+d+c]);
+    GPU const bf *query = draft ? s.dr[rowID].q : X.q;
+    for (uint c=0; c<4; c++) q[c] = float(query[h*128+d+c]);
     for (uint lag=chunk*8+part; lag<n; lag+=8*splits) {
-        GPU const KV &kv = CACHE(TOK.pos-lag);
+        // The draft block is bidirectional. Only look behind its anchor
+        // when reading the cache, so rejected proposals are invisible.
+        GPU const bf *key, *value;
+        if (draft && lag<8) {
+            GPU const DraftRow &z = s.dr[rowID/8*8+lag];
+            key = z.k; value = z.v;
+        } else {
+            GPU const KV &kv = draft ? s.draftCache[(TOK.slot*5+s.di)*s.draftStride+(anchor+7-lag)%s.draftStride]
+                                     : CACHE(TOK.pos-lag);
+            key = kv.k; value = kv.v;
+        }
         float dot = 0;
-        for (uint c=0; c<4; c++) dot += q[c]*float(kv.k[offset+c]);
+        for (uint c=0; c<4; c++) dot += q[c]*float(key[offset+c]);
         float score = simd_sum(dot)*rsqrt(128.f);
-        if (lag < 1024) {
+        if (!draft && lag < 1024) {
             float a = LANE < 16 ? float(X.rel[h*16+LANE])*float(L.relative[LANE*1024+lag]) : 0.f;
             score += float(bf(simd_sum(a)));
         }
         float next = max(peak,score), keep = exp(peak-next), weight = exp(score-next);
-        for (uint c=0; c<4; c++) values[c] = values[c]*keep + weight*float(kv.v[offset+c]);
+        for (uint c=0; c<4; c++) values[c] = values[c]*keep + weight*float(value[offset+c]);
         sum = sum*keep + weight;
         peak = next;
     }
@@ -280,7 +486,8 @@ KERNEL(attend) {
     }
     for (uint c=0; c<4; c++) {
         uint i = h*128+d+c;
-        X.attended[i] = bf(float(bf(values[c]/sum))/(1.f+exp(-float(X.gate[i]))));
+        if (draft) s.dr[rowID].att[i] = bf(values[c]/sum);
+        else X.attended[i] = bf(float(bf(values[c]/sum))/(1.f+exp(-float(X.gate[i]))));
     }
 }
 
@@ -296,15 +503,6 @@ KERNEL(merge_attention) {
         sum += p[129]*w;
     }
     X.attended[i] = bf(float(bf(v/sum))/(1.f+exp(-float(X.gate[i]))));
-}
-
-KERNEL(output_proj) {
-    uint first = Tile*rowID, n = min(s.rowsN-first,uint(Tile));
-    Products p = dense<3072>(s.rows+first,0,L.out+COL*3072,n,LANE);
-    if (!LANE) for (uint k=0; k<n; k++) {
-        GPU const Token &token = s.tokens[first+k];
-        s.history[token.slot*Tail+token.pos%Tail].residual[0][COL] = bf(p.v[k]);
-    }
 }
 
 KERNEL(residual) {
@@ -337,7 +535,18 @@ KERNEL(route) {
         selected[k] = broadcast(value[pick],e%32);
         sum += selected[k];
         if (t == e%32) rank[pick] = -INFINITY;
-        if (t == 0) X.ids[k] = min(e,127u); // bound non-finite scores before accessing the bank
+        if (t == k) {
+            e = min(e,127u);
+            X.ids[k] = e;
+            if (s.grouped) {
+                uint offset = INC(s.routes->count[e]);
+                if (offset < Batch) {
+                    s.routes->pairs[e][offset] = 8*rowID+k;
+                    if (offset%(Tile*s.grouped) == 0)
+                        s.routes->tile[INC(s.routes->size)] = offset*128+e;
+                }
+            }
+        }
     }
     if (!t) for (uint k=0; k<8; k++) X.routes[k] = sum ? 8.f*selected[k]/sum : 1.f;
 }
@@ -354,6 +563,39 @@ FN float round4(float x) {
 
 // MX uses power-of-two scales. NVFP4 selects the smaller L1 error of
 // two possible scales for each group of 16, with one shared outer scale.
+#if __CUDA_ARCH__ == 1200
+extern "C" __global__ void reorder(const uint *src, const uchar *scales, uint4 *dst, uchar *sw,
+                                   uint bytes, uint format) {
+    uint i = blockIdx.x*256+t, lane = LANE, steps = bytes/32;
+    uint first = i/32/steps*16, k = i/32%steps;
+    uint j = (first+lane/4)*bytes/4+k*8+lane%4;
+    dst[i] = make_uint4(src[j],src[j+2*bytes],src[j+4],src[j+2*bytes+4]);
+    if (lane<16) {
+        uint r = (first+lane/2+(lane%2)*8)*steps+k;
+        uint a = i/32*16+lane;
+        if (format == MX) sw[a] = scales[r];
+        else ((uint *)sw)[a] = ((const uint *)scales)[r];
+    }
+}
+
+FN unsigned short e4(float a, float b) {
+    unsigned short v;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0,%2,%1;" : "=h"(v) : "f"(a),"f"(b));
+    return v;
+}
+
+FN uint e2(GPU const bf *x, float inv) {
+    uint v;
+    asm("{ .reg .b8 a,b,c,d; "
+        "cvt.rn.satfinite.e2m1x2.f32 a,%2,%1; cvt.rn.satfinite.e2m1x2.f32 b,%4,%3; "
+        "cvt.rn.satfinite.e2m1x2.f32 c,%6,%5; cvt.rn.satfinite.e2m1x2.f32 d,%8,%7; "
+        "mov.b32 %0,{a,b,c,d}; }" : "=r"(v)
+        : "f"(float(x[0])*inv),"f"(float(x[1])*inv),"f"(float(x[2])*inv),"f"(float(x[3])*inv),
+          "f"(float(x[4])*inv),"f"(float(x[5])*inv),"f"(float(x[6])*inv),"f"(float(x[7])*inv));
+    return v;
+}
+#endif
+
 KERNEL(pack_input) {
     bool down = groupCount > 1;
     uint width = down ? 1152 : D;
@@ -364,6 +606,13 @@ KERNEL(pack_input) {
             float v = float(src[i]);
             float m = simd_max(abs(v));
             float scale = m ? exp2(ceil(log2(m/448.f))) : 1.f;
+#if __CUDA_ARCH__ == 1200
+            if (s.grouped) {
+                if (!LANE) ((uchar *)dst)[width+i/32] = bits(scale)>>23;
+                if (!(i%2)) ((unsigned short *)dst)[i/2] = e4(v/scale,float(src[i+1])/scale);
+                continue;
+            }
+#endif
             dst[i] = round8(v/scale)*scale;
         }
         return;
@@ -392,25 +641,16 @@ KERNEL(pack_input) {
             err += abs(a-v[j]*(peak/1536.f));
         }
         if (err < best) {
+#if __CUDA_ARCH__ == 1200
+            if (s.grouped) {
+                ((uint2 *)dst)[t] = make_uint2(e2(src+i,inv),e2(src+i+8,inv));
+                ((uchar *)dst)[width+t] = e4(scale,scale);
+            } else
+#endif
             for (uint j=0; j<16; j++) dst[i+j] = v[j];
             best = err;
         }
     }
-}
-
-// Place each E2M1 nibble directly into a half. The common exponent
-// adjustment (2^14) can be applied once after the dot product.
-#ifdef __METAL_VERSION__
-FN float4 unpack4(uint packed) {
-    uint v = packed | (packed<<12);
-    uint2 pair(v,v>>8);
-    return float4(as_type<half4>(((pair & 0x00070007u)<<9) | ((pair & 0x00080008u)<<12)));
-}
-#endif
-
-FN float fp8(uchar x) {
-    unsigned short h = ((x&127u)<<7) | ((x&128u)<<8);
-    return float(ashalf(h))*256.f;
 }
 
 template<bool Down>
@@ -462,7 +702,35 @@ FN float expert(GPU Row &x, GPU const Expert &w, uint format, uint col, uint lan
     return sum;
 }
 
+// A tile contains routes with a common expert. One read of the weight
+// matrix serves every live row, with direct scatter back to (token, route).
+template<bool Down, uint Tiles>
+FN void grouped(PARAM s, uint tile, uint col, uint lane) {
+    if (tile >= s.routes->size) return;
+    uint info = s.routes->tile[tile], e = info%128, offset = info/128;
+    uint n = min(min(s.routes->count[e],uint(Batch))-offset,uint(Tile*Tiles));
+    GPU const uint *pairs = s.routes->pairs[e]+offset;
+    GPU const Expert *w = Down ? &L.down : &L.up;
+    constexpr int width = Down ? 1152 : D;
+    uint base = e*D+col;
+    Product p = L.format == MX ?
+        dense<width,true,true,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base) :
+        dense<width,true,false,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base);
+    #pragma unroll
+    for (uint i=0; i<Results*Tiles; ++i) {
+        uint r = p.row(i%Results,lane)+i/Results*Tile;
+        if (r >= n) continue;
+        uint pair = pairs[r];
+        GPU Row &x = s.rows[pair/8];
+        float v = p.v[i];
+        if (L.format == NV) v *= x.outer[Down ? pair%8 : 0]*w->amax[e]/(w->denom[0]*1536.f);
+        x.output[pair%8][col+p.col(i%Results,lane)] = bf(v);
+    }
+}
+
 KERNEL(expert_up) {
+    if (s.grouped>1) return grouped<false,32/Tile>(s,groupX,rowID*64+t/32*16,LANE);
+    if (s.grouped) return grouped<false,1>(s,groupX,rowID*64+t/32*16,LANE);
     float v = expert<false>(X,L.up,L.format,COL,LANE);
     if (!LANE) X.output[COL/D][COL%D] = bf(v);
 }
@@ -472,10 +740,16 @@ KERNEL(activate) {
     X.active[r][j/2] = bf(4.f*tanh(g/4.f)/(1.f+exp(-g))*(25.f*tanh(u/25.f))*X.routes[r]);
 }
 KERNEL(expert_down) {
+    if (s.grouped>1) return grouped<true,32/Tile>(s,groupX,rowID*64+t/32*16,LANE);
+    if (s.grouped) return grouped<true,1>(s,groupX,rowID*64+t/32*16,LANE);
     float v = expert<true>(X,L.down,L.format,COL,LANE);
     if (!LANE) X.output[COL/D][COL%D] = bf(v);
 }
 KERNEL(combine) {
+    if (s.grouped && rowID == 0 && groupX == 0) {
+        if (!t) s.routes->size = 0;
+        s.routes->count[t] = 0;
+    }
     uint i = groupX*128+t;
     float sum = 0;
     for (uint j=0; j<8; j++) sum += float(X.output[j][i]);
@@ -483,27 +757,76 @@ KERNEL(combine) {
 }
 
 KERNEL(head) {
-    if (COL >= Vocab) return;
     uint first = Tile*rowID, n = min(s.outputs-first,uint(Tile));
-    Products p = dense<D>(s.rows+s.rowsN-s.outputs+first,0,s.head+COL*D,n,LANE);
-    if (!LANE) for (uint k=0; k<n; k++) s.logits[(first+k)*Vocab+COL] = p.v[k];
+    GPU const bf *x = s.rows[s.rowsN-s.outputs+first].input[0];
+    if (s.outputs == 1) {
+        if (COL >= Vocab) return;
+        float val = product<D>(x,s.head+COL*D,LANE);
+        if (!LANE) s.logits[COL] = val;
+        return;
+    }
+    uint i = COL*16;
+    if (i>=Vocab) return;
+    Product p = dense<D>(x,sizeof(Row)/2,s.head+i*D,n,16,LANE);
+    for (uint u=0; u<Results; u++) {
+        uint r = p.row(u,LANE), c = i+p.col(u,LANE);
+        if (r < n && c < Vocab) s.logits[(first+r)*Vocab+c] = p.v[u];
+    }
+}
+
+// First reduce the vocabulary in parallel. For DFlash2, finding each
+// subsequent candidate only requires revisiting the last winning group.
+enum { Shards = (Vocab+255)/256 };
+FN uint bestIndex(float v, uint id, LOCAL float *scores, LOCAL uint *ids, uint lane) {
+    uint i = lane%32;
+    float peak = simd_max(v);
+    uint pick = simd_min(v==peak ? id : uint(Vocab));
+    if (!i) { scores[lane/32] = peak; ids[lane/32] = pick; }
+    SYNC();
+    peak = simd_max(i<8 ? scores[i] : -INFINITY);
+    pick = simd_min(i<8 && scores[i]==peak ? ids[i] : uint(Vocab));
+    SYNC();
+    return pick;
+}
+
+KERNEL(logit_max) {
+    SHARED float scores[8];
+    SHARED uint ids[8];
+    uint id = groupX*256+t;
+    float v = id < Vocab ? s.logits[rowID*Vocab+id] : -INFINITY;
+    uint pick = bestIndex(v,id,scores,ids,t);
+    if (!t) X.winners[groupX] = pick;
 }
 
 KERNEL(argmax) {
-    float peak = -INFINITY;
-    uint id = Vocab;
-    for (uint i=t; i<Vocab; i+=256) {
-        float v = s.logits[rowID*Vocab+i];
-        if (v>peak) { peak = v; id = i; }
-    }
     SHARED float scores[8];
-    SHARED uint ids[8];
-    float high = simd_max(peak);
-    uint pick = simd_min(peak==high ? id : uint(Vocab));
-    if (!LANE) { scores[t/32] = high; ids[t/32] = pick; }
+    SHARED uint ids[8], winners[Shards];
+    GPU const float *logits = s.logits+rowID*Vocab;
+    for (uint i=t; i<Shards; i+=256) winners[i] = X.winners[i];
     SYNC();
-    if (t>=32) return;
-    high = simd_max(t<8 ? scores[t] : -INFINITY);
-    pick = simd_min(t<8 && scores[t]==high ? ids[t] : uint(Vocab));
-    if (!t) s.result[rowID] = pick;
+    for (uint rank=0; rank<16; ++rank) {
+        float peak = -INFINITY;
+        uint id = Vocab;
+        for (uint i=t; i<Shards; i+=256) {
+            uint k = winners[i];
+            if (k < Vocab && logits[k]>peak) { peak = logits[k]; id = k; }
+        }
+        uint winner = bestIndex(peak,id,scores,ids,t);
+        if (s.op != Selector) {
+            if (!t) s.result[rowID] = winner;
+            return;
+        }
+        winner = min(winner,uint(Vocab-1));
+        float high = logits[winner];
+        if (!t) {
+            s.dr[rowID].choices[rank] = winner;
+            s.dr[rowID].scores[rank] = high;
+        }
+        uint group = winner/256, next = 256*group+t;
+        float v = next<Vocab ? logits[next] : -INFINITY;
+        if (v>high || (v==high && next<=winner)) v = -INFINITY;
+        uint pick = bestIndex(v,next,scores,ids,t);
+        if (!t) winners[group] = pick;
+        SYNC();
+    }
 }

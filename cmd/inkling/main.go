@@ -74,7 +74,7 @@ func (r *runner) chat(ctx context.Context, q api.ChatRequest, emit func(api.Chat
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	req := &request{ctx: ctx, ids: ids, maxNew: min(n, limit-len(ids)), out: make(chan result, 32)}
+	req := &request{ctx: ctx, ids: ids, maxNew: min(n, limit-len(ids)), out: make(chan result, responseBuffer)}
 	select {
 	case r.queue <- req:
 	case <-ctx.Done():
@@ -118,10 +118,10 @@ func (r *runner) chat(ctx context.Context, q api.ChatRequest, emit func(api.Chat
 			response.DoneReason = next.reason
 			response.Metrics = api.Metrics{
 				PromptEvalCount:       len(ids),
-				PromptEvalCachedCount: &req.reused,
-				PromptEvalDuration:    req.first.Sub(started),
-				EvalCount:             req.generated,
-				EvalDuration:          time.Since(req.first),
+				PromptEvalCachedCount: &next.reused,
+				PromptEvalDuration:    next.prompt,
+				EvalCount:             next.generated,
+				EvalDuration:          next.decode,
 				TotalDuration:         time.Since(started),
 			}
 			return emit(response)
@@ -167,7 +167,7 @@ func (r *runner) serve(w http.ResponseWriter, req *http.Request) {
 }
 
 func main() {
-	name := flag.String("model", "inkling-2-mini:26b-a5b-nvfp4", "Ollama model name or GGUF file")
+	name := flag.String("model", "", "Ollama model name or GGUF file (prefers installed DFlash2)")
 	n := flag.Int("n", 128, "maximum generated tokens")
 	ctx := flag.Int("ctx", 8192, "tokens per slot (0 to fit device memory)")
 	parallel := flag.Int("parallel", 1, "concurrent requests")
@@ -178,6 +178,9 @@ func main() {
 	}
 	if *ctx < 0 || *ctx > 1048576 || *parallel < 1 || *parallel > maxSlots {
 		log.Fatal("invalid context or parallelism")
+	}
+	if *name == "" {
+		*name = defaultModel()
 	}
 	r := newRunner(*name)
 	defer r.close()

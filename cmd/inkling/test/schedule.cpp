@@ -5,26 +5,27 @@ int main() {
     Scheduler s;
     s.slots.resize(2);
     Completion out[InkBatch];
-    int reuse;
     int32_t shortPrompt[] = {9}, longPrompt[InkBatch+1]{};
-    assert(s.submit(shortPrompt, 1, 2, reuse) == 0);
-    assert(s.submit(longPrompt, InkBatch+1, 1, reuse) == 1);
+    assert(s.submit(47, shortPrompt, 1, 2) > 0);
+    assert(s.submit(74, longPrompt, InkBatch+1, 1) == 0);
     int calls = 0;
-    auto step = [&](Token *x, int n, int h, int32_t *ids) {
+    auto step = [&](Token *x, int n, int h, int, int32_t *ids) {
         auto &last = x[n-1];
         assert(n <= InkBatch && h == 1);
         if (++calls == 1) assert(last.slot == 0 && last.id == 9 && n == InkBatch/2+1);
-        if (calls == 2) assert(last.slot == 0 && last.id == 10 && last.pos == 1);
+        if (calls == 2) assert(n == 33 && last.slot == 0 && last.id == 10 && last.pos == 1);
         if (calls == 3) assert(last.slot == 1 && last.pos == InkBatch);
         ids[0] = last.id+1;
     };
-    assert(s.advance(0, out, step) == 1 && out[0].id == 10);
-    assert(s.advance(0, out, step) == 1 && out[0].reason == InkLength);
-    assert(s.advance(0, out, step) == 1 && out[0].id == 1);
-    assert(s.submit(longPrompt, InkBatch+1, 1, reuse) == 1 && reuse == InkBatch);
-    assert(s.advance(2, out, step) == 0 && calls == 3);
+    assert(s.advance(out, step) == 1 && out[0].id == 10 && out[0].request == 47);
+    assert(s.advance(out, step) == 1 && out[0].reason == InkLength);
+    assert(s.advance(out, step) == 1 && out[0].id == 1 && out[0].request == 74);
+    s.submit(99, longPrompt, InkBatch+1, 1);
+    assert(s.slots[1].reused == InkBatch);
+    s.cancel(99);
+    assert(s.advance(out, step) == 0 && calls == 3);
 
-    auto &slot = s.slots[1];
+    Slot slot;
     slot.ids.assign(InkRewind+100, 0);
     slot.commit(slot.ids.size());
     assert(slot.prefix(slot.ids.data(), 101) == 100);
@@ -34,20 +35,67 @@ int main() {
     // Match one draft token, reject the second, then stop. No later
     // prediction from that same block should be emitted or reused.
     int32_t prompt[] = {1,2,3,4,5,6,7,8,1,2,3};
-    assert(s.submit(prompt, 11, 10, reuse) == 0);
+    s.submit(23, prompt, 11, 10);
     calls = 0;
-    auto predict = [&](Token *x, int n, int h, int32_t *ids) {
+    auto predict = [&](Token *x, int n, int h, int, int32_t *ids) {
         if (++calls == 1) ids[0] = 4;
         else if (calls == 2) {
             assert(n == h && h >= 4 && x[1].id == 5 && x[2].id == 6);
             ids[0] = 5;
             ids[1] = 9;
         } else {
-            assert(n == 1 && x[0].id == 9 && x[0].pos == 13);
+            assert(n >= 1 && x[0].id == 9 && x[0].pos == 13);
             ids[0] = 200006;
         }
     };
-    assert(s.advance(0, out, predict) == 1);
-    assert(s.advance(0, out, predict) == 2 && out[1].id == 9);
-    assert(s.advance(0, out, predict) == 1 && out[0].reason == InkStop);
+    assert(s.advance(out, predict) == 1);
+    assert(s.advance(out, predict) == 2 && out[1].id == 9);
+    assert(s.advance(out, predict) == 1 && out[0].reason == InkStop);
+    assert(out[0].request == 23 && out[0].generated == 4 && out[0].decode_ns >= 0);
+
+    // DFlash verification handles each request independently, even when
+    // a different request stops in the middle of its eight-row block.
+    Scheduler both;
+    both.dflash = true;
+    both.slots.resize(2);
+    both.submit(401, shortPrompt, 1, 9);
+    both.submit(402, shortPrompt, 1, 9);
+    auto initial = [](Token *, int n, int h, int drafts, int32_t *ids) {
+        assert(n == 2 && h == 2 && !drafts);
+        ids[0] = 10;
+        ids[1] = 20;
+    };
+    assert(both.advance(out, initial) == 2);
+    auto verify = [](Token *x, int n, int h, int drafts, int32_t *ids) {
+        assert(n == 16 && h == 16 && drafts == 16);
+        for (int i=0; i<n; ++i) {
+            int value = (x[i].slot ? 20 : 10) + i%8;
+            assert(x[i].pos == i%8+1 && x[i].id == (i%8 ? 200056 : value));
+            ids[i+h] = value;
+            ids[i] = value == 21 ? 200006 : value+1;
+        }
+    };
+    assert(both.advance(out,verify) == 10);
+    assert(both.slots[0].cached == 9 && both.slots[1].cached == 3);
+    int stopped = 0, limited = 0;
+    for (int i=0; i<10; ++i) {
+        if (out[i].reason == InkStop) stopped = out[i].request;
+        if (out[i].reason == InkLength) limited = out[i].request;
+    }
+    assert(stopped == 402 && limited == 401);
+
+    // Learn a one-token substitution, then immediately resume copying.
+    // A second occurrence is only a proposal. The target can still reject it.
+    Slot edit;
+    for (int i=0; i<64; ++i) edit.ids.push_back(i);
+    edit.prompt = edit.ids.size();
+    edit.ids[25] = 4;
+    edit.ids.insert(edit.ids.end(), {0,1,2,3});
+    Token proposed[InkCopy];
+    assert(edit.propose(proposed, 0, InkCopy, true) == 60 && proposed[0].id == 4);
+    edit.before = 4;
+    edit.after = 99;
+    edit.ids.push_back(99);
+    assert(edit.propose(proposed, 0, InkCopy, true) == 59);
+    assert(proposed[0].id == 5 && proposed[20].id == 99);
 }

@@ -11,17 +11,18 @@ import (
 )
 
 type request struct {
-	ctx                       context.Context
-	ids                       []int32
-	maxNew, reused, generated int
-	first                     time.Time
-	out                       chan result
+	ctx    context.Context
+	ids    []int32
+	maxNew int
+	out    chan result
 }
 
 type result struct {
-	id     int32
-	reason string
-	err    error
+	id                int32
+	reused, generated int
+	prompt, decode    time.Duration
+	reason            string
+	err               error
 }
 
 func (q *request) send(v result) bool {
@@ -38,60 +39,68 @@ func (q *request) send(v result) bool {
 // One goroutine owns the device. C++ copies the prompt on submit and
 // returns all verified tokens for all streams in a single call per step.
 func (r *runner) run(parallel int) {
-	clients := make([]*request, parallel)
+	clients := make(map[C.uint64_t]*request)
 	var out [C.InkBatch]C.Completion
-	active := 0
-	var cancel C.uint64_t
+	var seq C.uint64_t
+	cancel := func(id C.uint64_t) {
+		C.cancel_request(r.ptr, id)
+		delete(clients, id)
+	}
 	for {
-		for cancel == 0 && active < parallel && (active == 0 || len(r.queue) > 0) {
-			q, ok := <-r.queue
+		var deadline <-chan time.Time
+	admit:
+		for len(clients) < parallel && (len(clients) == 0 || len(r.queue) > 0 || deadline != nil) {
+			var q *request
+			var ok bool
+			select {
+			case q, ok = <-r.queue:
+			case <-deadline:
+				break admit
+			}
 			if !ok {
 				return
 			}
 			if q.ctx.Err() != nil {
 				continue
 			}
-			var slot, reused C.int
-			if err := check(C.submit(r.ptr, (*C.int32_t)(&q.ids[0]), C.int(len(q.ids)), C.int(q.maxNew), &slot, &reused)); err != nil {
+			var wait C.int
+			seq++
+			if err := check(C.submit(r.ptr, seq, (*C.int32_t)(&q.ids[0]), C.int(len(q.ids)), C.int(q.maxNew), &wait)); err != nil {
 				q.send(result{err: err})
 				continue
 			}
-			q.reused = int(reused)
-			clients[slot] = q
-			active++
+			clients[seq] = q
+			if wait > 0 {
+				deadline = time.After(time.Duration(wait) * time.Microsecond)
+			}
 		}
-		for i, q := range clients {
-			if q != nil && q.ctx.Err() != nil {
-				cancel |= 1 << i
+		for id, q := range clients {
+			if q.ctx.Err() != nil {
+				cancel(id)
 			}
 		}
 		var count C.int
-		err := check(C.advance(r.ptr, cancel, &out[0], &count))
-		for i, q := range clients {
-			if q != nil && (err != nil || cancel&(1<<i) != 0) {
-				if err != nil && cancel&(1<<i) == 0 {
-					q.send(result{err: err})
-				}
-				clients[i] = nil
-				active--
+		if err := check(C.advance(r.ptr, &out[0], &count)); err != nil {
+			for _, q := range clients {
+				q.send(result{err: err})
 			}
+			clear(clients)
+			continue
 		}
-		cancel = 0
 		for _, v := range out[:count] {
-			q := clients[v.slot]
-			if cancel&(1<<v.slot) != 0 {
+			q := clients[v.request]
+			if q == nil {
 				continue
 			}
-			if q.generated == 0 {
-				q.first = time.Now()
+			next := result{
+				id: int32(v.id), reason: [...]string{"", "stop", "length"}[v.reason],
+				generated: int(v.generated), reused: int(v.reused),
+				prompt: time.Duration(v.prompt_ns), decode: time.Duration(v.decode_ns),
 			}
-			q.generated++
-			reason := [...]string{"", "stop", "length"}[v.reason]
-			if !q.send(result{id: int32(v.id), reason: reason}) {
-				cancel |= 1 << v.slot
-			} else if reason != "" {
-				clients[v.slot] = nil
-				active--
+			if !q.send(next) {
+				cancel(v.request)
+			} else if next.reason != "" {
+				delete(clients, v.request)
 			}
 		}
 	}

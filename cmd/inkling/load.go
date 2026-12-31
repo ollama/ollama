@@ -7,7 +7,7 @@ package main
 #cgo darwin CXXFLAGS: -x objective-c++
 #cgo darwin LDFLAGS: -framework Foundation -framework Metal
 #cgo linux CXXFLAGS: -I/usr/local/cuda/include
-#cgo linux LDFLAGS: -L/usr/local/cuda/lib64 -lcuda -lnvrtc
+#cgo linux LDFLAGS: -L/usr/local/cuda/lib64 -lcuda -lnvrtc -lcublas
 #include <stdlib.h>
 #include "runner.h"
 */
@@ -29,6 +29,15 @@ import (
 )
 
 const maxSlots = C.InkSlots
+const responseBuffer = C.InkCopy
+
+func defaultModel() string {
+	const draft = "inkling-2-mini:26b-a5b-dflash2-nvfp4"
+	if _, err := manifest.ParseNamedManifest(model.ParseName(draft)); err == nil {
+		return draft
+	}
+	return "inkling-2-mini:26b-a5b-nvfp4"
+}
 
 //go:embed runner.h
 var header string
@@ -38,6 +47,12 @@ var layout string
 
 //go:embed kernels.inc
 var kernels string
+
+//go:embed dflash.inc
+var dflash string
+
+//go:embed prefill.inc
+var prefill string
 
 type runner struct {
 	ptr      *C.Runner
@@ -76,8 +91,11 @@ func (r *runner) safetensors(m *manifest.Manifest) error {
 	if len(cfg.Architectures) != 1 || cfg.Architectures[0] != "Inkling2LoopForConditionalGeneration" {
 		return errors.New("expected Inkling 2 Mini")
 	}
+	var draft struct{ Architectures []string }
+	hasDraft := m.ReadConfigJSON("draft/config.json", &draft) == nil &&
+		len(draft.Architectures) == 1 && draft.Architectures[0] == "DFlash2DraftModel"
 	for _, l := range m.TensorLayers() {
-		if !strings.HasPrefix(l.Name, "model.llm.") {
+		if !strings.HasPrefix(l.Name, "model.llm.") && !(hasDraft && strings.HasPrefix(l.Name, "draft.")) {
 			continue
 		}
 		path, err := manifest.BlobsPath(l.Digest)
@@ -198,7 +216,10 @@ func (r *runner) load(name string, context, slots int) error {
 		}
 		gg = 1
 	}
-	src := C.CString(header + layout + "\n" + kernels)
+	if eos := r.tok.EOSTokens(); len(eos) != 1 || eos[0] != C.InkEOS {
+		return errors.New("unexpected Inkling end token")
+	}
+	src := C.CString(header + layout + "\n" + kernels + "\n" + dflash + "\n" + prefill)
 	defer C.free(unsafe.Pointer(src))
 	if err := check(C.load(r.ptr, src, gg, C.int(context), C.int(slots))); err != nil {
 		return err

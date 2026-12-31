@@ -20,6 +20,20 @@ struct Weights {
     bool gguf;
     std::unordered_map<string, Tensor> files;
     string prefix, block;
+    Layer layers[25]{};
+    Draft drafter{};
+
+    std::vector<uchar> raw(const string &key, size_t bytes, string type) {
+        auto it = files.find(key);
+        if (it == files.end()) throw runtime_error("missing "+key);
+        auto &t = it->second;
+        if (t.type != type || t.bytes != int64_t(bytes)) throw runtime_error("invalid tensor "+key);
+        std::unique_ptr<FILE, int (*)(FILE *)> f(fopen(t.path.c_str(), "rb"), fclose);
+        std::vector<uchar> data(bytes);
+        if (!f || fseeko(f.get(), t.offset, SEEK_SET) || fread(data.data(), 1, bytes, f.get()) != bytes)
+            throw runtime_error("cannot read " + key);
+        return data;
+    }
 
     // GGUF's dense matrices are Q8_0 and its small weights are F32. Convert
     // those once. The much larger experts stay packed in their native format.
@@ -32,10 +46,7 @@ struct Weights {
         size_t bytes = q8 ? count / 32 * 34 : fp ? count * 4 : count * sizeof(T);
         if ((!q8 && !fp && type != t.type) || t.bytes != int64_t(bytes))
             throw runtime_error("unexpected type or size for " + key + " (" + t.type + ")");
-        std::unique_ptr<FILE, int (*)(FILE *)> f(fopen(t.path.c_str(), "rb"), fclose);
-        std::vector<uchar> data(bytes);
-        if (!f || fseeko(f.get(), t.offset, SEEK_SET) || fread(data.data(), 1, bytes, f.get()) != bytes)
-            throw runtime_error("cannot read " + key);
+        auto data = raw(key,bytes,t.type);
         if (!fp && !q8) return (T *)gpu.allocate(bytes, data.data());
 
         std::vector<bf> converted(count);
@@ -63,7 +74,10 @@ struct Weights {
     }
 
     bf *weight(string st, string gg, size_t n) {
-        return read<bf>(gguf ? block+gg+".weight" : prefix+st, n, "BF16");
+        auto key = gguf ? block+gg+".weight" : prefix+st;
+        if (auto it = files.find(key); it != files.end() && it->second.type == "U32")
+            return affine(key, n);
+        return read<bf>(key, n, "BF16");
     }
     float *query(string st, string gg, size_t n) {
         return read<float>(gguf ? block+gg : st, n, "F32");
@@ -79,6 +93,9 @@ struct Weights {
         } else {
             e.data = read<uchar>(key, format == MX ? n : n/2, "U32");
             e.scales = read<uchar>(key+"_scale", n/(format == MX ? 32 : 16), "U8");
+#ifndef __APPLE__
+            gpu.reorder(e,width,format);
+#endif
             if (format == NV) {
                 e.amax = read<float>(key+"_amax", 128, "F32");
                 e.denom = read<float>(key+"_outer_scale_denominator", 1, "F32");
@@ -87,11 +104,68 @@ struct Weights {
         return e;
     }
 
+    // DFlash2 projections use group-64 affine bytes. Expand them once and
+    // share the target's BF16 matrix kernels for all its projections.
+    bf *affine(const string &key, size_t n) {
+        if (n%64) throw runtime_error("invalid affine group size");
+        auto data = raw(key, n, "U32");
+        auto scales = raw(key+".scale", n/32, "BF16");
+        auto biases = raw(key+".bias", n/32, "BF16");
+        auto value = [](const uchar *p) {
+            float f = 0;
+            memcpy((uchar *)&f+2, p, 2);
+            return f;
+        };
+        std::vector<bf> w(n);
+        for (size_t i=0; i<n; i+=64) {
+            float scale = value(scales.data()+i/32), bias = value(biases.data()+i/32);
+            for (int j=0; j<64; ++j) {
+                float x = data[i+j]*scale+bias;
+                uint bits;
+                memcpy(&bits, &x, 4);
+                w[i+j] = (bits+0x7fff+((bits>>16)&1))>>16;
+            }
+        }
+        return (bf *)gpu.allocate(n*2,w.data());
+    }
+
+    Draft *draft() {
+        if (!files.count("draft.fc.weight")) return nullptr;
+        auto linear = [&](string name, size_t n) { return affine(prefix+name+".weight", n); };
+        Draft &d = drafter;
+        prefix = "draft.";
+        d.fc = linear("fc",4*D*D);
+        d.hidden = weight("hidden_norm.weight","",D);
+        d.norm = weight("norm.weight","",D);
+        d.selector = linear("candidate_selector.hidden_projection",256*D);
+        d.pred = weight("candidate_selector.predecessor_codebook","",201024*256);
+        d.succ = weight("candidate_selector.successor_codebook","",201024*256);
+        for (int i=0; i<5; i++) {
+            auto &l = d.layers[i];
+            prefix = "draft.layers."+to_string(i)+".";
+            for (int j=0; j<2; ++j) {
+                string c = j ? "mlp_conv." : "attention_conv.";
+                l.base[j] = weight(c+"base_kernel","",4*D);
+                l.taps[j] = linear(c+"kernel_projection",576*D);
+                l.norm[j] = weight(j ? "post_attention_layernorm.weight" : "input_layernorm.weight","",D);
+            }
+            l.q = linear("self_attn.q_proj",4096*D);
+            l.k = linear("self_attn.k_proj",1024*D);
+            l.v = linear("self_attn.v_proj",1024*D);
+            l.qn = weight("self_attn.q_norm.weight","",128);
+            l.kn = weight("self_attn.k_norm.weight","",128);
+            l.o = linear("self_attn.o_proj",4096*D);
+            l.up = linear("mlp.up_proj",6912*D);
+            l.gate = linear("mlp.gate_proj",6912*D);
+            l.down = linear("mlp.down_proj",6912*D);
+        }
+        return (Draft *)gpu.allocate(sizeof(d),&d);
+    }
+
     Layer *bind(Step &s) {
         s.embed = weight("embed.weight", "token_embd", 201024*D);
         s.embedNorm = weight("embed_norm.weight", "token_embd_norm", D);
         s.head = weight("unembed.weight", "output", 201024*D);
-        Layer layers[25]{};
         auto &final = layers[24].input[0];
         final.norm = weight("norm.weight", "output_norm", D);
         final.query = query("attn_res.output_query", "output_res_query.weight", D);
