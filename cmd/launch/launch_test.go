@@ -358,6 +358,9 @@ func setLaunchTestHome(t *testing.T, dir string) {
 	t.Setenv("HOME", dir)
 	t.Setenv("TMPDIR", dir)
 	t.Setenv("USERPROFILE", dir)
+	for _, key := range []string{"OPENCLAW_HOME", "OPENCLAW_STATE_DIR", "OPENCLAW_CONFIG_PATH", "OPENCLAW_PROFILE"} {
+		t.Setenv(key, "")
+	}
 }
 
 func writeFakeBinary(t *testing.T, dir, name string) {

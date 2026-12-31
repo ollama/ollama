@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -256,15 +257,12 @@ func (c *Openclaw) runChannelSetupPreflight(bin string) error {
 // channelsConfigured reports whether local OpenClaw config contains at least
 // one meaningfully configured channel entry.
 func (c *Openclaw) channelsConfigured() bool {
-	home, err := os.UserHomeDir()
+	paths, err := openclawConfigPaths()
 	if err != nil {
 		return false
 	}
 
-	for _, path := range []string{
-		filepath.Join(home, ".openclaw", "openclaw.json"),
-		filepath.Join(home, ".clawdbot", "clawdbot.json"),
-	} {
+	for _, path := range paths {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -303,15 +301,12 @@ func (c *Openclaw) channelsConfigured() bool {
 // gatewayInfo reads the gateway auth token and port from the OpenClaw config.
 func (c *Openclaw) gatewayInfo() (token string, port int) {
 	port = defaultGatewayPort
-	home, err := os.UserHomeDir()
+	paths, err := openclawConfigPaths()
 	if err != nil {
 		return "", port
 	}
 
-	for _, path := range []string{
-		filepath.Join(home, ".openclaw", "openclaw.json"),
-		filepath.Join(home, ".clawdbot", "clawdbot.json"),
-	} {
+	for _, path := range paths {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -389,11 +384,85 @@ func openclawInstallEnv() []string {
 }
 
 func openclawPluginStageDir() string {
-	home, err := os.UserHomeDir()
+	stateDir, err := openclawStateDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".openclaw", "plugin-runtime-deps")
+	return filepath.Join(stateDir, "plugin-runtime-deps")
+}
+
+var openclawProfilePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+func openclawHome() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	if dir := strings.TrimSpace(os.Getenv("OPENCLAW_HOME")); dir != "" {
+		return expandOpenclawPath(dir, home)
+	}
+	return home, nil
+}
+
+func openclawStateDir() (string, error) {
+	home, err := openclawHome()
+	if err != nil {
+		return "", err
+	}
+	if dir := strings.TrimSpace(os.Getenv("OPENCLAW_STATE_DIR")); dir != "" {
+		return expandOpenclawPath(dir, home)
+	}
+	profile := strings.TrimSpace(os.Getenv("OPENCLAW_PROFILE"))
+	if openclawProfilePattern.MatchString(profile) && !strings.EqualFold(profile, "default") {
+		return filepath.Join(home, ".openclaw-"+profile), nil
+	}
+	return filepath.Join(home, ".openclaw"), nil
+}
+
+func openclawConfigPaths() ([]string, error) {
+	home, err := openclawHome()
+	if err != nil {
+		return nil, err
+	}
+	if path := strings.TrimSpace(os.Getenv("OPENCLAW_CONFIG_PATH")); path != "" {
+		path, err := expandOpenclawPath(path, home)
+		if err != nil {
+			return nil, err
+		}
+		return []string{path}, nil
+	}
+	stateDir, err := openclawStateDir()
+	if err != nil {
+		return nil, err
+	}
+	paths := []string{filepath.Join(stateDir, "openclaw.json")}
+	if stateDir == filepath.Join(home, ".openclaw") {
+		paths = append(paths, filepath.Join(home, ".clawdbot", "clawdbot.json"))
+	}
+	return paths, nil
+}
+
+func readOpenclawConfig() ([]byte, error) {
+	paths, err := openclawConfigPaths()
+	if err != nil {
+		return nil, err
+	}
+	var data []byte
+	for _, path := range paths {
+		if data, err = os.ReadFile(path); err == nil {
+			return data, nil
+		}
+	}
+	return nil, err
+}
+
+func expandOpenclawPath(path, home string) (string, error) {
+	if path == "~" {
+		path = home
+	} else if strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
+		path = filepath.Join(home, path[2:])
+	}
+	return filepath.Abs(path)
 }
 
 // portOpen checks if a TCP port is currently accepting connections.
@@ -432,22 +501,12 @@ func windowsHint(err error) error {
 // onboarded checks if OpenClaw onboarding wizard was completed
 // by looking for the wizard.lastRunAt marker in the config
 func (c *Openclaw) onboarded() bool {
-	home, err := os.UserHomeDir()
+	config := make(map[string]any)
+	data, err := readOpenclawConfig()
 	if err != nil {
 		return false
 	}
-
-	configPath := filepath.Join(home, ".openclaw", "openclaw.json")
-	legacyPath := filepath.Join(home, ".clawdbot", "clawdbot.json")
-
-	config := make(map[string]any)
-	if data, err := os.ReadFile(configPath); err == nil {
-		_ = json.Unmarshal(data, &config)
-	} else if data, err := os.ReadFile(legacyPath); err == nil {
-		_ = json.Unmarshal(data, &config)
-	} else {
-		return false
-	}
+	_ = json.Unmarshal(data, &config)
 
 	// Check for wizard.lastRunAt marker (set when onboarding completes)
 	wizard, _ := config["wizard"].(map[string]any)
@@ -463,17 +522,17 @@ func (c *Openclaw) onboarded() bool {
 // without forcing an interactive re-pair. Only patches the local device,
 // not remote ones. Best-effort: silently returns on any error.
 func patchDeviceScopes() {
-	home, err := os.UserHomeDir()
+	stateDir, err := openclawStateDir()
 	if err != nil {
 		return
 	}
 
-	deviceID := readLocalDeviceID(home)
+	deviceID := readLocalDeviceID(stateDir)
 	if deviceID == "" {
 		return
 	}
 
-	path := filepath.Join(home, ".openclaw", "devices", "paired.json")
+	path := filepath.Join(stateDir, "devices", "paired.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
@@ -525,8 +584,8 @@ func patchDeviceScopes() {
 }
 
 // readLocalDeviceID reads the local device ID from openclaw's identity file.
-func readLocalDeviceID(home string) string {
-	data, err := os.ReadFile(filepath.Join(home, ".openclaw", "identity", "device-auth.json"))
+func readLocalDeviceID(stateDir string) string {
+	data, err := os.ReadFile(filepath.Join(stateDir, "identity", "device-auth.json"))
 	if err != nil {
 		return ""
 	}
@@ -637,14 +696,14 @@ func ensureOpenclawInstalled() (string, error) {
 }
 
 func (c *Openclaw) Paths() []string {
-	home, _ := os.UserHomeDir()
-	p := filepath.Join(home, ".openclaw", "openclaw.json")
-	if _, err := os.Stat(p); err == nil {
-		return []string{p}
+	paths, err := openclawConfigPaths()
+	if err != nil {
+		return nil
 	}
-	legacy := filepath.Join(home, ".clawdbot", "clawdbot.json")
-	if _, err := os.Stat(legacy); err == nil {
-		return []string{legacy}
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			return []string{p}
+		}
 	}
 	return nil
 }
@@ -654,22 +713,18 @@ func (c *Openclaw) Edit(models []LaunchModel) error {
 		return nil
 	}
 
-	home, err := os.UserHomeDir()
+	paths, err := openclawConfigPaths()
 	if err != nil {
 		return err
 	}
-
-	configPath := filepath.Join(home, ".openclaw", "openclaw.json")
-	legacyPath := filepath.Join(home, ".clawdbot", "clawdbot.json")
+	configPath := paths[0]
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
 		return err
 	}
 
 	// Read into map[string]any to preserve unknown fields
 	config := make(map[string]any)
-	if data, err := os.ReadFile(configPath); err == nil {
-		_ = json.Unmarshal(data, &config)
-	} else if data, err := os.ReadFile(legacyPath); err == nil {
+	if data, err := readOpenclawConfig(); err == nil {
 		_ = json.Unmarshal(data, &config)
 	}
 
@@ -757,11 +812,11 @@ func (c *Openclaw) Edit(models []LaunchModel) error {
 // clearSessionModelOverride removes per-session model overrides from the main
 // agent session so the global primary model takes effect on the next TUI launch.
 func clearSessionModelOverride(primary string) {
-	home, err := os.UserHomeDir()
+	stateDir, err := openclawStateDir()
 	if err != nil {
 		return
 	}
-	path := filepath.Join(home, ".openclaw", "agents", "main", "sessions", "sessions.json")
+	path := filepath.Join(stateDir, "agents", "main", "sessions", "sessions.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
@@ -798,11 +853,11 @@ func clearSessionModelOverride(primary string) {
 // the bundled "ollama" plugin instead, so we migrate stale config and ensure
 // fresh installs select the bundled provider.
 func configureOllamaWebSearch() {
-	home, err := os.UserHomeDir()
+	paths, err := openclawConfigPaths()
 	if err != nil {
 		return
 	}
-	configPath := filepath.Join(home, ".openclaw", "openclaw.json")
+	configPath := paths[0]
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return
@@ -961,17 +1016,19 @@ func openclawModelConfig(model LaunchModel) (map[string]any, bool) {
 }
 
 func (c *Openclaw) Models() []string {
-	home, err := os.UserHomeDir()
+	paths, err := openclawConfigPaths()
 	if err != nil {
 		return nil
 	}
 
-	config, err := fileutil.ReadJSON(filepath.Join(home, ".openclaw", "openclaw.json"))
-	if err != nil {
-		config, err = fileutil.ReadJSON(filepath.Join(home, ".clawdbot", "clawdbot.json"))
-		if err != nil {
-			return nil
+	var config map[string]any
+	for _, path := range paths {
+		if config, err = fileutil.ReadJSON(path); err == nil {
+			break
 		}
+	}
+	if err != nil {
+		return nil
 	}
 
 	modelsSection, _ := config["models"].(map[string]any)
