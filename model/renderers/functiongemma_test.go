@@ -501,6 +501,125 @@ func TestFunctionGemmaRenderer(t *testing.T) {
 			},
 			expected: "<bos><start_of_turn>developer\nYou can do function calling with the following functions:<start_function_declaration>declaration:test{description:<escape>Test<escape>,parameters:{properties:{items:{description:<escape>List of items<escape>,type:<escape>ARRAY<escape>}},type:<escape>OBJECT<escape>}}<end_function_declaration><end_of_turn>\n<start_of_turn>user\nTest<end_of_turn>\n<start_of_turn>model\n",
 		},
+		{
+			name: "nested_object_param",
+			messages: []api.Message{
+				{Role: "user", Content: "Book"},
+			},
+			tools: []api.Tool{
+				{
+					Type: "function",
+					Function: api.ToolFunction{
+						Name:        "book",
+						Description: "Book a trip",
+						Parameters: api.ToolFunctionParameters{
+							Type:     "object",
+							Required: []string{"traveler"},
+							Properties: testPropsMap(map[string]api.ToolProperty{
+								"traveler": {
+									Type:        api.PropertyType{"object"},
+									Description: "Person",
+									Required:    []string{"name"},
+									Properties: testPropsMap(map[string]api.ToolProperty{
+										"name": {Type: api.PropertyType{"string"}, Description: "Name"},
+										"age":  {Type: api.PropertyType{"integer"}, Description: "Age"},
+									}),
+								},
+							}),
+						},
+					},
+				},
+			},
+			expected: "<bos><start_of_turn>developer\nYou can do function calling with the following functions:<start_function_declaration>declaration:book{description:<escape>Book a trip<escape>,parameters:{properties:{traveler:{description:<escape>Person<escape>,properties:{age:{description:<escape>Age<escape>,type:<escape>INTEGER<escape>},name:{description:<escape>Name<escape>,type:<escape>STRING<escape>}},required:[<escape>name<escape>],type:<escape>OBJECT<escape>}},required:[<escape>traveler<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration><end_of_turn>\n<start_of_turn>user\nBook<end_of_turn>\n<start_of_turn>model\n",
+		},
+		{
+			name: "array_of_strings_param",
+			messages: []api.Message{
+				{Role: "user", Content: "Book"},
+			},
+			tools: []api.Tool{
+				{
+					Type: "function",
+					Function: api.ToolFunction{
+						Name:        "book",
+						Description: "Book a trip",
+						Parameters: api.ToolFunctionParameters{
+							Type:     "object",
+							Required: []string{"tags"},
+							Properties: testPropsMap(map[string]api.ToolProperty{
+								"tags": {
+									Type:        api.PropertyType{"array"},
+									Description: "Tags",
+									Items:       map[string]any{"type": "string"},
+								},
+							}),
+						},
+					},
+				},
+			},
+			expected: "<bos><start_of_turn>developer\nYou can do function calling with the following functions:<start_function_declaration>declaration:book{description:<escape>Book a trip<escape>,parameters:{properties:{tags:{description:<escape>Tags<escape>,items:{type:<escape>STRING<escape>},type:<escape>ARRAY<escape>}},required:[<escape>tags<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration><end_of_turn>\n<start_of_turn>user\nBook<end_of_turn>\n<start_of_turn>model\n",
+		},
+		{
+			name: "array_of_nullable_strings_param",
+			messages: []api.Message{
+				{Role: "user", Content: "Book"},
+			},
+			tools: []api.Tool{
+				{
+					Type: "function",
+					Function: api.ToolFunction{
+						Name:        "book",
+						Description: "Book a trip",
+						Parameters: api.ToolFunctionParameters{
+							Type:     "object",
+							Required: []string{"tags"},
+							Properties: testPropsMap(map[string]api.ToolProperty{
+								"tags": {
+									Type:        api.PropertyType{"array"},
+									Description: "Tags",
+									Items:       map[string]any{"type": []any{"string", "null"}},
+								},
+							}),
+						},
+					},
+				},
+			},
+			expected: "<bos><start_of_turn>developer\nYou can do function calling with the following functions:<start_function_declaration>declaration:book{description:<escape>Book a trip<escape>,parameters:{properties:{tags:{description:<escape>Tags<escape>,items:{type:[<escape>STRING<escape>,<escape>NULL<escape>]},type:<escape>ARRAY<escape>}},required:[<escape>tags<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration><end_of_turn>\n<start_of_turn>user\nBook<end_of_turn>\n<start_of_turn>model\n",
+		},
+		{
+			name: "array_of_objects_param",
+			messages: []api.Message{
+				{Role: "user", Content: "Book"},
+			},
+			tools: []api.Tool{
+				{
+					Type: "function",
+					Function: api.ToolFunction{
+						Name:        "book",
+						Description: "Book a trip",
+						Parameters: api.ToolFunctionParameters{
+							Type:     "object",
+							Required: []string{"stops"},
+							Properties: testPropsMap(map[string]api.ToolProperty{
+								"stops": {
+									Type:        api.PropertyType{"array"},
+									Description: "Stops",
+									Items: map[string]any{
+										"type":     "object",
+										"required": []any{"city", "nights"},
+										"properties": map[string]any{
+											"city":   map[string]any{"type": "string", "description": "City"},
+											"nights": map[string]any{"type": "integer", "description": "Nights"},
+										},
+									},
+								},
+							}),
+						},
+					},
+				},
+			},
+			expected: "<bos><start_of_turn>developer\nYou can do function calling with the following functions:<start_function_declaration>declaration:book{description:<escape>Book a trip<escape>,parameters:{properties:{stops:{description:<escape>Stops<escape>,items:{properties:{city:{description:<escape>City<escape>,type:<escape>STRING<escape>},nights:{description:<escape>Nights<escape>,type:<escape>INTEGER<escape>}},required:[<escape>city<escape>,<escape>nights<escape>],type:<escape>OBJECT<escape>},type:<escape>ARRAY<escape>}},required:[<escape>stops<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration><end_of_turn>\n<start_of_turn>user\nBook<end_of_turn>\n<start_of_turn>model\n",
+		},
 	}
 
 	for _, tt := range tests {
