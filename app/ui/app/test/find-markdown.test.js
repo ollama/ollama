@@ -42,11 +42,18 @@ test("Find keeps separate paragraphs, list items and table cells apart", () => {
 });
 
 test("Find uses the original offsets when lowercasing expands a letter", () => {
-  const nodes = block("p", "İstanbul ", "Berlin", " today");
-  assert.deepEqual(matchesIn(nodes, "berlin"), [
-    { start: [nodes[1], 0], end: [nodes[1], 6] },
+  const plain = block("p", "İstanbul Berlin today");
+  assert.deepEqual(matchesIn(plain, "berlin"), [
+    { start: [plain[0], 9], end: [plain[0], 15] },
   ]);
-  assert.deepEqual(matchesIn(nodes, "İstanbul Berlin"), [
-    { start: [nodes[0], 0], end: [nodes[1], 6] },
-  ]);
+
+  for (const suffix of [[], [" today"]]) {
+    const nodes = block("p", "İstanbul ", "Berlin", ...suffix);
+    assert.deepEqual(matchesIn(nodes, "berlin"), [
+      { start: [nodes[1], 0], end: [nodes[1], 6] },
+    ]);
+    assert.deepEqual(matchesIn(nodes, "İstanbul Berlin"), [
+      { start: [nodes[0], 0], end: [nodes[1], 6] },
+    ]);
+  }
 });

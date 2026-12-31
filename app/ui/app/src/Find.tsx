@@ -395,7 +395,10 @@ function paint() {
     layer.remove();
   const layers = new Map<Element, { box: DOMRect; layer: HTMLElement }>();
   const mark = (i: number) => {
-    const r = range(found.all[i]);
+    // Streaming Markdown can replace either endpoint before the next scan.
+    const match = found.all[i];
+    if (!match.start[0].isConnected || !match.end[0].isConnected) return;
+    const r = range(match);
     const host = scroller(r.startContainer.parentElement);
     if (!layers.has(host)) {
       if (getComputedStyle(host).position === "static")
