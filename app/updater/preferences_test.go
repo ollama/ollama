@@ -12,6 +12,23 @@ import (
 	"testing/synctest"
 )
 
+func TestWindowAndStartupRestart(t *testing.T) {
+	u := new(Updater)
+	if !u.WindowOpening() {
+		t.Fatal("could not open the window during startup")
+	}
+	if !u.WindowOpening() {
+		t.Fatal("could not reopen the window")
+	}
+	if u.beginStartupRestart() {
+		t.Fatal("opening the window must defer automatic restart for the session")
+	}
+	u = new(Updater)
+	if !u.beginStartupRestart() || u.WindowOpening() {
+		t.Fatal("opened a chat after restart committed")
+	}
+}
+
 func TestPreferenceChangeCancelsActiveDownload(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		u := testUpdater(t)
@@ -91,11 +108,14 @@ func TestAutomaticUpdatePolicy(t *testing.T) {
 		{"disabled", testStore{}, false},
 		{"unreadable", testStore{enabled: true, err: errors.New("read settings")}, false},
 		{"fast", testStore{enabled: true}, true},
+		{"window", testStore{enabled: true}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			u := testUpdater(t)
 			u.store = tc.store
-			if !tc.fast {
+			if tc.name == "window" {
+				u.WindowOpening()
+			} else if !tc.fast {
 				if err := u.Download(t.Context(), testRelease()); !errors.Is(err, errAutomaticUpdatesDisabled) {
 					t.Fatalf("automatic download returned %v", err)
 				}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ollama/ollama/app/store"
@@ -38,6 +39,7 @@ type Updater struct {
 
 	reenabled      chan struct{}
 	startupCleanup sync.Once
+	startup        atomic.Uint32
 	rejected       *rejectedDownload
 	mu             sync.Mutex
 	cancelDownload context.CancelFunc

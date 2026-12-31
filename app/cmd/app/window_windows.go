@@ -52,6 +52,9 @@ const (
 // openUI shows the window at one of the app's paths, such as /settings, or
 // as it is with "/".
 func openUI(p string) {
+	if !appUpdater.WindowOpening() {
+		return
+	}
 	show(p)
 	onUI(true, func(w *pageWindow) { w.show() })
 }

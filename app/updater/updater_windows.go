@@ -118,10 +118,14 @@ func (u *Updater) installPlatform(stage *stagedUpdate, req *installRequest) erro
 	if !req.interactive && !u.automaticUpdatesEnabled() {
 		return errAutomaticUpdatesDisabled
 	}
+	if !req.interactive && !u.beginStartupRestart() {
+		return errWindowOpened
+	}
 	// Apps starting in quick succession must not run Setup twice.
 	dir := filepath.Dir(u.stageDir)
 	setup := filepath.Join(dir, installerName)
 	if err := os.Rename(stage.path(), setup); err != nil {
+		u.startup.CompareAndSwap(startupRestarting, startupHidden)
 		return fmt.Errorf("move installer: %w", err)
 	}
 	args := []string{"/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS", "/LOG=upgrade.log", "/SP-", "/NOCANCEL"}
@@ -134,6 +138,7 @@ func (u *Updater) installPlatform(stage *stagedUpdate, req *installRequest) erro
 	cmd.Dir = dir
 	slog.Info("starting installer", "version", stage.Version, "args", args)
 	if err := cmd.Start(); err != nil {
+		u.startup.CompareAndSwap(startupRestarting, startupHidden)
 		return fmt.Errorf("start installer: %w", err)
 	}
 	_ = cmd.Process.Release()
