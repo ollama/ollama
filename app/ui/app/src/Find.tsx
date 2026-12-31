@@ -259,7 +259,7 @@ const same = (m?: Match) =>
 const skipped =
   "[hidden], textarea, input, select, [role=search], [data-aside], .katex-mathml";
 
-function matchesIn(root: Element, query: string): Match[] {
+export function matchesIn(root: Element, query: string): Match[] {
   const needle = query.toLocaleLowerCase();
   const out: Match[] = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
@@ -271,14 +271,17 @@ function matchesIn(root: Element, query: string): Match[] {
         : NodeFilter.FILTER_REJECT;
     },
   });
-  // Its colors cut code into pieces, so a block of it is searched as one.
+  // Inline formatting and syntax highlighting split a phrase across text
+  // nodes. Search them together, but only within the same block.
   const runs: Text[][] = [];
   let block: Element | null = null;
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    const pre = n.parentElement!.closest("pre");
-    if (pre && pre === block) runs[runs.length - 1].push(n as Text);
+    const current = n.parentElement!.closest(
+      "pre, p, h1, h2, h3, h4, h5, h6, li, th, td",
+    );
+    if (current && current === block) runs[runs.length - 1].push(n as Text);
     else runs.push([n as Text]);
-    block = pre;
+    block = current;
   }
   for (const run of runs) {
     const text = run
