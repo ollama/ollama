@@ -65,6 +65,11 @@ type Scheduler struct {
 	unloadedCh    chan any
 	cachePruneCh  chan struct{}
 
+	// waiting holds a snapshot of each request whose context is still live,
+	// so that a load can tell whether anyone else can use its result.
+	waitingMu sync.Mutex
+	waiting   map[*LlmRequest]LlmRequest
+
 	// loadedMu protects loaded and activeLoading
 	loadedMu sync.Mutex
 
@@ -246,6 +251,7 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 		numBatchAuto:    numBatchAuto,
 		shift:           shift,
 	}
+	s.trackRequest(req)
 
 	key := schedulerModelKey(req.model)
 	s.loadedMu.Lock()
@@ -261,6 +267,59 @@ func (s *Scheduler) getRunner(c context.Context, m *Model, opts api.Options, ses
 		}
 	}
 	return req.successCh, req.errCh
+}
+
+func (s *Scheduler) trackRequest(req *LlmRequest) {
+	s.waitingMu.Lock()
+	if s.waiting == nil {
+		s.waiting = make(map[*LlmRequest]LlmRequest)
+	}
+	s.waiting[req] = *req
+	s.waitingMu.Unlock()
+	context.AfterFunc(req.ctx, func() {
+		s.waitingMu.Lock()
+		delete(s.waiting, req)
+		s.waitingMu.Unlock()
+	})
+}
+
+// loadContext returns the context for loading runner on behalf of req. It is
+// canceled only once req and every other request that the runner could serve
+// have been canceled.
+func (s *Scheduler) loadContext(req *LlmRequest, runner *runnerRef) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(req.ctx))
+	key := schedulerModelKey(req.model)
+	nextWaiter := func() context.Context {
+		if req.ctx.Err() == nil {
+			return req.ctx
+		}
+		s.waitingMu.Lock()
+		defer s.waitingMu.Unlock()
+		for _, w := range s.waiting {
+			if w.ctx.Err() == nil && schedulerModelKey(w.model) == key && runner.mismatchReason(&w) == "" {
+				return w.ctx
+			}
+		}
+		return nil
+	}
+
+	waiter := nextWaiter()
+	if waiter == nil {
+		cancel()
+		return ctx, cancel
+	}
+	go func() {
+		for waiter != nil {
+			select {
+			case <-waiter.Done():
+				waiter = nextWaiter()
+			case <-ctx.Done():
+				return
+			}
+		}
+		cancel()
+	}()
+	return ctx, cancel
 }
 
 // Returns immediately, spawns go routines for the scheduler which will shutdown when ctx is done
@@ -688,8 +747,22 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			"overhead", format.HumanBytes2(envconfig.GpuOverhead()))
 	}
 
-	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
+	// Describe the runner being loaded, to match it against waiting requests.
+	loading := &runnerRef{
+		Options:      new(req.opts),
+		numCtxAuto:   req.numCtxAuto,
+		numBatchAuto: req.numBatchAuto,
+		useMMapAuto:  req.useMMapAuto,
+		contextShift: req.model.ModelPath != "" && launchContextShift(req.shift, req.model),
+		trainContext: modelTrainContext(f),
+	}
+	loading.Options.NumCtx = effectiveContext(req.opts.NumCtx, loading.trainContext)
+	loading.model.Store(req.model)
+	loadCtx, stopLoad := s.loadContext(req, loading)
+
+	gpuIDs, err := llama.Load(loadCtx, systemInfo, loadGpus, requireFull)
 	if err != nil {
+		stopLoad()
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
 			if !requireFull {
 				// No other models loaded, yet we still don't fit, so report an error
@@ -806,7 +879,8 @@ iGPUScan:
 
 	go func() {
 		defer runner.refMu.Unlock()
-		if err = llama.WaitUntilRunning(req.ctx); err != nil {
+		defer stopLoad()
+		if err = llama.WaitUntilRunning(loadCtx); err != nil {
 			slog.Error("error loading llama server", "error", err)
 			req.errCh <- err
 			slog.Debug("triggering expiration for failed load", "runner", runner)
@@ -1475,6 +1549,22 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 		return "runner has no options"
 	}
 
+	if reason := runner.mismatchReason(req); reason != "" {
+		return reason
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := runner.llama.Ping(ctx); err != nil {
+		return "runner did not respond: " + err.Error()
+	}
+
+	return ""
+}
+
+// mismatchReason returns why the settings of runner do not suit req, or "" if
+// they do. The caller must hold refMu if other goroutines can reach runner.
+func (runner *runnerRef) mismatchReason(req *LlmRequest) string {
 	// Don't reload runner if num_gpu=-1 was provided
 	optsExisting := runner.Options.Runner
 	optsNew := req.opts.Runner
@@ -1497,8 +1587,6 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 		return "request needs context shift, which the loaded runner was launched without"
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	loaded := runner.model.Load()
 	switch {
 	case loaded == nil:
@@ -1509,9 +1597,6 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 		return "projectors changed"
 	case !loaded.IsMLX() && !reflect.DeepEqual(optsExisting, optsNew):
 		return "runner options changed"
-	}
-	if err := runner.llama.Ping(ctx); err != nil {
-		return "runner did not respond: " + err.Error()
 	}
 
 	return ""
