@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -172,10 +173,16 @@ func ValidateRedirectTarget(ctx context.Context, loc *url.URL, baseURL string, a
 	if host == "" {
 		return fmt.Errorf("%w: missing host", errRedirectNotAllowed)
 	}
-	// An IP literal needs no resolution; check it directly.
-	if net.ParseIP(host) != nil {
-		_, err := publicRedirectIPs(ctx, host)
+	// An IP literal needs no resolution; check it directly. Strip any trailing
+	// DNS root dot so forms like "169.254.169.254." or "127.1." cannot evade
+	// literal checks when a proxy defers resolution.
+	trimmedHost := strings.TrimSuffix(host, ".")
+	if net.ParseIP(trimmedHost) != nil {
+		_, err := publicRedirectIPs(ctx, trimmedHost)
 		return err
+	}
+	if isNonCanonicalIPv4(trimmedHost) {
+		return fmt.Errorf("%w: non-canonical IP literal %s", errRedirectNotAllowed, host)
 	}
 	// A hostname the default registry redirects to needs no local DNS.
 	if isAllowedRedirectHost(host) {
@@ -341,14 +348,57 @@ func (t *checkedTransport) CloseIdleConnections() {
 	}
 }
 
-// Do sends req. Errors name only the host, since the full URL can hold a signature.
+// Do sends req. Errors name only the scheme and host, since full URLs can hold
+// signatures and proxy URLs can hold credentials.
 func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	resp, err := client.Do(req)
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		if u, _ := url.Parse(urlErr.URL); u != nil {
-			urlErr.URL = u.Scheme + "://" + u.Host
+	scrubURLError(err)
+	return resp, err
+}
+
+// scrubURLError strips paths, query strings, and userinfo from every *url.Error
+// in err's unwrap chain.
+func scrubURLError(err error) {
+	for err != nil {
+		if urlErr, ok := err.(*url.Error); ok {
+			if u, perr := url.Parse(urlErr.URL); perr == nil && u.Host != "" {
+				if u.Scheme != "" {
+					urlErr.URL = u.Scheme + "://" + u.Host
+				} else {
+					urlErr.URL = u.Host
+				}
+			} else {
+				urlErr.URL = ""
+			}
+		}
+		if multi, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, sub := range multi.Unwrap() {
+				scrubURLError(sub)
+			}
+			return
+		}
+		err = errors.Unwrap(err)
+	}
+}
+
+// isNonCanonicalIPv4 reports whether host looks like an inet_aton-style
+// shorthand, octal, hex, or integer IPv4 address (1–4 dot-separated numeric
+// components) that net.ParseIP does not parse.
+func isNonCanonicalIPv4(host string) bool {
+	if host == "" {
+		return false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		if _, err := strconv.ParseUint(p, 0, 64); err != nil {
+			return false
 		}
 	}
-	return resp, err
+	return true
 }

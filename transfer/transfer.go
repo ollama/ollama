@@ -87,7 +87,12 @@ const (
 	defaultUserAgent         = "ollama-transfer/1.0"
 )
 
-var errMaxRetriesExceeded = errors.New("max retries exceeded")
+var (
+	errMaxRetriesExceeded = errors.New("max retries exceeded")
+	// ErrAuth reports a non-retryable registry authorization failure (such as
+	// an untrusted realm host, scheme downgrade, or rejected credentials).
+	ErrAuth = errors.New("authorization failed")
+)
 
 // progressTracker aggregates progress across concurrent operations.
 type progressTracker struct {
@@ -128,6 +133,11 @@ func validateBlobs(blobs []Blob) error {
 	for _, blob := range blobs {
 		if err := manifest.ValidateDigest(blob.Digest); err != nil {
 			return fmt.Errorf("blob %q: %w", blob.Digest, err)
+		}
+		// Require canonical lowercase sha256:<hex> so digests map 1:1 to
+		// filenames even on case-insensitive filesystems (macOS/Windows).
+		if !strings.HasPrefix(blob.Digest, "sha256:") || blob.Digest != strings.ToLower(blob.Digest) {
+			return fmt.Errorf("blob %q: %w", blob.Digest, manifest.ErrInvalidDigestFormat)
 		}
 	}
 	return nil

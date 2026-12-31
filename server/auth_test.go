@@ -1,8 +1,12 @@
 package server
 
 import (
+	"errors"
+	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/ollama/ollama/transfer"
 )
 
 func TestGetAuthorizationTokenRejectsCrossDomain(t *testing.T) {
@@ -10,27 +14,37 @@ func TestGetAuthorizationTokenRejectsCrossDomain(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	tests := []struct {
 		realm        string
-		originalHost string
-		wantMismatch bool
+		originalURL  string
+		wantRejected bool
 	}{
-		{"https://example.com/token", "example.com", false},
-		{"https://example.com/token", "other.com", true},
-		{"https://example.com/token", "localhost:8000", true},
-		{"https://localhost:5000/token", "localhost:5000", false},
-		{"https://localhost:5000/token", "localhost:6000", true},
+		{"https://example.com/token", "https://example.com/v2/", false},
+		{"https://example.com/token", "https://other.com/v2/", true},
+		{"https://example.com/token", "https://localhost:8000/v2/", true},
+		{"https://localhost:5000/token", "https://localhost:5000/v2/", false},
+		{"https://localhost:5000/token", "https://localhost:6000/v2/", true},
+		// Scheme downgrade on the same host must be rejected too.
+		{"http://example.com/token", "https://example.com/v2/", true},
+		{"file:///etc/passwd", "https://example.com/v2/", true},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.originalHost, func(t *testing.T) {
-			challenge := registryChallenge{Realm: tt.realm, Service: "test", Scope: "repo:x:pull"}
-			_, err := getAuthorizationToken(t.Context(), challenge, tt.originalHost)
-
-			isMismatch := err != nil && strings.Contains(err.Error(), "does not match")
-			if tt.wantMismatch && !isMismatch {
-				t.Errorf("expected domain mismatch error, got: %v", err)
+		t.Run(tt.realm+"_vs_"+tt.originalURL, func(t *testing.T) {
+			orig, err := url.Parse(tt.originalURL)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if !tt.wantMismatch && isMismatch {
-				t.Errorf("unexpected domain mismatch error: %v", err)
+			challenge := registryChallenge{Realm: tt.realm, Service: "test", Scope: "repo:x:pull"}
+			_, err = getAuthorizationToken(t.Context(), challenge, orig)
+
+			isRejected := errors.Is(err, transfer.ErrAuth)
+			if tt.wantRejected && !isRejected {
+				t.Errorf("expected ErrAuth rejection, got: %v", err)
+			}
+			if !tt.wantRejected && isRejected {
+				t.Errorf("unexpected ErrAuth rejection: %v", err)
+			}
+			if tt.wantRejected && err != nil && strings.Contains(tt.realm, "http://") && !strings.Contains(err.Error(), "not allowed") {
+				t.Errorf("expected scheme downgrade rejection, got: %v", err)
 			}
 		})
 	}

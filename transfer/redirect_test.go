@@ -660,3 +660,59 @@ func TestUploadPatchContinuationRejectsPrivateHost(t *testing.T) {
 		t.Fatal("private endpoint received an upload request")
 	}
 }
+
+func TestValidateRedirectTargetNonCanonicalIPv4BehindProxy(t *testing.T) {
+	proxyURL, _ := url.Parse("http://127.0.0.1:3128")
+	withProxy(t, proxyURL)
+
+	for _, raw := range []string{
+		"https://127.1/secret",
+		"https://127.1./secret",
+		"https://169.254.169.254./latest/meta-data",
+		"https://0x7f000001/secret",
+		"https://2130706433/secret",
+		"https://0177.0.0.1/secret",
+		"https://0x7f.0.0.1/secret",
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateRedirectTarget(t.Context(), u, "https://registry.example", false); !errors.Is(err, errRedirectNotAllowed) {
+			t.Errorf("ValidateRedirectTarget(%s) = %v, want errRedirectNotAllowed", raw, err)
+		}
+	}
+}
+
+func TestDoScrubsNestedURLErrors(t *testing.T) {
+	t.Parallel()
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, &url.Error{
+				Op:  "proxyconnect",
+				URL: "http://proxyuser:proxysecret@proxy.internal:8080/path?tok=1",
+				Err: errors.New("connection refused"),
+			}
+		}),
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://storage.example/blob?X-Amz-Signature=topsecret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := Do(client, req)
+	if resp != nil && resp.Body != nil {
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	msg := err.Error()
+	for _, secret := range []string{"topsecret", "proxyuser", "proxysecret", "tok=1", "/blob"} {
+		if strings.Contains(msg, secret) {
+			t.Errorf("error leaked %q: %s", secret, msg)
+		}
+	}
+	if !strings.Contains(msg, "https://storage.example") || !strings.Contains(msg, "http://proxy.internal:8080") {
+		t.Errorf("error lost scheme/host context: %s", msg)
+	}
+}

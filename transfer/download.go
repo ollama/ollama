@@ -33,7 +33,7 @@ const (
 // Variables so that tests can make them smaller.
 var (
 	chunkSize  int64 = 16 << 20
-	minPart    int64 = 1 << 20 // the least worth another request
+	minPart    int64 = 1 << 20 // the least worth measuring for peer rate
 	bufferSize int64 = 256 << 10
 
 	// A request is taken over only once it's this old and this far from done.
@@ -45,8 +45,8 @@ var (
 // digest. If it fails or is canceled, the next call picks up where it stopped.
 //
 // Workers download the blobs in parts while one goroutine per blob hashes the
-// parts in order as they land. A worker that runs out of parts takes over some
-// of whichever request is furthest from done, so none holds up the rest.
+// parts in order as they land. A worker that runs out of parts rescues a
+// stalled or trickling request so none holds up the rest.
 func Download(ctx context.Context, opts DownloadOptions) error {
 	if err := validateBlobs(opts.Blobs); err != nil {
 		return err
@@ -65,6 +65,9 @@ func Download(ctx context.Context, opts DownloadOptions) error {
 	var missing []*blob
 	var pending int64
 	for i, e := range opts.Blobs {
+		if e.Size < 0 || e.Size > maxBlobSize {
+			return fmt.Errorf("blob %s: invalid size %d", e.Digest, e.Size)
+		}
 		b := byDigest[e.Digest]
 		if b == nil {
 			b = &blob{Blob: e, path: filepath.Join(opts.DestDir, digestToPath(e.Digest)), released: make(chan struct{})}
@@ -73,10 +76,13 @@ func Download(ctx context.Context, opts DownloadOptions) error {
 				b.received.Store(b.Size)
 			} else {
 				missing = append(missing, b)
-				pending += b.Size
+				if pending > math.MaxInt64-b.Size {
+					pending = math.MaxInt64
+				} else {
+					pending += b.Size
+				}
 			}
-		}
-		if e.Size < 0 || e.Size != b.Size {
+		} else if e.Size != b.Size {
 			return fmt.Errorf("blob %s: invalid size %d", e.Digest, e.Size)
 		}
 		entries[i] = b
@@ -137,7 +143,7 @@ type downloader struct {
 	token   string
 
 	received atomic.Int64
-	lastByte atomic.Int64 // when data last arrived, in Unix nanoseconds
+	lastByte atomic.Int64 // when meaningful progress last arrived, in Unix nanoseconds
 	retries  atomic.Int64
 
 	mu     sync.Mutex
@@ -145,7 +151,7 @@ type downloader struct {
 	queue  []*blob   // blobs with parts no worker has taken
 	active []*part   // parts being downloaded
 	taken  int64     // bytes in all the parts taken so far
-	rate   float64   // bytes per second of the last sizable request to finish
+	rate   float64   // smoothed bytes per second of sizable completed requests
 	speed  float64   // bytes per second of all of them lately
 	moves  int       // times a worker took over from another
 }
@@ -198,16 +204,16 @@ func (d *downloader) fail(ctx context.Context, b *blob, err error) error {
 	return context.Cause(ctx)
 }
 
-// claims holds the blobs being downloaded in this process, by path.
+// claims holds the blobs being downloaded in this process, by canonical path.
 var claims sync.Map
 
 // claim waits until no other pull is downloading b, so that this one can use
-// the result or take over from where the other stopped.
+// the result or take over from where the other stopped. It leaves b.owner set
+// until the caller initializes b.received so progress never drops on handoff.
 func (b *blob) claim(ctx context.Context) error {
 	for ctx.Err() == nil {
 		other, busy := claims.LoadOrStore(b.path, b)
 		if !busy {
-			b.owner.Store(nil)
 			return nil
 		}
 		b.owner.Store(other.(*blob))
@@ -232,11 +238,14 @@ func (d *downloader) download(ctx context.Context, b *blob) error {
 	defer b.release()
 	if b.exists() {
 		b.received.Store(b.Size)
+		b.owner.Store(nil)
 		return nil
 	}
 	if err := b.open(); err != nil {
+		b.owner.Store(nil)
 		return d.fail(ctx, b, err)
 	}
+	b.owner.Store(nil)
 
 	b.grew.L = &d.mu
 	stop := context.AfterFunc(ctx, func() {
@@ -246,7 +255,7 @@ func (d *downloader) download(ctx context.Context, b *blob) error {
 	})
 	defer stop()
 	d.mu.Lock()
-	if b.next < len(b.parts) {
+	if b.planned < b.Size {
 		d.queue = append(d.queue, b)
 		d.idle.Broadcast()
 	}
@@ -257,7 +266,11 @@ func (d *downloader) download(ctx context.Context, b *blob) error {
 		err = b.publish()
 	}
 	if err != nil {
-		bad := errors.Is(err, ErrDigestMismatch)
+		var corrupt *corruptBlobError
+		bad := errors.As(err, &corrupt)
+		if bad {
+			err = corrupt.err
+		}
 		err = d.fail(ctx, b, err)
 		d.workers.Wait()
 		b.abandon(bad || b.noRanges.Load())
@@ -283,7 +296,7 @@ func (d *downloader) work(ctx context.Context) {
 }
 
 // take waits for something to download. It returns nil once there won't be.
-// The context ends early if another worker takes over all that's left.
+// The context ends early if another worker takes over what's left.
 func (d *downloader) take(ctx context.Context) (context.Context, *part) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -313,68 +326,63 @@ func (d *downloader) take(ctx context.Context) (context.Context, *part) {
 // takeNext takes one part from each blob in turn so their hashes advance
 // together. The caller holds d.mu.
 func (d *downloader) takeNext() *part {
-	if len(d.queue) == 0 {
-		return nil
+	for len(d.queue) > 0 {
+		b := d.queue[0]
+		p := b.planNext()
+		if p == nil {
+			d.queue = slices.Delete(d.queue, 0, 1)
+			continue
+		}
+		if b.planned >= b.Size {
+			d.queue = slices.Delete(d.queue, 0, 1)
+		} else {
+			copy(d.queue, d.queue[1:])
+			d.queue[len(d.queue)-1] = b
+		}
+		d.taken += p.end - p.start
+		return p
 	}
-	b := d.queue[0]
-	p := b.parts[b.next]
-	b.next++
-	b.skipResumed()
-	if b.next == len(b.parts) {
-		d.queue = slices.Delete(d.queue, 0, 1)
-	} else {
-		copy(d.queue, d.queue[1:])
-		d.queue[len(d.queue)-1] = b
-	}
-	d.taken += p.end - p.start
-	return p
+	return nil
 }
 
-// takeOver gives the caller some of the request that's furthest from done, so
-// that both finish at the same time, or all that's left if it's barely moving.
-// It only considers requests that have seen workers take at least passed bytes
-// of other parts. The caller holds d.mu.
+// takeOver rescues a stalled or trickling request by canceling it and handing
+// what remains to the caller. Healthy streams are left alone so connections
+// stay reusable and aren't churned on jittery links like Wi-Fi. It only
+// considers requests that have seen workers take at least passed bytes of
+// other parts. The caller holds d.mu.
 func (d *downloader) takeOver(passed int64) *part {
 	if d.rate == 0 {
 		return nil
 	}
 	var slowest *part
-	var keep int64
 	longest := minLeft.Seconds()
 	for _, p := range d.active {
 		age := time.Since(p.began)
 		left := p.end - p.claimed
 		// Wait longer each time, or nothing gets going on a slow network.
-		if left == 0 || age < minAge<<p.moves || d.taken-p.passed < passed || p.b.noRanges.Load() {
+		if left == 0 || age < minAge<<min(p.moves, 30) || d.taken-p.passed < passed || p.b.noRanges.Load() {
 			continue
 		}
 		rate := float64(p.got.Load()) / age.Seconds()
-		k := int64(float64(left) * rate / (rate + d.rate))
-		if k < minPart || left-k < minPart {
-			if 4*rate > d.rate {
-				continue
-			}
-			k = 0
+		if 4*rate > d.rate {
+			continue
 		}
 		if eta := float64(left) / rate; eta > longest {
-			slowest, keep, longest = p, k, eta
+			slowest, longest = p, eta
 		}
 	}
 	if slowest == nil {
 		return nil
 	}
 
-	b, at := slowest.b, slowest.claimed+keep
+	b, at := slowest.b, slowest.claimed
 	p := &part{b: b, start: at, off: at, claimed: at, end: slowest.end, moves: slowest.moves + 1}
 	b.parts = slices.Insert(b.parts, slices.Index(b.parts, slowest)+1, p)
-	b.next++
 	b.grew.Signal()
 	slowest.end = at
-	if keep == 0 {
-		slowest.cancel()
-	}
+	slowest.cancel()
 	d.moves++
-	slog.Debug("taking over from a slow request", "digest", b.Digest, "offset", at, "left", p.end-at, "kept", keep, "seconds", longest)
+	slog.Debug("taking over from a slow request", "digest", b.Digest, "offset", at, "left", p.end-at, "seconds", longest)
 	return p
 }
 
@@ -391,7 +399,11 @@ func (d *downloader) log(ctx context.Context, blobs int, elapsed time.Duration, 
 	if n >= 1<<20 || err != nil {
 		level = slog.LevelInfo
 	}
+	var mbPerSec float64
+	if secs := elapsed.Seconds(); secs > 0 {
+		mbPerSec = math.Round(float64(n)/secs/1e5) / 10
+	}
 	slog.Log(ctx, level, "download finished", "repository", d.opts.Repository, "blobs", blobs, "bytes", n,
-		"duration", elapsed.Round(time.Millisecond), "mb_per_sec", math.Round(float64(n)/elapsed.Seconds()/1e5)/10,
+		"duration", elapsed.Round(time.Millisecond), "mb_per_sec", mbPerSec,
 		"retries", d.retries.Load(), "takeovers", d.moves, "error", err)
 }

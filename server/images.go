@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -1440,6 +1441,9 @@ func pullSelectedManifest(ctx context.Context, n model.Name, parent *manifest.Ma
 }
 
 func remoteBlobLayer(ctx context.Context, n model.Name, digest, mediaType string, regOpts *registryOptions) (manifest.Layer, error) {
+	if err := manifest.ValidateDigest(digest); err != nil {
+		return manifest.Layer{}, err
+	}
 	requestURL := n.BaseURL().JoinPath("v2", n.DisplayNamespaceModel(), "blobs", digest)
 	resp, err := makeRequestWithRetry(ctx, http.MethodHead, requestURL, nil, nil, regOpts)
 	if err != nil {
@@ -1459,6 +1463,9 @@ func remoteBlobLayer(ctx context.Context, n model.Name, digest, mediaType string
 	}, nil
 }
 
+// emptyBlobDigest is the SHA-256 digest of an empty byte sequence.
+const emptyBlobDigest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
 // downloadLayers fetches the layers that aren't on disk yet. It reports a model
 // made of many tensors as one download, and any other as one per layer, in
 // order.
@@ -1467,15 +1474,37 @@ func downloadLayers(ctx context.Context, n model.Name, layers []manifest.Layer, 
 	if err != nil {
 		return err
 	}
+	if regOpts == nil {
+		regOpts = &registryOptions{}
+	}
+	insecure := regOpts.Insecure
+	token := regOpts.Token
 	base := n.BaseURL()
-	if regOpts.Insecure {
+	if insecure {
 		base.Scheme = "http"
 	}
 
+	resolved := make([]manifest.Layer, len(layers))
+	copy(resolved, layers)
+
 	var total int64
-	blobs := make([]transfer.Blob, len(layers))
-	for i, layer := range layers {
+	blobs := make([]transfer.Blob, len(resolved))
+	for i, layer := range resolved {
+		if layer.Size == 0 && layer.Digest != "" && layer.Digest != emptyBlobDigest {
+			sized, err := remoteBlobLayer(ctx, n, layer.Digest, layer.MediaType, regOpts)
+			if err != nil {
+				return err
+			}
+			layer.Size = sized.Size
+			resolved[i].Size = sized.Size
+		}
+		if layer.Size < 0 {
+			return fmt.Errorf("blob %s: invalid size %d", layer.Digest, layer.Size)
+		}
 		blobs[i] = transfer.Blob{Digest: layer.Digest, Size: layer.Size}
+		if total > math.MaxInt64-layer.Size {
+			return fmt.Errorf("blob %s: total model size overflows int64", layer.Digest)
+		}
 		total += layer.Size
 	}
 
@@ -1485,10 +1514,10 @@ func downloadLayers(ctx context.Context, n model.Name, layers []manifest.Layer, 
 		for _, c := range completed {
 			sum += c
 		}
-		if hasTensorLayers(layers) {
+		if hasTensorLayers(resolved) {
 			fn(api.ProgressResponse{Status: "pulling model", Digest: "sha256:model", Total: total, Completed: sum})
 		} else {
-			for i, layer := range layers {
+			for i, layer := range resolved {
 				fn(api.ProgressResponse{
 					Status:    fmt.Sprintf("pulling %s", layer.Digest[7:19]),
 					Digest:    layer.Digest,
@@ -1517,15 +1546,15 @@ func downloadLayers(ctx context.Context, n model.Name, layers []manifest.Layer, 
 		Repository:        n.DisplayNamespaceModel(),
 		MaxStreams:        streams,
 		Progress:          progress,
-		Token:             regOpts.Token,
+		Token:             token,
 		UserAgent:         userAgent(),
-		AllowPrivateHosts: regOpts.Insecure,
+		AllowPrivateHosts: insecure,
 		GetToken: func(ctx context.Context, challenge transfer.AuthChallenge) (string, error) {
 			return getAuthorizationToken(ctx, registryChallenge{
 				Realm:   challenge.Realm,
 				Service: challenge.Service,
 				Scope:   challenge.Scope,
-			}, base.Host)
+			}, base)
 		},
 	})
 }
@@ -1586,7 +1615,7 @@ func pushWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer
 			Realm:   challenge.Realm,
 			Service: challenge.Service,
 			Scope:   challenge.Scope,
-		}, base.Host)
+		}, base)
 	}
 
 	return transfer.Upload(ctx, transfer.UploadOptions{
@@ -1660,7 +1689,7 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 
 			// Handle authentication error with one retry
 			challenge := parseRegistryChallenge(resp.Header.Get("www-authenticate"))
-			token, err := getAuthorizationToken(ctx, challenge, requestURL.Host)
+			token, err := getAuthorizationToken(ctx, challenge, requestURL)
 			if err != nil {
 				return nil, err
 			}

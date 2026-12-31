@@ -2,14 +2,18 @@ package transfer
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,14 +22,39 @@ import (
 // ErrDigestMismatch reports a download whose content doesn't match its digest.
 var ErrDigestMismatch = errors.New("digest mismatch, file must be downloaded again")
 
-// blob is a blob being downloaded to <path>-partial. A record beside it lists
-// the byte ranges written so far, for a later pull to resume from.
+const (
+	// maxBlobSize bounds untrusted manifest sizes so a crafted manifest cannot
+	// overflow int64 offsets or exhaust memory/disk metadata.
+	maxBlobSize int64 = 16 << 40 // 16 TiB
+
+	// Bounds on resume record JSON read from disk.
+	maxRecordSize   int64 = 16 << 20 // 16 MiB
+	maxRecordRanges       = 1 << 20
+)
+
+// corruptBlobError wraps ErrDigestMismatch for the specific blob whose own
+// verification or size check failed, so other blobs canceled by the shared
+// context don't discard their healthy partial downloads.
+type corruptBlobError struct{ err error }
+
+func (e *corruptBlobError) Error() string { return e.err.Error() }
+func (e *corruptBlobError) Unwrap() error { return e.err }
+
+// blob is a blob being downloaded to an exclusively owned <path>-partial.<id>
+// file. A record beside it lists the byte ranges written so far, for a later
+// pull to resume from.
 type blob struct {
 	Blob
-	path     string
-	received atomic.Int64            // bytes on disk
-	source   atomic.Pointer[url.URL] // where the registry last redirected to
-	noRanges atomic.Bool             // a partial cannot be resumed at this source
+	path       string
+	workPath   string // exclusively owned partial file for this download attempt
+	workRecord string // JSON checkpoint beside workPath
+	received   atomic.Int64
+	noRanges   atomic.Bool // a partial cannot be resumed at this source
+	replaced   bool        // workPath was externally replaced; abandon must not touch it
+
+	sourceMu  sync.Mutex
+	source    *url.URL      // where the registry last redirected to
+	resolving chan struct{} // non-nil while one worker is resolving source
 
 	released chan struct{}        // closed when this pull lets go of the blob
 	owner    atomic.Pointer[blob] // the same blob in another pull that has it
@@ -33,15 +62,17 @@ type blob struct {
 	file *os.File
 
 	// Guarded by downloader.mu.
-	parts []*part // covers the blob, in order
-	next  int     // the first part no worker has taken
-	grew  sync.Cond
+	partSize int64      // chunk size for this blob
+	resumed  [][2]int64 // sorted, non-overlapping ranges on disk past planned
+	planned  int64      // byte offset covered by parts so far
+	parts    []*part    // materialized parts covering [0, planned), in order
+	grew     sync.Cond
 }
 
 // part is a range of a blob for one worker to download.
 type part struct {
 	b          *blob
-	start, end int64 // end moves down when another worker takes over the rest
+	start, end int64 // end moves down to claimed if another worker takes over
 	off        int64 // written up to here
 	claimed    int64 // being written up to here
 	resumed    bool  // on disk before this pull
@@ -72,67 +103,242 @@ func (b *blob) progress() int64 {
 
 func (b *blob) exists() bool {
 	fi, err := os.Stat(b.path)
-	return err == nil && fi.Size() == b.Size
+	return err == nil && fi.Mode().IsRegular() && fi.Size() == b.Size
 }
 
-// open opens the partial file and plans the parts that are missing from it.
-func (b *blob) open() error {
-	written := b.load()
-	if written == nil {
-		b.remove()
+func randomSuffix() (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
 	}
-	f, err := os.OpenFile(b.partial(), os.O_CREATE|os.O_RDWR, 0o644)
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// open acquires an exclusively owned, OS-locked partial file (resuming an
+// unlocked interrupted partial if one is valid) and prepares lazy part planning.
+func (b *blob) open() error {
+	suffix, err := randomSuffix()
 	if err != nil {
 		return err
 	}
-	setSparse(f)
-	b.file = f
+	b.workPath = b.path + "-partial." + suffix
+	b.workRecord = b.workPath + ".json"
+
+	written := b.claimExisting()
+	if b.file == nil {
+		// O_EXCL guarantees a brand-new regular file (never follows symlinks
+		// and never shares an inode with another process).
+		f, err := os.OpenFile(b.workPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
+		if err != nil {
+			return err
+		}
+		if !tryLockFile(f) {
+			f.Close()
+			os.Remove(b.workPath)
+			return fmt.Errorf("couldn't lock partial file %s", filepath.Base(b.workPath))
+		}
+		setSparse(f)
+		b.file = f
+	}
 
 	// Double the range only if this file alone can still give the
 	// default pool eight waves of work. Keep smaller shards fine-grained.
-	size := chunkSize
+	b.partSize = chunkSize
 	if b.Size >= largeDownload {
-		size *= 2
+		b.partSize *= 2
 	}
-	var off, have int64
-	for _, w := range append(written, [2]int64{b.Size, b.Size}) {
-		for ; off < w[0]; off += size {
-			b.parts = append(b.parts, &part{b: b, start: off, off: off, claimed: off, end: min(off+size, w[0])})
-		}
-		if off = w[1]; w[0] < w[1] {
-			b.parts = append(b.parts, &part{b: b, start: w[0], off: w[1], claimed: w[1], end: w[1], resumed: true})
-			have += w[1] - w[0]
-		}
+	b.resumed = written
+	var have int64
+	for _, w := range written {
+		have += w[1] - w[0]
 	}
 	b.received.Store(have)
-	b.skipResumed()
+	b.planResumed()
 	return nil
 }
 
-func (b *blob) skipResumed() {
-	for b.next < len(b.parts) && b.parts[b.next].resumed {
-		b.next++
+// claimExisting looks for an unlocked interrupted partial file for b (either
+// legacy <path>-partial or a prior <path>-partial.<id>), claims exclusive
+// ownership by locking and renaming it to b.workPath, and returns its valid
+// written ranges. Stale, invalid, or oversized unlocked partials are cleaned up.
+func (b *blob) claimExisting() [][2]int64 {
+	var candidates []string
+	if _, err := os.Lstat(b.partial()); err == nil {
+		candidates = append(candidates, b.partial())
+	} else {
+		// Clean up an orphaned legacy record whose partial file is gone.
+		if _, rerr := os.Lstat(b.record()); rerr == nil {
+			os.Remove(b.record())
+			os.Remove(b.record() + ".tmp")
+		}
+	}
+	if matches, err := filepath.Glob(b.path + "-partial.*"); err == nil {
+		for _, m := range matches {
+			if strings.HasSuffix(m, ".json") || strings.HasSuffix(m, ".tmp") || m == b.workPath {
+				continue
+			}
+			candidates = append(candidates, m)
+		}
+	}
+
+	for _, cand := range candidates {
+		fi, err := os.Lstat(cand)
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		recPath := cand + ".json"
+
+		if canRenameOpen {
+			f, err := openNoFollow(cand, os.O_RDWR)
+			if err != nil {
+				continue
+			}
+			if !tryLockFile(f) {
+				// Another live process owns this partial; leave it alone.
+				f.Close()
+				continue
+			}
+			ours, statErr := f.Stat()
+			lstat, lstatErr := os.Lstat(cand)
+			if statErr != nil || lstatErr != nil || !os.SameFile(ours, lstat) || !ours.Mode().IsRegular() {
+				f.Close()
+				continue
+			}
+			written := loadRecord(recPath, b.Size, ours.Size())
+			if written == nil {
+				os.Remove(cand)
+				os.Remove(recPath)
+				os.Remove(recPath + ".tmp")
+				f.Close()
+				continue
+			}
+			if err := os.Rename(cand, b.workPath); err != nil {
+				f.Close()
+				continue
+			}
+			os.Remove(recPath)
+			os.Remove(recPath + ".tmp")
+			setSparse(f)
+			b.file = f
+			b.save(written)
+			return written
+		}
+
+		// Windows cannot rename an open file, so renaming cand to our unique
+		// b.workPath atomically claims it only if no live process holds it open.
+		written := loadRecord(recPath, b.Size, fi.Size())
+		if err := os.Rename(cand, b.workPath); err != nil {
+			continue
+		}
+		if written == nil {
+			os.Remove(b.workPath)
+			os.Remove(recPath)
+			os.Remove(recPath + ".tmp")
+			continue
+		}
+		f, err := openNoFollow(b.workPath, os.O_RDWR)
+		if err != nil {
+			os.Remove(b.workPath)
+			os.Remove(recPath)
+			os.Remove(recPath + ".tmp")
+			continue
+		}
+		if !tryLockFile(f) {
+			f.Close()
+			continue
+		}
+		ours, statErr := f.Stat()
+		if statErr != nil || !ours.Mode().IsRegular() || ours.Size() > b.Size {
+			f.Close()
+			os.Remove(b.workPath)
+			os.Remove(recPath)
+			os.Remove(recPath + ".tmp")
+			continue
+		}
+		// Re-validate ranges against the file size observed after claim.
+		valid := true
+		for _, w := range written {
+			if w[1] > ours.Size() {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			f.Close()
+			os.Remove(b.workPath)
+			os.Remove(recPath)
+			os.Remove(recPath + ".tmp")
+			continue
+		}
+		os.Remove(recPath)
+		os.Remove(recPath + ".tmp")
+		setSparse(f)
+		b.file = f
+		b.save(written)
+		return written
+	}
+
+	return nil
+}
+
+// planResumed materializes any contiguous resumed ranges starting at b.planned.
+// Caller holds downloader.mu (or calls from open before publishing b).
+func (b *blob) planResumed() {
+	for len(b.resumed) > 0 && b.resumed[0][0] == b.planned {
+		w := b.resumed[0]
+		b.resumed = b.resumed[1:]
+		b.parts = append(b.parts, &part{b: b, start: w[0], off: w[1], claimed: w[1], end: w[1], resumed: true})
+		b.planned = w[1]
 	}
 }
 
-// load returns the ranges an earlier pull wrote, or nil if its record is
-// missing or doesn't fit the partial file.
-func (b *blob) load() [][2]int64 {
-	data, err := os.ReadFile(b.record())
+// planNext lazily materializes the next missing range of b for a worker.
+// The caller holds downloader.mu.
+func (b *blob) planNext() *part {
+	b.planResumed()
+	if b.planned >= b.Size {
+		return nil
+	}
+	limit := b.Size
+	if len(b.resumed) > 0 {
+		limit = b.resumed[0][0]
+	}
+	end := b.planned + min(b.partSize, limit-b.planned)
+	p := &part{b: b, start: b.planned, off: b.planned, claimed: b.planned, end: end}
+	b.parts = append(b.parts, p)
+	b.planned = end
+	b.planResumed()
+	b.grew.Signal()
+	return p
+}
+
+// loadRecord reads and validates a resume record against blobSize and fileSize.
+// It returns nil if the record is missing, corrupt, oversized, empty, or does
+// not fit the partial file.
+func loadRecord(recordPath string, blobSize, fileSize int64) [][2]int64 {
+	if fileSize > blobSize {
+		return nil
+	}
+	f, err := openNoFollow(recordPath, os.O_RDONLY)
 	if err != nil {
 		return nil
 	}
-	fi, err := os.Stat(b.partial())
-	if err != nil {
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxRecordSize {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxRecordSize+1))
+	if err != nil || int64(len(data)) > maxRecordSize {
 		return nil
 	}
 	var r record
-	if json.Unmarshal(data, &r) != nil || r.Size != b.Size {
+	if json.Unmarshal(data, &r) != nil || r.Size != blobSize || len(r.Written) == 0 || len(r.Written) > maxRecordRanges {
 		return nil
 	}
 	var off int64
 	for _, w := range r.Written {
-		if w[0] < off || w[1] <= w[0] || w[1] > min(b.Size, fi.Size()) {
+		if w[0] < off || w[1] <= w[0] || w[1] > fileSize {
 			return nil
 		}
 		off = w[1]
@@ -140,33 +346,55 @@ func (b *blob) load() [][2]int64 {
 	return r.Written
 }
 
-// written returns the ranges on disk. The caller holds downloader.mu.
+// written returns all byte ranges on disk, merging materialized parts with
+// unvisited resumed ranges. The caller holds downloader.mu.
 func (b *blob) written() [][2]int64 {
 	var w [][2]int64
-	for _, p := range b.parts {
-		switch {
-		case p.off == p.start:
-		case len(w) > 0 && w[len(w)-1][1] == p.start:
-			w[len(w)-1][1] = p.off
-		default:
-			w = append(w, [2]int64{p.start, p.off})
+	add := func(start, end int64) {
+		if end <= start {
+			return
 		}
+		if len(w) > 0 && w[len(w)-1][1] == start {
+			w[len(w)-1][1] = end
+		} else {
+			w = append(w, [2]int64{start, end})
+		}
+	}
+	for _, p := range b.parts {
+		add(p.start, p.off)
+	}
+	for _, r := range b.resumed {
+		add(r[0], r[1])
 	}
 	return w
 }
 
-// save replaces the record. Losing one only costs a later pull the bytes.
+// save replaces the active checkpoint record. Losing one only costs a later
+// pull the bytes since the last checkpoint.
 func (b *blob) save(written [][2]int64) {
+	recPath := b.workRecord
+	if recPath == "" {
+		recPath = b.record()
+	}
 	data, err := json.Marshal(record{Size: b.Size, Written: written})
-	tmp := b.record() + ".tmp"
+	tmp := recPath + ".tmp"
 	if err == nil {
-		err = os.WriteFile(tmp, data, 0o644)
+		os.Remove(tmp)
+		var f *os.File
+		f, err = os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			_, err = f.Write(data)
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+		}
 	}
 	if err == nil {
-		err = os.Rename(tmp, b.record())
+		err = os.Rename(tmp, recPath)
 	}
 	if err != nil {
-		slog.Warn("couldn't save download progress", "path", b.record(), "error", err)
+		os.Remove(tmp)
+		slog.Warn("couldn't save download progress", "path", recPath, "error", err)
 	}
 }
 
@@ -179,11 +407,26 @@ func (d *downloader) verify(ctx context.Context, b *blob) error {
 	var submitted int64
 
 	d.mu.Lock()
-	// A takeover can insert a part while we read. Check the length anew
-	// under the lock instead of ranging over a snapshot of the slice.
+	// Lazy planning appends parts and takeovers can insert a part while we
+	// read. Re-check len(b.parts) and b.planned under the lock.
 	for i := 0; ; i++ {
-		if i == len(b.parts) {
-			break
+		for i == len(b.parts) {
+			if b.planned >= b.Size {
+				goto done
+			}
+			if ctx.Err() != nil {
+				d.mu.Unlock()
+				return context.Cause(ctx)
+			}
+			if time.Since(saved) >= checkpoint {
+				written := b.written()
+				d.mu.Unlock()
+				b.save(written)
+				saved = time.Now()
+				d.mu.Lock()
+				continue
+			}
+			b.grew.Wait()
 		}
 		p := b.parts[i]
 		for off := p.start; off < p.end; {
@@ -221,15 +464,16 @@ func (d *downloader) verify(ctx context.Context, b *blob) error {
 			d.mu.Lock()
 		}
 	}
+done:
 	d.mu.Unlock()
 	if got := fmt.Sprintf("sha256:%x", h.Sum(nil)); got != b.Digest {
-		return fmt.Errorf("%w: want %s, got %s", ErrDigestMismatch, b.Digest, got)
+		return &corruptBlobError{fmt.Errorf("%w: want %s, got %s", ErrDigestMismatch, b.Digest, got)}
 	}
 	return nil
 }
 
-// publish moves the verified file into place. Later pulls only check its size,
-// so its data has to be on disk first, in case the machine loses power.
+// publish moves the verified, exclusively owned file into place. Later pulls
+// only check its size, so its data has to be synced to disk first.
 func (b *blob) publish() error {
 	if err := b.file.Sync(); err != nil {
 		return err
@@ -239,40 +483,94 @@ func (b *blob) publish() error {
 		return err
 	}
 	if ours.Size() != b.Size {
-		return fmt.Errorf("%w: expected %d bytes, got %d", ErrDigestMismatch, b.Size, ours.Size())
+		return &corruptBlobError{fmt.Errorf("%w: expected %d bytes, got %d", ErrDigestMismatch, b.Size, ours.Size())}
 	}
+	if canRenameOpen {
+		// Rename while still holding the exclusive OS lock on b.file so there
+		// is no unlocked window between verification and publication.
+		if fi, err := os.Lstat(b.workPath); err != nil || !os.SameFile(ours, fi) {
+			b.replaced = true
+			b.file.Close()
+			os.Remove(b.workRecord)
+			if b.exists() {
+				return nil
+			}
+			return fmt.Errorf("%s was replaced during the download", filepath.Base(b.workPath))
+		}
+		renameErr := os.Rename(b.workPath, b.path)
+		closeErr := b.file.Close()
+		if renameErr != nil {
+			if b.exists() {
+				os.Remove(b.workPath)
+				os.Remove(b.workRecord)
+				return nil
+			}
+			return renameErr
+		}
+		os.Remove(b.workRecord)
+		return closeErr
+	}
+
 	if err := b.file.Close(); err != nil {
 		return err
 	}
-	// Another process may be pulling the same blob. Only the file that was
-	// verified may go into place.
-	if fi, err := os.Stat(b.partial()); err != nil || !os.SameFile(ours, fi) {
+	if fi, err := os.Lstat(b.workPath); err != nil || !os.SameFile(ours, fi) {
+		b.replaced = true
+		os.Remove(b.workRecord)
 		if b.exists() {
 			return nil
 		}
-		return fmt.Errorf("%s was replaced during the download", filepath.Base(b.partial()))
+		return fmt.Errorf("%s was replaced during the download", filepath.Base(b.workPath))
 	}
-	if err := os.Rename(b.partial(), b.path); err != nil {
+	if err := os.Rename(b.workPath, b.path); err != nil {
+		if b.exists() {
+			os.Remove(b.workPath)
+			os.Remove(b.workRecord)
+			return nil
+		}
 		return err
 	}
-	os.Remove(b.record())
+	os.Remove(b.workRecord)
 	return nil
 }
 
-// abandon keeps what's there for the next pull, unless it's known to be bad.
+// abandon keeps what's there for the next pull, unless it's known to be bad
+// or the working file was externally replaced.
 func (b *blob) abandon(bad bool) {
+	if b.replaced {
+		if b.file != nil {
+			b.file.Close()
+		}
+		return
+	}
 	written := b.written()
 	if len(written) > 0 && !bad {
 		b.save(written)
+		if b.file != nil {
+			b.file.Close()
+		}
+		return
 	}
-	b.file.Close()
-	if len(written) == 0 || bad {
-		b.remove()
-		b.received.Store(0)
+	if canRenameOpen {
+		b.removeWork()
+		if b.file != nil {
+			b.file.Close()
+		}
+	} else {
+		if b.file != nil {
+			b.file.Close()
+		}
+		b.removeWork()
 	}
+	b.received.Store(0)
 }
 
-func (b *blob) remove() {
-	os.Remove(b.partial())
-	os.Remove(b.record())
+func (b *blob) removeWork() {
+	if b.workPath != "" {
+		os.Remove(b.workPath)
+	}
+	if b.workRecord != "" {
+		os.Remove(b.workRecord)
+		os.Remove(b.workRecord + ".tmp")
+	}
 }

@@ -1542,6 +1542,105 @@ func TestPullModelDuplicateDigestVerifiesBlob(t *testing.T) {
 	}
 }
 
+func TestPullModelOmitsLayerSize(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	configBytes := []byte("{}")
+	layerBytes := []byte("model-weights-payload")
+	configDigest := fmt.Sprintf("sha256:%x", sha256.Sum256(configBytes))
+	layerDigest := fmt.Sprintf("sha256:%x", sha256.Sum256(layerBytes))
+	blobs := map[string][]byte{
+		configDigest: configBytes,
+		layerDigest:  layerBytes,
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/manifests/"):
+			// Intentionally omit "size" on both config and layer (size == 0).
+			fmt.Fprintf(w, `{
+				"schemaVersion": 2,
+				"mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+				"config": {"mediaType": "application/vnd.docker.container.image.v1+json", "digest": %q},
+				"layers": [{"mediaType": "application/vnd.ollama.image.model", "digest": %q}]
+			}`, configDigest, layerDigest)
+		case strings.Contains(r.URL.Path, "/blobs/"):
+			data, ok := blobs[path.Base(r.URL.Path)]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Write(data)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	name := ts.URL + "/test/nosize"
+	if err := PullModel(t.Context(), name, "", &registryOptions{Insecure: true}, func(api.ProgressResponse) {}); err != nil {
+		t.Fatalf("PullModel with omitted sizes failed: %v", err)
+	}
+	for digest, want := range blobs {
+		p, err := manifest.BlobsPath(digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(p)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("blob %s: got %q (%v), want %q", digest, got, err, want)
+		}
+	}
+}
+
+func TestTransferErrorsNameOnlyTheHost(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(srv.Close)
+
+	signedURL, err := url.Parse(srv.URL + "/blob?X-Amz-Signature=secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, reqErr := makeRequest(t.Context(), http.MethodPut, signedURL, nil, nil, &registryOptions{}) //nolint:bodyclose
+	if reqErr == nil || !strings.Contains(reqErr.Error(), `"`+srv.URL+`"`) || strings.Contains(reqErr.Error(), "secret") {
+		t.Errorf("makeRequest error = %v, want only host %s", reqErr, srv.URL)
+	}
+}
+
+func TestPullModelRejectsInvalidDigestWithOmittedSize(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	var unexpectedHead atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			fmt.Fprint(w, `{
+				"schemaVersion": 2,
+				"mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+				"config": {"mediaType": "application/vnd.docker.container.image.v1+json", "digest": "../../admin/secret"},
+				"layers": [{"mediaType": "application/vnd.ollama.image.model", "digest": "../../admin/secret"}]
+			}`)
+			return
+		}
+		unexpectedHead.Store(true)
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+
+	err := PullModel(t.Context(), ts.URL+"/test/traversal", "", &registryOptions{Insecure: true}, func(api.ProgressResponse) {})
+	if !errors.Is(err, manifest.ErrInvalidDigestFormat) {
+		t.Fatalf("PullModel = %v, want ErrInvalidDigestFormat", err)
+	}
+	if unexpectedHead.Load() {
+		t.Fatal("server received a blob/traversal HEAD request for an invalid digest")
+	}
+}
+
 // TestPullManifestRejectsCrossHostRedirect: a registry can't redirect a
 // pull at an internal address; cross-host redirects to public addresses
 // (hf.co's CDN) are fine. --insecure opts out.

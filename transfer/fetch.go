@@ -20,13 +20,17 @@ import (
 
 // Variables so that tests can make them smaller.
 var (
-	stallTimeout = 30 * time.Second // how long a request can go without data
+	stallTimeout = 30 * time.Second // how long a request can go without meaningful data
 	retryDelay   = time.Second
 
-	// How long a download can go without data before it fails: less if it
-	// never got any, since then it's more likely misconfigured than cut off.
+	// How long a download can go without meaningful data before it fails: less
+	// if it never got any, since then it's more likely misconfigured than cut off.
 	startPatience = 30 * time.Second
 	patience      = 5 * time.Minute
+
+	// Minimum bytes a request must receive within stallTimeout to prove it
+	// isn't trickling (1 KiB / 30s ≈ 35 B/s), unless fewer bytes remain.
+	minStallBytes int64 = 1 << 10
 )
 
 var (
@@ -43,7 +47,7 @@ func (d *downloader) fetch(ctx context.Context, p *part, buf []byte) error {
 			return err
 		}
 		limit := patience
-		if d.received.Load() == 0 {
+		if d.lastByte.Load() == 0 {
 			limit = startPatience
 		}
 		quiet := min(time.Since(start), time.Since(time.Unix(0, d.lastByte.Load())))
@@ -51,7 +55,12 @@ func (d *downloader) fetch(ctx context.Context, p *part, buf []byte) error {
 			return fmt.Errorf("no data for %s: %w", quiet.Round(time.Second), err)
 		}
 
-		if p.got.Load() > 0 {
+		// Only reset backoff when this attempt delivered meaningful progress so
+		// a 1-byte-then-EOF trickle can't loop forever at minimum delay.
+		d.mu.Lock()
+		partLen := p.end - p.start
+		d.mu.Unlock()
+		if p.got.Load() >= min(bufferSize, partLen) {
 			try = 0
 		}
 		wait := retryDelay << min(try, 5)
@@ -86,24 +95,38 @@ func (d *downloader) request(ctx context.Context, p *part, buf []byte) error {
 	p.got.Store(0)
 	p.began = time.Now()
 	d.mu.Unlock()
+	if from >= to {
+		return nil
+	}
 
 	resp, err := d.get(ctx, p.b, from, to)
 	if err != nil {
 		return cmp.Or(stalled(ctx), err)
 	}
 	defer resp.Body.Close()
+
+	var stallAcc int64
+	bumpStall := func(k int64, remaining int64) {
+		stallAcc += k
+		if stallAcc >= minStallBytes || remaining <= 0 {
+			stall.Reset(stallTimeout)
+			stallAcc = 0
+		}
+	}
+
 	// A server without ranges sends the whole small blob again. Keep the
 	// prefix already hashed from disk. Count only new bytes as progress.
 	for resp.StatusCode == http.StatusOK && from > 0 {
 		n, err := resp.Body.Read(buf[:min(from, int64(len(buf)))])
+		if n > 0 {
+			from -= int64(n)
+			bumpStall(int64(n), from)
+		}
 		if err != nil {
 			return cmp.Or(stalled(ctx), err)
 		}
-		if n > 0 {
-			stall.Reset(stallTimeout)
-			from -= int64(n)
-		}
 	}
+	remaining := to - from
 	for {
 		// Write in large pieces when data is coming in fast enough to fill
 		// them. A write per read makes the disk the bottleneck.
@@ -113,13 +136,20 @@ func (d *downloader) request(ctx context.Context, p *part, buf []byte) error {
 			k, err = resp.Body.Read(buf[n:])
 			n += k
 			if k > 0 {
-				stall.Reset(stallTimeout)
-				p.got.Add(int64(k))
+				remaining -= int64(k)
+				bumpStall(int64(k), remaining)
+				prev := p.got.Load()
+				cur := p.got.Add(int64(k))
 				d.received.Add(int64(k))
-				d.lastByte.Store(time.Now().UnixNano())
+				if prev/minStallBytes < cur/minStallBytes {
+					d.lastByte.Store(time.Now().UnixNano())
+				}
 			}
 		}
 		done, werr := d.write(p, buf[:n])
+		if done {
+			d.lastByte.Store(time.Now().UnixNano())
+		}
 		switch {
 		case werr != nil:
 			return werr
@@ -158,25 +188,131 @@ func (d *downloader) write(p *part, data []byte) (bool, error) {
 	p.off += n
 	done := p.off == p.end
 	if got := p.got.Load(); done && got >= minPart {
-		d.rate = float64(got) / time.Since(p.began).Seconds()
+		if secs := time.Since(p.began).Seconds(); secs > 0 {
+			r := float64(got) / secs
+			if d.rate == 0 {
+				d.rate = r
+			} else {
+				d.rate += (r - d.rate) / 4
+			}
+		}
 	}
 	b.grew.Signal()
 	d.mu.Unlock()
 	return done, nil
 }
 
+type redirectHookKey struct{}
+
+// acquireSource returns the cached storage URL for b, waits briefly if another
+// worker is already resolving one from the registry, or claims the right to
+// resolve it (returning resolving=true).
+func (b *blob) acquireSource(ctx context.Context) (u *url.URL, resolving bool, err error) {
+	for {
+		b.sourceMu.Lock()
+		if b.source != nil {
+			u = b.source
+			b.sourceMu.Unlock()
+			return u, false, nil
+		}
+		if b.resolving == nil {
+			b.resolving = make(chan struct{})
+			b.sourceMu.Unlock()
+			return nil, true, nil
+		}
+		ch := b.resolving
+		b.sourceMu.Unlock()
+		select {
+		case <-ch:
+		case <-time.After(minAge):
+			// Don't let a slow/hung direct-serving registry stall all other workers.
+			return nil, false, nil
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+}
+
+func (b *blob) setSource(src *url.URL) {
+	if src == nil {
+		return
+	}
+	b.sourceMu.Lock()
+	b.source = src
+	b.sourceMu.Unlock()
+}
+
+func (b *blob) finishResolve(src *url.URL) {
+	b.sourceMu.Lock()
+	if src != nil {
+		b.source = src
+	}
+	if b.resolving != nil {
+		close(b.resolving)
+		b.resolving = nil
+	}
+	b.sourceMu.Unlock()
+}
+
+func (b *blob) invalidateSource(expired *url.URL) {
+	b.sourceMu.Lock()
+	if b.source == expired {
+		b.source = nil
+	}
+	b.sourceMu.Unlock()
+}
+
 // get requests bytes [from, to) of b and returns the response that has them.
 func (d *downloader) get(ctx context.Context, b *blob, from, to int64) (*http.Response, error) {
 	refreshed := false
+	resolving := false
+	releaseResolve := func(src *url.URL) {
+		if resolving {
+			b.finishResolve(src)
+			resolving = false
+		}
+	}
+	defer releaseResolve(nil)
+
+	failPermanent := func(err error) error {
+		if permanent(err) && ctx.Err() == nil {
+			// Cancel the shared download before waking singleflight waiters so
+			// other workers don't repeat a permanent redirect-loop or auth error.
+			d.fail(ctx, b, err)
+		}
+		return err
+	}
+
 	for {
-		u := b.source.Load()
+		var u *url.URL
+		if !resolving {
+			var err error
+			u, resolving, err = b.acquireSource(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
 		direct := u != nil
 		if !direct {
 			u = d.base.JoinPath("v2", d.opts.Repository, "blobs", b.Digest)
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+		reqCtx := ctx
+		if !direct {
+			// As soon as the registry returns a validated cross-origin storage
+			// redirect, publish it and wake waiting workers without blocking on
+			// this first range's storage headers.
+			reqCtx = context.WithValue(ctx, redirectHookKey{}, func(target *url.URL) {
+				if resolving {
+					releaseResolve(target)
+				} else {
+					b.setSource(target)
+				}
+			})
+		}
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
 		if err != nil {
-			return nil, err
+			scrubURLError(err)
+			return nil, failPermanent(err)
 		}
 		req.Header.Set("User-Agent", cmp.Or(d.opts.UserAgent, defaultUserAgent))
 		req.Header.Set("Accept-Encoding", "identity")
@@ -189,9 +325,9 @@ func (d *downloader) get(ctx context.Context, b *blob, from, to int64) (*http.Re
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
 
-		resp, err := d.client.Do(req)
+		resp, err := Do(d.client, req)
 		if err != nil {
-			return nil, withoutURL(err)
+			return nil, failPermanent(err)
 		}
 		served := resp.Request.URL
 		registry := sameOrigin(served, d.base)
@@ -202,10 +338,12 @@ func (d *downloader) get(ctx context.Context, b *blob, from, to int64) (*http.Re
 			}
 			if err := checkRange(resp, whole, from, to, b.Size); err != nil {
 				resp.Body.Close()
-				return nil, err
+				return nil, failPermanent(err)
 			}
-			if !direct {
-				b.source.Store(served)
+			if resolving {
+				releaseResolve(served)
+			} else if !direct {
+				b.setSource(served)
 			}
 			return resp, nil
 		}
@@ -216,33 +354,23 @@ func (d *downloader) get(ctx context.Context, b *blob, from, to int64) (*http.Re
 			refreshed = true
 			challenge := parseAuthChallenge(resp.Header.Get("WWW-Authenticate"))
 			if err := d.refreshToken(ctx, challenge, token); err != nil {
-				return nil, err
+				return nil, failPermanent(err)
 			}
 		case direct && !registry && (resp.StatusCode == http.StatusBadRequest ||
 			resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden):
-			b.source.CompareAndSwap(u, nil) // the link may have expired
+			b.invalidateSource(u) // the link may have expired
 		default:
-			return nil, &statusError{
+			if !direct && !registry {
+				b.invalidateSource(served)
+			}
+			return nil, failPermanent(&statusError{
 				host:       served.Host,
 				registry:   registry,
 				code:       resp.StatusCode,
 				retryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
-			}
+			})
 		}
 	}
-}
-
-// withoutURL reduces the URL in a client's error to its host. Links to storage
-// are signed, so they don't belong in logs.
-func withoutURL(err error) error {
-	var e *url.Error
-	if errors.As(err, &e) {
-		if u, perr := url.Parse(e.URL); perr == nil {
-			return fmt.Errorf("%s: %w", u.Host, e.Err)
-		}
-		return e.Err
-	}
-	return err
 }
 
 // checkRange makes sure a response holds the bytes that were asked for. If a
@@ -283,11 +411,18 @@ func (e *statusError) Error() string {
 }
 
 func parseRetryAfter(v string) time.Duration {
-	if s, err := strconv.Atoi(v); err == nil {
+	if s, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if s <= 0 {
+			return 0
+		}
+		maxSec := int64(patience / time.Second)
+		if s > maxSec {
+			return patience
+		}
 		return time.Duration(s) * time.Second
 	}
 	if t, err := http.ParseTime(v); err == nil {
-		return time.Until(t)
+		return max(0, time.Until(t))
 	}
 	return 0
 }
@@ -311,7 +446,8 @@ func permanent(err error) bool {
 		cert *tls.CertificateVerificationError
 		dns  *net.DNSError
 	)
-	return errors.Is(err, errNoRanges) || errors.As(err, &bad) || errors.As(err, &file) || errors.As(err, &cert) ||
+	return errors.Is(err, errNoRanges) || errors.Is(err, ErrAuth) ||
+		errors.As(err, &bad) || errors.As(err, &file) || errors.As(err, &cert) ||
 		(errors.Is(err, errRedirectNotAllowed) && !errors.As(err, &dns))
 }
 
@@ -353,13 +489,19 @@ func (d *downloader) downloadClient(pending int64) *http.Client {
 	}
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
+			return fmt.Errorf("%w: stopped after 10 redirects", errRedirectNotAllowed)
 		}
 		if sameOrigin(req.URL, d.base) {
 			return nil
 		}
 		req.Header.Del("Authorization")
-		return ValidateRedirectTarget(req.Context(), req.URL, base, d.opts.AllowPrivateHosts)
+		if err := ValidateRedirectTarget(req.Context(), req.URL, base, d.opts.AllowPrivateHosts); err != nil {
+			return err
+		}
+		if onRedirect, ok := req.Context().Value(redirectHookKey{}).(func(*url.URL)); ok {
+			onRedirect(req.URL)
+		}
+		return nil
 	}
 	return &client
 }
