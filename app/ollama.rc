@@ -14,7 +14,7 @@
 101 DIALOGEX 0, 0, 228, 52
 STYLE DS_CENTER | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 CLASS "OllamaUpdateProgress"
-CAPTION "Ollama Updater"
+CAPTION "Ollama"
 FONT 9, "Segoe UI"
 BEGIN
     LTEXT "Updating Ollama", -1, 11, 9, 206, 11
