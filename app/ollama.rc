@@ -17,7 +17,7 @@ CLASS "OllamaUpdateProgress"
 CAPTION "Ollama"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT "Updating Ollama....", -1, 11, 9, 206, 11
+    LTEXT "Updating Ollama...", -1, 11, 9, 206, 11
     CONTROL "", 1001, PROGRESS_CLASS, WS_CHILD | WS_VISIBLE | PBS_MARQUEE, 11, 26, 206, 10
 END
 
