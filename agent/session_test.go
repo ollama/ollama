@@ -113,6 +113,63 @@ func hasCompactionProgress(events []Event, tokens int) bool {
 	return false
 }
 
+func TestSessionKeepsSettledToolResultsOnSinkError(t *testing.T) {
+	sinkErr := errors.New("sink failed")
+	aborted := "Tool execution aborted: " + sinkErr.Error()
+	for _, tt := range []struct {
+		name     string
+		failOn   EventType
+		disabled bool
+		want     [3]string
+	}{
+		{"second start", EventToolStarted, false, [3]string{"tool says hello", aborted, aborted}},
+		{"second finish", EventToolFinished, false, [3]string{"tool says hello", "tool says hello", aborted}},
+		{"disabled", EventToolFinished, true, [3]string{toolExecutionDisabledMessage, toolExecutionDisabledMessage, aborted}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []api.ToolCall
+			for _, id := range []string{"first", "second", "third"} {
+				calls = append(calls, api.ToolCall{ID: id, Function: api.ToolCallFunction{Name: "echo_tool"}})
+			}
+			client := &fakeClient{responses: [][]api.ChatResponse{{
+				{Message: api.Message{Role: "assistant", ToolCalls: calls}},
+			}}}
+			registry := &Registry{}
+			registry.Register(staticTool{})
+			seen := 0
+			sink := EventSinkFunc(func(e Event) error {
+				if e.Type() == tt.failOn {
+					seen++
+					if seen == 2 {
+						return sinkErr
+					}
+				}
+				return nil
+			})
+			session := &Session{Client: client, Tools: registry, DisableTools: tt.disabled, EventSinks: []EventSink{sink}}
+			result, err := session.Run(t.Context(), RunOptions{
+				Model:       "model",
+				NewMessages: []api.Message{{Role: "user", Content: "run tools"}},
+			})
+			if !errors.Is(err, sinkErr) {
+				t.Fatalf("Run error = %v, want %v", err, sinkErr)
+			}
+			if result == nil || len(result.Messages) != 2+len(calls) {
+				t.Fatalf("expected one response per tool call, got %#v", result)
+			}
+			if seen != 2 {
+				t.Fatalf("got %d %s events, want 2", seen, tt.failOn)
+			}
+			for i, msg := range result.Messages[2:] {
+				want := tt.want[i]
+				if msg.Role != "tool" || msg.ToolCallID != calls[i].ID || msg.Content != want {
+					t.Errorf("tool result %d = %#v, want %s: %q", i, msg, calls[i].ID, want)
+				}
+			}
+		})
+	}
+}
+
 func TestSessionEmitsToAllSinksAfterError(t *testing.T) {
 	errSink := EventSinkFunc(func(Event) error {
 		return errors.New("sink failed")
