@@ -666,16 +666,20 @@ KERNEL(merge_attention) {
     else X.attended[i] = bf(float(bf(v/sum))/(1.f+exp(-float(X.gate[i]))));
 }
 
-KERNEL(residual) {
-    uint i = groupX*128+t;
+FN void applyResidual(PARAM s, uint row, uint i) {
+    GPU Row &r = s.rows[row];
+    Token token = s.tokens[row];
+    GPU History *history = s.history+token.slot*s.tail;
     float sum = 0;
     for (uint k=0; k<4; k++)
-        if (TOK.pos >= 3-k) sum += float(L.conv[2+s.mlp][4*i+k])*float(HIST(TOK.pos+k-3).residual[s.mlp][i]);
-    float add = float(bf((sum+float(HIST(TOK.pos).residual[s.mlp][i]))*rsqrt(5.f)));
-    GPU bf &x = X.blocks[s.blocks-1][i];
-    if (s.mlp) x = bf(X.current[i]+add);
-    else X.current[i] = s.boundary ? add : float(x)+add;
+        if (token.pos >= 3-k) sum += float(L.conv[2+s.mlp][4*i+k])*float(history[(token.pos+k-3)%s.tail].residual[s.mlp][i]);
+    float add = float(bf((sum+float(history[token.pos%s.tail].residual[s.mlp][i]))*rsqrt(5.f)));
+    GPU bf &x = r.blocks[s.blocks-1][i];
+    if (s.mlp) x = bf(r.current[i]+add);
+    else r.current[i] = s.boundary ? add : float(x)+add;
 }
+
+KERNEL(residual) { applyResidual(s,rowID,groupX*128+t); }
 
 KERNEL(router) {
 #ifdef __METAL_VERSION__
@@ -1030,10 +1034,21 @@ KERNEL(combine) {
         if (!t) s.routes->size = 0;
         s.routes->count[t] = 0;
     }
-    uint i = groupX*128+t;
+    bool single = groupCount == D/16;
+    uint row = single ? t/16 : rowID;
+    uint i = single ? groupX*16+t%16 : groupX*128+t;
     float sum = 0;
-    if (!omitted(s,rowID)) for (uint j=0; j<8; j++) sum += float(X.output[j][i]);
-    HIST(TOK.pos).residual[1][i] = bf(sum);
+    if (!omitted(s,row)) for (uint j=0; j<8; j++) sum += float(s.rows[row].output[j][i]);
+    Token token = s.tokens[row];
+    s.history[token.slot*s.tail+token.pos%s.tail].residual[1][i] = bf(sum);
+    if (single) {
+#ifdef __METAL_VERSION__
+        threadgroup_barrier(mem_flags::mem_device);
+#else
+        SYNC();
+#endif
+        applyResidual(s,row,i);
+    }
 }
 
 // Compact copy for speculative proposals only. Target verification always

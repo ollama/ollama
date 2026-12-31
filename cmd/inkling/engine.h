@@ -554,8 +554,12 @@ struct Runner {
             if (!s.grouped) run(activate, 8*1152/128);
 #endif
             experts(down, packed);
-            run(combine, D/128);
-            run(residual, D/128);
+            // A workgroup can convolve all eight speculative rows together.
+            if (drafts==8 && n==8) gpu.launch(combine, s, D/16, 128, 1);
+            else {
+                run(combine, D/128);
+                run(residual, D/128);
+            }
             if (spans) gpu.launch(transfer,s,InkTail,256,spans);
         }
         if (outputs || s.draft) {
