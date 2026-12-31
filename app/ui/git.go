@@ -7,6 +7,9 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -200,13 +203,45 @@ func uncommitted(ctx context.Context, folder string, patches bool) ([]Changed, i
 			continue
 		}
 		f := Changed{Path: path, State: "new", Patch: "This file is too big, or isn't text."}
-		c := &change{folder: folder, path: filepath.FromSlash(path)}
-		if c.read(&c.after) == nil {
-			f.Patch, f.Added, _ = diff(nil, c.after)
+		if after, err := readInFolder(folder, filepath.FromSlash(path)); err == nil {
+			f.Patch, f.Added, _ = diff(nil, after)
 		}
 		files = append(files, f)
 	}
 	return files[:min(len(files), maxListed)], total, nil
+}
+
+// readInFolder reads a regular file under folder up to maxRead bytes, or
+// returns nil if it isn't there.
+func readInFolder(folder, path string) ([]byte, error) {
+	root, err := os.OpenRoot(folder)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	file, err := root.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxRead {
+		return nil, fmt.Errorf("%s is too big, or isn't a file", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(file, maxRead+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxRead {
+		return nil, fmt.Errorf("%s is too big, or isn't a file", path)
+	}
+	return b, nil
 }
 
 // hunks are a file's lines in a diff from git, without its header, and

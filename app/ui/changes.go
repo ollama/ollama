@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,6 +28,7 @@ import (
 // file wasn't there.
 type change struct {
 	folder, path  string
+	target        tools.FileTarget
 	before, after []byte
 }
 
@@ -42,7 +42,8 @@ const (
 // Changed is a file that changed: by a reply, or in a Git repository, since the
 // last commit.
 type Changed struct {
-	// Folder is the one a reply changed it in, and Path where it is in that.
+	// Path is relative to Folder for a reply, or absolute for a file
+	// outside the chat's folder.
 	Folder  string `json:"folder,omitempty"`
 	Path    string `json:"path"`
 	Added   int    `json:"added"`
@@ -66,9 +67,7 @@ type editTool struct {
 }
 
 func (e *editTool) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
-	return e.keep(tc, args, func() (agent.ToolResult, error) {
-		return e.Edit.Execute(ctx, editContext(tc, e.Edit.ApprovalScopeIn(args, tc.WorkingDir), args), args)
-	})
+	return e.keep(ctx, tc, args, &e.Edit)
 }
 
 type writeTool struct {
@@ -77,9 +76,7 @@ type writeTool struct {
 }
 
 func (w *writeTool) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
-	return w.keep(tc, args, func() (agent.ToolResult, error) {
-		return w.Write.Execute(ctx, editContext(tc, w.Write.ApprovalScopeIn(args, tc.WorkingDir), args), args)
-	})
+	return w.keep(ctx, tc, args, &w.Write)
 }
 
 // ApprovalScopeIn has always allowing an edit allow the chat's edits to
@@ -164,18 +161,33 @@ func private(path string) bool {
 }
 
 // keep runs a call that changes a file, and notes how it was before and after.
-func (k keeper) keep(tc agent.ToolContext, args map[string]any, run func() (agent.ToolResult, error)) (agent.ToolResult, error) {
+func (k keeper) keep(ctx context.Context, tc agent.ToolContext, args map[string]any, tool agent.Tool) (agent.ToolResult, error) {
+	tc = editContext(tc, tool.ApprovalScopeIn(args, tc.WorkingDir), args)
 	path, _ := args["path"].(string)
-	c := &change{folder: tc.WorkingDir, path: filepath.Clean(strings.TrimSpace(path))}
-	err := c.read(&c.before)
-	result, ran := run()
+	target, beforeErr := tools.ApprovedFileTarget(tc, tool.Name(), path)
+	var c *change
+	if beforeErr == nil {
+		folder, name := tc.WorkingDir, target.Path()
+		if filepath.IsAbs(name) {
+			folder = ""
+		}
+		c = &change{folder: folder, path: name, target: target}
+		c.before, beforeErr = c.read()
+	}
+	result, err := tool.Execute(ctx, tc, args)
 	if err != nil {
-		slog.Debug("couldn't read a file before a change", "path", c.path, "error", err)
-		return result, ran
+		return result, err
 	}
-	if ran != nil || c.read(&c.after) != nil {
-		return result, ran
+	if beforeErr != nil {
+		slog.Debug("couldn't read a file before a change", "path", path, "error", beforeErr)
+		return result, nil
 	}
+	after, err := c.read()
+	if err != nil {
+		slog.Debug("couldn't read a file after a change", "path", c.path, "error", err)
+		return result, nil
+	}
+	c.after = after
 	k.cs.mu.Lock()
 	defer k.cs.mu.Unlock()
 	if k.v.turn == k.t {
@@ -186,34 +198,16 @@ func (k keeper) keep(tc agent.ToolContext, args map[string]any, run func() (agen
 		}
 		k.cs.changed(k.v)
 	}
-	return result, ran
+	return result, nil
 }
 
-// read reads the change's file into data, or nil if there isn't one. Like
-// the agent's tools, it stays in the folder.
-func (c *change) read(data *[]byte) error {
-	root, err := os.OpenRoot(c.folder)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	info, err := root.Stat(c.path)
+// read returns the change's file contents, or nil if the file isn't there.
+func (c *change) read() ([]byte, error) {
+	b, err := c.target.ReadFile(maxRead)
 	if errors.Is(err, fs.ErrNotExist) {
-		*data = nil
-		return nil
+		return nil, nil
 	}
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxRead {
-		return fmt.Errorf("%s is too big, or isn't a file", c.path)
-	}
-	b, err := root.ReadFile(c.path)
-	if err != nil {
-		return err
-	}
-	*data = append([]byte{}, b...)
-	return nil
+	return b, err
 }
 
 func same(a, b []byte) bool { return (a == nil) == (b == nil) && bytes.Equal(a, b) }
@@ -223,8 +217,10 @@ func same(a, b []byte) bool { return (a == nil) == (b == nil) && bytes.Equal(a, 
 func (v *view) settled() []Changed {
 	var files []Changed
 	for _, c := range v.changes {
-		if err := c.read(&c.after); err != nil {
+		if after, err := c.read(); err != nil {
 			slog.Debug("couldn't read a changed file", "path", c.path, "error", err)
+		} else {
+			c.after = after
 		}
 		if !same(c.before, c.after) {
 			files = append(files, c.shown())
