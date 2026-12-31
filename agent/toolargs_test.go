@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 )
 
@@ -52,7 +53,9 @@ func TestOptionalIntArg(t *testing.T) {
 		{name: "json number", args: map[string]any{"key": json.Number("30")}, want: 30, wantOK: true},
 		{name: "whole decimal", args: map[string]any{"key": json.Number("3.0")}, want: 3, wantOK: true},
 		{name: "whole exponent", args: map[string]any{"key": json.Number("1e3")}, want: 1000, wantOK: true},
-		{name: "fractional number", args: map[string]any{"key": json.Number("1.5")}, wantOK: true, wantErr: "key must be a whole number"},
+		{name: "zero huge exponent", args: map[string]any{"key": json.Number("0e400")}, want: 0, wantOK: true},
+		{name: "fractional number", args: map[string]any{"key": json.Number("1.0000000000000001")}, wantOK: true, wantErr: "key must be a whole number"},
+		{name: "tiny exponent", args: map[string]any{"key": json.Number("1e-400")}, wantOK: true, wantErr: "key must be a whole number"},
 		{name: "oversized number", args: map[string]any{"key": json.Number("9223372036854775808")}, wantOK: true, wantErr: "key must be a whole number"},
 		{name: "huge exponent", args: map[string]any{"key": json.Number("1e1000000000")}, wantOK: true, wantErr: "key must be a whole number"},
 		{name: "whole float", args: map[string]any{"key": float64(42)}, want: 42, wantOK: true},
@@ -61,6 +64,16 @@ func TestOptionalIntArg(t *testing.T) {
 		{name: "empty string", args: map[string]any{"key": "  "}, wantOK: false},
 		{name: "non-numeric string", args: map[string]any{"key": "twelve"}, wantOK: true, wantErr: "key must be a whole number"},
 		{name: "wrong type", args: map[string]any{"key": true}, wantOK: true, wantErr: "key must be a whole number"},
+	}
+	if strconv.IntSize == 64 {
+		large := int64(9007199254740993)
+		tests = append(tests, struct {
+			name    string
+			args    map[string]any
+			want    int
+			wantOK  bool
+			wantErr string
+		}{name: "large whole decimal", args: map[string]any{"key": json.Number("9007199254740993.0")}, want: int(large), wantOK: true})
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
