@@ -3,7 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
-	"math/big"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -31,30 +31,14 @@ func OptionalIntArg(args map[string]any, key string) (int, bool, error) {
 		return int(v), true, nil
 	case json.Number:
 		// Whole numbers may also be written as 1.0 or 1e3.
-		if n, err := v.Int64(); err == nil && int64(int(n)) == n {
-			return int(n), true, nil
+		if n, err := strconv.Atoi(v.String()); err == nil {
+			return n, true, nil
 		}
-		// Bound exponents before big.Rat expands 10^|e| in memory.
-		s := v.String()
-		if strings.TrimSpace(s) != s || !json.Valid([]byte(s)) {
+		f, err := v.Float64()
+		if err != nil || math.Abs(f) >= 1<<53 || f != float64(int(f)) {
 			return 0, true, fmt.Errorf("%s must be a whole number", key)
 		}
-		if mantissa, exp, ok := strings.Cut(strings.ToLower(s), "e"); ok {
-			if e, err := strconv.ParseInt(exp, 10, 64); err != nil || e < -308 || e > 308 {
-				if strings.Trim(strings.TrimPrefix(mantissa, "-"), "0.") == "" {
-					return 0, true, nil
-				}
-				return 0, true, fmt.Errorf("%s must be a whole number", key)
-			}
-		}
-		n, ok := new(big.Rat).SetString(s)
-		if !ok || !n.IsInt() || !n.Num().IsInt64() {
-			return 0, true, fmt.Errorf("%s must be a whole number", key)
-		}
-		if i := n.Num().Int64(); int64(int(i)) == i {
-			return int(i), true, nil
-		}
-		return 0, true, fmt.Errorf("%s must be a whole number", key)
+		return int(f), true, nil
 	case float64:
 		if v != float64(int(v)) {
 			return 0, true, fmt.Errorf("%s must be a whole number", key)
