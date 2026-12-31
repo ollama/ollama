@@ -102,9 +102,6 @@ func decodeChatResponse(data []byte) (api.ChatResponse, string, error) {
 	return chunk.ChatResponse, chunk.Error, nil
 }
 
-// Deprecated: Tool call arguments now preserve JSON numbers automatically.
-func KeepArgumentNumbers(...api.Message) {}
-
 func (w *ChatWriter) writeResponse(data []byte) (int, error) {
 	if w.stream {
 		if message, ok := streamErrorMessage(data); ok {
