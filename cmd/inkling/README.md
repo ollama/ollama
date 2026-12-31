@@ -1,8 +1,10 @@
 # Inkling 2 Mini
 
-This experimental text runner is a standalone command. It leaves `ollama serve`
-and its model selection unchanged. Build it from the repository root with cgo.
-No separate CMake build is needed.
+This standalone runner uses a fixed C++ text decoder on Metal and CUDA.
+Build it with Go and cgo from the repository root. It leaves model selection
+in `ollama serve` unchanged.
+
+## Build
 
 On an M5 or newer Mac, use the Metal 4 SDK.
 
@@ -10,37 +12,91 @@ On an M5 or newer Mac, use the Metal 4 SDK.
 go build -o build/inkling ./cmd/inkling
 ```
 
-On Linux, use a CUDA toolkit in `/usr/local/cuda` with NVRTC and cuBLAS.
-The packed FP4 and FP8 kernels target the RTX PRO 6000 Blackwell (SM 120).
-Other CUDA devices with compute capability 8.0 or newer use a scalar expert path.
+On Linux, install the CUDA toolkit in `/usr/local/cuda` with NVRTC and cuBLAS.
 
 ```sh
 go build -tags cuda -o build/inkling ./cmd/inkling
 ```
 
-## Run
+On Windows, use a Command Prompt with LLVM-MinGW on PATH and `CUDA_PATH` set
+by the CUDA toolkit. The wrapper generates the driver import library with
+`gendef` and `dlltool`. Use it to run the binary too if the CUDA DLLs are
+outside PATH.
 
-The command prefers the local DFlash2 package when installed and otherwise
-looks for `inkling-2-mini:26b-a5b-nvfp4`. Both use Ollama Safetensors layers.
-For GGUF, use the IQ4_NL model with Q8_0 dense weights and final experts,
-or pass its file path.
-
-```sh
-build/inkling "What is 17 times 23?"
-build/inkling -model inkling-2-mini:26b-a5b-iq4_NL "What is 17 times 23?"
-build/inkling -model inkling-2-mini:26b-a5b-dflash2-nvfp4 -listen 127.0.0.1:11435 -parallel 4 -ctx 8192
+```bat
+cmd\inkling\cuda.cmd go build -tags cuda -o build\inkling.exe ./cmd/inkling
+cmd\inkling\cuda.cmd build\inkling.exe -model inkling-2-mini "What is 17 times 23?"
 ```
 
-The server supports greedy text generation at `POST /api/chat`. Use the loaded
-model name. With `think: false` and no tools, decoding starts in the answer
-frame. The CLI uses that setting too.
+The packed FP4 and FP8 CUDA kernels target SM 120, including the RTX PRO
+6000 Blackwell and RTX 5090. Other CUDA devices of compute capability 8.0
+or newer use the scalar path for these experts.
+
+## Load a target
+
+`-model` accepts an installed Ollama name, the publisher's Inkling 2 Mini
+directory with config, tokenizer and Safetensors shards, or a GGUF path.
+A GGUF directory must contain one decoder. Projectors are ignored.
 
 ```sh
-curl http://127.0.0.1:11435/api/chat -d '{
-  "model":"inkling-2-mini:26b-a5b-dflash2-nvfp4", "think":false,
-  "messages":[{"role":"user","content":"What is 17 times 23?"}]
-}'
+build/inkling -model ./Inkling-2-Mini "What is 17 times 23?"
+build/inkling -model inkling-2-mini:26b-a5b-dflash2-nvfp4 "What is 17 times 23?"
+build/inkling -model ./gguf/Inkling-2-Mini-UD-Q4_K_M.gguf "What is 17 times 23?"
 ```
+
+The decoder reads the publisher's NVFP4 and MXFP8 banks and Ollama's MLX
+Safetensors layers, including group-64 int8 attention. Both use the same
+kernels. For GGUF, [gguf.h](gguf.h) implements IQ4_NL, Q8_0, Q4_0, Q4_K,
+Q5_K and Q6_K blocks. Tested files include Ollama IQ4_NL and Unsloth
+UD-Q4_K_M. The latter mixes NVFP4, Q5_K and Q8_0 experts. The loader
+reorders NVFP4 once and keeps the expert weights packed.
+
+By default, the runner uses a bundled DFlash2 draft when present. Pass
+`-draft inkling-2-mini:26b-a5b-dflash2-nvfp4` to use that installed draft
+with any target above. Use `-draft none` to disable DFlash2. The older MTP
+head is ignored. With no model argument the runner tries the local DFlash2
+tag, then the NVFP4 tag, then `inkling-2-mini`.
+
+## Create and run by name
+
+Build the CLI from this branch. With a local Ollama server running for
+GGUF import, use separate source directories. No Modelfile is required.
+
+```sh
+go build -o build/ollama .
+build/ollama create proof-native -f ./Inkling-2-Mini
+build/ollama create proof-gguf -f ./gguf
+build/inkling -model proof-native -listen 127.0.0.1:11435 -parallel 4 -ctx 8192
+```
+
+An existing MLX tag runs directly. To reimport an exported target, put
+the config and tokenizer files beside the packed `*.safetensors` shards
+and use `build/ollama create proof-imported-mlx -f ./packed-mlx`. The
+import keeps packed experts and int8 projections grouped with their
+scales. A target-only export can use the original tag with `-draft`.
+
+Point the CLI at the dedicated process in another terminal.
+
+```sh
+OLLAMA_HOST=127.0.0.1:11435 build/ollama run proof-native --think=false "What is 17 times 23?"
+```
+
+The runner serves one model name. It supports greedy text requests at
+`POST /api/chat` and the chat-style subset of `POST /api/generate` used by
+`ollama run`. Set `think` to false to start directly in the answer frame
+when no tools are present.
+
+For distribution, the existing manifest list can contain both an MLX
+Safetensors and a GGUF child. When both are installed, this command prefers
+the Safetensors child on both platforms. For example, with the MLX tag
+installed, create one name on the regular Ollama server.
+
+```sh
+build/ollama create proof-list --combine proof-gguf,inkling-2-mini:26b-a5b-dflash2-nvfp4
+build/inkling -model proof-list "What is 17 times 23?"
+```
+
+## Parallel requests
 
 Each slot has its own context. Use `-ctx 0` to fit all slots after loading
 weights. A smaller request-level `num_ctx` applies to that request alone.
@@ -71,6 +127,6 @@ layout, [kernels.inc](kernels.inc) for the decoder, [prefill.inc](prefill.inc)
 for tiled attention and [dflash.inc](dflash.inc) for the draft. Repeated
 visits share weights and have independent KV and convolution history.
 
-Run `go test ./cmd/inkling` for scheduler tests. Set `INKLING_TEST_MODEL` to
-a local model name to include device inference and prompt reuse. On Linux,
-add `-tags cuda`.
+Run `go test ./cmd/inkling` for scheduler and block decoding tests. Set
+`INKLING_TEST_MODEL` to a local model name to include device inference and
+prompt reuse. On CUDA, add `-tags cuda`.

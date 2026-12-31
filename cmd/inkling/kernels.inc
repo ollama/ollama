@@ -119,7 +119,19 @@ struct Product {
     }
 };
 
-template<int W, bool Bank = false, bool Mx = false, uint Tiles = 1>
+// GGUF stores the up and gate rows in separate halves. The activation
+// kernel consumes pairs, just as it does for the publisher's banks.
+template<int W>
+FN uint ggRow(uint r) {
+    return W == D ? r/D*D + (r%2)*(D/2) + (r%D)/2 : r;
+}
+
+template<int W>
+FN GPU const bf *ggInput(GPU const Row *rows, uint pair) {
+    return W == D ? rows[pair/8].input[0] : rows[pair/8].active[pair%8];
+}
+
+template<int W, bool Bank = false, bool Mx = false, uint Tiles = 1, bool GG = false>
 FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint cols, uint lane,
                  GPU const Row *rows = nullptr, GPU const uint *pairs = nullptr,
                  GPU const Expert *bank = nullptr, uint base = 0) {
@@ -140,7 +152,16 @@ FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint col
         for (uint h=0; h<4; h++) {
             uint i = r+(h%2)*8, j = k+(h/2)*16+c;
             bfloat4 xv, wv;
-            if constexpr (Bank) {
+            if constexpr (GG) {
+                uint off = ggRow<W>(base+i)*W+j;
+                xv = *(device const bfloat4 *)(ggInput<W>(rows,pairs[min(n-1,i)])+j);
+                for (uint u=0; u<4; ++u) wv[u] = bf(ggValue(bank->data,bank->format,off+u));
+                if constexpr (Tiles == 2) {
+                    uint next = pairs[min(n-1,i+16)];
+                    bfloat4 v = *(device const bfloat4 *)(ggInput<W>(rows,next)+j);
+                    for (uint u=0; u<4; ++u) a[16+4*h+u] = v[u];
+                }
+            } else if constexpr (Bank) {
                 uint pair = pairs[min(n-1,i)], off = (base+i)*W+j;
                 device const float *src = rows[pair/8].quant[W == D ? 0 : pair%8];
                 xv = bfloat4(*(device const float4 *)(src+j));
@@ -207,15 +228,36 @@ FN Product dense(GPU const bf *x, uint stride, GPU const bf *w, uint n, uint col
         return p;
     }
 #endif
-    const uint *input = (const uint *)(x+min(n-1,lane/4)*stride)+lane%4;
-    const uint *lo = (const uint *)(w+lane/4*W)+lane%4;
-    const uint *hi = cols >= 16 ? lo+4*W : lo;
-    #pragma unroll 8
+    // Share the BF16 MMA with dense projections. For GGUF, unpack a
+    // fragment of the selected expert once for all rows in this tile.
+    const uint *input[Tiles];
+    for (uint z=0; z<Tiles; ++z) {
+        uint row = min(n-1,lane/4+8*z);
+        const bf *src = GG ? ggInput<W>(rows,pairs[row]) : x+row*stride;
+        input[z] = (const uint *)src+lane%4;
+    }
+    #pragma unroll 2
     for (uint k=0; k<W/2; k+=8) {
-        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-            : "+f"(p.v[0]),"+f"(p.v[1]),"+f"(p.v[2]),"+f"(p.v[3])
-            : "r"(lo[k]),"r"(hi[k]),"r"(lo[k+4]),"r"(hi[k+4]),"r"(input[k]),"r"(input[k+4]));
+        uint words[4];
+        #pragma unroll
+        for (uint i=0; i<4; ++i) {
+            uint row = lane/4+(i%2 && cols>=16 ? 8 : 0);
+            uint col = k+lane%4+i/2*4;
+            if constexpr (GG) {
+                uint offset = ggRow<W>(base+row)*W+col*2;
+                bf lo = bf(ggValue(bank->data,bank->format,offset));
+                bf hi = bf(ggValue(bank->data,bank->format,offset+1));
+                words[i] = __bfloat16_as_ushort(lo) | (uint(__bfloat16_as_ushort(hi))<<16);
+            } else words[i] = ((const uint *)w)[row*(W/2)+col];
+        }
+        #pragma unroll
+        for (uint z=0; z<Tiles; ++z) {
+            float *acc = p.v+4*z;
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                : "+f"(acc[0]),"+f"(acc[1]),"+f"(acc[2]),"+f"(acc[3])
+                : "r"(words[0]),"r"(words[1]),"r"(words[2]),"r"(words[3]),"r"(input[z][k]),"r"(input[z][k+4]));
+        }
     }
 #endif
     return p;
@@ -601,7 +643,7 @@ KERNEL(pack_input) {
     uint width = down ? 1152 : D;
     GPU bf *src = down ? X.active[groupX] : X.input[0];
     GPU float *dst = X.quant[groupX];
-    if (L.format == MX) {
+    if (L.up.format == MX) {
         for (uint i=t; i<width; i+=256) {
             float v = float(src[i]);
             float m = simd_max(abs(v));
@@ -660,16 +702,10 @@ FN float expert(GPU Row &x, GPU const Expert &w, uint format, uint col, uint lan
     uint a = Down ? route : 0;
     float sum = 0;
     if (format >= IQ) {
-        const int levels[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
         GPU const bf *input = Down ? x.active[route] : x.input[0];
-        if (!Down) row = e*D + (col%2)*1152 + (col%D)/2;
-        for (uint j=lane; j<width; j+=32) {
-            GPU const uchar *b = w.data+(row*(width/32)+j/32)*(format == IQ ? 18 : 34);
-            float scale = float(ashalf(*(GPU const unsigned short *)b));
-            uint code = (b[2+lane%16] >> (lane>=16 ? 4 : 0))&15;
-            float value = format == IQ ? float(levels[code]) : float((signed char)b[2+lane]);
-            sum += float(input[j])*value*scale;
-        }
+        row = ggRow<width>(row);
+        for (uint j=lane; j<width; j+=32)
+            sum += float(input[j])*ggValue(w.data,format,row*width+j);
     } else if (format == MX) {
         for (uint j=lane; j<width; j+=32) {
             uint k = row*width+j;
@@ -713,7 +749,9 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
     GPU const Expert *w = Down ? &L.down : &L.up;
     constexpr int width = Down ? 1152 : D;
     uint base = e*D+col;
-    Product p = L.format == MX ?
+    Product p = w->format >= IQ ?
+        dense<width,false,false,Tiles,true>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base) :
+        w->format == MX ?
         dense<width,true,true,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base) :
         dense<width,true,false,Tiles>(nullptr,0,nullptr,n,16,lane,s.rows,pairs,w,base);
     #pragma unroll
@@ -723,7 +761,7 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
         uint pair = pairs[r];
         GPU Row &x = s.rows[pair/8];
         float v = p.v[i];
-        if (L.format == NV) v *= x.outer[Down ? pair%8 : 0]*w->amax[e]/(w->denom[0]*1536.f);
+        if (L.up.format == NV) v *= x.outer[Down ? pair%8 : 0]*w->amax[e]/(w->denom[0]*1536.f);
         x.output[pair%8][col+p.col(i%Results,lane)] = bf(v);
     }
 }
@@ -731,7 +769,7 @@ FN void grouped(PARAM s, uint tile, uint col, uint lane) {
 KERNEL(expert_up) {
     if (s.grouped>1) return grouped<false,32/Tile>(s,groupX,rowID*64+t/32*16,LANE);
     if (s.grouped) return grouped<false,1>(s,groupX,rowID*64+t/32*16,LANE);
-    float v = expert<false>(X,L.up,L.format,COL,LANE);
+    float v = expert<false>(X,L.up,L.up.format,COL,LANE);
     if (!LANE) X.output[COL/D][COL%D] = bf(v);
 }
 KERNEL(activate) {
@@ -742,7 +780,7 @@ KERNEL(activate) {
 KERNEL(expert_down) {
     if (s.grouped>1) return grouped<true,32/Tile>(s,groupX,rowID*64+t/32*16,LANE);
     if (s.grouped) return grouped<true,1>(s,groupX,rowID*64+t/32*16,LANE);
-    float v = expert<true>(X,L.down,L.format,COL,LANE);
+    float v = expert<true>(X,L.down,L.down.format,COL,LANE);
     if (!LANE) X.output[COL/D][COL%D] = bf(v);
 }
 KERNEL(combine) {

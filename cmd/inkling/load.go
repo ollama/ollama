@@ -1,4 +1,4 @@
-//go:build cgo && (darwin || (linux && cuda))
+//go:build cgo && (darwin || ((linux || windows) && cuda))
 
 package main
 
@@ -8,6 +8,7 @@ package main
 #cgo darwin LDFLAGS: -framework Foundation -framework Metal
 #cgo linux CXXFLAGS: -I/usr/local/cuda/include
 #cgo linux LDFLAGS: -L/usr/local/cuda/lib64 -lcuda -lnvrtc -lcublas
+#cgo windows LDFLAGS: -lcuda -lnvrtc -lcublas
 #include <stdlib.h>
 #include "runner.h"
 */
@@ -18,6 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -32,11 +36,12 @@ const maxSlots = C.InkSlots
 const responseBuffer = C.InkCopy
 
 func defaultModel() string {
-	const draft = "inkling-2-mini:26b-a5b-dflash2-nvfp4"
-	if _, err := manifest.ParseNamedManifest(model.ParseName(draft)); err == nil {
-		return draft
+	for _, name := range []string{"inkling-2-mini:26b-a5b-dflash2-nvfp4", "inkling-2-mini:26b-a5b-nvfp4"} {
+		if _, err := manifest.ParseNamedManifest(model.ParseName(name)); err == nil {
+			return name
+		}
 	}
-	return "inkling-2-mini:26b-a5b-nvfp4"
+	return "inkling-2-mini"
 }
 
 //go:embed runner.h
@@ -44,6 +49,9 @@ var header string
 
 //go:embed model.h
 var layout string
+
+//go:embed gguf.h
+var blocks string
 
 //go:embed kernels.inc
 var kernels string
@@ -59,6 +67,8 @@ type runner struct {
 	tok      *tokenizer.Tokenizer
 	queue    chan *request
 	name     string
+	format   string
+	draft    string
 	capacity int
 }
 
@@ -83,51 +93,134 @@ func (r *runner) tensor(key, typ, file string, offset, size int64) error {
 	return check(C.tensor(r.ptr, name, kind, path, C.int64_t(offset), C.int64_t(size)))
 }
 
-func (r *runner) safetensors(m *manifest.Manifest) error {
-	var cfg struct{ Architectures []string }
-	if err := m.ReadConfigJSON("config.json", &cfg); err != nil {
+// A release shard and an Ollama tensor layer both describe byte ranges.
+// Only the names and storage dtypes differ. Pass the original offsets to C++.
+func (r *runner) shard(path, prefix string) error {
+	f, err := safetensors.OpenForExtraction(path)
+	if err != nil {
 		return err
 	}
-	if len(cfg.Architectures) != 1 || cfg.Architectures[0] != "Inkling2LoopForConditionalGeneration" {
-		return errors.New("expected Inkling 2 Mini")
+	defer f.Close()
+	tensors, err := f.ExtractAll()
+	if err != nil {
+		return err
 	}
-	var draft struct{ Architectures []string }
-	hasDraft := m.ReadConfigJSON("draft/config.json", &draft) == nil &&
-		len(draft.Architectures) == 1 && draft.Architectures[0] == "DFlash2DraftModel"
+	for _, t := range tensors {
+		if !strings.HasPrefix(t.Name, prefix) {
+			continue
+		}
+		key := strings.TrimPrefix(t.Name, "model.llm.")
+		if strings.HasSuffix(key, ".scales") {
+			key = strings.TrimSuffix(key, "s")
+		}
+		if strings.HasSuffix(key, ".biases") {
+			key = strings.TrimSuffix(key, "es")
+		}
+		if err := r.tensor(key, t.Dtype, path, t.Offset(), t.Size); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *runner) layers(m *manifest.Manifest, prefix string) error {
+	hasDraft := false
 	for _, l := range m.TensorLayers() {
-		if !strings.HasPrefix(l.Name, "model.llm.") && !(hasDraft && strings.HasPrefix(l.Name, "draft.")) {
+		if !strings.HasPrefix(l.Name, prefix) {
 			continue
 		}
 		path, err := manifest.BlobsPath(l.Digest)
 		if err != nil {
 			return err
 		}
-		f, err := safetensors.OpenForExtraction(path)
+		hasDraft = hasDraft || l.Name == "draft.fc.weight"
+		if err := r.shard(path, prefix); err != nil {
+			return err
+		}
+	}
+	if prefix == "draft." && !hasDraft {
+		return errors.New("missing draft.fc.weight")
+	}
+	return nil
+}
+
+// An installed draft can also propose tokens for the publisher or GGUF
+// target. It contributes no target weights, tokenizer or chat settings.
+func (r *runner) loadDraft(m *manifest.Manifest) error {
+	if r.draft == "none" || (m == nil && r.draft == "") {
+		return nil
+	}
+	if r.draft != "" {
+		var err error
+		m, err = manifest.ParseNamedManifestForRunner(model.ParseName(r.draft), manifest.RunnerMLX)
 		if err != nil {
 			return err
 		}
-		all, err := f.ExtractAll()
-		f.Close()
-		if err != nil {
+	}
+	var cfg struct {
+		Architectures []string
+		Flash         struct {
+			Block  int   `json:"block_size"`
+			Mask   int   `json:"mask_token_id"`
+			Layers []int `json:"target_layer_ids"`
+		} `json:"dflash_config"`
+	}
+	if _, ok := m.ConfigLayer("draft/config.json"); !ok && r.draft == "" {
+		return nil
+	}
+	if err := m.ReadConfigJSON("draft/config.json", &cfg); err != nil {
+		return err
+	}
+	if len(cfg.Architectures) != 1 || cfg.Architectures[0] != "DFlash2DraftModel" {
+		// Older NVFP4 packages bundle an MTP head. Their target works on its own.
+		if r.draft == "" {
+			return nil
+		}
+		return errors.New("expected an installed Inkling 2 Mini DFlash2 package")
+	}
+	if cfg.Flash.Block != 8 || cfg.Flash.Mask != C.InkMask || !slices.Equal(cfg.Flash.Layers, []int{5, 23, 41, 48}) {
+		return errors.New("incompatible Inkling 2 Mini draft")
+	}
+	return r.layers(m, "draft.")
+}
+
+func (r *runner) safetensors(m *manifest.Manifest, dir string, shards []string) error {
+	read := func(name string) ([]byte, error) {
+		if m != nil {
+			return m.ReadConfig(name)
+		}
+		return os.ReadFile(filepath.Join(dir, name))
+	}
+	var conf tokenizer.TokenizerConfig
+	var err error
+	conf.ConfigJSON, err = read("config.json")
+	if err != nil {
+		return err
+	}
+	var cfg struct{ Architectures []string }
+	if err := json.Unmarshal(conf.ConfigJSON, &cfg); err != nil {
+		return err
+	}
+	if len(cfg.Architectures) != 1 || cfg.Architectures[0] != "Inkling2LoopForConditionalGeneration" {
+		return errors.New("expected Inkling 2 Mini")
+	}
+	if m != nil {
+		if err := r.layers(m, "model.llm."); err != nil {
 			return err
 		}
-		for _, t := range all {
-			if err := r.tensor(strings.TrimPrefix(t.Name, "model.llm."), t.Dtype, path, t.Offset(), t.Size); err != nil {
+	} else {
+		for _, path := range shards {
+			if err := r.shard(path, "model.llm."); err != nil {
 				return err
 			}
 		}
 	}
-	b, err := m.ReadConfig("tokenizer.json")
+	b, err := read("tokenizer.json")
 	if err != nil {
 		return err
 	}
-	var conf tokenizer.TokenizerConfig
-	conf.ConfigJSON, err = m.ReadConfig("config.json")
-	if err != nil {
-		return err
-	}
-	conf.GenerationConfigJSON, _ = m.ReadConfig("generation_config.json")
-	conf.TokenizerConfigJSON, _ = m.ReadConfig("tokenizer_config.json")
+	conf.GenerationConfigJSON, _ = read("generation_config.json")
+	conf.TokenizerConfigJSON, _ = read("tokenizer_config.json")
 	r.tok, err = tokenizer.LoadFromBytesWithConfig(b, &conf)
 	return err
 }
@@ -185,12 +278,59 @@ func (r *runner) gguf(path string) error {
 	return err
 }
 
+// A directory identifies one target. A GGUF projector or a tokenizer's
+// config.json beside the main file does not change the target format.
+func modelFiles(dir string) (string, []string, error) {
+	items, err := os.ReadDir(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	var gg string
+	var shards []string
+	for _, item := range items {
+		if item.IsDir() {
+			continue
+		}
+		name := item.Name()
+		switch filepath.Ext(name) {
+		case ".safetensors":
+			shards = append(shards, filepath.Join(dir, name))
+		case ".gguf":
+			if strings.HasPrefix(name, "mmproj") {
+				continue
+			}
+			if gg != "" {
+				return "", nil, errors.New("multiple GGUF models, select a file")
+			}
+			gg = filepath.Join(dir, name)
+		}
+	}
+	if gg == "" && len(shards) == 0 || gg != "" && len(shards) != 0 {
+		return "", nil, errors.New("expected either Safetensors shards or one GGUF model")
+	}
+	return gg, shards, nil
+}
+
 func (r *runner) load(name string, context, slots int) error {
 	var path string
-	if strings.HasSuffix(name, ".gguf") {
+	var shards []string
+	var m *manifest.Manifest
+	var err error
+	if fi, statErr := os.Stat(name); statErr == nil && fi.IsDir() {
+		path, shards, err = modelFiles(name)
+		if err != nil {
+			return err
+		}
+	} else if strings.HasSuffix(name, ".gguf") {
 		path = name
 	} else {
-		m, err := manifest.ParseNamedManifest(model.ParseName(name))
+		// A combined tag may have both children installed. Prefer the
+		// packed Safetensors variant on CUDA as well as on Metal.
+		n := model.ParseName(name)
+		m, err = manifest.ParseNamedManifestForRunner(n, manifest.RunnerMLX)
+		if errors.Is(err, manifest.ErrNoCompatibleManifest) {
+			m, err = manifest.ParseNamedManifest(n)
+		}
 		if err != nil {
 			return err
 		}
@@ -203,23 +343,25 @@ func (r *runner) load(name string, context, slots int) error {
 				break
 			}
 		}
-		if path == "" {
-			if err := r.safetensors(m); err != nil {
-				return err
-			}
-		}
 	}
 	var gg C.int
+	r.format = manifest.FormatSafetensors
 	if path != "" {
+		r.format = manifest.FormatGGUF
 		if err := r.gguf(path); err != nil {
 			return err
 		}
 		gg = 1
+	} else if err := r.safetensors(m, name, shards); err != nil {
+		return err
+	}
+	if err := r.loadDraft(m); err != nil {
+		return err
 	}
 	if eos := r.tok.EOSTokens(); len(eos) != 1 || eos[0] != C.InkEOS {
 		return errors.New("unexpected Inkling end token")
 	}
-	src := C.CString(header + layout + "\n" + kernels + "\n" + dflash + "\n" + prefill)
+	src := C.CString(header + layout + "\n" + blocks + "\n" + kernels + "\n" + dflash + "\n" + prefill)
 	defer C.free(unsafe.Pointer(src))
 	if err := check(C.load(r.ptr, src, gg, C.int(context), C.int(slots))); err != nil {
 		return err

@@ -1,14 +1,31 @@
 #pragma once
-#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <cstring>
-#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "gguf.h"
 
 using std::string;
 using std::to_string;
 using std::runtime_error;
+
+static uint ggType(const string &name) {
+    if (name=="IQ4_NL") return IQ;
+    if (name=="Q8_0") return Q8;
+    if (name=="Q4_0") return Q4;
+    if (name=="Q4_K") return Q4K;
+    if (name=="Q5_K") return Q5K;
+    if (name=="Q6_K") return Q6K;
+    throw runtime_error("unsupported GGUF format "+name);
+}
+static size_t ggBytes(uint fmt, size_t n) {
+    const uint bytes[] = {0,0,18,34,18,144,176,210};
+    uint blockSize = fmt < Q4K ? 32 : 256;
+    if (n%blockSize) throw runtime_error("invalid GGUF block");
+    return n/blockSize*bytes[fmt];
+}
 
 struct Tensor {
     string type, path;
@@ -23,46 +40,41 @@ struct Weights {
     Layer layers[25]{};
     Draft drafter{};
 
-    std::vector<uchar> raw(const string &key, size_t bytes, string type) {
+    const Tensor &tensor(const string &key) const {
         auto it = files.find(key);
         if (it == files.end()) throw runtime_error("missing "+key);
-        auto &t = it->second;
+        return it->second;
+    }
+
+    std::vector<uchar> raw(const string &key, size_t bytes, const string &type) {
+        auto &t = tensor(key);
         if (t.type != type || t.bytes != int64_t(bytes)) throw runtime_error("invalid tensor "+key);
-        std::unique_ptr<FILE, int (*)(FILE *)> f(fopen(t.path.c_str(), "rb"), fclose);
+        std::ifstream f(std::filesystem::u8path(t.path), std::ios::binary);
         std::vector<uchar> data(bytes);
-        if (!f || fseeko(f.get(), t.offset, SEEK_SET) || fread(data.data(), 1, bytes, f.get()) != bytes)
+        if (!f.seekg(t.offset).read((char *)data.data(), bytes))
             throw runtime_error("cannot read " + key);
         return data;
     }
 
-    // GGUF's dense matrices are Q8_0 and its small weights are F32. Convert
-    // those once. The much larger experts stay packed in their native format.
+    // Expand quantized dense matrices and convert small F32 weights once.
+    // The much larger experts stay packed in their native format.
     template<class T> T *read(const string &key, size_t count, const string &type) {
-        auto it = files.find(key);
-        if (it == files.end()) throw runtime_error("missing " + key);
-        auto &t = it->second;
-        bool q8 = type == "BF16" && t.type == "Q8_0";
+        auto &t = tensor(key);
         bool fp = type == "BF16" && t.type == "F32";
-        size_t bytes = q8 ? count / 32 * 34 : fp ? count * 4 : count * sizeof(T);
-        if ((!q8 && !fp && type != t.type) || t.bytes != int64_t(bytes))
-            throw runtime_error("unexpected type or size for " + key + " (" + t.type + ")");
-        auto data = raw(key,bytes,t.type);
-        if (!fp && !q8) return (T *)gpu.allocate(bytes, data.data());
+        bool quant = gguf && type == "BF16" && !fp && t.type != type;
+        uint fmt = quant ? ggType(t.type) : 0;
+        size_t bytes = quant ? ggBytes(fmt,count) : fp ? count*4 : count*sizeof(T);
+        auto data = raw(key,bytes,quant || fp ? t.type : type);
+        if (!fp && !quant) return (T *)gpu.allocate(bytes, data.data());
 
         std::vector<bf> converted(count);
         bool relative = key.find("attn_rel_bias") != string::npos;
         bool dynamic = (key == block+"attn_k_conv.weight" || key == block+"attn_v_conv.weight") &&
                        files.count(block+"attn_k_conv_proj.weight");
         for (size_t i = 0; i < count; i++) {
-            auto b = data.data() + (q8 ? i/32*34 : i*4);
             float v;
-            if (q8) {
-                _Float16 scale;
-                memcpy(&scale, b, sizeof(scale));
-                v = float(scale) * int8_t(b[2+i%32]);
-            } else {
-                memcpy(&v, b, sizeof(v));
-            }
+            if (quant) v = ggValue(data.data(),fmt,i);
+            else memcpy(&v,data.data()+i*4,4);
             uint bits;
             memcpy(&bits, &v, 4);
             size_t j = i;
@@ -74,7 +86,7 @@ struct Weights {
     }
 
     bf *weight(string st, string gg, size_t n) {
-        auto key = gguf ? block+gg+".weight" : prefix+st;
+        auto key = gguf && !gg.empty() ? block+gg+".weight" : prefix+st;
         if (auto it = files.find(key); it != files.end() && it->second.type == "U32")
             return affine(key, n);
         return read<bf>(key, n, "BF16");
@@ -83,24 +95,65 @@ struct Weights {
         return read<float>(gguf ? block+gg : st, n, "F32");
     }
 
-    Expert expert(string bank, string gg, uint width, uint format) {
+    // llama.cpp stores gate rows before up rows, and separates the two
+    // nibbles of a byte by 8 columns. Restore the publisher's order once.
+    void nvfp4(Expert &e, const string &name, size_t n, uint width) {
+        auto blocks = raw(name+".weight",n/64*36,"NVFP4");
+        std::vector<uchar> codes(n/2), scales(n/16);
+        for (uint row=0; row<n/width; ++row) {
+            uint src = width==D ? row/D*D+(row%2)*(D/2)+(row%D)/2 : row;
+            for (uint j=0; j<width/64; ++j) {
+                auto b = blocks.data()+(src*(width/64)+j)*36;
+                uint off = (row*(width/64)+j)*4;
+                for (uint k=0; k<4; ++k) {
+                    uchar scale = b[k]&127;
+                    scales[off+k] = scale==127 ? 0 : scale;
+                    auto q = b+4+k*8;
+                    auto out = codes.data()+(off+k)*8;
+                    for (uint x=0; x<4; ++x) {
+                        out[x] = (q[2*x]&15)|(q[2*x+1]<<4);
+                        out[x+4] = (q[2*x]>>4)|(q[2*x+1]&240);
+                    }
+                }
+            }
+        }
+        e.data = (uchar *)gpu.allocate(codes.size(),codes.data());
+        e.scales = (uchar *)gpu.allocate(scales.size(),scales.data());
+        e.amax = read<float>(name+".scale",128,"F32");
+        float one = 1.f;
+        e.denom = (float *)gpu.allocate(sizeof(float),&one);
+    }
+
+    Expert expert(string bank, string gg, uint width) {
         const size_t n = size_t(128)*D*width;
         string key = prefix+"mlp.experts."+bank+"_weight";
         Expert e{};
         if (gguf) {
-            e.data = format == IQ ? read<uchar>(block+gg+".weight", n/32*18, "IQ4_NL")
-                                  : read<uchar>(block+gg+".weight", n/32*34, "Q8_0");
+            string name = block+gg;
+            auto &type = tensor(name+".weight").type;
+            if (type == "NVFP4") nvfp4(e,name,n,width);
+            else {
+                e.format = ggType(type);
+                e.data = read<uchar>(name+".weight",ggBytes(e.format,n),type);
+            }
         } else {
-            e.data = read<uchar>(key, format == MX ? n : n/2, "U32");
-            e.scales = read<uchar>(key+"_scale", n/(format == MX ? 32 : 16), "U8");
-#ifndef __APPLE__
-            gpu.reorder(e,width,format);
-#endif
-            if (format == NV) {
+            auto &type = tensor(key).type;
+            // Ollama groups the unmodified bytes into U32 words. A raw
+            // checkpoint names the same two banks U8/E4M3 and E4M3/U8.
+            bool mx = type=="U32" ? size_t(tensor(key).bytes)==n : type=="F8_E4M3";
+            if (type!="U32" && type!=(mx ? "F8_E4M3" : "U8"))
+                throw runtime_error("unsupported expert "+key);
+            e.format = mx ? MX : NV;
+            e.data = read<uchar>(key, mx ? n : n/2, type);
+            e.scales = read<uchar>(key+"_scale", n/(mx ? 32 : 16), type=="U8" ? "F8_E4M3" : "U8");
+            if (!mx) {
                 e.amax = read<float>(key+"_amax", 128, "F32");
                 e.denom = read<float>(key+"_outer_scale_denominator", 1, "F32");
             }
         }
+#ifndef __APPLE__
+        if (e.format<=MX) gpu.reorder(e,width,e.format);
+#endif
         return e;
     }
 
@@ -220,9 +273,10 @@ struct Weights {
             l.out = weight("attn.wo_ud.weight", "attn_output", D*3072);
             l.router = weight("mlp.gate.weight", "ffn_gate_inp", D*128);
             l.bias = query(prefix+"mlp.gate.bias", "exp_probs_b.bias", 128);
-            l.format = gguf ? (i < 20 ? IQ : Q8) : (i < 20 ? NV : MX);
-            l.up = expert("w13", "ffn_gate_up_exps", D, l.format);
-            l.down = expert("w2", "ffn_down_exps", D/2, l.format);
+            l.up = expert("w13", "ffn_gate_up_exps", D);
+            l.down = expert("w2", "ffn_down_exps", D/2);
+            if (l.up.format != l.down.format && std::min(l.up.format,l.down.format)<=MX)
+                throw runtime_error("incompatible expert pair in "+block);
         }
         return (Layer *)gpu.allocate(sizeof(layers), layers);
     }

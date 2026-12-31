@@ -25,7 +25,7 @@ enum { Tile = 8 };
 #endif
 
 enum { D = 2304, Vocab = 200058, Batch = InkBatch, Tail = 3 + Batch + InkRewind,
-       Window = 1024 + Batch + InkRewind, NV = 0, MX = 1, IQ = 2, Q8 = 3 };
+       Window = 1024 + Batch + InkRewind, NV = 0, MX = 1, IQ = 2, Q8, Q4, Q4K, Q5K, Q6K };
 
 struct Input {
     GPU const float *query, *message;
@@ -35,6 +35,7 @@ struct Input {
 struct Expert {
     GPU const uchar *data, *scales;
     GPU const float *amax, *denom;
+    uint format;
 };
 
 struct Layer {
@@ -42,7 +43,7 @@ struct Layer {
     GPU const bf *proj[8], *conv[4], *qScale, *rScale, *relative, *out, *router;
     GPU const float *bias;
     Expert up, down;
-    uint format, globalAttn;
+    uint globalAttn;
 };
 
 enum { DraftWindow = 2048+Batch+InkRewind };

@@ -1,7 +1,41 @@
 #include "../schedule.h"
 #include <cassert>
+#include <cstring>
+#include "../model.h"
+#include "../gguf.h"
+
+static void testBlocks() {
+    uchar a[36]{};
+    a[1] = 0x3c; // FP16 1.0
+    a[2] = 0xf0;
+    assert(ggValue(a,IQ,0) == -127 && ggValue(a,IQ,16) == 113);
+    assert(ggValue(a,Q4,0) == -8 && ggValue(a,Q4,16) == 7);
+    assert(ggValue(a,Q8,0) == -16);
+    a[19] = 0x40;
+    assert(ggValue(a,Q4,32) == -16);
+
+    // Groups 0 and 4 share the high bits of their scales and minima.
+    uchar k[176]{};
+    k[1] = k[3] = 0x3c;
+    k[4] = 0x82;
+    k[8] = 0x43;
+    k[12] = 0x54;
+    k[16] = 0x11;
+    k[80] = k[112] = 3;
+    assert(ggValue(k,Q4K,0) == -1);
+    assert(ggValue(k,Q4K,128) == 36*3-21);
+    assert(ggValue(k,Q5K,128) == 36*19-21);
+
+    uchar q[210]{};
+    q[127] = 0x70;
+    q[191] = 0xc0;
+    q[207] = 0xfe;
+    q[209] = 0x3c;
+    assert(ggValue(q,Q6K,255) == -2*(55-32));
+}
 
 int main() {
+    testBlocks();
     Scheduler s;
     s.slots.resize(2);
     Completion out[InkBatch];

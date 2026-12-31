@@ -1,4 +1,4 @@
-//go:build cgo && (darwin || (linux && cuda))
+//go:build cgo && (darwin || ((linux || windows) && cuda))
 
 package main
 

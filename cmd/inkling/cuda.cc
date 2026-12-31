@@ -1,4 +1,4 @@
-//go:build cuda
+//go:build cuda && (linux || windows)
 
 #include "runner.h"
 #include "model.h"
@@ -7,6 +7,7 @@
 #include <nvrtc.h>
 #include <stdexcept>
 #include <string>
+#include <cstdlib>
 #include <vector>
 
 static void check(CUresult r) {
@@ -67,7 +68,9 @@ struct Device {
         std::string arch = "-arch=sm_" + std::to_string(10*major+minor);
         grouped = major == 12 && minor == 0;
         if (grouped) arch += "a";
-        const char *opts[] = {arch.c_str(), "--use_fast_math", "-I/usr/local/cuda/include"};
+        const char *path = std::getenv("CUDA_PATH");
+        std::string include = std::string("-I") + (path ? path : "/usr/local/cuda") + "/include";
+        const char *opts[] = {arch.c_str(), "--use_fast_math", include.c_str()};
         nvrtcProgram p;
         if (nvrtcCreateProgram(&p, src, "inkling.cu", 0, nullptr, nullptr))
             throw std::runtime_error("nvrtcCreateProgram failed");

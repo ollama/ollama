@@ -227,8 +227,7 @@ struct Runner {
                 throw runtime_error("invalid token, position or slot");
         }
         bool tiled = n >= tiles*4 && (n >= 64 || (n > outputs && n >= 16 && in[0].pos >= 256));
-        s.grouped = gpu.grouped && !weights.gguf && (Tile == 8 || n >= 4);
-        if (s.grouped && n>=256) s.grouped = 32/Tile;
+
         s.rowsN = n;
         s.outputs = outputs;
         s.drafts = drafts;
@@ -271,12 +270,15 @@ struct Runner {
             if (s.boundary) s.blocks++;
             run(residual, D/128);
             inputs(true, 1);
+            bool packed = weights.layers[i].up.format <= MX;
+            s.grouped = packed ? gpu.grouped && (Tile == 8 || n >= 4) : n >= 4;
+            if (s.grouped && n>=256) s.grouped = 32/Tile;
             run(router, 128/4);
             run(route, 1, 32);
-            if (!weights.gguf) run(pack, 1, 256);
+            if (packed) run(pack, 1, 256);
             experts(up);
             run(activate, 8*1152/128);
-            if (!weights.gguf) run(pack, 8, 256);
+            if (packed) run(pack, 8, 256);
             experts(down);
             run(combine, D/128);
             run(residual, D/128);

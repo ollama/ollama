@@ -1,17 +1,22 @@
-//go:build cgo && (darwin || (linux && cuda))
+//go:build cgo && (darwin || ((linux || windows) && cuda))
 
 package main
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 )
 
 func TestScheduler(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "scheduler")
+	bin := filepath.Join(t.TempDir(), "scheduler.exe")
+	cxx := os.Getenv("CXX")
+	if cxx == "" {
+		cxx = "c++"
+	}
 	for _, cmd := range []*exec.Cmd{
-		exec.Command("c++", "-std=c++17", "test/schedule.cpp", "-o", bin),
+		exec.Command(cxx, "-std=c++17", "test/schedule.cpp", "-o", bin),
 		exec.Command(bin),
 	} {
 		if out, err := cmd.CombinedOutput(); err != nil {

@@ -1,4 +1,4 @@
-//go:build cgo && (darwin || (linux && cuda))
+//go:build cgo && (darwin || ((linux || windows) && cuda))
 
 // Command inkling runs the fixed Inkling 2 Mini text decoder on Metal or CUDA.
 package main
@@ -19,6 +19,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/model/parsers"
 	"github.com/ollama/ollama/model/renderers"
+	"github.com/ollama/ollama/types/model"
 )
 
 func (r *runner) chat(ctx context.Context, q api.ChatRequest, emit func(api.ChatResponse) error) error {
@@ -136,21 +137,57 @@ func (r *runner) chat(ctx context.Context, q api.ChatRequest, emit func(api.Chat
 }
 
 func (r *runner) serve(w http.ResponseWriter, req *http.Request) {
+	dec := json.NewDecoder(http.MaxBytesReader(w, req.Body, 32<<20))
+	enc := json.NewEncoder(w)
+	w.Header().Set("Content-Type", "application/json")
 	var q api.ChatRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 32<<20)).Decode(&q); err != nil {
-		http.Error(w, err.Error(), 400)
+	switch req.URL.Path {
+	case "/api/show":
+		var show api.ShowRequest
+		if err := dec.Decode(&show); err != nil || show.Model != r.name {
+			http.Error(w, "expected the loaded model "+r.name, 400)
+			return
+		}
+		enc.Encode(api.ShowResponse{
+			Details:      api.ModelDetails{Family: "inkling2_loop", Runner: "inkling", ContextLength: r.capacity, Format: r.format},
+			Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityThinking},
+		})
 		return
+	case "/api/generate":
+		// The CLI uses generate for a single prompt and chat for follow-ups.
+		var g api.GenerateRequest
+		if err := dec.Decode(&g); err != nil || g.Model != r.name || g.Raw || g.Suffix != "" || g.Template != "" || len(g.Context) != 0 {
+			http.Error(w, "expected a chat prompt for "+r.name, 400)
+			return
+		}
+		if g.Prompt == "" {
+			enc.Encode(api.GenerateResponse{Model: r.name, Done: true, DoneReason: "load", CreatedAt: time.Now().UTC()})
+			return
+		}
+		q = api.ChatRequest{Model: g.Model, Stream: g.Stream, Options: g.Options, Think: g.Think, Format: g.Format, Logprobs: g.Logprobs}
+		if g.System != "" {
+			q.Messages = append(q.Messages, api.Message{Role: "system", Content: g.System})
+		}
+		q.Messages = append(q.Messages, api.Message{Role: "user", Content: g.Prompt, Images: g.Images})
+	default:
+		if err := dec.Decode(&q); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
 	}
 	stream := q.Stream == nil || *q.Stream
-	w.Header().Set("Content-Type", "application/json")
 	if stream {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 	}
-	enc := json.NewEncoder(w)
 	sent := false
 	err := r.chat(req.Context(), q, func(v api.ChatResponse) error {
 		sent = true
-		if err := enc.Encode(v); err != nil {
+		var response any = v
+		if req.URL.Path == "/api/generate" {
+			response = api.GenerateResponse{Model: v.Model, CreatedAt: v.CreatedAt, Response: v.Message.Content,
+				Thinking: v.Message.Thinking, Done: v.Done, DoneReason: v.DoneReason, Metrics: v.Metrics}
+		}
+		if err := enc.Encode(response); err != nil {
 			return err
 		}
 		if stream {
@@ -167,11 +204,12 @@ func (r *runner) serve(w http.ResponseWriter, req *http.Request) {
 }
 
 func main() {
-	name := flag.String("model", "", "Ollama model name or GGUF file (prefers installed DFlash2)")
+	name := flag.String("model", "", "Ollama name, model directory or GGUF file (prefers installed DFlash2)")
+	draft := flag.String("draft", "", "Ollama package supplying DFlash2 (default bundled, none disables)")
 	n := flag.Int("n", 128, "maximum generated tokens")
 	ctx := flag.Int("ctx", 8192, "tokens per slot (0 to fit device memory)")
 	parallel := flag.Int("parallel", 1, "concurrent requests")
-	listen := flag.String("listen", "", "serve POST /api/chat on this address")
+	listen := flag.String("listen", "", "serve Ollama chat and generation on this address")
 	flag.Parse()
 	if *listen == "" && (flag.NArg() == 0 || *n < 1) {
 		log.Fatal("provide a prompt and positive -n, or use -listen")
@@ -183,12 +221,16 @@ func main() {
 		*name = defaultModel()
 	}
 	r := newRunner(*name)
+	r.draft = *draft
 	defer r.close()
 	if err := r.load(*name, *ctx, *parallel); err != nil {
 		log.Fatal(err)
 	}
 	go r.run(*parallel)
 	if *listen != "" {
+		http.HandleFunc("HEAD /{$}", func(http.ResponseWriter, *http.Request) {})
+		http.HandleFunc("POST /api/show", r.serve)
+		http.HandleFunc("POST /api/generate", r.serve)
 		http.HandleFunc("POST /api/chat", r.serve)
 		log.Printf("serving %s on %s with %d slots of %d tokens", *name, *listen, *parallel, r.capacity)
 		log.Fatal(http.ListenAndServe(*listen, nil))

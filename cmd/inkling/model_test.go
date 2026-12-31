@@ -1,10 +1,11 @@
-//go:build cgo && (darwin || (linux && cuda))
+//go:build cgo && (darwin || ((linux || windows) && cuda))
 
 package main
 
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -52,5 +53,39 @@ func TestInkling(t *testing.T) {
 	check(prefix+"\nReply only with a lowercase \"yes\".", "yes", 512)
 	if reused := check(prefix+"\nReply only with a lowercase \"no\".", "no", 512); reused <= 128 {
 		t.Fatalf("only reused %d tokens after a smaller request", reused)
+	}
+}
+
+func TestModelFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "[snapshot]")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	add := func(name string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	add("config.json")
+	add("mmproj-F16.gguf")
+	if _, _, err := modelFiles(dir); err == nil {
+		t.Fatal("accepted projector as decoder")
+	}
+	model := add("model.gguf")
+	if path, _, err := modelFiles(dir); err != nil || path != model {
+		t.Fatalf("GGUF path = %q, %v", path, err)
+	}
+	shard := add("model-00001.safetensors")
+	if _, _, err := modelFiles(dir); err == nil {
+		t.Fatal("accepted ambiguous directory")
+	}
+	if err := os.Remove(model); err != nil {
+		t.Fatal(err)
+	}
+	if _, shards, err := modelFiles(dir); err != nil || len(shards) != 1 || shards[0] != shard {
+		t.Fatalf("shards = %v, %v", shards, err)
 	}
 }
