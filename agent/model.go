@@ -73,8 +73,6 @@ const (
 	LocalReviewerMinParameters = 20_000_000_000
 )
 
-// LargeEnoughToReview uses the numeric count from /api/show. Model tags and
-// rounded display sizes aren't reliable, so an unknown count defaults to Ask.
 func LargeEnoughToReview(info *api.ShowResponse) bool {
 	if info == nil {
 		return false
