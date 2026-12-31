@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/toolargs"
@@ -432,12 +434,24 @@ func stripStandaloneToggle(s, toggle string) string {
 }
 
 // isToggleBoundary reports whether the toggle at offset i is delimited by
-// start/end of string or whitespace on both sides.
+// start/end of string or whitespace on both sides. Whitespace is determined
+// with unicode.IsSpace so that detection (strings.Fields) and stripping agree
+// on all Unicode whitespace, not just ASCII.
 func isToggleBoundary(s string, i int, toggle string) bool {
-	beforeOK := i == 0 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '\n' || s[i-1] == '\r'
+	if i > 0 {
+		r, _ := utf8.DecodeLastRuneInString(s[:i])
+		if !unicode.IsSpace(r) {
+			return false
+		}
+	}
 	end := i + len(toggle)
-	afterOK := end == len(s) || s[end] == ' ' || s[end] == '\t' || s[end] == '\n' || s[end] == '\r'
-	return beforeOK && afterOK
+	if end < len(s) {
+		r, _ := utf8.DecodeRuneInString(s[end:])
+		if !unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Nemotron3NanoRenderer) formatPropertyType(propertyType api.PropertyType) string {
