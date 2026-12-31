@@ -94,7 +94,14 @@ export function Commands({
   const [mine, setMine] = useState(skills);
   // files are those found, and for what, which shows until there are others.
   const [files, setFiles] = useState({ typed: "", found: [] as string[] });
-  const [highlighted, setPicked] = useState<number>();
+  // Keep the selection by name as models and skills arrive, and restore
+  // the parent command when the person arrows back out of its options.
+  const [highlighted, setHighlighted] = useState<{
+    kind: string;
+    typed: string;
+    name: string;
+  }>();
+  const highlight = (name: string) => setHighlighted({ kind, typed, name });
   // closed is the word it was closed at, with Escape.
   const [closed, setClosed] = useState(-1);
   const list = useRef<HTMLDivElement>(null);
@@ -118,13 +125,13 @@ export function Commands({
       live = false;
     };
   }, [kind, typed, agent, id, folder]);
-  useEffect(() => setPicked(undefined), [kind, typed]);
 
   const own: Choice[] = agent
     ? mine
         .filter((s) => !commands.some((c) => [c.name, c.also].includes(s.name)))
         .map((s) => ({ name: s.name, note: s.description }))
     : [];
+  const parent = commands.find((c) => c.name === kind && c.gives);
   const all: Choice[] =
     kind === "@"
       ? files.found.filter((f) => f !== typed).map((name) => ({ name }))
@@ -132,7 +139,7 @@ export function Commands({
         ? at!.from === 0
           ? [...commands, ...own]
           : own
-        : (commands.find((c) => c.name === kind)?.gives ?? []);
+        : (parent?.gives ?? []);
   const starts = (c: Choice) => plain(c.name).startsWith(plain(typed));
   const found = all
     .flatMap((c) => {
@@ -148,7 +155,9 @@ export function Commands({
     );
   const open = !!at && at.from !== closed && found.length > 0;
   const picked =
-    highlighted ?? found.findIndex(({ c }) => !c.cloud || cloudTag(typed));
+    highlighted?.kind === kind && highlighted.typed === typed
+      ? found.findIndex(({ c }) => c.name === highlighted.name)
+      : found.findIndex(({ c }) => !c.cloud || cloudTag(typed));
   const sign = kind === "@" ? "@" : kind === "/" ? "/" : "";
 
   // put has the word, or the whole of a command, be something else.
@@ -174,12 +183,26 @@ export function Commands({
       if (!open) return false;
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
       const by = { ArrowDown: 1, ArrowUp: -1 }[e.key];
-      if (by)
-        setPicked(
+      if (by) {
+        const i =
           ((picked < 0 && by < 0 ? 0 : picked) + by + found.length) %
-            found.length,
-        );
-      else if (e.key === "Escape") setClosed(at.from);
+          found.length;
+        highlight(found[i].c.name);
+      } else if (
+        e.key === "ArrowRight" &&
+        cursor === text.length &&
+        found[picked]?.c.gives
+      ) {
+        pick(found[picked].c);
+      } else if (
+        parent &&
+        !typed &&
+        cursor === text.length &&
+        (e.key === "ArrowLeft" || e.key === "Escape")
+      ) {
+        setHighlighted({ kind: "/", typed: "", name: parent.name });
+        put("/");
+      } else if (e.key === "Escape") setClosed(at.from);
       else if (found[picked] && (e.key === "Enter" || e.key === "Tab"))
         pick(found[picked].c, e.key === "Tab");
       else return false;
@@ -192,6 +215,11 @@ export function Commands({
       const [, name, rest = ""] = said;
       const c = commands.find((c) => c.name === name || c.also === name);
       if (!c && (rest || own.some((s) => s.name === name))) return false;
+      if (c?.gives && !rest) {
+        setClosed(-1);
+        onText(`/${c.name} `, c.name.length + 2);
+        return true;
+      }
       const other = rest && c?.other && (() => c.other!(rest));
       const run = c?.gives
         ? (c.gives.find(
@@ -207,23 +235,23 @@ export function Commands({
     },
   }));
 
-  useEffect(() => keepInView(list.current, picked), [picked]);
+  useEffect(() => keepInView(list.current, picked), [kind, picked]);
 
   if (!open) return null;
-  return (
+  const choices = (
     <div
       ref={list}
       role="listbox"
-      aria-label={kind === "@" ? "Files" : "Commands"}
-      className={`${panel} !absolute bottom-[calc(100%+8px)] left-0 z-10 !max-h-[263px] w-full cursor-default`}
-      // The cursor stays in the message box.
-      onMouseDown={(e) => e.preventDefault()}
+      aria-label={
+        parent ? `/${kind} options` : kind === "@" ? "Files" : "Commands"
+      }
+      className="relative min-w-0 flex-1 overflow-y-auto [&::-webkit-scrollbar]:w-0"
       // Rows that move under a pointer that doesn't aren't picked.
       onMouseMove={(e) => {
         const spot = `${e.clientX},${e.clientY}`;
-        const row = (e.target as Element).closest("[role=option]");
-        if (pointer.current && pointer.current !== spot && row)
-          setPicked([...list.current!.children].indexOf(row));
+        const row = (e.target as Element).closest<HTMLElement>("[role=option]");
+        if (pointer.current && pointer.current !== spot && row?.dataset.choice)
+          highlight(row.dataset.choice);
         pointer.current = spot;
       }}
     >
@@ -232,16 +260,29 @@ export function Commands({
           key={`${i}:${c.name}`}
           type="button"
           role="option"
+          data-choice={c.name}
           aria-selected={i === picked}
           onClick={() => pick(c)}
           className={`flex h-[30px] w-full items-center gap-4 rounded-[9px] px-2.5 text-left leading-5 active:!transform-none ${i === picked ? "bg-hover dark:bg-active" : ""}`}
         >
-          <span className="min-w-[120px] shrink-0 font-mono text-[13px] text-ink">
+          <span
+            title={kind === "model" ? c.name : undefined}
+            className="min-w-[min(120px,45%)] truncate font-mono text-[13px] text-ink"
+          >
             {sign && <span className="text-subtle">{sign}</span>}
             <Letters name={c.name} found={letters} />
           </span>
           {c.note && (
-            <span className="truncate text-[13px] text-muted">{c.note}</span>
+            <span
+              className={`truncate text-[13px] text-muted ${c.cloud ? "shrink-0" : ""}`}
+            >
+              {c.note}
+            </span>
+          )}
+          {c.gives && (
+            <span className="ml-auto shrink-0 text-subtle">
+              <Icon name="chevron.right" size={10} />
+            </span>
           )}
           {c.checked && (
             <span className="ml-auto text-accent">
@@ -250,6 +291,38 @@ export function Commands({
           )}
         </button>
       ))}
+    </div>
+  );
+  return (
+    <div
+      className={`${panel} !absolute bottom-[calc(100%+8px)] left-0 z-10 flex !max-h-[min(248px,calc(50vh-92px))] w-full cursor-default`}
+      // The cursor stays in the message box.
+      onMouseDown={(e) => e.preventDefault()}
+    >
+      {parent && (
+        <div
+          role="listbox"
+          aria-label="Commands"
+          className="mr-1 w-[min(35%,120px)] shrink-0 overflow-y-auto border-r border-line pr-1 [&::-webkit-scrollbar]:w-0"
+        >
+          {commands
+            .filter((c) => c.gives)
+            .map((c) => (
+              <button
+                key={c.name}
+                type="button"
+                role="option"
+                aria-selected={c === parent}
+                onClick={() => pick(c)}
+                className="flex h-[30px] w-full items-center justify-between rounded-[9px] px-2.5 font-mono text-[13px] hover:bg-hover aria-selected:bg-active"
+              >
+                <span className="truncate">/{c.name}</span>
+                <Icon name="chevron.right" size={10} />
+              </button>
+            ))}
+        </div>
+      )}
+      {choices}
     </div>
   );
 }

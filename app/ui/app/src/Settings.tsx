@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { call } from "./bridge";
+import { call, windows } from "./bridge";
 import {
   refreshAccount,
   setOllama,
   setPrefs,
+  setStartAtLogin,
   showThinking,
   signOut,
   signedOut,
@@ -29,6 +30,8 @@ export function Settings() {
   const out = useStore(signedOut);
   const asked = useStore((s) => s.asked);
   const [o, oError] = useKept("ollama");
+  const [startup, startupError] = useKept("startup");
+  const [changingStartup, setChangingStartup] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [saved, flash] = useSaved();
   useEffect(() => {
@@ -59,12 +62,18 @@ export function Settings() {
     if (await setPrefs(p)) flash();
   };
 
+  const startAtLogin = async (enabled: boolean) => {
+    setChangingStartup(true);
+    if (await setStartAtLogin(enabled)) flash();
+    setChangingStartup(false);
+  };
+
   // reset puts every setting on the page back as it was at first.
   const reset = async () => {
     setResetting(true);
     try {
       await setOllama("reset");
-      showThinking(false);
+      showThinking(true);
       const first = {
         agent: false,
         webSearch: false,
@@ -79,7 +88,22 @@ export function Settings() {
 
   // The page waits for everything it shows, so nothing fills in after. If
   // the Ollama card's settings couldn't be read, it's left out.
-  if (!app || !asked || (!o && !oError)) return <section className="flex-1" />;
+  if (
+    !app ||
+    !asked ||
+    (!o && !oError) ||
+    (startup === undefined && !startupError)
+  )
+    return <section className="flex-1" />;
+
+  let startupDetail = "Run Ollama in the background when you sign in.";
+  if (startupError) {
+    startupDetail = "Couldn't check whether Ollama starts at login.";
+  } else if (startup?.locked) {
+    startupDetail = windows
+      ? "Enable Ollama in Task Manager under Startup apps."
+      : "Allow Ollama in System Settings under Login Items.";
+  }
 
   return (
     <Page>
@@ -120,6 +144,23 @@ export function Settings() {
                     label="Web search"
                     checked={app.prefs.webSearch}
                     onChange={(webSearch) => prefs({ webSearch })}
+                  />
+                }
+              />
+            )}
+            {(startup || startupError) && (
+              <Row
+                icon="power"
+                label="Start at login"
+                detail={startupDetail}
+                control={
+                  <Switch
+                    label="Start at login"
+                    checked={!!startup?.enabled}
+                    disabled={
+                      changingStartup || !!startupError || startup?.locked
+                    }
+                    onChange={startAtLogin}
                   />
                 }
               />
@@ -229,7 +270,6 @@ export function Settings() {
               [
                 ["Documentation", "https://docs.ollama.com"],
                 ["Send feedback", "https://github.com/ollama/ollama/issues"],
-                ["About Ollama", "https://ollama.com"],
               ] as const
             ).map(([label, href]) => (
               <a
@@ -242,8 +282,19 @@ export function Settings() {
                 {label}
               </a>
             ))}
+            <button
+              type="button"
+              className="hover:text-ink"
+              onClick={() =>
+                call("app.licenses").catch(() =>
+                  toast("Could not open the license file."),
+                )
+              }
+            >
+              Open source licenses
+            </button>
           </nav>
-          <Pill onClick={reset} disabled={resetting || !o}>
+          <Pill onClick={reset} disabled={resetting || changingStartup || !o}>
             {resetting ? "Resetting…" : "Reset to defaults"}
           </Pill>
         </div>

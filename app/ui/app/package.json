@@ -3,32 +3,42 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "test": "tsc --noEmit && prettier --check src test index.html && node --test --test-force-exit test/store.test.js",
+    "test": "tsc --noEmit && prettier --check src test licenses/index.js index.html && node --test",
     "format": "prettier --write src test index.html"
   },
   "dependencies": {
     "highlight.js": "~11.11.0",
     "katex": "^0.19.1",
     "lowlight": "^3.3.0",
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0",
+    "micromark-util-character": "^2.1.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",
     "rehype-katex": "^7.0.1",
     "remark-gfm": "^4.0.1",
-    "remark-math": "^6.0.0"
+    "remark-math": "^6.0.0",
+    "remark-parse": "^11.0.0",
+    "unified": "^11.0.5",
+    "unist-util-visit": "^5.2.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
-    "@types/react": "^19.1.7",
-    "@types/react-dom": "^19.1.6",
-    "@vitejs/plugin-react": "^4.5.1",
-    "prettier": "^3.5.3",
+    "@types/mdast": "^4.0.4",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "micromark-extension-math": "^3.1.0",
+    "micromark-util-types": "^2.0.3",
+    "prettier": "^3.10.3",
     "tailwindcss": "^4.3.5",
-    "typescript": "~5.8.3",
-    "vite": "^6.4.6"
+    "typescript": "~7.1.2",
+    "vite": "^8.4.6"
   },
   "overrides": {
     "katex": "$katex"

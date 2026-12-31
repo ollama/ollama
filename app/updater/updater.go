@@ -127,8 +127,10 @@ func (u *Updater) checkForUpdate(ctx context.Context) (bool, UpdateResponse) {
 		slog.Warn(fmt.Sprintf("malformed response checking for update: %s", err))
 		return false, updateResp
 	}
-	// Extract the version string from the URL in the github release artifact path
-	updateResp.UpdateVersion = path.Base(path.Dir(updateResp.UpdateURL))
+	// If the version is missing, use the tag from the GitHub release URL.
+	if updateResp.UpdateVersion == "" {
+		updateResp.UpdateVersion = path.Base(path.Dir(updateResp.UpdateURL))
+	}
 
 	slog.Info("New update available at " + updateResp.UpdateURL)
 	return true, updateResp

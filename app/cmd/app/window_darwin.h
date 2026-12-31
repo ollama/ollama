@@ -6,8 +6,8 @@
 // openWindow shows the window, making it and loading the page the first
 // time. devURL loads the page from Vite's dev server instead of the binary.
 void openWindow(const char *devURL, bool inspectable);
-// closeWindow hides the window, keeping the page.
-void closeWindow(void);
+// quitToMenuBar hides the window and removes the app from the Dock and app switcher.
+void quitToMenuBar(void);
 // setAppearance has the window light or dark, or with any other look, as the
 // Mac is.
 void setAppearance(const char *look);

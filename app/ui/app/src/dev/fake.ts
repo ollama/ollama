@@ -17,6 +17,7 @@ import type {
 //                        reply, which has all a reply can have
 //   /?onboarding         the first run (add &signedout to sign in)
 //   /?page=settings      Settings, or ?page=apps for Apps
+//   /?update=0.43.0      update banner from 0.40.0, or 0.42.0 for just the icon
 //   &model=glm-5.3:cloud starts with that model
 //
 // A message streams a reply. One with "build" in it runs a command that takes
@@ -488,8 +489,11 @@ export function fake(emit: (e: Event) => void) {
       updates: true,
       reveal: true,
     },
-    update: false,
+    update: q.has("update")
+      ? { current: "0.40.0", version: q.get("update")! }
+      : undefined,
   };
+  let startAtLogin = true;
   const settings = {
     cloud: true,
     expose: false,
@@ -501,6 +505,11 @@ export function fake(emit: (e: Event) => void) {
 
   const ops: Record<string, (a: Record<string, any>) => unknown> = {
     "app.state": () => state,
+    "app.update": () => {
+      const url = new URL(location.href);
+      url.searchParams.delete("update");
+      location.replace(url);
+    },
     "chat.list": () =>
       q.has("onboarding")
         ? []
@@ -687,8 +696,17 @@ export function fake(emit: (e: Event) => void) {
       Object.assign(state, { prefs: { ...state.prefs, ...a.prefs } }),
     "ollama.get": () => settings,
     "ollama.set": (a) => Object.assign(settings, a.ollama),
-    "ollama.reset": () => Object.assign(settings, { contextLength: 0 }),
+    "ollama.reset": () => {
+      startAtLogin = true;
+      return Object.assign(settings, { contextLength: 0 });
+    },
+    "startup.get": () => ({ enabled: startAtLogin }),
+    "startup.set": ({ enabled }) => {
+      startAtLogin = enabled;
+      return { enabled };
+    },
     "folder.pick": () => ({ path: "/Users/alex/Documents" }),
+    "app.licenses": () => null,
     "onboarding.finish": () => (state.onboarding = false),
     "model.list": () => ({ models }),
     "model.here": () =>

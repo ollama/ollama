@@ -400,6 +400,15 @@ func TestHistoryReadsBrowsing(t *testing.T) {
 	}
 }
 
+func TestMixedCitationLinks(t *testing.T) {
+	p := pages{Stack: []string{"search_results", "https://example.com/a", "https://example.com/b"}}
+	got := p.link("See 【1†L3】 and 【2†L4-L9】.")
+	want := "See [[1]](<https://example.com/a>) and [[2]](<https://example.com/b>)."
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 // TestHistoryNamesOldChats checks a chat that was kept without a name has the
 // same one in the list and once it's open: its first message.
 func TestHistoryNamesOldChats(t *testing.T) {
@@ -557,5 +566,28 @@ func TestHistoryOrder(t *testing.T) {
 	}
 	if list := newHistory(st).list(); len(list) != 1 || !list[0].Updated.Equal(at.Add(time.Minute)) {
 		t.Errorf("the list is %+v", list)
+	}
+}
+
+// TestListOpenAndSaved checks that an open chat appears once, with its
+// current title, alongside chats that are only on disk.
+func TestListOpenAndSaved(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	start := time.Unix(1700000000, 0).UTC()
+	for i, id := range []string{"one", "two"} {
+		at := start.Add(time.Duration(i) * 2 * time.Minute)
+		if err := s.Store.SetChat(store.Chat{ID: id, Title: id, CreatedAt: at, Messages: []store.Message{
+			{Role: "user", Content: "hello", CreatedAt: at, UpdatedAt: at},
+		}}, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The latest change to the first chat hasn't been saved yet.
+	s.chats.load(chat{ID: "one", Title: "Revised", Updated: start.Add(time.Minute)}, []Block{{Kind: "user", Text: "hello"}}, nil)
+	list := handle[[]Summary](t, s, "chat.list", nil)
+	if len(list) != 2 || list[0].ID != "two" || list[1].ID != "one" || list[1].Title != "Revised" {
+		t.Fatalf("got %+v, want the newer saved chat followed by the revised open chat", list)
 	}
 }

@@ -1,6 +1,7 @@
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -9,6 +10,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { call } from "./bridge";
+import { messageDirection } from "./direction";
 import {
   checkFileCount,
   droppedFiles,
@@ -65,6 +67,7 @@ export function Composer({
 }) {
   const open = useStore((s) => s.open);
   const { text, files } = useStore((s) => draftOf(s.open?.chat.id, s));
+  const direction = useMemo(() => messageDirection(text), [text]);
   const chat = open?.chat.id ?? "";
   const setText = (text: string) => draft(chat, { text });
   const canAdd = useStore((s) => s.app?.host.files);
@@ -137,7 +140,7 @@ export function Composer({
     const el = box.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = Math.min(el.scrollHeight, 200) + "px";
+    el.style.height = el.scrollHeight + "px";
   }, [text]);
 
   // A chat opens with the cursor in the message box. Typing with nothing
@@ -217,6 +220,7 @@ export function Composer({
               cursor={cursor}
               onText={(now, at) => {
                 flushSync(() => setText(now));
+                box.current?.focus({ preventScroll: true });
                 box.current?.setSelectionRange(at, at);
                 setCursor(at);
               }}
@@ -237,7 +241,7 @@ export function Composer({
               ))}
             </div>
           )}
-          <div data-fills className="flex items-end gap-2">
+          <div data-fills className="flex items-end gap-1">
             {canAdd && (
               <button
                 type="button"
@@ -249,10 +253,12 @@ export function Composer({
                 <Icon name="plus" size={17} weight="medium" />
               </button>
             )}
+            {/* WebKit positions the placeholder above the text when the
+                vertical inset is padding inside the textarea. */}
             <textarea
               ref={box}
               id="composer"
-              dir="auto"
+              dir={direction}
               rows={1}
               value={text}
               placeholder={
@@ -290,7 +296,7 @@ export function Composer({
                   if (typed) submit();
                 }
               }}
-              className="block max-h-[200px] min-w-0 flex-1 resize-none bg-transparent py-[5px] text-[16px] leading-6 text-ink outline-0 placeholder:text-subtle"
+              className="my-[5px] block max-h-[190px] min-w-0 flex-1 resize-none bg-transparent text-[16px] leading-6 text-ink outline-0 placeholder:text-subtle"
             />
             <button
               type="button"

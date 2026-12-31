@@ -51,9 +51,9 @@ func openAppsUI() {
 	openUI("/connect")
 }
 
-// closeUI hides the window, keeping the page.
+// closeUI returns the app to the menu bar, keeping the page.
 func closeUI() {
-	C.closeWindow()
+	C.quitToMenuBar()
 }
 
 // sendToPage sends the page an event.

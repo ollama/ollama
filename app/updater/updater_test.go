@@ -89,7 +89,7 @@ func TestIsNewReleaseAvailable(t *testing.T) {
 		if r.URL.Path == "/update.json" {
 			w.Write([]byte(
 				fmt.Sprintf(`{"version": "9.9.9", "url": "%s"}`,
-					server.URL+"/9.9.9/"+Installer)))
+					server.URL+"/download/"+Installer)))
 			// TODO - wire up the redirects to mimic real behavior
 		} else {
 			slog.Debug("unexpected request", "url", r.URL)
@@ -285,9 +285,7 @@ func TestBackgroundCheckerSkipsAlreadyStagedETagDownload(t *testing.T) {
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/update.json":
-			w.Write([]byte(
-				fmt.Sprintf(`{"version": "9.9.9", "url": "%s"}`,
-					server.URL+"/9.9.9/"+Installer)))
+			fmt.Fprintf(w, `{"url": "%s/9.9.9/%s"}`, server.URL, Installer)
 		case "/9.9.9/" + Installer:
 			w.Header().Set("Content-Disposition", `attachment; filename="OllamaSetup.exe"`)
 			switch r.Method {
@@ -340,7 +338,10 @@ func TestBackgroundCheckerSkipsAlreadyStagedETagDownload(t *testing.T) {
 
 	for range 2 {
 		select {
-		case <-callbacks:
+		case ver := <-callbacks:
+			if ver != "9.9.9" {
+				t.Fatalf("update version from URL = %q, want 9.9.9", ver)
+			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for repeated update checks")
 		}
