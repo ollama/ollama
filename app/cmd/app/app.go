@@ -227,11 +227,8 @@ func main() {
 				done <- osrv.Run(octx)
 			}()
 		},
-		AutoUpdate: func(bool) { appUpdater.PreferencesChanged() },
-		Update: func() error {
-			go installUpdate()
-			return nil
-		},
+		AutoUpdate:   func(bool) { appUpdater.PreferencesChanged() },
+		Update:       desktopUpdate.start,
 		Notify:       notify,
 		Reveal:       reveal,
 		OpenLicenses: openLicenses,

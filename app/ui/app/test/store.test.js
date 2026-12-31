@@ -141,26 +141,27 @@ test("the sidebar shows the update banner three minor versions behind", () => {
 
 test("dismissing an update keeps its button until a new release is ready", async (t) => {
   const update = { current: "0.40.1", version: "0.43.0" };
-  go["app.state"] = () => ({ prefs: {}, update });
+  go["app.state"] = () => ({ prefs: {}, update, updateSeq: 1 });
   t.after(() => delete go["app.state"]);
   const prompt = () => page.updatePrompt(page.get());
   await page.refreshState();
   assert.equal(prompt(), "banner");
   page.dismissUpdate();
   assert.equal(prompt(), "button");
-  ollama.event({ type: "app.update", update });
+  ollama.event({ type: "app.update", update, seq: 2 });
   await page.refreshState();
   assert.equal(prompt(), "button");
   ollama.event({
     type: "app.update",
     update: { ...update, version: "0.44.0" },
+    seq: 3,
   });
   assert.equal(prompt(), "banner");
 });
 
 test("switching between update controls cannot restart the app twice", async (t) => {
   const update = { current: "0.40.1", version: "0.46.0" };
-  go["app.state"] = () => ({ prefs: {}, update });
+  go["app.state"] = () => ({ prefs: {}, update, updateSeq: 4 });
   t.after(() => delete go["app.state"]);
   await page.refreshState();
   asked.length = 0;
@@ -172,6 +173,8 @@ test("switching between update controls cannot restart the app twice", async (t)
   await new Promise(setImmediate);
   assert.deepEqual(asked, ["app.update"]);
   mock.timers.tick(60_000);
+  assert.equal(page.get().restarting, true);
+  ollama.event({ type: "app.update", update, seq: 5 });
   assert.equal(page.get().restarting, false);
 });
 
@@ -211,6 +214,32 @@ test("reset checks startup again after a pending read", async (t) => {
     "ollama.reset",
     "startup.get",
   ]);
+});
+
+test("update events control retry and survive a late snapshot", async (t) => {
+  t.after(() => delete go["app.state"]);
+  const app = page.get().app;
+  const update = { current: "0.40.1", version: "0.48.0" };
+  go["app.state"] = () => ({ ...app, update, updateSeq: 6 });
+  await page.refreshState();
+  go["app.state"] = () => ({ ...app, update: null, updateSeq: 5 });
+  await page.refreshState();
+  assert.deepEqual(page.get().app.update, update);
+  const stale = page.refreshState();
+  ollama.event({
+    type: "app.update",
+    update: { ...update, installing: true },
+    seq: 7,
+  });
+  await stale;
+  assert.equal(page.get().restarting, true);
+  assert.equal(page.updatePrompt(page.get()), "banner");
+  ollama.event({ type: "app.update", update, seq: 8 });
+  assert.equal(page.get().restarting, false);
+  assert.deepEqual(page.get().app.update, update);
+  ollama.event({ type: "app.update", update: null, seq: 9 });
+  ollama.event({ type: "app.update", update, seq: 8 });
+  assert.equal(page.updatePrompt(page.get()), null);
 });
 
 test("a late settings refresh cannot undo an opt-out on the next edit", async (t) => {

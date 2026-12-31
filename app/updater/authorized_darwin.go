@@ -4,6 +4,7 @@ package updater
 import "C"
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"unsafe"
@@ -30,7 +31,9 @@ func submitUpdateHelper(socket string) error {
 	defer C.free(unsafe.Pointer(path))
 	defer C.free(unsafe.Pointer(script))
 	defer C.free(unsafe.Pointer(requirement))
-	if status := C.submitUpdateHelper(path, script, requirement); status != 0 {
+	if status := C.submitUpdateHelper(path, script, requirement); status == C.errAuthorizationCanceled {
+		return context.Canceled
+	} else if status != 0 {
 		return fmt.Errorf("authorize macOS update (status %d)", status)
 	}
 	return nil

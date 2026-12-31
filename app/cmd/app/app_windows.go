@@ -105,13 +105,19 @@ func (app *appCallbacks) EndSession() {
 }
 
 func (app *appCallbacks) DoUpdate() {
-	prepareWindowsUpdate(func() bool {
-		if err := appUpdater.Install(); err != nil {
-			slog.Warn("update failed", "error", err)
-			return false
-		}
-		return true
-	}, app.Quit)
+	_ = desktopUpdate.start()
+}
+
+// Setup has started and replaces the app once this process exits.
+func restartAfterUpdate() error {
+	app.Quit()
+	return nil
+}
+
+func showUpdateError(message string) {
+	text, _ := windows.UTF16PtrFromString(message)
+	title, _ := windows.UTF16PtrFromString("Ollama update")
+	_, _ = windows.MessageBox(0, text, title, mbIconWarning|mbSetForeground)
 }
 
 // HandleURLScheme opens an ollama:// URL another instance was given.
@@ -120,17 +126,14 @@ func (app *appCallbacks) HandleURLScheme(urlScheme string) {
 }
 
 func UpdateAvailable(ver string) error {
-	// The page offers the update too, as on macOS.
-	if page != nil {
-		page.UpdateReady(ver)
-	}
-	t := app.tray.Load()
-	if t == nil {
-		slog.Debug("tray not yet initialized, skipping update notification")
-		return nil
-	}
-	t.UpdateAvailable(ver)
+	desktopUpdate.offer(ver)
 	return nil
+}
+
+func setNativeUpdate(state ui.UpdateState, ver string) {
+	if t := app.tray.Load(); t != nil {
+		t.setUpdate(state, ver)
+	}
 }
 
 func osRun(startUpdates func(), startHidden bool, urlSchemeRequest string) {

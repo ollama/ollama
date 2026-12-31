@@ -302,11 +302,6 @@ static NSImage *ollamaApplicationIcon(void) {
     return YES;
 }
 
-- (void)showUpdateAvailable {
-    self.updateAvailable = YES;
-    [self refreshStatusItem];
-}
-
 - (void)aboutOllama {
     [[NSApplication sharedApplication] orderFrontStandardAboutPanel:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -363,7 +358,6 @@ static NSImage *ollamaApplicationIcon(void) {
 
 - (void)startUpdate {
     StartUpdate();
-    [NSApp activateIgnoringOtherApps:YES];
 }
 
 - (void)systemWillPowerOff:(NSNotification *)notification {
@@ -734,20 +728,26 @@ bool launchApp(const char *appPath) {
     pid_t pid = getpid();
     appLogInfo([NSString
         stringWithFormat:@"Launching %@ from PID=%d", @(appPath), pid]);
-    NSError *error = nil;
-    NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
+    __block BOOL launched = NO;
+    void (^launch)(void) = ^{
+        NSURL *url = [NSURL fileURLWithPath:@(appPath)];
+        NSError *error = nil;
+#pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    NSRunningApplication *app =
-        [workspace launchApplicationAtURL:[NSURL fileURLWithPath:@(appPath)]
-                                  options:NSWorkspaceLaunchNewInstance |
-                                          NSWorkspaceLaunchDefault
-                            configuration:@{}
-                                    error:&error];
-    if (!app) {
-        appLogInfo([NSString stringWithFormat:@"unable to launch %@: %@", @(appPath), error]);
-        return false;
+        launched = [[NSWorkspace sharedWorkspace] launchApplicationAtURL:url
+            options:NSWorkspaceLaunchNewInstance | NSWorkspaceLaunchDefault
+            configuration:@{} error:&error] != nil;
+#pragma clang diagnostic pop
+        if (!launched) {
+            appLogInfo([NSString stringWithFormat:@"Could not relaunch Ollama: %@", error]);
+        }
+    };
+    if ([NSThread isMainThread]) {
+        launch();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), launch);
     }
-    return true;
+    return launched;
 }
 
 int installSymlink(const char *cliPath) {
@@ -817,17 +817,24 @@ int installSymlink(const char *cliPath) {
     return 0;
 }
 
-void updateAvailable() {
+void setUpdateAvailable(bool available) {
     dispatch_async(dispatch_get_main_queue(), ^{
-      [appDelegate showUpdateAvailable];
+        appDelegate.updateAvailable = available;
+        [appDelegate refreshStatusItem];
     });
 }
 
-// requestUpdate installs the update as its menu item does, on the main thread.
-void requestUpdate() {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [appDelegate startUpdate];
-    });
+void showUpdateError(const char *text) {
+    @autoreleasepool {
+        NSString *message = @(text);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+            alert.messageText = @"Ollama update";
+            alert.informativeText = message;
+            [NSApp activateIgnoringOtherApps:YES];
+            [alert runModal];
+        });
+    }
 }
 
 void quit() {

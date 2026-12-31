@@ -147,16 +147,6 @@ func ask(show func(windows.HWND)) {
 	}
 }
 
-// installUpdate installs the downloaded update as the tray's menu does, on
-// the tray's thread.
-func installUpdate() {
-	if t := app.tray.Load(); t != nil {
-		t.Install()
-		return
-	}
-	app.DoUpdate()
-}
-
 // The window's thread.
 
 var thread struct {

@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/ollama/ollama/app/assets"
+	"github.com/ollama/ollama/app/ui"
 )
 
 // The app's icon in the notification area, and its menu.
@@ -36,11 +37,10 @@ import (
 const trayClassName = "OllamaClass"
 
 const (
-	trayMessage    = wmUser + 1 // the icon's events
-	focusMessage   = wmUser + 3 // another instance asks to show the app
-	updateMessage  = wmUser + 4 // an update is ready to install
-	noticeMessage  = wmUser + 5 // there's something to tell the person
-	installMessage = wmUser + 6 // install the update, as its menu item does
+	trayMessage   = wmUser + 1 // the icon's events
+	focusMessage  = wmUser + 3 // another instance asks to show the app
+	updateMessage = wmUser + 4 // the update state changed
+	noticeMessage = wmUser + 5 // there's something to tell the person
 
 	urlSchemeData = 1 // wmCopyData's dwData for an ollama:// URL
 
@@ -76,9 +76,8 @@ type trayIcon struct {
 	app  trayApp
 	hwnd windows.HWND
 
-	// update is the version ready to install, once there is one. It's set
-	// from any goroutine; the rest is only touched on the tray's thread.
-	update atomic.Pointer[string]
+	// The installer and the tray run on different threads.
+	update atomic.Pointer[trayUpdate]
 	// notice is the next notification to show, set from any goroutine too,
 	// and clicked is what clicking the one showing does, or nil for the
 	// update's.
@@ -162,20 +161,21 @@ func (t *trayIcon) Quit() {
 	procPostMessageW.Call(uintptr(t.hwnd), wmClose, 0, 0)
 }
 
-// Install installs the update ready to install on the tray's thread, as
-// choosing Restart to update does. Any goroutine may call it.
-func (t *trayIcon) Install() {
-	procPostMessageW.Call(uintptr(t.hwnd), installMessage, 0, 0)
+type trayUpdate struct {
+	state   ui.UpdateState
+	version string
 }
 
-// UpdateAvailable shows that version ver, or a new version if ver is "", is
-// ready to install: the menu offers to restart, the icon changes, and a
-// notification says so, once. Any goroutine may call it.
-func (t *trayIcon) UpdateAvailable(ver string) {
-	if ver != "" || t.update.Load() == nil {
-		t.update.Store(&ver)
-	}
+func (t *trayIcon) setUpdate(state ui.UpdateState, ver string) {
+	t.update.Store(&trayUpdate{state: state, version: ver})
 	procPostMessageW.Call(uintptr(t.hwnd), updateMessage, 0, 0)
+}
+
+func (t *trayIcon) updateState() ui.UpdateState {
+	if update := t.update.Load(); update != nil {
+		return update.state
+	}
+	return ui.UpdateNone
 }
 
 // Notify shows a notification. Clicking it runs click, on the tray's thread.
@@ -198,7 +198,7 @@ func (t *trayIcon) wndProc(hwnd windows.HWND, message uint32, wparam, lparam uin
 		case ninBalloonUserClick:
 			if t.clicked != nil {
 				t.clicked()
-			} else if t.update.Load() != nil {
+			} else if t.updateState() == ui.UpdateReady {
 				t.app.DoUpdate()
 			}
 		}
@@ -214,9 +214,6 @@ func (t *trayIcon) wndProc(hwnd windows.HWND, message uint32, wparam, lparam uin
 		return 0
 	case updateMessage:
 		t.announceUpdate()
-		return 0
-	case installMessage:
-		t.app.DoUpdate()
 		return 0
 	case noticeMessage:
 		if n := t.notice.Swap(nil); n != nil {
@@ -312,7 +309,7 @@ func (t *trayIcon) setIcon() {
 // tray's DPI, or returns 0.
 func (t *trayIcon) newIcon() windows.Handle {
 	name := "tray.ico"
-	if t.update.Load() != nil {
+	if t.updateState() != ui.UpdateNone {
 		name = "tray_upgrade.ico"
 	}
 	icon, err := newIcon(name, t.metric(smCxSmIcon))
@@ -344,11 +341,16 @@ func (t *trayIcon) metric(index uintptr) int {
 	return int(v)
 }
 
-// announceUpdate marks the icon and shows the update's notification, the
-// first time it's called after UpdateAvailable.
+// Restore the regular icon when an invalid offer is withdrawn. Retrying
+// after a cancelled or failed installation should not show a new balloon.
 func (t *trayIcon) announceUpdate() {
-	ver := t.update.Load()
-	if ver == nil || t.notified {
+	update := t.update.Load()
+	if update == nil || update.state == ui.UpdateNone {
+		t.notified = false
+		t.setIcon()
+		return
+	}
+	if update.state != ui.UpdateReady || t.notified {
 		return
 	}
 	t.notified, t.clicked = true, nil
@@ -365,8 +367,8 @@ func (t *trayIcon) announceUpdate() {
 		nid.infoFlags |= niifLargeIcon
 	}
 	message := "A new version of Ollama is ready to install"
-	if *ver != "" {
-		message = fmt.Sprintf("Ollama version %s is ready to install", *ver)
+	if update.version != "" {
+		message = fmt.Sprintf("Ollama version %s is ready to install", update.version)
 	}
 	setText(nid.infoTitle[:], "Update available")
 	setText(nid.info[:], message)
@@ -458,10 +460,11 @@ type menuItem struct {
 	title string
 }
 
-// menuItems is the menu, as it is when updateReady is or isn't.
-func menuItems(updateReady bool) []menuItem {
+func menuItems(state ui.UpdateState) []menuItem {
 	items := []menuItem{{openID, "Open Ollama"}, {settingsID, "Settings"}, {}}
-	if updateReady {
+	if state == ui.UpdateInstalling {
+		items = append(items, menuItem{updateID, "Preparing update…"})
+	} else if state == ui.UpdateReady {
 		items = append(items, menuItem{updateID, "Restart to update"})
 	}
 	return append(items, menuItem{logsID, "View logs"}, menuItem{}, menuItem{quitID, "Quit Ollama"})
@@ -474,13 +477,18 @@ func (t *trayIcon) showMenu(x, y int32) {
 		return
 	}
 	defer procDestroyMenu.Call(menu)
-	for _, item := range menuItems(t.update.Load() != nil) {
+	state := t.updateState()
+	for _, item := range menuItems(state) {
 		if item.id == 0 {
 			procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 			continue
 		}
 		title, _ := windows.UTF16PtrFromString(item.title)
-		procAppendMenuW.Call(menu, mfString, uintptr(item.id), uintptr(unsafe.Pointer(title)))
+		flags := uintptr(mfString)
+		if item.id == updateID && state == ui.UpdateInstalling {
+			flags |= mfGrayed
+		}
+		procAppendMenuW.Call(menu, flags, uintptr(item.id), uintptr(unsafe.Pointer(title)))
 	}
 	// What clicking the icon does, drawn bold.
 	procSetMenuDefaultItem.Call(menu, openID, 0)
