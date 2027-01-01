@@ -659,6 +659,8 @@ test("removing one model leaves its other names installed", async () => {
   go["model.list"] = () => ({ models: [next] });
   page.keep("models", { models: [m, next] });
   const saved = [];
+  go["app.state"] = () => ({ prefs: { model: saved.at(-1) ?? "stable" } });
+  await page.refreshState();
   go["prefs.set"] = ({ prefs }) => {
     saved.push(prefs.model);
     return { prefs };
@@ -669,10 +671,55 @@ test("removing one model leaves its other names installed", async () => {
   await new Promise(setImmediate);
   assert.deepEqual(deleted, ["development"]);
   assert.deepEqual(saved, ["development:local", "stable"]);
+  const sent = [];
+  go["chat.send"] = ({ model }) => sent.push(model);
+  await page.send("continue");
+  assert.deepEqual(sent, ["stable"]);
   page.removeModel({ name: "stable" });
   await page.undo();
   mock.timers.tick(7000);
   assert.deepEqual(deleted, ["development"]);
+});
+
+test("removing the default model respects other picks", async () => {
+  const old = { name: "old", installed: true };
+  const next = { name: "next", installed: true };
+  const choice = { name: "choice", installed: true };
+  const backup = { name: "backup", installed: true };
+  let prefs = { model: old.name };
+  const saving = Promise.withResolvers();
+  go["app.state"] = () => ({ prefs });
+  go["prefs.set"] = async (args) => {
+    if (args.prefs.model === choice.name) await saving.promise;
+    prefs = args.prefs;
+    return { prefs };
+  };
+  let models = [old, next, backup, choice];
+  go["model.delete"] = ({ model }) => {
+    models = models.filter((m) => m.name !== model);
+  };
+  go["model.here"] = () => models;
+  go["model.list"] = () => ({ models });
+  page.keep("models", { models });
+  await page.refreshState();
+  await page.openChat("different");
+  page.removeModel(old);
+  mock.timers.tick(7000);
+  await new Promise(setImmediate);
+  assert.equal(page.get().app.prefs.model, "next");
+  assert.equal(page.selectedModel(page.get()), "local");
+
+  // A pick made during Undo can still be saving when the timer runs out.
+  await page.pickModel(next);
+  page.removeModel(next);
+  const picked = page.pickModel(choice);
+  mock.timers.tick(7000);
+  await new Promise(setImmediate);
+  saving.resolve();
+  await picked;
+  await new Promise(setImmediate);
+  assert.equal(page.selectedModel(page.get()), "choice");
+  assert.equal(page.get().app.prefs.model, "choice");
 });
 
 test("Enter waits for the current search and ignores superseded results", async () => {

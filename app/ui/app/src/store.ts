@@ -1128,11 +1128,17 @@ export function removeModel(m: Model) {
   const timer = setTimeout(async () => {
     try {
       await call("model.delete", { model: m.name });
+      // A model picked during Undo may still be saving.
+      while (picking.size && saving) await saving.catch(() => {});
       const next = kept.models?.models.find(
         (o) => !o.cloud && o.installed && !state.removing.includes(o.name),
       );
-      if (catalogName(state.app?.prefs.model) === m.name && next)
-        await setPrefs({ model: next.name, effort: "" });
+      if (catalogName(state.app?.prefs.model) === m.name && next) {
+        // Changing the default alone leaves the open chat asking to download
+        // the model that was just removed.
+        if (catalogName(selectedModel(state)) === m.name) await pickModel(next);
+        else await setPrefs({ model: next.name, effort: "" });
+      }
     } catch (err) {
       toast(err);
     }
