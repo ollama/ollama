@@ -230,7 +230,12 @@ function UpdateButton() {
       {restarting ? (
         <span className="size-3.5 animate-spin rounded-full border-2 border-white/40 border-t-white" />
       ) : (
-        <Icon name="square.and.arrow.down" size={14} weight="medium" />
+        <Icon
+          name="square.and.arrow.down"
+          size={13.5}
+          weight="medium"
+          className="not-[svg]:-translate-y-px"
+        />
       )}
     </button>
   );
