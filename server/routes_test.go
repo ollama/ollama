@@ -2562,3 +2562,45 @@ func TestGenerateInklingStructuredFormat(t *testing.T) {
 		})
 	}
 }
+
+func TestPruneSplitModelDirsRespectsNoPrune(t *testing.T) {
+	t.Run("skips pruning when OLLAMA_NOPRUNE is set", func(t *testing.T) {
+		t.Setenv("OLLAMA_NOPRUNE", "1")
+		blobsDir := t.TempDir()
+		stale := filepath.Join(blobsDir, ".ollama-split-stale")
+		if err := os.Mkdir(stale, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-layerPruneGracePeriod - time.Hour)
+		if err := os.Chtimes(stale, old, old); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := pruneSplitModelDirs(blobsDir); err != nil {
+			t.Fatalf("pruneSplitModelDirs failed: %v", err)
+		}
+		if _, err := os.Stat(stale); err != nil {
+			t.Fatalf("stale split model directory should be preserved when OLLAMA_NOPRUNE is set: %v", err)
+		}
+	})
+
+	t.Run("prunes stale directory when OLLAMA_NOPRUNE is unset", func(t *testing.T) {
+		t.Setenv("OLLAMA_NOPRUNE", "")
+		blobsDir := t.TempDir()
+		stale := filepath.Join(blobsDir, ".ollama-split-stale")
+		if err := os.Mkdir(stale, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-layerPruneGracePeriod - time.Hour)
+		if err := os.Chtimes(stale, old, old); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := pruneSplitModelDirs(blobsDir); err != nil {
+			t.Fatalf("pruneSplitModelDirs failed: %v", err)
+		}
+		if _, err := os.Stat(stale); !os.IsNotExist(err) {
+			t.Fatalf("stale split model directory should be removed when OLLAMA_NOPRUNE is unset: %v", err)
+		}
+	})
+}
