@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
 	"github.com/ollama/ollama/app/store"
@@ -589,7 +590,7 @@ func (s *Server) warm(model string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := s.Client.Chat(ctx, &api.ChatRequest{Model: model}, func(api.ChatResponse) error { return nil }); err != nil {
+	if err := agent.LoadModel(ctx, s.Client, model, nil, s.chats.usesTools(s.saved())); err != nil {
 		slog.Debug("couldn't load the model early", "model", model, "error", err)
 	}
 }

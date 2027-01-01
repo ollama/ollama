@@ -1,6 +1,9 @@
 package agent
 
 import (
+	"context"
+	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -37,6 +40,21 @@ func InteractiveModelID(name string, remote bool) string {
 
 func SupportsTasks(caps []model.Capability) bool {
 	return slices.Contains(caps, model.CapabilityCompletion) && slices.Contains(caps, model.CapabilityTools)
+}
+
+// LoadModel loads a local model without asking it anything. Set tools if its requests
+// will have some: they need more context, so the first could load the model again.
+func LoadModel(ctx context.Context, client ChatClient, name string, options map[string]any, tools bool) error {
+	req := &api.ChatRequest{Model: name, Options: options}
+	if tools {
+		req.Tools = api.Tools{{Type: "function", Function: api.ToolFunction{Name: "load"}}}
+	}
+	err := client.Chat(ctx, req, func(api.ChatResponse) error { return nil })
+	var status api.StatusError
+	if tools && errors.As(err, &status) && status.StatusCode == http.StatusBadRequest {
+		return LoadModel(ctx, client, name, options, false) // it doesn't support tools
+	}
+	return err
 }
 
 // Allocation returns the smallest active context for this exact local model.

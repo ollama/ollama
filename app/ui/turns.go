@@ -984,9 +984,11 @@ func (cs *chats) session(ctx context.Context, c chat, k keeper) (*agent.Session,
 		return nil, agent.RunOptions{}, errors.New("unauthorized")
 	}
 	if !cloud {
-		load := func() error {
-			return cs.client.Chat(ctx, &api.ChatRequest{Model: c.Model}, func(api.ChatResponse) error { return nil })
-		}
+		cs.mu.Lock()
+		p := k.t.p
+		p.WebSearch = p.WebSearch && !k.v.noWeb
+		cs.mu.Unlock()
+		load := func() error { return agent.LoadModel(ctx, cs.client, c.Model, nil, cs.usesTools(p)) }
 		err := load()
 		if notHere(err) {
 			k.downloading(true, "")
@@ -1002,6 +1004,11 @@ func (cs *chats) session(ctx context.Context, c chat, k keeper) (*agent.Session,
 		}
 	}
 	return cs.setUp(ctx, c, k)
+}
+
+// usesTools says chats with these prefs give their model tools, if it supports them.
+func (cs *chats) usesTools(p Prefs) bool {
+	return p.Agent || p.WebSearch && cs.web != nil && cs.web()
 }
 
 // notHere says an error is Ollama's for a model that isn't here.

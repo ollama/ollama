@@ -184,6 +184,29 @@ func TestAuto(t *testing.T) {
 	}
 }
 
+// A model that will have tools loads with some, as it gets more context then.
+func TestLoadsWithTools(t *testing.T) {
+	fake := &model{}
+	ts := httptest.NewServer(fake)
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	chat := handle[Summary](t, s, "chat.new", nil).ID
+	for _, tt := range []struct{ agent, web bool }{{true, false}, {false, true}, {false, false}} {
+		want := tt.agent || tt.web
+		handle[any](t, s, "prefs.set", map[string]any{"prefs": map[string]bool{"agent": tt.agent, "webSearch": tt.web}})
+		if s.warm("fake"); fake.tools.Load() != want {
+			t.Errorf("%+v: as the person types, loaded with tools = %v", tt, !want)
+		}
+		fake.tools.Store(!want)
+		handle[any](t, s, "chat.send", map[string]string{"id": chat, "text": "hello"})
+		if waitDone(t, s, chat); fake.tools.Load() != want {
+			t.Errorf("%+v: for a message, loaded with tools = %v", tt, !want)
+		}
+	}
+}
+
 // A model's title for a session loses its quotes, label and period.
 func TestCleanName(t *testing.T) {
 	for in, want := range map[string]string{
