@@ -389,7 +389,7 @@ func actionForMenuItem(item menuItem, forceConfigure bool) TUIAction {
 
 func RunMenu(state *launch.LauncherState) (TUIAction, error) {
 	menu := newModel(state)
-	program := tea.NewProgram(menu)
+	program := newProgram(menu)
 
 	finalModel, err := program.Run()
 	if err != nil {

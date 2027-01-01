@@ -53,8 +53,11 @@ func (c terminalColors) use() {
 // readColors asks before Bubble Tea starts reading the terminal.
 func readColors() (c terminalColors) {
 	out := lipgloss.DefaultRenderer().Output()
-	back, ok := out.BackgroundColor().(termenv.RGBColor)
+	background := out.BackgroundColor()
+	back, ok := background.(termenv.RGBColor)
 	if !ok {
+		_, _, light := termenv.ConvertToRGB(background).Hsl()
+		lipgloss.SetHasDarkBackground(light < 0.5)
 		return c
 	}
 	c.back = termenv.ConvertToRGB(back)

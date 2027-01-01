@@ -133,7 +133,7 @@ func RunSignIn(modelName, signInURL string) (string, error) {
 		signInURL: signInURL,
 	}
 
-	p := tea.NewProgram(m)
+	p := newProgram(m)
 	finalModel, err := p.Run()
 	if err != nil {
 		return "", fmt.Errorf("error running sign-in: %w", err)

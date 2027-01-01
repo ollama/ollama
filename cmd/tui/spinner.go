@@ -84,7 +84,7 @@ func RunSpinner(message string) *launch.Spinner {
 
 	cancelled := make(chan struct{})
 	m := &spinnerModel{message: message, cancelled: cancelled}
-	p := tea.NewProgram(m, tea.WithOutput(os.Stderr))
+	p := newProgram(m, tea.WithOutput(os.Stderr))
 	done := make(chan struct{})
 	go func() {
 		_, _ = p.Run()
