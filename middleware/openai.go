@@ -778,6 +778,14 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 	return len(data), w.runAndWrite(response, call)
 }
 
+// Token counts are cumulative within a model call and can precede the done chunk.
+func mergeWebSearchUsage(previous, current api.Metrics) api.Metrics {
+	current.PromptEvalCount = max(previous.PromptEvalCount, current.PromptEvalCount)
+	current.PromptEvalCachedCount = maxOptionalInts(previous.PromptEvalCachedCount, current.PromptEvalCachedCount)
+	current.EvalCount = max(previous.EvalCount, current.EvalCount)
+	return current
+}
+
 func (w *WebSearchResponsesWriter) finishStream() error {
 	var initial api.ChatResponse
 	var call api.ToolCall
@@ -787,9 +795,7 @@ func (w *WebSearchResponsesWriter) finishStream() error {
 	var thinkingBuilder strings.Builder
 	var toolCalls []api.ToolCall
 	for _, response := range w.buffered {
-		observed.PromptEvalCount = max(observed.PromptEvalCount, response.Metrics.PromptEvalCount)
-		observed.PromptEvalCachedCount = maxOptionalInts(observed.PromptEvalCachedCount, response.Metrics.PromptEvalCachedCount)
-		observed.EvalCount = max(observed.EvalCount, response.Metrics.EvalCount)
+		observed = mergeWebSearchUsage(observed, response.Metrics)
 		if response.Message.Content != "" {
 			contentBuilder.WriteString(response.Message.Content)
 		}
@@ -1054,6 +1060,7 @@ func (w *WebSearchResponsesWriter) callFollowUpStream(ctx context.Context, messa
 	outputStreamed := false
 
 	yield := func(response api.ChatResponse) error {
+		response.Metrics = mergeWebSearchUsage(final.Metrics, response.Metrics)
 		final = response
 		if response.Message.Role != "" {
 			role = response.Message.Role

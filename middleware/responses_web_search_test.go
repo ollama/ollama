@@ -348,14 +348,16 @@ func TestResponsesMiddlewareWebSearchOutputBudget(t *testing.T) {
 	// The initial request uses 30 tokens, leaving 70 for the first follow-up.
 	twoSearches := []followUp{{70, 40}, {30, 30}}
 	for _, tt := range []struct {
-		name   string
-		stream bool
-		limit  int
-		want   []followUp
+		name       string
+		stream     bool
+		splitUsage bool
+		limit      int
+		want       []followUp
 	}{
 		{name: "exhausted before first search", limit: 30},
 		{name: "two searches", limit: 100, want: twoSearches},
 		{name: "two searches streaming", stream: true, limit: 100, want: twoSearches},
+		{name: "usage before done", stream: true, splitUsage: true, limit: 100, want: twoSearches},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var followUps atomic.Int32
@@ -373,7 +375,17 @@ func TestResponsesMiddlewareWebSearchOutputBudget(t *testing.T) {
 				if want := tt.want[i].limit; req.Options.NumPredict != want {
 					t.Errorf("follow-up %d: num_predict = %d, want %d", i+1, req.Options.NumPredict, want)
 				}
-				if err := json.NewEncoder(w).Encode(search(tt.want[i].used)); err != nil {
+				response := search(tt.want[i].used)
+				if tt.splitUsage {
+					response.Done, response.DoneReason = false, ""
+					response.PromptEvalCount = 500 + i
+					if err := json.NewEncoder(w).Encode(response); err != nil {
+						t.Error(err)
+						return
+					}
+					response = api.ChatResponse{Done: true, DoneReason: "stop"}
+				}
+				if err := json.NewEncoder(w).Encode(response); err != nil {
 					t.Error(err)
 				}
 			}))
@@ -399,6 +411,9 @@ func TestResponsesMiddlewareWebSearchOutputBudget(t *testing.T) {
 				t.Fatalf("searches = %d, follow-ups = %d, want %d each", searches, followUps.Load(), len(tt.want))
 			}
 			output := recorder.Body.String()
+			if tt.splitUsage && !strings.Contains(output, `"input_tokens":501`) {
+				t.Fatalf("missing latest prompt usage: %s", output)
+			}
 			if !strings.Contains(output, `"reason":"max_output_tokens"`) || !strings.Contains(output, fmt.Sprintf(`"output_tokens":%d`, tt.limit)) {
 				t.Fatalf("unexpected response: %s", output)
 			}
