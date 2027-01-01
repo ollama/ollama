@@ -58,6 +58,14 @@ func CacheMemory() int {
 	return int(cache)
 }
 
+// SetCacheLimit sets the allocator's cache limit in bytes and returns the
+// previous limit. Zero disables caching of freed buffers.
+func SetCacheLimit(limit uint) uint {
+	var previous C.size_t
+	mlxCheck(C.mlx_set_cache_limit(&previous, C.size_t(limit)))
+	return uint(previous)
+}
+
 // priorPeak preserves the reporting interval while measuring smaller operations.
 // Like other MLX state, it is accessed only on the MLX thread.
 var priorPeak int
@@ -89,13 +97,23 @@ func MeasurePeakMemory(f func()) int {
 // MaxRecommendedWorkingSetSize returns the device's recommended upper bound
 // for resident Metal allocations.
 func MaxRecommendedWorkingSetSize() (int, error) {
+	return deviceInfoSize("max_recommended_working_set_size")
+}
+
+// ResourceLimit returns the maximum number of Metal buffers MLX can allocate
+// (iogpu.rsrc_limit).
+func ResourceLimit() (int, error) {
+	return deviceInfoSize("resource_limit")
+}
+
+func deviceInfoSize(name string) (int, error) {
 	info := mlxCheck(C.mlx_device_info_new())
 	if err := mlxError(C.mlx_device_info_get(&info, DefaultDevice().ctx)); err != nil {
 		return 0, err
 	}
 	defer freeDeviceInfo(info)
 
-	key := C.CString("max_recommended_working_set_size")
+	key := C.CString(name)
 	defer C.free(unsafe.Pointer(key))
 
 	var size C.size_t
@@ -105,7 +123,7 @@ func MaxRecommendedWorkingSetSize() (int, error) {
 	}
 	if rc != 0 {
 		// mlx-c reports a missing key with a non-zero return and no message.
-		return 0, fmt.Errorf("mlx: no max_recommended_working_set_size in device info")
+		return 0, fmt.Errorf("mlx: no %s in device info", name)
 	}
 	return int(size), nil
 }

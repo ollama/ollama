@@ -274,7 +274,7 @@ func (d *downloader) downloadOnce(ctx context.Context, blob Blob) (int64, error)
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existingSize))
 	}
 
-	resp, err := d.client.Do(req)
+	resp, err := Do(d.client, req)
 	if err != nil {
 		return 0, err
 	}
@@ -426,7 +426,7 @@ func (d *downloader) resolve(ctx context.Context, rawURL string) (*url.URL, erro
 			req.Header.Set("Authorization", "Bearer "+prev)
 		}
 
-		resp, err := d.client.Do(req)
+		resp, err := Do(d.client, req)
 		if err != nil {
 			return nil, err
 		}

@@ -4,13 +4,11 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -18,25 +16,26 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/ollama/ollama/app/auth"
 	"github.com/ollama/ollama/app/logrotate"
 	"github.com/ollama/ollama/app/server"
 	"github.com/ollama/ollama/app/store"
-	"github.com/ollama/ollama/app/tools"
 	"github.com/ollama/ollama/app/ui"
 	"github.com/ollama/ollama/app/updater"
 	"github.com/ollama/ollama/app/version"
 )
 
-var (
-	wv           = &Webview{}
-	uiServerPort int
-	appStore     *store.Store
-)
+var appStore *store.Store
+
+const licensesFile = "LICENSES.txt"
+
+// A session ending and a normal Quit can overlap. Both must wait for the
+// same final save before the process goes away.
+var closeChats = sync.OnceFunc(func() { page.Close() })
 
 var debug = strings.EqualFold(os.Getenv("OLLAMA_DEBUG"), "true") || os.Getenv("OLLAMA_DEBUG") == "1"
 
@@ -45,20 +44,15 @@ var (
 	devMode     = false
 )
 
-type appMove int
-
-const (
-	CannotMove appMove = iota
-	UserDeclinedMove
-	MoveCompleted
-	AlreadyMoved
-	LoginSession
-	PermissionDenied
-	MoveError
-)
+type launchOptions struct {
+	startHidden bool
+	atLogin     bool
+	allowMove   bool
+}
 
 func main() {
 	startHidden := false
+	atLogin := false
 	var urlSchemeRequest string
 	if len(os.Args) > 1 {
 		for _, arg := range os.Args {
@@ -76,15 +70,14 @@ func main() {
 				fmt.Println(version.Version)
 				os.Exit(0)
 			case "background":
-				// When running the process in this "background" mode, we spawn a
-				// child process for the main app.  This is necessary so the
-				// "Allow in the Background" setting in MacOS can be unchecked
-				// without breaking the main app.  Two copies of the app are
-				// present in the bundle, one for the main app and one for the
-				// background initiator.
+				// Retain the direct background command for older launchers.
 				fmt.Fprintln(os.Stdout, "starting in background")
 				runInBackground()
 				os.Exit(0)
+			case "--login":
+				// Squirrel launches the app both at login and when the
+				// launch agent is first enabled.
+				atLogin, startHidden = true, true
 			case "hidden", "-j", "--hide":
 				// startHidden suppresses the UI on startup, and can be triggered multiple ways
 				// On windows, path based via login startup detection
@@ -95,7 +88,7 @@ func main() {
 				// Skip optional steps like pending updates to start quickly for immediate use
 				fastStartup = true
 			case "-dev", "--dev":
-				// Development mode: use local dev server and enable CORS
+				// Load the page from Vite for hot reload.
 				devMode = true
 			}
 		}
@@ -154,7 +147,7 @@ func main() {
 
 	// Detect if this is a first start after an upgrade, in
 	// which case we need to do some cleanup
-	var skipMove bool
+	skipMove := atLogin
 	if _, err := os.Stat(updater.UpgradeMarkerFile); err == nil {
 		slog.Debug("first start after upgrade")
 		err = updater.DoPostUpgradeCleanup()
@@ -167,39 +160,17 @@ func main() {
 		startHidden = true
 	}
 
-	if !skipMove && !fastStartup {
-		if maybeMoveAndRestart() == MoveCompleted {
-			return
-		}
-	}
-
-	// Check if another instance is already running
-	// On Windows, focus the existing instance; on other platforms, kill it
-	if !handleExistingInstance(startHidden) {
+	if !prepareLaunch(launchOptions{
+		startHidden: startHidden,
+		atLogin:     atLogin,
+		allowMove:   !skipMove && !fastStartup,
+	}) {
 		return
 	}
 
 	// on macOS, offer the user to create a symlink
 	// from /usr/local/bin/ollama to the app bundle
 	installSymlink()
-
-	var ln net.Listener
-	if devMode {
-		// Use a fixed port in dev mode for predictable API access
-		ln, err = net.Listen("tcp", "127.0.0.1:3001")
-	} else {
-		ln, err = net.Listen("tcp", "127.0.0.1:0")
-	}
-	if err != nil {
-		slog.Error("failed to find available port", "error", err)
-		return
-	}
-
-	port := ln.Addr().(*net.TCPAddr).Port
-	token := uuid.NewString()
-	wv.port = port
-	wv.token = token
-	uiServerPort = port
 
 	st := &store.Store{}
 	if devMode {
@@ -210,13 +181,9 @@ func main() {
 	}
 	appStore = st
 
-	// Enable CORS in development mode
+	// In development the page comes from Vite's dev server, with hot reload.
 	if devMode {
-		os.Setenv("OLLAMA_CORS", "1")
-
-		// Check if Vite dev server is running on port 5173
 		var conn net.Conn
-		var err error
 		for _, addr := range []string{"127.0.0.1:5173", "localhost:5173"} {
 			conn, err = net.DialTimeout("tcp", addr, 2*time.Second)
 			if err == nil {
@@ -224,18 +191,12 @@ func main() {
 				break
 			}
 		}
-
 		if err != nil {
-			slog.Error("Vite dev server not running on port 5173")
-			fmt.Fprintln(os.Stderr, "Error: Vite dev server is not running on port 5173")
-			fmt.Fprintln(os.Stderr, "Please run 'npm run dev' in the ui/app directory to start the UI in development mode")
+			fmt.Fprintln(os.Stderr, "Error: Vite's dev server isn't running on port 5173.")
+			fmt.Fprintln(os.Stderr, "Run 'npm run dev' in app/ui/app first.")
 			os.Exit(1)
 		}
 	}
-
-	// Initialize tools registry
-	toolRegistry := tools.NewRegistry()
-	slog.Info("initialized tools registry", "tool_count", len(toolRegistry.List()))
 
 	// ctx is the app-level context that will be used to stop the app
 	ctx, cancel := context.WithCancel(context.Background())
@@ -243,10 +204,6 @@ func main() {
 	// octx is the ollama server context that will be used to stop the ollama server
 	octx, ocancel := context.WithCancel(ctx)
 
-	// TODO (jmorganca): instead we should instantiate the
-	// webview with the store instead of assigning it here, however
-	// making the webview a global variable is easier for now
-	wv.Store = st
 	done := make(chan error, 1)
 	osrv := server.New(st, devMode)
 	go func() {
@@ -256,9 +213,20 @@ func main() {
 
 	upd := &updater.Updater{Store: st}
 
-	uiServer := ui.Server{
-		Token: token,
-		Restart: func() {
+	var login ui.LoginItem
+	if !devMode {
+		login = systemLoginItem()
+	}
+	var restarting sync.Mutex
+	page, err = ui.New(ctx, ui.NewClient(), st, ui.Host{
+		PickFolder: pickFolder,
+		PickFiles:  pickFiles,
+		SaveFile:   saveFile,
+		Appearance: setAppearance,
+		LoginItem:  login,
+		RestartServer: func() {
+			restarting.Lock()
+			defer restarting.Unlock()
 			ocancel()
 			<-done
 			octx, ocancel = context.WithCancel(ctx)
@@ -266,31 +234,31 @@ func main() {
 				done <- osrv.Run(octx)
 			}()
 		},
-		Store:             st,
-		IntegrationModels: desktopModelSettingsHandler(),
-		ToolRegistry:      toolRegistry,
-		Dev:               devMode,
-		Logger:            slog.Default(),
-		Updater:           upd,
-		UpdateAvailableFunc: func() {
-			UpdateAvailable("")
+		AutoUpdate: func(on bool) {
+			if !on {
+				upd.CancelOngoingDownload()
+				return
+			}
+			if updater.IsUpdatePending() || updater.UpdateDownloaded {
+				UpdateAvailable("")
+			} else {
+				upd.TriggerImmediateCheck()
+			}
 		},
+		Update: func() error {
+			go installUpdate()
+			return nil
+		},
+		Notify:       notify,
+		Reveal:       reveal,
+		OpenLicenses: openLicenses,
+		Awake:        keepAwake,
+	})
+	if err != nil {
+		slog.Error("failed to start the chats", "error", err)
+		return
 	}
-
-	srv := &http.Server{
-		Handler: uiServer.Handler(),
-	}
-
-	// Start the UI server
-	slog.Info("starting ui server", "port", port)
-	go func() {
-		slog.Debug("starting ui server on port", "port", port)
-		err = srv.Serve(ln)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Warn("desktop server", "error", err)
-		}
-		slog.Debug("background desktop server done")
-	}()
+	go page.Events.Pump(sendToPage)
 
 	upd.StartBackgroundUpdaterChecker(ctx, UpdateAvailable)
 
@@ -304,18 +272,6 @@ func main() {
 		} else {
 			slog.Debug("update pending on startup, showing tray notification")
 			UpdateAvailable("")
-		}
-	}
-
-	hasCompletedFirstRun, err := st.HasCompletedFirstRun()
-	if err != nil {
-		slog.Error("failed to load has completed first run", "error", err)
-	}
-
-	if !hasCompletedFirstRun {
-		err = st.SetHasCompletedFirstRun(true)
-		if err != nil {
-			slog.Error("failed to set has completed first run", "error", err)
 		}
 	}
 
@@ -336,42 +292,18 @@ func main() {
 		slog.Debug("no URL scheme request to handle")
 	}
 
-	go func() {
-		slog.Debug("waiting for ollama server to be ready")
-		if err := ui.WaitForServer(ctx, 10*time.Second); err != nil {
-			slog.Warn("ollama server not ready, continuing anyway", "error", err)
-		}
+	osRun(cancel, startHidden, urlSchemeRequest)
 
-		if _, err := uiServer.UserData(ctx); err != nil {
-			slog.Warn("failed to load user data", "error", err)
-		}
-	}()
-
-	settings, settingsErr := st.Settings()
-	showOnboarding := shouldShowOnboarding(settings, settingsErr)
-	if settingsErr != nil {
-		slog.Error("failed to load onboarding state", "error", settingsErr)
-	}
-
-	osRun(cancel, hasCompletedFirstRun, startHidden, showOnboarding, urlSchemeRequest)
-
-	slog.Info("shutting down desktop server")
-	if err := srv.Close(); err != nil {
-		slog.Warn("error shutting down desktop server", "error", err)
-	}
+	slog.Info("stopping the chats")
+	closeChats()
 
 	slog.Info("shutting down ollama server")
 	cancel()
 	<-done
 }
 
-func shouldShowOnboarding(settings store.Settings, err error) bool {
-	return err != nil || settings.OnboardingVersion < store.CurrentOnboardingVersion
-}
-
 func runInitialWindowsUI(
 	startHidden bool,
-	showOnboarding bool,
 	urlSchemeRequest string,
 	startHiddenFn func(),
 	handleURLFn func(string),
@@ -385,11 +317,8 @@ func runInitialWindowsUI(
 		startHiddenFn()
 		return
 	}
-	if showOnboarding {
-		showUIFn("/")
-		return
-	}
-	showUIFn("/connect")
+	// The chat, where onboarding happens too the first time.
+	showUIFn("/")
 }
 
 func startHiddenTasks() {
@@ -426,48 +355,17 @@ func startHiddenTasks() {
 	}
 }
 
-func checkUserLoggedIn(uiServerPort int) bool {
-	if uiServerPort == 0 {
-		slog.Debug("UI server not ready yet, skipping auth check")
-		return false
-	}
-
-	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/api/me", uiServerPort), "application/json", nil)
-	if err != nil {
-		slog.Debug("failed to call local auth endpoint", "error", err)
-		return false
-	}
-	defer resp.Body.Close()
-
-	// Check if the response is successful
-	if resp.StatusCode != http.StatusOK {
-		slog.Debug("auth endpoint returned non-OK status", "status", resp.StatusCode)
-		return false
-	}
-
-	var user struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
-		slog.Debug("failed to parse user response", "error", err)
-		return false
-	}
-
-	// Verify we have a valid user with an ID and name
-	if user.ID == "" || user.Name == "" {
-		slog.Debug("user response missing required fields", "id", user.ID, "name", user.Name)
-		return false
-	}
-
-	slog.Debug("user is logged in", "user_id", user.ID, "user_name", user.Name)
-	return true
+// signedIn reports whether this computer is signed in to ollama.com.
+func signedIn() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	u, err := ui.NewClient().Whoami(ctx)
+	return err == nil && u != nil && u.Name != ""
 }
 
 // handleConnectURLScheme fetches the connect URL and opens it in the browser
 func handleConnectURLScheme() {
-	if checkUserLoggedIn(uiServerPort) {
+	if signedIn() {
 		slog.Info("user is already logged in, opening app instead")
 		openUI("/")
 		return
@@ -481,6 +379,22 @@ func handleConnectURLScheme() {
 	}
 
 	openInBrowser(connectURL)
+}
+
+// reveal shows a folder in Finder or File Explorer, or the folder a file is
+// in. It never opens the file, or a folder that's an app.
+func reveal(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	cmd := revealCommand(path, info.IsDir())
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// Reap the helper without waiting for a File Explorer window to close.
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // openInBrowser opens the specified URL in the default browser

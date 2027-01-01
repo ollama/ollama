@@ -46,12 +46,6 @@ var BundlePath = func() string {
 		return ""
 	}
 
-	// We also install this binary in Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel
-	if filepath.Base(exe) == "Squirrel" &&
-		filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(exe)))))) == "Contents" {
-		return filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(exe))))))
-	}
-
 	// Make sure we're in a proper macOS app bundle structure (Contents/MacOS)
 	if filepath.Base(filepath.Dir(exe)) != "MacOS" ||
 		filepath.Base(filepath.Dir(filepath.Dir(exe))) != "Contents" {

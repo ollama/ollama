@@ -502,6 +502,35 @@ func TestUpdateNavigation_Backspace(t *testing.T) {
 	}
 }
 
+func TestSelectorBackspaceRemovesWholeRune(t *testing.T) {
+	for _, tt := range []struct {
+		filter string
+		want   string
+	}{
+		{"abc", "ab"},
+		{"aö", "a"},
+		{"模型", "模"},
+		{"a🦙", "a"},
+		{"", ""},
+	} {
+		t.Run(tt.filter, func(t *testing.T) {
+			single := selectorModelWithCurrent("Pick:", items("alpha"), "")
+			single.filter = tt.filter
+			updated, _ := single.Update(keyMsg(KeyBackspace))
+			if got := updated.(selectorModel).filter; got != tt.want {
+				t.Errorf("selector filter = %q, want %q", got, tt.want)
+			}
+
+			multi := newMultiSelectorModel("Pick:", items("alpha"), nil)
+			multi.filter = tt.filter
+			updated, _ = multi.Update(keyMsg(KeyBackspace))
+			if got := updated.(multiSelectorModel).filter; got != tt.want {
+				t.Errorf("multi selector filter = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // --- cursorForCurrent ---
 
 func TestCursorForCurrent(t *testing.T) {
