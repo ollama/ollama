@@ -52,7 +52,7 @@ const (
 // openUI shows the window at one of the app's paths, such as /settings, or
 // as it is with "/".
 func openUI(p string) {
-	if t := app.tray.Load(); t != nil && t.updateState() == ui.UpdateInstalling {
+	if t := app.tray.Load(); t != nil && t.updateProgress() {
 		return
 	}
 	if !appUpdater.WindowOpening() {

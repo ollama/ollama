@@ -116,6 +116,10 @@ func TestEvents(t *testing.T) {
 	tray.wndProc(0, trayMessage, 0, ninBalloonUserClick)
 	tray.update.Store(&trayUpdate{state: ui.UpdateInstalling})
 	tray.wndProc(0, trayMessage, 0, ninBalloonUserClick)
+	if tray.wndProc(0, updateMessage, 0, 0); tray.hidden {
+		t.Fatal("the icon went before the progress window opened")
+	}
+	tray.progressShown()
 	if tray.wndProc(0, updateMessage, 0, 0); !tray.hidden {
 		t.Fatal("the icon stayed next to the progress window")
 	}

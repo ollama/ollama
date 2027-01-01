@@ -26,6 +26,10 @@ const (
 	HelperFlag = "--ollama-update-helper"
 	helperName = "update-helper.exe"
 
+	// The helper's replies to the app on standard output.
+	helperProgress = "progress" // its progress window is on screen
+	helperReady    = "ready"    // the app can exit for Setup to start
+
 	installMutexName     = `Local\OllamaUpdateInProgress`
 	updateRelaunchEnv    = "OLLAMA_UPDATE_RELAUNCH"
 	installErrorEnv      = "OLLAMA_UPDATE_ERROR"
@@ -148,7 +152,7 @@ func waitForInstall(timeout time.Duration) error {
 
 // Setup replaces the app and terminates its process tree. A separate copy,
 // outside the install directory, can wait for both the app and Setup to exit.
-func (u *Updater) startInstall(interactive bool) error {
+func (u *Updater) startInstall(interactive bool, opts InstallOptions) error {
 	original, err := os.Executable()
 	if err != nil {
 		return err
@@ -160,10 +164,10 @@ func (u *Updater) startInstall(interactive bool) error {
 	cmd := exec.Command(helper, HelperFlag, strconv.FormatBool(interactive))
 	cmd.Dir = u.stageDir
 	// Large installers can take several minutes to hash and verify on a slow disk.
-	return u.startHelper(cmd, 5*time.Minute, interactive)
+	return u.startHelper(cmd, 5*time.Minute, interactive, opts.ProgressShown)
 }
 
-func (u *Updater) startHelper(cmd *exec.Cmd, timeout time.Duration, interactive bool) error {
+func (u *Updater) startHelper(cmd *exec.Cmd, timeout time.Duration, interactive bool, progressShown func()) error {
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -175,8 +179,15 @@ func (u *Updater) startHelper(cmd *exec.Cmd, timeout time.Duration, interactive 
 	// Only bound preparation. After acknowledging readiness the helper
 	// must outlive the desktop and wait for Setup to finish.
 	timer := time.AfterFunc(timeout, func() { _ = cmd.Process.Kill() })
-	line, err := bufio.NewReader(pipe).ReadString('\n')
-	if err == nil && strings.TrimSpace(line) == "ready" && timer.Stop() {
+	replies := bufio.NewReader(pipe)
+	line, err := replies.ReadString('\n')
+	if err == nil && strings.TrimSpace(line) == helperProgress {
+		if progressShown != nil {
+			progressShown()
+		}
+		line, err = replies.ReadString('\n')
+	}
+	if err == nil && strings.TrimSpace(line) == helperReady && timer.Stop() {
 		if !interactive && !u.beginStartupRestart() {
 			// The helper is waiting for us to exit. Stop it before offering
 			// the staged update so a later Quit cannot trigger Setup.
@@ -258,6 +269,7 @@ func (u *Updater) installWithProgress(req *installRequest, showProgress func() f
 	if req.interactive {
 		if closeWindow := showProgress(); closeWindow != nil {
 			req.showingProgress = true
+			fmt.Fprintln(os.Stdout, helperProgress)
 			defer func() {
 				req.showingProgress = false
 				closeWindow()
@@ -472,7 +484,7 @@ func (u *Updater) runInstaller(stage *stagedUpdate, req *installRequest, parent 
 	if err != nil {
 		return nil, false, err
 	}
-	if _, err := fmt.Fprintln(os.Stdout, "ready"); err != nil {
+	if _, err := fmt.Fprintln(os.Stdout, helperReady); err != nil {
 		guard.Close()
 		return nil, false, err
 	}

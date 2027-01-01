@@ -104,7 +104,7 @@ func lockFile(f *os.File) error {
 	return err
 }
 
-func (u *Updater) startInstall(interactive bool) error {
+func (u *Updater) startInstall(interactive bool, _ InstallOptions) error {
 	return u.installPending(&installRequest{interactive: interactive})
 }
 

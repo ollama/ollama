@@ -239,7 +239,7 @@ func TestManualReplacementBeforeInstall(t *testing.T) {
 	check(os.Mkdir(u.bundlePath, 0o755))
 	manual, err := os.Stat(u.bundlePath)
 	check(err)
-	if err := u.Install(); !errors.Is(err, ErrUpdateObsolete) {
+	if err := u.Install(InstallOptions{}); !errors.Is(err, ErrUpdateObsolete) {
 		t.Fatalf("expected obsolete download before extraction, got %v", err)
 	}
 	after, err := os.Stat(u.bundlePath)
@@ -316,7 +316,7 @@ func TestInstallCancelsDownload(t *testing.T) {
 			if mode == "startup" {
 				_, err = u.InstallAtStartup(false)
 			} else {
-				err = u.Install()
+				err = u.Install(InstallOptions{})
 			}
 			if !errors.Is(err, errInvalidBundle) {
 				cancel()

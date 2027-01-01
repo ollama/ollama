@@ -167,7 +167,18 @@ func setNativeUpdate(state ui.UpdateState, ver string) {
 	if t := app.tray.Load(); t != nil {
 		t.setUpdate(state, ver)
 	}
-	onUI(false, func(w *pageWindow) { w.setUpdating(state == ui.UpdateInstalling) })
+	if state != ui.UpdateInstalling {
+		onUI(false, func(w *pageWindow) { w.setUpdating(false) })
+	}
+}
+
+// The progress window stands in for the app during an update. Keep the chat
+// and the tray icon until it's on screen, in case it can't open.
+func updateProgressShown() {
+	if t := app.tray.Load(); t != nil {
+		t.progressShown()
+	}
+	onUI(false, func(w *pageWindow) { w.setUpdating(true) })
 }
 
 func osRun(startUpdates func(), startHidden bool, urlSchemeRequest string) {

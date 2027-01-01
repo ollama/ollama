@@ -161,8 +161,15 @@ func (s stagedUpdate) discard() {
 	}
 }
 
+// InstallOptions configures a manual update installation.
+type InstallOptions struct {
+	// ProgressShown is called on Windows once the update's progress window is
+	// on screen, and not at all if it couldn't open.
+	ProgressShown func()
+}
+
 // Install checks for a pending update before interrupting another download.
-func (u *Updater) Install() error {
+func (u *Updater) Install(opts InstallOptions) error {
 	pending, err := u.Pending()
 	if err != nil {
 		return err
@@ -170,12 +177,12 @@ func (u *Updater) Install() error {
 	if pending == nil {
 		return errors.New("no pending update")
 	}
-	return u.install(true)
+	return u.install(true, opts)
 }
 
 // Both manual and eligible startup installs take priority over a download.
 // Recheck the pending file under the stage lock after the download stops.
-func (u *Updater) install(interactive bool) error {
+func (u *Updater) install(interactive bool, opts InstallOptions) error {
 	u.mu.Lock()
 	if u.installing {
 		u.mu.Unlock()
@@ -198,7 +205,7 @@ func (u *Updater) install(interactive bool) error {
 	// On hidden launch the tray and the check loop can start together.
 	// Finish startup cleanup before either process tries to install.
 	u.startupCleanup.Do(u.cleanupPartialDownloads)
-	return u.startInstall(interactive)
+	return u.startInstall(interactive, opts)
 }
 
 func (u *Updater) installPending(req *installRequest) error {

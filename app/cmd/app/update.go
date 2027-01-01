@@ -15,7 +15,9 @@ import (
 )
 
 var desktopUpdate = updateController{
-	install: func() error { return appUpdater.Install() },
+	install: func() error {
+		return appUpdater.Install(updater.InstallOptions{ProgressShown: updateProgressShown})
+	},
 	restart: restartAfterUpdate,
 	pending: func() bool {
 		r, err := appUpdater.Pending()

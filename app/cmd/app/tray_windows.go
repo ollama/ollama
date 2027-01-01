@@ -156,13 +156,25 @@ func (t *trayIcon) Quit() {
 }
 
 type trayUpdate struct {
-	state   ui.UpdateState
-	version string
+	state    ui.UpdateState
+	version  string
+	progress bool // the progress window is on screen
 }
 
 func (t *trayIcon) setUpdate(state ui.UpdateState, ver string) {
 	t.update.Store(&trayUpdate{state: state, version: ver})
 	procPostMessageW.Call(uintptr(t.hwnd), updateMessage, 0, 0)
+}
+
+// progressShown takes the icon away until the update's state changes again.
+func (t *trayIcon) progressShown() {
+	t.update.Store(&trayUpdate{state: ui.UpdateInstalling, progress: true})
+	procPostMessageW.Call(uintptr(t.hwnd), updateMessage, 0, 0)
+}
+
+func (t *trayIcon) updateProgress() bool {
+	update := t.update.Load()
+	return update != nil && update.progress
 }
 
 func (t *trayIcon) updateState() ui.UpdateState {
@@ -345,10 +357,9 @@ func (t *trayIcon) metric(index uintptr) int {
 // after a cancelled or failed installation should not show a new balloon.
 func (t *trayIcon) announceUpdate() {
 	update := t.update.Load()
-	// Only the progress window shows during an update.
-	if installing := t.updateState() == ui.UpdateInstalling; installing != t.hidden {
-		t.hidden = installing
-		if installing {
+	if progress := t.updateProgress(); progress != t.hidden {
+		t.hidden = progress
+		if progress {
 			t.remove()
 			return
 		}
