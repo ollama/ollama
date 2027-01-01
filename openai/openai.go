@@ -374,11 +374,11 @@ func ToChatCompletion(id string, r api.ChatResponse) ChatCompletion {
 				if reason == "stop" && len(toolCalls) > 0 {
 					reason = "tool_calls"
 				}
-				if len(reason) > 0 {
+				if reason != "" {
 					return &reason
 				}
 				return nil
-			}(r.DoneReason),
+			}(defaultDoneReason(r.Done, r.DoneReason)),
 			Logprobs: logprobs,
 		}}, Usage: ToUsage(r),
 		DebugInfo: r.DebugInfo,
@@ -494,6 +494,24 @@ func ToUsageGenerate(r api.GenerateResponse) Usage {
 	return usage
 }
 
+// defaultDoneReason treats a missing done reason on a finished response as
+// "stop", matching FinishChunk and how the agent treats completed responses.
+// Unfinished responses keep an empty reason (encoded as null).
+func defaultDoneReason(done bool, reason string) string {
+	if done {
+		return cmp.Or(reason, "stop")
+	}
+	return reason
+}
+
+func toFinishReason(done bool, reason string) *string {
+	reason = defaultDoneReason(done, reason)
+	if reason == "" {
+		return nil
+	}
+	return &reason
+}
+
 // ToCompletion converts an api.GenerateResponse to Completion
 func ToCompletion(id string, r api.GenerateResponse) Completion {
 	return Completion{
@@ -503,14 +521,9 @@ func ToCompletion(id string, r api.GenerateResponse) Completion {
 		Model:             r.Model,
 		SystemFingerprint: "fp_ollama",
 		Choices: []CompleteChunkChoice{{
-			Text:  r.Response,
-			Index: 0,
-			FinishReason: func(reason string) *string {
-				if len(reason) > 0 {
-					return &reason
-				}
-				return nil
-			}(r.DoneReason),
+			Text:         r.Response,
+			Index:        0,
+			FinishReason: toFinishReason(r.Done, r.DoneReason),
 		}},
 		Usage: ToUsageGenerate(r),
 	}
@@ -525,14 +538,9 @@ func ToCompleteChunk(id string, r api.GenerateResponse) CompletionChunk {
 		Model:             r.Model,
 		SystemFingerprint: "fp_ollama",
 		Choices: []CompleteChunkChoice{{
-			Text:  r.Response,
-			Index: 0,
-			FinishReason: func(reason string) *string {
-				if len(reason) > 0 {
-					return &reason
-				}
-				return nil
-			}(r.DoneReason),
+			Text:         r.Response,
+			Index:        0,
+			FinishReason: toFinishReason(r.Done, r.DoneReason),
 		}},
 	}
 }
