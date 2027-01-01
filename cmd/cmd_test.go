@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1201,6 +1202,83 @@ func TestRunEmbeddingModelWithFlags(t *testing.T) {
 	expectOutput := "[0.4,0.5]\n"
 	if diff := cmp.Diff(expectOutput, out); diff != "" {
 		t.Errorf("unexpected output (-want +got):\n%s", diff)
+	}
+}
+
+func TestRunKeepAliveFlag(t *testing.T) {
+	for _, tt := range []struct {
+		flag    string
+		want    time.Duration
+		wantErr bool
+	}{
+		{flag: "10m", want: 10 * time.Minute},
+		{flag: "3600", want: time.Hour},
+		{flag: "0", want: 0},
+		// negative values reach the server as -1, which it reads as "forever"
+		{flag: "-1", want: time.Duration(math.MaxInt64)},
+		{flag: "abc", wantErr: true},
+		{flag: "9223372036854775807", wantErr: true},
+	} {
+		t.Run(tt.flag, func(t *testing.T) {
+			reqCh := make(chan api.EmbedRequest, 1)
+			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var resp any
+				switch r.URL.Path {
+				case "/api/show":
+					resp = api.ShowResponse{Capabilities: []model.Capability{model.CapabilityEmbedding}}
+				case "/api/embed":
+					var req api.EmbedRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						http.Error(w, err.Error(), http.StatusBadRequest)
+						return
+					}
+					reqCh <- req
+					resp = api.EmbedResponse{Embeddings: [][]float32{{0.1}}}
+				default:
+					http.NotFound(w, r)
+					return
+				}
+				if err := json.NewEncoder(w).Encode(resp); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(mockServer.Close)
+			t.Setenv("OLLAMA_HOST", mockServer.URL)
+
+			cmd := &cobra.Command{}
+			cmd.SetContext(t.Context())
+			cmd.Flags().String("keepalive", "", "")
+			cmd.Flags().Bool("truncate", false, "")
+			cmd.Flags().Int("dimensions", 0, "")
+			cmd.Flags().Bool("verbose", false, "")
+			cmd.Flags().Bool("insecure", false, "")
+			cmd.Flags().Bool("nowordwrap", false, "")
+			cmd.Flags().String("format", "", "")
+			cmd.Flags().String("think", "", "")
+			cmd.Flags().Bool("hidethinking", false, "")
+			if err := cmd.Flags().Set("keepalive", tt.flag); err != nil {
+				t.Fatal(err)
+			}
+
+			var err error
+			captureStdout(t, func() {
+				err = RunHandler(cmd, []string{"test-embedding-model", "input"})
+			})
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RunHandler returned error: %v", err)
+			}
+
+			req := <-reqCh
+			if req.KeepAlive == nil || req.KeepAlive.Duration != tt.want {
+				t.Errorf("keepalive = %v, want %v", req.KeepAlive, tt.want)
+			}
+		})
 	}
 }
 
