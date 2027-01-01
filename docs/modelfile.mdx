@@ -101,6 +101,14 @@ The `FROM` instruction defines the base model to use when creating a model.
 FROM <model name>:<tag>
 ```
 
+`FROM` accepts these model sources:
+
+- an existing model name and tag, for example `FROM llama3.2`
+- a directory containing Safetensors weights
+- a path to a GGUF file, or a wildcard matching split GGUF shards
+
+The sections below show each form in detail.
+
 #### Build from existing model
 
 ```
