@@ -564,7 +564,6 @@ func TestQwen35ParserUnparsedToolCallWithoutToolsIsContent(t *testing.T) {
 
 	for _, tt := range []struct{ name, input string }{
 		{"json", thought + "\n" + toolOpenTag + jsonCall + toolCloseTag},
-		{"malformed xml", "Clicking.\n" + toolOpenTag + "\n<function=computer_use>\n<parameter=action>\nleft_click\n</function>\n" + toolCloseTag + "\nDone."},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// The text comes back exactly as written: clients send it back
@@ -577,6 +576,20 @@ func TestQwen35ParserUnparsedToolCallWithoutToolsIsContent(t *testing.T) {
 			}
 		})
 	}
+
+	// A call that only dropped a closing tag is repaired, not handed back:
+	// parameters do not nest, so the value ends where the next tag begins.
+	t.Run("malformed xml", func(t *testing.T) {
+		input := "Clicking.\n" + toolOpenTag + "\n<function=computer_use>\n<parameter=action>\nleft_click\n</function>\n" + toolCloseTag + "\nDone."
+		want := api.ToolCall{Function: api.ToolCallFunction{Name: "computer_use", Arguments: testArgs(map[string]any{"action": "left_click"})}}
+		for _, chunks := range rippleChunkings(input) {
+			// The newline after a parsed call depends on where the chunk ends.
+			content, thinking, calls, err := qwen35ParseChunks(nil, &api.ThinkValue{Value: false}, chunks)
+			if err != nil || strings.ReplaceAll(content, "\n", "") != "Clicking.Done." || thinking != "" || len(calls) != 1 || !toolCallEqual(calls[0], want) {
+				t.Fatalf("chunks %q: content=%q thinking=%q calls=%#v err=%v", chunks, content, thinking, calls, err)
+			}
+		}
+	})
 
 	// With thinking on, the model skips </think>; the call is still not lost.
 	t.Run("thinking", func(t *testing.T) {
@@ -605,9 +618,12 @@ func TestQwen35ParserToolCallWithTools(t *testing.T) {
 		}
 	}
 
-	// With tools, a call that doesn't parse is still an error.
-	_, _, calls, err := qwen35ParseChunks(tools, think, []string{toolOpenTag + `{"name": "computer_use", "arguments": {}}` + toolCloseTag})
-	if err == nil || len(calls) != 0 {
-		t.Fatalf("calls=%#v err=%v; want an error", calls, err)
+	// With tools too, a call that doesn't parse comes back as text rather than
+	// failing the request: the turn may already have run commands, and the
+	// model can correct itself from its own output (mann1x/cline#54).
+	bad := toolOpenTag + `{"name": "computer_use", "arguments": {}}` + toolCloseTag
+	content, _, calls, err := qwen35ParseChunks(tools, think, []string{bad})
+	if err != nil || len(calls) != 0 || content != bad {
+		t.Fatalf("content=%q calls=%#v err=%v; want it back as text", content, calls, err)
 	}
 }
