@@ -222,7 +222,7 @@ func interactiveTerminal() bool {
 }
 
 func kittyTerminal() bool {
-	return !multiplexed() && (os.Getenv("TERM") == "xterm-kitty" || os.Getenv("KITTY_WINDOW_ID") != "")
+	return !multiplexed() && (os.Getenv("TERM") == "xterm-kitty" || os.Getenv("TERM") == "xterm-witty" || os.Getenv("TERM_PROGRAM") == "witty" || os.Getenv("KITTY_WINDOW_ID") != "")
 }
 
 // vscodeTerminal is for the one in VS Code, and in editors made from it.
