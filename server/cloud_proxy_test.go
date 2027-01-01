@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -38,6 +39,101 @@ func TestCopyProxyRequestHeaders_StripsConnectionTokenHeaders(t *testing.T) {
 	}
 	if got := dst.Get("X-End-To-End"); got != "keep-me" {
 		t.Fatalf("expected X-End-To-End to be forwarded, got %q", got)
+	}
+}
+
+func TestCloudProxyDoesNotForwardPrivateHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+
+	private := map[string]string{
+		"Cookie":      "session=synthetic",
+		"Traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"Tracestate":  "vendor=synthetic",
+		"Baggage":     "user=synthetic",
+	}
+	required := map[string]string{
+		"Content-Type":      "application/json",
+		"Accept":            "application/json",
+		"User-Agent":        "test-client/1.0",
+		"Anthropic-Version": "2023-06-01",
+		"Anthropic-Beta":    "test-beta",
+		"X-Test-Header":     "kept",
+	}
+
+	var upstreamHeader http.Header
+	var upstreamPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/show" {
+			upstreamPath, upstreamHeader = r.URL.Path, r.Header.Clone()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"kimi-k2.5","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}`)
+	}))
+	defer upstream.Close()
+
+	originalBaseURL, originalSigner := cloudProxyBaseURL, cloudProxySignRequest
+	cloudProxyBaseURL = upstream.URL
+	cloudProxySignRequest = func(_ context.Context, req *http.Request) error {
+		req.Header.Set("Authorization", "test-signature")
+		return nil
+	}
+	t.Cleanup(func() { cloudProxyBaseURL, cloudProxySignRequest = originalBaseURL, originalSigner })
+
+	router, err := (&Server{}).GenerateRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := httptest.NewServer(router)
+	defer local.Close()
+
+	const chat = `{"model":"kimi-k2.5:cloud","messages":[{"role":"user","content":"hi"}],"max_tokens":16,"stream":false}`
+	tests := []struct {
+		name, method, path, body, upstreamPath string
+	}{
+		{"native", http.MethodPost, "/api/chat", chat, "/api/chat"},
+		{"openai", http.MethodPost, "/v1/chat/completions", chat, "/v1/chat/completions"},
+		{"openai model", http.MethodGet, "/v1/models/kimi-k2.5:cloud", "", "/v1/models/kimi-k2.5"},
+		{"anthropic", http.MethodPost, "/v1/messages", chat, "/v1/messages"},
+		{"anthropic web search", http.MethodPost, "/v1/messages", strings.TrimSuffix(chat, "}") + `,"tools":[{"type":"web_search_20250305","name":"web_search"}]}`, "/api/chat"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstreamPath, upstreamHeader = "", nil
+			req, err := http.NewRequestWithContext(t.Context(), tt.method, local.URL+tt.path, strings.NewReader(tt.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, headers := range []map[string]string{private, required} {
+				for name, value := range headers {
+					req.Header.Set(name, value)
+				}
+			}
+
+			resp, err := local.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusOK || upstreamPath != tt.upstreamPath {
+				t.Fatalf("status %d, upstream path %q, body %q, error %v", resp.StatusCode, upstreamPath, body, err)
+			}
+
+			for name := range private {
+				if got := upstreamHeader.Values(name); len(got) != 0 {
+					t.Errorf("%s was forwarded: %q", name, got)
+				}
+			}
+			for name, want := range required {
+				if got := upstreamHeader.Get(name); got != want {
+					t.Errorf("%s = %q, want %q", name, got, want)
+				}
+			}
+			if got := upstreamHeader.Get("Authorization"); got != "test-signature" {
+				t.Errorf("Authorization = %q, want the proxy signature", got)
+			}
+		})
 	}
 }
 
