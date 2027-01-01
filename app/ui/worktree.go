@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // A new chat in a Git repository can work in a worktree of its own: a copy of
@@ -55,6 +56,10 @@ func worktreeOf(folder string) (string, origin) {
 	}
 	return top, o
 }
+
+// worktreesMu is held while git adds or removes a worktree. Git fails if it reads one
+// that another git is still writing.
+var worktreesMu sync.Mutex
 
 // newWorktree makes a worktree of the repository a folder is in, named for
 // what it's for, and returns the same folder in it.
@@ -99,6 +104,8 @@ func newWorktree(ctx context.Context, c chat) (string, error) {
 		os.Remove(top + ".json")
 		return "", err
 	}
+	worktreesMu.Lock()
+	defer worktreesMu.Unlock()
 	if _, err := git(ctx, repo, "worktree", "add", "--quiet", top, branch); err != nil {
 		// Leave a failed checkout to Git. Something else may have taken the
 		// path since we checked it.
@@ -175,6 +182,8 @@ func (s *Server) removeWorktree(ctx context.Context, v *view) {
 	if err != nil || status != "" || s.worktreeInUse(top) {
 		return
 	}
+	worktreesMu.Lock()
+	defer worktreesMu.Unlock()
 	if _, err := git(ctx, repo, "worktree", "remove", top); err != nil {
 		slog.Debug("kept a worktree", "path", top, "error", err)
 		return
