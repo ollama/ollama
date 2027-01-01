@@ -34,6 +34,9 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
 - `003-draft-compute-logs.patch` - prefixes the draft context's compute buffer
   logs with `draft_` so Ollama can track which pool grows after model load.
   Remove it once upstream identifies the context in these messages.
+- `004-thx03.patch` - adds the `thx03` architecture (THX-03 Lite, a decision
+  model with image input) and its `/v1/systemone` support. Remove it once
+  upstream llama.cpp includes the architecture and the pin is past it.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under

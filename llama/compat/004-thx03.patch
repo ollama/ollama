@@ -1,0 +1,921 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index 8c65231e..d49f0c27 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1207,6 +1207,7 @@ static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NA
+     { COMMON_DECISION_TYPE_LFM3_D1,        "lfm3-d1"       },
+     { COMMON_DECISION_TYPE_LFM3_D1_OMNI,   "lfm3-d1-omni"  },
+     { COMMON_DECISION_TYPE_CLEF_OMNI,      "cloudflare-clef-omni" },
++    { COMMON_DECISION_TYPE_THX03,          "halx-thx03"    },
+     // for future models, ALWAYS add org name prefix to avoid name collisions, e.g. "orgname-modelname"
+ };
+ 
+@@ -1817,7 +1818,7 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+     const auto decision_type = common_get_decision_type(model);
+     // minicpm-ocr-jev reads its class scores from the pooled output, the pooling type is the one of the GGUF
+     if (decision_type == COMMON_DECISION_TYPE_LAYA || decision_type == COMMON_DECISION_TYPE_KEV || decision_type == COMMON_DECISION_TYPE_CLEF ||
+-        decision_type == COMMON_DECISION_TYPE_CLEF_OMNI ||
++        decision_type == COMMON_DECISION_TYPE_CLEF_OMNI || decision_type == COMMON_DECISION_TYPE_THX03 ||
+         decision_type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || decision_type == COMMON_DECISION_TYPE_VLLM_DECISION2 ||
+         decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
+         const auto pooling_type = decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV ? LLAMA_POOLING_TYPE_UNSPECIFIED : LLAMA_POOLING_TYPE_NONE;
+diff --git a/common/common.h b/common/common.h
+index ab2613fb..1df20561 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -1039,6 +1039,7 @@ enum common_decision_type {
+     COMMON_DECISION_TYPE_LFM3_D1,       // same as lfm2-d1, non-causal, label codes A..Z then AA, AB..
+     COMMON_DECISION_TYPE_LFM3_D1_OMNI,  // same as lfm3-d1
+     COMMON_DECISION_TYPE_CLEF_OMNI,     // same as clef, with audio input and no video input
++    COMMON_DECISION_TYPE_THX03,         // all questions in one prompt, score of each option span read from the embeddings output
+     COMMON_DECISION_TYPE_NEMOTRON_DECISION, // option logits at the final mask of a bidirectional read
+     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
+ };
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index a403a452..b4d270a2 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -48,6 +48,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_CLEF,             "clef"             },
+     { LLM_ARCH_CLEF_OMNI,        "clef-omni"        },
+     { LLM_ARCH_CLEF2,            "clef2"            },
++    { LLM_ARCH_THX03,            "thx03"            },
+     { LLM_ARCH_VLLM_DECISION2,   "vllm-decision2"   },
+     { LLM_ARCH_QWEN4EXP,         "qwen4exp"         },
+     { LLM_ARCH_PHI2,             "phi2"             },
+@@ -697,6 +698,12 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_DECISION_QUERY,                         "decision.query" },
+     { LLM_TENSOR_DECISION_OPTION_MLP,                    "decision.option_mlp" },
+     { LLM_TENSOR_DECISION_QUERY_MLP,                     "decision.query_mlp" },
++    { LLM_TENSOR_DECISION_ROLE_NORM,                     "decision.role_norm" },
++    { LLM_TENSOR_DECISION_ROLE_PROJ,                     "decision.role_proj" },
++    { LLM_TENSOR_DECISION_ROLE_EMBD,                     "decision.role_embd" },
++    { LLM_TENSOR_DEC_TOKEN_MIX_NORM,                     "dec.blk.%d.token_mix_norm" },
++    { LLM_TENSOR_DEC_TOKEN_MIX_UP,                       "dec.blk.%d.token_mix_up" },
++    { LLM_TENSOR_DEC_TOKEN_MIX_DOWN,                     "dec.blk.%d.token_mix_down" },
+     { LLM_TENSOR_ENC_OUTPUT_NORM,                        "enc.output_norm" },
+     { LLM_TENSOR_FFN_GATE_INP_SHEXP,                     "blk.%d.ffn_gate_inp_shexp" },
+     { LLM_TENSOR_SSM_A_NOSCAN,                           "blk.%d.ssm_a" },
+@@ -1028,6 +1035,12 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_DECISION_QUERY,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DECISION_OPTION_MLP,        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DECISION_QUERY_MLP,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DECISION_ROLE_NORM,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_DECISION_ROLE_PROJ,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DECISION_ROLE_EMBD,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_ADD}},
++    {LLM_TENSOR_DEC_TOKEN_MIX_NORM,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
++    {LLM_TENSOR_DEC_TOKEN_MIX_UP,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_DEC_TOKEN_MIX_DOWN,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_DENSE_2_OUT,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}}, // Dense layer output
+     {LLM_TENSOR_DENSE_3_OUT,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}}, // Dense layer output
+     {LLM_TENSOR_OUTPUT_NORM,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+@@ -1692,6 +1705,7 @@ bool llama_arch_supports_save(llm_arch arch) {
+         case LLM_ARCH_CLEF: // the head tensors are not saved
+         case LLM_ARCH_CLEF_OMNI:
+         case LLM_ARCH_CLEF2:
++        case LLM_ARCH_THX03:
+         case LLM_ARCH_NEMOCHONK:
+         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
+         case LLM_ARCH_VLLM_DECISION2:
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 196b0a6a..a8e75b14 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -51,6 +51,7 @@ enum llm_arch {
+     LLM_ARCH_CLEF,
+     LLM_ARCH_CLEF_OMNI,
+     LLM_ARCH_CLEF2,
++    LLM_ARCH_THX03,
+     LLM_ARCH_VLLM_DECISION2,
+     LLM_ARCH_CLOVER_MOE,
+     LLM_ARCH_QWEN4EXP,
+@@ -882,6 +883,12 @@ enum llm_tensor {
+     LLM_TENSOR_DECISION_QUERY,
+     LLM_TENSOR_DECISION_OPTION_MLP,
+     LLM_TENSOR_DECISION_QUERY_MLP,
++    LLM_TENSOR_DECISION_ROLE_NORM,
++    LLM_TENSOR_DECISION_ROLE_PROJ,
++    LLM_TENSOR_DECISION_ROLE_EMBD,
++    LLM_TENSOR_DEC_TOKEN_MIX_NORM,
++    LLM_TENSOR_DEC_TOKEN_MIX_UP,
++    LLM_TENSOR_DEC_TOKEN_MIX_DOWN,
+     LLM_TENSOR_CONV1D,
+     LLM_TENSOR_CONVNEXT_DW,
+     LLM_TENSOR_CONVNEXT_NORM,
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index f1ac0daf..49f5b981 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -1567,7 +1567,7 @@ bool llama_batch_ext::set_span(int32_t idx, int32_t span) {
+ }
+ 
+ bool llama_batch_ext::set_span_type(int32_t span, int32_t type) {
+-    if (span <= 0 || type < LLAMA_POOL_SPAN_TYPE_DEFAULT || type > LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
++    if (span <= 0 || type < LLAMA_POOL_SPAN_TYPE_DEFAULT || type > LLAMA_POOL_SPAN_TYPE_DECISION_READOUT) {
+         return false;
+     }
+     span_types[span] = type;
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 112d0613..bb00e050 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -191,7 +191,7 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
+ //   cls / last = result of the first / last span
+ LLAMA_API bool llama_batch_ext_set_pool_span(struct llama_batch_ext * batch, int32_t idx, int32_t span);
+ 
+-// role of a span, read by a decision head (clef, vllm-decision2)
++// role of a span, read by a decision head (clef, vllm-decision2, thx03)
+ // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
+ // An option belongs to the last question before it
+ enum llama_pool_span_type {
+@@ -200,6 +200,9 @@ enum llama_pool_span_type {
+     LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE = 2,
+     LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE  = 3,
+     LLAMA_POOL_SPAN_TYPE_DECISION_OPTION          = 4, // text of an option
++    LLAMA_POOL_SPAN_TYPE_DECISION_STATE           = 5, // thx03: the state, it does not see the rest of the prompt
++    LLAMA_POOL_SPAN_TYPE_DECISION_SHARED          = 6, // thx03: text between the questions, it sees the state only
++    LLAMA_POOL_SPAN_TYPE_DECISION_READOUT         = 7, // thx03: its last token is the readout of a question, in the order of the questions
+ };
+ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch, int32_t span, enum llama_pool_span_type type);
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index ceeb7f20..dbd0e36b 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -383,6 +383,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_clef_omni(params);
+         case LLM_ARCH_CLEF2:
+             return new llama_model_clef2(params);
++        case LLM_ARCH_THX03:
++            return new llama_model_thx03(params);
+         case LLM_ARCH_VLLM_DECISION2:
+             return new llama_model_vllm_decision2(params);
+         case LLM_ARCH_CLOVER_MOE:
+@@ -773,7 +775,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+         }
+         // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
+         // zonos3 has the qwen35 GDN layout, its attention layers have no fused qkv
+-        if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
++        if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_THX03 || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+                 ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_CLEF2 || ud->model->arch == LLM_ARCH_ZONOS3) {
+ 
+             // fused full attention layers with Q gate tensors that need n_embd doubled:
+@@ -1007,7 +1009,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+                 GGML_ASSERT(segments.size() == 1);
+                 // some models have Q gate tensors, for those cases the granularity needs to be doubled:
+                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
+-                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
++                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_THX03 || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+                         ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_CLEF2) {
+                     return {std::lcm(2*n_embd_q, blck_size_perf)};
+                 }
+@@ -1041,7 +1043,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+             if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias)) {
+                 // fused full attention layers need Q gate tensors handled like above:
+                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
+-                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
++                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_THX03 || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+                         ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_CLEF2) {
+                     return {std::lcm(2*n_embd_q, blck_size_perf), granularity_kv};
+                 }
+@@ -3634,6 +3636,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_CLEF:
+         case LLM_ARCH_CLEF_OMNI:
+         case LLM_ARCH_CLEF2:
++        case LLM_ARCH_THX03:
+         case LLM_ARCH_QWEN4EXP:
+         case LLM_ARCH_QWEN3TTS:
+             return LLAMA_ROPE_TYPE_IMROPE;
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index d154a766..8747d5c8 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -426,6 +426,11 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+         quantize &= name.compare(0, 9, "decision.") != 0;
+     }
+ 
++    // the decision head of thx03 is small and computed in F32
++    if (arch == LLM_ARCH_THX03) {
++        quantize &= name.compare(0, 9, "decision.") != 0 && name.compare(0, 8, "dec.blk.") != 0;
++    }
++
+     // do not quantize RWKV's small yet 2D weights
+     quantize &= name.find("time_mix_first.weight") == std::string::npos;
+     quantize &= name.find("time_mix_w0.weight") == std::string::npos;
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index ce1d2dfe..d8bf7005 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -598,6 +598,7 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
+             }
+             break;
+         case LLAMA_VOCAB_PRE_TYPE_QWEN35:
++        case LLAMA_VOCAB_PRE_TYPE_THX03:
+             res.regexes = {
+                 llama_vocab_regex(
+                     // (?i:'s|'t|'re|'ve|'m|'ll|'d)
+@@ -1000,8 +1001,8 @@ struct llm_tokenizer_bpe_session {
+                 }
+             }
+             word_collection = llama_vocab_regex_split(normalized_text, tokenizer.pre.regexes, tokenizer.pre.byte_encode);
+-        } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON) {
+-            // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization.
++        } else if (tok_pre == LLAMA_VOCAB_PRE_TYPE_RAON || tok_pre == LLAMA_VOCAB_PRE_TYPE_THX03) {
++            // The HF tokenizers of Raon-1 mini and THX-03 apply an NFC normalizer before pre-tokenization.
+             // TODO: the converter also writes tokenizer.ggml.normalizer.nfc (read for UGM only); gate BPE on that flag once #30708 lands
+             std::string normalized_text;
+             for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
+@@ -2908,6 +2909,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+             } else if (tokenizer_pre == "bilge") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_BILGE;
+                 clean_spaces = false;
++            } else if (tokenizer_pre == "thx03") {
++                // same split as qwen35, with an NFC normalizer
++                pre_type = LLAMA_VOCAB_PRE_TYPE_THX03;
++                clean_spaces = false;
+             } else if (
+                     tokenizer_pre == "qwen35") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+diff --git a/src/llama-vocab.h b/src/llama-vocab.h
+index 0c4f6efa..369465c9 100644
+--- a/src/llama-vocab.h
++++ b/src/llama-vocab.h
+@@ -80,6 +80,7 @@ enum llama_vocab_pre_type {
+     LLAMA_VOCAB_PRE_TYPE_ZONOS3            = 67,
+     LLAMA_VOCAB_PRE_TYPE_RAON              = 68,
+     LLAMA_VOCAB_PRE_TYPE_BILGE             = 69,
++    LLAMA_VOCAB_PRE_TYPE_THX03             = 70,
+ };
+ 
+ // HF Metaspace pre-tokenizer prepend_scheme
+diff --git a/src/models/clef.cpp b/src/models/clef.cpp
+index f3797e91..dc1c3c15 100644
+--- a/src/models/clef.cpp
++++ b/src/models/clef.cpp
+@@ -282,8 +282,7 @@ public:
+ };
+ 
+ // the backbone is copied from llama_model_qwen35::graph, without the memory module
+-llama_model_clef::graph::graph(const llm_graph_params & params) :
+-    llm_build_delta_net_base(params), model(static_cast<const llama_model_clef &>(*params.model)) {
++ggml_tensor * llama_model_clef::graph::build_backbone(llm_graph_input_attn_no_cache * inp_attn) {
+     const int64_t n_embd_head = hparams.n_embd_head_v();
+ 
+     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+@@ -295,8 +294,6 @@ llama_model_clef::graph::graph(const llm_graph_params & params) :
+ 
+     ggml_tensor * inp_pos = build_inp_pos();
+ 
+-    auto * inp_attn = llama_clef_head::build_attn_inp_causal(*this);
+-
+     for (int il = 0; il < n_layer; ++il) {
+         ggml_tensor * inpSA = inpL;
+ 
+@@ -334,10 +331,14 @@ llama_model_clef::graph::graph(const llm_graph_params & params) :
+     cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+     cb(cur, "result_norm", -1);
+ 
+-    // the head is always evaluated, so that the graph has the same nodes for every batch
+-    cur = model.head.build(*this, cur);
++    return cur;
++}
++
++llama_model_clef::graph::graph(const llm_graph_params & params) : graph(params, no_build{}) {
++    ggml_tensor * cur = build_backbone(llama_clef_head::build_attn_inp_causal(*this));
+ 
+-    res->t_embd = cur;
++    // the head is always evaluated, so that the graph has the same nodes for every batch
++    res->t_embd = static_cast<const llama_model_clef &>(*params.model).head.build(*this, cur);
+ }
+ 
+ // causal mask by batch order: the tokens of an image share the same position
+diff --git a/src/models/models.h b/src/models/models.h
+index 60b573e7..a48f9567 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3206,6 +3206,13 @@ struct llama_model_clef : public llama_model_qwen35 {
+ 
+     struct graph : public llm_build_delta_net_base {
+         graph(const llm_graph_params & params);
++    protected:
++        struct no_build {};
++        graph(const llm_graph_params & params, no_build) :
++            llm_build_delta_net_base(params), model(static_cast<const llama_model_qwen35 &>(*params.model)) {}
++
++        // returns the normalized hidden states, [n_embd, n_tokens]
++        ggml_tensor * build_backbone(llm_graph_input_attn_no_cache * inp_attn);
+     private:
+         ggml_tensor * build_layer_attn(
+         llm_graph_input_attn_no_cache * inp_attn,
+@@ -3217,7 +3224,56 @@ struct llama_model_clef : public llama_model_qwen35 {
+                     ggml_tensor * cur,
+                             int   il);
+ 
+-        const llama_model_clef & model;
++        const llama_model_qwen35 & model;
++    };
++
++    bool has_lm_head() const override { return false; }
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
++// the clef backbone, with a mixer head over the spans of each option: state, question, option, readout
++struct llama_model_thx03 : public llama_model_qwen35 {
++    llama_model_thx03(const struct llama_model_params & params) : llama_model_qwen35(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++    llama_memory_i * create_memory(const llama_memory_params &, const llama_cparams &) const override { return nullptr; }
++
++    struct head_layer {
++        ggml_tensor * token_norm   = nullptr;
++        ggml_tensor * token_norm_b = nullptr;
++        ggml_tensor * token_up     = nullptr;
++        ggml_tensor * token_up_b   = nullptr;
++        ggml_tensor * token_down   = nullptr;
++        ggml_tensor * token_down_b = nullptr;
++        ggml_tensor * ffn_norm     = nullptr;
++        ggml_tensor * ffn_norm_b   = nullptr;
++        ggml_tensor * ffn_up       = nullptr;
++        ggml_tensor * ffn_up_b     = nullptr;
++        ggml_tensor * ffn_down     = nullptr;
++        ggml_tensor * ffn_down_b   = nullptr;
++    };
++
++    uint32_t n_layer_head = 0;
++
++    std::vector<head_layer> head_layers;
++
++    ggml_tensor * role_norm     = nullptr;
++    ggml_tensor * role_norm_b   = nullptr;
++    ggml_tensor * role_proj     = nullptr;
++    ggml_tensor * role_proj_b   = nullptr;
++    ggml_tensor * role_embd     = nullptr;
++    ggml_tensor * option_norm   = nullptr;
++    ggml_tensor * option_norm_b = nullptr;
++    ggml_tensor * scorer_out    = nullptr;
++    ggml_tensor * scorer_out_b  = nullptr;
++
++    class input_decision;
++
++    struct graph : public llama_model_clef::graph {
++        graph(const llm_graph_params & params);
++    private:
++        // returns the score of each span, [1, n_spans]
++        ggml_tensor * build_head(const llama_model_thx03 & model, ggml_tensor * hidden, input_decision * inp);
+     };
+ 
+     bool has_lm_head() const override { return false; }
+diff --git a/src/models/thx03.cpp b/src/models/thx03.cpp
+new file mode 100644
+index 00000000..b8aef8d0
+--- /dev/null
++++ b/src/models/thx03.cpp
+@@ -0,0 +1,265 @@
++#include "models.h"
++
++#include "llama-ext.h"
++
++#include <cmath>
++
++// roles of the head, one vector each per option
++static const int64_t N_ROLES = 4;
++
++void llama_model_thx03::load_arch_hparams(llama_model_loader & ml) {
++    llama_model_qwen35::load_arch_hparams(ml);
++
++    ml.get_key(LLM_KV_DECISION_BLOCK_COUNT, n_layer_head);
++    if (n_layer_head > LLAMA_MAX_LAYERS) {
++        throw std::runtime_error("invalid size of the decision head");
++    }
++
++    // used by the head
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
++
++    // the output is one score per span, see llama_batch_ext_set_pool_span_type()
++    hparams.n_embd_out_impl = 1;
++}
++
++void llama_model_thx03::load_arch_tensors(llama_model_loader & ml) {
++    llama_model_qwen35::load_arch_tensors(ml);
++
++    LLAMA_LOAD_LOCALS;
++
++    const auto * w_proj = ml.get_weight(tn(LLM_TENSOR_DECISION_ROLE_PROJ, "weight").str().c_str());
++    if (w_proj == nullptr) {
++        throw std::runtime_error("the decision head is missing");
++    }
++    const int64_t n_embd_h = w_proj->tensor->ne[1];
++
++    role_norm   = create_tensor(tn(LLM_TENSOR_DECISION_ROLE_NORM, "weight"), {n_embd}, 0);
++    role_norm_b = create_tensor(tn(LLM_TENSOR_DECISION_ROLE_NORM, "bias"),   {n_embd}, 0);
++    role_proj   = create_tensor(tn(LLM_TENSOR_DECISION_ROLE_PROJ, "weight"), {n_embd, n_embd_h}, 0);
++    role_proj_b = create_tensor(tn(LLM_TENSOR_DECISION_ROLE_PROJ, "bias"),   {n_embd_h}, 0);
++    role_embd   = create_tensor(tn(LLM_TENSOR_DECISION_ROLE_EMBD, "weight"), {n_embd_h, N_ROLES}, 0);
++
++    head_layers.resize(n_layer_head);
++    for (int il = 0; il < (int) n_layer_head; ++il) {
++        auto & layer = head_layers[il];
++
++        const auto * w_token = ml.get_weight(tn(LLM_TENSOR_DEC_TOKEN_MIX_UP, "weight", il).str().c_str());
++        const auto * w_ffn   = ml.get_weight(tn(LLM_TENSOR_DEC_FFN_UP,       "weight", il).str().c_str());
++        if (w_token == nullptr || w_ffn == nullptr) {
++            throw std::runtime_error("the decision head is incomplete");
++        }
++        const int64_t n_token_h = w_token->tensor->ne[1];
++        const int64_t n_ff_h    = w_ffn->tensor->ne[1];
++
++        layer.token_norm   = create_tensor(tn(LLM_TENSOR_DEC_TOKEN_MIX_NORM, "weight", il), {n_embd_h}, 0);
++        layer.token_norm_b = create_tensor(tn(LLM_TENSOR_DEC_TOKEN_MIX_NORM, "bias",   il), {n_embd_h}, 0);
++        layer.token_up     = create_tensor(tn(LLM_TENSOR_DEC_TOKEN_MIX_UP,   "weight", il), {N_ROLES, n_token_h}, 0);
++        layer.token_up_b   = create_tensor(tn(LLM_TENSOR_DEC_TOKEN_MIX_UP,   "bias",   il), {n_token_h}, 0);
++        layer.token_down   = create_tensor(tn(LLM_TENSOR_DEC_TOKEN_MIX_DOWN, "weight", il), {n_token_h, N_ROLES}, 0);
++        layer.token_down_b = create_tensor(tn(LLM_TENSOR_DEC_TOKEN_MIX_DOWN, "bias",   il), {N_ROLES}, 0);
++
++        layer.ffn_norm   = create_tensor(tn(LLM_TENSOR_DEC_FFN_NORM, "weight", il), {n_embd_h}, 0);
++        layer.ffn_norm_b = create_tensor(tn(LLM_TENSOR_DEC_FFN_NORM, "bias",   il), {n_embd_h}, 0);
++        layer.ffn_up     = create_tensor(tn(LLM_TENSOR_DEC_FFN_UP,   "weight", il), {n_embd_h, n_ff_h}, 0);
++        layer.ffn_up_b   = create_tensor(tn(LLM_TENSOR_DEC_FFN_UP,   "bias",   il), {n_ff_h}, 0);
++        layer.ffn_down   = create_tensor(tn(LLM_TENSOR_DEC_FFN_DOWN, "weight", il), {n_ff_h, n_embd_h}, 0);
++        layer.ffn_down_b = create_tensor(tn(LLM_TENSOR_DEC_FFN_DOWN, "bias",   il), {n_embd_h}, 0);
++    }
++
++    option_norm   = create_tensor(tn(LLM_TENSOR_DECISION_OPTION_NORM, "weight"), {n_embd_h}, 0);
++    option_norm_b = create_tensor(tn(LLM_TENSOR_DECISION_OPTION_NORM, "bias"),   {n_embd_h}, 0);
++    scorer_out    = create_tensor(tn(LLM_TENSOR_DECISION_SCORER_OUT,  "weight"), {n_embd_h, 1}, 0);
++    scorer_out_b  = create_tensor(tn(LLM_TENSOR_DECISION_SCORER_OUT,  "bias"),   {1}, 0);
++}
++
++std::unique_ptr<llm_graph_context> llama_model_thx03::build_arch_graph(const llm_graph_params & params) const {
++    return std::make_unique<graph>(params);
++}
++
++// for the attention mask: the state sees itself, the shared text sees the state and itself, the questions see all
++class llm_graph_input_attn_thx03 : public llm_graph_input_attn_no_cache {
++public:
++    using llm_graph_input_attn_no_cache::llm_graph_input_attn_no_cache;
++
++    void set_input(const llama_ubatch * ubatch) override {
++        const int64_t n_kv     = self_attn_mask.raw->ne[0];
++        const int64_t n_tokens = ubatch->n_tokens;
++
++        std::vector<int32_t> level(n_tokens, 2);
++        for (const auto & span : llama_ubatch_get_spans(*ubatch)) {
++            if (span.type == LLAMA_POOL_SPAN_TYPE_DECISION_STATE || span.type == LLAMA_POOL_SPAN_TYPE_DECISION_SHARED) {
++                std::fill(level.begin() + span.start, level.begin() + span.end, span.type == LLAMA_POOL_SPAN_TYPE_DECISION_STATE ? 0 : 1);
++            }
++        }
++
++        const auto fill_mask = [&](auto * data, auto zero, auto ninf) {
++            for (int64_t i1 = 0; i1 < n_tokens; ++i1) {
++                for (int64_t i0 = 0; i0 < n_kv; ++i0) {
++                    const bool visible = i0 < n_tokens && level[i0] <= level[i1] && ubatch->seq_id[i0][0] == ubatch->seq_id[i1][0];
++                    data[i1 * n_kv + i0] = visible ? zero : ninf;
++                }
++            }
++        };
++
++        GGML_ASSERT(ggml_backend_buffer_is_host(self_attn_mask.raw->buffer));
++        if (self_attn_mask.raw->type == GGML_TYPE_F16) {
++            fill_mask((ggml_fp16_t *) self_attn_mask.raw->data, ggml_fp32_to_fp16(0.0f), ggml_fp32_to_fp16(-INFINITY));
++        } else {
++            fill_mask((float *) self_attn_mask.raw->data, 0.0f, -INFINITY);
++        }
++    }
++};
++
++// pooling matrix of the spans, and the spans that give the roles of each option
++class llama_model_thx03::input_decision : public llm_graph_input_i {
++public:
++    input_decision(const llama_ubatch & ubatch, uint32_t n_spans) : n_tokens(ubatch.n_tokens), n_spans(n_spans) {}
++
++    void set_input(const llama_ubatch * ubatch) override {
++        const auto spans = llama_ubatch_get_spans(*ubatch);
++
++        int32_t state = -1;
++        std::vector<int32_t> questions;
++        std::vector<int32_t> readouts;
++        std::vector<int32_t> owner(n_spans, -1); // question of each option span
++
++        // TODO: support multiple sequences
++        bool ok = !spans.empty() && ubatch->n_seqs_unq == 1 && spans.size() <= (size_t) n_spans;
++
++        for (int32_t i = 0; ok && i < (int32_t) spans.size(); i++) {
++            switch (spans[i].type) {
++                case LLAMA_POOL_SPAN_TYPE_DECISION_STATE:
++                    ok = state < 0;
++                    state = i;
++                    break;
++                case LLAMA_POOL_SPAN_TYPE_DECISION_SHARED:
++                    break;
++                case LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_NOUL:
++                case LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE:
++                case LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE:
++                    questions.push_back(i);
++                    break;
++                case LLAMA_POOL_SPAN_TYPE_DECISION_OPTION:
++                    ok = !questions.empty();
++                    owner[i] = (int32_t) questions.size() - 1;
++                    break;
++                case LLAMA_POOL_SPAN_TYPE_DECISION_READOUT:
++                    readouts.push_back(i);
++                    break;
++                default:
++                    ok = false;
++            }
++        }
++        ok = ok && state >= 0 && questions.size() == readouts.size();
++
++        // a row per span: the mean over its tokens, the last token of a readout
++        std::vector<float> pool_data(n_tokens * n_spans, 0.0f);
++        for (size_t i = 0; ok && i < spans.size(); i++) {
++            const int32_t start = spans[i].type == LLAMA_POOL_SPAN_TYPE_DECISION_READOUT ? spans[i].end - 1 : spans[i].start;
++            for (int32_t j = start; j < spans[i].end; j++) {
++                pool_data[i * n_tokens + j] = 1.0f / (spans[i].end - start);
++            }
++        }
++
++        // the score of a span that is not an option is not used
++        std::vector<int32_t> roles_data(N_ROLES * n_spans, 0);
++        for (int64_t i = 0; ok && i < n_spans; i++) {
++            if (owner[i] >= 0) {
++                roles_data[i * N_ROLES + 0] = state;
++                roles_data[i * N_ROLES + 1] = questions[owner[i]];
++                roles_data[i * N_ROLES + 2] = i;
++                roles_data[i * N_ROLES + 3] = readouts[owner[i]];
++            }
++        }
++
++        // scores are NaN if the spans cannot be used
++        const float status_data = ok || ubatch->span == nullptr ? 0.0f : NAN;
++
++        ggml_backend_tensor_set(pool,   pool_data.data(),  0, ggml_nbytes(pool));
++        ggml_backend_tensor_set(roles,  roles_data.data(), 0, ggml_nbytes(roles));
++        ggml_backend_tensor_set(status, &status_data,      0, ggml_nbytes(status));
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        // the values are computed again in set_input(), only the shapes must match
++        return params.ubatch.n_tokens == (uint32_t) n_tokens;
++    }
++
++    ggml_tensor * pool   = nullptr; // F32 [n_tokens, n_spans]
++    ggml_tensor * roles  = nullptr; // I32 [N_ROLES * n_spans], spans read for each option: state, question, option, readout
++    ggml_tensor * status = nullptr; // F32 [1], added to the scores: 0, or NaN on invalid input
++
++    const int64_t n_tokens;
++    const int64_t n_spans;
++};
++
++llama_model_thx03::graph::graph(const llm_graph_params & params) : llama_model_clef::graph(params, no_build{}) {
++    const auto & model_thx03 = static_cast<const llama_model_thx03 &>(*params.model);
++
++    auto inp_attn = std::make_unique<llm_graph_input_attn_thx03>(hparams, cparams);
++    inp_attn->self_attn_mask.raw = ggml_new_tensor_4d(ctx0, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, GGML_PAD(n_tokens, 256), n_tokens, 1, 1);
++    ggml_set_input(inp_attn->self_attn_mask.raw);
++    cb(inp_attn->self_attn_mask.raw, "self_kq_mask", -1);
++
++    auto inp_decision_ptr = std::make_unique<input_decision>(ubatch, llm_graph_n_spans(cparams, ubatch.n_tokens));
++    auto * inp_decision   = inp_decision_ptr.get();
++    inp_decision->pool   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, inp_decision->n_tokens, inp_decision->n_spans);
++    inp_decision->roles  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, N_ROLES * inp_decision->n_spans);
++    inp_decision->status = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 1);
++    for (ggml_tensor * t : { inp_decision->pool, inp_decision->roles, inp_decision->status }) {
++        ggml_set_input(t);
++    }
++    res->add_input(std::move(inp_decision_ptr));
++
++    ggml_tensor * cur = build_backbone((llm_graph_input_attn_no_cache *) res->add_input(std::move(inp_attn)));
++
++    // the head is always evaluated, so that the graph has the same nodes for every batch
++    cur = build_head(model_thx03, cur, inp_decision);
++    cb(cur, "result_decision", -1);
++
++    res->t_embd_span = cur;
++    ggml_build_forward_expand(gf, cur);
++
++    // unused without spans, kept so the graph is never empty
++    res->t_embd = ggml_pad(ctx0, cur, 0, n_tokens - cur->ne[1], 0, 0);
++}
++
++// ref: MixerHead in thx03/core/heads.py of the model repo
++ggml_tensor * llama_model_thx03::graph::build_head(const llama_model_thx03 & model, ggml_tensor * hidden, input_decision * inp) {
++    const int64_t n_spans = inp->n_spans;
++
++    ggml_tensor * cur = ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, hidden)), inp->pool); // [n_embd, n_spans]
++    cb(cur, "decision_pooled", -1);
++
++    cur = build_norm(cur, model.role_norm, model.role_norm_b, LLM_NORM, -1);
++    cur = ggml_add(ctx0, build_lora_mm(model.role_proj, cur), model.role_proj_b); // [n_embd_h, n_spans]
++
++    const int64_t n_embd_h = cur->ne[0];
++
++    cur = ggml_get_rows(ctx0, cur, inp->roles);
++    cur = ggml_reshape_3d(ctx0, cur, n_embd_h, N_ROLES, n_spans);
++    cur = ggml_add(ctx0, cur, model.role_embd);
++
++    for (const auto & layer : model.head_layers) {
++        // mix the roles of an option
++        ggml_tensor * tmp = build_norm(cur, layer.token_norm, layer.token_norm_b, LLM_NORM, -1);
++        tmp = ggml_cont(ctx0, ggml_transpose(ctx0, tmp)); // [N_ROLES, n_embd_h, n_spans]
++        tmp = ggml_add(ctx0, build_lora_mm(layer.token_up, tmp), layer.token_up_b);
++        tmp = ggml_gelu_erf(ctx0, tmp);
++        tmp = ggml_add(ctx0, build_lora_mm(layer.token_down, tmp), layer.token_down_b);
++        cur = ggml_add(ctx0, cur, ggml_cont(ctx0, ggml_transpose(ctx0, tmp)));
++
++        tmp = build_norm(cur, layer.ffn_norm, layer.ffn_norm_b, LLM_NORM, -1);
++        tmp = ggml_add(ctx0, build_lora_mm(layer.ffn_up, tmp), layer.ffn_up_b);
++        tmp = ggml_gelu_erf(ctx0, tmp);
++        tmp = ggml_add(ctx0, build_lora_mm(layer.ffn_down, tmp), layer.ffn_down_b);
++        cur = ggml_add(ctx0, cur, tmp);
++    }
++
++    // the score is read from the option role
++    cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, n_embd_h, n_spans, cur->nb[2], 2 * cur->nb[1]));
++    cur = build_norm(cur, model.option_norm, model.option_norm_b, LLM_NORM, -1);
++    cur = ggml_add(ctx0, build_lora_mm(model.scorer_out, cur), model.scorer_out_b); // [1, n_spans]
++
++    return ggml_add(ctx0, cur, inp->status);
++}
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 44cf10ae..9330448e 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -248,6 +248,7 @@ std::vector<std::string> server_model_output_modalities(common_decision_type dec
+         case COMMON_DECISION_TYPE_LFM3_D1:
+         case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
+         case COMMON_DECISION_TYPE_CLEF_OMNI:
++        case COMMON_DECISION_TYPE_THX03:
+             out = {"decisions"};
+             break;
+         case COMMON_DECISION_TYPE_GRANITE_SWITCH:
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index e5cd9f2f..7be02b60 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -582,14 +582,14 @@ struct server_slot {
+         return false;
+     }
+ 
+-    // set the span and attn scope of the last entry from prompt token i
+-    void set_batch_decision(server_batch & batch, int32_t i) const {
++    // set the span and attn scope of batch entry i_batch from prompt token i
++    void set_batch_decision(server_batch & batch, int32_t i_batch, int32_t i) const {
+         const auto & decision = task->decision;
+         if (!decision.span.empty() && decision.span[i] != 0) {
+-            batch.set_span(batch.size() - 1, decision.span[i], decision.span_types[decision.span[i] - 1]);
++            batch.set_span(i_batch, decision.span[i], decision.span_types[decision.span[i] - 1]);
+         }
+         if (!decision.attn_scope.empty()) {
+-            batch.set_attn_scope(batch.size() - 1, decision.attn_scope[i]);
++            batch.set_attn_scope(i_batch, decision.attn_scope[i]);
+         }
+     }
+ 
+@@ -4821,7 +4821,7 @@ private:
+                             /* pos       = */ slot.prompt.tokens.pos_next(),
+                             /* output    = */ slot.need_embd(),
+                             /* is_prompt = */ true);
+-                        slot.set_batch_decision(batch, slot.prompt.n_tokens());
++                        slot.set_batch_decision(batch, batch.size() - 1, slot.prompt.n_tokens());
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+@@ -4949,7 +4949,7 @@ private:
+                     /* output    = */ slot.need_embd(),
+                     /* is_prompt = */ true);
+                 GGML_ASSERT(add_ok);
+-                slot.set_batch_decision(batch, cur_token_idx);
++                slot.set_batch_decision(batch, batch.size() - 1, cur_token_idx);
+                 slot.prompt.tokens.push_back(cur_tok);
+                 continue;
+             }
+@@ -4975,11 +4975,9 @@ private:
+                 slot.release();
+                 return false;
+             }
+-            // lfm3-d1: a spoken question is in the attention scope of its question
+-            if (!slot.task->decision.attn_scope.empty()) {
+-                for (int32_t i = n_batch_before; i < batch.size(); i++) {
+-                    batch.set_attn_scope(i, slot.task->decision.attn_scope[cur_token_idx + i - n_batch_before]);
+-                }
++            // lfm3-d1: a spoken question is in the attention scope of its question, thx03: the images are in the span of the state
++            for (int32_t i = n_batch_before; i < batch.size(); i++) {
++                slot.set_batch_decision(batch, i, cur_token_idx + i - n_batch_before);
+             }
+ 
+             slot.prompt.tokens.push_back_placeholder(chunk.get());
+diff --git a/tools/server/server-decision.cpp b/tools/server/server-decision.cpp
+index 4e1e76e0..b3b367b1 100644
+--- a/tools/server/server-decision.cpp
++++ b/tools/server/server-decision.cpp
+@@ -260,6 +260,9 @@ void server_decision_context::init(const llama_model * model) {
+         n_options_max   = 255;
+         noul_true_first = true;
+         choice_sorted   = true;
++    } else if (model_type == COMMON_DECISION_TYPE_THX03) {
++        n_options_max   = 255;
++        noul_true_first = true;
+     } else if (model_type == COMMON_DECISION_TYPE_VLLM_DECISION2) {
+         n_options_max       = 255;
+         noul_criteria_order = true;
+@@ -2251,14 +2254,29 @@ void server_decision_context::fill_task_set(
+ }
+ 
+ //
+-// joint prompt (clef)
++// joint prompt (clef, thx03)
+ //
+ 
+-// given to the template: text between the pieces of the prompt, and at the start of the span of a question or of an option
++// given to the template: text between the pieces of the prompt, and at the start of a span
++// a span ends at CLEF_MARK_END or at the end of its piece
+ static const std::string CLEF_MARKER        = "<<clef:";
+ static const std::string CLEF_SEP           = "<<clef:sep>>";
+ static const std::string CLEF_MARK_QUESTION = "<<clef:question>>";
+ static const std::string CLEF_MARK_OPTION   = "<<clef:option>>";
++static const std::string CLEF_MARK_END      = "<<clef:end>>";
++// thx03 only
++static const std::string CLEF_MARK_STATE    = "<<clef:state>>";
++static const std::string CLEF_MARK_SHARED   = "<<clef:shared>>";
++static const std::string CLEF_MARK_READOUT  = "<<clef:readout>>";
++
++// the type of a question span is set from the request
++static const std::vector<std::pair<std::string, llama_pool_span_type>> CLEF_MARKS = {
++    { CLEF_MARK_QUESTION, LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE },
++    { CLEF_MARK_OPTION,   LLAMA_POOL_SPAN_TYPE_DECISION_OPTION          },
++    { CLEF_MARK_STATE,    LLAMA_POOL_SPAN_TYPE_DECISION_STATE           },
++    { CLEF_MARK_SHARED,   LLAMA_POOL_SPAN_TYPE_DECISION_SHARED          },
++    { CLEF_MARK_READOUT,  LLAMA_POOL_SPAN_TYPE_DECISION_READOUT         },
++};
+ 
+ void server_decision_context::fill_task_joint(
+         const json & state,
+@@ -2267,6 +2285,15 @@ void server_decision_context::fill_task_joint(
+         mtmd_context * mctx,
+         const mtmd_helper_init_opt & init_opt,
+         server_task & task) const {
++    if (type == COMMON_DECISION_TYPE_THX03) {
++        if (state.is_object() && state.contains("messages")) {
++            throw std::invalid_argument("a \"state\" made of chat messages is not supported, give it as text");
++        }
++        if (files.empty() && state.is_string() && string_strip(state.get<std::string>()).empty()) {
++            throw std::invalid_argument("\"state\" must not be empty");
++        }
++    }
++
+     json inp_questions = json::array();
+     for (const auto & question : questions) {
+         json options = json::array();
+@@ -2284,12 +2311,15 @@ void server_decision_context::fill_task_joint(
+         });
+     }
+ 
+-    // the template is given raw JSON values with sorted keys, and no marker in the input
++    // the template is given raw JSON values, with sorted keys for clef, and no marker in the input
+     json inp = json{
+         {"state",     state},
+         {"questions", inp_questions},
+     };
+-    inp = decision_replace_text(decision_sort_keys(inp), CLEF_MARKER, "<<clef ");
++    if (choice_sorted) {
++        inp = decision_sort_keys(inp);
++    }
++    inp = decision_replace_text(inp, CLEF_MARKER, "<<clef ");
+ 
+     // the model reads media grouped by kind: images, then audio, then video
+     // clef-omni: mtmd lays out a video as Qwen3-VL does, the model was trained with the layout of the Qwen3-Omni processor
+@@ -2307,6 +2337,10 @@ void server_decision_context::fill_task_joint(
+     inp["sep"]           = CLEF_SEP;
+     inp["mark_question"] = CLEF_MARK_QUESTION;
+     inp["mark_option"]   = CLEF_MARK_OPTION;
++    inp["mark_end"]      = CLEF_MARK_END;
++    inp["mark_state"]    = CLEF_MARK_STATE;
++    inp["mark_shared"]   = CLEF_MARK_SHARED;
++    inp["mark_readout"]  = CLEF_MARK_READOUT;
+ 
+     jinja::context ctx(tmpl->source());
+     jinja::global_from_json(ctx, inp, false);
+@@ -2327,11 +2361,18 @@ void server_decision_context::fill_task_joint(
+         while (i_piece < pieces.size() && head.find(get_media_marker()) == std::string::npos) {
+             head += pieces[i_piece++];
+         }
++        const bool has_state = string_starts_with(head, CLEF_MARK_STATE);
++        if (has_state) {
++            head = head.substr(CLEF_MARK_STATE.size());
++        }
+         if (head.find(get_media_marker()) == std::string::npos || head.find(CLEF_MARKER) != std::string::npos) {
+             throw invalid;
+         }
+         task.tokens = process_mtmd_prompt(mctx, head, media, init_opt);
+-        task.decision.span.resize(task.tokens.size(), 0);
++        if (has_state) {
++            task.decision.span_types.push_back(LLAMA_POOL_SPAN_TYPE_DECISION_STATE);
++        }
++        task.decision.span.resize(task.tokens.size(), has_state ? 1 : 0);
+     }
+ 
+     size_t i_question = 0;
+@@ -2339,8 +2380,27 @@ void server_decision_context::fill_task_joint(
+     for (; i_piece < pieces.size(); i_piece++) {
+         std::string piece = pieces[i_piece];
+         int32_t type = LLAMA_POOL_SPAN_TYPE_DEFAULT;
+-        if (string_starts_with(piece, CLEF_MARK_QUESTION)) {
+-            piece = piece.substr(CLEF_MARK_QUESTION.size());
++
++        // remove the marks, the span is [start, end) in the bytes of the piece
++        size_t start = piece.find(CLEF_MARKER);
++        size_t end   = piece.size();
++        if (start != std::string::npos) {
++            for (const auto & [mark, mark_type] : CLEF_MARKS) {
++                if (piece.compare(start, mark.size(), mark) == 0) {
++                    piece.erase(start, mark.size());
++                    type = mark_type;
++                    break;
++                }
++            }
++            end = std::min(piece.size(), piece.find(CLEF_MARK_END, start));
++            if (end < piece.size()) {
++                piece.erase(end, CLEF_MARK_END.size());
++            }
++            if (type == LLAMA_POOL_SPAN_TYPE_DEFAULT || piece.find(CLEF_MARKER) != std::string::npos) {
++                throw invalid;
++            }
++        }
++        if (type == LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE) {
+             if (i_question >= questions.size()) {
+                 throw invalid;
+             }
+@@ -2352,27 +2412,41 @@ void server_decision_context::fill_task_joint(
+                 case SERVER_DECISION_QUESTION_BOX:
+                 case SERVER_DECISION_QUESTION_BOXES:  throw invalid;
+             }
+-        } else if (string_starts_with(piece, CLEF_MARK_OPTION)) {
+-            piece = piece.substr(CLEF_MARK_OPTION.size());
+-            type = LLAMA_POOL_SPAN_TYPE_DECISION_OPTION;
++        } else if (type == LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
+             n_scores++;
+         }
+ 
+         const llama_tokens piece_tokens = common_tokenize(vocab, piece, false, true);
+-        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT && piece_tokens.empty()) {
++        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT && (piece_tokens.empty() || start == end)) {
+             throw std::invalid_argument("the instructions and the options of a question must not be empty");
+         }
+-        for (const llama_token token : piece_tokens) {
+-            task.tokens.push_back(token);
+-        }
+ 
+-        // each question and each option is one span
+-        int32_t span = 0;
++        // each question and each option is one span, with all the tokens that overlap its text
+         if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT) {
+             task.decision.span_types.push_back(type);
+-            span = task.decision.span_types.size();
+         }
+-        task.decision.span.resize(task.tokens.size(), span);
++        if (type != LLAMA_POOL_SPAN_TYPE_DEFAULT && (start > 0 || end < piece.size())) {
++            // the tokenizer can normalize the text, count the bytes in its output
++            const auto n_bytes = [&](const std::string & str) {
++                size_t n = 0;
++                for (const llama_token token : common_tokenize(vocab, str, false, true)) {
++                    n += common_token_to_piece(vocab, token, true).size();
++                }
++                return n;
++            };
++            end   = n_bytes(piece.substr(0, end));
++            start = n_bytes(piece.substr(0, start));
++        } else {
++            end = std::string::npos;
++        }
++        size_t pos = 0;
++        for (const llama_token token : piece_tokens) {
++            const size_t pos_next = pos + common_token_to_piece(vocab, token, true).size();
++            const bool   in_span  = type != LLAMA_POOL_SPAN_TYPE_DEFAULT && pos < end && pos_next > start;
++            task.tokens.push_back(token);
++            task.decision.span.push_back(in_span ? (int32_t) task.decision.span_types.size() : 0);
++            pos = pos_next;
++        }
+     }
+ 
+     size_t n_options = 0;
+diff --git a/tools/server/server-decision.h b/tools/server/server-decision.h
+index 3c2fdf15..c061e83e 100644
+--- a/tools/server/server-decision.h
++++ b/tools/server/server-decision.h
+@@ -77,7 +77,7 @@ struct server_decision_context {
+ 
+     // true if all the questions of a request go in one prompt, see fill_task_joint()
+     bool is_joint() const {
+-        return type == COMMON_DECISION_TYPE_CLEF || type == COMMON_DECISION_TYPE_CLEF_OMNI;
++        return type == COMMON_DECISION_TYPE_CLEF || type == COMMON_DECISION_TYPE_CLEF_OMNI || type == COMMON_DECISION_TYPE_THX03;
+     }
+ 
+     bool is_lfm3_d1() const {
+@@ -98,6 +98,7 @@ struct server_decision_context {
+             case COMMON_DECISION_TYPE_LFM3_D1:
+             case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
+             case COMMON_DECISION_TYPE_CLEF_OMNI:
++            case COMMON_DECISION_TYPE_THX03:
+                 return true;
+             default:
+                 return false;
