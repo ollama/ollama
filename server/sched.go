@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,7 +12,6 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1384,35 +1384,6 @@ func (runner *runnerRef) HasExited() bool {
 	return true
 }
 
-type ByDurationAndName []*runnerRef
-
-func (a ByDurationAndName) Len() int      { return len(a) }
-func (a ByDurationAndName) Swap(i, j int) { a[i], a[j] = a[j], a[i] }
-func (a ByDurationAndName) Less(i, j int) bool {
-	// Primary sort by session duration (uint64 to handle negatives)
-	d1 := uint64(a[i].sessionDuration)
-	d2 := uint64(a[j].sessionDuration)
-	if d1 != d2 {
-		return d1 < d2
-	}
-	// Secondary sort by model key/path lex order
-	n1 := a[i].modelPath
-	if n1 == "" {
-		n1 = a[i].modelKey
-	}
-	n2 := a[j].modelPath
-	if n2 == "" {
-		n2 = a[j].modelKey
-	}
-	return n1 < n2
-}
-
-// TODO - future consideration to pick runners based on size
-// type BySize []*runnerRef
-// func (a BySize) Len() int           { return len(a) }
-// func (a BySize) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
-// func (a BySize) Less(i, j int) bool { return a[i].vramSize < a[j].vramSize }
-
 func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 	if !llm.IsOutOfMemory(err) {
 		return
@@ -1441,46 +1412,40 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 	}
 }
 
-// findRunnerToUnload finds a runner to unload to make room on the given GPUs, or
-// on any if none are given.
+// findRunnerToUnload picks a runner to unload to make room on the given GPUs, or
+// on any if none are given. Idle ones go first, then the shortest keep-alive, then
+// the one used longest ago.
 func (s *Scheduler) findRunnerToUnload(gpus ...ml.DeviceInfo) *runnerRef {
 	s.loadedMu.Lock()
-	runnerList := make([]*runnerRef, 0, len(s.loaded))
-	for _, r := range s.loaded {
-		runnerList = append(runnerList, r)
-	}
+	runners := slices.Collect(maps.Values(s.loaded))
 	s.loadedMu.Unlock()
-	if len(gpus) > 0 {
-		runnerList = slices.DeleteFunc(runnerList, func(r *runnerRef) bool {
-			r.refMu.Lock()
-			defer r.refMu.Unlock()
-			return !slices.ContainsFunc(gpus, func(gpu ml.DeviceInfo) bool {
-				return gpu.Integrated || slices.Contains(r.gpus, gpu.DeviceID)
-			})
-		})
+
+	type candidate struct {
+		runner    *runnerRef
+		busy      uint
+		keepAlive uint64 // unsigned, so that negative ones come last
+		expiresAt time.Time
 	}
-	if len(runnerList) == 0 {
+	var candidates []candidate
+	for _, r := range runners {
+		r.refMu.Lock()
+		if len(gpus) == 0 || slices.ContainsFunc(gpus, func(gpu ml.DeviceInfo) bool {
+			return gpu.Integrated || slices.Contains(r.gpus, gpu.DeviceID)
+		}) {
+			candidates = append(candidates, candidate{r, min(r.refCount, 1), uint64(r.sessionDuration), r.expiresAt})
+		}
+		r.refMu.Unlock()
+	}
+	if len(candidates) == 0 {
 		slog.Debug("no loaded runner to unload")
 		return nil
 	}
 
-	// In the future we can enhance the algorithm to be smarter about picking the optimal runner to unload
-	// e.g., if we have multiple options, will one make room for the request?
-	sort.Sort(ByDurationAndName(runnerList))
-
-	// First try to find a runner that's already idle
-	for _, runner := range runnerList {
-		runner.refMu.Lock()
-		rc := runner.refCount
-		runner.refMu.Unlock()
-		if rc == 0 {
-			slog.Debug("found an idle runner to unload", "runner", runner)
-			return runner
-		}
-	}
-	// None appear idle, just wait for the one with the shortest duration
-	slog.Debug("no idle runners, picking the shortest duration", "runner_count", len(runnerList), "runner", runnerList[0])
-	return runnerList[0]
+	first := slices.MinFunc(candidates, func(a, b candidate) int {
+		return cmp.Or(cmp.Compare(a.busy, b.busy), cmp.Compare(a.keepAlive, b.keepAlive), a.expiresAt.Compare(b.expiresAt))
+	})
+	slog.Debug("found a runner to unload", "runner", first.runner, "busy", first.busy > 0)
+	return first.runner
 }
 
 func (s *Scheduler) unloadAllRunners() {
