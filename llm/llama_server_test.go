@@ -4978,6 +4978,18 @@ func TestLoadPropsFailureRespectsRequireFull(t *testing.T) {
 	}
 }
 
+func TestAppendCacheArgs(t *testing.T) {
+	for limit, want := range map[uint64]string{0: "", 3 << 30: "--cache-ram 3072", 8 << 30: "", 12 << 30: ""} {
+		if got := strings.Join(appendCacheArgs(nil, LlamaServerConfig{MaxCacheRAM: limit}), " "); got != want {
+			t.Errorf("limit %d: args = %q, want %q", limit, got, want)
+		}
+	}
+	t.Setenv("LLAMA_ARG_CACHE_RAM", "0")
+	if got := appendCacheArgs(nil, LlamaServerConfig{MaxCacheRAM: 3 << 30}); got != nil {
+		t.Errorf("args = %q, want the user's setting", got)
+	}
+}
+
 func TestFitTargetLeavesReservedMemory(t *testing.T) {
 	t.Setenv(llamaArgFitTargetEnv, "")
 	os.Unsetenv(llamaArgFitTargetEnv)
@@ -4995,6 +5007,7 @@ func TestFitTargetLeavesReservedMemory(t *testing.T) {
 		{"nothing reserved", llamaServerLaunchConfig{gpus: gpus(0)}, ""},
 		{"other models loaded", llamaServerLaunchConfig{gpus: gpus(2048)}, "3072"},
 		{"on one of two GPUs", llamaServerLaunchConfig{gpus: gpus(0, 2048)}, "1024,3072"},
+		{"without a GPU", llamaServerLaunchConfig{config: LlamaServerConfig{ReservedMemory: 2048 * bytesPerMiB}}, "3072"},
 	} {
 		if got := tt.launch.extraEnvsForStart()[llamaArgFitTargetEnv]; got != tt.want {
 			t.Errorf("%s: fit target = %q, want %q", tt.name, got, tt.want)
