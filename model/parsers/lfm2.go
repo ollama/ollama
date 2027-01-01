@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/toolargs"
@@ -665,6 +666,125 @@ func parsePythonArgs(argsStr string, args *api.ToolCallFunctionArguments) error 
 	return nil
 }
 
+// unescapePythonString decodes Python string escape sequences in s. The
+// escapes \n, \t, \r, \a, \b, \f, \v, \\, \', \", \xHH, \ooo (octal), a
+// backslash before a newline (line continuation), \uXXXX and \UXXXXXXXX are
+// replaced by the characters they stand for. Any other escape sequence is
+// kept as written, so text such as a regex \d or a path with escaped
+// backslashes is left alone. Decoding only happens in the quoted values of
+// Python-style tool calls, where the model writes Python string literals.
+func unescapePythonString(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+
+		switch s[i+1] {
+		case 'n':
+			b.WriteByte('\n')
+			i++
+		case 't':
+			b.WriteByte('\t')
+			i++
+		case 'r':
+			b.WriteByte('\r')
+			i++
+		case 'a':
+			b.WriteByte('\a')
+			i++
+		case 'b':
+			b.WriteByte('\b')
+			i++
+		case 'f':
+			b.WriteByte('\f')
+			i++
+		case 'v':
+			b.WriteByte('\v')
+			i++
+		case '\\':
+			b.WriteByte('\\')
+			i++
+		case '\'':
+			b.WriteByte('\'')
+			i++
+		case '"':
+			b.WriteByte('"')
+			i++
+		case '\n':
+			// A backslash before a newline is a line continuation in Python.
+			i++
+		case '\r':
+			if i+2 < len(s) && s[i+2] == '\n' {
+				i += 2
+			} else {
+				b.WriteByte('\\')
+			}
+		case 'x':
+			if i+4 <= len(s) {
+				if v, err := strconv.ParseUint(s[i+2:i+4], 16, 32); err == nil {
+					b.WriteRune(rune(v))
+					i += 3
+					continue
+				}
+			}
+			b.WriteByte('\\')
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			end := i + 1
+			for end < len(s) && end < i+4 && s[end] >= '0' && s[end] <= '7' {
+				end++
+			}
+			if v, err := strconv.ParseUint(s[i+1:end], 8, 32); err == nil && v <= 0xFF {
+				b.WriteRune(rune(v))
+				i = end - 1
+				continue
+			}
+			b.WriteByte('\\')
+		case 'u':
+			if i+6 <= len(s) {
+				if v, err := strconv.ParseUint(s[i+2:i+6], 16, 32); err == nil {
+					r := rune(v)
+					end := i + 6
+					// Python writes code points above the BMP as a surrogate
+					// pair, two \uXXXX escapes, so combine them here.
+					if r >= 0xD800 && r <= 0xDBFF && end+6 <= len(s) && s[end] == '\\' && s[end+1] == 'u' {
+						if lo, err := strconv.ParseUint(s[end+2:end+6], 16, 32); err == nil && lo >= 0xDC00 && lo <= 0xDFFF {
+							r = 0x10000 + (r-0xD800)<<10 + (rune(lo) - 0xDC00)
+							end += 6
+						}
+					}
+					if utf8.ValidRune(r) {
+						b.WriteRune(r)
+						i = end - 1
+						continue
+					}
+				}
+			}
+			b.WriteByte('\\')
+		case 'U':
+			if i+10 <= len(s) {
+				if v, err := strconv.ParseUint(s[i+2:i+10], 16, 32); err == nil && utf8.ValidRune(rune(v)) {
+					b.WriteRune(rune(v))
+					i += 9
+					continue
+				}
+			}
+			b.WriteByte('\\')
+		default:
+			// Unknown escape: keep the backslash and let the next iteration
+			// write the character after it.
+			b.WriteByte('\\')
+		}
+	}
+	return b.String()
+}
+
 func parsePythonArgValue(s string, i int) (any, int, error) {
 	if i >= len(s) {
 		return nil, i, errors.New("invalid argument: missing value")
@@ -681,7 +801,7 @@ func parsePythonArgValue(s string, i int) (any, int, error) {
 				continue
 			}
 			if s[i] == quote {
-				value := s[start:i]
+				value := unescapePythonString(s[start:i])
 				i++
 				return value, i, nil
 			}
@@ -783,50 +903,34 @@ func parsePythonLiteral(token string) (any, error) {
 	return token, nil
 }
 
+// pythonLiteralToJSON converts a Python literal (lists, dicts and the strings
+// inside them) into JSON so parsePythonLiteral can decode it. Each quoted
+// string is read with parsePythonArgValue, which decodes Python escapes such
+// as \' and \n, and re-encoded as a JSON string, because escapes like \' are
+// not valid inside a JSON string. Identifiers outside strings are mapped to
+// their JSON equivalents.
 func pythonLiteralToJSON(s string) (string, error) {
 	var out strings.Builder
 	out.Grow(len(s) + len(s)/8)
 
-	inString := false
-	var quote byte
-	escaped := false
-
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
 
-		if inString {
-			if escaped {
-				out.WriteByte(ch)
-				escaped = false
-				continue
-			}
-
-			if ch == '\\' {
-				out.WriteByte(ch)
-				escaped = true
-				continue
-			}
-
-			if ch == quote {
-				out.WriteByte('"')
-				inString = false
-				continue
-			}
-
-			if quote == '\'' && ch == '"' {
-				out.WriteString(`\"`)
-				continue
-			}
-
-			out.WriteByte(ch)
-			continue
-		}
-
 		if ch == '\'' || ch == '"' {
-			inString = true
-			quote = ch
-			escaped = false
-			out.WriteByte('"')
+			value, next, err := parsePythonArgValue(s, i)
+			if err != nil {
+				return "", err
+			}
+			str, ok := value.(string)
+			if !ok {
+				return "", errors.New("expected string literal")
+			}
+			encoded, err := json.Marshal(str)
+			if err != nil {
+				return "", err
+			}
+			out.Write(encoded)
+			i = next - 1
 			continue
 		}
 
@@ -854,10 +958,6 @@ func pythonLiteralToJSON(s string) (string, error) {
 		}
 
 		out.WriteByte(ch)
-	}
-
-	if inString {
-		return "", errors.New("unterminated string")
 	}
 
 	return out.String(), nil
