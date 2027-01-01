@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -20,6 +21,8 @@ func TestInferenceRequestLoggerMiddlewareWritesReplayArtifacts(t *testing.T) {
 
 	const route = "/v1/chat/completions"
 	const requestBody = `{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`
+	const contentType = "application/json; charset=utf-8"
+	const secret = "test-request-credential"
 
 	var bodySeenByHandler string
 
@@ -36,7 +39,10 @@ func TestInferenceRequestLoggerMiddlewareWritesReplayArtifacts(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, route, strings.NewReader(requestBody))
 	req.Host = "127.0.0.1:11434"
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("X-Api-Key", secret)
+	req.Header.Set("Cookie", "session="+secret)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -64,6 +70,9 @@ func TestInferenceRequestLoggerMiddlewareWritesReplayArtifacts(t *testing.T) {
 		t.Fatalf("expected 1 curl log, got %d (%v)", len(curlFiles), curlFiles)
 	}
 
+	statPrivateLog(t, bodyFiles[0])
+	statPrivateLog(t, curlFiles[0])
+
 	bodyData, err := os.ReadFile(bodyFiles[0])
 	if err != nil {
 		t.Fatalf("failed to read body log: %v", err)
@@ -78,6 +87,12 @@ func TestInferenceRequestLoggerMiddlewareWritesReplayArtifacts(t *testing.T) {
 	}
 
 	curlString := string(curlData)
+	if !strings.Contains(curlString, contentType) {
+		t.Error("replay command is missing the request content type")
+	}
+	if strings.Contains(curlString, secret) {
+		t.Error("replay command includes request credentials")
+	}
 	if !strings.Contains(curlString, "http://127.0.0.1:11434"+route) {
 		t.Fatalf("curl log does not contain expected route URL: %s", curlString)
 	}
@@ -101,13 +116,22 @@ func TestNewInferenceRequestLoggerCreatesDirectory(t *testing.T) {
 		t.Fatalf("expected request logger directory to be set")
 	}
 
-	info, err := os.Stat(requestLogger.dir)
-	if err != nil {
-		t.Fatalf("expected directory to exist: %v", err)
-	}
+	info := statPrivateLog(t, requestLogger.dir)
 	if !info.IsDir() {
 		t.Fatalf("expected %q to be a directory", requestLogger.dir)
 	}
+}
+
+func statPrivateLog(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); runtime.GOOS != "windows" && perm&0o077 != 0 {
+		t.Errorf("%s has group or other permissions: %o", path, perm)
+	}
+	return info
 }
 
 func TestSanitizeRouteForFilename(t *testing.T) {
