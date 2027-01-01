@@ -24,6 +24,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/internal/tlsfallback"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/model/parsers"
@@ -1840,7 +1841,7 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 			tr := http.DefaultTransport.(*http.Transport).Clone()
 			tr.DialContext = testMakeRequestDialContext
 			if classical {
-				tr = applyClassicalCurves(tr)
+				tr = tlsfallback.ApplyClassicalCurves(tr)
 			}
 			c.Transport = tr
 		case classical:

@@ -1,79 +1,19 @@
 package server
 
 import (
-	"crypto/tls"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 	"sync"
+
+	"github.com/ollama/ollama/internal/tlsfallback"
 )
-
-// classicalCurvePreferences lists only the classical ECDHE key exchanges, so a
-// TLS ClientHello built from it omits the post-quantum hybrid key shares that
-// Go offers by default since Go 1.24 (X25519MLKEM768, and since Go 1.26 also
-// SecP256r1MLKEM768 and SecP384r1MLKEM1024). Some networks silently drop
-// ClientHellos that carry those key shares; retrying with this list lets
-// registry requests reach hosts on those networks without disabling
-// post-quantum key exchange anywhere else.
-var classicalCurvePreferences = []tls.CurveID{
-	tls.X25519,
-	tls.CurveP256,
-	tls.CurveP384,
-	tls.CurveP521,
-}
-
-type tlsFallbackState struct {
-	mu        sync.Mutex
-	classical map[string]bool
-}
-
-func newTLSFallbackState() *tlsFallbackState {
-	return &tlsFallbackState{classical: make(map[string]bool)}
-}
-
-func (s *tlsFallbackState) isClassical(host string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.classical[host]
-}
-
-// markClassical remembers that host needs classical TLS curves. It reports
-// true only for the first caller, so the downgrade is logged once per host.
-func (s *tlsFallbackState) markClassical(host string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.classical[host] {
-		return false
-	}
-	s.classical[host] = true
-	return true
-}
-
-var registryTLSFallback = newTLSFallbackState()
-
-// isTLSHandshakeTimeout reports whether err is the error net/http returns when
-// the TLS handshake does not complete in time.
-func isTLSHandshakeTimeout(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "TLS handshake timeout")
-}
 
 // tlsHandshakeHint wraps a TLS handshake timeout error with the request host
 // and the workaround for networks that filter post-quantum TLS ClientHellos.
 func tlsHandshakeHint(host string, err error) error {
 	return fmt.Errorf("TLS handshake with %s timed out: %w (some networks drop TLS ClientHello messages that advertise post-quantum key shares; setting GODEBUG=tlsmlkem=0 works around this)", host, err)
-}
-
-func applyClassicalCurves(tr *http.Transport) *http.Transport {
-	if tr.TLSClientConfig == nil {
-		tr.TLSClientConfig = &tls.Config{CurvePreferences: classicalCurvePreferences}
-		return tr
-	}
-	cfg := tr.TLSClientConfig.Clone()
-	cfg.CurvePreferences = classicalCurvePreferences
-	tr.TLSClientConfig = cfg
-	return tr
 }
 
 var (
@@ -89,12 +29,12 @@ func classicalRegistryTransport() *http.Transport {
 	if testMakeRequestDialContext != nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.DialContext = testMakeRequestDialContext
-		return applyClassicalCurves(tr)
+		return tlsfallback.ApplyClassicalCurves(tr)
 	}
 	classicalTransportMu.Lock()
 	defer classicalTransportMu.Unlock()
 	if classicalTransport == nil {
-		classicalTransport = applyClassicalCurves(http.DefaultTransport.(*http.Transport).Clone())
+		classicalTransport = tlsfallback.ApplyClassicalCurves(http.DefaultTransport.(*http.Transport).Clone())
 	}
 	return classicalTransport
 }
@@ -113,12 +53,12 @@ func doRegistryRequest(host string, buildReq func() (*http.Request, error), rewi
 		return nil, err
 	}
 
-	if registryTLSFallback.isClassical(host) {
+	if tlsfallback.IsClassical(host) {
 		return fallback(req)
 	}
 
 	resp, err := primary(req)
-	if err == nil || !isTLSHandshakeTimeout(err) {
+	if err == nil || !tlsfallback.IsHandshakeTimeout(err) {
 		return resp, err
 	}
 
@@ -128,7 +68,7 @@ func doRegistryRequest(host string, buildReq func() (*http.Request, error), rewi
 		}
 	}
 
-	if registryTLSFallback.markClassical(host) {
+	if tlsfallback.MarkClassical(host) {
 		slog.Info("registry TLS handshake timed out; retrying with classical curves", "host", host)
 	}
 
@@ -137,7 +77,7 @@ func doRegistryRequest(host string, buildReq func() (*http.Request, error), rewi
 		return nil, tlsHandshakeHint(host, err)
 	}
 	resp, err = fallback(req)
-	if err != nil && isTLSHandshakeTimeout(err) {
+	if err != nil && tlsfallback.IsHandshakeTimeout(err) {
 		return nil, tlsHandshakeHint(host, err)
 	}
 	return resp, err

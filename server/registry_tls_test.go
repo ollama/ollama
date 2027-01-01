@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/ollama/ollama/internal/tlsfallback"
 )
 
 var errTestTLSHandshakeTimeout = errors.New(`Get "https://registry.test/v2/library/model/manifests/latest": net/http: TLS handshake timeout`)
@@ -23,22 +25,22 @@ func okResponse(body string) *http.Response {
 func TestClassicalCurvePreferencesExcludeHybrids(t *testing.T) {
 	hybrids := []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
 	for _, h := range hybrids {
-		for _, c := range classicalCurvePreferences {
+		for _, c := range tlsfallback.ClassicalCurvePreferences {
 			if c == h {
-				t.Fatalf("classicalCurvePreferences contains hybrid curve %v", h)
+				t.Fatalf("ClassicalCurvePreferences contains hybrid curve %v", h)
 			}
 		}
 	}
 	for _, want := range []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521} {
 		found := false
-		for _, c := range classicalCurvePreferences {
+		for _, c := range tlsfallback.ClassicalCurvePreferences {
 			if c == want {
 				found = true
 				break
 			}
 		}
 		if !found {
-			t.Errorf("classicalCurvePreferences missing %v", want)
+			t.Errorf("ClassicalCurvePreferences missing %v", want)
 		}
 	}
 
@@ -79,7 +81,7 @@ func TestDoRegistryRequestRetriesOnceWithClassicalCurves(t *testing.T) {
 	if primaryCalls != 1 || fallbackCalls != 1 {
 		t.Fatalf("calls primary=%d fallback=%d, want 1/1", primaryCalls, fallbackCalls)
 	}
-	if !registryTLSFallback.isClassical(host) {
+	if !tlsfallback.IsClassical(host) {
 		t.Fatal("host was not marked classical after handshake timeout")
 	}
 
@@ -182,7 +184,7 @@ func TestDoRegistryRequestSkipsRetryForNonHandshakeErrors(t *testing.T) {
 	if fallbackCalled {
 		t.Fatal("fallback called for a non-handshake error")
 	}
-	if registryTLSFallback.isClassical(host) {
+	if tlsfallback.IsClassical(host) {
 		t.Fatal("host marked classical for a non-handshake error")
 	}
 }

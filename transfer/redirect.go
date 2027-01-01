@@ -4,17 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ollama/ollama/internal/tlsfallback"
 )
 
 var errRedirectNotAllowed = errors.New("redirect target not allowed")
 
 const maxProxyTransports = 128
+
+// tlsHandshakeTimeout bounds a stalled handshake so a network that drops the
+// ClientHello surfaces an error instead of hanging, and the classical-curve
+// retry can run.
+const tlsHandshakeTimeout = 10 * time.Second
 
 // lookupRedirectIPs is replaceable by tests to exercise proxy-only DNS.
 var lookupRedirectIPs = net.DefaultResolver.LookupIP
@@ -316,6 +324,7 @@ func newTransferTransport(proxy *url.URL, dial func(context.Context, string, str
 		Proxy: http.ProxyURL(proxy), DialContext: dial,
 		MaxIdleConns: 100, MaxIdleConnsPerHost: 100,
 		IdleConnTimeout: 90 * time.Second, ForceAttemptHTTP2: true,
+		TLSHandshakeTimeout: tlsHandshakeTimeout,
 	}
 }
 
@@ -329,6 +338,8 @@ type checkedTransport struct {
 	direct          *http.Transport
 	mu              sync.Mutex
 	proxyTransports map[proxyTransportKey]*http.Transport
+	classicalMu     sync.Mutex
+	classical       map[*http.Transport]*http.Transport
 }
 
 type proxyTransportKey struct {
@@ -346,10 +357,67 @@ func (t *checkedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		return nil, err
 	}
 	if proxy == nil {
-		return t.direct.RoundTrip(req)
+		return t.roundTrip(t.direct, req)
 	}
 	key := proxyTransportKey{proxy: proxy.String()}
-	return t.proxyTransport(key, proxy).RoundTrip(req)
+	return t.roundTrip(t.proxyTransport(key, proxy), req)
+}
+
+// roundTrip sends req over primary. When the TLS handshake times out, it
+// retries once over a transport offering only classical curves (some networks
+// drop a ClientHello that advertises post-quantum key shares) and remembers
+// that host so later requests skip the timed-out attempt.
+func (t *checkedTransport) roundTrip(primary *http.Transport, req *http.Request) (*http.Response, error) {
+	host := req.URL.Hostname()
+	if tlsfallback.IsClassical(host) {
+		return t.classicalTransport(primary).RoundTrip(req)
+	}
+
+	resp, err := primary.RoundTrip(req)
+	if err == nil || !tlsfallback.IsHandshakeTimeout(err) {
+		return resp, err
+	}
+
+	retry, ok := replayableRequest(req)
+	if !ok {
+		return nil, err
+	}
+	if tlsfallback.MarkClassical(host) {
+		slog.Info("registry TLS handshake timed out; retrying with classical curves", "host", host)
+	}
+	return t.classicalTransport(primary).RoundTrip(retry)
+}
+
+// replayableRequest returns a copy of req that can be sent again. A body is
+// replayable only when the request carries GetBody.
+func replayableRequest(req *http.Request) (*http.Request, bool) {
+	retry := req.Clone(req.Context())
+	if req.Body == nil || req.Body == http.NoBody {
+		return retry, true
+	}
+	if req.GetBody == nil {
+		return nil, false
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, false
+	}
+	retry.Body = body
+	return retry, true
+}
+
+func (t *checkedTransport) classicalTransport(primary *http.Transport) *http.Transport {
+	t.classicalMu.Lock()
+	defer t.classicalMu.Unlock()
+	if tr := t.classical[primary]; tr != nil {
+		return tr
+	}
+	if t.classical == nil {
+		t.classical = make(map[*http.Transport]*http.Transport)
+	}
+	tr := tlsfallback.ApplyClassicalCurves(primary.Clone())
+	t.classical[primary] = tr
+	return tr
 }
 
 func (t *checkedTransport) proxyTransport(key proxyTransportKey, proxy *url.URL) *http.Transport {
@@ -373,6 +441,11 @@ func (t *checkedTransport) proxyTransport(key proxyTransportKey, proxy *url.URL)
 
 func (t *checkedTransport) CloseIdleConnections() {
 	t.direct.CloseIdleConnections()
+	t.classicalMu.Lock()
+	for _, tr := range t.classical {
+		tr.CloseIdleConnections()
+	}
+	t.classicalMu.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, tr := range t.proxyTransports {
