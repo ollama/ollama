@@ -773,8 +773,12 @@ export function leaveIncognito() {
 export const missing = (m: Model) => !m.cloud && !m.installed;
 
 // A message with a big file, or waiting for a model pick, takes longer.
-// Keep sends in order within each chat.
-const sending = new Map<string, Promise<unknown>>();
+// Keep sends in order within each chat. Until they reach Go, Stop can
+// take them back here.
+const sending = new Map<
+  string,
+  { sent: Promise<unknown>; waiting: Set<Draft> }
+>();
 
 // send sends a message in the chat open, to the model picked as it goes. One
 // that couldn't be sent goes back to the chat's message box. Files go by their
@@ -783,9 +787,13 @@ export async function send(text: string, files: Outgoing[] = []) {
   const id = state.open?.chat.id;
   if (!id || (!text.trim() && !files.length)) return;
   const choice = forMessage(id);
-  const previous = sending.get(id) ?? Promise.resolve();
-  const sent = Promise.allSettled([previous, choice])
+  const previous = sending.get(id);
+  const waiting = previous?.waiting ?? new Set<Draft>();
+  const message = { text, files };
+  waiting.add(message);
+  const sent = Promise.allSettled([previous?.sent, choice])
     .then(([, pick]) => {
+      if (!waiting.delete(message)) return;
       if (pick.status === "rejected") throw pick.reason;
       const { model, effort } = pick.value ?? {};
       return call("chat.send", {
@@ -798,19 +806,25 @@ export async function send(text: string, files: Outgoing[] = []) {
     })
     .catch((err) => {
       toast(err);
-      putBack(id, [{ text, files }]);
+      putBack(id, [message]);
     });
-  sending.set(id, sent);
+  sending.set(id, { sent, waiting });
   try {
     await sent;
   } finally {
-    if (sending.get(id) === sent) sending.delete(id);
+    if (sending.get(id)?.sent === sent) sending.delete(id);
   }
 }
 
 // stop stops the reply. Messages the model hadn't got to come back to the
 // message box.
 export async function stop(id: string) {
+  const waiting = sending.get(id)?.waiting;
+  if (waiting?.size) {
+    const back = [...waiting];
+    waiting.clear();
+    putBack(id, back);
+  }
   try {
     putBack(id, await call<Queued[]>("chat.stop", { id }));
   } catch (err) {
