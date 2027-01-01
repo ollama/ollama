@@ -211,31 +211,13 @@ func traceTools(tools []Tool) []map[string]any {
 // TraceTool returns a compact trace representation of an Anthropic Tool.
 func TraceTool(t Tool) map[string]any {
 	return map[string]any{
-		"type":         t.Type,
-		"name":         t.Name,
-		"description":  TraceTruncateString(t.Description),
-		"input_schema": TraceJSON(t.InputSchema),
-		"max_uses":     t.MaxUses,
+		"type":          t.Type,
+		"name":          t.Name,
+		"description":   TraceTruncateString(t.Description),
+		"input_schema":  TraceJSON(t.InputSchema),
+		"defer_loading": t.DeferLoading,
+		"max_uses":      t.MaxUses,
 	}
-}
-
-// ContentBlockTypes returns the type strings from content (when it's []any blocks).
-func ContentBlockTypes(content any) []string {
-	blocks, ok := content.([]any)
-	if !ok {
-		return nil
-	}
-	types := make([]string, 0, len(blocks))
-	for _, block := range blocks {
-		blockMap, ok := block.(map[string]any)
-		if !ok {
-			types = append(types, fmt.Sprintf("%T", block))
-			continue
-		}
-		t, _ := blockMap["type"].(string)
-		types = append(types, t)
-	}
-	return types
 }
 
 func ptrVal[T any](v *T) any {

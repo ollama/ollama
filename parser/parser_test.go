@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -286,6 +287,44 @@ PARSER parser1
 	require.NoError(t, err)
 
 	assert.Equal(t, []Command{{Name: "model", Args: "foo"}, {Name: "parser", Args: "parser1"}}, modelfile.Commands)
+}
+
+func TestModelfileCapabilities(t *testing.T) {
+	for _, input := range []string{
+		"FROM base\nCAPABILITY decision\nCAPABILITY tools\n",
+		"FROM base\ncapability decision\nCAPABILITY \"tools\"",
+	} {
+		mf, err := ParseFile(strings.NewReader(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := mf.CreateRequest(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff([]string{"decision", "tools"}, req.Capabilities); diff != "" {
+			t.Fatalf("capabilities (-want +got):\n%s", diff)
+		}
+		roundtrip, err := ParseFile(strings.NewReader(mf.String()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(mf, roundtrip); diff != "" {
+			t.Fatalf("Modelfile roundtrip (-want +got):\n%s", diff)
+		}
+	}
+}
+
+func TestModelfileRejectsUnknownCapability(t *testing.T) {
+	for _, capability := range []string{"system-one", "decision tools", `""`} {
+		mf, err := ParseFile(strings.NewReader("FROM base\nCAPABILITY " + capability + "\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mf.CreateRequest(t.TempDir()); err == nil || !strings.Contains(err.Error(), "unknown capability") {
+			t.Fatalf("capability %q: got %v, want unknown capability", capability, err)
+		}
+	}
 }
 
 func TestParseFileMessages(t *testing.T) {
@@ -950,7 +989,12 @@ func TestCreateRequestDraftFileGlob(t *testing.T) {
 }
 
 func TestCreateRequestFileGlobNoMatchUsesModelName(t *testing.T) {
-	const ref = "model-*.gguf"
+	ref := "model-*.gguf"
+	if runtime.GOOS == "windows" {
+		// A character class is still a glob, but is also a valid literal
+		// filename when the unmatched path reaches os.Stat.
+		ref = "model-[ab].gguf"
+	}
 	modelfile, err := ParseFile(strings.NewReader("FROM " + ref + "\n"))
 	if err != nil {
 		t.Fatal(err)

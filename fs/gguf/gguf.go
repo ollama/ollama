@@ -310,9 +310,7 @@ func readArray(f *File) (any, error) {
 	}
 }
 
-type skippedArray struct {
-	size int
-}
+type skippedArray struct{}
 
 func readArrayData[T any](f *File, n uint64) (any, error) {
 	size, err := checkedLength(n, "array size", MaxArraySize)
@@ -328,7 +326,7 @@ func readArrayData[T any](f *File, n uint64) (any, error) {
 		if _, err := io.CopyN(io.Discard, f.reader, int64(size*width)); err != nil {
 			return nil, err
 		}
-		return skippedArray{size: size}, nil
+		return skippedArray{}, nil
 	}
 
 	s := make([]T, 0, min(size, 4096))
@@ -355,7 +353,7 @@ func readArrayString(f *File, n uint64) (any, error) {
 				return nil, err
 			}
 		}
-		return skippedArray{size: size}, nil
+		return skippedArray{}, nil
 	}
 
 	s := make([]string, 0, min(size, 4096))
@@ -483,6 +481,22 @@ func (f *File) TensorInfo(name string) TensorInfo {
 
 func (f *File) NumTensors() int {
 	return int(f.tensors.count)
+}
+
+// TensorDataOffset returns the byte offset at which tensor data begins. The
+// offset is only known after all tensor metadata has been read because GGUF
+// stores it after the tensor-info table.
+func (f *File) TensorDataOffset() int64 {
+	_ = f.keyValues.rest()
+	_ = f.tensors.rest()
+	return f.offset
+}
+
+// ReaderAt returns a re-readable reader over the whole file. Together with
+// TensorDataOffset it lets callers build section readers for individual
+// tensor payloads.
+func (f *File) ReaderAt() io.ReaderAt {
+	return f.file
 }
 
 func (f *File) TensorInfos() iter.Seq2[int, TensorInfo] {

@@ -1,0 +1,59 @@
+package chat
+
+import "github.com/charmbracelet/lipgloss"
+
+const (
+	chatAnsiRed    = "1"
+	chatAnsiGreen  = "2"
+	chatAnsiYellow = "3"
+	chatAnsiBlue   = "4"
+)
+
+var (
+	chatHeaderStyle = lipgloss.NewStyle().
+			Bold(true)
+
+	chatMetaStyle = gray
+
+	chatUserStyle = lipgloss.NewStyle()
+
+	// Numbered blues are the same everywhere. ANSI blue is purple in Apple Terminal.
+	chatInlineCodeStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.AdaptiveColor{Light: "25", Dark: "110"})
+
+	chatLinkStyle = lipgloss.NewStyle().
+			Underline(true)
+
+	chatImageStyle = lipgloss.NewStyle().
+			Faint(true)
+
+	chatBlockquoteStyle = lipgloss.NewStyle().
+				Faint(true)
+
+	chatTableBorderStyle = lipgloss.NewStyle().
+				Foreground(lipgloss.AdaptiveColor{Light: "250", Dark: "240"})
+
+	chatHistoryTitleStyle = lipgloss.NewStyle().
+				Bold(true)
+
+	chatHistorySystemRoleStyle = lipgloss.NewStyle().
+					Bold(true).
+					Faint(true)
+
+	chatHistoryUserRoleStyle = lipgloss.NewStyle().
+					Bold(true).
+					Foreground(lipgloss.Color(chatAnsiBlue))
+
+	chatHistoryAssistantRoleStyle = lipgloss.NewStyle().
+					Bold(true).
+					Foreground(lipgloss.Color(chatAnsiYellow))
+
+	chatHistoryToolRoleStyle = lipgloss.NewStyle().
+					Bold(true).
+					Foreground(lipgloss.Color(chatAnsiGreen))
+
+	chatHistoryLabelStyle = lipgloss.NewStyle().
+				Faint(true)
+
+	chatHistoryTextStyle = lipgloss.NewStyle()
+)

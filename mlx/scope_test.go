@@ -38,6 +38,28 @@ func TestScopeFreesWhatIsNotReturned(t *testing.T) {
 	})
 }
 
+// LiveArrays counts arrays until their scope frees them.
+func TestLiveArraysFollowScopes(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		before := LiveArrays()
+		held := NewScope()
+		Scoped(func() {
+			held.Attach(FromValue(1))
+			FromValue(2)
+			if got := LiveArrays() - before; got != 2 {
+				t.Fatalf("live arrays in scope = %d, want 2", got)
+			}
+		})
+		if got := LiveArrays() - before; got != 1 {
+			t.Fatalf("live arrays after scope = %d, want 1", got)
+		}
+		held.Close()
+		if got := LiveArrays() - before; got != 0 {
+			t.Fatalf("live arrays after close = %d, want 0", got)
+		}
+	})
+}
+
 // ScopedEval ends the build scope before it evaluates, so the intermediates
 // are gone by then and the returned arrays come back evaluated.
 func TestScopedEvalEvaluatesAfterBuild(t *testing.T) {

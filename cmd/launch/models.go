@@ -153,16 +153,22 @@ const (
 	missingModelFail
 )
 
+// ShouldOpenBrowser reports whether to open a browser automatically.
+// On headless Linux, browser helpers may start a text browser in the terminal.
+func ShouldOpenBrowser() bool {
+	return runtime.GOOS != "linux" || os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
+}
+
 // OpenBrowser opens the URL in the user's browser.
 func OpenBrowser(url string) {
+	if !ShouldOpenBrowser() {
+		return
+	}
+
 	switch runtime.GOOS {
 	case "darwin":
 		_ = exec.Command("open", url).Start()
 	case "linux":
-		// Skip on headless systems where no display server is available
-		if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
-			return
-		}
 		_ = exec.Command("xdg-open", url).Start()
 	case "windows":
 		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
@@ -263,8 +269,13 @@ func showOrPullWithPolicy(ctx context.Context, client *api.Client, model string,
 				return errors.New(internalcloud.DisabledError("remote inference is unavailable"))
 			}
 			var statusErr api.StatusError
-			if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
-				return fmt.Errorf("model %q not found", model)
+			if errors.As(err, &statusErr) {
+				switch statusErr.StatusCode {
+				case http.StatusNotFound:
+					return fmt.Errorf("model %q not found", model)
+				case http.StatusGone:
+					return err
+				}
 			}
 			return nil
 		}
@@ -275,6 +286,10 @@ func showOrPullWithPolicy(ctx context.Context, client *api.Client, model string,
 		}
 	}
 
+	return pullMissingModelWithPolicy(ctx, client, model, policy)
+}
+
+func pullMissingModelWithPolicy(ctx context.Context, client *api.Client, model string, policy missingModelPolicy) error {
 	switch policy {
 	case missingModelAutoPull:
 		return pullMissingModel(ctx, client, model)
