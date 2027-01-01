@@ -363,6 +363,40 @@ test("a failed change to Ask keeps the draft out of Auto", async () => {
   assert.equal(page.get().open.chat.mode, "auto");
 });
 
+test("a late New Chat reply leaves a newer incognito chat alone", async (t) => {
+  const create = go["chat.new"];
+  t.after(() => (go["chat.new"] = create));
+  let finish;
+  go["chat.new"] = ({ incognito }) =>
+    incognito
+      ? chat("ghost next")
+      : new Promise((resolve) => (finish = () => resolve(chat("late"))));
+
+  const earlier = page.newChat();
+  await page.newIncognito();
+  page.draft("ghost next", { text: "unsent" });
+  const calls = asked.length;
+  finish();
+  await earlier;
+  assert.equal(page.get().open.chat.id, "ghost next");
+  assert.equal(page.draftOf("ghost next").text, "unsent");
+  assert.ok(!asked.slice(calls).includes("chat.delete"));
+});
+
+test("a chat picked while New Incognito is pending stays open", async (t) => {
+  const create = go["chat.new"];
+  t.after(() => (go["chat.new"] = create));
+  let finish;
+  go["chat.new"] = () =>
+    new Promise((resolve) => (finish = () => resolve(chat("ghost late"))));
+
+  const earlier = page.newIncognito();
+  await page.openChat("b");
+  finish();
+  await earlier;
+  assert.equal(page.get().open.chat.id, "b");
+});
+
 test("New Chat waits for a pending Auto choice before reusing an empty chat", async (t) => {
   go["app.state"] = () => ({ prefs: { agent: true, model: "local" } });
   await page.refreshState();
@@ -406,6 +440,16 @@ test("New Chat waits for a pending Auto choice before reusing an empty chat", as
   await Promise.all([change, next]);
   assert.deepEqual(operations, ["auto", "new"]);
   assert.equal(page.get().open.chat.mode, "ask");
+
+  // If another chat is picked while Auto is being saved, don't reset
+  // the empty chat to Ask at all.
+  const again = page.setMode("auto");
+  const pending = page.newChat();
+  await page.openChat("other");
+  finish();
+  await Promise.all([again, pending]);
+  assert.deepEqual(operations, ["auto", "new", "auto"]);
+  assert.equal(page.get().open.chat.id, "other");
 });
 
 test("a chat keeps its own model when another chat picks a cloud model", async () => {

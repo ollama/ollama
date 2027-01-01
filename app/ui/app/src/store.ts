@@ -668,8 +668,8 @@ export async function signOut() {
   }
 }
 
-// opens counts the chats opened, so a slow snapshot doesn't replace one
-// asked for after it.
+// opens counts requests to open or create a chat, so a slow reply
+// doesn't replace a chat asked for after it.
 let opens = 0;
 
 // openChat shows a chat. Back and forward move through the trail without
@@ -728,37 +728,40 @@ export function step(by: number) {
   if (to) openChat(to.id);
 }
 
-// Go can reuse an empty chat. Let an earlier mode change finish before
-// New Chat resets that chat to Ask.
-async function freshChat(incognito: boolean) {
-  for (const { chat, saved } of changingMode.values()) {
-    if (chat.empty && !!chat.incognito === incognito) await saved;
+// A late chat.new reply must not replace the chat picked since, which
+// would also discard it if it's incognito.
+async function openNewChat(incognito: boolean) {
+  const n = ++opens;
+  missed = null;
+  try {
+    // Go can reuse an empty chat. Let an earlier mode change finish
+    // before New Chat resets that chat to Ask.
+    for (const { chat, saved } of changingMode.values()) {
+      if (chat.empty && !!chat.incognito === incognito) await saved;
+    }
+    if (n !== opens) return;
+    const chat = await call<Summary>("chat.new", { incognito });
+    if (n !== opens) return;
+    if (!incognito) {
+      // It doesn't still say a model was updated.
+      const { [chat.id]: was, ...updates } = state.updates;
+      if (was && state.pulls[was.model]?.done) set({ updates });
+    }
+    await openChat(chat.id);
+  } catch (err) {
+    if (n === opens) toast(err);
   }
-  return call<Summary>("chat.new", { incognito });
 }
 
 // newChat opens a chat with nothing said in it yet.
-export async function newChat() {
-  try {
-    const chat = await freshChat(false);
-    // It doesn't still say a model was updated.
-    const { [chat.id]: was, ...updates } = state.updates;
-    if (was && state.pulls[was.model]?.done) set({ updates });
-    await openChat(chat.id);
-  } catch (err) {
-    toast(err);
-  }
+export function newChat() {
+  return openNewChat(false);
 }
 
 // newIncognito opens an incognito chat: it isn't kept on this computer or
 // listed, and it goes when another chat opens or the app quits.
-export async function newIncognito() {
-  try {
-    const chat = await freshChat(true);
-    await openChat(chat.id);
-  } catch (err) {
-    toast(err);
-  }
+export function newIncognito() {
+  return openNewChat(true);
 }
 
 // leaveIncognito goes back to the chat open before, or to a new one, and the
