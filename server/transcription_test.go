@@ -23,6 +23,7 @@ import (
 	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/mlxrunner/model/audio"
+	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/openai"
 )
 
@@ -38,7 +39,7 @@ func testSpeech(seconds, rate int) []byte {
 	return audio.EncodeWAV(samples, rate)
 }
 
-func audioTextRequest(t *testing.T, path string, fields map[string]string, file []byte) *http.Request {
+func audioTextRequest(t testing.TB, path string, fields map[string]string, file []byte) *http.Request {
 	t.Helper()
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -115,6 +116,52 @@ func TestAudioTextValidation(t *testing.T) {
 			}
 			if !strings.Contains(got.Error.Message, tt.want) {
 				t.Fatalf("error %q, want one mentioning %q", got.Error.Message, tt.want)
+			}
+		})
+	}
+}
+
+func parsedAudioRequest(t testing.TB, data []byte, maxMemory int64) *http.Request {
+	t.Helper()
+	req := audioTextRequest(t, "/v1/audio/transcriptions", map[string]string{"model": "m"}, data)
+	if err := req.ParseMultipartForm(maxMemory); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { req.MultipartForm.RemoveAll() })
+	return req
+}
+
+func TestParseAudioTextFormFile(t *testing.T) {
+	data := testSpeech(1, 16000)
+	for _, limit := range []int64{0, int64(len(data))} {
+		req := parsedAudioRequest(t, data, limit)
+		form, err := parseAudioTextForm(req, renderers.AudioTranscribe)
+		if err != nil || !bytes.Equal(form.audio, data) {
+			t.Fatalf("memory limit %d: read %d of %d bytes, error %v", limit, len(form.audio), len(data), err)
+		}
+	}
+}
+
+func BenchmarkParseAudioTextForm(b *testing.B) {
+	// The handler parses the multipart body before reading the uploaded
+	// file. Files larger than 32 MiB are backed by a temporary file.
+	for _, size := range []int{8, 64} {
+		b.Run(fmt.Sprintf("%dMiB", size), func(b *testing.B) {
+			data := bytes.Repeat([]byte{0x55}, size<<20)
+			req := parsedAudioRequest(b, data, 32<<20)
+
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			var form audioTextForm
+			var err error
+			for b.Loop() {
+				form, err = parseAudioTextForm(req, renderers.AudioTranscribe)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			if !bytes.Equal(form.audio, data) {
+				b.Fatal("upload changed")
 			}
 		})
 	}
