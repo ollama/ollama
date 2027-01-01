@@ -571,8 +571,8 @@ if(OLLAMA_RUNNER_DIR)
                 LIBRARY DESTINATION "${_base_dest}/${OLLAMA_RUNNER_DIR}" COMPONENT llama-server
             )
             if(WIN32)
-                # HIP delay-loads COMGR on Windows, so CMake's runtime
-                # dependency scan can miss the versioned companion DLL.
+                # HIP loads COMGR dynamically, so CMake's runtime dependency
+                # scan can miss it.
                 set(_rocm_companion_dlls)
                 foreach(_hip_dir IN ITEMS ${HIP_BIN_INSTALL_DIR} ${HIP_LIB_INSTALL_DIR})
                     if(EXISTS "${_hip_dir}")
@@ -582,6 +582,10 @@ if(OLLAMA_RUNNER_DIR)
                         list(APPEND _rocm_companion_dlls ${_hip_comgr_dlls})
                     endif()
                 endforeach()
+                if(OLLAMA_RUNNER_DIR STREQUAL "rocm_v7_1")
+                    # HIP uses amd_comgr_3.dll. The SDK also ships amd_comgr0701.dll for HIPRTC.
+                    list(FILTER _rocm_companion_dlls INCLUDE REGEX "/amd_comgr_3[.]dll$")
+                endif()
                 if(_rocm_companion_dlls)
                     list(REMOVE_DUPLICATES _rocm_companion_dlls)
                     install(FILES ${_rocm_companion_dlls}
