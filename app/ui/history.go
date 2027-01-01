@@ -518,15 +518,16 @@ func earlier(kept []store.Message) []api.Message {
 				continue
 			}
 			messages = append(messages, forModel(m.Content, filesOf(m, s), s.Told))
-		case m.Role == "assistant" && len(m.ToolCalls) > 0:
+		case m.Role == "assistant":
+			if m.Content != "" {
+				if n := len(messages); n > 0 && messages[n-1].Role == "assistant" {
+					messages[n-1].Content += "\n\n" + m.Content
+				} else {
+					messages = append(messages, api.Message{Role: "assistant", Content: m.Content})
+				}
+			}
 			for _, call := range m.ToolCalls {
 				messages = append(messages, called(call, fmt.Sprintf("kept_%d", len(messages)))...)
-			}
-		case m.Role == "assistant" && m.Content != "":
-			if n := len(messages); n > 0 && messages[n-1].Role == "assistant" {
-				messages[n-1].Content += "\n\n" + m.Content
-			} else {
-				messages = append(messages, api.Message{Role: "assistant", Content: m.Content})
 			}
 		}
 	}
