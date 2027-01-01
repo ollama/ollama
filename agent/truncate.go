@@ -49,19 +49,47 @@ func sanitizeMessagesForRequest(messages []api.Message) []api.Message {
 	return sanitized
 }
 
+// truncateToolResultContent leaves a result that was already cut to the limit as it is.
+// Its marker puts it over the limit, and a second cut would only count that marker as omitted.
 func truncateToolResultContent(content string) string {
-	return truncateToolResultContentTo(content, maxToolResultRunes)
+	cfg := toolResultTruncateConfig(maxToolResultRunes)
+	if truncatedWith(content, cfg) {
+		return content
+	}
+	return Truncate(content, cfg)
 }
 
 func truncateToolResultContentTo(content string, maxRunes int) string {
-	return Truncate(content, TruncateConfig{
+	return Truncate(content, toolResultTruncateConfig(maxRunes))
+}
+
+func toolResultTruncateConfig(maxRunes int) TruncateConfig {
+	return TruncateConfig{
 		MaxRunes:           maxRunes,
 		HeadTail:           true,
 		HeadPct:            75,
 		Label:              "tool output",
 		Hint:               "Use a narrower command, line range, or search query if more detail is needed.",
 		FullOmissionPrefix: toolOutputFullOmissionPrefix,
-	})
+	}
+}
+
+// truncatedWith reports whether content is a head, a marker and a tail as Truncate
+// leaves them with cfg. Anything else between the head and the tail is not trusted.
+func truncatedWith(content string, cfg TruncateConfig) bool {
+	runes := []rune(content)
+	if len(runes) <= cfg.MaxRunes {
+		return false
+	}
+	head := cfg.MaxRunes * cfg.HeadPct / 100
+	tail := cfg.MaxRunes - head
+	marker := string(runes[head : len(runes)-tail])
+	_, count, _ := strings.Cut(marker, "omitted ~")
+	var tokens int
+	if _, err := fmt.Sscanf(count, "%d tokens", &tokens); err != nil {
+		return false
+	}
+	return marker == TruncMarker(cfg.Label, head, tail, tokens*4, true, cfg.Hint)
 }
 
 type TruncateConfig struct {

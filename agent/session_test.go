@@ -1214,6 +1214,53 @@ func TestSessionTruncatesLargeToolResultsBeforeHistory(t *testing.T) {
 	}
 }
 
+func TestSessionKeepsOmittedCountOfTruncatedToolResults(t *testing.T) {
+	const omitted = 130_000
+	content := strings.Repeat("x", maxToolResultRunes+omitted)
+	client := &fakeClient{
+		responses: [][]api.ChatResponse{
+			{{Message: api.Message{Role: "assistant", Content: "one"}}},
+			{{Message: api.Message{Role: "assistant", Content: "two"}}},
+		},
+	}
+	session := &Session{Client: client}
+
+	var history []api.Message
+	for turn, added := range [][]api.Message{
+		{{Role: "user", Content: "read it"}, {Role: "tool", ToolName: "read", ToolCallID: "call-1", Content: content}},
+		{{Role: "user", Content: "and now?"}},
+	} {
+		result, err := session.Run(t.Context(), RunOptions{Model: "model", Messages: history, NewMessages: added})
+		if err != nil {
+			t.Fatal(err)
+		}
+		history = result.Messages
+		want := fmt.Sprintf("omitted ~%d tokens", ApproximateTokens(omitted))
+		for where, got := range map[string]string{
+			"request": client.requests[turn].Messages[1].Content,
+			"history": history[1].Content,
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("turn %d: %s has %q, want %q", turn+1, where, strings.Trim(got, "x"), want)
+			}
+		}
+	}
+}
+
+func TestTruncateToolResultContentRecutsInexactMarkers(t *testing.T) {
+	cut := truncateToolResultContent(strings.Repeat("a", maxToolResultRunes+4000))
+	for _, content := range []string{
+		"a" + cut,
+		cut + "a",
+		strings.Replace(cut, "omitted ~1000 tokens", "omitted ~01000 tokens", 1),
+		strings.Replace(cut, "omitted ~1000 tokens", "omitted ~1000 tokens, all blank", 1),
+	} {
+		if got := truncateToolResultContent(content); got == content {
+			t.Errorf("kept %q", strings.Trim(content, "a"))
+		}
+	}
+}
+
 func TestSessionSmallContextUsesLowerToolResultPreviewCap(t *testing.T) {
 	args := api.NewToolCallFunctionArguments()
 	client := &fakeClient{
