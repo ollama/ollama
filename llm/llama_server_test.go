@@ -270,19 +270,22 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 	cases := []struct {
 		name    string
 		event   string
+		log     string
 		wantErr string
 		cancel  bool
 	}{
-		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.", false},
-		{"string error", `{"error":"grammar stack is empty"}`, "grammar stack is empty", false},
-		{"missing final chunk", "", "llama-server stream ended without a final response", false},
-		{"canceled between events", "", "", true},
+		{"compute failure", `{"error":{"message":"Compute error."}}`, "", "Compute error.", false},
+		{"string error", `{"error":"grammar stack is empty"}`, "", "grammar stack is empty", false},
+		{"out of memory", `{"error":{"message":"Invalid input batch."}}`, "ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory\n", "out of memory: Invalid input batch.", false},
+		{"missing final chunk", "", "", "llama-server stream ended without a final response", false},
+		{"canceled between events", "", "", "", true},
 	}
 
 	for _, stream := range streams {
 		for _, tc := range cases {
 			t.Run(stream.name+"/"+tc.name, func(t *testing.T) {
 				streamFinished := make(chan struct{})
+				status := &StatusWriter{}
 				mux := http.NewServeMux()
 				mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 					fmt.Fprint(w, `{"status":"ok"}`)
@@ -297,6 +300,7 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 						return
 					}
 					fmt.Fprintf(w, "data: %s\n\n", stream.chunk)
+					status.Write([]byte(tc.log))
 					if tc.event != "" {
 						fmt.Fprintf(w, "data: %s\n\n", tc.event)
 					}
@@ -307,8 +311,7 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 
-				status := &StatusWriter{}
-				status.SetLastError("out of memory")
+				status.SetLastError("out of memory") // from before this request
 				runner := &llamaServerRunner{
 					port:    srv.Listener.Addr().(*net.TCPAddr).Port,
 					cmd:     fakeRunningCmd(),
@@ -1194,6 +1197,56 @@ func TestLlamaServerContextError(t *testing.T) {
 	}
 }
 
+func TestLlamaServerOutOfMemoryDuringOtherRequests(t *testing.T) {
+	status := &StatusWriter{}
+	var runner *llamaServerRunner
+	complete := func(prompt string) error {
+		return runner.Completion(t.Context(), CompletionRequest{Prompt: prompt}, func(CompletionResponse) {})
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"status":"ok"}`)
+	})
+	mux.HandleFunc("/completion", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "other request") {
+			fmt.Fprint(w, "data: {\"content\":\"hi\",\"stop\":true}\n\n")
+			return
+		}
+		if strings.Contains(string(body), "runs out") {
+			fmt.Fprintln(status, "ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory")
+			// Another request that starts now must not hide the message.
+			if err := complete("other request"); err != nil {
+				t.Error(err)
+			}
+		}
+		fmt.Fprint(w, "data: {\"error\":{\"message\":\"Compute error.\"}}\n\n")
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	runner = &llamaServerRunner{
+		port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+		cmd:     fakeRunningCmd(),
+		sem:     semaphore.NewWeighted(2),
+		status:  status,
+		options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+	}
+
+	if err := complete("runs out"); !IsOutOfMemory(err) {
+		t.Errorf("parallel requests: got %v, want out of memory", err)
+	}
+	if err := complete("fails later"); err == nil || IsOutOfMemory(err) {
+		t.Errorf("a later failure: got %v, want an unrelated error", err)
+	}
+
+	// Every request fails once a Mac's GPU has run out of memory, even if that
+	// was logged before the first one started.
+	fmt.Fprintln(status, "error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)")
+	if err := complete("fails later"); !IsOutOfMemory(err) {
+		t.Errorf("after a Metal error: got %v, want out of memory", err)
+	}
+}
+
 func TestLlamaServerStatusErrorMessageIncludesOOMStatus(t *testing.T) {
 	status := &StatusWriter{}
 	status.SetLastError("error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)")
@@ -1234,35 +1287,66 @@ func TestLlamaServerWaitUntilRunningUsesStatusWhenDoneErrIsNil(t *testing.T) {
 	}
 }
 
-func TestLlamaServerWaitUntilRunningIgnoresStaleStartupOOMWhenReady(t *testing.T) {
+func TestLoadGPUOutOfMemory(t *testing.T) {
+	const gpuError = "error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)\n"
+	for _, tt := range []struct {
+		name    string
+		before  string // logged before llama-server is ready
+		late    string // logged after that, while Load finishes
+		wantOOM bool
+	}{
+		{"during the warmup", gpuError, "", true},
+		{"just after it's ready", "", gpuError, true},
+		{"CPU memory it can do without", "ggml_cuda_host_malloc: failed to allocate 1024.00 MiB of pinned memory\n", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			status := NewStatusWriter(io.Discard)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/props" {
+					fmt.Fprint(status, tt.late)
+				}
+				fmt.Fprint(w, `{"status":"ok","default_generation_settings":{"n_ctx":58368}}`)
+			}))
+			defer srv.Close()
+			fmt.Fprint(status, tt.before)
+
+			s := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: fakeRunningCmd(), status: status}
+			s.launch.config.FitContext = true
+			if _, err := s.Load(t.Context(), ml.SystemInfo{}, nil, false); IsOutOfMemory(err) != tt.wantOOM {
+				t.Fatalf("got error %v, want out of memory: %t", err, tt.wantOOM)
+			}
+			if !tt.wantOOM && status.LastError() != "" {
+				t.Errorf("startup error was not cleared: %s", status.LastError())
+			}
+		})
+	}
+}
+
+func TestGPUOutOfMemoryFailsLaterRequests(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/health" {
-			t.Errorf("unexpected path: %s", r.URL.Path)
-			return
-		}
 		fmt.Fprint(w, `{"status":"ok"}`)
 	}))
 	defer srv.Close()
 
-	parts := strings.Split(srv.URL, ":")
-	var portInt int
-	fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
-
-	status := &StatusWriter{}
-	status.SetLastError("error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)")
-
-	runner := &llamaServerRunner{
-		port:   portInt,
-		cmd:    fakeRunningCmd(),
-		status: status,
+	status := NewStatusWriter(io.Discard)
+	s := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port, cmd: fakeRunningCmd(), status: status, sem: semaphore.NewWeighted(1), metadata: loadTestGGUF(t, gguftest.KV{"general.architecture": "llama", "llama.context_length": uint32(4096)})}
+	if err := s.Ping(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 
-	err := runner.WaitUntilRunning(t.Context())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	fmt.Fprintln(status, "error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)")
+	fmt.Fprintln(status, "error: something else")
+	status.SetLastError("")
+	for range 2 {
+		opts := api.DefaultOptions()
+		if err := s.Completion(t.Context(), CompletionRequest{Prompt: "hi", Options: &opts}, func(CompletionResponse) {}); !IsOutOfMemory(err) {
+			t.Fatalf("got error %v, want out of memory", err)
+		}
 	}
-	if got := status.LastError(); got != "" {
-		t.Fatalf("expected stale startup status to be cleared, got %q", got)
+
+	s.newLoadWriter()
+	if err := s.Ping(t.Context()); err != nil {
+		t.Fatalf("a new process kept the old one's error: %v", err)
 	}
 }
 
@@ -2775,6 +2859,9 @@ func TestShouldRetryMMProjCPUOffload(t *testing.T) {
 		}
 	}
 
+	keepOnGPU := launch("qwen3vl")
+	keepOnGPU.config.KeepProjectorOnGPU = true
+
 	tests := []struct {
 		name   string
 		launch llamaServerLaunchConfig
@@ -2788,6 +2875,11 @@ func TestShouldRetryMMProjCPUOffload(t *testing.T) {
 		{
 			name:   "gemma3n oom does not retry with projector on cpu",
 			launch: launch("gemma3n"),
+			want:   false,
+		},
+		{
+			name:   "oom does not retry before trying a smaller context",
+			launch: keepOnGPU,
 			want:   false,
 		},
 	}
