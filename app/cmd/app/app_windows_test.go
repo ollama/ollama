@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 )
 
 func TestLoginShortcut(t *testing.T) {
@@ -40,5 +41,27 @@ func TestLoginShortcut(t *testing.T) {
 	}
 	if err := link.SetEnabled(false); err != nil {
 		t.Fatalf("couldn't disable startup without the installer shortcut: %v", err)
+	}
+}
+
+func TestPrepareWindowsUpdate(t *testing.T) {
+	for _, ready := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			quit := false
+			prepareWindowsUpdate(func() bool {
+				<-release
+				return ready
+			}, func() { quit = true })
+			synctest.Wait()
+			if quit {
+				t.Fatal("quit before preparation finished")
+			}
+			close(release)
+			synctest.Wait()
+			if quit != ready {
+				t.Fatalf("helper ready = %v, quit = %v", ready, quit)
+			}
+		})
 	}
 }

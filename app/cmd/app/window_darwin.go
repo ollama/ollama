@@ -31,6 +31,9 @@ var pageFiles = ui.Page()
 // openUI shows the window at one of the app's paths, such as /settings, or
 // as it is with "/".
 func openUI(p string) {
+	if !appUpdater.WindowOpening() {
+		return
+	}
 	show(p)
 	var dev *C.char
 	if devMode {
@@ -55,6 +58,8 @@ func openAppsUI() {
 func closeUI() {
 	C.quitToMenuBar()
 }
+
+func hideForRestart(hide bool) { C.hideForRestart(C.bool(hide)) }
 
 // sendToPage sends the page an event.
 func sendToPage(event json.RawMessage) {

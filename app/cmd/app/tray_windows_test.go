@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/ollama/ollama/app/assets"
+	"github.com/ollama/ollama/app/ui"
 )
 
 type fakeApp struct {
@@ -44,10 +45,10 @@ func TestMenuItems(t *testing.T) {
 		}
 		return s
 	}
-	if got, want := titles(menuItems(false)), []string{"Open Ollama", "Settings", "", "View logs", "", "Quit Ollama"}; !slices.Equal(got, want) {
+	if got, want := titles(menuItems(ui.UpdateNone)), []string{"Open Ollama", "Settings", "", "View logs", "", "Quit Ollama"}; !slices.Equal(got, want) {
 		t.Errorf("menu = %q, want %q", got, want)
 	}
-	if got, want := titles(menuItems(true)), []string{"Open Ollama", "Settings", "", "Restart to update", "View logs", "", "Quit Ollama"}; !slices.Equal(got, want) {
+	if got, want := titles(menuItems(ui.UpdateReady)), []string{"Open Ollama", "Settings", "", "Restart to update", "View logs", "", "Quit Ollama"}; !slices.Equal(got, want) {
 		t.Errorf("menu with an update = %q, want %q", got, want)
 	}
 }
@@ -113,7 +114,14 @@ func TestEvents(t *testing.T) {
 
 	// Clicking the notification installs the update only once there is one.
 	tray.wndProc(0, trayMessage, 0, ninBalloonUserClick)
-	tray.update.Store(new(string))
+	tray.update.Store(&trayUpdate{state: ui.UpdateInstalling})
+	tray.wndProc(0, trayMessage, 0, ninBalloonUserClick)
+	if got := menuItems(tray.updateState())[3].title; got != "Preparing update…" {
+		t.Fatalf("busy menu action = %q", got)
+	}
+	tray.update.Store(&trayUpdate{state: ui.UpdateNone})
+	tray.wndProc(0, trayMessage, 0, ninBalloonUserClick)
+	tray.update.Store(&trayUpdate{state: ui.UpdateReady})
 	tray.wndProc(0, trayMessage, 0, ninBalloonUserClick)
 	if app.updates != 1 {
 		t.Errorf("updates = %d, want 1", app.updates)

@@ -111,7 +111,8 @@ type Server struct {
 	// page is the page the app asked to show, until the page asks.
 	page string
 	// update is set once an update is ready to install.
-	update *Update
+	update    *Update
+	updateSeq uint64
 	// signedOut is set while ollama.com last said the person isn't signed
 	// in, as the page last asked.
 	signedOut atomic.Bool
@@ -668,13 +669,15 @@ type State struct {
 	Page       string  `json:"page"`
 	Host       Can     `json:"host"`
 	Update     *Update `json:"update,omitempty"`
+	UpdateSeq  uint64  `json:"updateSeq"`
 }
 
 // Update is ready to install. Its version can be unknown at startup, until
 // the updater checks again.
 type Update struct {
-	Current string `json:"current"`
-	Version string `json:"version"`
+	Current    string `json:"current"`
+	Version    string `json:"version"`
+	Installing bool   `json:"installing,omitempty"`
 }
 
 type User struct {
@@ -709,6 +712,7 @@ func (s *Server) state(ctx context.Context) State {
 		Page:       page,
 		Host:       Can{Folders: s.Host.PickFolder != nil, Files: s.Host.PickFiles != nil, Updates: s.Host.AutoUpdate != nil, Reveal: s.Host.Reveal != nil},
 		Update:     s.update,
+		UpdateSeq:  s.updateSeq,
 	}
 }
 
@@ -721,15 +725,30 @@ func (s *Server) Show(page string) {
 	s.Events.Emit("app.show", map[string]any{"page": page})
 }
 
-// UpdateReady tells the page an update is ready to install.
-func (s *Server) UpdateReady(ver string) {
+type UpdateState string
+
+const (
+	UpdateNone       UpdateState = ""
+	UpdateReady      UpdateState = "ready"
+	UpdateInstalling UpdateState = "installing"
+)
+
+// SetUpdate keeps a newly opened page in sync with the tray during installation.
+func (s *Server) SetUpdate(state UpdateState, ver string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if ver == "" && s.update != nil {
-		return
+	if state == UpdateNone {
+		s.update = nil
+	} else {
+		if ver == "" && s.update != nil {
+			ver = s.update.Version
+		}
+		s.update = &Update{
+			Current: version.Version, Version: strings.TrimPrefix(ver, "v"),
+			Installing: state == UpdateInstalling,
+		}
 	}
-	s.update = &Update{Current: version.Version, Version: strings.TrimPrefix(ver, "v")}
-	s.Events.Emit("app.update", map[string]any{"update": s.update})
+	s.updateSeq = s.Events.Emit("app.update", map[string]any{"update": s.update})
 }
 
 // pull is a model as it downloads.

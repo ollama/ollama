@@ -289,6 +289,7 @@ static NSImage *ollamaApplicationIcon(void) {
         if (hidden || startHidden) {
             darwinStartHiddenTasks();
         } else {
+            darwinShowPendingUpdate();
             // A new chat, where onboarding happens too the first time, or
             // what an ollama:// link asked for.
             StartUI("/");
@@ -299,11 +300,6 @@ static NSImage *ollamaApplicationIcon(void) {
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)hasVisibleWindows {
     ShowUI();
     return YES;
-}
-
-- (void)showUpdateAvailable {
-    self.updateAvailable = YES;
-    [self refreshStatusItem];
 }
 
 - (void)aboutOllama {
@@ -362,7 +358,6 @@ static NSImage *ollamaApplicationIcon(void) {
 
 - (void)startUpdate {
     StartUpdate();
-    [NSApp activateIgnoringOtherApps:YES];
 }
 
 - (void)systemWillPowerOff:(NSNotification *)notification {
@@ -720,7 +715,7 @@ bool launchInstalledApp(const char *source, int moveLock) {
 
     if (flock(moveLock, LOCK_UN) != 0) {
         appLogInfo([NSString stringWithFormat:@"unable to release app move lock: %s", strerror(errno)]);
-    } else if (launchApp(SystemWidePath.UTF8String)) {
+    } else if (launchApp(SystemWidePath.UTF8String) > 0) {
         return true;
     }
     if (trashed && ![files moveItemAtURL:trashed toURL:original error:&error]) {
@@ -729,24 +724,32 @@ bool launchInstalledApp(const char *source, int moveLock) {
     return false;
 }
 
-bool launchApp(const char *appPath) {
+pid_t launchApp(const char *appPath) {
     pid_t pid = getpid();
     appLogInfo([NSString
         stringWithFormat:@"Launching %@ from PID=%d", @(appPath), pid]);
-    NSError *error = nil;
-    NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
+    __block pid_t launchedPID = 0;
+    void (^launch)(void) = ^{
+        NSURL *url = [NSURL fileURLWithPath:@(appPath)];
+        NSError *error = nil;
+#pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    NSRunningApplication *app =
-        [workspace launchApplicationAtURL:[NSURL fileURLWithPath:@(appPath)]
-                                  options:NSWorkspaceLaunchNewInstance |
-                                          NSWorkspaceLaunchDefault
-                            configuration:@{}
-                                    error:&error];
-    if (!app) {
-        appLogInfo([NSString stringWithFormat:@"unable to launch %@: %@", @(appPath), error]);
-        return false;
+        NSRunningApplication *app = [[NSWorkspace sharedWorkspace] launchApplicationAtURL:url
+            options:NSWorkspaceLaunchNewInstance | NSWorkspaceLaunchDefault
+            configuration:@{} error:&error];
+#pragma clang diagnostic pop
+        if (app == nil) {
+            appLogInfo([NSString stringWithFormat:@"Could not relaunch Ollama: %@", error]);
+            return;
+        }
+        launchedPID = app.processIdentifier;
+    };
+    if ([NSThread isMainThread]) {
+        launch();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), launch);
     }
-    return true;
+    return launchedPID;
 }
 
 int installSymlink(const char *cliPath) {
@@ -816,17 +819,24 @@ int installSymlink(const char *cliPath) {
     return 0;
 }
 
-void updateAvailable() {
+void setUpdateAvailable(bool available) {
     dispatch_async(dispatch_get_main_queue(), ^{
-      [appDelegate showUpdateAvailable];
+        appDelegate.updateAvailable = available;
+        [appDelegate refreshStatusItem];
     });
 }
 
-// requestUpdate installs the update as its menu item does, on the main thread.
-void requestUpdate() {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [appDelegate startUpdate];
-    });
+void showUpdateError(const char *text) {
+    @autoreleasepool {
+        NSString *message = @(text);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+            alert.messageText = @"Ollama update";
+            alert.informativeText = message;
+            [NSApp activateIgnoringOtherApps:YES];
+            [alert runModal];
+        });
+    }
 }
 
 void quit() {

@@ -22,9 +22,8 @@ func TestDockLaunchDuringMove(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(home, ".ollama"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	oldIsApp, oldKill := isApp, killOtherInstances
-	t.Cleanup(func() { isApp, killOtherInstances = oldIsApp, oldKill })
-	isApp = true
+	oldKill := killOtherInstances
+	t.Cleanup(func() { killOtherInstances = oldKill })
 	handoffs := 0
 	killOtherInstances = func(moving bool) error {
 		handoffs++
@@ -35,13 +34,13 @@ func TestDockLaunchDuringMove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prepareLaunch(launchOptions{}) || handoffs != 0 {
+	if prepareMacLaunch("/Applications/Ollama.app", launchOptions{}) || handoffs != 0 {
 		t.Fatal("Dock launch tried to stop the installer during the move")
 	}
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if !prepareLaunch(launchOptions{}) || handoffs != 1 {
+	if !prepareMacLaunch("/Applications/Ollama.app", launchOptions{}) || handoffs != 1 {
 		t.Fatal("installed app failed to start after the move")
 	}
 }
@@ -372,21 +371,19 @@ func TestRunAppSyncBarrierRequiresSettledEmptyList(t *testing.T) {
 
 func TestPrepareLaunch(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	oldIsApp, oldKill := isApp, killOtherInstances
+	oldKill := killOtherInstances
 	t.Cleanup(func() {
-		isApp, killOtherInstances = oldIsApp, oldKill
+		killOtherInstances = oldKill
 	})
 
-	isApp = false
 	killOtherInstances = func(bool) error {
 		t.Fatal("development build entered the packaged app handoff barrier")
 		return nil
 	}
-	if !prepareLaunch(launchOptions{allowMove: true}) {
+	if !prepareMacLaunch("", launchOptions{allowMove: true}) {
 		t.Fatal("development build did not continue startup")
 	}
 
-	isApp = true
 	tests := []struct {
 		name string
 		err  error
@@ -406,30 +403,29 @@ func TestPrepareLaunch(t *testing.T) {
 				}
 				return tt.err
 			}
-			if got := prepareLaunch(launchOptions{}); got != tt.want {
-				t.Fatalf("prepareLaunch() = %v, want %v", got, tt.want)
+			if got := prepareMacLaunch("/Applications/Ollama.app", launchOptions{}); got != tt.want {
+				t.Fatalf("prepareMacLaunch() = %v, want %v", got, tt.want)
 			}
 		})
 	}
 }
 
 func TestLoginLaunchLeavesRunningAppAlone(t *testing.T) {
-	oldIsApp, find, kill := isApp, darwinAppProcesses.discover, killOtherInstances
+	find, kill := darwinAppProcesses.discover, killOtherInstances
 	t.Cleanup(func() {
-		isApp, darwinAppProcesses.discover, killOtherInstances = oldIsApp, find, kill
+		darwinAppProcesses.discover, killOtherInstances = find, kill
 	})
-	isApp = true
 	killOtherInstances = func(bool) error {
 		t.Fatal("login launch attempted to take over the running app")
 		return nil
 	}
 	var running []appProcessIdentity
 	darwinAppProcesses.discover = func() ([]appProcessIdentity, error) { return running, nil }
-	if !prepareLaunch(launchOptions{startHidden: true, atLogin: true}) {
+	if !prepareMacLaunch("/Applications/Ollama.app", launchOptions{startHidden: true, atLogin: true}) {
 		t.Fatal("login launch stopped with no running app")
 	}
 	running = []appProcessIdentity{{pid: 42}}
-	if prepareLaunch(launchOptions{startHidden: true, atLogin: true}) {
+	if prepareMacLaunch("/Applications/Ollama.app", launchOptions{startHidden: true, atLogin: true}) {
 		t.Fatal("login launch continued with an app already running")
 	}
 }
@@ -442,4 +438,84 @@ func TestDarwinAppProcessRunningReportsExitedProcess(t *testing.T) {
 	if running {
 		t.Fatal("nonexistent process reported as running")
 	}
+}
+
+func TestWaitForReplacementHandoff(t *testing.T) {
+	launched := appProcessIdentity{pid: 42, startedAt: 100}
+	noStop := func(appProcessIdentity, appProcessStopMode) error {
+		t.Fatal("unexpected stop call")
+		return nil
+	}
+	t.Run("handoff received", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			handoff := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- waitForReplacementHandoff(launched, func(appProcessIdentity) (bool, error) { return true, nil }, noStop, handoff, 15*time.Second, 100*time.Millisecond)
+			}()
+			time.Sleep(200 * time.Millisecond)
+			close(handoff)
+			if err := <-done; err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	})
+	t.Run("early exit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			polls := 0
+			err := waitForReplacementHandoff(launched, func(appProcessIdentity) (bool, error) {
+				polls++
+				return polls < 2, nil
+			}, noStop, make(chan struct{}), 15*time.Second, 100*time.Millisecond)
+			if err == nil {
+				t.Fatal("expected error when replacement exits early")
+			}
+		})
+	})
+	t.Run("timeout stops gracefully", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			alive := true
+			var stops []appProcessStopMode
+			err := waitForReplacementHandoff(launched, func(appProcessIdentity) (bool, error) {
+				return alive, nil
+			}, func(p appProcessIdentity, mode appProcessStopMode) error {
+				if p != launched {
+					t.Fatalf("stopped unexpected process: %+v", p)
+				}
+				stops = append(stops, mode)
+				if mode == appProcessStopGracefully {
+					alive = false
+				}
+				return nil
+			}, make(chan struct{}), time.Second, 100*time.Millisecond)
+			if err == nil {
+				t.Fatal("expected timeout error when replacement never hands off")
+			}
+			if !slices.Equal(stops, []appProcessStopMode{appProcessStopGracefully}) || alive {
+				t.Fatalf("stops=%v alive=%v, want graceful stop only", stops, alive)
+			}
+		})
+	})
+	t.Run("timeout escalates to force kill", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			alive := true
+			var stops []appProcessStopMode
+			err := waitForReplacementHandoff(launched, func(appProcessIdentity) (bool, error) {
+				return alive, nil
+			}, func(p appProcessIdentity, mode appProcessStopMode) error {
+				stops = append(stops, mode)
+				if mode == appProcessStopForcefully {
+					alive = false
+				}
+				return nil
+			}, make(chan struct{}), time.Second, 100*time.Millisecond)
+			if err == nil {
+				t.Fatal("expected timeout error when replacement never hands off")
+			}
+			want := []appProcessStopMode{appProcessStopGracefully, appProcessStopForcefully}
+			if !slices.Equal(stops, want) || alive {
+				t.Fatalf("stops=%v alive=%v, want %v", stops, alive, want)
+			}
+		})
+	})
 }

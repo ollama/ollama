@@ -492,6 +492,7 @@ export function fake(emit: (e: Event) => void) {
     update: q.has("update")
       ? { current: "0.40.0", version: q.get("update")! }
       : undefined,
+    updateSeq: 0,
   };
   let startAtLogin = true;
   const settings = {

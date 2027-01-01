@@ -52,6 +52,9 @@ const (
 // openUI shows the window at one of the app's paths, such as /settings, or
 // as it is with "/".
 func openUI(p string) {
+	if !appUpdater.WindowOpening() {
+		return
+	}
 	show(p)
 	onUI(true, func(w *pageWindow) { w.show() })
 }
@@ -145,16 +148,6 @@ func ask(show func(windows.HWND)) {
 	}) {
 		<-done
 	}
-}
-
-// installUpdate installs the downloaded update as the tray's menu does, on
-// the tray's thread.
-func installUpdate() {
-	if t := app.tray.Load(); t != nil {
-		t.Install()
-		return
-	}
-	app.DoUpdate()
 }
 
 // The window's thread.

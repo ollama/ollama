@@ -29,7 +29,10 @@ import (
 	"github.com/ollama/ollama/app/version"
 )
 
-var appStore *store.Store
+var (
+	appStore   *store.Store
+	appUpdater *updater.Updater
+)
 
 const licensesFile = "LICENSES.txt"
 
@@ -51,6 +54,10 @@ type launchOptions struct {
 }
 
 func main() {
+	st := &store.Store{}
+	appStore = st
+	appUpdater = updater.New(st)
+
 	startHidden := false
 	atLogin := false
 	var urlSchemeRequest string
@@ -145,25 +152,15 @@ func main() {
 		checkAndHandleExistingInstance(urlSchemeRequest)
 	}
 
-	// Detect if this is a first start after an upgrade, in
-	// which case we need to do some cleanup
-	skipMove := atLogin
-	if _, err := os.Stat(updater.UpgradeMarkerFile); err == nil {
-		slog.Debug("first start after upgrade")
-		err = updater.DoPostUpgradeCleanup()
-		if err != nil {
-			slog.Error("failed to cleanup prior version", "error", err)
-		}
-		// We never prompt to move the app after an upgrade
-		skipMove = true
-		// Start hidden after updates to prevent UI from opening automatically
+	afterUpgrade := appUpdater.AfterUpgrade()
+	if afterUpgrade {
 		startHidden = true
 	}
 
 	if !prepareLaunch(launchOptions{
 		startHidden: startHidden,
 		atLogin:     atLogin,
-		allowMove:   !skipMove && !fastStartup,
+		allowMove:   !atLogin && !afterUpgrade && !fastStartup,
 	}) {
 		return
 	}
@@ -172,14 +169,12 @@ func main() {
 	// from /usr/local/bin/ollama to the app bundle
 	installSymlink()
 
-	st := &store.Store{}
 	if devMode {
 		if dbPath := strings.TrimSpace(os.Getenv("OLLAMA_APP_DB_PATH")); dbPath != "" {
 			st.DBPath = dbPath
 			slog.Debug("using development app database", "path", dbPath)
 		}
 	}
-	appStore = st
 
 	// In development the page comes from Vite's dev server, with hot reload.
 	if devMode {
@@ -211,8 +206,6 @@ func main() {
 		done <- osrv.Run(octx)
 	}()
 
-	upd := &updater.Updater{Store: st}
-
 	var login ui.LoginItem
 	if !devMode {
 		login = systemLoginItem()
@@ -234,21 +227,8 @@ func main() {
 				done <- osrv.Run(octx)
 			}()
 		},
-		AutoUpdate: func(on bool) {
-			if !on {
-				upd.CancelOngoingDownload()
-				return
-			}
-			if updater.IsUpdatePending() || updater.UpdateDownloaded {
-				UpdateAvailable("")
-			} else {
-				upd.TriggerImmediateCheck()
-			}
-		},
-		Update: func() error {
-			go installUpdate()
-			return nil
-		},
+		AutoUpdate:   func(bool) { appUpdater.PreferencesChanged() },
+		Update:       desktopUpdate.start,
 		Notify:       notify,
 		Reveal:       reveal,
 		OpenLicenses: openLicenses,
@@ -259,21 +239,6 @@ func main() {
 		return
 	}
 	go page.Events.Pump(sendToPage)
-
-	upd.StartBackgroundUpdaterChecker(ctx, UpdateAvailable)
-
-	// Check for pending updates on startup (show tray notification if update is ready)
-	if updater.IsUpdatePending() {
-		// On Windows, the tray is initialized in osRun(). Calling UpdateAvailable
-		// before that would dereference a nil tray callback.
-		// TODO: refactor so the update check runs after platform init on all platforms.
-		if runtime.GOOS == "windows" {
-			slog.Debug("update pending on startup, deferring tray notification until tray initialization")
-		} else {
-			slog.Debug("update pending on startup, showing tray notification")
-			UpdateAvailable("")
-		}
-	}
 
 	// capture SIGINT and SIGTERM signals and gracefully shutdown the app
 	signals := make(chan os.Signal, 1)
@@ -292,13 +257,19 @@ func main() {
 		slog.Debug("no URL scheme request to handle")
 	}
 
-	osRun(cancel, startHidden, urlSchemeRequest)
+	// Start notifications once the tray can receive them. Join the updater
+	// on shutdown so it cannot outlive the app or leave a half-written file.
+	var updates sync.WaitGroup
+	osRun(func() {
+		updates.Go(func() { appUpdater.Run(ctx, UpdateAvailable) })
+	}, startHidden, urlSchemeRequest)
 
 	slog.Info("stopping the chats")
 	closeChats()
 
 	slog.Info("shutting down ollama server")
 	cancel()
+	updates.Wait()
 	<-done
 }
 
@@ -321,41 +292,19 @@ func runInitialWindowsUI(
 	showUIFn("/")
 }
 
-func startHiddenTasks() {
-	// If an upgrade is ready and we're in hidden mode, perform it at startup.
-	// If we're not in hidden mode, we want to start as fast as possible and not
-	// slow the user down with an upgrade.
-	if updater.IsUpdatePending() {
-		if fastStartup {
-			// CLI triggered app startup use-case
-			slog.Info("deferring pending update for fast startup")
-		} else {
-			// Check if auto-update is enabled before automatically upgrading
-			settings, err := appStore.Settings()
-			if err != nil {
-				slog.Warn("failed to load settings for upgrade check", "error", err)
-			} else if !settings.AutoUpdateEnabled {
-				slog.Info("auto-update disabled, skipping automatic upgrade at startup")
-				// Still show tray notification so user knows update is ready
-				UpdateAvailable("")
-				return
-			}
-
-			if err := updater.DoUpgradeAtStartup(); err != nil { //nolint:staticcheck,nolintlint // DoUpgradeAtStartup may always return non-nil on Windows
-				slog.Info("unable to perform upgrade at startup", "error", err)
-				// Make sure the restart to upgrade menu shows so we can attempt an interactive upgrade to get authorization
-				UpdateAvailable("")
-			} else {
-				slog.Debug("launching new version...")
-				// TODO - consider a timer that aborts if this takes too long and we haven't been killed yet...
-				LaunchNewApp()
-				os.Exit(0)
-			}
-		}
+func startHiddenTasks() bool {
+	started, err := appUpdater.InstallAtStartup(fastStartup)
+	if err != nil {
+		slog.Info("unable to perform upgrade at startup", "error", err)
 	}
+	if !started {
+		// Offer manual installation when deferred or authorization is needed.
+		// A rejected download has already been removed.
+		appUpdater.NotifyPending(UpdateAvailable)
+	}
+	return started
 }
 
-// signedIn reports whether this computer is signed in to ollama.com.
 func signedIn() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

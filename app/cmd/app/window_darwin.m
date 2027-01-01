@@ -670,6 +670,19 @@ void quitToMenuBar(void) {
     }
 }
 
+void hideForRestart(bool hide) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      static BOOL hidden;
+      if (hide && pageWindow.window.visible) {
+          [pageWindow hide];
+          hidden = YES;
+      } else if (!hide && hidden) {
+          [pageWindow show];
+          hidden = NO;
+      }
+    });
+}
+
 void sendEvent(const char *json) {
     @autoreleasepool {
         NSString *e = [NSString stringWithUTF8String:json];

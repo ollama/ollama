@@ -8,6 +8,9 @@
 void openWindow(const char *devURL, bool inspectable);
 // quitToMenuBar hides the window and removes the app from the Dock and app switcher.
 void quitToMenuBar(void);
+// hideForRestart takes the window away as the new version opens. Pass false to
+// bring it back if that failed.
+void hideForRestart(bool hide);
 // setAppearance has the window light or dark, or with any other look, as the
 // Mac is.
 void setAppearance(const char *look);
