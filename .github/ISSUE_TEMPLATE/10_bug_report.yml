@@ -2,6 +2,10 @@ name: Bug report
 labels: [bug]
 description: Something isn't working right.
 body:
+  - type: markdown
+    attributes:
+      value: |
+        **Bug reports are public.** If you suspect a security vulnerability, [report it privately](https://github.com/ollama/ollama/security/advisories/new).
   - type: textarea
     id: description
     attributes:
@@ -13,7 +17,7 @@ body:
     id: logs
     attributes:
       label: Relevant log output
-      description: Please copy and paste any relevant log output. See [Troubleshooting Guide](https://github.com/ollama/ollama/blob/main/docs/troubleshooting.mdx#how-to-troubleshoot-issues) for details.
+      description: Paste only the relevant lines from your [logs](https://github.com/ollama/ollama/blob/main/docs/troubleshooting.mdx). Remove API keys, tokens, and private prompts before sharing.
       render: shell
     validations:
       required: false
