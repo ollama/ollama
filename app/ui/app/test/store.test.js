@@ -829,6 +829,28 @@ test("a deletion is final only when its Undo offer ends", async () => {
   assert.deepEqual(forgotten, ["a", "b"]);
 });
 
+test("a deleted chat keeps its draft only while Undo is offered", async () => {
+  const draft = { text: "unsent", files: [photo] };
+  page.draft("deleted", draft);
+  await page.remove("deleted");
+  assert.deepEqual(page.draftOf("deleted"), draft);
+  mock.timers.tick(7000);
+  assert.deepEqual(page.draftOf("deleted"), { text: "", files: [] });
+});
+
+test("a late file read cannot restore a permanently deleted draft", async () => {
+  let read;
+  await page.openChat("removed");
+  const added = page.addFiles(new Promise((r) => (read = r)));
+  await page.remove("removed");
+  await page.openChat("b");
+  page.toast("Another message");
+  read([photo]);
+  await added;
+  assert.deepEqual(page.draftOf("removed"), { text: "", files: [] });
+  assert.deepEqual(page.draftOf("b"), { text: "", files: [] });
+});
+
 test("an incognito chat's unsent message goes with it", async () => {
   await page.openChat("ghost");
   page.draft("ghost", { text: "a secret", files: [photo] });
