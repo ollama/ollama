@@ -88,25 +88,27 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [LangOptions]
 DialogFontSize=12
 
+; Install next to the version in use. SwitchVersion puts the new files in place
+; once they're all there, so a failed Setup leaves the old version working.
 [Files]
 #if FileExists("..\dist\windows-ollama-app-amd64.exe")
-Source: "..\dist\windows-ollama-app-amd64.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}" ;Check: not IsArm64();  Flags: ignoreversion 64bit; BeforeInstall: TaskKill('{#MyAppExeName}')
-Source: "..\dist\windows-amd64\ollama.exe"; DestDir: "{app}"; Check: not IsArm64(); Flags: ignoreversion 64bit; BeforeInstall: TaskKill('ollama.exe')
-Source: "..\dist\windows-amd64\lib\ollama\*"; Excludes: "\mlx_*\*"; DestDir: "{app}\lib\ollama\"; Check: not IsArm64(); Flags: ignoreversion 64bit recursesubdirs
+Source: "..\dist\windows-ollama-app-amd64.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}.new" ;Check: not IsArm64();  Flags: ignoreversion 64bit
+Source: "..\dist\windows-amd64\ollama.exe"; DestDir: "{app}"; DestName: "ollama.exe.new"; Check: not IsArm64(); Flags: ignoreversion 64bit
+Source: "..\dist\windows-amd64\lib\ollama\*"; Excludes: "\mlx_*\*"; DestDir: "{app}\lib\ollama.new\"; Check: not IsArm64(); Flags: ignoreversion 64bit recursesubdirs
 #endif
 
 ; For local development, rely on binary compatibility at runtime since we can't cross compile
 #if FileExists("..\dist\windows-ollama-app-arm64.exe")
-Source: "..\dist\windows-ollama-app-arm64.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}" ;Check: IsArm64();  Flags: ignoreversion 64bit; BeforeInstall: TaskKill('{#MyAppExeName}')
+Source: "..\dist\windows-ollama-app-arm64.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}.new" ;Check: IsArm64();  Flags: ignoreversion 64bit
 #else 
-Source: "..\dist\windows-ollama-app-amd64.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}" ;Check: IsArm64();  Flags: ignoreversion 64bit; BeforeInstall: TaskKill('{#MyAppExeName}')
+Source: "..\dist\windows-ollama-app-amd64.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}.new" ;Check: IsArm64();  Flags: ignoreversion 64bit
 #endif
 
 #if FileExists("..\dist\windows-arm64\ollama.exe")
-Source: "..\dist\windows-arm64\ollama.exe"; DestDir: "{app}"; Check: IsArm64(); Flags: ignoreversion 64bit; BeforeInstall: TaskKill('ollama.exe')
+Source: "..\dist\windows-arm64\ollama.exe"; DestDir: "{app}"; DestName: "ollama.exe.new"; Check: IsArm64(); Flags: ignoreversion 64bit
 #endif
 #if DirExists("..\dist\windows-arm64\lib\ollama")
-Source: "..\dist\windows-arm64\lib\ollama\*"; DestDir: "{app}\lib\ollama\"; Check: IsArm64(); Flags: ignoreversion 64bit recursesubdirs
+Source: "..\dist\windows-arm64\lib\ollama\*"; DestDir: "{app}\lib\ollama.new\"; Check: IsArm64(); Flags: ignoreversion 64bit recursesubdirs
 #endif
 
 Source: ".\assets\app.ico"; DestDir: "{app}"; Flags: ignoreversion
@@ -136,13 +138,18 @@ Filename: "{cmd}"; Parameters: "/c timeout 5"; Flags: runhidden
 Type: filesandordirs; Name: "{%TEMP}\ollama*"
 Type: filesandordirs; Name: "{%LOCALAPPDATA}\Ollama"
 Type: filesandordirs; Name: "{%LOCALAPPDATA}\Programs\Ollama"
+; The uninstaller only knows the names from before SwitchVersion.
+Type: files; Name: "{app}\{#MyAppExeName}"
+Type: files; Name: "{app}\ollama.exe"
+Type: filesandordirs; Name: "{app}\lib"
+Type: dirifempty; Name: "{app}"
 Type: filesandordirs; Name: "{%USERPROFILE}\.ollama\history"
 Type: filesandordirs; Name: "{userstartup}\{#MyAppName}.lnk"
 ; NOTE: if the user has a custom OLLAMA_MODELS it will be preserved
 
 [InstallDelete]
 Type: filesandordirs; Name: "{%TEMP}\ollama*"
-Type: filesandordirs; Name: "{app}\lib\ollama"
+Type: filesandordirs; Name: "{app}\lib\ollama.new"
 
 [Messages]
 WizardReady=Ollama
@@ -361,4 +368,81 @@ begin
     if FileName <> '{#LlamaServerExeName}' then begin
       Exec('taskkill.exe', '/f /t /im "{#LlamaServerExeName}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end;
+end;
+
+function Exists(Path: String): Boolean;
+begin
+  Result := DirExists(Path) or FileExists(Path);
+end;
+
+procedure Remove(Path: String);
+begin
+  if DirExists(Path) then
+    DelTree(Path, True, True, True)
+  else
+    DeleteFile(Path);
+end;
+
+{ Programs take a moment to exit, and a virus scanner can hold a file. }
+function Move(Source, Dest: String): Boolean;
+var
+  Tries: Integer;
+begin
+  Tries := 0;
+  Result := RenameFile(Source, Dest);
+  while not Result do begin
+    Tries := Tries + 1;
+    if Tries mod 20 = 0 then begin
+      Log(Format('Failed to move %s to %s', [Source, Dest]));
+      if SuppressibleMsgBox('A file in Ollama''s folder is still in use. Close any program using it, then try again.',
+        mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then exit;
+    end;
+    Sleep(500);
+    Result := RenameFile(Source, Dest);
+  end;
+end;
+
+var
+  SwitchFailed: Boolean;
+
+procedure SwitchVersion();
+var
+  Paths: TStringList;
+  I: Integer;
+begin
+  Paths := TStringList.Create;
+  Paths.Add(ExpandConstant('{app}\lib\ollama'));
+  Paths.Add(ExpandConstant('{app}\ollama.exe'));
+  Paths.Add(ExpandConstant('{app}\{#MyAppExeName}'));
+  TaskKill('{#MyAppExeName}');
+  TaskKill('ollama.exe');
+  for I := 0 to Paths.Count - 1 do begin
+    Remove(Paths[I] + '.old');
+    if not SwitchFailed and Exists(Paths[I]) then
+      SwitchFailed := not Move(Paths[I], Paths[I] + '.old');
+    if not SwitchFailed and Exists(Paths[I] + '.new') then
+      SwitchFailed := not Move(Paths[I] + '.new', Paths[I]);
+  end;
+  for I := 0 to Paths.Count - 1 do begin
+    if SwitchFailed and Exists(Paths[I] + '.old') then begin
+      RenameFile(Paths[I], Paths[I] + '.new');
+      if not RenameFile(Paths[I] + '.old', Paths[I]) then
+        Log(Format('Failed to put back %s', [Paths[I]]));
+    end;
+    Remove(Paths[I] + '.new');
+    if not SwitchFailed then
+      Remove(Paths[I] + '.old');
+  end;
+  Paths.Free;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then SwitchVersion();
+end;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  Result := 0;
+  if SwitchFailed then Result := 4; { as for any other failed installation }
 end;
