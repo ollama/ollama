@@ -2,6 +2,10 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
+	"math/big"
+	"strconv"
 	"testing"
 )
 
@@ -53,7 +57,14 @@ func TestOptionalIntArg(t *testing.T) {
 		{name: "whole decimal", args: map[string]any{"key": json.Number("3.0")}, want: 3, wantOK: true},
 		{name: "whole exponent", args: map[string]any{"key": json.Number("1e3")}, want: 1000, wantOK: true},
 		{name: "zero huge exponent", args: map[string]any{"key": json.Number("0e400")}, want: 0, wantOK: true},
+		{name: "fraction rounded to whole", args: map[string]any{"key": json.Number("1.00000000000000001")}, wantOK: true, wantErr: "key must be a whole number"},
+		{name: "nonzero underflow", args: map[string]any{"key": json.Number("1e-400")}, wantOK: true, wantErr: "key must be a whole number"},
+		{name: "nonzero huge negative exponent", args: map[string]any{"key": json.Number("1e-1000000000")}, wantOK: true, wantErr: "key must be a whole number"},
+		{name: "whole decimal shifted left", args: map[string]any{"key": json.Number("1200e-2")}, want: 12, wantOK: true},
+		{name: "zero unbounded exponent", args: map[string]any{"key": json.Number("-0.0e9999999999999999999999")}, want: 0, wantOK: true},
 		{name: "fractional number", args: map[string]any{"key": json.Number("1.5")}, wantOK: true, wantErr: "key must be a whole number"},
+		{name: "max int decimal", args: map[string]any{"key": json.Number(strconv.Itoa(math.MaxInt) + ".0")}, want: math.MaxInt, wantOK: true},
+		{name: "min int exponent", args: map[string]any{"key": json.Number(strconv.Itoa(math.MinInt) + "e0")}, want: math.MinInt, wantOK: true},
 		{name: "oversized number", args: map[string]any{"key": json.Number("9223372036854775808")}, wantOK: true, wantErr: "key must be a whole number"},
 		{name: "huge exponent", args: map[string]any{"key": json.Number("1e1000000000")}, wantOK: true, wantErr: "key must be a whole number"},
 		{name: "whole float", args: map[string]any{"key": float64(42)}, want: 42, wantOK: true},
@@ -82,6 +93,28 @@ func TestOptionalIntArg(t *testing.T) {
 				t.Fatalf("OptionalIntArg() = %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestOptionalIntArgExactDecimals(t *testing.T) {
+	for _, whole := range []string{"0", "1", "-1", "12", "-12", "9007199254740992", "9007199254740993", strconv.Itoa(math.MaxInt), strconv.Itoa(math.MinInt)} {
+		for _, fraction := range []string{"", ".0", ".01", ".99", ".00000000000000001", ".99999999999999999"} {
+			for exp := -8; exp <= 8; exp++ {
+				text := fmt.Sprintf("%s%se%d", whole, fraction, exp)
+				exact, ok := new(big.Rat).SetString(text)
+				if !ok {
+					t.Fatalf("invalid test number %s", text)
+				}
+				wantOK := exact.IsInt() && exact.Num().IsInt64()
+				want := int(exact.Num().Int64())
+				wantOK = wantOK && int64(want) == exact.Num().Int64()
+
+				got, supplied, err := OptionalIntArg(map[string]any{"key": json.Number(text)}, "key")
+				if !supplied || (err == nil) != wantOK || wantOK && got != want {
+					t.Errorf("%s: got (%d, %v, %v), expected integer %d (valid=%v)", text, got, supplied, err, want, wantOK)
+				}
+			}
+		}
 	}
 }
 
