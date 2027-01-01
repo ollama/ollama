@@ -122,6 +122,12 @@
             ]
           },
           {
+            "group": "Tutorials",
+            "pages": [
+              "/tutorials/game-world-generation"
+            ]
+          },
+          {
             "group": "Capabilities",
             "pages": [
               "/capabilities/streaming",
