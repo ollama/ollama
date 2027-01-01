@@ -374,7 +374,11 @@ func tryCachedBootstrapDevices(
 		return nil, false
 	}
 
-	live := probeBootstrapCandidate(ctx, candidate, nil, bootstrapTimeoutFor(platform.goos), probe)
+	live, err := probeBootstrapCandidate(ctx, candidate, nil, bootstrapTimeoutFor(platform.goos), probe)
+	if err != nil {
+		slog.Debug("GPU backend hint probe failed; falling back to full discovery", "backend", hint.Backend, "error", err)
+		return nil, false
+	}
 	if len(live) != 1 || !hintMatchesDevice(live[0], candidate, hint) {
 		slog.Debug("GPU backend hint probe did not match cached device", "backend", hint.Backend, "devices", len(live))
 		return nil, false

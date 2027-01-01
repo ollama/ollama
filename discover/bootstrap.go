@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ollama/ollama/envconfig"
@@ -22,7 +23,7 @@ type bootstrapCandidate struct {
 }
 
 type (
-	probeDevicesFunc     func(firstAttemptCtx, retryParentCtx context.Context, timeout time.Duration, ollamaLibDirs []string, extraEnvs map[string]string) []ml.DeviceInfo
+	probeDevicesFunc     func(firstAttemptCtx, retryParentCtx context.Context, timeout time.Duration, ollamaLibDirs []string, extraEnvs map[string]string) ([]ml.DeviceInfo, error)
 	validationResultFunc func([]ml.DeviceInfo) bool
 )
 
@@ -73,14 +74,14 @@ func probeBootstrapCandidate(
 	extraEnvs map[string]string,
 	timeout time.Duration,
 	probe probeDevicesFunc,
-) []ml.DeviceInfo {
+) ([]ml.DeviceInfo, error) {
 	ctx1stPass, cancel := context.WithTimeout(ctx, timeout)
-	discovered := probe(ctx1stPass, ctx, timeout, candidate.dirs, extraEnvs)
+	defer cancel()
+	discovered, err := probe(ctx1stPass, ctx, timeout, candidate.dirs, extraEnvs)
 	if filepath.Base(candidate.dirs[len(candidate.dirs)-1]) == "cuda_v12" {
 		discovered = filterOldCUDADriver(ctx, discovered)
 	}
-	cancel()
-	return discovered
+	return discovered, err
 }
 
 func discoverBootstrapDevices(
@@ -93,6 +94,18 @@ func discoverBootstrapDevices(
 		return devices
 	}
 
+	// A hint is only safe to save when every CUDA probe completed. A failed or
+	// timed out probe can return no devices, which is indistinguishable from a
+	// backend that found no GPU and could cache an older backend by mistake.
+	var cudaProbeFailed atomic.Bool
+	trackedProbe := func(firstAttemptCtx, retryParentCtx context.Context, timeout time.Duration, ollamaLibDirs []string, extraEnvs map[string]string) ([]ml.DeviceInfo, error) {
+		discovered, err := probe(firstAttemptCtx, retryParentCtx, timeout, ollamaLibDirs, extraEnvs)
+		if err != nil && len(ollamaLibDirs) > 0 && validBackendName(filepath.Base(ollamaLibDirs[len(ollamaLibDirs)-1])) {
+			cudaProbeFailed.Store(true)
+		}
+		return discovered, err
+	}
+
 	// For our initial discovery pass, we gather all the known GPUs through
 	// all the libraries that were detected. This pass may include GPUs that
 	// are enumerated, but not actually supported.
@@ -101,11 +114,17 @@ func discoverBootstrapDevices(
 	timeout := bootstrapTimeoutFor(platform.goos)
 	var discovered []ml.DeviceInfo
 	for _, candidate := range candidates {
-		discovered = append(discovered, probeBootstrapCandidate(ctx, candidate, nil, timeout, probe)...)
+		candidateDevices, err := probeBootstrapCandidate(ctx, candidate, nil, timeout, trackedProbe)
+		if err != nil {
+			slog.Debug("bootstrap GPU discovery probe failed", "backend", candidate.backend, "error", err)
+		}
+		discovered = append(discovered, candidateDevices...)
 	}
 
-	devices := finalizeBootstrapDevices(ctx, discovered, probe, nil)
-	saveBackendHintBestEffort(platform, candidates, devices)
+	devices := finalizeBootstrapDevices(ctx, discovered, trackedProbe, nil)
+	if !cudaProbeFailed.Load() {
+		saveBackendHintBestEffort(platform, candidates, devices)
+	}
 	return devices
 }
 
@@ -143,8 +162,16 @@ func finalizeBootstrapDevices(ctx context.Context, firstPass []ml.DeviceInfo, pr
 			defer wg.Done()
 			extraEnvs := ml.GetDevicesEnv(devices[i : i+1])
 			devices[i].AddInitValidation(extraEnvs)
-			validated := probe(ctx2ndPass, ctx, 30*time.Second, devices[i].LibraryPath, extraEnvs)
-			if len(validated) == 0 || (validate != nil && !validate(validated)) {
+			validated, probeErr := probe(ctx2ndPass, ctx, 30*time.Second, devices[i].LibraryPath, extraEnvs)
+			if probeErr != nil {
+				slog.Debug("device validation probe failed",
+					"id", devices[i].ID,
+					"libdir", devices[i].LibraryPath[len(devices[i].LibraryPath)-1],
+					"library", devices[i].Library,
+					"error", probeErr,
+				)
+			}
+			if probeErr != nil || len(validated) == 0 || (validate != nil && !validate(validated)) {
 				slog.Debug("filtering device which didn't fully initialize",
 					"id", devices[i].ID,
 					"libdir", devices[i].LibraryPath[len(devices[i].LibraryPath)-1],

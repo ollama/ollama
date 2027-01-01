@@ -23,10 +23,10 @@ type testProbeCall struct {
 type testProbeRecorder struct {
 	mu      sync.Mutex
 	calls   []testProbeCall
-	handler func(testProbeCall) []ml.DeviceInfo
+	handler func(testProbeCall) ([]ml.DeviceInfo, error)
 }
 
-func (r *testProbeRecorder) probe(_ context.Context, _ context.Context, _ time.Duration, dirs []string, extraEnvs map[string]string) []ml.DeviceInfo {
+func (r *testProbeRecorder) probe(_ context.Context, _ context.Context, _ time.Duration, dirs []string, extraEnvs map[string]string) ([]ml.DeviceInfo, error) {
 	call := testProbeCall{dirs: append([]string(nil), dirs...), backend: filepath.Base(dirs[len(dirs)-1])}
 	if extraEnvs != nil {
 		call.extraEnvs = make(map[string]string, len(extraEnvs))
@@ -40,7 +40,7 @@ func (r *testProbeRecorder) probe(_ context.Context, _ context.Context, _ time.D
 	return r.handler(call)
 }
 
-func (r *testProbeRecorder) reset(handler func(testProbeCall) []ml.DeviceInfo) {
+func (r *testProbeRecorder) reset(handler func(testProbeCall) ([]ml.DeviceInfo, error)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls = nil
@@ -138,11 +138,11 @@ func testVulkanProbeDevice(dirs []string, freeMemory, totalMemory uint64) ml.Dev
 	}
 }
 
-func defaultTestProbe(call testProbeCall) []ml.DeviceInfo {
+func defaultTestProbe(call testProbeCall) ([]ml.DeviceInfo, error) {
 	if call.backend == "vulkan" {
-		return []ml.DeviceInfo{testVulkanProbeDevice(call.dirs, 50<<20, 100<<20)}
+		return []ml.DeviceInfo{testVulkanProbeDevice(call.dirs, 50<<20, 100<<20)}, nil
 	}
-	return []ml.DeviceInfo{testCUDAProbeDevice(call.dirs, 50<<20, 100<<20)}
+	return []ml.DeviceInfo{testCUDAProbeDevice(call.dirs, 50<<20, 100<<20)}, nil
 }
 
 func (e *testHintEnv) seedHint(t *testing.T) gpuDiscoveryHint {
@@ -203,11 +203,11 @@ func TestBackendHintHitProbesOnlyCachedBackendWithFreshMemory(t *testing.T) {
 
 	// Candidate order can change between daemon starts.
 	env.candidates[0], env.candidates[1] = env.candidates[1], env.candidates[0]
-	env.probe.reset(func(call testProbeCall) []ml.DeviceInfo {
+	env.probe.reset(func(call testProbeCall) ([]ml.DeviceInfo, error) {
 		if call.extraEnvs["GGML_CUDA_INIT"] == "1" {
-			return []ml.DeviceInfo{testCUDAProbeDevice(call.dirs, 99<<20, 100<<20)}
+			return []ml.DeviceInfo{testCUDAProbeDevice(call.dirs, 99<<20, 100<<20)}, nil
 		}
-		return []ml.DeviceInfo{testCUDAProbeDevice(call.dirs, 77<<20, 100<<20)}
+		return []ml.DeviceInfo{testCUDAProbeDevice(call.dirs, 77<<20, 100<<20)}, nil
 	})
 	devices := discoverBootstrapDevices(t.Context(), env.platform, env.candidates, env.probe.probe)
 	if len(devices) != 1 {
@@ -263,14 +263,14 @@ func TestBackendHintValidationResultFallback(t *testing.T) {
 			env.seedHint(t)
 
 			phase := 0
-			env.probe.reset(func(call testProbeCall) []ml.DeviceInfo {
+			env.probe.reset(func(call testProbeCall) ([]ml.DeviceInfo, error) {
 				if phase == 0 && call.backend == "cuda_v13" && len(call.extraEnvs) == 0 {
 					phase = 1
-					return []ml.DeviceInfo{testCUDAProbeDevice(call.dirs, 77<<20, 100<<20)}
+					return []ml.DeviceInfo{testCUDAProbeDevice(call.dirs, 77<<20, 100<<20)}, nil
 				}
 				if phase == 1 && call.backend == "cuda_v13" && call.extraEnvs["GGML_CUDA_INIT"] == "1" {
 					phase = 2
-					return tt.result(call)
+					return tt.result(call), nil
 				}
 				return defaultTestProbe(call)
 			})
@@ -431,44 +431,44 @@ func TestBackendHintInvalidationFallback(t *testing.T) {
 func TestBackendHintPersistenceEligibility(t *testing.T) {
 	tests := []struct {
 		name      string
-		setup     func(t *testing.T, env *testHintEnv, handler *func(testProbeCall) []ml.DeviceInfo)
+		setup     func(t *testing.T, env *testHintEnv, handler *func(testProbeCall) ([]ml.DeviceInfo, error))
 		wantCache bool
 	}{
 		{name: "eligible Windows single NVIDIA CUDA", wantCache: true},
 		{
 			name: "non-Windows",
-			setup: func(_ *testing.T, env *testHintEnv, _ *func(testProbeCall) []ml.DeviceInfo) {
+			setup: func(_ *testing.T, env *testHintEnv, _ *func(testProbeCall) ([]ml.DeviceInfo, error)) {
 				env.platform.goos = "linux"
 			},
 		},
 		{
 			name: "override",
-			setup: func(_ *testing.T, env *testHintEnv, _ *func(testProbeCall) []ml.DeviceInfo) {
+			setup: func(_ *testing.T, env *testHintEnv, _ *func(testProbeCall) ([]ml.DeviceInfo, error)) {
 				env.platform.overridesPresent = true
 			},
 		},
 		{
 			name: "single backend candidate",
-			setup: func(_ *testing.T, env *testHintEnv, _ *func(testProbeCall) []ml.DeviceInfo) {
+			setup: func(_ *testing.T, env *testHintEnv, _ *func(testProbeCall) ([]ml.DeviceInfo, error)) {
 				env.candidates = env.candidates[1:2]
 			},
 		},
 		{
 			name: "uncertain display inventory",
-			setup: func(_ *testing.T, env *testHintEnv, _ *func(testProbeCall) []ml.DeviceInfo) {
+			setup: func(_ *testing.T, env *testHintEnv, _ *func(testProbeCall) ([]ml.DeviceInfo, error)) {
 				env.platform.displayErr = errors.New("multiple present display devices")
 			},
 		},
 		{
 			name: "multi-GPU result",
-			setup: func(_ *testing.T, env *testHintEnv, handler *func(testProbeCall) []ml.DeviceInfo) {
+			setup: func(_ *testing.T, env *testHintEnv, handler *func(testProbeCall) ([]ml.DeviceInfo, error)) {
 				env.candidates = env.candidates[:2]
-				*handler = func(call testProbeCall) []ml.DeviceInfo {
+				*handler = func(call testProbeCall) ([]ml.DeviceInfo, error) {
 					first := testCUDAProbeDevice(call.dirs, 50<<20, 100<<20)
 					second := testCUDAProbeDevice(call.dirs, 40<<20, 90<<20)
 					second.ID = "1"
 					second.PCIID = "0000:02:00.0"
-					return []ml.DeviceInfo{first, second}
+					return []ml.DeviceInfo{first, second}, nil
 				}
 			},
 		},
@@ -508,6 +508,119 @@ func TestBackendHintBestEffortSaveFailure(t *testing.T) {
 	devices := discoverBootstrapDevices(t.Context(), env.platform, env.candidates, env.probe.probe)
 	if len(devices) != 1 || devices[0].Library != "CUDA" {
 		t.Fatalf("discovery = %#v, want single CUDA device", devices)
+	}
+}
+
+func TestBackendHintNotSavedWhenCUDAProbeFails(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		timeout bool
+	}{
+		{name: "probe error"},
+		{name: "probe timeout", timeout: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newTestHintEnv(t)
+			env.probe.reset(func(call testProbeCall) ([]ml.DeviceInfo, error) {
+				if call.backend == "cuda_v13" {
+					if tt.timeout {
+						return nil, context.DeadlineExceeded
+					}
+					return nil, errors.New("probe failed")
+				}
+				return defaultTestProbe(call)
+			})
+			devices := discoverBootstrapDevices(t.Context(), env.platform, env.candidates, env.probe.probe)
+			if len(devices) != 1 || devices[0].Library != "CUDA" {
+				t.Fatalf("discovery = %#v, want single usable CUDA device", devices)
+			}
+			if backend := filepath.Base(devices[0].LibraryPath[len(devices[0].LibraryPath)-1]); backend != "cuda_v12" {
+				t.Fatalf("discovery backend = %q, want usable fallback cuda_v12", backend)
+			}
+			if _, err := os.Stat(env.cachePath); !os.IsNotExist(err) {
+				t.Fatalf("cache exists or stat failed unexpectedly: %v", err)
+			}
+			calls := env.probe.snapshot()
+			assertAllBackendsProbed(t, env.candidates[:2], calls)
+		})
+	}
+}
+
+func TestBackendHintNotSavedWhenCUDAValidationFails(t *testing.T) {
+	env := newTestHintEnv(t)
+	env.probe.reset(func(call testProbeCall) ([]ml.DeviceInfo, error) {
+		if call.backend == "cuda_v13" && call.extraEnvs["GGML_CUDA_INIT"] == "1" {
+			return nil, errors.New("validation probe failed")
+		}
+		return defaultTestProbe(call)
+	})
+	devices := discoverBootstrapDevices(t.Context(), env.platform, env.candidates, env.probe.probe)
+	if len(devices) != 1 || devices[0].Library != "CUDA" {
+		t.Fatalf("discovery = %#v, want single usable CUDA device", devices)
+	}
+	if backend := filepath.Base(devices[0].LibraryPath[len(devices[0].LibraryPath)-1]); backend != "cuda_v12" {
+		t.Fatalf("discovery backend = %q, want usable fallback cuda_v12", backend)
+	}
+	if _, err := os.Stat(env.cachePath); !os.IsNotExist(err) {
+		t.Fatalf("cache exists or stat failed unexpectedly: %v", err)
+	}
+}
+
+func TestBackendHintSavedWhenNonCUDAProbeFails(t *testing.T) {
+	env := newTestHintEnv(t)
+	env.probe.reset(func(call testProbeCall) ([]ml.DeviceInfo, error) {
+		if call.backend == "vulkan" {
+			return nil, errors.New("vulkan probe failed")
+		}
+		return defaultTestProbe(call)
+	})
+	devices := discoverBootstrapDevices(t.Context(), env.platform, env.candidates, env.probe.probe)
+	if len(devices) != 1 || devices[0].Library != "CUDA" {
+		t.Fatalf("discovery = %#v, want single CUDA device", devices)
+	}
+	if _, err := loadGPUHints(env.cachePath); err != nil {
+		t.Fatalf("load hint: %v", err)
+	}
+}
+
+func TestBackendHintProbeFailureFallsBackToFullDiscovery(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		timeout bool
+	}{
+		{name: "probe error"},
+		{name: "probe timeout", timeout: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newTestHintEnv(t)
+			hint := env.seedHint(t)
+			if hint.Backend != "cuda_v13" {
+				t.Fatalf("seed backend = %q, want cuda_v13", hint.Backend)
+			}
+			phase := 0
+			env.probe.reset(func(call testProbeCall) ([]ml.DeviceInfo, error) {
+				if phase == 0 && call.backend == hint.Backend && len(call.extraEnvs) == 0 {
+					phase = 1
+					if tt.timeout {
+						return nil, context.DeadlineExceeded
+					}
+					return nil, errors.New("hint probe failed")
+				}
+				return defaultTestProbe(call)
+			})
+			devices := discoverBootstrapDevices(t.Context(), env.platform, env.candidates, env.probe.probe)
+			if phase != 1 {
+				t.Fatal("cached hint probe did not run")
+			}
+			if len(devices) != 1 || devices[0].Library != "CUDA" {
+				t.Fatalf("fallback discovery = %#v, want single CUDA device", devices)
+			}
+			calls := env.probe.snapshot()
+			if len(calls) != 6 {
+				t.Fatalf("probe calls = %d, want 6 (failed hint probe + full discovery): %#v", len(calls), calls)
+			}
+			assertAllBackendsProbed(t, env.candidates, calls)
+		})
 	}
 }
 
