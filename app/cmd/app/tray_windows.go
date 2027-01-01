@@ -86,6 +86,7 @@ type trayIcon struct {
 
 	icon, balloonIcon windows.Handle
 	notified          bool // the update has been announced
+	hidden            bool // the progress window stands in for the icon
 	taskbarCreated    uint32
 }
 
@@ -146,14 +147,7 @@ func newTrayIcon(app trayApp) (*trayIcon, error) {
 // Run serves the tray's window until Quit. Call it on the goroutine that
 // called New.
 func (t *trayIcon) Run() {
-	var m msg
-	for {
-		if r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0); int32(r) <= 0 {
-			return
-		}
-		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
-		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
-	}
+	runMessageLoop()
 }
 
 // Quit removes the icon and ends Run. Any goroutine may call it.
@@ -162,13 +156,25 @@ func (t *trayIcon) Quit() {
 }
 
 type trayUpdate struct {
-	state   ui.UpdateState
-	version string
+	state    ui.UpdateState
+	version  string
+	progress bool // the progress window is on screen
 }
 
 func (t *trayIcon) setUpdate(state ui.UpdateState, ver string) {
 	t.update.Store(&trayUpdate{state: state, version: ver})
 	procPostMessageW.Call(uintptr(t.hwnd), updateMessage, 0, 0)
+}
+
+// progressShown takes the icon away until the update's state changes again.
+func (t *trayIcon) progressShown() {
+	t.update.Store(&trayUpdate{state: ui.UpdateInstalling, progress: true})
+	procPostMessageW.Call(uintptr(t.hwnd), updateMessage, 0, 0)
+}
+
+func (t *trayIcon) updateProgress() bool {
+	update := t.update.Load()
+	return update != nil && update.progress
 }
 
 func (t *trayIcon) updateState() ui.UpdateState {
@@ -251,8 +257,8 @@ func (t *trayIcon) wndProc(hwnd windows.HWND, message uint32, wparam, lparam uin
 	default:
 		if message == t.taskbarCreated && message != 0 {
 			// Explorer restarted, and the icon went with it.
-			if err := t.add(); err != nil {
-				slog.Warn("failed to add the tray icon again", "error", err)
+			if !t.hidden {
+				t.addAgain()
 			}
 			return 0
 		}
@@ -285,6 +291,12 @@ func (t *trayIcon) add() error {
 	}
 	nid.version = notifyIconVersion4
 	return shellNotifyIcon(nimSetVersion, nid)
+}
+
+func (t *trayIcon) addAgain() {
+	if err := t.add(); err != nil {
+		slog.Warn("failed to add the tray icon again", "error", err)
+	}
 }
 
 func (t *trayIcon) remove() {
@@ -345,6 +357,14 @@ func (t *trayIcon) metric(index uintptr) int {
 // after a cancelled or failed installation should not show a new balloon.
 func (t *trayIcon) announceUpdate() {
 	update := t.update.Load()
+	if progress := t.updateProgress(); progress != t.hidden {
+		t.hidden = progress
+		if progress {
+			t.remove()
+			return
+		}
+		t.addAgain()
+	}
 	if update == nil || update.state == ui.UpdateNone {
 		t.notified = false
 		t.setIcon()
@@ -462,9 +482,7 @@ type menuItem struct {
 
 func menuItems(state ui.UpdateState) []menuItem {
 	items := []menuItem{{openID, "Open Ollama"}, {settingsID, "Settings"}, {}}
-	if state == ui.UpdateInstalling {
-		items = append(items, menuItem{updateID, "Preparing update…"})
-	} else if state == ui.UpdateReady {
+	if state == ui.UpdateReady {
 		items = append(items, menuItem{updateID, "Restart to update"})
 	}
 	return append(items, menuItem{logsID, "View logs"}, menuItem{}, menuItem{quitID, "Quit Ollama"})
@@ -477,18 +495,13 @@ func (t *trayIcon) showMenu(x, y int32) {
 		return
 	}
 	defer procDestroyMenu.Call(menu)
-	state := t.updateState()
-	for _, item := range menuItems(state) {
+	for _, item := range menuItems(t.updateState()) {
 		if item.id == 0 {
 			procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 			continue
 		}
 		title, _ := windows.UTF16PtrFromString(item.title)
-		flags := uintptr(mfString)
-		if item.id == updateID && state == ui.UpdateInstalling {
-			flags |= mfGrayed
-		}
-		procAppendMenuW.Call(menu, flags, uintptr(item.id), uintptr(unsafe.Pointer(title)))
+		procAppendMenuW.Call(menu, mfString, uintptr(item.id), uintptr(unsafe.Pointer(title)))
 	}
 	// What clicking the icon does, drawn bold.
 	procSetMenuDefaultItem.Call(menu, openID, 0)

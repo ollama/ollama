@@ -596,6 +596,9 @@ func setNativeUpdate(state ui.UpdateState, _ string) {
 	C.setUpdateAvailable(C.bool(state == ui.UpdateReady))
 }
 
+// macOS swaps the app without a progress window.
+func updateProgressShown() {}
+
 func showUpdateError(message string) {
 	text := C.CString(message)
 	defer C.free(unsafe.Pointer(text))

@@ -102,6 +102,7 @@ const (
 	mbOKCancel      = 0x00000001
 	mbIconWarning   = 0x00000030
 	mbSetForeground = 0x00010000
+	mbTopmost       = 0x00040000
 	idOK            = 1
 
 	dwmwaUseImmersiveDarkMode   = 20
@@ -139,7 +140,6 @@ const (
 	notifyIconVersion4 = 4
 
 	mfString    = 0x0000
-	mfGrayed    = 0x0001
 	mfSeparator = 0x0800
 
 	tpmRightAlign  = 0x0008
@@ -168,6 +168,17 @@ type msg struct {
 	time     uint32
 	pt       point
 	lPrivate uint32
+}
+
+func runMessageLoop() {
+	var m msg
+	for {
+		if r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0); int32(r) <= 0 {
+			return
+		}
+		procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+	}
 }
 
 type wndClassEx struct {

@@ -71,7 +71,7 @@ func (u *Updater) InstallAtStartup(fast bool) (bool, error) {
 	if !u.automaticUpdatesEnabled() {
 		return false, nil
 	}
-	err = u.install(false)
+	err = u.install(false, InstallOptions{})
 	if errors.Is(err, errWindowOpened) {
 		return false, nil
 	}

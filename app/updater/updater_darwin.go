@@ -29,6 +29,9 @@ const (
 
 var errInvalidBundle = macupdate.ErrInvalidBundle
 
+// The Mac swaps bundles atomically and doesn't need a separate Setup process.
+func WaitForInstall() error { return nil }
+
 type installRequest struct {
 	interactive bool
 }
@@ -101,7 +104,7 @@ func lockFile(f *os.File) error {
 	return err
 }
 
-func (u *Updater) startInstall(interactive bool) error {
+func (u *Updater) startInstall(interactive bool, _ InstallOptions) error {
 	return u.installPending(&installRequest{interactive: interactive})
 }
 

@@ -27,9 +27,24 @@ var (
 	appLogPath     = filepath.Join(os.Getenv("LOCALAPPDATA"), "Ollama", "app.log")
 	ollamaPath     string
 	DesktopAppName = "ollama app.exe"
+
+	// updateFailure is set when this launch follows a failed manual update.
+	updateFailure error
 )
 
 func init() {
+	if len(os.Args) == 3 && os.Args[1] == updater.HelperFlag {
+		if err := updater.RunHelper(os.Args[2], showUpdateProgress); err != nil {
+			if os.Args[2] == "true" && errors.Is(err, updater.ErrRelaunchFailed) {
+				showUpdateError(updateErrorMessage(err))
+			}
+			fmt.Fprintln(os.Stdout, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	updateFailure = updater.TakeInstallError()
+
 	// With alternate install location use executable location
 	exe, err := os.Executable()
 	if err != nil {
@@ -89,8 +104,8 @@ func quit() {
 	app.Quit()
 }
 
-// Keep the tray responsive while the installer is verified. Only ask the UI
-// thread to quit once Setup has started.
+// Keep the tray responsive while the helper verifies the installer.
+// Only ask the UI thread to quit once the helper is ready to take over.
 func prepareWindowsUpdate(prepare func() bool, requestQuit func()) {
 	go func() {
 		if prepare() {
@@ -108,7 +123,7 @@ func (app *appCallbacks) DoUpdate() {
 	_ = desktopUpdate.start()
 }
 
-// Setup has started and replaces the app once this process exits.
+// The helper has verified Setup and is waiting for this process to exit.
 func restartAfterUpdate() error {
 	app.Quit()
 	return nil
@@ -117,7 +132,25 @@ func restartAfterUpdate() error {
 func showUpdateError(message string) {
 	text, _ := windows.UTF16PtrFromString(message)
 	title, _ := windows.UTF16PtrFromString("Ollama update")
-	_, _ = windows.MessageBox(0, text, title, mbIconWarning|mbSetForeground)
+	// Without this, Windows stretches the message on scaled displays and it
+	// looks blurry.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	previous, _, _ := procSetThreadDpiAwarenessContext.Call(dpiAwarenessPerMonitorV2)
+	defer procSetThreadDpiAwarenessContext.Call(previous)
+	// Stay above our own window, which can finish loading after this opens.
+	_, _ = windows.MessageBox(0, text, title, mbIconWarning|mbSetForeground|mbTopmost)
+}
+
+func updateErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, updater.ErrShutdownTimeout):
+		return "Ollama took too long to close before updating. Please try again."
+	case errors.Is(err, updater.ErrRelaunchFailed):
+		return "Ollama couldn’t restart. Open Ollama again."
+	default:
+		return "Setup couldn’t finish installing the update. Please try again."
+	}
 }
 
 // HandleURLScheme opens an ollama:// URL another instance was given.
@@ -126,6 +159,7 @@ func (app *appCallbacks) HandleURLScheme(urlScheme string) {
 }
 
 func UpdateAvailable(ver string) error {
+	go appUpdater.PrepareInstall()
 	desktopUpdate.offer(ver)
 	return nil
 }
@@ -134,6 +168,18 @@ func setNativeUpdate(state ui.UpdateState, ver string) {
 	if t := app.tray.Load(); t != nil {
 		t.setUpdate(state, ver)
 	}
+	if state != ui.UpdateInstalling {
+		onUI(false, func(w *pageWindow) { w.setUpdating(false) })
+	}
+}
+
+// The progress window stands in for the app during an update. Keep the chat
+// and the tray icon until it's on screen, in case it can't open.
+func updateProgressShown() {
+	if t := app.tray.Load(); t != nil {
+		t.progressShown()
+	}
+	onUI(false, func(w *pageWindow) { w.setUpdating(true) })
 }
 
 func osRun(startUpdates func(), startHidden bool, urlSchemeRequest string) {
@@ -168,6 +214,9 @@ func osRun(startUpdates func(), startHidden bool, urlSchemeRequest string) {
 	runInitialWindowsUI(startHidden, urlSchemeRequest, func() {
 		prepareWindowsUpdate(startHiddenTasks, app.Quit)
 	}, handleURLSchemeInCurrentInstance, openUI)
+	if updateFailure != nil {
+		go showUpdateError(updateErrorMessage(updateFailure))
+	}
 
 	startUpdates()
 	tray.Run() // This will block the main thread

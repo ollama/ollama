@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -64,17 +63,19 @@ func lockFile(f *os.File) error {
 	return err
 }
 
-// Setup moves out of the cache before it runs and can still be exiting when
-// the new app starts. Try again on every launch, even after the upgrade marker
-// has been consumed.
+// Older updaters moved Setup out of the cache before launching it, and the
+// current updater copies itself to update-helper.exe. Both can still be exiting
+// when the new app starts. Try again on every launch, even after the upgrade
+// marker has been consumed.
 func (u *Updater) cleanupInstallFiles(ctx context.Context) {
 	paths := []string{
 		filepath.Join(filepath.Dir(u.stageDir), installerName),
+		filepath.Join(u.stageDir, helperName),
 	}
 	for attempt := 0; len(paths) > 0; attempt++ {
 		var remaining []string
 		for _, path := range paths {
-			err := os.Remove(path)
+			err := removeInstallFile(path)
 			if err == nil || errors.Is(err, os.ErrNotExist) {
 				continue
 			}
@@ -94,57 +95,6 @@ func (u *Updater) cleanupInstallFiles(ctx context.Context) {
 		case <-time.After(5 * time.Second):
 		}
 	}
-}
-
-var errRejectedInstaller = errors.New("staged update verification failed")
-
-type installRequest struct {
-	interactive bool
-}
-
-func (u *Updater) startInstall(interactive bool) error {
-	return u.installPending(&installRequest{interactive: interactive})
-}
-
-// Setup closes Ollama, replaces it and starts it again.
-func (u *Updater) installPlatform(stage *stagedUpdate, req *installRequest) error {
-	if err := u.verify(context.Background(), stage.path()); err != nil {
-		if errors.Is(err, errTransientVerify) {
-			return err
-		}
-		stage.discard()
-		return fmt.Errorf("%w: %w", errRejectedInstaller, err)
-	}
-	if !req.interactive && !u.automaticUpdatesEnabled() {
-		return errAutomaticUpdatesDisabled
-	}
-	if !req.interactive && !u.beginStartupRestart() {
-		return errWindowOpened
-	}
-	// Apps starting in quick succession must not run Setup twice.
-	dir := filepath.Dir(u.stageDir)
-	setup := filepath.Join(dir, installerName)
-	if err := os.Rename(stage.path(), setup); err != nil {
-		u.startup.CompareAndSwap(startupRestarting, startupHidden)
-		return fmt.Errorf("move installer: %w", err)
-	}
-	args := []string{"/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS", "/LOG=upgrade.log", "/SP-", "/NOCANCEL"}
-	if req.interactive {
-		args = append(args, "/SILENT")
-	} else {
-		args = append(args, "/VERYSILENT", "/SUPPRESSMSGBOXES")
-	}
-	cmd := exec.Command(setup, args...)
-	cmd.Dir = dir
-	slog.Info("starting installer", "version", stage.Version, "args", args)
-	if err := cmd.Start(); err != nil {
-		u.startup.CompareAndSwap(startupRestarting, startupHidden)
-		return fmt.Errorf("start installer: %w", err)
-	}
-	_ = cmd.Process.Release()
-	u.markUpgraded()
-	stage.discard()
-	return nil
 }
 
 func (paths) verifyDownload(ctx context.Context, bundle string) error {

@@ -116,10 +116,17 @@ func TestEvents(t *testing.T) {
 	tray.wndProc(0, trayMessage, 0, ninBalloonUserClick)
 	tray.update.Store(&trayUpdate{state: ui.UpdateInstalling})
 	tray.wndProc(0, trayMessage, 0, ninBalloonUserClick)
-	if got := menuItems(tray.updateState())[3].title; got != "Preparing update…" {
-		t.Fatalf("busy menu action = %q", got)
+	if tray.wndProc(0, updateMessage, 0, 0); tray.hidden {
+		t.Fatal("the icon went before the progress window opened")
+	}
+	tray.progressShown()
+	if tray.wndProc(0, updateMessage, 0, 0); !tray.hidden {
+		t.Fatal("the icon stayed next to the progress window")
 	}
 	tray.update.Store(&trayUpdate{state: ui.UpdateNone})
+	if tray.wndProc(0, updateMessage, 0, 0); tray.hidden {
+		t.Fatal("the icon didn't come back after a failed update")
+	}
 	tray.wndProc(0, trayMessage, 0, ninBalloonUserClick)
 	tray.update.Store(&trayUpdate{state: ui.UpdateReady})
 	tray.wndProc(0, trayMessage, 0, ninBalloonUserClick)

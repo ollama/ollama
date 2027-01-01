@@ -183,7 +183,7 @@ func TestInstallWithoutPendingUpdate(t *testing.T) {
 	if ok, err := u.InstallAtStartup(false); ok || err != nil {
 		t.Errorf("unexpected startup result: started=%v err=%v", ok, err)
 	}
-	if err := u.Install(); err == nil {
+	if err := u.Install(InstallOptions{}); err == nil {
 		t.Error("install succeeded with no ready update")
 	}
 	close(finish)
