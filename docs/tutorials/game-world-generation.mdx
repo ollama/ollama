@@ -1,0 +1,181 @@
+---
+title: Creative content generation
+sidebarTitle: Creative content generation
+description: Generate game worlds, consistent characters, and branching dialogue with Ollama's local API.
+---
+
+Ollama can run local models that help draft game worlds, characters, and interactive stories. This guide shows a few patterns for getting structured output you can use in a game engine or asset pipeline.
+
+## Prerequisites
+
+Pull a local model and run it with Ollama:
+
+```bash
+ollama pull qwen3:8b
+```
+
+The examples below call Ollama's HTTP API at `http://localhost:11434`. If you use the OpenAI-compatible endpoint instead, see [OpenAI compatibility](/api/openai-compatibility).
+
+## Generate a game world as JSON
+
+Use Ollama's `format` parameter with a JSON schema to keep world data machine-readable. This example asks for a small world with regions and a faction:
+
+```python
+import json
+import requests
+
+world_schema = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string"},
+        "biomes": {"type": "array", "items": {"type": "string"}},
+        "factions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "motive": {"type": "string"},
+                },
+                "required": ["name", "motive"],
+            },
+        },
+    },
+    "required": ["name", "biomes", "factions"],
+}
+
+response = requests.post(
+    "http://localhost:11434/api/chat",
+    json={
+        "model": "qwen3:8b",
+        "messages": [
+            {
+                "role": "user",
+                "content": "Create a compact fantasy world with two biomes and two rival factions.",
+            }
+        ],
+        "format": world_schema,
+        "stream": False,
+    },
+    timeout=120,
+)
+response.raise_for_status()
+world = json.loads(response.json()["message"]["content"])
+print(world["name"], [faction["name"] for faction in world["factions"]])
+```
+
+Keep the schema small and focused. Validate required fields in code before exporting the JSON to your engine; model output can still omit optional details or choose unexpected values.
+
+## Keep a character consistent
+
+Use a system prompt as a character anchor, then carry the conversation history forward for later lines. A lower temperature makes the voice more predictable:
+
+```python
+import requests
+
+messages = [
+    {
+        "role": "system",
+        "content": (
+            "You are Margo, a cautious harbor archivist. You speak in short, dry sentences "
+            "and never claim to know events outside the harbor's records."
+        ),
+    },
+    {
+        "role": "user",
+        "content": "Margo, what happened to the northern lighthouse?",
+    },
+]
+
+response = requests.post(
+    "http://localhost:11434/api/chat",
+    json={
+        "model": "qwen3:8b",
+        "messages": messages,
+        "stream": False,
+        "options": {"temperature": 0.4},
+    },
+    timeout=120,
+)
+response.raise_for_status()
+reply = response.json()["message"]["content"]
+messages.append({"role": "assistant", "content": reply})
+```
+
+Append each new user message and assistant reply to `messages` to maintain the character's context. If the conversation gets long, summarize older turns into a short system note and keep the character anchor intact.
+
+## Build a branching dialogue tree
+
+Ask for a small tree with explicit node IDs and choices so a game engine can walk it:
+
+```python
+import json
+import requests
+
+tree_schema = {
+    "type": "object",
+    "properties": {
+        "nodes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "text": {"type": "string"},
+                    "choices": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": {"type": "string"},
+                                "next": {"type": "string"},
+                            },
+                            "required": ["label", "next"],
+                        },
+                    },
+                },
+                "required": ["id", "text", "choices"],
+            },
+        }
+    },
+    "required": ["nodes"],
+}
+
+response = requests.post(
+    "http://localhost:11434/api/chat",
+    json={
+        "model": "qwen3:8b",
+        "messages": [
+            {
+                "role": "user",
+                "content": (
+                    "Write a four-node dialogue tree for a harbor guard. "
+                    "Every choice must point to another node id."
+                ),
+            }
+        ],
+        "format": tree_schema,
+        "stream": False,
+    },
+    timeout=120,
+)
+response.raise_for_status()
+tree = json.loads(response.json()["message"]["content"])
+node_ids = {node["id"] for node in tree["nodes"]}
+assert all(choice["next"] in node_ids for node in tree["nodes"] for choice in node["choices"])
+```
+
+For longer scenes, set a larger context window with `options.num_ctx` (for example `{"num_ctx": 8192}`) and keep a token budget for dialogue history. A common pattern is to keep the character anchor, a rolling summary of earlier events, and only the most recent turns in the prompt.
+
+## Export for downstream tools
+
+Store the structured result as JSON so other tools in your pipeline can consume it:
+
+```python
+import json
+from pathlib import Path
+
+Path("world.json").write_text(json.dumps(world, indent=2), encoding="utf-8")
+```
+
+You can then turn biome descriptions into asset prompts for image generators, load dialogue nodes into your game's conversation system, or validate JSON against a schema in CI before shipping content.
