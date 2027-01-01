@@ -17,8 +17,8 @@ import type { Ollama } from "./types";
 import { Avatar, Choice, Page, Pill, Switch, Tag } from "./ui";
 import { Drawn } from "./icons";
 
-// lengths are the context lengths to choose from. 0 is the server's own, by
-// how much memory the computer has.
+// lengths are the context lengths to choose from. With 0, each model gets the
+// most that fits in memory.
 const lengths = [0, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
 
 // Settings is a page of its own, laid out as the Ollama app's Settings
@@ -228,7 +228,6 @@ export function Settings() {
             >
               <Stops
                 value={o.contextLength}
-                usual={o.defaultContextLength}
                 onChange={(contextLength) => change({ contextLength })}
               />
             </Row>
@@ -439,16 +438,13 @@ function Path({
 
 // Stops is the context length's slider: a track with a stop for each
 // length, and a knob on the one chosen. Dragging moves the knob, and
-// letting go chooses. The first leaves it to the server, whose own length
-// (usual) shows on hover when the app knows it. A length between stops, set
-// some other way, shows at the one below.
+// letting go chooses. The first leaves it to the server. A length between
+// stops, set some other way, shows at the one below.
 function Stops({
   value,
-  usual,
   onChange,
 }: {
   value: number;
-  usual?: number;
   onChange(v: number): void;
 }) {
   const [at, setAt] = useState(value);
@@ -520,7 +516,6 @@ function Stops({
         {lengths.map((l, i) => (
           <span
             key={l}
-            title={!l && usual ? `${name(usual)} on this computer` : undefined}
             className="absolute -translate-x-1/2 text-xs text-muted"
             style={{ left: `${(i / (lengths.length - 1)) * 100}%` }}
           >

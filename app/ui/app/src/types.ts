@@ -209,7 +209,6 @@ export type Ollama = {
   models: string;
   modelsDefault?: boolean;
   contextLength: number;
-  defaultContextLength?: number;
   autoUpdate: boolean;
 };
 
