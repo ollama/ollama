@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,8 +59,6 @@ func TestTransientWindowsVerifyErrors(t *testing.T) {
 		syscall.Errno(0x80092012),
 		syscall.Errno(0x80092013),
 		syscall.Errno(0x800B010E),
-		windows.ERROR_SHARING_VIOLATION,
-		windows.ERROR_LOCK_VIOLATION,
 	} {
 		if !isTransientWindowsVerifyError(err) {
 			t.Errorf("expected %v to be transient", err)
@@ -67,6 +66,49 @@ func TestTransientWindowsVerifyErrors(t *testing.T) {
 	}
 	if isTransientWindowsVerifyError(syscall.Errno(0x800B0100)) {
 		t.Error("TRUST_E_NOSIGNATURE should not be treated as transient")
+	}
+}
+
+// Lock the download for real: Windows has its own error for a locked file.
+func TestLockedDownloadRetries(t *testing.T) {
+	u := testUpdater(t)
+	gets := 0
+	u.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			gets++
+		}
+		resp := response(200, "not a signed installer")
+		resp.Header.Set("ETag", `"same"`)
+		return resp, nil
+	})
+	locked := true
+	u.verify = func(ctx context.Context, path string) error {
+		if locked {
+			name, err := windows.UTF16PtrFromString(path)
+			if err != nil {
+				return err
+			}
+			h, err := windows.CreateFile(name, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, 0, 0)
+			if err != nil {
+				return err
+			}
+			defer windows.CloseHandle(h)
+		}
+		return u.verifyDownload(ctx, path)
+	}
+	for want := 1; want <= 2; want++ {
+		err := u.Download(t.Context(), testRelease())
+		if !errors.Is(err, errTransientVerify) || !errors.Is(err, windows.ERROR_SHARING_VIOLATION) || gets != want {
+			t.Fatalf("locked check %d: gets=%d err=%v", want, gets, err)
+		}
+	}
+	// Once the lock is gone, the bad signature is remembered.
+	locked = false
+	for range 2 {
+		err := u.Download(t.Context(), testRelease())
+		if err == nil || errors.Is(err, errTransientVerify) || gets != 3 {
+			t.Fatalf("unlocked check: gets=%d err=%v", gets, err)
+		}
 	}
 }
 

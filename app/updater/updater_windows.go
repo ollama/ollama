@@ -153,6 +153,19 @@ func (paths) verifyDownload(ctx context.Context, bundle string) error {
 	}
 	slog.Debug("verifying update", "bundle", bundle)
 
+	// A virus scanner can briefly lock a new download, and the signature check
+	// can't tell that from a bad file. Open it first, and hold it so nothing
+	// can lock or change it during the check.
+	path, err := windows.UTF16PtrFromString(bundle)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(path, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errTransientVerify, &os.PathError{Op: "open", Path: bundle, Err: err})
+	}
+	defer windows.CloseHandle(h)
+
 	if err := verifyWindowsInstallerSignature(bundle); err != nil {
 		return fmt.Errorf("signature verification failed: %w", err)
 	}
@@ -207,9 +220,7 @@ func isTransientWindowsVerifyError(err error) bool {
 	)
 	return errors.Is(err, cryptENoRevocationCheck) ||
 		errors.Is(err, cryptERevocationOffline) ||
-		errors.Is(err, certERevocationFailure) ||
-		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
-		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
+		errors.Is(err, certERevocationFailure)
 }
 
 func windowsInstallerSignerSubject(filename string) (string, error) {
