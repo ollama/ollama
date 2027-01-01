@@ -3,7 +3,6 @@ package chat
 import (
 	"context"
 	"strings"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/ollama/ollama/agent"
@@ -11,9 +10,16 @@ import (
 )
 
 type approvalMsg struct {
-	req    agent.ApprovalRequest
-	answer chan agent.Approval
+	req      agent.ApprovalRequest
+	trustDir string
+	answer   chan agent.Approval
 }
+
+type TrustPrompter interface {
+	TrustFolder(ctx context.Context, dir string) (bool, error)
+}
+
+var _, _ TrustPrompter = (*turn)(nil), TerminalTrustPrompter{}
 
 type reviewerMsg struct {
 	reviewer string
@@ -27,6 +33,8 @@ type doneMsg struct {
 
 type turn struct {
 	permissionsEdited bool // Owned by the event loop.
+	command           bool
+	replacing         *replacement
 	request           *api.ChatRequest
 	parent            context.Context //nolint:containedctx // The UI drains final outcomes until the program exits.
 	ctx               context.Context //nolint:containedctx // Esc cancels only this worker and its in-flight approval.
@@ -52,7 +60,16 @@ func (t *turn) Emit(event agent.Event) error {
 }
 
 func (t *turn) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
-	msg := approvalMsg{req, make(chan agent.Approval, 1)}
+	return t.prompt(ctx, approvalMsg{req: req})
+}
+
+func (t *turn) TrustFolder(ctx context.Context, dir string) (bool, error) {
+	answer, err := t.prompt(ctx, approvalMsg{trustDir: dir})
+	return answer.Allowed(), err
+}
+
+func (t *turn) prompt(ctx context.Context, msg approvalMsg) (agent.Approval, error) {
+	msg.answer = make(chan agent.Approval, 1)
 	if err := t.send(ctx, msg); err != nil {
 		return agent.Approval{}, err
 	}
@@ -73,17 +90,20 @@ func (t *turn) ReportRequest(ctx context.Context, req api.ChatRequest) error {
 }
 
 // Esc cancels the worker. Keep draining on the parent context until doneMsg arrives.
-func startTurn(parent context.Context, exec Execute, in Input) *turn {
+func startTurn(parent context.Context, exec Execute, in Input, onPanic func()) *turn {
 	ctx, cancel := context.WithCancel(parent)
 	t := &turn{parent: parent, ctx: ctx, cancel: cancel, events: make(chan tea.Msg, 32)}
+	_, t.command = in.Command.(Work)
 	go func() {
+		defer onPanic()
 		reply, err := exec(ctx, in, t, t)
 		_ = t.send(parent, doneMsg{reply, err})
 	}()
 	return t
 }
 
-// Stop the display frame at the first boundary so approvals and tool events stay in order.
+// streamFrame is everything that has come so far, up to the first event of another
+// kind, so approvals and tool events stay in order.
 type streamFrame struct {
 	delta agent.Event
 	next  tea.Msg
@@ -106,38 +126,36 @@ func (t *turn) wait() tea.Cmd {
 		if !stream {
 			return first
 		}
-		timer := time.NewTimer(time.Second / 60)
-		defer timer.Stop()
 		var text strings.Builder
 		text.WriteString(firstText)
-		for {
+		msg = nil
+		for text.Len() < 64<<10 { // However fast it comes, it has to show.
 			select {
 			case msg = <-events:
 				if next, ok := msg.(agent.Event); ok {
 					if chunk, matches := streamChunk(first, next); matches {
 						text.WriteString(chunk)
+						msg = nil
 						continue
 					}
 				}
-			case <-timer.C:
-				msg = nil
-			case <-ctx.Done():
-				return nil
+			default:
 			}
-			// Other sinks also receive the original payload. Build the display
-			// frame without mutating it.
-			switch data := first.Payload.(type) {
-			case *agent.MessageDelta:
-				first.Payload = &agent.MessageDelta{Content: text.String()}
-			case *agent.ThinkingDelta:
-				first.Payload = &agent.ThinkingDelta{Thinking: text.String()}
-			case *agent.ToolOutput:
-				frame := *data
-				frame.Content = text.String()
-				first.Payload = &frame
-			}
-			return streamFrame{delta: first, next: msg}
+			break
 		}
+		// Other sinks also receive the original payload. Build the display
+		// frame without mutating it.
+		switch data := first.Payload.(type) {
+		case *agent.MessageDelta:
+			first.Payload = &agent.MessageDelta{Content: text.String()}
+		case *agent.ThinkingDelta:
+			first.Payload = &agent.ThinkingDelta{Thinking: text.String()}
+		case *agent.ToolOutput:
+			frame := *data
+			frame.Content = text.String()
+			first.Payload = &frame
+		}
+		return streamFrame{delta: first, next: msg}
 	}
 }
 

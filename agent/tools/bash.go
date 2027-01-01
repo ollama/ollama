@@ -24,6 +24,9 @@ const (
 
 type Bash struct {
 	Outputs *ShellOutputs
+	// Timeout is how long commands may run, in place of the model's choice:
+	// as long as they take if it's less than 0.
+	Timeout time.Duration
 }
 
 func (b *Bash) Name() string {
@@ -40,10 +43,12 @@ func (b *Bash) Schema() api.ToolFunction {
 		Type:        api.PropertyType{"string"},
 		Description: shellCommandDescription(),
 	})
-	props.Set("timeout", api.ToolProperty{
-		Type:        api.PropertyType{"integer"},
-		Description: fmt.Sprintf("Time limit in seconds (1–%d, default %d). Increase for long builds and tests.", maxBashTimeout/time.Second, defaultBashTimeout/time.Second),
-	})
+	if b.Timeout == 0 {
+		props.Set("timeout", api.ToolProperty{
+			Type:        api.PropertyType{"integer"},
+			Description: fmt.Sprintf("Time limit in seconds (1–%d, default %d). Increase for long builds and tests.", maxBashTimeout/time.Second, defaultBashTimeout/time.Second),
+		})
+	}
 	return api.ToolFunction{
 		Name:        b.Name(),
 		Description: b.Description(),
@@ -70,6 +75,13 @@ func bashTimeout(args map[string]any) (time.Duration, error) {
 	return time.Duration(seconds) * time.Second, nil
 }
 
+func (b *Bash) timeout(args map[string]any) (time.Duration, error) {
+	if b.Timeout != 0 {
+		return b.Timeout, nil
+	}
+	return bashTimeout(args)
+}
+
 func (b *Bash) ApprovalScopeIn(args map[string]any, workingDir string) string {
 	name := b.Name()
 	command, _ := args["command"].(string)
@@ -81,12 +93,12 @@ func (b *Bash) ApprovalScopeIn(args map[string]any, workingDir string) string {
 	if err != nil {
 		return ""
 	}
-	timeout, err := bashTimeout(args)
+	timeout, err := b.timeout(args)
 	if err != nil {
 		return ""
 	}
 	scope := name + "\x00" + wd + "\x00" + command
-	if timeout != defaultBashTimeout {
+	if b.Timeout == 0 && timeout != defaultBashTimeout {
 		scope += "\x00" + timeout.String()
 	}
 	return scope
@@ -100,12 +112,16 @@ func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if err := rejectUnsafeShellCommand(command); err != nil {
 		return agent.ToolResult{}, err
 	}
-	timeout, err := bashTimeout(args)
+	timeout, err := b.timeout(args)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
-	commandCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	commandCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		commandCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 
 	cmd := newBashCommand(commandCtx, command)
 	cmd.WaitDelay = bashWaitDelay
@@ -364,16 +380,25 @@ type boundedOutput struct {
 	emit    func(string)
 	Limit   int
 	buf     []byte
+	emitted int
 	omitted int
 }
 
 func (b *boundedOutput) Write(p []byte) (int, error) {
 	n := len(p)
 	if keep := min(n, b.Limit-len(b.buf)); keep > 0 {
-		if b.emit != nil {
-			b.emit(string(p[:keep]))
-		}
 		b.buf = append(b.buf, p[:keep]...)
+		if b.emit != nil {
+			// A pipe read or the byte limit can split a UTF-8 rune.
+			start := b.emitted
+			for utf8.FullRune(b.buf[b.emitted:]) {
+				_, size := utf8.DecodeRune(b.buf[b.emitted:])
+				b.emitted += size
+			}
+			if b.emitted > start {
+				b.emit(string(b.buf[start:b.emitted]))
+			}
+		}
 		p = p[keep:]
 	}
 	// Once full, the last quarter is a ring of the most recent bytes.
@@ -392,9 +417,12 @@ func (b *boundedOutput) Len() int {
 }
 
 func (b *boundedOutput) String(label string) string {
+	if b.omitted == 0 {
+		return validText(b.buf)
+	}
 	head := b.buf
 	var tail []byte
-	if b.omitted > 0 && len(head) >= 4 {
+	if len(head) >= 4 {
 		head = head[:len(head)-len(head)/4]
 		ring := b.buf[len(head):]
 		start := b.omitted % len(ring)
@@ -403,26 +431,26 @@ func (b *boundedOutput) String(label string) string {
 		for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
 			tail = tail[1:]
 		}
-		tail = tail[:utf8SafePrefixLen(tail)]
 	}
-	head = head[:utf8SafePrefixLen(head)]
+	head = trimPartialRune(head)
 	omitted := b.Len() - len(head) - len(tail)
-	if omitted == 0 {
-		return string(head)
-	}
-	return string(head) + agent.TruncMarker(label, len(head), len(tail), omitted, len(tail) > 0, "") + string(tail)
+	return validText(head) + agent.TruncMarker(label, len(head), len(tail), omitted, len(tail) > 0, "") + validText(tail)
 }
 
-func utf8SafePrefixLen(p []byte) int {
-	if len(p) == 0 {
-		return 0
-	}
-	for i := 0; i < len(p); {
-		r, size := utf8.DecodeRune(p[i:])
-		if r == utf8.RuneError && size == 1 {
-			return i
+// validText keeps the output around bytes that are not UTF-8.
+func validText(p []byte) string {
+	return strings.ToValidUTF8(string(p), string(utf8.RuneError))
+}
+
+// trimPartialRune drops a rune cut off at the end of p.
+func trimPartialRune(p []byte) []byte {
+	for i := len(p) - 1; i >= max(0, len(p)-utf8.UTFMax); i-- {
+		if utf8.RuneStart(p[i]) {
+			if !utf8.FullRune(p[i:]) {
+				return p[:i]
+			}
+			break
 		}
-		i += size
 	}
-	return len(p)
+	return p
 }

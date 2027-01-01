@@ -307,6 +307,18 @@ func TestRippleRunnerLoadClose(t *testing.T) {
 
 func TestRippleRunnerRequests(t *testing.T) {
 	name := writeRippleRunnerModel(t)
+	// MLX can reuse oversized buffers for the same KV arrays and snapshots.
+	// ActiveMemory counts their full capacity, even after ClearCache, so
+	// disable allocator reuse while comparing requests.
+	var cacheLimit uint
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		cacheLimit = mlx.SetCacheLimit(0)
+		mlx.ClearCache()
+	})
+	t.Cleanup(func() {
+		mlxtest.Run(t, func(t *mlxtest.T) { mlx.SetCacheLimit(cacheLimit) })
+	})
+
 	cold, reused := loadRippleRunner(t, name), loadRippleRunner(t, name)
 	const prompt = "ihgfedcba"
 	wantText, wantLogprobs, cached := runRippleRunnerRequest(t, cold, prompt)
@@ -324,15 +336,13 @@ func TestRippleRunnerRequests(t *testing.T) {
 		t.Fatalf("repeat reused %d tokens, want a nonempty prefix with a decode seed", cached)
 	}
 	baseline := rippleRunnerMemory(t)
-	// Settled allocator readings can vary by a few small buffers between requests.
-	const memorySlack = 256
-	for range 16 {
+	for i := range 16 {
 		gotText, gotLogprobs, gotCached := runRippleRunnerRequest(t, reused, prompt)
 		if gotCached != cached || gotText != wantText || !reflect.DeepEqual(gotLogprobs, wantLogprobs) {
 			t.Fatal("identical cache-hit schedule changed the response")
 		}
-		if got := rippleRunnerMemory(t); got > baseline+memorySlack {
-			t.Fatalf("repeated request retained %d bytes above warmed baseline %d", got-baseline, baseline)
+		if got := rippleRunnerMemory(t); got > baseline {
+			t.Fatalf("repeated request %d retained %d bytes above warmed baseline %d", i+1, got-baseline, baseline)
 		}
 	}
 
@@ -365,7 +375,7 @@ func TestRippleRunnerRequests(t *testing.T) {
 	runRippleRunnerRequest(t, reused, prompt)
 	baseline = rippleRunnerMemory(t)
 	runRippleRunnerRequest(t, reused, prompt)
-	if got := rippleRunnerMemory(t); got > baseline+memorySlack {
+	if got := rippleRunnerMemory(t); got > baseline {
 		t.Fatalf("post-cancellation request retained %d bytes", got-baseline)
 	}
 }

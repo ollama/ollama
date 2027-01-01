@@ -48,24 +48,15 @@ func TestInkling2FramedJSONPreservesMarkerText(t *testing.T) {
 }
 
 func TestInkling2ToolIntegerPrecision(t *testing.T) {
-	for _, tc := range []struct {
-		raw  string
-		want any
-	}{
-		{"9007199254740991", float64(1<<53 - 1)},
-		{"-9007199254740991", -float64(1<<53 - 1)},
-		{"9007199254740992", json.Number("9007199254740992")},
-		{"-9007199254740992", json.Number("-9007199254740992")},
-		{"9007199254740993", json.Number("9007199254740993")},
-		{"-9007199254740993", json.Number("-9007199254740993")},
-		{"1e20", float64(1e20)},
-	} {
-		var args inkling2ToolArguments
-		if err := json.Unmarshal([]byte(`{"id":`+tc.raw+`}`), &args); err != nil {
-			t.Fatal(err)
+	for _, id := range []string{"9007199254740991", "-9007199254740991", "9007199254740992", "-9007199254740992", "9007199254740993", "-9007199254740993", "1e20", "1e999"} {
+		p := ParserForName("inkling2")
+		p.Init(nil, nil, nil)
+		_, _, calls, err := p.Add(inklingModel+"lookup"+inklingTool+`{"name":"lookup","args":{"id":`+id+`}}`+inklingEnd, true)
+		if err != nil || len(calls) != 1 {
+			t.Fatalf("parsing %s: calls %v, err %v", id, calls, err)
 		}
-		if got, _ := args.Get("id"); got != tc.want {
-			t.Errorf("%s decoded as %v (%T), want %v (%T)", tc.raw, got, got, tc.want, tc.want)
+		if got, _ := calls[0].Function.Arguments.Get("id"); got != json.Number(id) {
+			t.Errorf("%s decoded as %v (%T)", id, got, got)
 		}
 	}
 }
@@ -90,7 +81,7 @@ func TestInkling2ParserChunkBoundaries(t *testing.T) {
 			t.Errorf("split %d: content %q, thinking %q", split, first+last, firstThought+lastThought)
 		}
 		calls := append(firstCalls, lastCalls...)
-		want := map[string]any{"id": float64(17), "parts": []any{true, nil, "café", map[string]any{"account": json.Number("9007199254740993"), "group": json.Number("18446744073709551615")}}}
+		want := map[string]any{"id": json.Number("17"), "parts": []any{true, nil, "café", map[string]any{"account": json.Number("9007199254740993"), "group": json.Number("18446744073709551615")}}}
 		if len(calls) != 2 || calls[0].Function.Name != "lookup" || !reflect.DeepEqual(calls[0].Function.Arguments.ToMap(), want) ||
 			calls[1].Function.Name != "save" || calls[1].Function.Arguments.Len() != 0 {
 			t.Errorf("split %d: tool calls %v", split, calls)

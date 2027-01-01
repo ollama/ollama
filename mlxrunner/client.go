@@ -129,6 +129,7 @@ type CompletionRequest struct {
 	Segments     []llm.PromptSegment `json:",omitempty"` // Prompt split into markup and message content
 	Media        []llm.MediaData
 	Format       json.RawMessage
+	ToolGrammar  string `json:",omitempty"`
 	Options      api.Options
 	Logprobs     bool
 	TopLogprobs  int
@@ -258,6 +259,9 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		Logprobs:     req.Logprobs,
 		TopLogprobs:  req.TopLogprobs,
 		JSONDocument: req.JSONDocument,
+	}
+	if creq.Format == nil && !req.JSONDocument {
+		creq.ToolGrammar = req.Grammar
 	}
 	if req.Options != nil {
 		creq.Options = *req.Options

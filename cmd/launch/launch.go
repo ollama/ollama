@@ -315,6 +315,7 @@ Supported integrations:
 
 Examples:
   ollama launch
+  ollama launch claude-desktop
   ollama launch claude-desktop --restore
   ollama launch claude
   ollama launch claude --model <model>
@@ -330,9 +331,6 @@ Examples:
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			if restoreFlag {
 				return nil
-			}
-			if len(args) > 0 && launchCommandIsClaudeDesktop(args[0]) {
-				return fmt.Errorf("Claude Desktop can only be restored from the command line: ollama launch claude-desktop --restore")
 			}
 			if len(args) > 0 && strings.EqualFold(args[0], "pi") {
 				return nil
@@ -414,11 +412,6 @@ Examples:
 	cmd.Flags().BoolVar(&restoreFlag, "restore", false, "Restore an integration to its default profile")
 	cmd.Flags().BoolVarP(&yesFlag, "yes", "y", false, "Automatically answer yes to confirmation prompts")
 	return cmd
-}
-
-func launchCommandIsClaudeDesktop(name string) bool {
-	canonical, _, err := LookupIntegration(name)
-	return err == nil && canonical == claudeDesktopIntegrationName
 }
 
 type launcherClient struct {
@@ -899,7 +892,21 @@ func (c *launcherClient) launchManagedSingleIntegration(ctx context.Context, nam
 }
 
 func (c *launcherClient) launchManagedAutodiscoveryIntegration(ctx context.Context, name string, runner Runner, autodiscovery ManagedAutodiscoveryIntegration, saved *config.IntegrationConfig, req IntegrationLaunchRequest) error {
-	if req.ModelOverride != "" {
+	if _, ok := runner.(*ClaudeDesktop); ok {
+		if err := c.ensureModelsReadyFor(ctx, []string{req.ModelOverride}, runner.String(), name); err != nil {
+			return err
+		}
+		cloudDisabled, _ := cloudStatusDisabled(ctx, c.apiClient)
+		user, err := whoamiWithTimeout(ctx, c.apiClient)
+		hasPlan := err == nil && PlanSatisfies(user.Plan, "pro")
+		models, err := claudeDesktopModels(req.ModelOverride, !cloudDisabled && (hasPlan || req.ModelOverride == ""))
+		if err != nil {
+			return err
+		}
+		// The registry runner is shared. Keep the models local to this launch.
+		claude := &ClaudeDesktop{models: models}
+		runner, autodiscovery = claude, claude
+	} else if req.ModelOverride != "" {
 		return fmt.Errorf("%s discovers models automatically; omit --model", runner)
 	}
 

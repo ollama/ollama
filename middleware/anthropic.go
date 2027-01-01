@@ -585,7 +585,6 @@ func (w *WebSearchAnthropicWriter) callFollowUpChat(ctx context.Context, message
 	req.Messages, req.Tools, req.Stream = messages, tools, new(false)
 	var resp api.ChatResponse
 	err := w.LocalChat(ctx, req, func(r api.ChatResponse) error {
-		KeepArgumentNumbers(r.Message)
 		resp = r
 		return nil
 	})
@@ -857,7 +856,6 @@ func AnthropicMessagesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFu
 		// Set think to nil when being used with Anthropic API to connect to tools like claude code
 		c.Set("relax_thinking", true)
 
-		KeepArgumentNumbers(chatReq.Messages...)
 		var b bytes.Buffer
 		if err := json.NewEncoder(&b).Encode(chatReq); err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, anthropic.NewError(http.StatusInternalServerError, err.Error()))

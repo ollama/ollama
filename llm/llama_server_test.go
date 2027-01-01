@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/ollama/ollama/fs/gguf"
@@ -349,6 +351,123 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 				}
 				if done || !slices.Equal(content, []string{"partial"}) {
 					t.Fatalf("content = %q, done = %t; want partial output without a final callback", content, done)
+				}
+			})
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type trackedBody struct {
+	io.Reader
+	closeErr     error
+	read, closed bool
+}
+
+func (b *trackedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	b.read = b.read || err == io.EOF
+	return n, err
+}
+
+func (b *trackedBody) Close() error {
+	b.closed = true
+	return b.closeErr
+}
+
+func TestLlamaServerStreamClosed(t *testing.T) {
+	streams := []struct {
+		name  string
+		text  string
+		final string
+		label string
+	}{
+		{"completion", `{"content":"hi"}`, `{"stop":true}`, "response"},
+		{"chat", `{"choices":[{"delta":{"content":"hi"}}]}`, `{"choices":[{"finish_reason":"stop"}]}`, "chat response"},
+	}
+	cases := []struct {
+		name     string
+		only     string
+		status   int
+		body     string
+		readErr  error
+		closeErr error
+		cancel   bool
+		wantText int
+		wantErr  string
+	}{
+		{name: "complete", body: "data: TEXT\ndata: FINAL\ndata: [DONE]\n", wantText: 1},
+		{name: "rejected", status: http.StatusBadRequest, body: `{"error":"bad request"}`, wantErr: "bad request"},
+		{name: "malformed event", body: "data: {\n", wantErr: "error unmarshalling llama-server LABEL: unexpected end of JSON input"},
+		{name: "canceled with events waiting", body: "data: TEXT\ndata: TEXT\ndata: FINAL\n", cancel: true, wantText: 1, wantErr: "context canceled"},
+		{name: "connection lost", body: "data: TEXT\n", readErr: io.ErrUnexpectedEOF, wantText: 1, wantErr: "an error was encountered while running the model: unexpected EOF"},
+		{name: "read error after final event", body: "data: TEXT\ndata: FINAL\n", readErr: errors.New("read failed"), closeErr: errors.New("close failed"), wantText: 1, wantErr: "error reading llama-server LABEL: read failed"},
+		{name: "close error", body: "data: TEXT\ndata: FINAL\n", closeErr: errors.New("close failed"), wantText: 1, wantErr: "error closing llama-server LABEL: close failed"},
+		{name: "no final event before [DONE]", only: "chat", body: "data: TEXT\ndata: [DONE]\n", wantText: 1, wantErr: "llama-server stream ended without a final response"},
+		{name: "repeated token", only: "completion", body: strings.Repeat("data: TEXT\n", 102) + "data: FINAL\n", wantText: 101, wantErr: "prediction aborted, token repeat limit reached"},
+	}
+
+	for _, stream := range streams {
+		for _, tc := range cases {
+			if tc.only != "" && tc.only != stream.name {
+				continue
+			}
+			t.Run(stream.name+"/"+tc.name, func(t *testing.T) {
+				fill := strings.NewReplacer("TEXT", stream.text, "FINAL", stream.final, "LABEL", stream.label)
+				body := &trackedBody{
+					Reader:   io.MultiReader(strings.NewReader(fill.Replace(tc.body)), iotest.ErrReader(cmp.Or(tc.readErr, io.EOF))),
+					closeErr: tc.closeErr,
+				}
+				runner := &llamaServerRunner{
+					client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if r.URL.Path == "/health" {
+							return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"status":"ok"}`))}, nil
+						}
+						return &http.Response{StatusCode: cmp.Or(tc.status, http.StatusOK), Body: body}, nil
+					})},
+					cmd:     fakeRunningCmd(),
+					sem:     semaphore.NewWeighted(1),
+					options: api.Options{Runner: api.Runner{NumCtx: 2048}},
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var text, done int
+				collect := func(final bool) {
+					if final {
+						done++
+						if !body.read || !body.closed {
+							t.Errorf("final callback with body read = %t, closed = %t", body.read, body.closed)
+						}
+						return
+					}
+					text++
+					if tc.cancel {
+						cancel()
+					}
+				}
+				var err error
+				if stream.name == "completion" {
+					err = runner.Completion(ctx, CompletionRequest{Prompt: "test"}, func(cr CompletionResponse) { collect(cr.Done) })
+				} else {
+					err = runner.Chat(ctx, ChatRequest{Messages: []api.Message{{Role: "user", Content: "test"}}}, func(cr ChatResponse) { collect(cr.Done) })
+				}
+
+				wantErr, wantDone := "<nil>", 1
+				if tc.wantErr != "" {
+					wantErr, wantDone = fill.Replace(tc.wantErr), 0
+				}
+				if fmt.Sprint(err) != wantErr {
+					t.Errorf("error = %v, want %s", err, wantErr)
+				}
+				if text != tc.wantText || done != wantDone {
+					t.Errorf("got %d text and %d final callbacks, want %d and %d", text, done, tc.wantText, wantDone)
+				}
+				if !body.closed {
+					t.Error("body not closed")
 				}
 			})
 		}
@@ -1296,9 +1415,13 @@ func TestLlamaServerWaitUntilRunningExtendsTimeoutOnOutputActivity(t *testing.T)
 }
 
 func TestLlamaServerCompletionRequestFormat(t *testing.T) {
+	const grammarError = "Failed to initialize samplers: failed to parse grammar"
 	tests := []struct {
 		name           string
 		format         string
+		toolGrammar    string
+		rejectFirst    string
+		wantAttempts   int
 		wantGrammar    bool
 		wantJsonSchema bool
 		wantErr        bool
@@ -1329,30 +1452,72 @@ func TestLlamaServerCompletionRequestFormat(t *testing.T) {
 			format:  `"xml"`,
 			wantErr: true,
 		},
+		{
+			name:        "automatic tool grammar",
+			toolGrammar: `root ::= "ok"`,
+			wantGrammar: true,
+		},
+		{
+			name:         "rejected tool grammar",
+			toolGrammar:  "bad grammar",
+			rejectFirst:  grammarError,
+			wantAttempts: 2,
+		},
+		{
+			name:         "rejected explicit format",
+			format:       `"json"`,
+			toolGrammar:  "unused",
+			rejectFirst:  grammarError,
+			wantAttempts: 1,
+			wantErr:      true,
+		},
+		{
+			name:         "unrelated request error",
+			toolGrammar:  `root ::= "ok"`,
+			rejectFirst:  "invalid prompt",
+			wantAttempts: 1,
+			wantErr:      true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var capturedReq llamaServerCompletionRequest
+			var attempts int
 
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/health" {
 					fmt.Fprint(w, `{"status":"ok"}`)
 					return
 				}
-				json.NewDecoder(r.Body).Decode(&capturedReq)
+				attempts++
+				capturedReq = llamaServerCompletionRequest{}
+				if err := json.NewDecoder(r.Body).Decode(&capturedReq); err != nil {
+					t.Error(err)
+				}
+				if capturedReq.Prompt != "test" {
+					t.Errorf("attempt %d changed the prompt to %v", attempts, capturedReq.Prompt)
+				}
+				if attempts == 1 && tt.rejectFirst != "" {
+					want := tt.toolGrammar
+					if tt.format == `"json"` {
+						want = grammarJSON
+					}
+					if capturedReq.Grammar != want {
+						t.Errorf("first grammar = %q, want %q", capturedReq.Grammar, want)
+					}
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprintf(w, `{"error":{"message":%q}}`, tt.rejectFirst)
+					return
+				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprintln(w, `data: {"content":"ok","stop":true,"timings":{"prompt_n":1,"prompt_ms":1,"predicted_n":1,"predicted_ms":1}}`)
 			}))
 			defer srv.Close()
 
-			parts := strings.Split(srv.URL, ":")
-			var portInt int
-			fmt.Sscanf(parts[len(parts)-1], "%d", &portInt)
-
 			runner := &llamaServerRunner{
-				port:    portInt,
-				cmd:     fakeRunningCmd(),
+				port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+				cmd:     &exec.Cmd{},
 				sem:     semaphore.NewWeighted(1),
 				options: api.Options{Runner: api.Runner{NumCtx: 2048}},
 			}
@@ -1360,14 +1525,26 @@ func TestLlamaServerCompletionRequestFormat(t *testing.T) {
 			opts := api.DefaultOptions()
 			req := CompletionRequest{
 				Prompt:  "test",
+				Grammar: tt.toolGrammar,
 				Options: &opts,
 			}
 			if tt.format != "" {
 				req.Format = json.RawMessage(tt.format)
 			}
 
-			err := runner.Completion(t.Context(), req, func(cr CompletionResponse) {})
+			var done int
+			err := runner.Completion(t.Context(), req, func(cr CompletionResponse) {
+				if cr.Done {
+					done++
+				}
+			})
 
+			if tt.wantAttempts != 0 && attempts != tt.wantAttempts {
+				t.Fatalf("got %d attempts, want %d", attempts, tt.wantAttempts)
+			}
+			if (tt.wantErr && done != 0) || (!tt.wantErr && done != 1) {
+				t.Errorf("got %d completed responses, want error = %v", done, tt.wantErr)
+			}
 			if tt.wantErr {
 				if err == nil {
 					t.Fatal("expected error, got nil")

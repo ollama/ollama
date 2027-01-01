@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/internal/toolargs"
+	"github.com/ollama/ollama/internal/orderedmap"
 )
 
 // marshalWithSpaces marshals v to JSON and adds a space after each ':' and ','
@@ -25,13 +25,26 @@ func marshalWithSpaces(v any) ([]byte, error) {
 	return AddJSONSpaces(b), nil
 }
 
+// Use the argument encoder to retain nested key order when rendering individual fields.
+func orderedToolArguments(args api.ToolCallFunctionArguments) (*orderedmap.Map[string, json.RawMessage], error) {
+	data, err := args.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	fields := orderedmap.New[string, json.RawMessage]()
+	if err := json.Unmarshal(data, fields); err != nil {
+		return nil, err
+	}
+	return fields, nil
+}
+
 func sortedToolCallArgumentValues(args api.ToolCallFunctionArguments) iter.Seq2[string, any] {
 	type entry struct {
 		name  string
 		value any
 	}
 	var entries []entry
-	for name, value := range toolargs.RenderValues(&args) {
+	for name, value := range args.All() {
 		entries = append(entries, entry{name: name, value: value})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].name < entries[j].name })
