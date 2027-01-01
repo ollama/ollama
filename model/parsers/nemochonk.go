@@ -16,6 +16,7 @@ import (
 type NemoChonkParser struct {
 	state      nemoChonkState
 	buffer     string
+	toolJSON   toolJSONBuffer
 	tools      []api.Tool
 	callIndex  int
 	toolName   string
@@ -68,7 +69,11 @@ func (p *NemoChonkParser) StructuredOutputFrames(string) *model.StructuredOutput
 }
 
 func (p *NemoChonkParser) Add(s string, done bool) (string, string, []api.ToolCall, error) {
-	p.buffer += s
+	if p.state == nemoChonkToolArgs {
+		p.buffer = p.toolJSON.append(p.buffer, s)
+	} else {
+		p.buffer += s
+	}
 	var content, thinking strings.Builder
 	var calls []api.ToolCall
 	for len(p.buffer) > 0 {
@@ -158,7 +163,7 @@ func (p *NemoChonkParser) Add(s string, done bool) (string, string, []api.ToolCa
 			p.state = nemoChonkToolArgs
 
 		case nemoChonkToolArgs:
-			end := findJSONEnd(p.buffer)
+			end := p.toolJSON.findEnd(p.buffer)
 			if end < 0 {
 				return content.String(), thinking.String(), p.number(calls), p.unfinished(done)
 			}
@@ -171,6 +176,7 @@ func (p *NemoChonkParser) Add(s string, done bool) (string, string, []api.ToolCa
 				return content.String(), thinking.String(), p.number(calls), err
 			}
 			calls = append(calls, api.ToolCall{Function: api.ToolCallFunction{Name: tool.Function.Name, Arguments: args}})
+			p.toolJSON = toolJSONBuffer{}
 			p.buffer = p.buffer[end+1:]
 			p.state = nemoChonkContent
 		}

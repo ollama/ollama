@@ -241,3 +241,28 @@ func FuzzInkling2Parser(f *testing.F) {
 		}
 	})
 }
+
+func TestInkling2StreamedToolTerminators(t *testing.T) {
+	var p inkling2Parser
+	for i, end := range []string{inklingEnd, inklingEndSample} {
+		frame := inklingModel + "write" + inklingTool + `{"name":"write","args":{"text":"` + end + `"}}` + end
+		for j := range len(frame) {
+			_, _, calls, err := p.Add(frame[j:j+1], false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if j < len(frame)-1 {
+				if len(calls) != 0 {
+					t.Fatalf("emitted a call at byte %d before the terminator", j)
+				}
+				continue
+			}
+			if len(calls) != 1 || calls[0].Function.Index != i {
+				t.Fatalf("expected call %d at the terminator, got %v", i, calls)
+			}
+			if got, _ := calls[0].Function.Arguments.Get("text"); got != end {
+				t.Fatalf("got argument %q, want %q", got, end)
+			}
+		}
+	}
+}
