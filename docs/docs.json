@@ -168,6 +168,7 @@
               "/macos",
               "/windows",
               "/docker",
+              "/openai-providers",
               "/import",
               "/faq",
               "/gpu",
