@@ -14,7 +14,6 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/orderedmap"
-	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -284,7 +283,7 @@ func (p *glimmerPrompt) assistant(m glimmerMessage, continued bool) error {
 		name := p.toolName(call.Function.Name)
 		p.start("assistant to=" + p.header(name))
 		p.WriteString("<atem:function_calls>\n<atem:invoke name=\"" + p.attribute(name) + "\">\n")
-		args, err := toolargs.RenderOrderedValues(&call.Function.Arguments)
+		args, err := orderedToolArguments(call.Function.Arguments)
 		if err != nil {
 			return err
 		}

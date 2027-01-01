@@ -7,8 +7,10 @@ import type {
   Launched,
   Account,
   AppState,
+  AppUpdate,
   Block,
   Event,
+  LoginStatus,
   Model,
   Models,
   Ollama,
@@ -31,6 +33,8 @@ const empty: Draft = { text: "", files: [] };
 // only through the actions below.
 export type State = {
   app: AppState | null;
+  dismissedUpdate: string | null;
+  restarting: boolean;
   // account is who's signed in to ollama.com, once the app has asked, and
   // asked says it has, whether or not the answer came.
   account: Account | null;
@@ -102,10 +106,13 @@ export const sidebarSize = { usual: 256, min: 240, max: 400 };
 const seenKey = "seen";
 const thinkingKey = "thinking";
 const accountKey = "account";
+const dismissedUpdateKey = "dismissed-update";
 const seenBefore = localStorage.getItem(seenKey);
 
 let state: State = {
   app: null,
+  dismissedUpdate: localStorage.getItem(dismissedUpdateKey),
+  restarting: false,
   account: null,
   asked: false,
   chats: [],
@@ -135,7 +142,7 @@ let state: State = {
   reply: null,
   wide: false,
   keys: false,
-  thinking: localStorage.getItem(thinkingKey) === "shown",
+  thinking: localStorage.getItem(thinkingKey) !== "hidden",
 };
 
 const subscribers = new Set<() => void>();
@@ -184,38 +191,36 @@ function apply(e: Event) {
       forget(e.id);
       if (state.open?.chat.id === e.id) newChat();
       return;
-    case "chat.block": {
-      // One that was changed takes its own place as it lands.
-      if (e.block.kind === "user" && state.editing) {
-        landed.add(`${e.id}:${e.block.id}`);
-      }
-      return edit(e.seq, e.id, (blocks) =>
-        upsert(
-          e.block.kind === "user"
-            ? blocks.filter((b) => b.id !== state.editing)
-            : blocks,
-          e.block,
-        ),
-      );
-    }
+    case "chat.block":
+      return edit(e, (blocks) => {
+        const last = blocks.at(-1);
+        if (e.block.kind === "user" && last && replacing.delete(last)) {
+          landed.add(`${e.id}:${e.block.id}`);
+          return [...blocks.slice(0, -1), e.block];
+        }
+        return upsert(blocks, e.block);
+      });
     case "chat.text":
-      return edit(e.seq, e.id, (blocks) =>
+      return edit(e, (blocks) =>
         blocks.map((b) =>
           b.id === e.block ? { ...b, text: (b.text ?? "") + e.delta } : b,
         ),
       );
     case "chat.output":
-      return edit(e.seq, e.id, (blocks) =>
+      return edit(e, (blocks) =>
         blocks.map((b) => (b.id === e.block ? { ...b, output: e.output } : b)),
       );
     case "chat.replaced":
-      // What's left of the chat is on screen already.
-      for (const b of e.blocks) landed.add(`${e.id}:${b.id}`);
-      // A message being changed stays until it's there anew, right after.
-      return edit(e.seq, e.id, (blocks) => [
-        ...e.blocks,
-        ...blocks.filter((b) => b.id === state.editing),
-      ]);
+      return edit(e, (blocks) => {
+        // What's left of the chat is on screen already.
+        for (const b of e.blocks) landed.add(`${e.id}:${b.id}`);
+        // Go cuts the chat just before the message it replaces. Keep its
+        // editor in place until the new message arrives.
+        const held = blocks[e.blocks.length];
+        if (held?.id !== state.editing) return e.blocks;
+        replacing.add(held);
+        return [...e.blocks, held];
+      });
     case "chat.queued": {
       const open = state.open;
       if (!open || e.seq <= open.seq || open.chat.id !== e.id) return;
@@ -232,7 +237,7 @@ function apply(e: Event) {
       return;
     }
     case "app.update":
-      return state.app && set({ app: { ...state.app, update: e.ready } });
+      return state.app && set({ app: { ...state.app, update: e.update } });
     case "app.show":
       return show(e.page);
     case "view.toggle":
@@ -246,6 +251,46 @@ function apply(e: Event) {
     case "window.full":
       return set({ full: e.on });
   }
+}
+
+// Minor versions are comparable within the same major release.
+function severalBehind({ current, version }: AppUpdate) {
+  const parts = (v: string) =>
+    /^v?(\d+)\.(\d+)\.(\d+)(?:[-+][\w.+-]+)?$/.exec(v)?.slice(1).map(Number);
+  const from = parts(current);
+  const to = parts(version);
+  if (!from || !to || from.every((n) => n === 0)) return false;
+  return to[0] === from[0] && to[1] - from[1] >= 3;
+}
+
+export function updatePrompt({ app, dismissedUpdate }: State) {
+  const update = app?.update;
+  if (!update) return null;
+  if (dismissedUpdate !== update.version && severalBehind(update))
+    return "banner";
+  return "button";
+}
+
+export function dismissUpdate() {
+  const version = state.app?.update?.version;
+  if (!version) return;
+  localStorage.setItem(dismissedUpdateKey, version);
+  set({ dismissedUpdate: version });
+}
+
+// Let the page paint before the Mac stops to verify the update. If the
+// app is still here a minute later, let the person try again.
+export function restartToUpdate() {
+  if (state.restarting || !state.app?.update) return;
+  set({ restarting: true });
+  const back = setTimeout(() => set({ restarting: false }), 60_000);
+  setTimeout(() => {
+    call("app.update").catch((err) => {
+      clearTimeout(back);
+      set({ restarting: false });
+      toast(err);
+    });
+  }, 50);
 }
 
 // see marks chats as seen as they are now.
@@ -292,11 +337,22 @@ function changed(chat: Summary) {
 // already on screen, so they don't arrive again.
 export const landed = new Set<string>();
 
+// Only a message held across chat.replaced gives way to the next user
+// block. A follow-up can arrive while an edit is still unsent.
+const replacing = new WeakSet<Block>();
+
 // edit changes the blocks of the open chat.
-function edit(seq: number, id: string, f: (blocks: Block[]) => Block[]) {
+function edit(e: Event & { id: string }, f: (blocks: Block[]) => Block[]) {
   const open = state.open;
-  if (!open || seq <= open.seq || open.chat.id !== id) return;
-  set({ open: { ...open, blocks: f(open.blocks) } });
+  if (!open || e.seq <= open.seq || open.chat.id !== e.id) return;
+  const blocks = f(open.blocks);
+  // The reply to chat.edit can come before or after the new blocks.
+  // Close the editor when its message leaves the chat.
+  let { editing } = state;
+  if (editing && (e.type === "chat.replaced" || e.type === "chat.block")) {
+    if (!blocks.some((b) => b.id === editing)) editing = null;
+  }
+  set({ open: { ...open, blocks }, editing });
 }
 
 function upsert(blocks: Block[], block: Block): Block[] {
@@ -364,12 +420,14 @@ export async function boot() {
 // loads it as it starts.
 const loaders = {
   ollama: () => call<Ollama>("ollama.get"),
+  startup: () => call<LoginStatus | null>("startup.get"),
   models: () => call<Models>("model.list"),
   here: () => call<Model[]>("model.here"),
   apps: () => call<Launched[]>("apps.list"),
 };
 type Kept = {
   ollama: Ollama;
+  startup: LoginStatus | null;
   models: Models;
   here: Model[];
   apps: Launched[];
@@ -450,6 +508,11 @@ export async function setOllama(change: Partial<Ollama> | "reset") {
     throw err;
   } finally {
     if (writing === write) writing = undefined;
+    if (change === "reset") {
+      // A shared read from before the reset can still see startup turned off.
+      await looking.startup?.catch(() => {});
+      await refresh("startup").catch(() => {});
+    }
   }
 }
 
@@ -470,8 +533,22 @@ export function useKept<K extends keyof Kept>(
   return [value, error];
 }
 
+export async function setStartAtLogin(enabled: boolean) {
+  try {
+    const status = await call<LoginStatus>("startup.set", { enabled });
+    // A check from when Settings opened can still have the previous value.
+    await looking.startup?.catch(() => {});
+    keep("startup", status);
+    return status.enabled === enabled;
+  } catch (err) {
+    toast(err);
+    refresh("startup").catch(() => {});
+    return false;
+  }
+}
+
 async function prefetch() {
-  const keys: (keyof Kept)[] = ["ollama", "apps"];
+  const keys: (keyof Kept)[] = ["ollama", "startup", "apps"];
   for (const key of keys) refresh(key).catch(() => {});
   refreshAccount();
   // Until it's up there's no telling who's signed in.
@@ -560,6 +637,7 @@ export async function refreshAccount() {
 window.addEventListener("focus", () => {
   refreshAccount();
   refresh("models").catch(() => {});
+  if (state.page === "settings") refresh("startup").catch(() => {});
   if (state.page === "chat" && state.open?.blocks.length)
     call("chat.look", { id: state.open.chat.id }).catch(() => {});
 });
@@ -817,7 +895,7 @@ export async function editMessage(
     const { model, effort } = (await forMessage(id)) ?? {};
     if (open.queued?.length) putBack(id, await call("chat.unqueue", { id }));
     await call("chat.edit", { id, block, text, model, effort });
-    if (state.open?.chat.id === id) set({ editing: null, reply: null });
+    if (state.open?.chat.id === id) set({ reply: null });
     return true;
   } catch (err) {
     toast(err);
@@ -827,6 +905,9 @@ export async function editMessage(
 
 // again has the reply to a message written again.
 export function again(block: string) {
+  // A retry, even one after signing in, would discard the unsent edit.
+  if (state.editing === block)
+    return toast("Send or cancel your edit before trying again");
   const b = state.open?.blocks.find((b) => b.id === block);
   if (b) editMessage(block, b.text ?? "");
 }
@@ -1242,8 +1323,9 @@ export function answer(allow: boolean, always = false) {
   approve(state.open!.chat.id, b.id, allow, always && !!b.always);
 }
 
-// autoWorks says whether Auto runs with the model in use: one in Ollama Cloud,
-// or one here with enough context to review its own calls.
+export const autoRequirements = "20B+ parameters and 128K+ context";
+
+// autoWorks says whether Auto can use a cloud reviewer or the local model.
 export const autoWorks = (s: State) => {
   const model = selectedModel(s);
   return isCloud(model) || (!!model && s.autoHere === model);
@@ -1268,7 +1350,7 @@ export async function setMode(mode: Summary["mode"]) {
   if (!chat || !agentMode(state) || state.page !== "chat") return;
   const { id } = chat;
   if (mode === "auto" && !autoWorks(state))
-    return toast("Auto needs a 128k context window with this model");
+    return toast(`Auto needs ${autoRequirements} for local models`);
   const previous = changingMode.get(id);
   const save = () => call<void>("chat.mode", { id, mode });
   const saved = previous ? previous.saved.then(save, save) : save();

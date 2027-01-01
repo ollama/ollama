@@ -110,6 +110,8 @@ func (s *Session) newToolBatch(runID string, opts RunOptions, budget PromptBudge
 func (b *toolBatch) settle(ctx context.Context, plan toolCallPlan, out toolSettlement) error {
 	msg := b.budget.FitToolResult(plan.toolName, plan.call.ID, out.content, b.baseTokens, CeilingThreshold)
 	msg.Images = out.images
+	// A sink failure cannot undo the tool result. Keep it for the aborted run.
+	b.result.messages = append(b.result.messages, msg)
 	if err := b.session.emitIgnoringCanceled(ctx, b.meta.event(&ToolFinished{
 		ToolStatus: out.status,
 		ToolCallID: plan.call.ID,
@@ -121,7 +123,6 @@ func (b *toolBatch) settle(ctx context.Context, plan toolCallPlan, out toolSettl
 	})); err != nil {
 		return err
 	}
-	b.result.messages = append(b.result.messages, msg)
 	b.baseTokens += estimateMessagesTokens([]api.Message{msg})
 	if toolOutputFullyOmitted(msg.Content) {
 		b.result.overflows = append(b.result.overflows, toolOutputOverflow{toolName: plan.toolName, toolCallID: plan.call.ID, content: out.content})
@@ -132,7 +133,7 @@ func (b *toolBatch) settle(ctx context.Context, plan toolCallPlan, out toolSettl
 func (b *toolBatch) cancel(ctx context.Context, plans []toolCallPlan) (toolBatchResult, error) {
 	for _, plan := range plans {
 		if err := b.settle(ctx, plan, toolSkipped(toolSkippedCanceled)); err != nil {
-			return toolBatchResult{}, err
+			return b.result, err
 		}
 	}
 	b.result.stop = toolExecutionCanceled
@@ -205,7 +206,7 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 			return b.cancel(ctx, plans[i:])
 		}
 		if err := b.execute(ctx, plan, denied); err != nil {
-			return toolBatchResult{}, err
+			return b.result, err
 		}
 	}
 	if ctx.Err() != nil {
@@ -232,7 +233,7 @@ func (b *toolBatch) deny(ctx context.Context, plans []toolCallPlan, prompted []b
 			out = toolDenied(reason)
 		}
 		if err := b.settle(ctx, plan, out); err != nil {
-			return toolBatchResult{}, err
+			return b.result, err
 		}
 	}
 	if approval.Decision != DenyAndContinue {
@@ -285,7 +286,7 @@ func (s *Session) disabledToolCalls(ctx context.Context, runID string, opts RunO
 	workingDir := s.currentWorkingDir()
 	for _, call := range calls {
 		if err := b.settle(ctx, s.planToolCall(call, workingDir), toolDisabled()); err != nil {
-			return toolBatchResult{}, err
+			return b.result, err
 		}
 	}
 	return b.result, nil
@@ -296,7 +297,7 @@ func (s *Session) skipToolCalls(ctx context.Context, runID string, opts RunOptio
 	workingDir := s.currentWorkingDir()
 	for _, call := range calls {
 		if err := b.settle(ctx, s.planToolCall(call, workingDir), toolSkipped(reason)); err != nil {
-			return nil, err
+			return b.result.messages, err
 		}
 	}
 	return b.result.messages, nil

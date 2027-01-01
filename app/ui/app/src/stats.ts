@@ -1,7 +1,6 @@
 import type { Stats } from "./types";
 
-// Durations are nanoseconds, or milliseconds in chats saved before they were
-// precise. Prefer the exact value when both are present.
+// Durations are nanoseconds; older chats saved milliseconds.
 const duration = (nanos?: number, legacyMs?: number) =>
   nanos || (legacyMs ?? 0) * 1e6;
 

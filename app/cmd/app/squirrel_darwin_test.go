@@ -24,10 +24,17 @@ func TestSquirrel(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := filepath.Join(contents, "MacOS", "Ollama")
-	if err := os.WriteFile(app, []byte("#!/bin/sh\nprintf '[%s]' \"$@\"\n"), 0o755); err != nil {
+	// A login launch must survive removal of the agent's process group.
+	const script = `#!/bin/sh
+if [ "$1" = "--login" ]; then
+    [ "$(ps -o pgid= -p $$)" -eq "$$" ] || exit 1
+fi
+printf '[%s]' "$@"
+`
+	if err := os.WriteFile(app, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(helper, "background").CombinedOutput(); err != nil || string(out) != "[hidden]" {
+	if out, err := exec.Command(helper, "background").CombinedOutput(); err != nil || string(out) != "[--login]" {
 		t.Fatalf("login item: got %q, %v", out, err)
 	}
 	url := "file:///Applications/Test Bundle.app"

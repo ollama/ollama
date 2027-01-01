@@ -29,6 +29,7 @@ import {
   signedOut,
   useKept,
   useStore,
+  autoRequirements,
   autoWorks,
   foundAuto,
   gigabytes,
@@ -520,7 +521,7 @@ const modes = [
 
 // ModeMenu is the mode button, first under the message box, and its menu. Auto's
 // reviewer is in Ollama Cloud for a model there. For one here it's the model
-// itself, if it has enough context (Server.auto in Go). If not, the button says
+// itself, if it qualifies (Server.auto in Go). If not, the button says
 // Ask, as that's how it runs. While the menu's open, a mode's number picks it.
 export function ModeMenu() {
   const mode = useStore((s) => s.open?.chat.mode);
@@ -583,7 +584,7 @@ export function ModeMenu() {
                       m.label
                     )
                   }
-                  note={off ? "Needs a 128k context window" : m.note}
+                  note={off ? `Needs ${autoRequirements}` : m.note}
                   checked={runs === m.id}
                   hotkey={off ? undefined : String(i + 1)}
                   onClick={off ? undefined : () => choose(m.id)}

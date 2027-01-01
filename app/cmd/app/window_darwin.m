@@ -370,10 +370,10 @@ static const CGFloat TrafficLightsX = 20, TrafficLightsY = 17;
 - (void)hide {
     self.wantsShow = NO;
     [self.window orderOut:nil];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 }
 
-// Closing the window keeps the page, so opening it again is instant.
+// Cmd+W and the close button keep the app in the Dock and the page ready
+// to reopen.
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     [self hide];
     return NO;
@@ -661,10 +661,11 @@ void setAppearance(const char *look) {
     });
 }
 
-void closeWindow(void) {
+void quitToMenuBar(void) {
     @autoreleasepool {
         dispatch_async(dispatch_get_main_queue(), ^{
           [pageWindow hide];
+          [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         });
     }
 }

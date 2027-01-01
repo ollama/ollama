@@ -148,8 +148,8 @@ func TestAvatar(t *testing.T) {
 	}
 }
 
-// Auto works with a model in the cloud, and with one here that's loaded with
-// enough context to review its own calls.
+// Auto works with a model in the cloud, or one here with enough parameters
+// and allocated context to review its own calls.
 func TestAuto(t *testing.T) {
 	fake := &model{}
 	ts := httptest.NewServer(fake)
@@ -158,19 +158,22 @@ func TestAuto(t *testing.T) {
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()
 	for _, tt := range []struct {
-		model  string
-		loaded int64
-		want   bool
+		model      string
+		loaded     int64
+		parameters int64
+		want       bool
 	}{
-		{"glm-5.4:cloud", 0, true},
-		{"cloud/fake", 0, false},
-		{"fake", 128 << 10, true},
-		{"fake", 64 << 10, false},
-		{"fake", 0, false},
+		{"glm-5.4:cloud", 0, 0, true},
+		{"cloud/fake", 0, 32e9, false},
+		{"fake", 128 << 10, 32e9, true},
+		{"fake", 128 << 10, 5.2e9, false},
+		{"fake", 64 << 10, 32e9, false},
+		{"fake", 0, 32e9, false},
 	} {
 		fake.loaded.Store(tt.loaded)
+		fake.parameters.Store(tt.parameters)
 		if got := handle[Efforts](t, s, "model.efforts", map[string]string{"model": tt.model}).Auto; got != tt.want {
-			t.Errorf("%s with %d tokens: Auto = %v, want %v", tt.model, tt.loaded, got, tt.want)
+			t.Errorf("%s with %d tokens and %d parameters: Auto = %v, want %v", tt.model, tt.loaded, tt.parameters, got, tt.want)
 		}
 	}
 }
@@ -190,6 +193,9 @@ func TestCleanName(t *testing.T) {
 		"{\n}":                                                            "",
 		"None\n\nWait, let me reconsider":                                 "None",
 		"I need to respond to the user. They said they don't have either": "",
+		"Introduction to C#":                                              "Introduction to C#",
+		".NET dependency injection.":                                      ".NET dependency injection",
+		"# .NET basics":                                                   ".NET basics",
 	} {
 		if got := cleanName(in); got != want {
 			t.Errorf("cleanName(%q) = %q, want %q", in, got, want)

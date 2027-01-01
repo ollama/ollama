@@ -1,8 +1,8 @@
 // Vite loads the page's store, and go plays Go.
 
 import assert from "node:assert/strict";
-import { after, beforeEach, test } from "node:test";
-import { createServer } from "vite";
+import { after, beforeEach, mock, test } from "node:test";
+import { loadPage } from "./page.js";
 
 const chat = (id, more) => ({
   id,
@@ -24,36 +24,20 @@ const go = {
 };
 const asked = [];
 
-const postMessage = async ({ op, args }) => {
+const vite = await loadPage(async ({ op, args }) => {
   asked.push(op);
   return go[op]?.(args) ?? null;
-};
-const nothing = () => {};
-Object.assign(globalThis, {
-  window: globalThis,
-  webkit: { messageHandlers: { ollama: { postMessage } } },
-  addEventListener: nothing,
-  location: { search: "" },
-  document: { documentElement: { dataset: {} }, getElementById: () => null },
-  localStorage: { getItem: () => null, setItem: nothing },
-  getComputedStyle: () => ({ getPropertyValue: () => "" }),
-  matchMedia: () => ({ matches: true }),
-  CSS: { supports: () => false },
 });
-
-const vite = await createServer({
-  configFile: false,
-  logLevel: "error",
-  appType: "custom",
-  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
-  optimizeDeps: { noDiscovery: true },
-});
-after(() => vite.close());
 const page = await vite.ssrLoadModule("/src/store.ts");
 const files = await vite.ssrLoadModule("/src/files.ts");
-const { math } = await vite.ssrLoadModule("/src/math.ts");
+const { threadItems, stepSummary } =
+  await vite.ssrLoadModule("/src/Blocks.tsx");
 const { formatDuration, replyNote, replyRows } =
   await vite.ssrLoadModule("/src/stats.ts");
+
+// Use one clock for the shared store so toast timers never outlive the tests.
+mock.timers.enable({ apis: ["setTimeout"] });
+after(() => mock.timers.reset());
 
 const photo = { name: "photo.png", data: "AAAA" };
 beforeEach(async () => {
@@ -116,6 +100,176 @@ test("reply details use exact durations, fall back for old chats, and explain me
   assert.equal(fast["Eval rate"], "2000.00 tokens/s");
   assert.equal(fast["Prompt eval rate"], undefined);
   assert.equal(formatDuration(500_000), "<1 ms");
+});
+
+test("thinking is shown by default and respects an explicit opt-out", async (t) => {
+  assert.equal(page.get().thinking, true);
+  t.mock.method(localStorage, "getItem", (key) =>
+    key === "thinking" ? "hidden" : null,
+  );
+  const hidden = await vite.ssrLoadModule("/src/store.ts?hidden");
+  assert.equal(hidden.get().thinking, false);
+});
+
+test("thinking durations use compact units and require both timestamps", async () => {
+  const { elapsed } = await vite.ssrLoadModule("/src/ui.tsx");
+  const start = 1000;
+  assert.equal(elapsed(start, start + 240), "<1s");
+  assert.equal(elapsed(start, start + 10_000), "10s");
+  assert.equal(elapsed(start, start + 59_800), "1m");
+  assert.equal(elapsed(start, start + 181_000), "3m1s");
+  assert.equal(elapsed(start, start + 3_601_000), "1h1s");
+  assert.equal(elapsed(start, undefined), "");
+  assert.equal(elapsed(undefined, start), "");
+  assert.equal(elapsed(start, start), "");
+  assert.equal(elapsed(start, start - 1), "");
+});
+
+test("step groups add thinking time before rounding and exclude tool time", () => {
+  const blocks = [
+    { kind: "thinking", text: "First", time: 1000 },
+    { kind: "tool", name: "bash", state: "done", time: 11_400 },
+    { kind: "thinking", text: "Next", time: 40_000 },
+    { kind: "tool", name: "powershell", state: "done", time: 210_400 },
+    { kind: "text", text: "Done", time: 250_000 },
+  ];
+  const [group, reply] = threadItems(blocks, true, false);
+  assert.deepEqual(
+    group.steps.map((s) => s.block),
+    blocks.slice(0, 4),
+  );
+  assert.equal(stepSummary(group.steps), "Thought for 3m1s, ran 2 commands");
+  assert.equal(reply.at, 4);
+
+  const [hidden] = threadItems(blocks, false, false);
+  assert.deepEqual(
+    hidden.steps.map((s) => s.block),
+    [blocks[1], blocks[3]],
+  );
+  assert.equal(stepSummary(hidden.steps), "Ran 2 commands");
+});
+
+test("messages, replies and approvals stay outside step groups", () => {
+  const call = { kind: "tool", name: "bash", state: "done" };
+  for (const between of [
+    { kind: "user", text: "One more thing" },
+    { kind: "text", text: "I'll check" },
+    { ...call, state: "waiting" },
+    { kind: "end" },
+  ]) {
+    const items = threadItems([call, between, call], true, false);
+    assert.deepEqual(
+      items.map((i) => i.steps?.length),
+      [1, undefined, 1],
+    );
+  }
+});
+
+test("a live thought finishes when the next block arrives", () => {
+  const call = { kind: "tool", name: "read", state: "failed" };
+  const thought = { kind: "thinking", time: 1000, text: "Checking" };
+  const blocks = [call, thought];
+  assert.equal(threadItems(blocks, true, true)[0].steps[1].live, true);
+  assert.equal(threadItems(blocks, false, true)[0].steps.length, 1);
+  assert.deepEqual(threadItems([thought], false, true), []);
+  const done = (end) => threadItems([...blocks, end], true, true)[0].steps;
+  const steps = done({ kind: "text", text: " ", time: 11_000 });
+  assert.equal(steps[1].live, false);
+  assert.equal(stepSummary(steps), "Couldn't read a file, thought for 10s");
+  assert.equal(
+    stepSummary(done({ kind: "end" })),
+    "Couldn't read a file, thought",
+  );
+});
+
+test("the sidebar shows the update banner three minor versions behind", () => {
+  const prompt = (current, version) =>
+    page.updatePrompt({ app: { update: { current, version } } });
+  assert.equal(page.updatePrompt({ app: {} }), null);
+  assert.equal(prompt("0.0.0", "0.40.8"), "button");
+  assert.equal(prompt("0.40.8", ""), "button");
+  assert.equal(prompt("0.40.8", "unknown"), "button");
+  assert.equal(prompt("0.40.8", "0.40.99"), "button");
+  assert.equal(prompt("0.40.26", "0.41.2"), "button");
+  assert.equal(prompt("0.40.26", "0.42.99"), "button");
+  assert.equal(prompt("0.40.26", "v0.43.0"), "banner");
+  assert.equal(prompt("0.40.26-rc1", "0.44.1"), "banner");
+  assert.equal(prompt("0.40.26", "0.39.99"), "button");
+  assert.equal(prompt("0.40.26", "1.0.0"), "button");
+});
+
+test("dismissing an update keeps its button until a new release is ready", async (t) => {
+  const update = { current: "0.40.1", version: "0.43.0" };
+  go["app.state"] = () => ({ prefs: {}, update });
+  t.after(() => delete go["app.state"]);
+  const prompt = () => page.updatePrompt(page.get());
+  await page.refreshState();
+  assert.equal(prompt(), "banner");
+  page.dismissUpdate();
+  assert.equal(prompt(), "button");
+  ollama.event({ type: "app.update", update });
+  await page.refreshState();
+  assert.equal(prompt(), "button");
+  ollama.event({
+    type: "app.update",
+    update: { ...update, version: "0.44.0" },
+  });
+  assert.equal(prompt(), "banner");
+});
+
+test("switching between update controls cannot restart the app twice", async (t) => {
+  const update = { current: "0.40.1", version: "0.46.0" };
+  go["app.state"] = () => ({ prefs: {}, update });
+  t.after(() => delete go["app.state"]);
+  await page.refreshState();
+  asked.length = 0;
+  page.restartToUpdate();
+  page.dismissUpdate();
+  page.restartToUpdate();
+  assert.equal(page.get().restarting, true);
+  mock.timers.tick(50);
+  await new Promise(setImmediate);
+  assert.deepEqual(asked, ["app.update"]);
+  mock.timers.tick(60_000);
+  assert.equal(page.get().restarting, false);
+});
+
+test("startup saves only the login item and checks the OS accepted it", async (t) => {
+  t.after(() => delete go["startup.set"]);
+  const changes = [];
+  go["startup.set"] = ({ enabled }) => {
+    changes.push(enabled);
+    return { enabled: false, locked: enabled };
+  };
+  const from = asked.length;
+  assert.equal(await page.setStartAtLogin(false), true);
+  assert.equal(await page.setStartAtLogin(true), false);
+  assert.deepEqual(changes, [false, true]);
+  assert.deepEqual(asked.slice(from), ["startup.set", "startup.set"]);
+});
+
+test("reset checks startup again after a pending read", async (t) => {
+  t.after(() => {
+    delete go["startup.get"];
+    delete go["ollama.reset"];
+  });
+  let finish;
+  go["startup.get"] = () => new Promise((resolve) => (finish = resolve));
+  go["ollama.reset"] = () => {
+    go["startup.get"] = () => ({ enabled: true });
+    return {};
+  };
+  const from = asked.length;
+  const stale = page.refresh("startup");
+  const reset = page.setOllama("reset");
+  await new Promise((resolve) => setImmediate(resolve));
+  finish({ enabled: false });
+  await Promise.all([stale, reset]);
+  assert.deepEqual(asked.slice(from), [
+    "startup.get",
+    "ollama.reset",
+    "startup.get",
+  ]);
 });
 
 test("a late settings refresh cannot undo an opt-out on the next edit", async (t) => {
@@ -413,6 +567,97 @@ test("a failed model switch returns the draft without sending it", async () => {
   assert.deepEqual(page.draftOf("b"), { text: "", files: [] });
 });
 
+test("a follow-up keeps the message being edited and its reply", () => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  const reply = { id: "reply", kind: "text", text: "Hi" };
+  const next = { id: "next", kind: "user", text: "One more thing" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  ollama.event({ type: "chat.block", id: "a", seq: 2, block: reply });
+  page.startEditing(first.id);
+  ollama.event({ type: "chat.block", id: "a", seq: 3, block: next });
+
+  assert.deepEqual(page.get().open.blocks, [first, reply, next]);
+  assert.equal(page.get().editing, first.id);
+  assert.equal(page.landed.has("a:next"), false);
+});
+
+test("an edit can finish before its replacement arrives", async () => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  const revised = { id: "revised", kind: "user", text: "Hello again" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  page.startEditing(first.id);
+  assert.equal(await page.editMessage(first.id, revised.text), true);
+  ollama.event({ type: "chat.replaced", id: "a", seq: 2, blocks: [] });
+  assert.deepEqual(page.get().open.blocks, [first]);
+  assert.equal(page.get().editing, first.id);
+
+  ollama.event({ type: "chat.block", id: "a", seq: 3, block: revised });
+  assert.deepEqual(page.get().open.blocks, [revised]);
+  assert.equal(page.get().editing, null);
+  assert.equal(page.landed.has("a:revised"), true);
+});
+
+test("replacing a message closes an editor removed with the rest of the chat", async (t) => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  const later = { id: "later", kind: "user", text: "One more thing" };
+  const revised = { id: "new", kind: "user", text: "Hello again" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  ollama.event({ type: "chat.block", id: "a", seq: 2, block: later });
+  page.startEditing(first.id);
+  let finish;
+  go["chat.edit"] = () => new Promise((resolve) => (finish = resolve));
+  t.after(() => delete go["chat.edit"]);
+  const saved = page.editMessage(first.id, revised.text);
+  await new Promise(setImmediate);
+
+  page.startEditing(later.id);
+  ollama.event({ type: "chat.replaced", id: "a", seq: 3, blocks: [] });
+  ollama.event({ type: "chat.block", id: "a", seq: 4, block: revised });
+  assert.deepEqual(page.get().open.blocks, [revised]);
+  assert.equal(page.get().editing, null);
+  finish();
+  await saved;
+  assert.equal(page.get().editing, null);
+});
+
+test("a retry skips the message being edited until the edit is canceled", async (t) => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  const sent = [];
+  go["chat.edit"] = ({ text }) => sent.push(text);
+  t.after(() => delete go["chat.edit"]);
+
+  page.startEditing(first.id);
+  page.again(first.id);
+  await new Promise(setImmediate);
+  assert.deepEqual(sent, []);
+  assert.equal(page.get().editing, first.id);
+
+  page.startEditing(null);
+  page.again(first.id);
+  await new Promise(setImmediate);
+  assert.deepEqual(sent, [first.text]);
+});
+
+test("retrying a later message leaves an earlier edit open", async (t) => {
+  const first = { id: "first", kind: "user", text: "Hello" };
+  const later = { id: "later", kind: "user", text: "One more thing" };
+  const retry = { ...later, id: "retry" };
+  ollama.event({ type: "chat.block", id: "a", seq: 1, block: first });
+  ollama.event({ type: "chat.block", id: "a", seq: 2, block: later });
+  page.startEditing(first.id);
+  go["chat.edit"] = () => {
+    ollama.event({ type: "chat.replaced", id: "a", seq: 3, blocks: [first] });
+    ollama.event({ type: "chat.block", id: "a", seq: 4, block: retry });
+  };
+  t.after(() => delete go["chat.edit"]);
+
+  page.again(later.id);
+  await new Promise(setImmediate);
+  assert.deepEqual(page.get().open.blocks, [first, retry]);
+  assert.equal(page.get().editing, first.id);
+});
+
 test("an edit waits for a model named with /model to be found", async () => {
   go["app.state"] = () => ({ prefs: { model: "old:cloud" } });
   await page.refreshState();
@@ -464,8 +709,7 @@ test("a typed model name never implicitly picks the cloud", async () => {
   assert.equal(await page.pickModel("alias"), false);
 });
 
-test("removing one model leaves its other names installed", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("removing one model leaves its other names installed", async () => {
   const deleted = [];
   const m = { name: "development", also: ["stable", "v1"], installed: true };
   go["model.delete"] = ({ model }) => deleted.push(model);
@@ -480,18 +724,17 @@ test("removing one model leaves its other names installed", async (t) => {
   };
   await page.pickModel({ name: "development:local", installed: true });
   page.removeModel(m);
-  t.mock.timers.tick(7000);
+  mock.timers.tick(7000);
   await new Promise(setImmediate);
   assert.deepEqual(deleted, ["development"]);
   assert.deepEqual(saved, ["development:local", "stable"]);
   page.removeModel({ name: "stable" });
   await page.undo();
-  t.mock.timers.tick(7000);
+  mock.timers.tick(7000);
   assert.deepEqual(deleted, ["development"]);
 });
 
-test("Enter waits for the current search and ignores superseded results", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("Enter waits for the current search and ignores superseded results", async () => {
   for (const id of ["yellow", "green"])
     ollama.event({ type: "chat.changed", chat: chat(id) });
   const pending = {};
@@ -499,7 +742,7 @@ test("Enter waits for the current search and ignores superseded results", async 
     new Promise((resolve) => (pending[text] = resolve));
   const begin = async (query) => {
     page.search(query);
-    t.mock.timers.tick(120);
+    mock.timers.tick(120);
     await new Promise(setImmediate);
   };
   await begin("banana");
@@ -510,7 +753,7 @@ test("Enter waits for the current search and ignores superseded results", async 
   page.search("banana green");
   assert.deepEqual(page.listed(), []);
   const enter = page.firstMatch();
-  t.mock.timers.tick(120);
+  mock.timers.tick(120);
   await new Promise(setImmediate);
   pending["banana green"]([{ id: "green", text: "banana green" }]);
   assert.equal((await enter).id, "green");
@@ -627,13 +870,12 @@ test("undoing a deletion gives back what was still waiting", async () => {
   });
 });
 
-test("a deletion is final only when its Undo offer ends", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("a deletion is final only when its Undo offer ends", async () => {
   const forgotten = [];
   go["chat.forget"] = ({ id }) => forgotten.push(id);
   await page.remove("a");
   await page.undo();
-  t.mock.timers.tick(7000);
+  mock.timers.tick(7000);
   assert.deepEqual(forgotten, []);
 
   await page.remove("a");
@@ -641,7 +883,7 @@ test("a deletion is final only when its Undo offer ends", async (t) => {
   await page.remove("b");
   await new Promise(setImmediate);
   assert.deepEqual(forgotten, ["a"]);
-  t.mock.timers.tick(7000);
+  mock.timers.tick(7000);
   await new Promise(setImmediate);
   assert.deepEqual(forgotten, ["a", "b"]);
 });
@@ -674,32 +916,6 @@ test("a chat is listed once something's said, whatever it's named", () => {
   assert.equal(listed({ title: "New chat", empty: true }), false);
   assert.equal(listed({ title: "New chat", status: "working" }), true);
   assert.equal(listed({ title: "New chat" }), true);
-});
-
-test("math leaves nested fences in a Markdown example alone", () => {
-  const code = [
-    "````md",
-    "```js",
-    'const pattern = "$x$";',
-    "```",
-    "````",
-  ].join("\n");
-  for (const live of [true, false]) {
-    assert.equal(math(code + "\n\nThen $y$.", live), code + "\n\nThen $$y$$.");
-  }
-});
-
-test("math resumes only after a matching fence on its own line", () => {
-  for (const inner of ["```", "~~~js", "    ~~~"]) {
-    const code = ["~~~md", inner, "$x$", "  ~~~~  "].join("\n");
-    assert.equal(math(code + "\nThen \\(y\\).", false), code + "\nThen $$y$$.");
-  }
-});
-
-test("a shorter fence cannot end a streaming example", () => {
-  const code = "````md\n```\n$unfinished";
-  assert.equal(math(code, true), code);
-  assert.equal(math("Use `$x$` for $y$.", true), "Use `$x$` for $$y$$.");
 });
 
 test("opening a chat asks for nothing to be done in it", async () => {

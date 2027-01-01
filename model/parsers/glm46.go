@@ -6,7 +6,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"log/slog"
-	"reflect"
 	"slices"
 	"strings"
 	"unicode"
@@ -728,9 +727,7 @@ func parseGLM46ToolCall(raw glm46EventRawToolCall, tools []api.Tool, preserveHis
 }
 
 func retainGLM53ArgumentOrder(arguments *api.ToolCallFunctionArguments, structures map[string]json.RawMessage) error {
-	// Decode the structured arguments through the SDK's order-preserving path.
-	// Keep the parser's scalar types and copy precise numbers into those same
-	// nested containers so JSON serialization retains the recorded key order.
+	// Use the SDK to retain nested key order and keep the parser's scalar types.
 	source := orderedmap.New[string, json.RawMessage]()
 	for key := range arguments.All() {
 		source.Set(key, structures[key])
@@ -741,41 +738,15 @@ func retainGLM53ArgumentOrder(arguments *api.ToolCallFunctionArguments, structur
 	}
 	var ordered api.ToolCallFunctionArguments
 	if err := json.Unmarshal(data, &ordered); err != nil {
-		// Generated arguments can carry json.Number values beyond the SDK
-		// request decoder's float64 range. Keep the parsed values in that case.
-		if typeErr, ok := err.(*json.UnmarshalTypeError); ok && typeErr.Type == reflect.TypeFor[float64]() {
-			return nil
-		}
 		return err
 	}
 	for key, value := range arguments.All() {
 		if _, ok := structures[key]; !ok {
 			ordered.Set(key, value)
-			continue
 		}
-		decoded, _ := ordered.Get(key)
-		copyGLM53ArgumentNumbers(decoded, value)
 	}
 	*arguments = ordered
 	return nil
-}
-
-func copyGLM53ArgumentNumbers(decoded, exact any) any {
-	switch v := exact.(type) {
-	case json.Number:
-		return v
-	case map[string]any:
-		fields := decoded.(map[string]any)
-		for key, value := range v {
-			fields[key] = copyGLM53ArgumentNumbers(fields[key], value)
-		}
-	case []any:
-		items := decoded.([]any)
-		for i, value := range v {
-			items[i] = copyGLM53ArgumentNumbers(items[i], value)
-		}
-	}
-	return decoded
 }
 
 func glmToolArgumentName(raw string, properties *api.ToolPropertiesMap, preserveHistory bool) string {
@@ -798,25 +769,10 @@ func parseGLM53ToolArgument(raw string, paramType api.PropertyType) any {
 		return parseTypedToolValue(raw, paramType)
 	}
 	input := strings.Trim(raw, " \t\r\n")
-	if len(input) != 0 && json.Valid([]byte(input)) {
+	if len(input) != 0 && slices.Contains(paramType, "number") && json.Valid([]byte(input)) {
 		switch input[0] {
-		case '[', '{':
-			want := "array"
-			if input[0] == '{' {
-				want = "object"
-			}
-			if slices.Contains(paramType, want) {
-				d := json.NewDecoder(strings.NewReader(input))
-				d.UseNumber()
-				var value any
-				if d.Decode(&value) == nil {
-					return value
-				}
-			}
 		case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-			if slices.Contains(paramType, "number") {
-				return json.Number(input)
-			}
+			return json.Number(input)
 		}
 	}
 	value := parseTypedToolValue(input, paramType)

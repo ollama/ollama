@@ -107,9 +107,13 @@ func TestTaskFilesOutsideWorkingDir(t *testing.T) {
 	if call.Args["path"] != path || call.ApprovalScope == "" {
 		t.Fatalf("expected a prompt for the requested file, got %+v", call)
 	}
+	rel, err := filepath.Rel(s.dir, path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.setMode("auto")
 	human.decision = agent.ApproveScopes{call.ApprovalScope}
-	if got := run("read", path, human); got != "private notes" || len(human.requests) != 2 {
+	if got := run("read", rel, human); got != "private notes" || len(human.requests) != 2 {
 		t.Fatalf("Auto read after one-time approval = %q, prompts = %d", got, len(human.requests))
 	}
 	human.decision = agent.DenyAndContinue
@@ -246,6 +250,7 @@ func TestTaskAutoProjectEdits(t *testing.T) {
 		base, _ := url.Parse(server.URL)
 		s := taskSession{client: api.NewClient(base, server.Client()), dir: t.TempDir(), opts: runOptions{Model: "writer"}, info: &api.ShowResponse{
 			Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools},
+			ModelInfo:    map[string]any{"general.parameter_count": 32e9},
 		}}
 		s.setMode("auto")
 		core, opts := s.core()
@@ -357,13 +362,16 @@ func TestTaskAutoApprovalFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		allocation  int
+		parameters  float64
 		interactive bool
 		reason      string
 	}{
-		{"small allocation asks", threshold - 1, true, ""},
-		{"small allocation skips one-shot", threshold - 1, false, "cannot approve"},
-		{"review failure asks", threshold, true, "unavailable"},
-		{"review failure skips one-shot", threshold, false, "unavailable"},
+		{"small allocation asks", threshold - 1, 32e9, true, ""},
+		{"small allocation skips one-shot", threshold - 1, 32e9, false, "cannot approve"},
+		{"small model asks", threshold, 5.2e9, true, ""},
+		{"small model skips one-shot", threshold, 5.2e9, false, "cannot approve"},
+		{"review failure asks", threshold, 32e9, true, "unavailable"},
+		{"review failure skips one-shot", threshold, 32e9, false, "unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -371,7 +379,7 @@ func TestTaskAutoApprovalFallback(t *testing.T) {
 				case "/api/ps":
 					json.NewEncoder(w).Encode(api.ProcessResponse{Models: []api.ProcessModelResponse{{Name: "writer:latest", ContextLength: tc.allocation}}})
 				case "/api/chat":
-					if tc.allocation < threshold {
+					if tc.allocation < threshold || tc.parameters < agent.LocalReviewerMinParameters {
 						t.Error("sent a review to an ineligible model")
 					}
 					http.Error(w, "reviewer unavailable", http.StatusServiceUnavailable)
@@ -382,7 +390,12 @@ func TestTaskAutoApprovalFallback(t *testing.T) {
 			}))
 			defer server.Close()
 			base, _ := url.Parse(server.URL)
-			s := taskSession{client: api.NewClient(base, server.Client()), opts: runOptions{Model: "writer"}, allocated: threshold}
+			s := taskSession{
+				client:    api.NewClient(base, server.Client()),
+				opts:      runOptions{Model: "writer"},
+				allocated: threshold,
+				info:      &api.ShowResponse{ModelInfo: map[string]any{"general.parameter_count": tc.parameters}},
+			}
 			s.setMode("auto")
 			p := taskApproval{session: &s, next: skipApproval{}}
 			human := taskApprovalPrompt{decision: agent.ApproveOnce}

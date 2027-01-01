@@ -179,6 +179,49 @@ func TestMetricsReportsFirstTokenOnlyOnFirstModelRound(t *testing.T) {
 	})
 }
 
+func TestMetricsKeepsFirstTokenUntilUsageMetrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		args := api.NewToolCallFunctionArguments()
+		args.Set("value", "hello")
+		registry := &Registry{}
+		registry.Register(staticTool{})
+		client := &scriptedClient{steps: []scriptedStep{
+			{
+				delay: 60 * time.Millisecond,
+				responses: []api.ChatResponse{{
+					Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
+						ID:       "call-1",
+						Function: api.ToolCallFunction{Name: "echo_tool", Arguments: args},
+					}}},
+				}},
+			},
+			{
+				delay: 20 * time.Millisecond,
+				responses: []api.ChatResponse{{
+					Message: api.Message{Role: "assistant", Content: "done"},
+					Done:    true,
+					Metrics: api.Metrics{EvalCount: 2, EvalDuration: time.Second},
+				}},
+			},
+		}}
+		sink := &recordingEventSink{}
+		session := &Session{Client: client, EventSinks: []EventSink{sink}, Tools: registry}
+		if _, err := session.Run(context.Background(), RunOptions{
+			Model:       "m",
+			NewMessages: []api.Message{{Role: "user", Content: "use a tool"}},
+		}); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		metrics := metricsEvents(sink.events)
+		if len(metrics) != 1 {
+			t.Fatalf("metrics events = %d, want 1", len(metrics))
+		}
+		if metrics[0].FirstToken != 60*time.Millisecond {
+			t.Fatalf("time to first token = %v, want 60ms", metrics[0].FirstToken)
+		}
+	})
+}
+
 func TestMetricsDoesNotKeepFirstTokenFromFailedRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		noRetryDelays(t)
@@ -192,7 +235,8 @@ func TestMetricsDoesNotKeepFirstTokenFromFailedRetry(t *testing.T) {
 				delay: 5 * time.Millisecond,
 				responses: []api.ChatResponse{{
 					Message: api.Message{Role: "assistant", Content: "ok"},
-				}, {Done: true,
+				}, {
+					Done:    true,
 					Metrics: api.Metrics{EvalCount: 1, EvalDuration: time.Second},
 				}},
 			},

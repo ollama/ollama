@@ -13,9 +13,7 @@ import (
 )
 
 // Stats are how a reply went, for developer mode. A reply that used tools took
-// several requests, and these are of all of them. The millisecond fields keep
-// chats saved before the nanosecond durations were added; new durations are
-// kept exact so rates match the CLI.
+// several requests, and these are of all of them.
 type Stats struct {
 	Requests int `json:"requests"`
 	// Reason is why the last one stopped, as the API says it.

@@ -289,6 +289,12 @@ func callPath(call agent.ApprovalToolCall, dir string) string {
 	if filepath.IsAbs(path) {
 		return path
 	}
+	// Like the file tools, resolve the working directory before joining "..".
+	if !filepath.IsLocal(path) {
+		if root, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = root
+		}
+	}
 	return filepath.Join(dir, path)
 }
 

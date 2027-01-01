@@ -8,7 +8,6 @@ import (
 	"unicode"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -108,7 +107,7 @@ func glmStrip(s string) string {
 }
 
 func renderGLMToolCall(out *strings.Builder, function api.ToolCallFunction, newline string) error {
-	arguments, err := toolargs.RenderOrderedValues(&function.Arguments)
+	arguments, err := orderedToolArguments(function.Arguments)
 	if err != nil {
 		return fmt.Errorf("render GLM tool call %q: %w", function.Name, err)
 	}

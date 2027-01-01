@@ -58,6 +58,14 @@ func CacheMemory() int {
 	return int(cache)
 }
 
+// SetCacheLimit sets the allocator's cache limit in bytes and returns the
+// previous limit. Zero disables caching of freed buffers.
+func SetCacheLimit(limit uint) uint {
+	var previous C.size_t
+	mlxCheck(C.mlx_set_cache_limit(&previous, C.size_t(limit)))
+	return uint(previous)
+}
+
 // priorPeak preserves the reporting interval while measuring smaller operations.
 // Like other MLX state, it is accessed only on the MLX thread.
 var priorPeak int

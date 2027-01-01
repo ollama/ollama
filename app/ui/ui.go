@@ -31,6 +31,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
 	"github.com/ollama/ollama/app/store"
+	"github.com/ollama/ollama/app/version"
 )
 
 //go:embed all:app/dist
@@ -71,6 +72,8 @@ type Host struct {
 	RestartServer func()
 	// AutoUpdate turns downloading updates on or off.
 	AutoUpdate func(on bool)
+	// LoginItem controls starting Ollama in the background at login.
+	LoginItem LoginItem
 	// Update installs the update that's downloaded, and starts the app
 	// again.
 	Update func() error
@@ -79,6 +82,8 @@ type Host struct {
 	Notify func(Notice)
 	// Reveal shows a file or folder where the computer keeps it.
 	Reveal func(path string) error
+	// OpenLicenses opens the notices shipped with this copy of the app.
+	OpenLicenses func() error
 	// Awake keeps the computer from going to sleep by itself, or lets it.
 	Awake func(on bool)
 }
@@ -106,7 +111,7 @@ type Server struct {
 	// page is the page the app asked to show, until the page asks.
 	page string
 	// update is set once an update is ready to install.
-	update bool
+	update *Update
 	// signedOut is set while ollama.com last said the person isn't signed
 	// in, as the page last asked.
 	signedOut atomic.Bool
@@ -148,6 +153,9 @@ func New(ctx context.Context, client *api.Client, st *store.Store, host Host) (*
 	if host.Appearance != nil {
 		host.Appearance(s.saved().Appearance)
 	}
+	if err := s.setupLoginItem(); err != nil {
+		slog.Warn("unable to set up startup at login", "error", err)
+	}
 	s.history.chats = s.chats
 	return s, nil
 }
@@ -180,8 +188,9 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		// is looking at it.
 		Look bool `json:"look"`
 		// Prefs are those to change.
-		Prefs  json.RawMessage `json:"prefs"`
-		Ollama json.RawMessage `json:"ollama"`
+		Prefs   json.RawMessage `json:"prefs"`
+		Ollama  json.RawMessage `json:"ollama"`
+		Enabled *bool           `json:"enabled"`
 		// API is whose API to write a request for.
 		API string `json:"api"`
 		// N is which of a message's files.
@@ -315,6 +324,22 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 			return nil, err
 		}
 		return s.ollama(ctx)
+	case "startup.set":
+		if s.Host.LoginItem == nil || a.Enabled == nil {
+			return nil, errors.New("can't change startup at login")
+		}
+		// A reset also writes the login item.
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
+		if err := s.setStartAtLogin(*a.Enabled); err != nil {
+			return nil, err
+		}
+		fallthrough
+	case "startup.get":
+		if s.Host.LoginItem == nil {
+			return nil, nil
+		}
+		return s.Host.LoginItem.Status()
 	case "folder.pick":
 		if s.Host.PickFolder == nil {
 			return nil, errors.New("type the folder's path")
@@ -323,6 +348,11 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		return map[string]string{"path": path}, err
 	case "onboarding.finish":
 		return nil, s.finishOnboarding()
+	case "app.licenses":
+		if s.Host.OpenLicenses == nil {
+			return nil, errors.New("license file unavailable")
+		}
+		return nil, s.Host.OpenLicenses()
 	case "app.update":
 		if s.Host.Update == nil {
 			return nil, errors.New("there's no update to install")
@@ -390,11 +420,16 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 // list returns the chats, the latest first: the ones open here, and the
 // rest of history.
 func (s *Server) list() []Summary {
-	list := s.chats.open()
-	for _, c := range s.history.list() {
-		if !slices.ContainsFunc(list, func(o Summary) bool { return o.ID == c.ID }) {
-			list = append(list, c)
+	open := s.chats.open()
+	list := s.history.list()
+	if len(open) > 0 {
+		// History has one row per chat. Keep the open copy of any chat in both.
+		ids := make(map[string]bool, len(open))
+		for _, c := range open {
+			ids[c.ID] = true
 		}
+		list = slices.DeleteFunc(list, func(c Summary) bool { return ids[c.ID] })
+		list = append(open, list...)
 	}
 	list = slices.DeleteFunc(list, func(c Summary) bool { return c.Empty })
 	slices.SortFunc(list, func(a, b Summary) int { return b.Updated.Compare(a.Updated) })
@@ -628,12 +663,18 @@ type State struct {
 	Prefs    Prefs `json:"prefs"`
 	CloudOff bool  `json:"cloudOff,omitempty"`
 	// Folder is where new chats work.
-	Folder     string `json:"folder"`
-	Onboarding bool   `json:"onboarding"`
-	Page       string `json:"page"`
-	Host       Can    `json:"host"`
-	// Update says an update is ready to install.
-	Update bool `json:"update"`
+	Folder     string  `json:"folder"`
+	Onboarding bool    `json:"onboarding"`
+	Page       string  `json:"page"`
+	Host       Can     `json:"host"`
+	Update     *Update `json:"update,omitempty"`
+}
+
+// Update is ready to install. Its version can be unknown at startup, until
+// the updater checks again.
+type Update struct {
+	Current string `json:"current"`
+	Version string `json:"version"`
 }
 
 type User struct {
@@ -681,11 +722,14 @@ func (s *Server) Show(page string) {
 }
 
 // UpdateReady tells the page an update is ready to install.
-func (s *Server) UpdateReady() {
+func (s *Server) UpdateReady(ver string) {
 	s.mu.Lock()
-	s.update = true
-	s.mu.Unlock()
-	s.Events.Emit("app.update", map[string]any{"ready": true})
+	defer s.mu.Unlock()
+	if ver == "" && s.update != nil {
+		return
+	}
+	s.update = &Update{Current: version.Version, Version: strings.TrimPrefix(ver, "v")}
+	s.Events.Emit("app.update", map[string]any{"update": s.update})
 }
 
 // pull is a model as it downloads.

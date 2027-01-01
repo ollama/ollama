@@ -211,7 +211,7 @@ function step(by: number) {
   const n = found.all.length;
   if (!n) return total();
   // If the page hasn't gone to the match it's at yet, that's the first step.
-  if (found.went || onScreen(found.index))
+  if (found.went || !connected(found.all[found.index]) || onScreen(found.index))
     found.index = (found.index + by + n) % n;
   clearTimeout(found.going);
   forget();
@@ -258,45 +258,79 @@ const same = (m?: Match) =>
 // pointer, such as a reply's time, and a formula's copy for screen readers.
 const skipped =
   "[hidden], textarea, input, select, [role=search], [data-aside], .katex-mathml";
+const blocks = "pre, p, h1, h2, h3, h4, h5, h6, li, th, td, .katex-display";
 
-function matchesIn(root: Element, query: string): Match[] {
+function visibleText(node: Node, breakOn?: string) {
+  if (node.nodeType === Node.ELEMENT_NODE) {
+    const el = node as Element;
+    if (el.matches(skipped)) return NodeFilter.FILTER_REJECT;
+    return breakOn && el.matches(breakOn) && el.getClientRects().length
+      ? NodeFilter.FILTER_ACCEPT
+      : NodeFilter.FILTER_SKIP;
+  }
+  const p = node.parentElement;
+  if (!p || p.closest(skipped)) return NodeFilter.FILTER_REJECT;
+  return p.getClientRects().length
+    ? NodeFilter.FILTER_ACCEPT
+    : NodeFilter.FILTER_REJECT;
+}
+
+export function matchesIn(root: Element, query: string): Match[] {
   const needle = query.toLocaleLowerCase();
+  if (!needle) return [];
   const out: Match[] = [];
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode: (n) => {
-      const p = n.parentElement;
-      if (!p || p.closest(skipped)) return NodeFilter.FILTER_REJECT;
-      return p.getClientRects().length
-        ? NodeFilter.FILTER_ACCEPT
-        : NodeFilter.FILTER_REJECT;
-    },
-  });
-  // Its colors cut code into pieces, so a block of it is searched as one.
+  const walker = document.createTreeWalker(
+    root,
+    NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,
+    { acceptNode: (n) => visibleText(n, "br, .katex-display") },
+  );
+  // Inline formatting and syntax highlighting split a phrase across text
+  // nodes. Search them together, but only within the same block.
   const runs: Text[][] = [];
   let block: Element | null = null;
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    const pre = n.parentElement!.closest("pre");
-    if (pre && pre === block) runs[runs.length - 1].push(n as Text);
+    if (n.nodeType !== Node.TEXT_NODE) {
+      block = null;
+      continue;
+    }
+    const current = n.parentElement!.closest(blocks);
+    if (current && current === block) runs[runs.length - 1].push(n as Text);
     else runs.push([n as Text]);
-    block = pre;
+    block = current;
   }
   for (const run of runs) {
-    const text = run
-      .map((t) => t.data)
-      .join("")
-      .toLocaleLowerCase();
-    for (
-      let i = text.indexOf(needle);
-      i >= 0;
-      i = text.indexOf(needle, i + needle.length)
-    ) {
+    const source = run.map((t) => t.data).join("");
+    const text = source.toLocaleLowerCase();
+    let i = text.indexOf(needle);
+    if (i < 0) continue;
+    const offsets =
+      text.length === source.length ? null : originalOffsets(source);
+    for (; i >= 0; i = text.indexOf(needle, i + needle.length)) {
+      const last = i + needle.length - 1;
       out.push({
-        start: place(run, i),
-        end: place(run, i + query.length - 1, 1),
+        start: place(run, offsets ? offsets.start[i] : i),
+        end: place(run, offsets ? offsets.end[last] : last, 1),
       });
     }
   }
   return out;
+}
+
+// Lowercasing can change the number of UTF-16 units (e.g. İ becomes i
+// plus a dot). Map a match touching a resized grapheme to its whole span.
+function originalOffsets(source: string) {
+  const start: number[] = [];
+  const end: number[] = [];
+  for (const { segment, index } of new Intl.Segmenter().segment(source)) {
+    const length = segment.toLocaleLowerCase().length;
+    for (let i = 0; i < length; i++) {
+      start.push(length === segment.length ? index + i : index);
+      end.push(
+        length === segment.length ? index + i : index + segment.length - 1,
+      );
+    }
+  }
+  return { start, end };
 }
 
 // place is the piece of a run that has its character at i, and where in it,
@@ -307,12 +341,59 @@ function place(run: Text[], i: number, after = 0): Place {
   return [run[n], Math.min(i + after, run[n].length)];
 }
 
+const connected = ({ start, end }: Match) =>
+  start[0].isConnected && end[0].isConnected;
+
 function range({ start, end }: Match) {
   const r = document.createRange();
   r.setStart(start[0], Math.min(start[1], start[0].length));
   r.setEnd(end[0], Math.min(end[1], end[0].length));
   return r;
 }
+
+// matchRects returns client rects for the visible text nodes in a match.
+// Measuring each text node skips wrapper boxes (such as padded links or inline
+// code) that Range.getClientRects includes alongside the text inside them.
+export function matchRects(match: Match, r?: Range): DOMRect[] {
+  if (!connected(match)) return [];
+  const full = r ?? range(match);
+  if (match.start[0] === match.end[0]) return [...full.getClientRects()];
+  if (full.collapsed) return [];
+  const rects: DOMRect[] = [];
+  const walker = document.createTreeWalker(
+    full.commonAncestorContainer,
+    NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,
+    { acceptNode: (n) => visibleText(n) },
+  );
+  walker.currentNode = match.start[0];
+  const piece = document.createRange();
+  for (let node: Node | null = match.start[0]; node; node = walker.nextNode()) {
+    const text = node as Text;
+    const last = text === match.end[0];
+    if (
+      !last &&
+      !(
+        text.compareDocumentPosition(match.end[0]) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )
+    )
+      break;
+    piece.setStart(
+      text,
+      text === match.start[0] ? Math.min(match.start[1], text.length) : 0,
+    );
+    piece.setEnd(
+      text,
+      last ? Math.min(match.end[1], text.length) : text.length,
+    );
+    for (const rect of piece.getClientRects()) rects.push(rect);
+    if (last) break;
+  }
+  return rects;
+}
+
+const rectList = (rects: DOMRect[]): DOMRectList =>
+  Object.assign(rects, { item: (n: number) => rects[n] ?? null });
 
 const top = (i: number) => range(found.all[i]).getBoundingClientRect().top;
 
@@ -338,7 +419,7 @@ function seen(view: Element) {
 
 function onScreen(i: number) {
   const part = found.parts.find((p) => i >= p.first && i < p.end);
-  if (!part) return false;
+  if (!part || !connected(found.all[i])) return false;
   const { top: from, bottom } = seen(part.view);
   const y = top(i);
   return y >= from && y < bottom;
@@ -376,7 +457,10 @@ function paint() {
     layer.remove();
   const layers = new Map<Element, { box: DOMRect; layer: HTMLElement }>();
   const mark = (i: number) => {
-    const r = range(found.all[i]);
+    // Streaming Markdown can replace either endpoint before the next scan.
+    const match = found.all[i];
+    if (!connected(match)) return;
+    const r = range(match);
     const host = scroller(r.startContainer.parentElement);
     if (!layers.has(host)) {
       if (getComputedStyle(host).position === "static")
@@ -395,7 +479,11 @@ function paint() {
     const look = light(r.startContainer.parentElement!)
       ? `mix-blend-lighten ${now ? "bg-[rgb(160,76,8)]" : "bg-[rgb(100,62,8)]"}`
       : `mix-blend-multiply ${now ? "bg-[rgb(250,204,21)]" : "bg-[rgba(250,204,21,0.4)]"}`;
-    for (const rect of joined(r.getClientRects())) {
+    const rects =
+      match.start[0] === match.end[0]
+        ? r.getClientRects()
+        : rectList(matchRects(match, r));
+    for (const rect of joined(rects)) {
       const spot = document.createElement("div");
       spot.className = `absolute rounded-[3px] ${look} ${over ? "z-[2]" : ""}`;
       Object.assign(spot.style, {
@@ -417,14 +505,22 @@ function paint() {
 
 // joined makes one box of those side by side, as a match in colored code has
 // one for each color.
-function joined(rects: DOMRectList) {
+export function joined(rects: DOMRectList) {
   const out: DOMRect[] = [];
   for (const r of rects) {
     if (!r.width || !r.height) continue;
     const last = out[out.length - 1];
-    if (last && Math.abs(last.top - r.top) < 1 && last.right > r.left - 1)
-      last.width = r.right - last.left;
-    else out.push(r);
+    // A range can list a right-to-left token before the one to its left.
+    if (
+      last &&
+      Math.abs(last.top - r.top) < 1 &&
+      last.right > r.left - 1 &&
+      r.right > last.left - 1
+    ) {
+      const left = Math.min(last.left, r.left);
+      last.width = Math.max(last.right, r.right) - left;
+      last.x = left;
+    } else out.push(r);
   }
   return out;
 }
@@ -483,7 +579,7 @@ function reveal() {
   const part = found.parts.find(
     (p) => found.index >= p.first && found.index < p.end,
   );
-  if (!m || !part) return;
+  if (!m || !part || !connected(m)) return;
   found.went = true;
   const { view } = part;
   for (

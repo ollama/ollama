@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -721,6 +722,24 @@ func TestReadDefaultsToEntireFile(t *testing.T) {
 	}
 }
 
+func TestReadMissingFile(t *testing.T) {
+	project, outside := t.TempDir(), t.TempDir()
+	read := &Read{}
+	for _, path := range []string{
+		"src/missing.ts",
+		"../notes/missing.ts",
+		filepath.Join(outside, "missing.ts"),
+		filepath.Join(outside, "src", "missing.ts"),
+	} {
+		args := map[string]any{"path": path}
+		tc := agent.ToolContext{WorkingDir: project, ApprovedScope: read.ApprovalScopeIn(args, project)}
+		_, err := read.Execute(t.Context(), tc, args)
+		if !errors.Is(err, os.ErrNotExist) || err.Error() != path+": file does not exist" {
+			t.Errorf("read %q: %v", path, err)
+		}
+	}
+}
+
 func TestReadAllowsAbsolutePathInsideWorkingDir(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "note.txt")
@@ -1031,6 +1050,65 @@ func TestExternalFilesRequireApprovalForEachAction(t *testing.T) {
 	}
 }
 
+func TestApprovedFileTargetRequiresApprovedActionAndPath(t *testing.T) {
+	project, dir := t.TempDir(), t.TempDir()
+	path := filepath.Join(dir, "notes", "todo.md")
+	write := &Write{}
+
+	tc := agent.ToolContext{WorkingDir: project}
+	if _, err := ApprovedFileTarget(tc, "write", path); err == nil {
+		t.Error("got a target without approval")
+	}
+	tc.ApprovedScope = write.ApprovalScopeIn(map[string]any{"path": path}, project)
+	if _, err := ApprovedFileTarget(tc, "edit", path); err == nil {
+		t.Error("got an edit target with a write approval")
+	}
+	if _, err := ApprovedFileTarget(tc, "write", filepath.Join(dir, "other.md")); err == nil {
+		t.Error("got a target for another file")
+	}
+
+	target, err := ApprovedFileTarget(tc, "write", path)
+	if err != nil {
+		t.Fatalf("approved write target failed: %v", err)
+	}
+	wantDir, err := canonicalPath(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPath := filepath.Join(wantDir, "notes", "todo.md")
+	if target.Path() != wantPath {
+		t.Errorf("target.Path() = %q, want %q", target.Path(), wantPath)
+	}
+	if _, err := target.ReadFile(1024); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing file ReadFile err = %v, want ErrNotExist", err)
+	}
+
+	if _, err := write.Execute(t.Context(), tc, map[string]any{"path": path, "content": "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := target.ReadFile(1024)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("ReadFile = (%q, %v), want (%q, nil)", got, err, "hello")
+	}
+	if _, err := target.ReadFile(3); err == nil {
+		t.Error("ReadFile succeeded over byte limit")
+	}
+
+	localRel, err := ApprovedFileTarget(agent.ToolContext{WorkingDir: project}, "write", filepath.Join("sub", "note.md"))
+	if err != nil || localRel.Path() != filepath.Join("sub", "note.md") {
+		t.Errorf("local relative target = (%q, err=%v)", localRel.Path(), err)
+	}
+	localAbs, err := ApprovedFileTarget(agent.ToolContext{WorkingDir: project}, "write", filepath.Join(project, "sub", "note.md"))
+	if err != nil || localAbs.Path() != filepath.Join("sub", "note.md") {
+		t.Errorf("local absolute target = (%q, err=%v)", localAbs.Path(), err)
+	}
+
+	var zero FileTarget
+	if _, err := zero.ReadFile(1024); !errors.Is(err, os.ErrInvalid) {
+		t.Errorf("zero FileTarget.ReadFile err = %v, want ErrInvalid", err)
+	}
+}
+
 func TestFileApprovalScopesUseResolvedTargets(t *testing.T) {
 	dir := t.TempDir()
 	root, err := workingDirAbs(dir)
@@ -1057,7 +1135,16 @@ func TestFileApprovalScopesUseResolvedTargets(t *testing.T) {
 		t.Fatalf("absolute edit scope = %q, want the same scope as the relative edit", got)
 	}
 
-	for _, path := range []string{"", "../a", "../b"} {
+	for _, tool := range []agent.Tool{read, edit, &Write{}} {
+		const path = "../notes/todo.md"
+		scope := tool.ApprovalScopeIn(map[string]any{"path": path}, dir)
+		absolute := tool.ApprovalScopeIn(map[string]any{"path": filepath.Join(root, path)}, dir)
+		if scope != absolute || !strings.HasPrefix(scope, externalFilePrefix) {
+			t.Errorf("%s scope for %q = %q, want external scope %q", tool.Name(), path, scope, absolute)
+		}
+	}
+
+	for _, path := range []string{"", " ", ".", ".."} {
 		if got := read.ApprovalScopeIn(map[string]any{"path": path}, dir); got != "" {
 			t.Errorf("invalid read path %q has a remembered scope %q", path, got)
 		}

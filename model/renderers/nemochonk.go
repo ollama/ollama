@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
-	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -142,11 +141,7 @@ func (*NemoChonkRenderer) RenderSegments(messages []api.Message, tools []api.Too
 				b.write(s.Text, s.Content)
 			}
 			for _, call := range calls {
-				args, err := toolargs.RenderOrderedValues(&call.Function.Arguments)
-				if err != nil {
-					return nil, err
-				}
-				encoded, err := PythonJSON(args, 0)
+				encoded, err := PythonJSON(call.Function.Arguments, 0)
 				if err != nil {
 					return nil, err
 				}

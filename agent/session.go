@@ -137,6 +137,7 @@ type run struct {
 	maxToolRounds          int
 	compactionSkipNotified bool
 	firstTokenCaptured     bool
+	firstToken             time.Duration
 
 	finish runFinish
 
@@ -413,11 +414,11 @@ func (r *run) runModelStep(ctx context.Context) error {
 
 	if canceled {
 		skipped, skipErr := r.session.skipToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls, toolSkippedCanceled)
+		r.messages = append(r.messages, skipped...)
 		if skipErr != nil {
 			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
-		r.messages = append(r.messages, skipped...)
 		r.finishCanceled()
 		return nil
 	}
@@ -427,11 +428,11 @@ func (r *run) runModelStep(ctx context.Context) error {
 			return errors.New("model continued calling tools with tools disabled")
 		}
 		batch, skipErr := r.session.disabledToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls)
+		r.messages = append(r.messages, batch.messages...)
 		if skipErr != nil {
 			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
-		r.messages = append(r.messages, batch.messages...)
 		r.toolBatch = &batch
 		r.phase = runPhaseCompact
 		return nil
@@ -445,11 +446,11 @@ func (r *run) runModelStep(ctx context.Context) error {
 	if r.maxToolRounds >= 0 && r.toolRounds >= r.maxToolRounds {
 		content := fmt.Sprintf("Tool execution skipped because the max tool-round limit of %d was reached. Send another message to continue.", r.maxToolRounds)
 		toolMessages, skipErr := r.session.skipToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls, content)
+		r.messages = append(r.messages, toolMessages...)
 		if skipErr != nil {
 			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
-		r.messages = append(r.messages, toolMessages...)
 		err := fmt.Errorf("tool round limit reached after %d rounds; send another message to continue", r.maxToolRounds)
 		r.session.emit(meta.event(&RunError{Error: err.Error()}))
 		r.finishError(err)
@@ -462,13 +463,13 @@ func (r *run) runModelStep(ctx context.Context) error {
 
 func (r *run) runToolStep(ctx context.Context) error {
 	batch, err := r.session.executeToolCalls(ctx, r.runID, r.opts, r.budget, r.messages, r.pendingToolCalls, r.deniedTools)
+	r.messages = append(r.messages, batch.messages...)
+	r.executedTools += batch.executed
 	if err != nil {
 		r.session.emit(newEventMetadata(r.runID, r.opts).event(&RunError{Error: err.Error()}))
 		return err
 	}
 
-	r.messages = append(r.messages, batch.messages...)
-	r.executedTools += batch.executed
 	r.toolBatch = &batch
 	r.phase = runPhaseCompact
 	return nil
@@ -695,9 +696,17 @@ func (r *run) chatRound(ctx context.Context, meta EventMetadata, req *api.ChatRe
 		}
 	}
 
-	r.firstTokenCaptured = true
+	if !r.firstTokenCaptured {
+		r.firstToken = firstToken
+		r.firstTokenCaptured = true
+	}
 	if metrics := latest.Metrics; hasUsageMetrics(metrics) {
-		_ = s.emit(meta.event(&MetricsEvent{Metrics: &metrics, FirstToken: firstToken}))
+		event := &MetricsEvent{Metrics: &metrics}
+		if r.firstToken != 0 {
+			event.FirstToken = r.firstToken
+			r.firstToken = 0
+		}
+		_ = s.emit(meta.event(event))
 	}
 
 	return assistant, pendingToolCalls, false, nil

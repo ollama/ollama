@@ -135,6 +135,14 @@ _merge_darwin_payload() {
             cp "$F" "$DEST/"
         done
     done
+
+    cmake -DPAYLOAD_DIR=dist/darwin/lib/ollama -DLICENSE_DIR=dist/darwin/lib/licenses \
+        -P cmake/stage_licenses.cmake
+}
+
+_darwin_licenses() {
+    cmake -DLICENSE_DIR=dist/darwin/lib/licenses "-DTARGETS=darwin/amd64;darwin/arm64" \
+        "$@" -P cmake/generate_licenses.cmake
 }
 
 _prepare_darwin_runtime() {
@@ -157,6 +165,7 @@ _prepare_darwin_runtime() {
 
 _create_darwin_runtime_tarball() {
     status "Creating universal tarball..."
+    _darwin_licenses -DOUTPUT_DIR=dist/darwin/lib/ollama
     rm -f dist/ollama-darwin.tar dist/ollama-darwin.tgz
     tar -cf dist/ollama-darwin.tar --strip-components 2 dist/darwin/ollama dist/darwin/llama-server
     tar -rf dist/ollama-darwin.tar --strip-components 4 dist/darwin/lib/ollama
@@ -173,7 +182,6 @@ _sign_darwin() {
     if [ -n "$APPLE_IDENTITY" ]; then
         for F in dist/darwin/ollama dist/darwin/llama-server dist/darwin/lib/ollama/* dist/darwin/lib/ollama/mlx_metal_v*/*; do
             [ -f "$F" ] && [ ! -L "$F" ] || continue
-            case "$F" in *_LICENSE|*_NOTICE) continue ;; esac
             codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier ai.ollama.ollama --options=runtime "$F"
         done
 
@@ -194,10 +202,8 @@ _build_macapp() {
         exit 1
     fi
 
-    cd app/ui/app
-    npm install
-    npm run build
-    cd ../../..
+    npm ci --prefix app/ui/app
+    go generate ./app/ui
 
     # Build the Ollama.app bundle
     rm -rf dist/Ollama.app
@@ -236,6 +242,8 @@ _build_macapp() {
         cp -a dist/darwin/lib/ollama/. dist/Ollama.app/Contents/Resources/
     fi
     chmod a+x dist/Ollama.app/Contents/Resources/ollama
+    _darwin_licenses -DOUTPUT_DIR=dist/Ollama.app/Contents/Resources \
+        -DAPP_LICENSE=app/ui/app/.vite/APP_LICENSE
 
     # Sign
     if [ -n "$APPLE_IDENTITY" ]; then
@@ -250,7 +258,6 @@ _build_macapp() {
 
     rm -f dist/Ollama-darwin.zip
     ditto -c -k --norsrc --keepParent dist/Ollama.app dist/Ollama-darwin.zip
-    (cd dist/Ollama.app/Contents/Resources/; tar -cf - ollama llama-server *.so *.dylib *.metallib *_LICENSE *_NOTICE mlx_metal_v*/ 2>/dev/null) | gzip -9vc > dist/ollama-darwin.tgz
 
     # Notarize and Staple
     if [ -n "$APPLE_IDENTITY" ]; then

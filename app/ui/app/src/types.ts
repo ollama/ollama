@@ -55,8 +55,6 @@ export type Block = {
 // Code is a request as an API takes it (ui.Code).
 export type Code = { url: string; body: string };
 
-// Durations are nanoseconds when present. The millisecond fields remain for
-// chats saved before the precise durations were added.
 export type Stats = {
   requests: number;
   reason?: string;
@@ -72,8 +70,8 @@ export type Stats = {
   firstToken?: number;
 };
 
-// Changed is a file that changed: by a reply, in the folder it worked in, or in a
-// Git repository, since the last commit (ui.Changed).
+// A reply uses absolute paths for files outside its folder. Git changes
+// are relative to the chat's folder (ui.Changed).
 export type Changed = {
   folder?: string;
   path: string;
@@ -181,6 +179,9 @@ export type Page =
   | "models"
   | "apps";
 
+// An update is already downloaded. Its version can be unknown at startup.
+export type AppUpdate = { current: string; version: string };
+
 // AppState is app.state's result.
 export type AppState = {
   user: { name: string; firstName: string; home: string };
@@ -196,8 +197,11 @@ export type AppState = {
     updates: boolean;
     reveal: boolean;
   };
-  update: boolean;
+  update?: AppUpdate;
 };
+
+// The operating system can require the person to allow startup there.
+export type LoginStatus = { enabled: boolean; locked?: boolean };
 
 // Ollama is how Ollama runs: today's settings.
 export type Ollama = {
@@ -271,7 +275,7 @@ export type Event =
   | { seq: number; type: "chat.replaced"; id: string; blocks: Block[] }
   | { seq: number; type: "chat.queued"; id: string; queued: Queued[] }
   | ({ seq: number; type: "model.pull" } & Pull)
-  | { seq: number; type: "app.update"; ready: boolean }
+  | { seq: number; type: "app.update"; update: AppUpdate }
   | { seq: number; type: "app.show"; page: Page }
   | { seq: number; type: "view.toggle"; name: string }
   | { seq: number; type: "window.full"; on: boolean };

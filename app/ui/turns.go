@@ -1036,7 +1036,7 @@ func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, a
 		return nil, agent.RunOptions{}, err
 	}
 	window, allocated := cs.window(ctx, show, name, cloud)
-	reviewer := agent.DefaultReviewer(name, cloud, allocated)
+	reviewer := agent.DefaultReviewer(name, cloud, allocated, show)
 	if reviewer != "" && modelref.HasExplicitLocalSource(name) {
 		reviewer = name
 	}

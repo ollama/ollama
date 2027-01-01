@@ -5,7 +5,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"log/slog"
 	"os"
@@ -17,17 +16,18 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"github.com/ollama/ollama/app/ui"
 	"github.com/ollama/ollama/app/updater"
 	"github.com/ollama/ollama/app/version"
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 var (
-	appPath         = filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "Ollama")
-	appLogPath      = filepath.Join(os.Getenv("LOCALAPPDATA"), "Ollama", "app.log")
-	startupShortcut = filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "Ollama.lnk")
-	ollamaPath      string
-	DesktopAppName  = "ollama app.exe"
+	appPath        = filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "Ollama")
+	appLogPath     = filepath.Join(os.Getenv("LOCALAPPDATA"), "Ollama", "app.log")
+	ollamaPath     string
+	DesktopAppName = "ollama app.exe"
 )
 
 func init() {
@@ -57,15 +57,11 @@ func init() {
 	}
 }
 
-func maybeMoveAndRestart() appMove {
-	return 0
-}
-
-// handleExistingInstance checks for existing instances and optionally focuses them
-func handleExistingInstance(startHidden bool) bool {
-	if focusExistingInstance(!startHidden) {
+// prepareLaunch focuses the existing instance when the user opens the app.
+func prepareLaunch(opts launchOptions) bool {
+	if focusExistingInstance(!opts.startHidden) {
 		slog.Info("existing instance found, exiting")
-		os.Exit(0)
+		return false
 	}
 	return true
 }
@@ -132,7 +128,7 @@ func (app *appCallbacks) HandleURLScheme(urlScheme string) {
 func UpdateAvailable(ver string) error {
 	// The page offers the update too, as on macOS.
 	if page != nil {
-		page.UpdateReady()
+		page.UpdateReady(ver)
 	}
 	t := app.tray.Load()
 	if t == nil {
@@ -143,7 +139,7 @@ func UpdateAvailable(ver string) error {
 	return nil
 }
 
-func osRun(shutdown func(), hasCompletedFirstRun, startHidden bool, urlSchemeRequest string) {
+func osRun(shutdown func(), startHidden bool, urlSchemeRequest string) {
 	app.shutdown = shutdown
 	tray, err := newTrayIcon(app)
 	if err != nil {
@@ -181,62 +177,108 @@ func osRun(shutdown func(), hasCompletedFirstRun, startHidden bool, urlSchemeReq
 			slog.Debug("unable to retrieve startup info", "error", err)
 		} else if info.Flags&STARTF_TITLEISLINKNAME == STARTF_TITLEISLINKNAME {
 			linkPath := windows.UTF16PtrToString(info.Title)
-			if strings.Contains(linkPath, "Startup") {
+			// The user's Startup folder can be redirected to a different path.
+			dir, err := windows.KnownFolderPath(windows.FOLDERID_Startup, windows.KF_FLAG_DONT_VERIFY)
+			if strings.Contains(linkPath, "Startup") || (err == nil && strings.EqualFold(filepath.Dir(linkPath), dir)) {
 				startHidden = true
 			}
 		}
 	}
 	runInitialWindowsUI(startHidden, urlSchemeRequest, startHiddenTasks, handleURLSchemeInCurrentInstance, openUI)
 
-	if !hasCompletedFirstRun {
-		// Only create the login shortcut on first start
-		// so we can respect users deletion of the link
-		err = createLoginShortcut()
-		if err != nil {
-			slog.Warn("unable to create login shortcut", "error", err)
-		}
-	}
-
 	tray.Run() // This will block the main thread
 }
 
-func createLoginShortcut() error {
-	// The installer lays down a shortcut for us so we can copy it without
-	// having to resort to calling COM APIs to establish the shortcut
-	shortcutOrigin := filepath.Join(appPath, "lib", "Ollama.lnk")
+type loginShortcut struct {
+	source string
+	path   string
+}
 
-	_, err := os.Stat(startupShortcut)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			in, err := os.Open(shortcutOrigin)
-			if err != nil {
-				return fmt.Errorf("unable to open shortcut %s : %w", shortcutOrigin, err)
-			}
-			defer in.Close()
-			out, err := os.Create(startupShortcut)
-			if err != nil {
-				return fmt.Errorf("unable to open startup link %s : %w", startupShortcut, err)
-			}
-			defer out.Close()
-			_, err = io.Copy(out, in)
-			if err != nil {
-				return fmt.Errorf("unable to copy shortcut %s : %w", startupShortcut, err)
-			}
-			err = out.Sync()
-			if err != nil {
-				return fmt.Errorf("unable to sync shortcut %s : %w", startupShortcut, err)
-			}
-			slog.Info("Created Startup shortcut", "shortcut", startupShortcut)
-		} else {
-			slog.Warn("unexpected error looking up Startup shortcut", "error", err)
-		}
-	} else {
-		slog.Debug("Startup link already exists", "shortcut", startupShortcut)
+func systemLoginItem() ui.LoginItem {
+	// A development build must leave the installed app's shortcut alone.
+	if _, err := os.Stat(filepath.Join(appPath, DesktopAppName)); errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	return nil
+	dir, err := windows.KnownFolderPath(windows.FOLDERID_Startup, windows.KF_FLAG_DONT_VERIFY)
+	if err != nil {
+		slog.Warn("unable to find Startup folder", "error", err)
+		return nil
+	}
+	return loginShortcut{
+		source: filepath.Join(appPath, "lib", "Ollama.lnk"),
+		path:   filepath.Join(dir, "Ollama.lnk"),
+	}
+}
+
+func (link loginShortcut) Status() (ui.LoginStatus, error) {
+	info, err := os.Lstat(link.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return ui.LoginStatus{}, nil
+	}
+	if err != nil {
+		return ui.LoginStatus{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return ui.LoginStatus{}, fmt.Errorf("%s isn't a shortcut", link.path)
+	}
+	// Task Manager can disable the shortcut without removing it. Leave
+	// that decision to Windows, even on first run and reset.
+	const approved = `Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder`
+	key, err := registry.OpenKey(registry.CURRENT_USER, approved, registry.QUERY_VALUE)
+	if err == nil {
+		defer key.Close()
+		var data []byte
+		data, _, err = key.GetBinaryValue(filepath.Base(link.path))
+		// Windows marks disabled items with 3 or 7, enabled ones with 2 or 6.
+		if err == nil && len(data) >= 4 && (data[0] == 3 || data[0] == 7) {
+			return ui.LoginStatus{Locked: true}, nil
+		}
+	}
+	if err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return ui.LoginStatus{}, err
+	}
+	return ui.LoginStatus{Enabled: true}, nil
+}
+
+func (link loginShortcut) SetEnabled(enabled bool) error {
+	status, err := link.Status()
+	if err != nil || status.Locked || status.Enabled == enabled {
+		return err
+	}
+	if !enabled {
+		return os.Remove(link.path)
+	}
+	// Only enabling needs the template supplied by the installer.
+	data, err := os.ReadFile(link.source)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(link.path), 0o755); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(link.path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = out.Write(data)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(link.path)
+	}
+	return err
 }
 
 func LaunchNewApp() {
+}
+
+func openLicenses() error {
+	path, err := windows.UTF16PtrFromString(filepath.Join(appPath, "lib", "ollama", licensesFile))
+	if err != nil {
+		return err
+	}
+	return windows.ShellExecute(0, nil, path, nil, nil, windows.SW_SHOWNORMAL)
 }
 
 // revealCommand shows a folder, or a file in its folder. File Explorer reads

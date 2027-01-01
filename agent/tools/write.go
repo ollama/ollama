@@ -54,7 +54,7 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		if err = root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
-			return result, err
+			return result, rootPathError(path, err)
 		}
 	case err != nil:
 		return result, err
@@ -62,7 +62,7 @@ func (w *Write) Execute(ctx context.Context, tc agent.ToolContext, args map[stri
 		mode = info.Mode().Perm()
 	}
 	if err := writeRootFileAtomic(root, rel, []byte(content), mode); err != nil {
-		return result, err
+		return result, rootPathError(path, err)
 	}
 	result.Content = fmt.Sprintf("Wrote %d bytes to %s", len(content), path)
 	return result, nil

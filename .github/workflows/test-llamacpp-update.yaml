@@ -59,9 +59,8 @@ jobs:
             MLX_C_VERSION
       - name: Build unsigned Darwin runtime
         run: |
-          cmake -S . -B build/go-license -DOLLAMA_LLAMA_BACKENDS= -DOLLAMA_MLX_BACKENDS= -DOLLAMA_PAYLOAD_INSTALL_PREFIX=dist/darwin-arm64 "-DOLLAMA_GO_LICENSE_TARGETS=darwin/amd64;darwin/arm64"
-          cmake --build build/go-license --target ollama-go-license
           ./scripts/build_darwin.sh build package
+          tar -tzf dist/ollama-darwin.tgz | grep -Fx LICENSES.txt
       - name: Log build results
         run: ls -l dist/
       - uses: actions/upload-artifact@v4
@@ -214,6 +213,7 @@ jobs:
           else
             copy_payload cuda_jetpack6
           fi
+          cmake -DLICENSE_DIR="${dest}/licenses" -DOUTPUT_DIR="${dest}/lib/ollama" -P cmake/generate_licenses.cmake
 
       - name: Verify Linux build payloads
         shell: bash
@@ -223,7 +223,8 @@ jobs:
           for payload in \
             "${base}/bin/ollama" \
             "${base}/lib/ollama/cuda_v12/cuda.json" \
-            "${base}/lib/ollama/llama-server"
+            "${base}/lib/ollama/llama-server" \
+            "${base}/lib/ollama/LICENSES.txt"
           do
             [ -f "${payload}" ] || { echo "missing ${payload}"; exit 1; }
           done
@@ -240,7 +241,7 @@ jobs:
               lib/ollama/vulkan*)       echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}.tar.in ;;
               lib/ollama/mlx*)          echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}-mlx.tar.in ;;
               lib/ollama/include*)      echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}-mlx.tar.in ;;
-              lib/ollama/*_LICENSE|lib/ollama/*_NOTICE) echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}.tar.in ;;
+              lib/ollama/LICENSES.txt)  echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}.tar.in ;;
               lib/ollama/cuda_jetpack6) echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}-jetpack6.tar.in ;;
               lib/ollama/rocm_v*)       echo "${COMPONENT}" >>ollama-linux-${{ matrix.arch }}-rocm.tar.in ;;
             esac
@@ -517,10 +518,10 @@ jobs:
             exit 1
           }
           $ErrorActionPreference='Stop'
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version-file: app/.nvmrc
+          package-manager-cache: false
       - name: Build Windows binaries and app launchers
         run: ./scripts/build_windows.ps1 ollama ollamaArm64 app appArm64
       - name: Verify Windows build payloads
@@ -585,16 +586,6 @@ jobs:
           do
             [ -f "$payload" ] || { echo "missing $payload"; exit 1; }
           done
-      - name: Collect Go licenses
-        shell: bash
-        run: |
-          set -euo pipefail
-          for arch in amd64 arm64; do
-            cmake -S . -B build/go-license -DOLLAMA_LLAMA_BACKENDS= -DOLLAMA_MLX_BACKENDS= \
-              "-DOLLAMA_PAYLOAD_INSTALL_PREFIX=dist/windows-${arch}" \
-              "-DOLLAMA_GO_LICENSE_TARGETS=windows/${arch}"
-            cmake --build build/go-license --target ollama-go-license
-          done
       - name: Build unsigned Windows installer and zips
         run: ./scripts/build_windows.ps1 deps installer zip
       - name: Log contents after build
@@ -608,6 +599,8 @@ jobs:
             dist/ollama-windows-amd64.zip \
             dist/ollama-windows-arm64.zip \
             dist/ollama-windows-amd64-rocm.zip \
+            dist/windows-amd64/lib/ollama/LICENSES.txt \
+            dist/windows-arm64/lib/ollama/LICENSES.txt \
             dist/OllamaSetup.exe \
             dist/install.ps1
           do
