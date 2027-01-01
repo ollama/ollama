@@ -549,6 +549,7 @@ func runEmbedLargeInput(t *testing.T, models []string) {
 				{"medium_input_256_words", 256},
 				{"large_input_512_words", 512},
 				{"very_large_input_800_words", 800},
+				{"very_large_input_6000_words", 6000},
 			}
 
 			for _, tc := range testCases {
@@ -576,6 +577,11 @@ func runEmbedLargeInput(t *testing.T, models []string) {
 
 					if len(res.Embeddings[0]) == 0 {
 						t.Fatal("expected non-empty embedding")
+					}
+
+					// llama-server can keep one token of the context free.
+					if m, _ := findRunning(mctx, t, client, model); m != nil && res.PromptEvalCount < min(tc.inputWords, m.ContextLength-1) {
+						t.Fatalf("read %d tokens of %d words with a context of %d", res.PromptEvalCount, tc.inputWords, m.ContextLength)
 					}
 
 					t.Logf("Successfully embedded %d words (%d tokens)", tc.inputWords, res.PromptEvalCount)

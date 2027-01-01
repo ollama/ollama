@@ -113,6 +113,18 @@ func TestContext(t *testing.T) {
 	)
 }
 
+func TestAutoContext(t *testing.T) {
+	runIntegrationGroup(t,
+		"auto-context",
+		"auto-context-tools",
+		"auto-context-sharing",
+		"auto-context-embed",
+		"auto-context-busy",
+		"auto-context-cancel",
+		"explicit-context",
+	)
+}
+
 func TestConcurrency(t *testing.T) {
 	runIntegrationGroup(t,
 		"concurrent-chat",
