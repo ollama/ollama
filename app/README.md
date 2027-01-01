@@ -47,7 +47,7 @@ The app loads the UI from http://localhost:5173. Use the desktop window to test 
 - https://jrsoftware.org/isinfo.php
 
 
-**Dependencies** - either build a local copy of ollama, or use a github release
+**Dependencies** - either build a local copy of ollama, or use a GitHub release
 ```powershell
 # Local dependencies
 .\scripts\deps_local.ps1
