@@ -1527,7 +1527,7 @@ func TestWebSearchSendError_NonStreaming(t *testing.T) {
 	}
 
 	errorUsage := anthropic.Usage{InputTokens: 7, OutputTokens: 2}
-	if err := wsWriter.sendError("unavailable", "test query", errorUsage); err != nil {
+	if err := wsWriter.sendError(&webSearchLoopError{code: "unavailable", query: "test query", usage: errorUsage}); err != nil {
 		t.Fatalf("sendError error: %v", err)
 	}
 
@@ -1613,7 +1613,7 @@ func TestWebSearchSendError_Streaming(t *testing.T) {
 	}
 
 	errorUsage := anthropic.Usage{InputTokens: 9, OutputTokens: 4}
-	if err := wsWriter.sendError("invalid_request", "bad query", errorUsage); err != nil {
+	if err := wsWriter.sendError(&webSearchLoopError{code: "invalid_request", query: "bad query", usage: errorUsage}); err != nil {
 		t.Fatalf("sendError error: %v", err)
 	}
 
@@ -1690,7 +1690,7 @@ func TestWebSearchSendError_EmptyQuery(t *testing.T) {
 		req:        anthropic.MessagesRequest{Model: "test-model"},
 	}
 
-	if err := wsWriter.sendError("invalid_request", "", anthropic.Usage{}); err != nil {
+	if err := wsWriter.sendError(&webSearchLoopError{code: "invalid_request"}); err != nil {
 		t.Fatalf("sendError error: %v", err)
 	}
 
@@ -2778,6 +2778,72 @@ func TestWebSearchMultiIterationLoop(t *testing.T) {
 
 	if result.Usage.InputTokens != 60 || result.Usage.OutputTokens != 6 {
 		t.Fatalf("unexpected aggregated usage: %+v", result.Usage)
+	}
+}
+
+func TestWebSearchKeepsResultsWhenNextSearchFails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	enableCloudForTest(t)
+
+	search := func(query string) api.ChatResponse {
+		call := api.ToolCall{Function: api.ToolCallFunction{Name: "web_search", Arguments: makeArgs("query", query)}}
+		return api.ChatResponse{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{call}}, Done: true}
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/chat" {
+			_ = json.NewEncoder(w).Encode(search("second"))
+			return
+		}
+		var req anthropic.OllamaWebSearchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if req.Query == "first" {
+			_, _ = io.WriteString(w, `{"results":[{"title":"First","url":"https://example.com/first"}]}`)
+			return
+		}
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer backend.Close()
+	t.Setenv("OLLAMA_HOST", backend.URL)
+	original := anthropic.WebSearchEndpoint
+	anthropic.WebSearchEndpoint = backend.URL
+	defer func() { anthropic.WebSearchEndpoint = original }()
+
+	router := gin.New()
+	router.POST("/v1/messages", AnthropicMessagesMiddleware(), func(c *gin.Context) {
+		_ = json.NewEncoder(c.Writer).Encode(search("first"))
+	})
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"test","max_tokens":100,"stream":%t,"messages":[{"role":"user","content":"search twice"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`, stream)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+			got := rec.Body.String()
+			first, second := strings.Index(got, "https://example.com/first"), strings.Index(got, `"error_code":"unavailable"`)
+			if first < 0 || second <= first {
+				t.Fatalf("expected the first result before the second search error, got %s", got)
+			}
+			var reply anthropic.MessagesResponse
+			if stream {
+				for _, event := range parseSSEEvents(t, got) {
+					if event.event == "content_block_start" {
+						var start anthropic.ContentBlockStartEvent
+						if err := json.Unmarshal([]byte(event.data), &start); err != nil {
+							t.Fatal(err)
+						}
+						reply.Content = append(reply.Content, start.ContentBlock)
+					}
+				}
+			} else if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
+				t.Fatal(err)
+			}
+			blocks := reply.Content
+			if len(blocks) != 4 || blocks[0].ID == blocks[2].ID || blocks[0].ID != blocks[1].ToolUseID || blocks[2].ID != blocks[3].ToolUseID {
+				t.Fatalf("expected two distinct search calls paired with their results, got %s", got)
+			}
+		})
 	}
 }
 
