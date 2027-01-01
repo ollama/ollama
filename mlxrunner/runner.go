@@ -104,17 +104,20 @@ type queuedRequest interface {
 }
 
 type Runner struct {
-	parallel         int
-	parallelContext  int
-	fullContextBytes int64 // Estimated per-client storage at the projected context size.
-	Model            model.Model
-	weights          *mlx.Scope
-	Tokenizer        *tokenizer.Tokenizer
-	Requests         chan queuedRequest
-	Sampler          *sample.Sampler
-	cache            *prefixCache
-	contextLength    int
-	mlxThread        *mlxthread.Thread
+	parallel          int
+	requestedContext  int   // Context the user asked for, or 0 to report what fits.
+	servingContext    int   // Context to report. Requests can use contextLength.
+	cacheContextBytes int64 // Estimated per-client cache storage at the projected context size.
+	fullContextBytes  int64 // Estimated per-client storage at the projected context size, including scoring.
+	attention         attentionShape
+	Model             model.Model
+	weights           *mlx.Scope
+	Tokenizer         *tokenizer.Tokenizer
+	Requests          chan queuedRequest
+	Sampler           *sample.Sampler
+	cache             *prefixCache
+	contextLength     int
+	mlxThread         *mlxthread.Thread
 	// grammarEngine is the structured-output subsystem; nil when the grammar
 	// library or vocabulary failed to load.
 	grammarEngine *grammarEngine
@@ -139,6 +142,7 @@ func (r *Runner) Load(modelName string) error {
 	r.weights = mlx.NewScope()
 	r.weights.Attach(weights...)
 	configureWiredMemory()
+	r.configureContext()
 	r.configureParallelism()
 	if r.cache != nil {
 		r.checkpoints.open(r.cache)
@@ -244,12 +248,8 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		r.cache = newPrefixCache(slices.Concat(caches, draftCaches))
 		r.Sampler = sample.New(r.contextLength)
 		r.spec = newSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
-		var capacity int
-		if r.parallel <= 0 && mlx.MetalIsAvailable() {
-			capacity = parallelContextLength(r.contextLength, r.parallelContext)
-		}
-		width, fullContextBytes := modelShapes(m, draftModel, capacity)
-		r.fullContextBytes = fullContextBytes
+		var width int
+		width, r.cacheContextBytes, r.fullContextBytes, r.attention = modelShapes(m, draftModel, parallelContextLength(r.contextLength, r.requestedContext))
 		r.grammarEngine = newGrammarEngine(width, r.Tokenizer)
 
 		return w
@@ -286,7 +286,7 @@ func newDraftCaches(draft model.DraftModel) []cache.Cache {
 // modelShapes inspects the existing one-token load graph without evaluating it.
 // Cache dimensions come from the same forward used for inference, including the
 // drafter, at the projected context size.
-func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, fullContextBytes int64) {
+func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, cacheBytes, fullContextBytes int64, attention attentionShape) {
 	mlx.Scoped(func() {
 		caches := m.NewCaches()
 		var draftCaches []cache.Cache
@@ -304,6 +304,7 @@ func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, 
 			InputIDs:     mlx.FromValues([]int32{0}, 1, 1),
 			SeqOffsets:   []int32{0},
 			SeqQueryLens: []int32{1},
+			Attention:    attention.widest,
 		}
 		hidden, aux := m.Forward(b, cache.Layers(caches))
 		logits := m.Unembed(hidden)
@@ -321,34 +322,34 @@ func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, 
 		checkpoints := (tokens + prefillSnapshotInterval - 1) / prefillSnapshotInterval
 		for _, c := range caches {
 			bytes, ok := cache.EstimateMemory(c, tokens, checkpoints)
-			if !ok || bytes > math.MaxInt64-fullContextBytes {
-				fullContextBytes = 0
+			if !ok || bytes > math.MaxInt64-cacheBytes {
+				cacheBytes = 0
 				return
 			}
-			fullContextBytes += bytes
+			cacheBytes += bytes
 		}
-		if fullContextBytes == 0 {
+		if cacheBytes == 0 {
 			return
 		}
 		// Scoring keeps the target's hidden outputs and briefly holds both
 		// sides of a growing concatenation. It does not run the drafter.
 		hiddenBytes := int64(hidden.NumBytes())
-		if hiddenBytes > (math.MaxInt64-fullContextBytes)/int64(tokens)/2 {
-			fullContextBytes = 0
+		if hiddenBytes > (math.MaxInt64-cacheBytes)/int64(tokens)/2 {
+			cacheBytes = 0
 			return
 		}
-		scoreBytes := fullContextBytes + 2*hiddenBytes*int64(tokens)
+		scoreBytes := cacheBytes + 2*hiddenBytes*int64(tokens)
 		for _, c := range draftCaches {
 			bytes, ok := cache.EstimateMemory(c, tokens, checkpoints)
-			if !ok || bytes > math.MaxInt64-fullContextBytes {
-				fullContextBytes = 0
+			if !ok || bytes > math.MaxInt64-cacheBytes {
+				cacheBytes = 0
 				return
 			}
-			fullContextBytes += bytes
+			cacheBytes += bytes
 		}
-		fullContextBytes = max(fullContextBytes, scoreBytes)
+		fullContextBytes = max(cacheBytes, scoreBytes)
 	})
-	return width, fullContextBytes
+	return width, cacheBytes, fullContextBytes, attention
 }
 
 func configureWiredMemory() {
