@@ -2194,6 +2194,17 @@ func TestWebSearchStreamingImmediateTakeover(t *testing.T) {
 	enableCloudForTest(t)
 
 	followupServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req api.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if len(req.Messages) != 3 {
+			t.Errorf("follow-up has %d messages, want user, assistant and tool", len(req.Messages))
+		} else if got := req.Messages[1]; got.Content != "Checking prices." || got.Thinking != "Compare offers." {
+			t.Errorf("follow-up got content %q and thinking %q, want the full pre-search turn", got.Content, got.Thinking)
+		}
 		resp := api.ChatResponse{
 			Model:      "test-model",
 			Message:    api.Message{Role: "assistant", Content: "After search."},
@@ -2225,13 +2236,14 @@ func TestWebSearchStreamingImmediateTakeover(t *testing.T) {
 		chunks := []api.ChatResponse{
 			{
 				Model:   "test-model",
-				Message: api.Message{Role: "assistant", Content: "Preface "},
+				Message: api.Message{Role: "assistant", Thinking: "Compare offers.", Content: "Checking "},
 				Done:    false,
 			},
 			{
 				Model: "test-model",
 				Message: api.Message{
-					Role: "assistant",
+					Role:    "assistant",
+					Content: "prices.",
 					ToolCalls: []api.ToolCall{
 						{
 							ID: "call_ws_stream_1",
@@ -2289,15 +2301,37 @@ func TestWebSearchStreamingImmediateTakeover(t *testing.T) {
 		t.Fatalf("expected exactly one message_stop, got %d", countEventsByName(events, "message_stop"))
 	}
 
-	textDeltas := collectTextDeltas(t, events)
-	if !containsString(textDeltas, "Preface ") {
-		t.Fatalf("expected passthrough text delta, got %v", textDeltas)
+	// Compare complete blocks so the check is independent of how text is chunked.
+	type block struct{ Kind, Text string }
+	var got []block
+	for _, event := range events {
+		switch event.event {
+		case "content_block_start":
+			var start anthropic.ContentBlockStartEvent
+			if err := json.Unmarshal([]byte(event.data), &start); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, block{Kind: start.ContentBlock.Type})
+		case "content_block_delta":
+			var delta anthropic.ContentBlockDeltaEvent
+			if err := json.Unmarshal([]byte(event.data), &delta); err != nil {
+				t.Fatal(err)
+			}
+			if delta.Index != len(got)-1 || len(got) == 0 {
+				t.Fatalf("unexpected delta for block %d", delta.Index)
+			}
+			got[delta.Index].Text += delta.Delta.Thinking + delta.Delta.Text
+		}
 	}
-	if !containsString(textDeltas, "After search.") {
-		t.Fatalf("expected post-search text delta, got %v", textDeltas)
+	want := []block{
+		{"thinking", "Compare offers."},
+		{"text", "Checking prices."},
+		{"server_tool_use", ""},
+		{"web_search_tool_result", ""},
+		{"text", "After search."},
 	}
-	if containsString(textDeltas, "ignored chunk") {
-		t.Fatalf("unexpected text from chunks after takeover: %v", textDeltas)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("streamed blocks (-want +got):\n%s", diff)
 	}
 }
 
@@ -2661,7 +2695,8 @@ func TestWebSearchMultiIterationLoop(t *testing.T) {
 			resp := api.ChatResponse{
 				Model: "test-model",
 				Message: api.Message{
-					Role: "assistant",
+					Role:    "assistant",
+					Content: "Checking shipping.",
 					ToolCalls: []api.ToolCall{
 						{
 							ID: "call_ws_2",
@@ -2712,7 +2747,8 @@ func TestWebSearchMultiIterationLoop(t *testing.T) {
 		resp := api.ChatResponse{
 			Model: "test-model",
 			Message: api.Message{
-				Role: "assistant",
+				Role:    "assistant",
+				Content: "Checking prices.",
 				ToolCalls: []api.ToolCall{
 					{
 						ID: "call_ws_1",
@@ -2762,18 +2798,21 @@ func TestWebSearchMultiIterationLoop(t *testing.T) {
 		t.Fatalf("unmarshal error: %v", err)
 	}
 
-	serverToolUses := 0
-	webResults := 0
+	var order []string
 	for _, block := range result.Content {
-		if block.Type == "server_tool_use" {
-			serverToolUses++
-		}
-		if block.Type == "web_search_tool_result" {
-			webResults++
+		if block.Type == "text" && block.Text != nil {
+			order = append(order, *block.Text)
+		} else {
+			order = append(order, block.Type)
 		}
 	}
-	if serverToolUses != 2 || webResults != 2 {
-		t.Fatalf("expected two search iterations, got server_tool_use=%d web_search_tool_result=%d", serverToolUses, webResults)
+	want := []string{
+		"Checking prices.", "server_tool_use", "web_search_tool_result",
+		"Checking shipping.", "server_tool_use", "web_search_tool_result",
+		"Final answer after 2 searches.",
+	}
+	if diff := cmp.Diff(want, order); diff != "" {
+		t.Fatalf("content order (-want +got):\n%s", diff)
 	}
 
 	if result.Usage.InputTokens != 60 || result.Usage.OutputTokens != 6 {
@@ -3140,36 +3179,6 @@ func countEventsByName(events []sseEvent, eventName string) int {
 		}
 	}
 	return count
-}
-
-func collectTextDeltas(t *testing.T, events []sseEvent) []string {
-	t.Helper()
-
-	var deltas []string
-	for _, event := range events {
-		if event.event != "content_block_delta" {
-			continue
-		}
-
-		var delta anthropic.ContentBlockDeltaEvent
-		if err := json.Unmarshal([]byte(event.data), &delta); err != nil {
-			t.Fatalf("failed to unmarshal content_block_delta: %v", err)
-		}
-		if delta.Delta.Type == "text_delta" {
-			deltas = append(deltas, delta.Delta.Text)
-		}
-	}
-
-	return deltas
-}
-
-func containsString(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
 }
 
 func TestAnthropicMessagesMiddleware_DeferredToolLoad(t *testing.T) {
