@@ -75,7 +75,7 @@ func (u *Updater) cleanupInstallFiles(ctx context.Context) {
 	for attempt := 0; len(paths) > 0; attempt++ {
 		var remaining []string
 		for _, path := range paths {
-			err := os.Remove(path)
+			err := removeInstallFile(path)
 			if err == nil || errors.Is(err, os.ErrNotExist) {
 				continue
 			}

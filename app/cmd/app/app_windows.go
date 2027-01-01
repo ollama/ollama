@@ -159,6 +159,7 @@ func (app *appCallbacks) HandleURLScheme(urlScheme string) {
 }
 
 func UpdateAvailable(ver string) error {
+	go appUpdater.PrepareInstall()
 	desktopUpdate.offer(ver)
 	return nil
 }

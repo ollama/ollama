@@ -439,6 +439,38 @@ func TestCleanupRunningInstaller(t *testing.T) {
 	})
 }
 
+func TestPrepareInstall(t *testing.T) {
+	u := testUpdater(t)
+	helper := filepath.Join(u.stageDir, helperName)
+	// An earlier version's helper must not be used.
+	if err := os.WriteFile(helper, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u.PrepareInstall()
+	prepared, err := os.Stat(helper)
+	if err != nil || prepared.Size() < 1000 {
+		t.Fatalf("helper not copied: %v", err)
+	}
+	// Starting the update, and cleaning up after the last one, leave it alone.
+	u.cleanupInstallFiles(t.Context())
+	if path, err := u.prepareHelper(); err != nil || path != helper {
+		t.Fatalf("prepared %q: %v", path, err)
+	}
+	if again, err := os.Stat(helper); err != nil || !os.SameFile(prepared, again) {
+		t.Fatalf("helper was copied again: %v", err)
+	}
+	// Copy it again if something removed it.
+	if err := os.Remove(helper); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.prepareHelper(); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := os.Stat(helper); err != nil || again.Size() != prepared.Size() {
+		t.Fatalf("missing helper wasn't replaced: %v", err)
+	}
+}
+
 func TestCleanupLockedInstallerOnNextLaunch(t *testing.T) {
 	for _, when := range []string{"app quit", "retry limit"} {
 		t.Run(when, func(t *testing.T) {

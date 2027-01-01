@@ -153,12 +153,8 @@ func waitForInstall(timeout time.Duration) error {
 // Setup replaces the app and terminates its process tree. A separate copy,
 // outside the install directory, can wait for both the app and Setup to exit.
 func (u *Updater) startInstall(interactive bool, opts InstallOptions) error {
-	original, err := os.Executable()
+	helper, err := u.prepareHelper()
 	if err != nil {
-		return err
-	}
-	helper := filepath.Join(u.stageDir, helperName)
-	if err := copyHelper(original, helper); err != nil {
 		return fmt.Errorf("prepare update helper: %w", err)
 	}
 	cmd := exec.Command(helper, HelperFlag, strconv.FormatBool(interactive))
@@ -208,6 +204,59 @@ func (u *Updater) startHelper(cmd *exec.Cmd, timeout time.Duration, interactive 
 		return fmt.Errorf("update helper exited before handoff: %w", errors.Join(err, waitErr))
 	}
 	return fmt.Errorf("update helper could not prepare installation: %s", strings.TrimSpace(line))
+}
+
+// preparedHelper is the helper this process copied. One left by an earlier
+// process may be another version.
+var preparedHelper struct {
+	sync.Mutex
+	path string
+}
+
+// PrepareInstall copies the helper before it's needed, and runs it once since
+// Windows scans a program the first time. That can take seconds while the disk
+// is busy with a new download, and the progress window waits for it.
+func (u *Updater) PrepareInstall() {
+	helper, err := u.prepareHelper()
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		err = exec.CommandContext(ctx, helper, "--version").Run()
+	}
+	if err != nil {
+		slog.Warn("prepare update helper", "error", err)
+	}
+}
+
+func (u *Updater) prepareHelper() (string, error) {
+	helper := filepath.Join(u.stageDir, helperName)
+	preparedHelper.Lock()
+	defer preparedHelper.Unlock()
+	if preparedHelper.path == helper {
+		if _, err := os.Stat(helper); err == nil {
+			return helper, nil
+		}
+	}
+	original, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	preparedHelper.path = ""
+	if err := copyHelper(original, helper); err != nil {
+		return "", err
+	}
+	preparedHelper.path = helper
+	return helper, nil
+}
+
+// removeInstallFile keeps the helper copied for the next update.
+func removeInstallFile(path string) error {
+	preparedHelper.Lock()
+	defer preparedHelper.Unlock()
+	if path == preparedHelper.path {
+		return nil
+	}
+	return os.Remove(path)
 }
 
 func copyHelper(original, helper string) error {
