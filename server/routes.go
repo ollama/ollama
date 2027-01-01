@@ -253,6 +253,15 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	}
 
 	loadOpts := opts
+	if m.IsMLX() && hasOption(requestOpts, "num_ctx") {
+		// It takes any length, so load it with the default. The num_ctx of one request
+		// doesn't matter to others, or to agents that ask how much context there is.
+		defaults, err := s.modelOptions(m, nil)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		loadOpts.NumCtx = defaults.NumCtx
+	}
 	numCtxAuto := loadOpts.NumCtx <= 0 // not set by the request, the model or OLLAMA_CONTEXT_LENGTH
 	if loadOpts.NumCtx <= 0 {
 		loadOpts.NumCtx = minAutoContext

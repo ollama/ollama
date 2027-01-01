@@ -131,6 +131,7 @@ func TestNumCtxIsAutomaticUnlessSet(t *testing.T) {
 }
 
 func TestMLXLoadsWithDefaultContext(t *testing.T) {
+	request := map[string]any{"num_ctx": float64(512)}
 	for _, tt := range []struct {
 		name     string
 		env      string
@@ -154,11 +155,15 @@ func TestMLXLoadsWithDefaultContext(t *testing.T) {
 				loaded <- req
 				req.successCh <- &runnerRef{llama: &mockLlm{}}
 			}()
-			if _, _, _, err := s.scheduleRunnerForModel(t.Context(), m, tt.caps, nil, nil, nil); err != nil {
+			_, _, opts, err := s.scheduleRunnerForModel(t.Context(), m, tt.caps, request, nil, nil)
+			if err != nil {
 				t.Fatal(err)
 			}
 			if req := <-loaded; req.numCtxAuto != tt.wantAuto || req.opts.NumCtx != tt.want {
 				t.Errorf("loaded with automatic = %v and %d tokens, want %v and %d", req.numCtxAuto, req.opts.NumCtx, tt.wantAuto, tt.want)
+			}
+			if opts.NumCtx != 512 {
+				t.Errorf("the request has %d tokens, want 512", opts.NumCtx)
 			}
 		})
 	}
