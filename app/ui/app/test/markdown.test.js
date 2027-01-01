@@ -56,7 +56,22 @@ test("trailing Arabic and Urdu punctuation stays outside a bare URL", () => {
   }
 });
 
-test("commas in URL data, explicit links and code stay intact", () => {
+test("trailing CJK punctuation stays outside a bare URL", () => {
+  for (const live of [true, false]) {
+    for (const suffix of ["。", "、", "，", "！", "？", "；", "：", "！？"]) {
+      assert.equal(
+        render(`请访问 https://example.org/docs${suffix}`, live),
+        `<p>请访问 <a href="https://example.org/docs">https://example.org/docs</a>${suffix}</p>`,
+      );
+    }
+    assert.equal(
+      render("参照 (www.example.org/wiki/Plan_(A))。", live),
+      '<p>参照 (<a href="http://www.example.org/wiki/Plan_(A)">www.example.org/wiki/Plan_(A)</a>)。</p>',
+    );
+  }
+});
+
+test("punctuation in URL data, explicit links and code stays intact", () => {
   const path = "https://example.org/a";
   for (const live of [true, false]) {
     assert.equal(
@@ -70,6 +85,10 @@ test("commas in URL data, explicit links and code stay intact", () => {
     assert.equal(
       render(`See ${path}%D8%8C, then ${path},b.`, live),
       `<p>See <a href="${path}%D8%8C">${path}%D8%8C</a>, then <a href="${path},b">${path},b</a>.</p>`,
+    );
+    assert.equal(
+      render(`${path}。b。 [文档](${path}。) <${path}。>`, live),
+      `<p><a href="${path}%E3%80%82b">${path}。b</a>。 <a href="${path}%E3%80%82">文档</a> <a href="${path}%E3%80%82">${path}。</a></p>`,
     );
   }
 });

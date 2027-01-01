@@ -112,7 +112,7 @@ const reply: Plugin<[string, boolean], Root> = function (text, live) {
 const autolinks = unified().use(remarkParse).use(remarkGfm);
 
 function splitPunctuation(link: Link) {
-  if (!/[،؛؟۔]$/.test(link.url)) return;
+  if (!/[،؛؟۔。、，！？；：]$/.test(link.url)) return;
   // Only a bare URL starts at its label. Respect explicit links and <URLs>.
   const label = link.children[0];
   if (
@@ -123,7 +123,8 @@ function splitPunctuation(link: Link) {
 
   // Let GFM find the boundary with ASCII punctuation. Keep balanced
   // parentheses in the URL but leave the closing ")" of "(url)؟" out.
-  const block = autolinks.parse(link.url.replace(/[،؛؟۔]/g, ",")).children[0];
+  const block = autolinks.parse(link.url.replace(/[،؛؟۔。、，！？；：]/g, ","))
+    .children[0];
   const bare = block?.type === "paragraph" && block.children[0];
   if (!bare || bare.type !== "link") return;
   const tail = link.url.slice(bare.url.length);
