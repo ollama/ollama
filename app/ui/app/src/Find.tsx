@@ -260,7 +260,7 @@ const skipped =
   "[hidden], textarea, input, select, [role=search], [data-aside], .katex-mathml";
 const blocks = "pre, p, h1, h2, h3, h4, h5, h6, li, th, td, .katex-display";
 
-function visibleText(node: Node, breakOn?: string) {
+function visibleText(node: Node, breakOn?: string, visible?: Set<Element>) {
   if (node.nodeType === Node.ELEMENT_NODE) {
     const el = node as Element;
     if (el.matches(skipped)) return NodeFilter.FILTER_REJECT;
@@ -269,20 +269,25 @@ function visibleText(node: Node, breakOn?: string) {
       : NodeFilter.FILTER_SKIP;
   }
   const p = node.parentElement;
-  if (!p || p.closest(skipped)) return NodeFilter.FILTER_REJECT;
-  return p.getClientRects().length
-    ? NodeFilter.FILTER_ACCEPT
-    : NodeFilter.FILTER_REJECT;
+  if (!p) return NodeFilter.FILTER_REJECT;
+  if (visible?.has(p)) return NodeFilter.FILTER_ACCEPT;
+  if (p.closest(skipped) || !p.getClientRects().length)
+    return NodeFilter.FILTER_REJECT;
+  visible?.add(p);
+  return NodeFilter.FILTER_ACCEPT;
 }
 
 export function matchesIn(root: Element, query: string): Match[] {
   const needle = query.toLocaleLowerCase();
   if (!needle) return [];
   const out: Match[] = [];
+  // A code element can have a rectangle for every line. Measure it
+  // once per scan, even when many text nodes share it.
+  const visible = new Set<Element>();
   const walker = document.createTreeWalker(
     root,
     NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,
-    { acceptNode: (n) => visibleText(n, "br, .katex-display") },
+    { acceptNode: (n) => visibleText(n, "br, .katex-display", visible) },
   );
   // Inline formatting and syntax highlighting split a phrase across text
   // nodes. Search them together, but only within the same block.
@@ -305,11 +310,13 @@ export function matchesIn(root: Element, query: string): Match[] {
     if (i < 0) continue;
     const offsets =
       text.length === source.length ? null : originalOffsets(source);
+    const start = places(run);
+    const end = places(run);
     for (; i >= 0; i = text.indexOf(needle, i + needle.length)) {
       const last = i + needle.length - 1;
       out.push({
-        start: place(run, offsets ? offsets.start[i] : i),
-        end: place(run, offsets ? offsets.end[last] : last, 1),
+        start: start(offsets ? offsets.start[i] : i),
+        end: end(offsets ? offsets.end[last] : last, 1),
       });
     }
   }
@@ -333,12 +340,16 @@ function originalOffsets(source: string) {
   return { start, end };
 }
 
-// place is the piece of a run that has its character at i, and where in it,
-// or so much after.
-function place(run: Text[], i: number, after = 0): Place {
+// Matches come in order. Walk the run once for each endpoint, since
+// consecutive matches can expand to cover the same grapheme.
+function places(run: Text[]) {
   let n = 0;
-  while (i >= run[n].length && n < run.length - 1) i -= run[n++].length;
-  return [run[n], Math.min(i + after, run[n].length)];
+  let from = 0;
+  return (i: number, after = 0): Place => {
+    while (n < run.length - 1 && from + run[n].length <= i)
+      from += run[n++].length;
+    return [run[n], Math.min(i - from + after, run[n].length)];
+  };
 }
 
 const connected = ({ start, end }: Match) =>
