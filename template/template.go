@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"text/template"
@@ -208,52 +209,6 @@ type Values struct {
 	forceLegacy bool
 }
 
-func (t *Template) Subtree(fn func(parse.Node) bool) *template.Template {
-	var walk func(parse.Node) parse.Node
-	walk = func(n parse.Node) parse.Node {
-		if fn(n) {
-			return n
-		}
-
-		switch t := n.(type) {
-		case *parse.ListNode:
-			for _, c := range t.Nodes {
-				if n := walk(c); n != nil {
-					return n
-				}
-			}
-		case *parse.BranchNode:
-			for _, n := range []*parse.ListNode{t.List, t.ElseList} {
-				if n != nil {
-					if n := walk(n); n != nil {
-						return n
-					}
-				}
-			}
-		case *parse.IfNode:
-			return walk(&t.BranchNode)
-		case *parse.WithNode:
-			return walk(&t.BranchNode)
-		case *parse.RangeNode:
-			return walk(&t.BranchNode)
-		}
-
-		return nil
-	}
-
-	if n := walk(t.Tree.Root); n != nil {
-		return (&template.Template{
-			Tree: &parse.Tree{
-				Root: &parse.ListNode{
-					Nodes: []parse.Node{n},
-				},
-			},
-		}).Funcs(funcs)
-	}
-
-	return nil
-}
-
 func (t *Template) Execute(w io.Writer, v Values) error {
 	system, messages := collate(v.Messages)
 	vars, err := t.Vars()
@@ -384,6 +339,54 @@ func (t templateTools) String() string {
 // templateArgs is a map type with JSON string output for templates.
 type templateArgs map[string]any
 
+// decimalParts gives 5e-1 and 0.50 the same digits and power of ten.
+func decimalParts(s string) (string, int) {
+	mantissa, exp, hasExp := strings.Cut(strings.ToLower(s), "e")
+	whole, fraction, _ := strings.Cut(strings.TrimPrefix(mantissa, "-"), ".")
+	digits := strings.TrimRight(whole+fraction, "0")
+	if digits == "" {
+		return "", 0
+	}
+	var power int
+	if hasExp {
+		power, _ = strconv.Atoi(exp)
+	}
+	return strings.TrimLeft(digits, "0"), power + len(whole) - len(digits)
+}
+
+// Go templates treat json.Number as a string, making even zero truthy.
+// Restore float64 for comparisons unless it would round the value.
+func templateArgument(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil || math.Abs(f) >= 1<<53 {
+			return v
+		}
+		s := strconv.FormatFloat(f, 'g', -1, 64)
+		if s == v.String() {
+			return f
+		}
+		digits, power := decimalParts(v.String())
+		if d, p := decimalParts(s); d == digits && p == power {
+			return f
+		}
+	case []any:
+		items := slices.Clone(v)
+		for i, item := range v {
+			items[i] = templateArgument(item)
+		}
+		return items
+	case map[string]any:
+		fields := maps.Clone(v)
+		for k, field := range v {
+			fields[k] = templateArgument(field)
+		}
+		return fields
+	}
+	return value
+}
+
 func (t templateArgs) String() string {
 	if t == nil {
 		return "{}"
@@ -490,12 +493,16 @@ func convertMessagesForTemplate(messages []*api.Message) []*templateMessage {
 	for i, msg := range messages {
 		var toolCalls []templateToolCall
 		for _, tc := range msg.ToolCalls {
+			args := tc.Function.Arguments.ToMap()
+			for name, value := range args {
+				args[name] = templateArgument(value)
+			}
 			toolCalls = append(toolCalls, templateToolCall{
 				ID: tc.ID,
 				Function: templateToolCallFunction{
 					Index:     tc.Function.Index,
 					Name:      tc.Function.Name,
-					Arguments: templateArgs(tc.Function.Arguments.ToMap()),
+					Arguments: templateArgs(args),
 				},
 			})
 		}

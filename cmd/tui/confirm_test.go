@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 func TestConfirmModel_DefaultsToYes(t *testing.T) {
@@ -215,10 +216,8 @@ func TestConfirmModel_InitialWindowSizeNoAltScreen(t *testing.T) {
 }
 
 func TestConfirmModel_ViewMaxWidth(t *testing.T) {
-	m := confirmModel{prompt: "Download?", yes: true, width: 40}
-	got := m.View()
-	// Just ensure it doesn't panic and returns content
-	if got == "" {
-		t.Error("View with width set should still return content")
+	m := confirmModel{prompt: "This model could read any of your files, including secrets.", yes: true, width: 40}
+	if got := m.View(); !strings.Contains(got, "secrets.") || lipgloss.Width(got) > 40 {
+		t.Errorf("prompt was not wrapped:\n%s", got)
 	}
 }

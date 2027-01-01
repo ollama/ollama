@@ -437,3 +437,20 @@ func TestNoCloud(t *testing.T) {
 		})
 	}
 }
+
+func TestValuesHideProxyCredentials(t *testing.T) {
+	for value, want := range map[string]string{
+		"":                                 "",
+		"http://proxy.example:3128":        "http://proxy.example:3128",
+		"http://user:pass@10.0.0.1:3128":   "10.0.0.1:3128",
+		"user:p@ss/w#rd@proxy.example:80":  "proxy.example:80",
+		"socks5://user:pass@[2001:db8::1]": "[2001:db8::1]",
+	} {
+		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
+			t.Setenv(key, value)
+			if got := Values()[key]; got != want {
+				t.Errorf("%s=%q logged as %q, want %q", key, value, got, want)
+			}
+		}
+	}
+}

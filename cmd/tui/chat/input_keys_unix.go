@@ -3,6 +3,7 @@
 package chat
 
 import (
+	"io"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -23,3 +24,11 @@ func (in *keyInput) escapeContinues() bool {
 		}
 	}
 }
+
+// consoleInput is how Windows reads keys. Here they come from the file.
+type consoleInput struct{ io.Reader }
+
+func newConsoleInput() *consoleInput { return nil }
+
+func (*consoleInput) pause()  {}
+func (*consoleInput) resume() {}

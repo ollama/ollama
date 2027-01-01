@@ -1,6 +1,9 @@
 package agent
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
 func TestRequiredStringArg(t *testing.T) {
 	tests := []struct {
@@ -46,6 +49,13 @@ func TestOptionalIntArg(t *testing.T) {
 		{name: "missing", args: map[string]any{}, wantOK: false},
 		{name: "int", args: map[string]any{"key": 5}, want: 5, wantOK: true},
 		{name: "int64", args: map[string]any{"key": int64(7)}, want: 7, wantOK: true},
+		{name: "json number", args: map[string]any{"key": json.Number("30")}, want: 30, wantOK: true},
+		{name: "whole decimal", args: map[string]any{"key": json.Number("3.0")}, want: 3, wantOK: true},
+		{name: "whole exponent", args: map[string]any{"key": json.Number("1e3")}, want: 1000, wantOK: true},
+		{name: "zero huge exponent", args: map[string]any{"key": json.Number("0e400")}, want: 0, wantOK: true},
+		{name: "fractional number", args: map[string]any{"key": json.Number("1.5")}, wantOK: true, wantErr: "key must be a whole number"},
+		{name: "oversized number", args: map[string]any{"key": json.Number("9223372036854775808")}, wantOK: true, wantErr: "key must be a whole number"},
+		{name: "huge exponent", args: map[string]any{"key": json.Number("1e1000000000")}, wantOK: true, wantErr: "key must be a whole number"},
 		{name: "whole float", args: map[string]any{"key": float64(42)}, want: 42, wantOK: true},
 		{name: "fractional float", args: map[string]any{"key": 1.5}, wantOK: true, wantErr: "key must be a whole number"},
 		{name: "numeric string", args: map[string]any{"key": " 12 "}, want: 12, wantOK: true},

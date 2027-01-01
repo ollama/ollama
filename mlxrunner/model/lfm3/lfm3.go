@@ -12,7 +12,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/model/lfm3/lfm3audio"
 	"github.com/ollama/ollama/mlxrunner/nn"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 // This frequency keeps the nonrotary half of full-attention heads stationary.

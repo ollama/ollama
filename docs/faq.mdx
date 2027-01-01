@@ -451,10 +451,9 @@ ollama signin
 
 ## How can I stop Ollama from starting when I login to my computer?
 
-Ollama for Windows and macOS register as a login item during installation.  You can disable this if you prefer not to have Ollama automatically start.  Ollama will respect this setting across upgrades, unless you uninstall the application.
+On macOS and Windows, open **Settings** in Ollama and turn off **Start at login**. This takes effect the next time you sign in to your computer. You can still open Ollama manually or start it from the command line.
 
-**Windows**
-- In `Task Manager` go to the `Startup apps` tab, search for `ollama` then click `Disable`
+If the switch is grayed out, check whether your operating system has disabled startup for Ollama.
 
-**MacOS**
-- Open `Settings` and search for "Login Items", find the `Ollama` entry under `Allow in the Background`, then click the slider to disable.
+- On **Windows**, open **Task Manager** and find Ollama under **Startup apps**.
+- On **macOS**, open **System Settings**, search for **Login Items**, and look for Ollama under **Allow in the Background**.

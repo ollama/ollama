@@ -85,16 +85,6 @@ type Scenario struct {
 	Chunking Chunking
 }
 
-// Follows reports whether a segment of kind b comes right after one of kind a.
-func (s Scenario) Follows(a, b Kind) bool {
-	for i := 1; i < len(s.Segments); i++ {
-		if s.Segments[i-1].Kind == a && s.Segments[i].Kind == b {
-			return true
-		}
-	}
-	return false
-}
-
 func (s Scenario) Has(kind Kind) bool {
 	for _, segment := range s.Segments {
 		if segment.Kind == kind {

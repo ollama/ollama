@@ -702,8 +702,8 @@ func (r *failingReader) Read(p []byte) (int, error) {
 }
 
 func TestClientReplaysNestedToolArguments(t *testing.T) {
-	const source = `{"rows":[{"z":1,"a":2}]}`
-	const edited = `{"rows":[{"z":1,"a":"edited","new":3}]}`
+	const source = `{"id":9007199254740993,"rows":[{"z":-9007199254740993,"a":2,"price":1.234567890123456789}]}`
+	const edited = `{"id":9007199254740993,"rows":[{"z":-9007199254740993,"a":"edited","price":1.234567890123456789,"new":3}]}`
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
 			captured := make(chan string, 1)

@@ -2,7 +2,6 @@ package parsers
 
 import (
 	"context"
-	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"log/slog"
@@ -13,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/logutil"
 )
 
@@ -408,7 +408,7 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	// Try array
 	if typeSet["array"] {
 		var arr []any
-		if err := json.Unmarshal([]byte(raw), &arr); err == nil {
+		if err := toolargs.Unmarshal([]byte(raw), &arr); err == nil {
 			return arr
 		}
 		// If array is the only type and parsing failed, fall back to string
@@ -420,7 +420,7 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	// Try object
 	if typeSet["object"] {
 		var obj map[string]any
-		if err := json.Unmarshal([]byte(raw), &obj); err == nil {
+		if err := toolargs.Unmarshal([]byte(raw), &obj); err == nil {
 			return obj
 		}
 		// If object is the only type and parsing failed, fall back to string

@@ -14,6 +14,9 @@ type ToolContext struct {
 	// OutputLimit estimates how many characters can fit in the next request.
 	OutputLimit int
 	WorkingDir  string
+	// ApprovedScope is the exact grant for this call. Unprompted, trusted
+	// operations have no grant to use if their target changes.
+	ApprovedScope string
 	// Only attach image data when the active model accepts it.
 	SupportsImages bool
 	ToolCallID     string

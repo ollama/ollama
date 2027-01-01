@@ -4,7 +4,7 @@ import (
 	"fmt"
 
 	"github.com/ollama/ollama/llm"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 type tokenSpan struct{ start, end int }

@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cmd/tui"
 	"github.com/ollama/ollama/envconfig"
@@ -17,6 +16,7 @@ const maxPromptHistory = 100
 type chatInputAttachment struct {
 	placeholder, kind string
 	data              api.ImageData
+	pending           bool
 }
 
 // Placeholders belong to the draft that references them. Move the entire
@@ -30,10 +30,13 @@ type draft struct {
 }
 
 type composer struct {
-	suggestion string
 	draft
 	imageID, audioID, pastedTextID int
 	complete                       int
+	top, width                     int   // first row shown of a long prompt, and where it wraps
+	dropped                        draft // cleared without being sent
+	files                          projectFiles
+	hint                           string // what an empty prompt says
 
 	promptHistory []string
 	promptActive  bool
@@ -78,9 +81,16 @@ func (m *composer) remember(text string) {
 }
 
 func (m *composer) reset() {
-	m.draft = draft{}
+	m.draft, m.dropped = draft{}, draft{}
 	m.complete = 0
 	m.resetPromptHistoryCursor()
+}
+
+// drop clears the prompt. The up arrow brings it back.
+func (m *composer) drop() {
+	d := m.draft
+	m.reset()
+	m.dropped = d
 }
 
 func (m *composer) submission(raw string) Input {
@@ -93,7 +103,7 @@ func (m *composer) submission(raw string) Input {
 }
 
 func (m *composer) edit(k tea.KeyMsg, s State) error {
-	key := k.String()
+	key := keyName(k)
 	switch key {
 	case "ctrl+j", "alt+enter":
 		m.insertInputNewline()
@@ -139,20 +149,22 @@ func (m *composer) edit(k tea.KeyMsg, s State) error {
 	return nil
 }
 
-func (m *composer) box(l layout, approving bool) []string {
-	width, height := l.width, l.height
-	cursor := m.normalizedInputCursor()
-	placeholder := m.suggestion
-	if placeholder == "" {
-		placeholder = "Message Ollama"
+// prompt goes before what the person types. The rows under it line up.
+const prompt = ">>> "
+
+func typed(first bool, row string) string {
+	if first {
+		return prompt + row
 	}
-	placeholder = ansi.Truncate(placeholder, width-2-2*inputBoxHorizontalPadding, "…")
-	if approving {
-		cursor, placeholder = -1, ""
+	return strings.Repeat(" ", len(prompt)) + row
+}
+
+func (m *composer) box(l layout) []string {
+	width := l.text() - len(prompt)
+	lines, top := renderInputBoxLines(tui.TerminalText(string(m.input)), m.hint, m.normalizedInputCursor(), width, clamp(l.height-9, 1, maxInputBoxBodyLines), m.top)
+	m.top, m.width = top, width
+	for i, line := range lines {
+		lines[i] = typed(top+i == 0, line)
 	}
-	bodyLines := clamp(height-7, 1, maxInputBoxBodyLines)
-	if approving {
-		bodyLines = 1
-	}
-	return renderInputBoxLines(tui.TerminalText(string(m.input)), cursor, width, bodyLines, placeholder)
+	return lines
 }

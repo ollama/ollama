@@ -162,6 +162,32 @@ type skillRoot struct {
 	path string
 }
 
+func projectSkillRoots(dir string) []skillRoot {
+	return []skillRoot{
+		{path: filepath.Join(dir, ".agents", "skills")},
+		{path: filepath.Join(dir, ".ollama", "skills")},
+	}
+}
+
+func HasProjectSkills(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, root := range projectSkillRoots(dir) {
+		entries, _ := os.ReadDir(root.path)
+		for _, entry := range entries {
+			if !skillName.MatchString(entry.Name()) {
+				continue
+			}
+			info, err := os.Stat(filepath.Join(root.path, entry.Name(), skillFilename))
+			if err == nil && info.Mode().IsRegular() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func defaultSkillRoots(projectDir string) ([]skillRoot, error) {
 	var roots []skillRoot
 
@@ -175,13 +201,9 @@ func defaultSkillRoots(projectDir string) ([]skillRoot, error) {
 	}
 	roots = append(roots, skillRoot{path: userOllama})
 
-	projectDir = strings.TrimSpace(projectDir)
 	if projectDir != "" {
 		if abs, err := filepath.Abs(projectDir); err == nil {
-			roots = append(roots,
-				skillRoot{path: filepath.Join(abs, ".agents", "skills")},
-				skillRoot{path: filepath.Join(abs, ".ollama", "skills")},
-			)
+			roots = append(roots, projectSkillRoots(abs)...)
 		}
 	}
 	return roots, nil
