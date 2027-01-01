@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -92,13 +93,119 @@ func sendToPage(event json.RawMessage) {
 	}
 }
 
+type restartWindow struct {
+	Page      string
+	Normal    windows.Rect
+	Maximized bool
+}
+
+const trayForegroundGrace = 5 * time.Second
+
+func isTrayShellClass(class string) bool {
+	switch class {
+	case "Shell_TrayWnd",
+		"Shell_SecondaryTrayWnd",
+		"NotifyIconOverflowWindow",
+		"TopLevelWindowForOverflowXamlIsland",
+		"Windows.UI.Core.CoreWindow",
+		"TrayNotifyWnd",
+		trayClassName:
+		return true
+	default:
+		return false
+	}
+}
+
+func windowClassNameOf(hwnd windows.HWND) string {
+	if hwnd == 0 {
+		return ""
+	}
+	var buf [256]uint16
+	n, _, _ := procGetClassNameW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 {
+		return ""
+	}
+	return windows.UTF16ToString(buf[:n])
+}
+
+func shouldRestoreForeground(
+	hwnd, front windows.HWND,
+	allowTray, wasForeground bool,
+	deactivatedAt, now time.Time,
+	frontClass func(windows.HWND) string,
+) bool {
+	if hwnd == 0 {
+		return false
+	}
+	if front == hwnd {
+		return true
+	}
+	if !allowTray || !wasForeground || front == 0 {
+		return false
+	}
+	if !deactivatedAt.IsZero() && now.Sub(deactivatedAt) > trayForegroundGrace {
+		return false
+	}
+	return isTrayShellClass(frontClass(front))
+}
+
+func foregroundWindow(allowTray bool) (windows.HWND, string) {
+	thread.mu.Lock()
+	hwnd, reopen := thread.hwnd, thread.reopen
+	wasForeground, deactivatedAt := thread.wasForeground, thread.deactivatedAt
+	thread.mu.Unlock()
+	front, _, _ := procGetForegroundWindow.Call()
+	if !shouldRestoreForeground(hwnd, windows.HWND(front), allowTray, wasForeground, deactivatedAt, time.Now(), windowClassNameOf) {
+		return 0, ""
+	}
+	if iconic, _, _ := procIsIconic.Call(uintptr(hwnd)); iconic != 0 || !windows.IsWindowVisible(hwnd) {
+		return 0, ""
+	}
+	if reopen == "" {
+		reopen = "new"
+	}
+	return hwnd, reopen
+}
+
+func windowForUpdate() string {
+	hwnd, view := foregroundWindow(true)
+	if hwnd == 0 {
+		return ""
+	}
+	state := restartWindow{Page: view}
+	defer useRealPixels()()
+	p := windowPlacement{}
+	p.length = uint32(unsafe.Sizeof(p))
+	if ok, _, _ := procGetWindowPlacement.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&p))); ok != 0 {
+		state.Normal, state.Maximized = p.normal, p.show == windows.SW_SHOWMAXIMIZED
+	}
+	data, _ := json.Marshal(state)
+	return string(data)
+}
+
+// Called before the window thread starts. Apply the placement only on the
+// first show so the window doesn't flash or jump when reopened later.
+func restoreWindow(reopen string) {
+	var state restartWindow
+	if json.Unmarshal([]byte(reopen), &state) != nil {
+		return
+	}
+	page.Show(state.Page)
+	r := state.Normal
+	if r.Right > r.Left && r.Bottom > r.Top {
+		p := &windowPlacement{normal: r, show: windows.SW_SHOWNORMAL}
+		p.length = uint32(unsafe.Sizeof(*p))
+		if state.Maximized {
+			p.show = windows.SW_SHOWMAXIMIZED
+		}
+		thread.placement = p
+	}
+}
+
 // notify shows a notification about a chat, from the tray, unless the person
 // is looking at the window.
 func notify(n ui.Notice) {
-	thread.mu.Lock()
-	hwnd := thread.hwnd
-	thread.mu.Unlock()
-	if front, _, _ := procGetForegroundWindow.Call(); hwnd != 0 && front == uintptr(hwnd) {
+	if hwnd, _ := foregroundWindow(false); hwnd != 0 {
 		return
 	}
 	if t := app.tray.Load(); t != nil {
@@ -156,11 +263,15 @@ func ask(show func(windows.HWND)) {
 // The window's thread.
 
 var thread struct {
-	mu      sync.Mutex
-	running bool
-	closed  bool         // the app is quitting, so the window isn't made again
-	hwnd    windows.HWND // the window, once there is one
-	work    []func(*pageWindow)
+	mu            sync.Mutex
+	running       bool
+	closed        bool         // the app is quitting, so the window isn't made again
+	hwnd          windows.HWND // the window, once there is one
+	reopen        string       // the page to return to after an update
+	wasForeground bool         // true while foreground, or briefly after switching to taskbar/tray
+	deactivatedAt time.Time
+	placement     *windowPlacement
+	work          []func(*pageWindow)
 
 	// ready is set once the page is listening for messages: when it sends
 	// its first one after a navigation starts.
@@ -212,6 +323,7 @@ func runUI() {
 	defer func() {
 		thread.mu.Lock()
 		thread.running, thread.hwnd, thread.work = false, 0, nil
+		thread.wasForeground, thread.deactivatedAt = false, time.Time{}
 		thread.mu.Unlock()
 		thread.ready.Store(false)
 	}()
@@ -401,6 +513,10 @@ func (w *pageWindow) show() {
 		return
 	}
 	hwnd := uintptr(w.hwnd)
+	if p := thread.placement; p != nil {
+		thread.placement = nil
+		procSetWindowPlacement.Call(hwnd, uintptr(unsafe.Pointer(p)))
+	}
 	if r, _, _ := procIsIconic.Call(hwnd); r != 0 {
 		procShowWindow.Call(hwnd, swRestore)
 	} else {
@@ -452,6 +568,9 @@ func (w *pageWindow) setUpdating(updating bool) {
 
 func (w *pageWindow) hide() {
 	w.wantsShow = false
+	thread.mu.Lock()
+	thread.wasForeground, thread.deactivatedAt = false, time.Time{}
+	thread.mu.Unlock()
 	if w.closed {
 		return
 	}
@@ -601,6 +720,9 @@ func wndProc(hwnd windows.HWND, message uint32, wparam, lparam uintptr) uintptr 
 		return 0
 	case wmSize:
 		if wparam == sizeMinimized {
+			thread.mu.Lock()
+			thread.wasForeground, thread.deactivatedAt = false, time.Time{}
+			thread.mu.Unlock()
 			w.setWebViewVisible(false)
 		} else {
 			w.resize()
@@ -619,9 +741,31 @@ func wndProc(hwnd windows.HWND, message uint32, wparam, lparam uintptr) uintptr 
 		// Keys go to the page. DefWindowProc would focus the window
 		// itself instead.
 		if w.active {
+			thread.mu.Lock()
+			thread.wasForeground = true
+			thread.deactivatedAt = time.Time{}
+			thread.mu.Unlock()
 			w.focus()
 			return 0
 		}
+		other := windows.HWND(lparam)
+		if other == 0 {
+			front, _, _ := procGetForegroundWindow.Call()
+			other = windows.HWND(front)
+		}
+		// Clicking the tray icon or update notification briefly activates a
+		// shell window before the tray menu or balloon handler runs.
+		keep := other == hwnd || isTrayShellClass(windowClassNameOf(other))
+		thread.mu.Lock()
+		if keep && thread.wasForeground {
+			if thread.deactivatedAt.IsZero() {
+				thread.deactivatedAt = time.Now()
+			}
+		} else {
+			thread.wasForeground = false
+			thread.deactivatedAt = time.Time{}
+		}
+		thread.mu.Unlock()
 	case wmSetFocus:
 		w.focus()
 		return 0

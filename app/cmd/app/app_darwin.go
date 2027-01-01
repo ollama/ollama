@@ -59,7 +59,7 @@ func CloseChats() {
 
 //export StartUpdate
 func StartUpdate() {
-	_ = desktopUpdate.start()
+	_ = desktopUpdate.start(windowForUpdate())
 }
 
 //export darwinShowPendingUpdate
@@ -74,7 +74,7 @@ func darwinStartHiddenTasks() {
 			return
 		}
 		// The new copy signals us to quit through the normal chat shutdown path.
-		if err := restartAfterUpdate(); err != nil {
+		if err := restartAfterUpdate(""); err != nil {
 			slog.Error("relaunch after background update", "error", err)
 		}
 	}()
@@ -88,7 +88,7 @@ func init() {
 			slog.Info("Ollama binary called as ShipIt - launching", "app", path)
 			appName := C.CString(path)
 			defer C.free(unsafe.Pointer(appName))
-			C.launchApp(appName)
+			C.launchApp(appName, nil, nil)
 			slog.Info("other instance has been launched")
 			time.Sleep(5 * time.Second)
 			slog.Info("exiting with zero status")
@@ -645,7 +645,12 @@ func quit() {
 
 // restartAfterUpdate closes the window and opens the new version, which takes
 // over from this one. If it can't, this copy stays open.
-func restartAfterUpdate() (err error) {
+func restartAfterUpdate(reopen string) (err error) {
+	// Re-check before relaunching so closing, minimizing, or switching away
+	// during extraction/authorization keeps the replacement in the background.
+	if reopen != "" {
+		reopen = windowForUpdate()
+	}
 	hideForRestart(true)
 	defer func() {
 		if err != nil {
@@ -655,7 +660,10 @@ func restartAfterUpdate() (err error) {
 	}()
 	appName := C.CString(appUpdater.BundlePath())
 	defer C.free(unsafe.Pointer(appName))
-	pid := int(C.launchApp(appName))
+	key, view := C.CString(updater.RestartWindowEnv), C.CString(reopen)
+	defer C.free(unsafe.Pointer(key))
+	defer C.free(unsafe.Pointer(view))
+	pid := int(C.launchApp(appName, key, view))
 	if pid <= 0 {
 		return errors.New("could not launch the updated app")
 	}

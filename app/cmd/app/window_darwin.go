@@ -43,6 +43,15 @@ func openUI(p string) {
 	C.openWindow(dev, C.bool(debug || devMode))
 }
 
+func windowForUpdate() string {
+	view := C.foregroundPage()
+	defer C.free(unsafe.Pointer(view))
+	return C.GoString(view)
+}
+
+// AppKit already restores the frame with setFrameAutosaveName.
+func restoreWindow(reopen string) { page.Show(reopen) }
+
 // setAppearance has the window light or dark, or with "", as the Mac is.
 func setAppearance(look string) {
 	l := C.CString(look)

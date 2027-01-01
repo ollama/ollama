@@ -38,16 +38,19 @@ const (
 	relaunchReadyTimeout = 5 * time.Second
 	relaunchReadyPoll    = 50 * time.Millisecond
 	relaunchWindowSettle = 200 * time.Millisecond
+	restoredWindowClass  = "OllamaWindow"
 )
 
 var (
-	user32          = windows.NewLazySystemDLL("user32.dll")
-	procFindWindowW = user32.NewProc("FindWindowW")
+	user32                       = windows.NewLazySystemDLL("user32.dll")
+	procAllowSetForegroundWindow = user32.NewProc("AllowSetForegroundWindow")
+	procFindWindowW              = user32.NewProc("FindWindowW")
 )
 
 type installRequest struct {
 	interactive     bool
 	showingProgress bool
+	reopen          string
 }
 
 // installMutex holds a per-session named mutex for the duration of a Windows
@@ -159,6 +162,9 @@ func (u *Updater) startInstall(interactive bool, opts InstallOptions) error {
 	}
 	cmd := exec.Command(helper, HelperFlag, strconv.FormatBool(interactive))
 	cmd.Dir = u.stageDir
+	if opts.RestoreWindow != "" {
+		cmd.Env = append(cmd.Environ(), RestartWindowEnv+"="+opts.RestoreWindow)
+	}
 	// Large installers can take several minutes to hash and verify on a slow disk.
 	return u.startHelper(cmd, 5*time.Minute, interactive, opts.ProgressShown)
 }
@@ -297,6 +303,10 @@ func RunHelper(mode string, showProgress func() func()) error {
 	if err != nil {
 		return err
 	}
+	req := &installRequest{interactive: interactive}
+	if state := TakeRestartWindow(); interactive {
+		req.reopen = state
+	}
 	exe, err := os.Executable()
 	if err != nil || !strings.EqualFold(exe, filepath.Join(u.stageDir, helperName)) {
 		return errors.New("unexpected update helper path")
@@ -307,7 +317,7 @@ func RunHelper(mode string, showProgress func() func()) error {
 	}
 	defer log.Close()
 	slog.SetDefault(slog.New(slog.NewTextHandler(log, nil)))
-	if err := u.installWithProgress(&installRequest{interactive: interactive}, showProgress); err != nil {
+	if err := u.installWithProgress(req, showProgress); err != nil {
 		slog.Error("update failed", "error", err)
 		return err
 	}
@@ -358,15 +368,29 @@ func (u *Updater) installPlatform(stage *stagedUpdate, req *installRequest) erro
 		return result
 	}
 	return u.finishInstall(stage, result, func() error {
-		// Fast startup avoids immediately retrying a failed update.
-		relaunch := exec.Command(app, "hidden", "--fast-startup")
-		relaunch.Dir = filepath.Dir(app)
-		relaunch.Env = append(relaunch.Environ(), relaunchEnv(req.interactive, result)...)
+		relaunch := restartCommand(app, req.reopen, relaunchEnv(req.interactive, result))
 		if err := relaunch.Start(); err != nil {
 			return fmt.Errorf("relaunch desktop: %w", err)
 		}
 		defer func() { _ = relaunch.Process.Release() }()
 		pid := uint32(relaunch.Process.Pid)
+		var foregroundPID uint32
+		_, err := windows.GetWindowThreadProcessId(windows.GetForegroundWindow(), &foregroundPID)
+		if err == nil && req.shouldPassFocus(foregroundPID) {
+			procAllowSetForegroundWindow.Call(uintptr(pid))
+			// Keep the progress dialog alive until the restored window appears
+			// so the foreground transfer succeeds before the helper exits.
+			return waitForRelaunch(pid, func() relaunchState {
+				hwnd := probeWindow(restoredWindowClass, pid, true)
+				if hwnd == 0 {
+					return relaunchPending
+				}
+				if windows.GetForegroundWindow() == hwnd {
+					return relaunchReady
+				}
+				return relaunchSettling
+			})
+		}
 		return waitForRelaunch(pid, func() relaunchState {
 			if probeWindow(relaunchTrayClass, pid, false) != 0 {
 				return relaunchReady
@@ -374,6 +398,25 @@ func (u *Updater) installPlatform(stage *stagedUpdate, req *installRequest) erro
 			return relaunchPending
 		})
 	})
+}
+
+// Pass the progress dialog's foreground permission to the relaunched desktop
+// only if the user hasn't switched away.
+func (req *installRequest) shouldPassFocus(foregroundPID uint32) bool {
+	return req.reopen != "" && req.showingProgress && foregroundPID == windows.GetCurrentProcessId()
+}
+
+func restartCommand(app, reopen string, env []string) *exec.Cmd {
+	// Fast startup avoids immediately retrying a failed update.
+	cmd := exec.Command(app, "--fast-startup")
+	cmd.Dir = filepath.Dir(app)
+	cmd.Env = append(cmd.Environ(), env...)
+	if reopen == "" {
+		cmd.Args = append(cmd.Args, "hidden")
+	} else {
+		cmd.Env = append(cmd.Environ(), RestartWindowEnv+"="+reopen)
+	}
+	return cmd
 }
 
 // relaunchEnv lets the restarted desktop past the install mutex and tells it

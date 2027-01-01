@@ -54,6 +54,7 @@ import {
   useStore,
   waiting,
   pin,
+  restartPage,
 } from "./store";
 import type { Summary } from "./types";
 import { Icon, drag } from "./ui";
@@ -81,10 +82,12 @@ export default function App() {
     for (const a of document.getAnimations())
       if (a.effect?.getComputedTiming().endTime !== Infinity) a.finish();
   }, [opened]);
-  // On Windows the title bar is the window's own, so it's told to go black.
+  // Both native menus can restart the app. Windows also colors the title
+  // bar black for an incognito chat.
+  const reopen = useStore(restartPage);
   useEffect(() => {
-    if (windows) call("window.view", { incognito }).catch(() => {});
-  }, [incognito]);
+    call("window.view", { incognito, reopen }).catch(() => {});
+  }, [incognito, reopen]);
   // The Mac's Help menu ticks Developer Mode while it's on.
   const developer = useStore((s) => !!s.app?.prefs.developer);
   useEffect(() => {

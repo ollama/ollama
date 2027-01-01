@@ -166,6 +166,10 @@ type InstallOptions struct {
 	// ProgressShown is called on Windows once the update's progress window is
 	// on screen, and not at all if it couldn't open.
 	ProgressShown func()
+	// RestoreWindow holds opaque window state passed to the replacement app
+	// when the platform helper handles relaunch (Windows). An empty value
+	// requests a background launch.
+	RestoreWindow string
 }
 
 // Install checks for a pending update before interrupting another download.

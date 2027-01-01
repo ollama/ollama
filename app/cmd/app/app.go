@@ -158,9 +158,8 @@ func main() {
 	}
 
 	afterUpgrade := appUpdater.AfterUpgrade()
-	if afterUpgrade {
-		startHidden = true
-	}
+	reopen := updater.TakeRestartWindow()
+	startHidden, reopen = updateLaunch(startHidden, afterUpgrade, fastStartup, reopen)
 
 	if !prepareLaunch(launchOptions{
 		startHidden: startHidden,
@@ -233,7 +232,7 @@ func main() {
 			}()
 		},
 		AutoUpdate:   func(bool) { appUpdater.PreferencesChanged() },
-		Update:       desktopUpdate.start,
+		Update:       func() error { return desktopUpdate.start(windowForUpdate()) },
 		Notify:       notify,
 		Reveal:       reveal,
 		OpenLicenses: openLicenses,
@@ -242,6 +241,9 @@ func main() {
 	if err != nil {
 		slog.Error("failed to start the chats", "error", err)
 		return
+	}
+	if reopen != "" {
+		restoreWindow(reopen)
 	}
 	go page.Events.Pump(sendToPage)
 
@@ -276,6 +278,15 @@ func main() {
 	cancel()
 	updates.Wait()
 	<-done
+}
+
+// Older updaters leave only the upgrade marker. Explicitly hidden launches
+// (including login) always win, even if a previous relaunch failed.
+func updateLaunch(hidden, upgraded, fast bool, reopen string) (bool, string) {
+	if hidden || !fast {
+		reopen = ""
+	}
+	return hidden || (upgraded && reopen == ""), reopen
 }
 
 func runInitialWindowsUI(

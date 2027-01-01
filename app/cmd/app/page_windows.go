@@ -281,13 +281,19 @@ func (w *pageWindow) webMessageReceived(_ uintptr, args unsafe.Pointer) {
 		slog.Warn("ignoring a message the page can't have meant", "error", err)
 		return
 	}
-	// What the page shows: Windows has no View menu to tick, but the title
-	// bar turns black for an incognito chat.
+	// Keep the page to reopen after an update and color the title bar
+	// black for an incognito chat.
 	if m.Op == "window.view" {
 		var a struct {
-			Incognito *bool `json:"incognito"`
+			Incognito *bool  `json:"incognito"`
+			Reopen    string `json:"reopen"`
 		}
 		json.Unmarshal(m.Args, &a)
+		if a.Reopen != "" {
+			thread.mu.Lock()
+			thread.reopen = a.Reopen
+			thread.mu.Unlock()
+		}
 		if a.Incognito != nil && *a.Incognito != w.incognito {
 			w.incognito = *a.Incognito
 			w.applyTheme()

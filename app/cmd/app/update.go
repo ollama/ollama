@@ -15,8 +15,8 @@ import (
 )
 
 var desktopUpdate = updateController{
-	install: func() error {
-		return appUpdater.Install(updater.InstallOptions{ProgressShown: updateProgressShown})
+	install: func(reopen string) error {
+		return appUpdater.Install(updater.InstallOptions{RestoreWindow: reopen, ProgressShown: updateProgressShown})
 	},
 	restart: restartAfterUpdate,
 	pending: func() bool {
@@ -38,8 +38,8 @@ type updateController struct {
 	mu      sync.Mutex
 	state   ui.UpdateState
 	version string
-	install func() error
-	restart func() error
+	install func(string) error
+	restart func(string) error
 	pending func() bool
 	show    func(ui.UpdateState, string)
 	report  func(string)
@@ -58,7 +58,9 @@ func (c *updateController) offer(version string) {
 	c.show(c.state, c.version)
 }
 
-func (c *updateController) start() error {
+// The caller captures the window before a progress dialog or authorization
+// prompt takes focus. An empty value means return to the background.
+func (c *updateController) start(reopen string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.state != ui.UpdateReady {
@@ -66,15 +68,15 @@ func (c *updateController) start() error {
 	}
 	c.state = ui.UpdateInstalling
 	c.show(c.state, c.version)
-	go c.run()
+	go c.run(reopen)
 	return nil
 }
 
-func (c *updateController) run() {
-	err := c.install()
+func (c *updateController) run(reopen string) {
+	err := c.install(reopen)
 	installed := err == nil
 	if installed {
-		err = c.restart()
+		err = c.restart(reopen)
 		if err == nil {
 			return
 		}

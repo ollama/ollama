@@ -6,6 +6,8 @@
 // openWindow shows the window, making it and loading the page the first
 // time. devURL loads the page from Vite's dev server instead of the binary.
 void openWindow(const char *devURL, bool inspectable);
+// foregroundPage returns a copy the caller frees, or NULL if in the background.
+char *foregroundPage(void);
 // quitToMenuBar hides the window and removes the app from the Dock and app switcher.
 void quitToMenuBar(void);
 // hideForRestart takes the window away as the new version opens. Pass false to

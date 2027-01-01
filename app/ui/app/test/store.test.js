@@ -43,6 +43,26 @@ beforeEach(async () => {
   await page.openChat("a");
 });
 
+test("an update reopens the selected saved chat or page", async () => {
+  const chats = [chat("a"), chat("b")];
+  await page.openChat("b");
+  assert.equal(page.initialPage(page.restartPage(page.get()), chats), "chat/b");
+  for (const view of ["settings", "models", "apps"]) {
+    page.show(view);
+    assert.equal(page.initialPage(page.restartPage(page.get()), chats), view);
+  }
+  assert.equal(page.initialPage("chat/deleted", chats), "new");
+  assert.equal(page.initialPage("", chats), "new");
+});
+
+test("an update does not hand off an incognito or empty chat", async () => {
+  await page.openChat("ghost-private");
+  assert.equal(page.restartPage(page.get()), "new");
+  const open = { chat: chat("blank", { empty: true }) };
+  assert.equal(page.restartPage({ page: "chat", open }), "new");
+  assert.equal(page.restartPage({ page: "chat", open: null }), "new");
+});
+
 test("thinking is shown by default and respects an explicit opt-out", async (t) => {
   assert.equal(page.get().thinking, true);
   t.mock.method(localStorage, "getItem", (key) =>
