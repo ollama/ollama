@@ -153,6 +153,15 @@ func TestPruneSplitModelDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Setenv("OLLAMA_NOPRUNE", "1")
+	if err := PruneSplitModelDirs(root, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); err != nil {
+		t.Fatalf("split model directory was removed with OLLAMA_NOPRUNE set: %v", err)
+	}
+
+	t.Setenv("OLLAMA_NOPRUNE", "")
 	if err := PruneSplitModelDirs(root, time.Now().Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
