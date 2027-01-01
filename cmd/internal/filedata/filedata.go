@@ -144,10 +144,8 @@ func Kind(path string) string {
 }
 
 func normalizeFileURL(u *url.URL) string {
+	// url.Parse already decoded the path. A remaining %20 is part of the filename.
 	path := u.Path
-	if unescaped, err := url.PathUnescape(path); err == nil {
-		path = unescaped
-	}
 	host := u.Host
 	if unescaped, err := url.PathUnescape(host); err == nil {
 		host = unescaped
