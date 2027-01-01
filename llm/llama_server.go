@@ -1923,122 +1923,114 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		}
 	}
 
-	res, err := s.postCompletion(ctx, lsReq)
+	body, err := s.postGeneration(ctx, "completion", "completion", lsReq)
 	// If llama-server can't parse the tool grammar, try once more without it.
 	if statusErr, ok := err.(api.StatusError); autoGrammar && ok && statusErr.StatusCode == http.StatusBadRequest &&
 		strings.Contains(strings.ToLower(statusErr.ErrorMessage), "failed to parse grammar") {
 		slog.Warn("Failed to parse tool grammar, continuing without tool constraints", "error", err)
 		lsReq.Grammar = ""
-		res, err = s.postCompletion(ctx, lsReq)
+		body, err = s.postGeneration(ctx, "completion", "completion", lsReq)
 	}
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
-
-	// Parse SSE stream from llama-server. Delay the final Done callback until
-	// after the response body is closed because routes may tokenize from that
-	// callback to build the final Generate context.
-	scanner := bufio.NewScanner(res.Body)
-	buf := make([]byte, 0, llamaServerStreamInitialBufferSize)
-	scanner.Buffer(buf, llamaServerStreamMaxBufferSize)
 
 	var lastToken string
 	var tokenRepeat int
 	var finalResp CompletionResponse
-	var hasFinalResp bool
+	err = s.readStream(ctx, "response", body, func(evt []byte) (bool, error) {
+		var lsResp llamaServerCompletionResponse
+		if err := json.Unmarshal(evt, &lsResp); err != nil {
+			return false, fmt.Errorf("error unmarshalling llama-server response: %v", err)
+		}
+		if lsResp.Error != nil {
+			return false, llamaServerStreamEventError("completion", evt)
+		}
 
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		// Token repeat detection
+		switch {
+		case strings.TrimSpace(lsResp.Content) == lastToken:
+			tokenRepeat++
 		default:
-			line := scanner.Bytes()
-			if len(line) == 0 {
-				continue
-			}
-			if bytes.HasPrefix(line, []byte(":")) {
-				continue
-			}
-
-			evt, ok := bytes.CutPrefix(line, []byte("data: "))
-			if !ok {
-				evt = line
-			}
-
-			var lsResp llamaServerCompletionResponse
-			if err := json.Unmarshal(evt, &lsResp); err != nil {
-				return fmt.Errorf("error unmarshalling llama-server response: %v", err)
-			}
-			if lsResp.Error != nil {
-				return llamaServerStreamEventError("completion", evt)
-			}
-
-			// Token repeat detection
-			switch {
-			case strings.TrimSpace(lsResp.Content) == lastToken:
-				tokenRepeat++
-			default:
-				lastToken = strings.TrimSpace(lsResp.Content)
-				tokenRepeat = 0
-			}
-			if tokenRepeat > 100 {
-				slog.Debug("prediction aborted, token repeat limit reached")
-				return fmt.Errorf("prediction aborted, token repeat limit reached")
-			}
-
-			if lsResp.Content != "" && !lsResp.Stop {
-				fn(CompletionResponse{
-					Content:  lsResp.Content,
-					Logprobs: convertLogprobs(lsResp.CompletionProbabilities, req.TopLogprobs > 0),
-				})
-			}
-
-			if lsResp.Stop {
-				doneReason := DoneReasonStop
-				if lsResp.StopType == "limit" {
-					doneReason = DoneReasonLength
-				}
-
-				finalResp = CompletionResponse{
-					Content:               lsResp.Content,
-					Done:                  true,
-					DoneReason:            doneReason,
-					PromptEvalCount:       lsResp.Timings.promptEvalCount(),
-					PromptEvalCachedCount: lsResp.Timings.CacheN,
-					PromptEvalDuration:    time.Duration(lsResp.Timings.PromptMS * float64(time.Millisecond)),
-					EvalCount:             lsResp.Timings.PredictN,
-					EvalDuration:          time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond)),
-				}
-				hasFinalResp = true
-			}
+			lastToken = strings.TrimSpace(lsResp.Content)
+			tokenRepeat = 0
+		}
+		if tokenRepeat > 100 {
+			slog.Debug("prediction aborted, token repeat limit reached")
+			return false, fmt.Errorf("prediction aborted, token repeat limit reached")
 		}
 
-		if hasFinalResp {
-			break
+		if lsResp.Content != "" && !lsResp.Stop {
+			fn(CompletionResponse{
+				Content:  lsResp.Content,
+				Logprobs: convertLogprobs(lsResp.CompletionProbabilities, req.TopLogprobs > 0),
+			})
+		}
+
+		if lsResp.Stop {
+			doneReason := DoneReasonStop
+			if lsResp.StopType == "limit" {
+				doneReason = DoneReasonLength
+			}
+
+			finalResp = CompletionResponse{
+				Content:               lsResp.Content,
+				Done:                  true,
+				DoneReason:            doneReason,
+				PromptEvalCount:       lsResp.Timings.promptEvalCount(),
+				PromptEvalCachedCount: lsResp.Timings.CacheN,
+				PromptEvalDuration:    time.Duration(lsResp.Timings.PromptMS * float64(time.Millisecond)),
+				EvalCount:             lsResp.Timings.PredictN,
+				EvalDuration:          time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond)),
+			}
+		}
+		return lsResp.Stop, nil
+	})
+	if err != nil {
+		return err
+	}
+	fn(finalResp)
+	return nil
+}
+
+// readStream drains and closes the response before the caller sends Done.
+// The Done callback can make another request to tokenize the completed prompt.
+func (s *llamaServerRunner) readStream(ctx context.Context, label string, body io.ReadCloser, onEvent func(event []byte) (done bool, err error)) (err error) {
+	defer func() {
+		if closeErr := body.Close(); err == nil && closeErr != nil {
+			err = fmt.Errorf("error closing llama-server %s: %v", label, closeErr)
+		}
+	}()
+
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, llamaServerStreamInitialBufferSize), llamaServerStreamMaxBufferSize)
+	var done bool
+	for scanner.Scan() {
+		if done {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line := scanner.Bytes()
+		if len(line) == 0 || line[0] == ':' {
+			continue
+		}
+		done, err = onEvent(bytes.TrimPrefix(line, []byte("data: ")))
+		if err != nil {
+			return err
 		}
 	}
-
-	if hasFinalResp {
-		for scanner.Scan() {
-		}
-
-		if err := scanner.Err(); err != nil {
-			if err := llamaServerStreamLimitError("response", err); err != nil {
-				return err
-			}
-			return fmt.Errorf("error reading llama-server response: %v", err)
-		}
-
-		if err := res.Body.Close(); err != nil {
-			return fmt.Errorf("error closing llama-server response: %v", err)
-		}
-
-		fn(finalResp)
-		return nil
+	if !done {
+		return s.streamIncompleteError(ctx, label, scanner)
 	}
-
-	return s.streamIncompleteError(ctx, "response", scanner)
+	if err := scanner.Err(); err != nil {
+		if err := llamaServerStreamLimitError(label, err); err != nil {
+			return err
+		}
+		return fmt.Errorf("error reading llama-server %s: %v", label, err)
+	}
+	return nil
 }
 
 func (s *llamaServerRunner) streamIncompleteError(ctx context.Context, label string, scanner *bufio.Scanner) error {
@@ -2073,18 +2065,18 @@ func llamaServerStreamEventError(operation string, event []byte) error {
 	return fmt.Errorf("llama-server %s error: %s", operation, msg)
 }
 
-func (s *llamaServerRunner) postCompletion(ctx context.Context, lsReq llamaServerCompletionRequest) (*http.Response, error) {
+func (s *llamaServerRunner) postGeneration(ctx context.Context, operation, path string, req any) (io.ReadCloser, error) {
 	buffer := &bytes.Buffer{}
 	enc := json.NewEncoder(buffer)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(lsReq); err != nil {
-		return nil, fmt.Errorf("failed to marshal completion request: %v", err)
+	if err := enc.Encode(req); err != nil {
+		return nil, fmt.Errorf("failed to marshal %s request: %v", operation, err)
 	}
 
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/completion", s.port)
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/%s", s.port, path)
 	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, buffer)
 	if err != nil {
-		return nil, fmt.Errorf("error creating completion request: %v", err)
+		return nil, fmt.Errorf("error creating %s request: %v", operation, err)
 	}
 	serverReq.Header.Set("Content-Type", "application/json")
 
@@ -2093,7 +2085,7 @@ func (s *llamaServerRunner) postCompletion(ctx context.Context, lsReq llamaServe
 		if errors.Is(err, context.Canceled) {
 			return nil, err
 		}
-		slog.Error("llama-server completion error", "error", err)
+		slog.Error("llama-server "+operation+" error", "error", err)
 		if msg := s.lastErrMsg(); msg != "" {
 			return nil, fmt.Errorf("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details: %s", msg)
 		}
@@ -2110,7 +2102,7 @@ func (s *llamaServerRunner) postCompletion(ctx context.Context, lsReq llamaServe
 		return nil, s.generationError(res.StatusCode, bodyBytes)
 	}
 
-	return res, nil
+	return res.Body, nil
 }
 
 func llamaServerStreamLimitError(label string, err error) error {
@@ -2290,158 +2282,84 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 		return err
 	}
 
-	buffer := &bytes.Buffer{}
-	enc := json.NewEncoder(buffer)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(lsReq); err != nil {
-		return fmt.Errorf("failed to marshal chat request: %v", err)
-	}
-
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", s.port)
-	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, buffer)
+	body, err := s.postGeneration(ctx, "chat", "v1/chat/completions", lsReq)
 	if err != nil {
-		return fmt.Errorf("error creating chat request: %v", err)
+		return err
 	}
-	serverReq.Header.Set("Content-Type", "application/json")
-
-	res, err := s.httpClient().Do(serverReq)
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return err
-		}
-		slog.Error("llama-server chat error", "error", err)
-		if msg := s.lastErrMsg(); msg != "" {
-			return fmt.Errorf("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details: %s", msg)
-		}
-		return errors.New("model runner has unexpectedly stopped, this may be due to resource limitations or an internal error, check ollama server logs for details")
-	}
-	defer res.Body.Close()
-
-	if res.StatusCode >= 400 {
-		bodyBytes, err := io.ReadAll(res.Body)
-		if err != nil {
-			return fmt.Errorf("failed reading llama-server error response: %w", err)
-		}
-
-		return s.generationError(res.StatusCode, bodyBytes)
-	}
-
-	scanner := bufio.NewScanner(res.Body)
-	buf := make([]byte, 0, llamaServerStreamInitialBufferSize)
-	scanner.Buffer(buf, llamaServerStreamMaxBufferSize)
 
 	toolCalls := map[int]*llamaServerToolCallAccumulator{}
 	var finalResp ChatResponse
-	var hasFinalResp bool
-
-	for scanner.Scan() {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			line := scanner.Bytes()
-			if len(line) == 0 {
-				continue
-			}
-			if bytes.HasPrefix(line, []byte(":")) {
-				continue
-			}
-
-			evt, ok := bytes.CutPrefix(line, []byte("data: "))
-			if !ok {
-				evt = line
-			}
-			if bytes.Equal(evt, []byte("[DONE]")) {
-				continue
-			}
-
-			var lsResp llamaServerChatResponse
-			if err := json.Unmarshal(evt, &lsResp); err != nil {
-				return fmt.Errorf("error unmarshalling llama-server chat response: %v", err)
-			}
-			if lsResp.Error != nil {
-				return llamaServerStreamEventError("chat", evt)
-			}
-			if len(lsResp.Choices) == 0 {
-				continue
-			}
-
-			choice := lsResp.Choices[0]
-			resp := ChatResponse{
-				Message: api.Message{
-					Role:     "assistant",
-					Content:  choice.Delta.Content,
-					Thinking: choice.Delta.ReasoningContent,
-				},
-				Logprobs: convertLogprobs(choice.Logprobs.Content, req.TopLogprobs > 0),
-			}
-
-			for _, tc := range choice.Delta.ToolCalls {
-				acc := toolCalls[tc.Index]
-				if acc == nil {
-					acc = &llamaServerToolCallAccumulator{index: tc.Index}
-					toolCalls[tc.Index] = acc
-				}
-				acc.id += tc.ID
-				if tc.Function.Name != "" {
-					acc.name += tc.Function.Name
-				}
-				acc.arguments += tc.Function.Arguments
-			}
-
-			if choice.FinishReason != nil {
-				doneReason := DoneReasonStop
-				if *choice.FinishReason == "length" {
-					doneReason = DoneReasonLength
-				}
-
-				resp.Done = true
-				resp.DoneReason = doneReason
-				resp.PromptEvalCount = lsResp.Timings.promptEvalCount()
-				resp.PromptEvalCachedCount = lsResp.Timings.CacheN
-				resp.PromptEvalDuration = time.Duration(lsResp.Timings.PromptMS * float64(time.Millisecond))
-				resp.EvalCount = lsResp.Timings.PredictN
-				resp.EvalDuration = time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond))
-				toolCalls, err := accumulatedToolCalls(toolCalls, req.DropIncompleteToolCalls && doneReason == DoneReasonLength)
-				if err != nil {
-					return err
-				}
-				resp.Message.ToolCalls = toolCalls
-				finalResp = resp
-				hasFinalResp = true
-				break
-			}
-
-			if resp.Message.Content != "" || resp.Message.Thinking != "" || len(resp.Logprobs) > 0 {
-				fn(resp)
-			}
+	err = s.readStream(ctx, "chat response", body, func(evt []byte) (bool, error) {
+		if bytes.Equal(evt, []byte("[DONE]")) {
+			return false, nil
 		}
 
-		if hasFinalResp {
-			break
+		var lsResp llamaServerChatResponse
+		if err := json.Unmarshal(evt, &lsResp); err != nil {
+			return false, fmt.Errorf("error unmarshalling llama-server chat response: %v", err)
 		}
+		if lsResp.Error != nil {
+			return false, llamaServerStreamEventError("chat", evt)
+		}
+		if len(lsResp.Choices) == 0 {
+			return false, nil
+		}
+
+		choice := lsResp.Choices[0]
+		resp := ChatResponse{
+			Message: api.Message{
+				Role:     "assistant",
+				Content:  choice.Delta.Content,
+				Thinking: choice.Delta.ReasoningContent,
+			},
+			Logprobs: convertLogprobs(choice.Logprobs.Content, req.TopLogprobs > 0),
+		}
+
+		for _, tc := range choice.Delta.ToolCalls {
+			acc := toolCalls[tc.Index]
+			if acc == nil {
+				acc = &llamaServerToolCallAccumulator{index: tc.Index}
+				toolCalls[tc.Index] = acc
+			}
+			acc.id += tc.ID
+			if tc.Function.Name != "" {
+				acc.name += tc.Function.Name
+			}
+			acc.arguments += tc.Function.Arguments
+		}
+
+		if choice.FinishReason != nil {
+			doneReason := DoneReasonStop
+			if *choice.FinishReason == "length" {
+				doneReason = DoneReasonLength
+			}
+
+			resp.Done = true
+			resp.DoneReason = doneReason
+			resp.PromptEvalCount = lsResp.Timings.promptEvalCount()
+			resp.PromptEvalCachedCount = lsResp.Timings.CacheN
+			resp.PromptEvalDuration = time.Duration(lsResp.Timings.PromptMS * float64(time.Millisecond))
+			resp.EvalCount = lsResp.Timings.PredictN
+			resp.EvalDuration = time.Duration(lsResp.Timings.PredictMS * float64(time.Millisecond))
+			toolCalls, err := accumulatedToolCalls(toolCalls, req.DropIncompleteToolCalls && doneReason == DoneReasonLength)
+			if err != nil {
+				return false, err
+			}
+			resp.Message.ToolCalls = toolCalls
+			finalResp = resp
+			return true, nil
+		}
+
+		if resp.Message.Content != "" || resp.Message.Thinking != "" || len(resp.Logprobs) > 0 {
+			fn(resp)
+		}
+		return false, nil
+	})
+	if err != nil {
+		return err
 	}
-
-	if hasFinalResp {
-		for scanner.Scan() {
-		}
-
-		if err := scanner.Err(); err != nil {
-			if err := llamaServerStreamLimitError("chat response", err); err != nil {
-				return err
-			}
-			return fmt.Errorf("error reading llama-server chat response: %v", err)
-		}
-
-		if err := res.Body.Close(); err != nil {
-			return fmt.Errorf("error closing llama-server chat response: %v", err)
-		}
-
-		fn(finalResp)
-		return nil
-	}
-
-	return s.streamIncompleteError(ctx, "chat response", scanner)
+	fn(finalResp)
+	return nil
 }
 
 type llamaServerToolCallAccumulator struct {
@@ -2922,40 +2840,43 @@ func (s *llamaServerRunner) tokenizeRequest(ctx context.Context, content any, ad
 		ParseSpecial: parseSpecial,
 	}
 
-	data, err := json.Marshal(req)
-	if err != nil {
+	var result struct {
+		Tokens []int `json:"tokens"`
+	}
+	if err := s.postTokenRequest(ctx, "tokenize", req, &result); err != nil {
 		return nil, err
 	}
+	return result.Tokens, nil
+}
 
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/tokenize", s.port), bytes.NewBuffer(data))
+func (s *llamaServerRunner) postTokenRequest(ctx context.Context, path string, input, result any) error {
+	data, err := json.Marshal(input)
 	if err != nil {
-		return nil, err
+		return err
+	}
+
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/%s", s.port, path), bytes.NewBuffer(data))
+	if err != nil {
+		return err
 	}
 	r.Header.Set("Content-Type", "application/json")
 
 	resp, err := s.httpClient().Do(r)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("tokenize error: %s", body)
+		return fmt.Errorf("%s error: %s", path, body)
 	}
 
-	var result struct {
-		Tokens []int `json:"tokens"`
-	}
-	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, err
-	}
-
-	return result.Tokens, nil
+	return json.Unmarshal(body, result)
 }
 
 // TokenizeSegments returns the tokens a completion of prompt would use.
@@ -2979,39 +2900,12 @@ func (s *llamaServerRunner) Tokenize(ctx context.Context, content string) ([]int
 
 // Detokenize calls llama-server's /detokenize endpoint.
 func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (string, error) {
-	data, err := json.Marshal(map[string][]int{"tokens": tokens})
-	if err != nil {
-		return "", err
-	}
-
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/detokenize", s.port), bytes.NewBuffer(data))
-	if err != nil {
-		return "", err
-	}
-	r.Header.Set("Content-Type", "application/json")
-
-	resp, err := s.httpClient().Do(r)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-
-	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("detokenize error: %s", body)
-	}
-
 	var result struct {
 		Content string `json:"content"`
 	}
-	if err := json.Unmarshal(body, &result); err != nil {
+	if err := s.postTokenRequest(ctx, "detokenize", map[string][]int{"tokens": tokens}, &result); err != nil {
 		return "", err
 	}
-
 	return result.Content, nil
 }
 
