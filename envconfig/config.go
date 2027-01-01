@@ -112,6 +112,10 @@ func AllowedOrigins() (origins []string) {
 // Default is $HOME/.ollama/models
 func Models() string {
 	if s := Var("OLLAMA_MODELS"); s != "" {
+		// llama-server runs in another folder.
+		if abs, err := filepath.Abs(s); err == nil {
+			return abs
+		}
 		return s
 	}
 
