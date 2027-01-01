@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
@@ -74,6 +75,73 @@ func TestScrollbackPreservesUnbrokenTokensAndInlineCode(t *testing.T) {
 	want := "See\n" + url + "\nand run\n" + command + "\n    " + command
 	if got := stripChatANSI((markdownRenderer{width: 20, scrollback: true}).render(src)); got != want {
 		t.Fatalf("scrollback = %q, want %q", got, want)
+	}
+}
+
+func TestBoldMarks(t *testing.T) {
+	inColor(t)
+	for _, tc := range []struct{ text, want string }{
+		{"**bold** and __bold__", "<bold> and <bold>"},
+		{"**Note:**text", "<Note:>text"},
+		{"**some **nested** text** here", "<some nested text> here"},
+
+		// math and code
+		{"sqrt(x ** 2 + y ** 2)", "sqrt(x ** 2 + y ** 2)"},
+		{"2**10 and 3**2", "2**10 and 3**2"},
+		{"**x ** 2 = 4** or not", "<x ** 2 = 4> or not"},
+		{"f(**kwargs) calls g(**kwargs)", "f(**kwargs) calls g(**kwargs)"},
+		{"f(*args, **kwargs) or g(*args, **kwargs)", "f(*args, **kwargs) or g(*args, **kwargs)"},
+		{"{**defaults, **overrides} is a **new** dict", "{**defaults, **overrides} is a <new> dict"},
+		{"char **argv, char **envp", "char **argv, char **envp"},
+		{"**/*.ts and **/*.js", "**/*.ts and **/*.js"},
+		{"a **** b", "a **** b"},
+
+		// words without spaces between them
+		{"这是**重要**的内容", "这是<重要>的内容"},
+		{"使用API**接口**调用，共**3**个", "使用API<接口>调用，共<3>个"},
+		{"他说**“你好”**然后离开", "他说<“你好”>然后离开"},
+		{"看https://ollama.com，然后**运行**它", "看https://ollama.com，然后<运行>它"},
+		{"これは**重要**です。", "これは<重要>です。"},
+		{"한국어로**굵게**쓰기", "한국어로<굵게>쓰기"},
+		{"中__文__字", "中__文__字"},
+	} {
+		want := regexp.MustCompile("<(.*?)>").ReplaceAllStringFunc(tc.want, func(text string) string {
+			return bold.Render(strings.Trim(text, "<>"))
+		})
+		if got := renderAnswer(tc.text, 80, true); got != want {
+			t.Errorf("%q: got %q, want %q", tc.text, got, want)
+		}
+	}
+	for text, want := range map[string]string{
+		"***both***": "both",
+		// Code comes first, so marks in it don't count.
+		"**`**kwargs`**: the **`a ** b` rest**": "**kwargs: the a ** b rest",
+	} {
+		if got := stripChatANSI(renderAnswer(text, 80, true)); got != want {
+			t.Errorf("%q: got %q, want %q", text, got, want)
+		}
+	}
+}
+
+// Marks that aren't for bold text don't get others at the end of what's written so far.
+func TestBoldMarksWhileStreaming(t *testing.T) {
+	for text, want := range map[string]string{
+		"Use `**kwargs` to pass": "Use **kwargs to pass",
+		"x ** 2 + y":             "x ** 2 + y",
+		"2**10 is 1024":          "2**10 is 1024",
+		"some **bold words** of": "some bold words of",
+		"see **this (one)** too": "see this (one) too",
+		"这是**重要**的内容":            "这是重要的内容",
+	} {
+		m := answering(t, 80, 24, true)
+		stream(m, text, 1, func(sofar string) {
+			if strings.HasSuffix(sofar, "*") {
+				return // It can't know yet.
+			}
+			if got := strings.TrimRight(m.transcript.shown(), " "); !strings.HasPrefix(want, got) {
+				t.Errorf("%q shows %q", sofar, got)
+			}
+		})
 	}
 }
 

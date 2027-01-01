@@ -66,8 +66,12 @@ func closeMarks(text string) string {
 	if strings.Count(last, "`")%2 == 1 {
 		return strings.TrimSuffix(text, "`") + map[bool]string{false: "`"}[strings.HasSuffix(last, "`")]
 	}
-	if strings.Count(last, "**")%2 == 1 {
-		return strings.TrimSuffix(text, "**") + map[bool]string{false: "**"}[strings.HasSuffix(last, "**")]
+	if strongIsOpen(last) {
+		if strings.HasSuffix(last, "**") {
+			return closeMarks(strings.TrimSuffix(text, "**"))
+		}
+		end := len(strings.TrimRight(text, " \t"))
+		return text[:end] + "**" + text[end:]
 	}
 	return text
 }

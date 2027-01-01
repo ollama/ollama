@@ -526,17 +526,19 @@ func parseInline(line string, at int, style markdownInlineStyle) (out []markdown
 			}
 			undecided(true)
 		}
-		if (strings.HasPrefix(line, "**") || strings.HasPrefix(line, "__")) && canOpenMarkdownStrong(out) {
-			delimiter := line[:2]
-			end := strings.Index(line[2:], delimiter)
-			undecided(end < 0 || line[end+4:] == "") // A third mark can still come.
-			if end >= 0 {
-				if strings.HasPrefix(line[end+4:], delimiter[:1]) {
-					end++ // ***both***: the outer pair closes last.
+		if strings.HasPrefix(line, "**") || strings.HasPrefix(line, "__") {
+			undecided(len(line) == 2)
+			if canOpenMarkdownStrong(out, line) {
+				end, more := markdownStrongEnd(line)
+				undecided(more)
+				if end >= 0 {
+					if strings.HasPrefix(line[end+2:], line[:1]) {
+						end++ // ***both***: the outer pair closes last.
+					}
+					nested(line[2:end], at+2, style|markdownStrong)
+					take(line[end+2:])
+					continue
 				}
-				nested(line[2:end+2], at+2, style|markdownStrong)
-				take(line[end+4:])
-				continue
 			}
 		}
 		if line[0] == '*' || line[0] == '_' {
@@ -613,13 +615,77 @@ func markdownMatchBracket(line string, start int, open, close byte) (int, bool) 
 	return 0, false
 }
 
-// Keep delimiter-like text in bare URLs and identifiers literal.
-func canOpenMarkdownStrong(out []markdownInlineRune) bool {
+// Keep delimiter-like text in bare URLs, identifiers and math literal. Words of Chinese
+// and the like have no spaces around them, so there bold can start in the middle of a line.
+func canOpenMarkdownStrong(out []markdownInlineRune, line string) bool {
+	next, _ := utf8.DecodeRuneInString(line[2:])
+	if unicode.IsSpace(next) {
+		return false
+	}
 	if len(out) == 0 {
 		return true
 	}
+	wide := func(r rune) bool { return line[0] == '*' && r > '~' && isWide(string(r), ansi.StringWidth(string(r))) }
 	previous := out[len(out)-1].r
-	return (unicode.IsSpace(previous) || unicode.IsPunct(previous)) && !markdownStrongInURL(out)
+	if wide(previous) { // A URL has ended by then, even without a space.
+		return true
+	}
+	return (unicode.IsSpace(previous) || unicode.IsPunct(previous) || wide(next)) && !markdownStrongInURL(out)
+}
+
+// markdownStrongEnd finds the marks that close the ones a line starts with, or -1. Marks
+// that could only open more bold text, as in f(**a, **b), need their own. It also reports
+// whether more text could change the answer.
+func markdownStrongEnd(line string) (end int, more bool) {
+	depth := 1
+	for i := 2; i < len(line); i++ {
+		if line[i] == '`' {
+			if n := strings.IndexByte(line[i+1:], '`'); n >= 0 {
+				i += n + 1
+				continue
+			}
+			more = true // It can still turn out to be code.
+		}
+		if !strings.HasPrefix(line[i:], line[:2]) {
+			continue
+		}
+		previous, _ := utf8.DecodeLastRuneInString(line[:i])
+		next, _ := utf8.DecodeRuneInString(line[i+2:])
+		opens := i == 2 || unicode.IsSpace(previous) ||
+			unicode.In(previous, unicode.Ps, unicode.Pi) && (unicode.IsLetter(next) || unicode.IsDigit(next))
+		if !opens {
+			if depth--; depth == 0 {
+				return i, more || i+2 == len(line) // A third mark can still come.
+			}
+		} else if !unicode.IsSpace(next) {
+			depth++
+		}
+		i++
+	}
+	return -1, true
+}
+
+// strongIsOpen reports whether bold text starts in a line and doesn't end there.
+func strongIsOpen(line string) bool {
+	var out []markdownInlineRune
+	done := 0
+	for i := 0; i < len(line); i++ {
+		switch rest := line[i:]; {
+		case rest[0] == '`':
+			i += strings.IndexByte(rest[1:], '`') + 1
+		case strings.HasPrefix(rest, "**"):
+			out, done = appendMarkdownRunes(out, line[done:i], 0), i
+			if canOpenMarkdownStrong(out, rest) {
+				end, _ := markdownStrongEnd(rest)
+				if end < 0 {
+					return true
+				}
+				i += end
+			}
+			i++
+		}
+	}
+	return false
 }
 
 func markdownStrongInURL(out []markdownInlineRune) bool {
