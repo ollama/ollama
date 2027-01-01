@@ -183,6 +183,22 @@ type taskSession struct {
 	approvals                                          agent.ApprovalState
 }
 
+// toolSpacing tracks just enough of the streamed reply to leave a blank
+// line before a tool call, even when the newlines arrive in separate chunks.
+type toolSpacing struct {
+	hasText  bool
+	newlines int
+}
+
+func (s *toolSpacing) add(chunk string) {
+	s.hasText = s.hasText || strings.TrimSpace(chunk) != ""
+	end := len(strings.TrimRight(chunk, "\n"))
+	if end > 0 {
+		s.newlines = 0
+	}
+	s.newlines += len(chunk) - end
+}
+
 func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, info *api.ShowResponse, mode string, installed *api.ListResponse) error {
 	ctx := cmd.Context()
 	dir, err := os.Getwd()
@@ -259,7 +275,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 	}
 	var display displayResponseState
 	separate := false
-	var text string
+	var spacing toolSpacing
 	startOutput := func() {
 		if separate {
 			fmt.Print("\n\n")
@@ -274,7 +290,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		switch data := e.Payload.(type) {
 		case *agent.VerificationStarted:
 			display.endThinking(plainText)
-			text = ""
+			spacing = toolSpacing{}
 			separate = !terminal
 			if terminal {
 				fmt.Println()
@@ -291,7 +307,7 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 		case *agent.MessageDelta:
 			display.endThinking(plainText)
 			startOutput()
-			text += data.Content
+			spacing.add(data.Content)
 			if opts.WordWrap && opts.Format == "" {
 				displayResponse(tui.TerminalText(data.Content), true, &display)
 			} else {
@@ -309,12 +325,11 @@ func runAgentSession(cmd *cobra.Command, client *api.Client, opts runOptions, in
 			}
 		case *agent.ToolCallDetected:
 			display.endThinking(plainText)
-			if strings.TrimSpace(text) != "" {
-				newlines := len(text) - len(strings.TrimRight(text, "\n"))
-				fmt.Print(strings.Repeat("\n", max(0, 2-newlines)))
+			if spacing.hasText {
+				fmt.Print(strings.Repeat("\n", max(0, 2-spacing.newlines)))
 				display = displayResponseState{}
 			}
-			text = ""
+			spacing = toolSpacing{}
 		case *agent.MetricsEvent:
 			if data.Metrics != nil {
 				metrics = *data.Metrics
