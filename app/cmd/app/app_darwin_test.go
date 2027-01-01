@@ -117,6 +117,9 @@ func TestInstallStagedApp(t *testing.T) {
 				writeApp(installed, "old")
 			}
 			writeApp(staged, "new")
+			if err := unix.Setxattr(staged, "com.apple.quarantine", []byte("00c1;00000000;;"), 0); err != nil {
+				t.Fatal(err)
+			}
 			if tt.incomplete {
 				if err := os.Remove(filepath.Join(staged, executable)); err != nil {
 					t.Fatal(err)
@@ -154,57 +157,10 @@ func TestInstallStagedApp(t *testing.T) {
 			if got, err := os.ReadFile(filepath.Join(installed, executable)); err != nil || string(got) != want {
 				t.Fatalf("installed %q, %v, want %q", got, err, want)
 			}
+			if _, err := unix.Getxattr(installed, "com.apple.quarantine", nil); !errors.Is(err, unix.ENOATTR) {
+				t.Fatalf("installed app is still quarantined: %v", err)
+			}
 		})
-	}
-}
-
-func TestAppMoveSource(t *testing.T) {
-	root := t.TempDir()
-	downloads := filepath.Join(root, "Downloads")
-	source := filepath.Join(downloads, "Ollama 2.app")
-	if err := os.MkdirAll(source, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	var running unix.Stat_t
-	if err := unix.Lstat(source, &running); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := appMoveSource(source, &running, &unix.Statfs_t{}); err != nil || got != source {
-		t.Fatalf("local source = %q, %v, want %q", got, err, source)
-	}
-	fs := unix.Statfs_t{Flags: unix.MNT_RDONLY}
-	if got, err := appMoveSource(source, &running, &fs); err != nil || got != "" {
-		t.Fatalf("read-only disk image: got %q, %v", got, err)
-	}
-
-	// A translocated app has the original file ID on a different device.
-	mount := filepath.Join(root, "AppTranslocation", "uuid")
-	bundle := filepath.Join(mount, "d", filepath.Base(source))
-	translocated := running
-	translocated.Dev++
-	copy(fs.Fstypename[:], "nullfs")
-	copy(fs.Mntonname[:], mount)
-	copy(fs.Mntfromname[:], source)
-	if got, err := appMoveSource(bundle, &translocated, &fs); err != nil || got != source {
-		t.Fatalf("translocated source = %q, %v, want %q", got, err, source)
-	}
-	if got, err := appMoveSource(source, &translocated, &fs); err == nil || got != "" {
-		t.Fatalf("accepted a bundle outside the translocation mount: %q", got)
-	}
-
-	// The original path may have been replaced while the prompt was open.
-	if err := os.Rename(source, filepath.Join(downloads, "Old.app")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(source, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := appMoveSource(bundle, &translocated, &fs); err == nil || got != "" {
-		t.Fatalf("would trash a different app at translocation source %q", got)
-	}
-	if got, err := appMoveSource(source, &running, &unix.Statfs_t{}); err == nil || got != "" {
-		t.Fatalf("would trash a different app at %q", got)
 	}
 }
 

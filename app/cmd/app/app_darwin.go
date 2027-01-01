@@ -42,8 +42,10 @@ var ollamaPath = func() string {
 }()
 
 var (
-	isApp      = updater.BundlePath != ""
-	appLogPath = filepath.Join(os.Getenv("HOME"), ".ollama", "logs", "app.log")
+	isApp = updater.BundlePath != ""
+	// Includes Finder's "Keep Both" copies, e.g. /Applications/Ollama 2.app.
+	isInstalled = filepath.Dir(updater.BundlePath) == filepath.Dir(updater.SystemWidePath)
+	appLogPath  = filepath.Join(os.Getenv("HOME"), ".ollama", "logs", "app.log")
 )
 
 // StartUI shows the window at one of the app's paths, such as /settings.
@@ -117,22 +119,8 @@ func prepareLaunch(opts launchOptions) bool {
 		return len(running) == 0
 	}
 
-	// Respect Finder's "Keep Both" option, e.g. /Applications/Ollama 2.app.
-	bundle := updater.BundlePath
-	var running unix.Stat_t
-	var fs unix.Statfs_t
-	var moving bool
-	if opts.allowMove && filepath.Ext(bundle) == ".app" && filepath.Dir(bundle) != filepath.Dir(updater.SystemWidePath) {
-		// Remember the bundle before the prompt in case its path is reused.
-		if err := unix.Lstat(bundle, &running); err != nil {
-			slog.Warn("cannot identify running app", "error", err)
-		} else if err := unix.Statfs(bundle, &fs); err != nil {
-			slog.Warn("cannot identify app volume", "error", err)
-		} else {
-			moving = bool(C.askToMoveToApplications())
-		}
-	}
-
+	moving := opts.allowMove && !isInstalled && filepath.Ext(updater.BundlePath) == ".app" &&
+		bool(C.askToMoveToApplications())
 	lock, err := appMoveLock(moving)
 	if errors.Is(err, unix.EWOULDBLOCK) {
 		slog.Info("another instance is moving Ollama to Applications")
@@ -143,25 +131,24 @@ func prepareLaunch(opts launchOptions) bool {
 	}
 	var staged string
 	if lock != nil {
-		defer lock.Close()
-		staged = stageAppForMove()
+		if staged = stageAppForMove(); staged != "" {
+			err = installStagedApp(staged, updater.SystemWidePath)
+		}
+		// The installed app must find the lock free when it starts.
+		lock.Close()
 	}
 	if staged == "" {
 		// Keep normal startup permissive on a timeout.
 		return !errors.Is(killOtherInstances(false), errNewerAppInstance)
 	}
-	if err := installStagedApp(staged, updater.SystemWidePath); err != nil {
+	if err != nil {
 		slog.Warn("could not install app", "error", err)
 		return true
 	}
 
-	source, err := appMoveSource(bundle, &running, &fs)
-	if err != nil {
-		slog.Warn("leaving original app in place", "error", err)
-	}
-	path := C.CString(source)
-	defer C.free(unsafe.Pointer(path))
-	return !bool(C.launchInstalledApp(path, C.int(lock.Fd())))
+	destination := C.CString(updater.SystemWidePath)
+	defer C.free(unsafe.Pointer(destination))
+	return !bool(C.launchApp(destination))
 }
 
 // Older releases don't check the move lock. A Dock launch sends SIGUSR1
@@ -216,8 +203,7 @@ func waitForAppCopy(self appProcessIdentity, controller appProcessController, co
 	}
 }
 
-// Hold the lock from confirmation through the Downloads prompt. A Dock
-// launch must not signal the installer while it is waiting for the user.
+// Keep a Dock launch from interrupting the copy or replacement.
 func appMoveLock(moving bool) (*os.File, error) {
 	path := filepath.Join(os.Getenv("HOME"), ".ollama", "app-move.lock")
 	if moving {
@@ -243,7 +229,6 @@ func appMoveLock(moving bool) (*os.File, error) {
 	return nil, nil
 }
 
-// Clean up the displaced app before the Downloads permission prompt.
 func installStagedApp(staged, destination string) error {
 	defer func() {
 		// RemoveAll opens the parent directory, and macOS can deny access
@@ -261,8 +246,13 @@ func installStagedApp(staged, destination string) error {
 		return fmt.Errorf("missing or invalid staged executable: %s", executable)
 	}
 
-	// Replacing a running app can leave its translocation mount busy and
-	// cause Launch Services to reject the new app with fBsyErr (-47).
+	// macOS runs quarantined apps from a temporary mount. The previous
+	// version's mount can outlive it and make the new app fail to launch.
+	if out, err := exec.Command("/usr/bin/xattr", "-dr", "com.apple.quarantine", staged).CombinedOutput(); err != nil {
+		slog.Warn("could not clear quarantine", "error", err, "output", string(out))
+	}
+
+	// Quit the running app before its files are replaced and deleted.
 	if err := killOtherInstances(true); err != nil {
 		return err
 	}
@@ -280,37 +270,6 @@ func installStagedApp(staged, destination string) error {
 		}
 	}
 	return err
-}
-
-// appMoveSource identifies the original bundle that can safely go to Trash.
-func appMoveSource(bundle string, running *unix.Stat_t, fs *unix.Statfs_t) (string, error) {
-	source := bundle
-	translocated := unix.ByteSliceToString(fs.Fstypename[:]) == "nullfs"
-	if translocated {
-		// App Translocation runs the app at <mount>/d/<name>. The mount
-		// source is the path the user opened in Finder.
-		mount := unix.ByteSliceToString(fs.Mntonname[:])
-		source = unix.ByteSliceToString(fs.Mntfromname[:])
-		if fs.Flags&unix.MNT_RDONLY == 0 ||
-			filepath.Base(filepath.Dir(mount)) != "AppTranslocation" ||
-			!filepath.IsAbs(source) || bundle != filepath.Join(mount, "d", filepath.Base(source)) {
-			return "", fmt.Errorf("unexpected app mount source %q", source)
-		}
-	} else if fs.Flags&unix.MNT_RDONLY != 0 {
-		// A disk image only needs to be copied.
-		return "", nil
-	}
-
-	var original unix.Stat_t
-	if err := unix.Lstat(source, &original); err != nil {
-		return "", err
-	}
-	// nullfs preserves file IDs but assigns a different device ID.
-	if original.Mode&unix.S_IFMT != unix.S_IFDIR || original.Ino != running.Ino ||
-		(!translocated && original.Dev != running.Dev) {
-		return "", fmt.Errorf("original app at %q no longer matches the running bundle", source)
-	}
-	return source, nil
 }
 
 type appProcessIdentity struct {
@@ -558,32 +517,23 @@ func runDarwinAppSyncBarrier(moving bool) error {
 }
 
 func installSymlink() {
-	if !isApp {
+	// A link to a download, disk image or temporary mount would break.
+	if !isInstalled {
 		return
 	}
-	cliPath := C.CString(ollamaPath)
-	defer C.free(unsafe.Pointer(cliPath))
 
-	// Check the users path first
+	// Compare files, since the link can be relative or go through another.
 	cmd, _ := exec.LookPath("ollama")
-	if cmd != "" {
-		resolved, err := os.Readlink(cmd)
-		if err == nil {
-			tmp, err := filepath.Abs(resolved)
-			if err == nil {
-				resolved = tmp
-			}
-		} else {
-			resolved = cmd
-		}
-		if resolved == ollamaPath {
-			slog.Info("ollama already in users PATH", "cli", cmd)
-			return
-		}
+	linked, _ := os.Stat(cmd)
+	bundled, _ := os.Stat(ollamaPath)
+	if os.SameFile(linked, bundled) {
+		slog.Info("ollama already in users PATH", "cli", cmd)
+		return
 	}
 
-	code := C.installSymlink(cliPath)
-	if code != 0 {
+	cliPath := C.CString(ollamaPath)
+	defer C.free(unsafe.Pointer(cliPath))
+	if C.installSymlink(cliPath) != 0 {
 		slog.Error("Failed to install symlink")
 	}
 }
