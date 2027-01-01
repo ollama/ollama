@@ -74,7 +74,6 @@ func benchmarkDecision(opts flagOptions, models []string, out io.Writer) error {
 		return fmt.Errorf("epochs times corpus length exceeds the maximum request count")
 	}
 	if opts.outputFile != nil && *opts.outputFile != "" {
-		// Check inode identity too: a symlink or hardlink must not destroy input.
 		if err := checkDecisionOutput(*opts.decisionFile, *opts.outputFile, corpus); err != nil {
 			return err
 		}
@@ -299,27 +298,11 @@ func writeDecisionSummary(out io.Writer, model string, samples []decisionSample,
 }
 
 func checkDecisionOutput(input, output string, corpus decisiontest.Corpus) error {
-	dest, err := os.Stat(output)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
 	paths := []string{input}
 	for _, c := range corpus.Cases {
 		for _, image := range c.ImageFiles {
 			paths = append(paths, filepath.Join(filepath.Dir(input), image))
 		}
 	}
-	for _, path := range paths {
-		source, err := os.Stat(path)
-		if err != nil {
-			return err
-		}
-		if os.SameFile(source, dest) {
-			return fmt.Errorf("output would overwrite decision input %s", path)
-		}
-	}
-	return nil
+	return checkOutput(output, paths...)
 }
