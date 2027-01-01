@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -570,7 +571,18 @@ func parseLagunaToolCall(raw string, tools []api.Tool) (api.ToolCall, error) {
 				}
 			}
 		}
-		call.Function.Arguments.Set(key, parseValue(value, paramType))
+		call.Function.Arguments.Set(key, parseLagunaArgument(value, paramType))
 	}
 	return call, nil
+}
+
+func parseLagunaArgument(value string, paramType api.PropertyType) any {
+	switch {
+	case len(paramType) == 1 && paramType[0] == "string":
+		return value
+	case slices.Contains(paramType, "string"):
+		return parseTypedToolValue(value, paramType)
+	default:
+		return parseValue(value, paramType)
+	}
 }

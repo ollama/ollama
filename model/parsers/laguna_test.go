@@ -2,6 +2,7 @@ package parsers
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -698,5 +699,55 @@ func TestLagunaParserPartialThinkCloseFakeoutAtContentStart(t *testing.T) {
 				t.Fatalf("content=%q thinking=%q calls=%d", content, thinking, len(calls))
 			}
 		})
+	}
+}
+
+func TestLagunaParserKeepsStringArgumentWhitespace(t *testing.T) {
+	props := api.NewToolPropertiesMap()
+	props.Set("content", api.ToolProperty{Type: api.PropertyType{"string"}})
+	props.Set("suffix", api.ToolProperty{AnyOf: []api.ToolProperty{
+		{Type: api.PropertyType{"string"}},
+		{Type: api.PropertyType{"null"}},
+	}})
+	props.Set("mode", api.ToolProperty{Type: api.PropertyType{"integer"}})
+	tools := []api.Tool{{Function: api.ToolFunction{
+		Name:       "write",
+		Parameters: api.ToolFunctionParameters{Properties: props},
+	}}}
+
+	tests := []struct {
+		name  string
+		key   string
+		value string
+		want  any
+	}{
+		{name: "file content", key: "content", value: "package main\n\nfunc main() {}\n", want: "package main\n\nfunc main() {}\n"},
+		{name: "leading newline", key: "content", value: "\n\treturn nil", want: "\n\treturn nil"},
+		{name: "only a newline", key: "content", value: "\n", want: "\n"},
+		{name: "literal null", key: "content", value: "null", want: "null"},
+		{name: "nullable string", key: "suffix", value: "\nend\n", want: "\nend\n"},
+		{name: "nullable string set to null", key: "suffix", value: "null", want: nil},
+		{name: "integer", key: "mode", value: "\n3\n", want: 3},
+	}
+
+	formats := map[string]string{
+		"laguna":      "<tool_call>write\n<arg_key>%s</arg_key>\n<arg_value>%s</arg_value>\n</tool_call>",
+		"poolside-v1": "<tool_call>write<arg_key>%s</arg_key><arg_value>%s</arg_value></tool_call>",
+	}
+	for name, format := range formats {
+		for _, tt := range tests {
+			t.Run(name+"/"+tt.name, func(t *testing.T) {
+				parser := ParserForName(name)
+				parser.Init(tools, nil, nil)
+
+				_, _, calls := lagunaParseChunks(t, parser, fmt.Sprintf(format, tt.key, tt.value), "")
+				if len(calls) != 1 {
+					t.Fatalf("calls=%d, want 1", len(calls))
+				}
+				if got, ok := calls[0].Function.Arguments.Get(tt.key); !ok || got != tt.want {
+					t.Fatalf("%s=%#v, want %#v", tt.key, got, tt.want)
+				}
+			})
+		}
 	}
 }
