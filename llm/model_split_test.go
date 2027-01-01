@@ -167,6 +167,42 @@ func TestPruneSplitModelDirs(t *testing.T) {
 	}
 }
 
+func TestPruneSplitModelDirsSkipsUnremovable(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("directory permissions don't prevent removal")
+	}
+
+	root := t.TempDir()
+	old := time.Now().Add(-2 * time.Hour)
+	locked := filepath.Join(root, splitModelDirPrefix+"a-locked")
+	stale := filepath.Join(root, splitModelDirPrefix+"b-stale")
+	for _, dir := range []string{locked, stale} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "model-00001-of-00002.gguf"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(dir, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+	if err := PruneSplitModelDirs(root, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatalf("unremovable split model directory should be skipped: %v", err)
+	}
+	if _, err := os.Stat(locked); err != nil {
+		t.Fatalf("expected unremovable split model directory to remain: %v", err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("removable split model directory still exists after cleanup: %v", err)
+	}
+}
+
 func TestLlamaServerRunnerRemovesSplitDirs(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "split")
 	if err := os.Mkdir(dir, 0o700); err != nil {
