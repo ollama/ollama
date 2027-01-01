@@ -76,10 +76,9 @@ number ::= ("-"? ([0-9] | [1-9] [0-9]*)) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
 ws ::= ([ \t\n] ws)?
 `
 
-// DefaultEmbeddingNumBatch is the default NumBatch used for embedding models
-// when neither the model nor the request specifies num_batch.
 const (
-	DefaultEmbeddingNumBatch             = 2048
+	// defaultEmbeddingNumBatch is for embedding models that can read an input in parts.
+	defaultEmbeddingNumBatch             = 2048
 	openEndedGenerationContextMultiplier = 10
 )
 
@@ -100,21 +99,26 @@ func FitDisabled() bool {
 
 // LlamaServerBatch returns the batch size to launch with, or 0 to let appendBatchArgs pick.
 func LlamaServerBatch(f *gguf.Model, opts api.Options) int {
+	const poolingLast = 3
 	kv := f.KV()
 	switch {
 	case kv.Uint("decision.block_count") > 0:
-		// These decision heads read the whole prompt without a KV cache, so the
-		// batch must hold any prompt. llama-server lowers it to the context it loads.
-		if trainCtx := int(kv.ContextLength()); trainCtx > 0 {
-			return trainCtx
-		}
-		return opts.NumCtx
+		// These decision heads read the whole prompt without a KV cache.
 	case opts.NumBatch > 0:
 		return opts.NumBatch
 	case kv.Has("decision.type"):
 		return api.DefaultOptions().NumBatch
+	case !kv.Has("pooling_type"):
+		return 0
+	case kv.Uint("pooling_type") == poolingLast && kv.Bool("attention.causal", true):
+		return defaultEmbeddingNumBatch
 	}
-	return 0
+
+	// The batch must hold any input. llama-server lowers it to the context it loads.
+	if trainCtx := int(kv.ContextLength()); trainCtx > 0 {
+		return trainCtx
+	}
+	return opts.NumCtx
 }
 
 func boundedNumPredict(numPredict, numCtx int) int {
@@ -206,6 +210,7 @@ type llamaServerLaunchConfig struct {
 	modelLayers          uint64
 	adapters             []string
 	opts                 api.Options
+	maxContext           uint64 // set if it's less than the file says
 	numParallel          int
 	kvCacheType          string
 	embedding            bool
@@ -524,12 +529,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		"--no-webui",
 		"--offline",
 	}
-	if launch.config.FitContext {
-		params = append(params, "--fit-ctx", strconv.Itoa(launch.opts.NumCtx))
-	} else {
-		// llama-server splits this between the parallel requests.
-		params = append(params, "-c", strconv.Itoa(launch.opts.NumCtx*launch.numParallel))
-	}
+	params = appendContextArgs(params, launch)
 	// The questions of a decision request share their prompt only while they
 	// run in parallel slots. Their prompts rarely repeat across requests, and
 	// at trace verbosity llama-server logs its whole prompt cache after each one.
@@ -745,17 +745,6 @@ func isLlamaServerGPUBackend(path string) bool {
 	return true
 }
 
-func embeddingBatchSize(opts api.Options, numParallel int) int {
-	batchSize := opts.NumBatch
-	if batchSize <= 0 {
-		return 0
-	}
-	if opts.NumCtx > 0 {
-		batchSize = min(batchSize, opts.NumCtx*max(numParallel, 1))
-	}
-	return batchSize
-}
-
 func appendLlamaServerLogArgs(params []string) []string {
 	// Keep startup memory/offload lines visible for scheduler accounting.
 	return append(params,
@@ -765,16 +754,23 @@ func appendLlamaServerLogArgs(params []string) []string {
 	)
 }
 
+func appendContextArgs(params []string, launch llamaServerLaunchConfig) []string {
+	if !launch.config.FitContext {
+		// llama-server splits this between the parallel requests.
+		return append(params, "-c", strconv.Itoa(launch.opts.NumCtx*launch.numParallel))
+	}
+	params = append(params, "--fit-ctx", strconv.Itoa(launch.opts.NumCtx))
+	if launch.maxContext > 0 {
+		params = append(params, "--override-kv", fmt.Sprintf("%s.context_length=int:%d", launch.modelArch, launch.maxContext))
+	}
+	return params
+}
+
 func appendBatchArgs(params []string, launch llamaServerLaunchConfig) []string {
 	opts := launch.opts
 	if launch.embedding {
 		params = append(params, "--embedding")
-		if batchSize := embeddingBatchSize(opts, launch.numParallel); batchSize > 0 {
-			params = append(params, "-b", strconv.Itoa(batchSize), "-ub", strconv.Itoa(batchSize))
-		}
-		return params
 	}
-
 	if opts.NumBatch > 0 {
 		return append(params, "-b", strconv.Itoa(opts.NumBatch), "-ub", strconv.Itoa(opts.NumBatch))
 	}
@@ -1154,6 +1150,9 @@ func NewLlamaServerRunner(
 		gpus:         slices.Clone(gpus),
 		gpuLibs:      slices.Clone(gpuLibs),
 		extraEnvs:    cloneStringMap(serverEnvs),
+	}
+	if kv := f.KV(); kv.ContextLength() < kv.Uint("context_length") {
+		launch.maxContext = kv.ContextLength()
 	}
 
 	s := &llamaServerRunner{
@@ -2752,6 +2751,7 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 	} else if status != ServerStatusReady {
 		return nil, 0, fmt.Errorf("unexpected server status: %s", status)
 	}
+	oomCount := s.status.outOfMemoryCount()
 
 	// Use "input" field (not "content") to get the OAI-compatible response format
 	// which includes tokens_evaluated for prompt token counting
@@ -2773,6 +2773,9 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 
 	resp, err := s.httpClient().Do(r)
 	if err != nil {
+		if s.status.outOfMemorySince(oomCount) {
+			return nil, 0, fmt.Errorf("do embedding request: out of memory: %w", err)
+		}
 		return nil, 0, fmt.Errorf("do embedding request: %w", err)
 	}
 	defer resp.Body.Close()
@@ -2783,8 +2786,7 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 	}
 
 	if resp.StatusCode >= 400 {
-		statusCode, errMsg := normalizeEmbeddingError(resp.StatusCode, body)
-		return nil, 0, api.StatusError{StatusCode: statusCode, ErrorMessage: errMsg}
+		return nil, 0, s.embeddingError(resp.StatusCode, body, oomCount)
 	}
 
 	// With "input" field, llama-server returns OAI-compatible format:
@@ -2837,22 +2839,35 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 	return embedding, 0, nil
 }
 
-func normalizeEmbeddingError(statusCode int, body []byte) (int, string) {
+func (s *llamaServerRunner) embeddingError(statusCode int, body []byte, oomCount int64) error {
 	raw := strings.TrimSpace(string(body))
 	errMsg := extractLlamaServerErrorMessage(body)
 	if errMsg == "" {
 		errMsg = raw
 	}
-
-	if isEmbeddingInputLimitError(errMsg) || isEmbeddingInputLimitError(raw) {
-		// 413 (Request Entity Too Large) distinguishes "input too long" from
-		// other 400s so the server's truncate-and-retry path can tell a real
-		// length problem apart from unrelated validation.
-		return http.StatusRequestEntityTooLarge, "the input length exceeds the context length"
+	if !isEmbeddingInputLimitError(errMsg) && !isEmbeddingInputLimitError(raw) {
+		if !IsOutOfMemoryMessage(errMsg) && s.status.outOfMemorySince(oomCount) {
+			errMsg = "out of memory: " + errMsg
+		}
+		return api.StatusError{StatusCode: statusCode, ErrorMessage: errMsg}
 	}
 
-	return statusCode, errMsg
+	const message = "the input length exceeds the context length"
+	// For example "input (5057 tokens) is too large to process. increase the physical
+	// batch size (current batch size: 2048)".
+	counts := numberRegex.FindAllString(errMsg, -1)
+	if len(counts) < 2 {
+		return api.StatusError{StatusCode: http.StatusRequestEntityTooLarge, ErrorMessage: message}
+	}
+	tokens, _ := strconv.Atoi(counts[0])
+	limit, _ := strconv.Atoi(counts[len(counts)-1])
+	if strings.Contains(errMsg, "exceeds the available context") {
+		limit-- // it keeps one token free
+	}
+	return errtypes.PromptTooLongError{PromptTokens: tokens, ContextLength: limit, Message: message}
 }
+
+var numberRegex = regexp.MustCompile(`\d+`)
 
 func extractLlamaServerErrorMessage(body []byte) string {
 	var resp struct {

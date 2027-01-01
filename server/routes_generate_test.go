@@ -27,6 +27,7 @@ import (
 	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/openai"
 	ollamatemplate "github.com/ollama/ollama/template"
+	"github.com/ollama/ollama/types/errtypes"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -298,6 +299,100 @@ func TestOpenAICompletionsStreamRunnerError(t *testing.T) {
 				t.Fatalf("expected api_error with message %q, got %+v", failure, envelope.Error)
 			}
 		})
+	}
+}
+
+// wordEmbedder has a token for each word, two more for each input, and picture for each picture.
+type wordEmbedder struct {
+	mockRunner
+	limit, picture int
+}
+
+func (e *wordEmbedder) Tokenize(_ context.Context, s string) (tokens []int, _ error) {
+	for range strings.Fields(s) {
+		tokens = append(tokens, len(tokens)+1)
+	}
+	return tokens, nil
+}
+
+// Detokenize ends in half a character.
+func (e *wordEmbedder) Detokenize(_ context.Context, tokens []int) (string, error) {
+	return strings.Repeat("word ", len(tokens)) + "\ufffd", nil
+}
+
+func (e *wordEmbedder) Embedding(ctx context.Context, text string, media [][]byte) ([]float32, int, error) {
+	if strings.Contains(text, "\ufffd") {
+		return nil, 0, errors.New("half a character")
+	}
+	tokens, _ := e.Tokenize(ctx, text)
+	n := len(tokens) + 2 + e.picture*len(media)
+	if n > e.limit {
+		return nil, 0, errtypes.PromptTooLongError{PromptTokens: n, ContextLength: e.limit, Message: "too long"}
+	}
+	return []float32{1}, n, nil
+}
+
+// The published MLX embedding models declare a longer context than the runner takes.
+func TestEmbedCutsAtRunnerLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "")
+	writeShowManifestVariant(t, "embed-mlx", manifest.RunnerMLX, manifest.FormatSafetensors, model.ConfigV2{
+		ModelFormat:  manifest.FormatSafetensors,
+		Capabilities: []string{string(model.CapabilityEmbedding)},
+		ContextLen:   262144,
+	}, nil)
+	// A previous request's 512-token context doesn't limit the next input.
+	runner := &wordEmbedder{mockRunner: mockRunner{contextLength: 512}, limit: 8192, picture: 280}
+	s := newServerWithMockRunner(t, &mockRunner{})
+	s.sched.loadFn = func(req *LlmRequest, _ ml.SystemInfo, _ []ml.DeviceInfo, _ bool) bool {
+		req.successCh <- &runnerRef{llama: runner}
+		return false
+	}
+
+	for _, tt := range []struct {
+		name    string
+		words   int
+		picture bool
+		numCtx  int
+		want    int // tokens
+	}{
+		{"fits", 8190, false, 0, 8190 + 2},
+		{"too long", 12000, false, 0, 8192},
+		{"too long with a larger num_ctx", 12000, false, 65536, 8192},
+		{"too long for num_ctx", 12000, false, 512, 512},
+		{"picture over num_ctx", 4000, true, 4096, 4096},
+		{"too long with a picture", 8000, true, 0, 8192},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var input any = strings.Repeat("word ", tt.words)
+			if tt.picture {
+				input = map[string]any{"text": input, "image": "aGk="}
+			}
+			for _, truncate := range []bool{true, false} {
+				req := api.EmbedRequest{Model: "embed-mlx", Input: input, Truncate: &truncate}
+				if tt.numCtx > 0 {
+					req.Options = map[string]any{"num_ctx": tt.numCtx}
+				}
+				w := createRequest(t, s.EmbedHandler, req)
+				if !truncate && tt.name != "fits" {
+					if w.Code != http.StatusBadRequest {
+						t.Errorf("without cutting: %d %s", w.Code, w.Body)
+					}
+					continue
+				}
+				var resp api.EmbedResponse
+				if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.PromptEvalCount != tt.want {
+					t.Errorf("read %d tokens, want %d: %d %s", resp.PromptEvalCount, tt.want, w.Code, w.Body)
+				}
+			}
+		})
+	}
+
+	runner.picture = 10000
+	w := createRequest(t, s.EmbedHandler, api.EmbedRequest{Model: "embed-mlx", Input: map[string]any{"text": "a word", "image": "aGk="}})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("a picture that is too large: %d %s", w.Code, w.Body)
 	}
 }
 

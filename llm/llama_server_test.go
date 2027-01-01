@@ -2286,63 +2286,13 @@ func TestLlamaServerEmbeddingTooLargeError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	// Should be normalized to 413 for the embed handler's truncation retry
+	// Without token counts there is nothing to cut by
 	var statusErr api.StatusError
 	if !errors.As(err, &statusErr) {
 		t.Fatalf("expected api.StatusError, got %T: %v", err, err)
 	}
 	if statusErr.StatusCode != 413 {
 		t.Errorf("status code = %d, want 413", statusErr.StatusCode)
-	}
-}
-
-func TestEmbeddingBatchSize(t *testing.T) {
-	tests := []struct {
-		name        string
-		numCtx      int
-		numBatch    int
-		numParallel int
-		want        int
-	}{
-		{
-			name:        "uses num batch",
-			numCtx:      40960,
-			numBatch:    2048,
-			numParallel: 1,
-			want:        2048,
-		},
-		{
-			name:        "caps to context",
-			numCtx:      1024,
-			numBatch:    2048,
-			numParallel: 1,
-			want:        1024,
-		},
-		{
-			name:        "accounts for parallel context",
-			numCtx:      1024,
-			numBatch:    4096,
-			numParallel: 2,
-			want:        2048,
-		},
-		{
-			name:        "omits flags when unset",
-			numCtx:      40960,
-			numBatch:    0,
-			numParallel: 1,
-			want:        0,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			opts := api.DefaultOptions()
-			opts.NumCtx = tt.numCtx
-			opts.NumBatch = tt.numBatch
-			if got := embeddingBatchSize(opts, tt.numParallel); got != tt.want {
-				t.Fatalf("embeddingBatchSize = %d, want %d", got, tt.want)
-			}
-		})
 	}
 }
 
@@ -2373,30 +2323,76 @@ func TestLlamaServerBatch(t *testing.T) {
 	}
 }
 
+func TestLlamaServerBatchHoldsEmbeddingInput(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		kv       gguftest.KV
+		numBatch int
+		want     int
+	}{
+		{"last token", gguftest.KV{"qwen3.pooling_type": uint32(3)}, 0, 2048},
+		{"last token, reads both ways", gguftest.KV{"qwen3.pooling_type": uint32(3), "qwen3.attention.causal": false}, 0, 8192},
+		{"average of all tokens", gguftest.KV{"qwen3.pooling_type": uint32(1)}, 0, 8192}, // more than NumCtx, which is only the least it gets
+		{"set by the user", gguftest.KV{"qwen3.pooling_type": uint32(1)}, 512, 512},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.kv["general.architecture"] = "qwen3"
+			tt.kv["qwen3.context_length"] = uint32(8192)
+			opts := api.Options{Runner: api.Runner{NumCtx: 4096, NumBatch: tt.numBatch}}
+			if got := LlamaServerBatch(loadTestGGUF(t, tt.kv), opts); got != tt.want {
+				t.Fatalf("batch = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAppendContextArgs(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		fit        bool
+		maxContext uint64
+		want       []string
+	}{
+		{"fixed", false, 8192, []string{"-c", "8192"}}, // for two requests
+		{"automatic", true, 0, []string{"--fit-ctx", "4096"}},
+		{"automatic, less than the file says", true, 8192, []string{"--fit-ctx", "4096", "--override-kv", "gemma-embedding2.context_length=int:8192"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := appendContextArgs(nil, llamaServerLaunchConfig{
+				modelArch:   "gemma-embedding2",
+				opts:        api.Options{Runner: api.Runner{NumCtx: 4096}},
+				numParallel: 2,
+				maxContext:  tt.maxContext,
+				config:      LlamaServerConfig{FitContext: tt.fit},
+			})
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("appendContextArgs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAppendBatchArgs(t *testing.T) {
 	auto := api.Options{Runner: api.Runner{NumGPU: -1}}
 	vulkan := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "Vulkan"}}
 	tests := []struct {
-		name        string
-		opts        api.Options
-		gpus        []ml.DeviceInfo
-		embedding   bool
-		fitContext  bool
-		numParallel int
-		want        []string
+		name       string
+		opts       api.Options
+		gpus       []ml.DeviceInfo
+		embedding  bool
+		fitContext bool
+		want       []string
 	}{
 		{
-			name:        "generation sets logical and physical batch",
-			opts:        api.Options{Runner: api.Runner{NumBatch: 1024}},
-			numParallel: 1,
-			want:        []string{"-b", "1024", "-ub", "1024"},
+			name: "generation sets logical and physical batch",
+			opts: api.Options{Runner: api.Runner{NumBatch: 1024}},
+			want: []string{"-b", "1024", "-ub", "1024"},
 		},
 		{
-			name:        "one GPU only sets physical batch",
-			opts:        auto,
-			gpus:        []ml.DeviceInfo{{}},
-			numParallel: 1,
-			want:        []string{"-ub", "1024"},
+			name: "one GPU only sets physical batch",
+			opts: auto,
+			gpus: []ml.DeviceInfo{{}},
+			want: []string{"-ub", "1024"},
 		},
 		{
 			name:       "split across GPUs uses llama-server default",
@@ -2432,22 +2428,21 @@ func TestAppendBatchArgs(t *testing.T) {
 			want: []string{"-ub", "1024"},
 		},
 		{
-			name:        "embedding caps batch to parallel context",
-			opts:        api.Options{Runner: api.Runner{NumCtx: 512, NumBatch: 2048}},
-			embedding:   true,
-			numParallel: 2,
-			want:        []string{"--embedding", "-b", "1024", "-ub", "1024"},
+			name:       "the least context doesn't limit an embedding batch",
+			opts:       api.Options{Runner: api.Runner{NumCtx: 4096, NumBatch: 8192}},
+			embedding:  true,
+			fitContext: true,
+			want:       []string{"--embedding", "-b", "8192", "-ub", "8192"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := appendBatchArgs(nil, llamaServerLaunchConfig{
-				opts:        tt.opts,
-				gpus:        tt.gpus,
-				embedding:   tt.embedding,
-				numParallel: tt.numParallel,
-				config:      LlamaServerConfig{FitContext: tt.fitContext},
+				opts:      tt.opts,
+				gpus:      tt.gpus,
+				embedding: tt.embedding,
+				config:    LlamaServerConfig{FitContext: tt.fitContext},
 			})
 			if !slices.Equal(got, tt.want) {
 				t.Fatalf("appendBatchArgs = %v, want %v", got, tt.want)
@@ -2458,7 +2453,7 @@ func TestAppendBatchArgs(t *testing.T) {
 	for _, env := range []string{"LLAMA_ARG_UBATCH", "LLAMA_ARG_MOE_CACHE_FIT"} {
 		t.Run(env, func(t *testing.T) {
 			t.Setenv(env, "1")
-			if got := appendBatchArgs(nil, llamaServerLaunchConfig{opts: auto, gpus: []ml.DeviceInfo{{}}, numParallel: 1}); got != nil {
+			if got := appendBatchArgs(nil, llamaServerLaunchConfig{opts: auto, gpus: []ml.DeviceInfo{{}}}); got != nil {
 				t.Fatalf("appendBatchArgs = %v, want the user's setting", got)
 			}
 		})
@@ -3215,20 +3210,33 @@ func setFlashAttentionEnv(t *testing.T, value string, set bool) {
 	os.Unsetenv("OLLAMA_FLASH_ATTENTION")
 }
 
-func TestNormalizeEmbeddingError(t *testing.T) {
+func TestEmbeddingError(t *testing.T) {
 	tests := []struct {
 		name       string
 		statusCode int
 		body       string
 		wantStatus int
 		wantMsg    string
+		wantTokens int
+		wantLimit  int
 	}{
 		{
 			name:       "physical batch size",
-			statusCode: http.StatusInternalServerError,
-			body:       `{"error":{"code":500,"message":"input (103 tokens) is too large to process. increase the physical batch size (current batch size: 30)"}}`,
-			wantStatus: http.StatusRequestEntityTooLarge,
+			statusCode: http.StatusBadRequest,
+			body:       `{"error":{"code":400,"message":"input (103 tokens) is too large to process. increase the physical batch size (current batch size: 30)"}}`,
+			wantStatus: http.StatusBadRequest,
 			wantMsg:    "the input length exceeds the context length",
+			wantTokens: 103,
+			wantLimit:  30,
+		},
+		{
+			name:       "context of a model that reads inputs whole",
+			statusCode: http.StatusBadRequest,
+			body:       `{"error":{"code":400,"message":"input (9000 tokens) is larger than the max context size (8192 tokens). skipping"}}`,
+			wantStatus: http.StatusBadRequest,
+			wantMsg:    "the input length exceeds the context length",
+			wantTokens: 9000,
+			wantLimit:  8192,
 		},
 		{
 			name:       "context length string error",
@@ -3241,8 +3249,10 @@ func TestNormalizeEmbeddingError(t *testing.T) {
 			name:       "available context",
 			statusCode: http.StatusBadRequest,
 			body:       `{"error":{"message":"request (302 tokens) exceeds the available context size (256 tokens), try increasing it"}}`,
-			wantStatus: http.StatusRequestEntityTooLarge,
+			wantStatus: http.StatusBadRequest,
 			wantMsg:    "the input length exceeds the context length",
+			wantTokens: 302,
+			wantLimit:  255,
 		},
 		{
 			name:       "unrelated error",
@@ -3255,12 +3265,15 @@ func TestNormalizeEmbeddingError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			status, msg := normalizeEmbeddingError(tt.statusCode, []byte(tt.body))
-			if status != tt.wantStatus {
-				t.Fatalf("status = %d, want %d", status, tt.wantStatus)
+			err := (&llamaServerRunner{}).embeddingError(tt.statusCode, []byte(tt.body), 0)
+			var status api.StatusError
+			if !errors.As(err, &status) || status.StatusCode != tt.wantStatus || status.ErrorMessage != tt.wantMsg {
+				t.Fatalf("got %#v, want %d %q", err, tt.wantStatus, tt.wantMsg)
 			}
-			if msg != tt.wantMsg {
-				t.Fatalf("message = %q, want %q", msg, tt.wantMsg)
+			var tooLong errtypes.PromptTooLongError
+			errors.As(err, &tooLong)
+			if tooLong.PromptTokens != tt.wantTokens || tooLong.ContextLength != tt.wantLimit {
+				t.Fatalf("got %d tokens of %d, want %d of %d", tooLong.PromptTokens, tooLong.ContextLength, tt.wantTokens, tt.wantLimit)
 			}
 		})
 	}
@@ -5067,6 +5080,43 @@ func TestLoadPropsFailureRespectsRequireFull(t *testing.T) {
 	_, err := s.Load(t.Context(), ml.SystemInfo{}, nil, true)
 	if !errors.Is(err, ErrLoadRequiredFull) {
 		t.Fatalf("got %v, want ErrLoadRequiredFull", err)
+	}
+}
+
+func TestEmbeddingAttachesOOMStatus(t *testing.T) {
+	status := NewStatusWriter(nil)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			fmt.Fprint(w, `{"status":"ok"}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte("invalid")) {
+			http.Error(w, `{"error":{"message":"Invalid image."}}`, http.StatusBadRequest)
+			return
+		}
+		if bytes.Contains(body, []byte("disconnect")) {
+			panic(http.ErrAbortHandler)
+		}
+		fmt.Fprintln(status, "ggml_backend_cuda_buffer_type_alloc_buffer: cudaMalloc failed: out of memory")
+		http.Error(w, `{"error":{"message":"Compute error."}}`, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	s := &llamaServerRunner{
+		port:   srv.Listener.Addr().(*net.TCPAddr).Port,
+		cmd:    fakeRunningCmd(),
+		status: status,
+		sem:    semaphore.NewWeighted(1),
+	}
+	_, _, err := s.Embedding(t.Context(), "hello", nil)
+	if err == nil || !IsOutOfMemory(err) {
+		t.Fatalf("got %v, want out-of-memory error", err)
+	}
+	for _, input := range []string{"invalid", "disconnect"} {
+		if _, _, err := s.Embedding(t.Context(), input, nil); err == nil || IsOutOfMemory(err) {
+			t.Errorf("%s: got %v, want an unrelated error", input, err)
+		}
 	}
 }
 

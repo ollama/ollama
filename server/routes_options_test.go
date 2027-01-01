@@ -3,7 +3,6 @@ package server
 import (
 	"testing"
 
-	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -212,63 +211,6 @@ func TestModelOptionsGenerationDefaultsPriority(t *testing.T) {
 	}
 	if opts.RepeatPenalty != 1.5 {
 		t.Fatalf("RepeatPenalty = %v, want 1.5", opts.RepeatPenalty)
-	}
-}
-
-func TestModelOptionsEmbeddingNumBatchDefault(t *testing.T) {
-	tests := []struct {
-		name             string
-		capabilities     []string
-		modelOpts        map[string]any
-		requestOpts      map[string]any
-		expectedNumBatch int
-	}{
-		{
-			name:             "embedding model defaults to embedding batch size",
-			capabilities:     []string{string(model.CapabilityEmbedding)},
-			expectedNumBatch: llm.DefaultEmbeddingNumBatch,
-		},
-		{
-			name:             "embedding default is capped at launch, not by num_ctx",
-			capabilities:     []string{string(model.CapabilityEmbedding)},
-			requestOpts:      map[string]any{"num_ctx": float64(30)},
-			expectedNumBatch: llm.DefaultEmbeddingNumBatch,
-		},
-		{
-			name:             "model num_batch overrides embedding default",
-			capabilities:     []string{string(model.CapabilityEmbedding)},
-			modelOpts:        map[string]any{"num_batch": float64(1024)},
-			expectedNumBatch: 1024,
-		},
-		{
-			name:             "request num_batch overrides embedding default",
-			capabilities:     []string{string(model.CapabilityEmbedding)},
-			requestOpts:      map[string]any{"num_batch": float64(4096)},
-			expectedNumBatch: 4096,
-		},
-		{
-			name:         "non embedding model is automatic",
-			capabilities: []string{string(model.CapabilityCompletion)},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := &Server{}
-			m := &Model{
-				Options: tt.modelOpts,
-			}
-			m.Config.Capabilities = tt.capabilities
-
-			opts, err := s.modelOptions(m, tt.requestOpts)
-			if err != nil {
-				t.Fatalf("modelOptions failed: %v", err)
-			}
-
-			if opts.NumBatch != tt.expectedNumBatch {
-				t.Fatalf("NumBatch = %d, want %d", opts.NumBatch, tt.expectedNumBatch)
-			}
-		})
 	}
 }
 

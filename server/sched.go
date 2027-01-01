@@ -543,6 +543,7 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 			if req.numCtxAuto {
 				req.opts.NumCtx = effectiveContext(req.opts.NumCtx, modelTrainContext(f))
 				minNumCtx = req.opts.NumCtx
+
 				// Fit doesn't count the RAM that layers kept off the GPU use, so
 				// those get the minimum. So do all models if fit is turned off.
 				partialGPU = partialOffload

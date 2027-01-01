@@ -294,12 +294,7 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		var tooLong errtypes.PromptTooLongError
-		if resp.StatusCode == http.StatusBadRequest && json.Unmarshal(respBody, &tooLong) == nil && tooLong.Valid() {
-			return tooLong
-		}
-		return api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(respBody))}
+		return responseError(resp)
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -343,6 +338,16 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		return err
 	}
 	return fmt.Errorf("mlx runner stream ended without a final response: %w", io.ErrUnexpectedEOF)
+}
+
+// responseError keeps the token counts if the input was too long.
+func responseError(resp *http.Response) error {
+	body, _ := io.ReadAll(resp.Body)
+	var tooLong errtypes.PromptTooLongError
+	if resp.StatusCode == http.StatusBadRequest && json.Unmarshal(body, &tooLong) == nil && tooLong.Valid() {
+		return tooLong
+	}
+	return api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(body))}
 }
 
 func (c *Client) Chat(ctx context.Context, req llm.ChatRequest, fn func(llm.ChatResponse)) error {
@@ -419,11 +424,7 @@ func (c *Client) Embedding(ctx context.Context, input string, media [][]byte) ([
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, 0, api.StatusError{
-			StatusCode:   resp.StatusCode,
-			ErrorMessage: strings.TrimSpace(string(body)),
-		}
+		return nil, 0, responseError(resp)
 	}
 
 	var er embedWireResponse

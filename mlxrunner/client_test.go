@@ -57,6 +57,20 @@ func TestClientCompletionContextError(t *testing.T) {
 	}
 }
 
+func TestClientEmbeddingTooLong(t *testing.T) {
+	runner := Runner{Model: &stubEmbeddingModel{}, Tokenizer: newTestTokenizer(t, nil)}
+	srv := httptest.NewServer(http.HandlerFunc(runner.handleEmbed))
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, _, err := client.Embedding(ctx, strings.Repeat("0123", 3), nil)
+	var tooLong errtypes.PromptTooLongError
+	if !errors.As(err, &tooLong) || tooLong.PromptTokens < 12 || tooLong.ContextLength != 8 {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestClientUsesFirstSupportedGPU(t *testing.T) {
 	amd := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "ROCm", ID: "0"}, TotalMemory: 16 << 30, FreeMemory: 16 << 30}
 	nvidia := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 8 << 30, FreeMemory: 8 << 30}

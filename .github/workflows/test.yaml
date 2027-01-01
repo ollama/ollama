@@ -96,6 +96,10 @@ jobs:
           src="$RUNNER_TEMP"/llama-server-patch-check/_deps/llama_cpp-src
           # If this was reworded, update parsePlacementLocked in llm/llama_server.go.
           grep -F 'cannot meet free memory target' "$src"/common/fit.cpp
+          # If these were, update embeddingError there.
+          grep -F '(%d tokens) is too large to process' "$src"/tools/server/server-context.cpp
+          grep -F '(%d tokens) is larger than the max context size (%d' "$src"/tools/server/server-context.cpp
+          grep -F '(%d tokens) exceeds the available context size (%d' "$src"/tools/server/server-context.cpp
 
   linux:
     needs: [changes]

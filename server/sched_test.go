@@ -1298,6 +1298,28 @@ func TestSchedNeedsReloadUsesEffectiveExplicitContext(t *testing.T) {
 	require.True(t, runner.needsReload(ctx, req))
 }
 
+func TestSchedEmbeddingBatchReload(t *testing.T) {
+	m := &Model{metadata: ggufMetadata{KV: map[string]any{
+		"general.architecture": "bert",
+		"bert.pooling_type":    1,
+	}}}
+	s := &Server{}
+	auto, err := s.modelOptions(m, nil)
+	require.NoError(t, err)
+	fixed, err := s.modelOptions(m, map[string]any{"num_batch": float64(512)})
+	require.NoError(t, err)
+
+	runner := &runnerRef{llama: &mockLlm{}, Options: &fixed}
+	runner.model.Store(m)
+	req := &LlmRequest{model: m, opts: auto}
+	require.True(t, runner.needsReload(t.Context(), req))
+
+	runner.Options = &auto
+	require.False(t, runner.needsReload(t.Context(), req))
+	req.opts = fixed
+	require.True(t, runner.needsReload(t.Context(), req))
+}
+
 func TestSchedNeedsReloadIgnoresAutomaticUseMMapDefault(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer done()

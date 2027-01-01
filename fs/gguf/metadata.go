@@ -163,8 +163,15 @@ func (m *Metadata) EmbeddingLength() uint64 {
 	return m.Uint("embedding_length")
 }
 
+// ContextLength returns how many tokens the model can use at once.
 func (m *Metadata) ContextLength() uint64 {
-	return m.Uint("context_length")
+	n := m.Uint("context_length")
+	if m.Architecture() == "gemma-embedding2" {
+		// The file has the context of Gemma 4, which it's based on, but it was trained
+		// with this much. The MLX runner has the same limit.
+		n = min(n, 8192)
+	}
+	return n
 }
 
 func (m *Metadata) ChatTemplate() string {
