@@ -246,6 +246,8 @@ var (
 	NoCloudEnv = Bool("OLLAMA_NO_CLOUD")
 	// CreateRemote forces model creation through the server API even when the server is local.
 	CreateRemote = Bool("OLLAMA_CREATE_REMOTE")
+	// PrefillCache enables prompt reuse across llama-server reloads.
+	PrefillCache = Bool("OLLAMA_PREFILL_CACHE")
 )
 
 func String(s string) func() string {
@@ -356,6 +358,10 @@ func AsMap() map[string]EnvVar {
 		"HTTP_PROXY":  {"HTTP_PROXY", String("HTTP_PROXY")(), "HTTP proxy"},
 		"HTTPS_PROXY": {"HTTPS_PROXY", String("HTTPS_PROXY")(), "HTTPS proxy"},
 		"NO_PROXY":    {"NO_PROXY", String("NO_PROXY")(), "No proxy"},
+	}
+
+	if runtime.GOOS == "linux" {
+		ret["OLLAMA_PREFILL_CACHE"] = EnvVar{"OLLAMA_PREFILL_CACHE", PrefillCache(), "Experimental: reuse prompt prefixes across llama-server reloads (default: false)"}
 	}
 
 	if runtime.GOOS != "windows" {
