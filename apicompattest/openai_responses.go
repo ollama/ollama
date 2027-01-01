@@ -226,6 +226,22 @@ func checkResponsesStream(problems *problemList, scenario Scenario, body []byte)
 			}
 			if strings.HasSuffix(ev.Name, ".delta") {
 				item.deltaText.WriteString(asString(data["delta"]))
+			} else if ev.Name == "response.function_call_arguments.done" {
+				if item.kind != ToolCall || asString(data["item_id"]) == "" {
+					problems.add("%s: expected a function call with an item_id at output_index %d", where, index)
+					continue
+				}
+				arguments, ok := data["arguments"].(string)
+				if !ok || strings.TrimSpace(arguments) == "" {
+					problems.add("%s: missing or invalid arguments for item %s", where, item.id)
+					continue
+				}
+				got, err := canonicalJSON(arguments)
+				if err != nil {
+					problems.add("%s: invalid arguments for item %s: %v", where, item.id, err)
+				} else if want, err := canonicalJSON(item.deltaText.String()); err != nil || got != want {
+					problems.add("%s: arguments for item %s do not match streamed deltas", where, item.id)
+				}
 			}
 		case ev.Name == "response.completed", ev.Name == "response.incomplete", ev.Name == "response.failed":
 			lastEvent = ev.Name

@@ -189,6 +189,51 @@ func TestResponsesStreamToolCall(t *testing.T) {
 	}
 }
 
+func TestResponsesStreamToolCallArgumentsDone(t *testing.T) {
+	scenario := New("two_tools", Stop, ToolCall, ToolCall)
+	const weather = `{"location":"City 1"}`
+	const clock = `{"timezone":"Zone 2"}`
+	for _, tt := range []struct {
+		name      string
+		arguments any
+		wantError bool
+	}{
+		{"equivalent JSON", ` { "location" : "City \u0031" } `, false},
+		{"conflicting arguments", `{"location":"City 2"}`, true},
+		{"other call's arguments", clock, true},
+		{"invalid JSON", `{"location":`, true},
+		{"not a string", m{"location": "City 1"}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			seq := 0
+			var events []any
+			add := func(name string, fields m) { events = append(events, responsesEvent(&seq, name, fields)...) }
+			first := m{"id": "fc_1", "type": "function_call", "name": "get_weather", "arguments": weather}
+			second := m{"id": "fc_2", "type": "function_call", "name": "get_time", "arguments": clock}
+			add("response.created", m{"response": m{"id": "resp_1", "created_at": 1}})
+			for i, item := range []m{first, second} {
+				add("response.output_item.added", m{"output_index": i, "item": m{"id": item["id"], "type": "function_call", "name": item["name"], "arguments": ""}})
+				add("response.function_call_arguments.delta", m{"output_index": i, "item_id": item["id"], "delta": item["arguments"]})
+			}
+			// The second call finishes its arguments first. Only the first call's done payload varies.
+			add("response.function_call_arguments.done", m{"output_index": 1, "item_id": "fc_2", "arguments": clock})
+			add("response.function_call_arguments.done", m{"output_index": 0, "item_id": "fc_1", "arguments": tt.arguments})
+			add("response.output_item.done", m{"output_index": 0, "item": first})
+			add("response.output_item.done", m{"output_index": 1, "item": second})
+			add("response.completed", m{"response": m{"id": "resp_1", "created_at": 1, "output": []any{first, second}}})
+
+			err := Responses.Check(scenario, true, stream(sse(events...)))
+			if tt.wantError {
+				if err == nil || !strings.Contains(err.Error(), "response.function_call_arguments.done") {
+					t.Errorf("expected arguments.done error, got %v", err)
+				}
+			} else if err != nil {
+				t.Errorf("valid stream rejected: %v", err)
+			}
+		})
+	}
+}
+
 func chatChunk(delta m, finish any) m {
 	return m{"id": "chatcmpl_1", "object": "chat.completion.chunk", "created": 1, "choices": []any{m{"index": 0, "delta": delta, "finish_reason": finish}}}
 }
