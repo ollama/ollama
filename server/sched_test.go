@@ -550,6 +550,108 @@ closeWait:
 	s.loadedMu.Unlock()
 }
 
+// newFullScheduler returns a scheduler with room for one model at a time, and functions
+// that make a model for it and ask it for one. Models stay loaded for an hour.
+func newFullScheduler(t *testing.T) (s *Scheduler, newModel func(name string) (*Model, *mockLlm), request func(m *Model, numCtx int) (chan *runnerRef, func())) {
+	s = InitScheduler(t.Context())
+	s.getGpuFn, s.getSystemInfoFn = getGpuFn, getSystemInfoFn
+	servers := map[string]*mockLlm{}
+	s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, path string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		return servers[path], nil
+	}
+	go s.processPending(t.Context())
+	go s.processCompleted(t.Context())
+
+	newModel = func(name string) (*Model, *mockLlm) {
+		b := newScenarioRequestWithContext(t, t.Context(), name, 10*format.GigaByte, nil, map[ml.DeviceID]uint64{{Library: "Metal"}: 20 * format.GigaByte}, 32768)
+		servers[b.req.model.ModelPath] = b.srv
+		return b.req.model, b.srv
+	}
+	request = func(m *Model, numCtx int) (chan *runnerRef, func()) {
+		ctx, finish := context.WithCancel(t.Context())
+		opts := api.DefaultOptions()
+		opts.NumCtx = numCtx
+		runner, _ := s.getRunner(ctx, m, opts, &api.Duration{Duration: time.Hour}, false, nil)
+		synctest.Wait()
+		return runner, func() {
+			finish()
+			synctest.Wait()
+		}
+	}
+	return s, newModel, request
+}
+
+// A model that needs room is next, even if the busy one keeps getting requests.
+func TestSchedWaitingModelGetsItsTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, newModel, request := newFullScheduler(t)
+		busy, _ := newModel("busy")
+		other, _ := newModel("other")
+
+		first, finishFirst := request(busy, 4096)
+		require.Len(t, first, 1)
+		waiting, finishWaiting := request(other, 4096)
+		require.Empty(t, waiting, "there is only room for one model")
+		second, finishSecond := request(busy, 4096)
+		defer finishSecond()
+		require.Empty(t, second, "the other model was first")
+
+		finishFirst()
+		require.Len(t, waiting, 1)
+		require.Empty(t, second)
+
+		finishWaiting()
+		require.Len(t, second, 1)
+	})
+}
+
+// If a request doesn't need the room anymore, the busy model stays and takes requests again.
+func TestSchedBusyModelStays(t *testing.T) {
+	for _, name := range []string{"longer context canceled", "other model canceled", "running MLX model canceled", "another model made room"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, newModel, request := newFullScheduler(t)
+				busy, busyServer := newModel("busy")
+				other, otherServer := newModel("other")
+				switch name {
+				case "longer context canceled":
+					other = busy
+				case "running MLX model canceled":
+					other = &Model{ShortName: "mlx", Config: model.ConfigV2{ModelFormat: "safetensors", Capabilities: []string{"completion"}}}
+					otherServer.modelPath = "mlx"
+				}
+
+				first, finishFirst := request(busy, 4096)
+				require.Len(t, first, 1)
+				if other.IsMLX() {
+					s.activeLoading = otherServer
+				}
+				waiting, finishWaiting := request(other, 8192)
+				require.Empty(t, waiting, "there is no room")
+				second, finishSecond := request(busy, 4096)
+				require.Empty(t, second, "the other request was first")
+
+				if name == "another model made room" {
+					busyServer.vramByGPU = nil
+					s.unloadedCh <- struct{}{}
+					synctest.Wait()
+					require.Len(t, waiting, 1)
+				} else {
+					finishWaiting()
+					require.Empty(t, waiting)
+					require.Nil(t, s.activeLoading)
+					require.Equal(t, other != busy, otherServer.closeCalled.Load())
+				}
+				require.Len(t, second, 1)
+
+				finishFirst()
+				finishSecond()
+				require.False(t, busyServer.closeCalled.Load(), "it still has an hour to go")
+			})
+		})
+	}
+}
+
 func TestSchedGetRunner(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 3*time.Second)
 	defer done()
@@ -2315,7 +2417,55 @@ func TestSchedReservesMemoryFitCannotSee(t *testing.T) {
 	}
 }
 
-func TestSchedRuntimeOOMAttribution(t *testing.T) {
+func TestSchedCancelIdleEvictionCompletesCleanly(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := InitScheduler(ctx)
+
+	existingModel := &Model{ModelPath: "/tmp/existing.gguf"}
+	existingLlama := &mockLlm{modelPath: existingModel.ModelPath}
+	existing := &runnerRef{
+		modelKey:        schedulerModelKey(existingModel),
+		modelPath:       existingModel.ModelPath,
+		llama:           existingLlama,
+		sessionDuration: time.Hour,
+		Options:         &api.Options{},
+	}
+	existing.model.Store(existingModel)
+	s.loaded[existing.modelKey] = existing
+
+	// Evicting an idle runner permanently expires it rather than racing with a
+	// queued expiredCh event when the pending request cancels.
+	pendingCtx, cancelPending := context.WithCancel(ctx)
+	evictRequested := make(chan struct{})
+	s.loadFn = func(*LlmRequest, ml.SystemInfo, []ml.DeviceInfo, bool) bool {
+		close(evictRequested)
+		return true
+	}
+	s.getGpuFn = getGpuFn
+	s.getSystemInfoFn = getSystemInfoFn
+
+	go s.processPending(ctx)
+	pendingModel := &Model{ModelPath: "/tmp/pending.gguf"}
+	s.getRunner(pendingCtx, pendingModel, api.DefaultOptions(), nil, false, nil)
+
+	<-evictRequested
+	require.Eventually(t, func() bool { return len(s.expiredCh) == 1 }, time.Second, time.Millisecond)
+	cancelPending()
+
+	// Starting processCompleted drains expiredCh and unloads existing cleanly without
+	// leaving it in an orphaned timerless state.
+	go s.processCompleted(ctx)
+	require.Eventually(t, func() bool {
+		s.loadedMu.Lock()
+		defer s.loadedMu.Unlock()
+		_, loaded := s.loaded[existing.modelKey]
+		return !loaded
+	}, time.Second, time.Millisecond)
+	require.True(t, existingLlama.closeCalled.Load())
+}
+
+func TestSchedRuntimeOOMAttributionAndNoRescue(t *testing.T) {
 	s := InitScheduler(t.Context())
 	oomErr := errors.New("cudaMalloc failed: out of memory")
 
@@ -2336,12 +2486,16 @@ func TestSchedRuntimeOOMAttribution(t *testing.T) {
 	s.expireRunnersForRuntimeOOM(missingModel, oomErr)
 	require.Empty(t, s.leaveFree)
 	require.Empty(t, s.expiredCh)
+	require.False(t, other.unloading)
 	require.Equal(t, time.Hour, other.sessionDuration)
 
+	// Busy runner hit by runtime OOM must be marked unloading so keep_alive cannot rescue it.
 	other.refCount = 1
 	s.expireRunnersForRuntimeOOM(otherModel, oomErr)
+	require.True(t, other.unloading)
 	require.Equal(t, time.Duration(0), other.sessionDuration)
 	require.Equal(t, uint64(3*format.GibiByte), s.leaveFree[other.modelKey])
+	require.True(t, other.needsReload(t.Context(), &LlmRequest{model: otherModel}))
 }
 
 func TestSchedRuntimeOOMDiscreteGPUInSmallContainer(t *testing.T) {

@@ -38,7 +38,6 @@ type LlmRequest struct {
 	sessionDuration *api.Duration
 	successCh       chan *runnerRef
 	errCh           chan error
-	schedAttempts   uint
 
 	// numCtxAuto is true when the request, model and environment don't set a
 	// context length. The model then gets the most that fits, and NumCtx is the
@@ -291,15 +290,15 @@ func (s *Scheduler) processPending(ctx context.Context) {
 			return
 		case pending := <-s.pendingReqCh:
 			// Block other requests until we get this pending request running
-			pending.schedAttempts++
-
-			if pending.ctx.Err() != nil {
-				slog.Debug("pending request cancelled or timed out, skipping scheduling")
-				continue
-			}
 			logutil.Trace("processing incoming request", "model", pending.model.ModelPath)
 
 			for {
+				if pending.ctx.Err() != nil {
+					slog.Debug("pending request cancelled or timed out, skipping scheduling")
+					s.stopLoading() // an MLX runner may be waiting for room
+					break
+				}
+
 				var runnerToExpire *runnerRef
 				pendingKey := schedulerModelKey(pending.model)
 				s.loadedMu.Lock()
@@ -364,27 +363,8 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					slog.Debug("runner to expire was nil, retrying")
 					continue
 				}
-				// Trigger an expiration to unload once it's done
-				runnerToExpire.refMu.Lock()
-				slog.Debug("resetting model to expire immediately to make room", "runner", runnerToExpire, "refCount", runnerToExpire.refCount)
-				if runnerToExpire.expireTimer != nil {
-					runnerToExpire.expireTimer.Stop()
-					runnerToExpire.expireTimer = nil
-				}
-				runnerToExpire.sessionDuration = 0
-				if runnerToExpire.refCount <= 0 {
-					s.expiredCh <- runnerToExpire
-				}
-				runnerToExpire.refMu.Unlock()
-				// Wait for the unload to happen
-				slog.Debug("waiting for pending requests to complete and unload to occur", "runner", runnerToExpire)
-				select {
-				case <-ctx.Done():
-					slog.Debug("shutting down scheduler pending loop")
+				if !s.evict(ctx, pending.ctx, runnerToExpire) {
 					return
-				case <-s.unloadedCh:
-					slog.Debug("unload completed", "runner", runnerToExpire)
-					continue
 				}
 			}
 		case <-s.unloadedCh:
@@ -413,30 +393,13 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 			runner.refMu.Lock()
 			runner.refCount--
 			if runner.refCount <= 0 {
-				if runner.sessionDuration <= 0 {
-					slog.Debug("runner with zero duration has gone idle, expiring to unload", "runner", runner)
-					if runner.expireTimer != nil {
-						runner.expireTimer.Stop()
-						runner.expireTimer = nil
-					}
+				if runner.unloading || runner.sessionDuration <= 0 {
+					slog.Debug("runner has gone idle, expiring to unload", "runner", runner)
+					runner.unloading = true
 					s.expiredCh <- runner
-				} else if runner.expireTimer == nil {
-					slog.Debug("runner with non-zero duration has gone idle, adding timer", "runner", runner, "duration", runner.sessionDuration)
-					runner.expireTimer = time.AfterFunc(runner.sessionDuration, func() {
-						slog.Debug("timer expired, expiring to unload", "runner", runner)
-						runner.refMu.Lock()
-						defer runner.refMu.Unlock()
-						if runner.expireTimer != nil {
-							runner.expireTimer.Stop()
-							runner.expireTimer = nil
-						}
-						s.expiredCh <- runner
-					})
-					runner.expiresAt = time.Now().Add(runner.sessionDuration)
 				} else {
-					slog.Debug("runner with non-zero duration has gone idle, resetting timer", "runner", runner, "duration", runner.sessionDuration)
-					runner.expireTimer.Reset(runner.sessionDuration)
-					runner.expiresAt = time.Now().Add(runner.sessionDuration)
+					slog.Debug("runner with non-zero duration has gone idle, starting timer", "runner", runner, "duration", runner.sessionDuration)
+					s.startExpireTimerLocked(runner)
 				}
 			}
 			slog.Debug("after processing request finished event", "runner", runner, "refCount", runner.refCount)
@@ -774,7 +737,7 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 				slog.Error("error loading MLX runner", "error", err)
 				req.errCh <- err
 				slog.Debug("triggering expiration for failed load", "runner", runner)
-				s.expiredCh <- runner
+				s.expireLocked(runner)
 				return
 			}
 		}
@@ -1116,6 +1079,7 @@ type runnerRef struct {
 	unloaded     func()
 	pid          int
 	loading      bool          // True only during initial load, then false forever
+	unloading    bool          // Has to make room, so new requests wait for their turn
 	gpus         []ml.DeviceID // Recorded at time of provisioning
 	discreteGPUs bool          // True if all devices are discrete GPUs - used to skip VRAM recovery check for iGPUs
 	runner       string
@@ -1158,6 +1122,73 @@ func (runner *runnerRef) unload() {
 	runner.contextShift = false
 }
 
+// evict unloads victim (or waits for it to finish if busy) until an unload completes
+// or pendingCtx/ctx is canceled. Returns false only when the scheduler is shutting down.
+func (s *Scheduler) evict(ctx, pendingCtx context.Context, victim *runnerRef) bool {
+	victim.refMu.Lock()
+	slog.Debug("resetting model to expire immediately to make room", "runner", victim, "refCount", victim.refCount)
+	if victim.refCount <= 0 {
+		s.expireLocked(victim)
+	} else {
+		victim.unloading = true
+	}
+	victim.refMu.Unlock()
+
+	defer func() {
+		victim.refMu.Lock()
+		if victim.refCount > 0 && victim.sessionDuration > 0 {
+			victim.unloading = false
+		}
+		victim.refMu.Unlock()
+	}()
+
+	slog.Debug("waiting for pending requests to complete and unload to occur", "runner", victim)
+	select {
+	case <-ctx.Done():
+		slog.Debug("shutting down scheduler pending loop")
+		return false
+	case <-pendingCtx.Done():
+		return true
+	case <-s.unloadedCh:
+		slog.Debug("unload completed", "runner", victim)
+		return true
+	}
+}
+
+// expireLocked marks runner to unload permanently once idle. Caller must hold runner.refMu.
+func (s *Scheduler) expireLocked(runner *runnerRef) {
+	if runner.expireTimer != nil {
+		runner.expireTimer.Stop()
+		runner.expireTimer = nil
+	}
+	runner.sessionDuration = 0
+	if runner.unloading {
+		return
+	}
+	runner.unloading = true
+	if runner.refCount <= 0 {
+		s.expiredCh <- runner
+	}
+}
+
+// startExpireTimerLocked starts the timer that unloads runner. It has none, because
+// useLoadedRunner stops it. Caller must hold runner.refMu.
+func (s *Scheduler) startExpireTimerLocked(runner *runnerRef) {
+	var timer *time.Timer
+	timer = time.AfterFunc(runner.sessionDuration, func() {
+		slog.Debug("timer expired, expiring to unload", "runner", runner)
+		runner.refMu.Lock()
+		defer runner.refMu.Unlock()
+		if runner.expireTimer != timer {
+			return
+		}
+		runner.expireTimer = nil
+		s.expireLocked(runner)
+	})
+	runner.expireTimer = timer
+	runner.expiresAt = time.Now().Add(runner.sessionDuration)
+}
+
 func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool {
 	return runner.reloadReason(ctx, req) != ""
 }
@@ -1175,6 +1206,9 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 
 	if runner.Options == nil {
 		return "runner has no options"
+	}
+	if runner.unloading {
+		return "it has to make room for an earlier request"
 	}
 
 	// Don't reload runner if num_gpu=-1 was provided
@@ -1402,14 +1436,7 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 	slog.Warn("runtime OOM detected; expiring loaded models to clear memory before next request", "model", modelKey, "error", err)
 	for _, runner := range runners {
 		runner.refMu.Lock()
-		if runner.expireTimer != nil {
-			runner.expireTimer.Stop()
-			runner.expireTimer = nil
-		}
-		runner.sessionDuration = 0
-		if runner.refCount <= 0 {
-			s.expiredCh <- runner
-		}
+		s.expireLocked(runner)
 		runner.refMu.Unlock()
 	}
 }
@@ -1498,14 +1525,7 @@ func (s *Scheduler) expireRunner(model *Model) {
 	for _, runner := range runners {
 		runner.refMu.Lock()
 		runner.expiresAt = time.Now()
-		if runner.expireTimer != nil {
-			runner.expireTimer.Stop()
-			runner.expireTimer = nil
-		}
-		runner.sessionDuration = 0
-		if runner.refCount <= 0 {
-			s.expiredCh <- runner
-		}
+		s.expireLocked(runner)
 		runner.refMu.Unlock()
 	}
 }
