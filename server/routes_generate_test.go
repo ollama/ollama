@@ -2623,6 +2623,53 @@ func TestChatWithPromptEndingInThinkTag(t *testing.T) {
 		"The answer is 4.",
 		true)
 
+	t.Run("logprobs across a split thinking tag", func(t *testing.T) {
+		tokens := []string{"reason", "</thi", "nk>", "\n", "answer"}
+		mock.CompletionFn = func(_ context.Context, _ llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
+			for _, token := range tokens {
+				fn(llm.CompletionResponse{
+					Content:  token,
+					Logprobs: []llm.Logprob{{TokenLogprob: llm.TokenLogprob{Token: token, Logprob: -0.5}}},
+				})
+			}
+			fn(llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonStop})
+			return nil
+		}
+
+		for _, stream := range []bool{true, false} {
+			w := createRequest(t, s.ChatHandler, api.ChatRequest{
+				Model:    "test-thinking",
+				Messages: []api.Message{{Role: "user", Content: "Hello"}},
+				Think:    &api.ThinkValue{Value: true},
+				Logprobs: true,
+				Stream:   &stream,
+			})
+			if w.Code != http.StatusOK {
+				t.Fatalf("stream=%t: status %d: %s", stream, w.Code, w.Body)
+			}
+
+			var got []string
+			var thinking, content strings.Builder
+			for dec := json.NewDecoder(w.Body); dec.More(); {
+				var resp api.ChatResponse
+				if err := dec.Decode(&resp); err != nil {
+					t.Fatal(err)
+				}
+				thinking.WriteString(resp.Message.Thinking)
+				content.WriteString(resp.Message.Content)
+				for _, lp := range resp.Logprobs {
+					got = append(got, lp.Token)
+				}
+			}
+			if thinking.String() != "reason" || content.String() != "answer" {
+				t.Errorf("stream=%t: thinking %q, content %q", stream, thinking.String(), content.String())
+			}
+			if diff := cmp.Diff(tokens, got); diff != "" {
+				t.Errorf("stream=%t: logprob tokens (-want +got):\n%s", stream, diff)
+			}
+		}
+	})
+
 	// Test streaming response with template-added <think>
 	t.Run("streaming with thinking", func(t *testing.T) {
 		var wg sync.WaitGroup
