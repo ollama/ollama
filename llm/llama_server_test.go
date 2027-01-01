@@ -2414,6 +2414,62 @@ func TestAppendFlashAttentionArgs(t *testing.T) {
 	}
 }
 
+func TestUsableKVCacheType(t *testing.T) {
+	llama := gguftest.KV{
+		"general.architecture":       "llama",
+		"llama.embedding_length":     uint32(4096),
+		"llama.attention.head_count": uint32(32),
+	}
+	kimi := gguftest.KV{
+		"general.architecture":             "kimi-linear",
+		"kimi-linear.embedding_length":     uint32(2304),
+		"kimi-linear.attention.head_count": uint32(32),
+	}
+	headSizes := func(key, value, keySWA, valueSWA uint32) gguftest.KV {
+		return gguftest.KV{
+			"general.architecture":              "gemma4",
+			"gemma4.embedding_length":           uint32(2304),
+			"gemma4.attention.head_count":       uint32(32),
+			"gemma4.attention.key_length":       key,
+			"gemma4.attention.value_length":     value,
+			"gemma4.attention.key_length_swa":   keySWA,
+			"gemma4.attention.value_length_swa": valueSWA,
+		}
+	}
+
+	tests := []struct {
+		name           string
+		kvct           string
+		kv             gguftest.KV
+		flashAttention ml.FlashAttentionType
+		want           string
+	}{
+		{"unset", "", llama, ml.FlashAttentionAuto, ""},
+		{"quantized with automatic flash attention", "q8_0", llama, ml.FlashAttentionAuto, "q8_0"},
+		{"quantized with flash attention on", "q4_0", llama, ml.FlashAttentionEnabled, "q4_0"},
+		{"quantized with flash attention off", "q8_0", llama, ml.FlashAttentionDisabled, ""},
+		{"not quantized with flash attention off", "bf16", llama, ml.FlashAttentionDisabled, "bf16"},
+		{"unknown type", "q4_k_m", llama, ml.FlashAttentionAuto, ""},
+		{"head size from embedding length", "q8_0", kimi, ml.FlashAttentionAuto, ""},
+		{"head size does not matter unquantized", "f16", kimi, ml.FlashAttentionAuto, "f16"},
+		{"explicit head sizes", "q8_0", headSizes(512, 512, 256, 256), ml.FlashAttentionAuto, "q8_0"},
+		{"key size", "q8_0", headSizes(72, 512, 256, 256), ml.FlashAttentionAuto, ""},
+		{"value size", "q8_0", headSizes(512, 72, 256, 256), ml.FlashAttentionAuto, ""},
+		{"sliding window key size", "q8_0", headSizes(512, 512, 72, 256), ml.FlashAttentionAuto, ""},
+		{"sliding window value size", "q8_0", headSizes(512, 512, 256, 72), ml.FlashAttentionAuto, ""},
+		{"no attention heads", "q8_0", gguftest.KV{"general.architecture": "mamba", "mamba.embedding_length": uint32(768), "mamba.attention.head_count": uint32(0)}, ml.FlashAttentionAuto, "q8_0"},
+		{"grok", "q8_0", gguftest.KV{"general.architecture": "grok", "grok.embedding_length": uint32(6144), "grok.attention.head_count": uint32(48)}, ml.FlashAttentionEnabled, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := usableKVCacheType(tt.kvct, loadTestGGUF(t, tt.kv).KV(), tt.flashAttention); got != tt.want {
+				t.Fatalf("usableKVCacheType = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAppendMainGPUArgs(t *testing.T) {
 	tests := []struct {
 		name string

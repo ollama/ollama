@@ -402,7 +402,8 @@ To use quantized K/V cache with Ollama you can set the following environment var
 
 <Note>
   Currently this is a global option - meaning all models will run with the
-  specified quantization type.
+  specified quantization type. Ollama uses `f16` instead for models that don't
+  support it, or if Flash Attention is disabled.
 </Note>
 
 The currently available K/V cache quantization types are:
