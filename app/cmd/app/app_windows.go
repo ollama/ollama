@@ -129,15 +129,22 @@ func restartAfterUpdate(_ string) error {
 	return nil
 }
 
+// useRealPixels keeps Windows from scaling what this goroutine shows or
+// measures, until the function it returns is called. Otherwise messages look
+// blurry and windows seem smaller on scaled displays.
+func useRealPixels() func() {
+	runtime.LockOSThread()
+	previous, _, _ := procSetThreadDpiAwarenessContext.Call(dpiAwarenessPerMonitorV2)
+	return func() {
+		procSetThreadDpiAwarenessContext.Call(previous)
+		runtime.UnlockOSThread()
+	}
+}
+
 func showUpdateError(message string) {
 	text, _ := windows.UTF16PtrFromString(message)
 	title, _ := windows.UTF16PtrFromString("Ollama update")
-	// Without this, Windows stretches the message on scaled displays and it
-	// looks blurry.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	previous, _, _ := procSetThreadDpiAwarenessContext.Call(dpiAwarenessPerMonitorV2)
-	defer procSetThreadDpiAwarenessContext.Call(previous)
+	defer useRealPixels()()
 	// Stay above our own window, which can finish loading after this opens.
 	_, _ = windows.MessageBox(0, text, title, mbIconWarning|mbSetForeground|mbTopmost)
 }

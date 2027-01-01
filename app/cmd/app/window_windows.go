@@ -173,6 +173,7 @@ func windowForUpdate() string {
 		return ""
 	}
 	state := restartWindow{Page: view}
+	defer useRealPixels()()
 	p := windowPlacement{}
 	p.length = uint32(unsafe.Sizeof(p))
 	if ok, _, _ := procGetWindowPlacement.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&p))); ok != 0 {
