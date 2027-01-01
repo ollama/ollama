@@ -236,52 +236,62 @@ func kimiCodeRemoveOwnedSections(text string, aliases map[string]bool) (string, 
 	parser.Reset([]byte(text))
 	var out strings.Builder
 	var table []string
-	offset, sectionStart := 0, -1
+	offset, sectionStart, contentEnd := 0, -1, 0
 	ownedSection := false
 	remove := func(start, end int) {
 		out.WriteString(text[offset:start])
 		offset = end
 	}
+	lineEnd := func(pos int) int {
+		if newline := strings.IndexByte(text[pos:], '\n'); newline >= 0 {
+			return pos + newline + 1
+		}
+		return len(text)
+	}
+	// Comments after the last setting belong to the user, not to our section.
+	removeSection := func(end int) {
+		if before, _, found := strings.Cut(text[contentEnd:end], "#"); found {
+			end = contentEnd + strings.LastIndexByte(before, '\n') + 1
+		}
+		remove(sectionStart, end)
+	}
 	for parser.NextExpression() {
 		expr := parser.Expression()
 		var path []string
 		keys := expr.Key()
-		start := -1
+		start, keyEnd := -1, 0
 		for keys.Next() {
 			key := keys.Node()
 			if start < 0 {
 				start = int(key.Raw.Offset)
 			}
 			path = append(path, string(key.Data))
+			keyEnd = int(key.Raw.Offset + key.Raw.Length)
 		}
 		switch expr.Kind {
 		case unstable.Table, unstable.ArrayTable:
 			start = strings.LastIndexByte(text[:start], '\n') + 1
 			if ownedSection {
-				remove(sectionStart, start)
+				removeSection(start)
 			}
 			table = path
 			sectionStart = start
+			contentEnd = lineEnd(keyEnd)
 			ownedSection = kimiCodeOwnsPath(path, aliases)
 		case unstable.KeyValue:
+			contentEnd = lineEnd(int(expr.Raw.Offset + expr.Raw.Length))
 			if ownedSection || !kimiCodeOwnsPath(append(slices.Clone(table), path...), aliases) {
 				continue
 			}
 			start = strings.LastIndexByte(text[:start], '\n') + 1
-			end := int(expr.Raw.Offset + expr.Raw.Length)
-			if newline := strings.IndexByte(text[end:], '\n'); newline >= 0 {
-				end += newline + 1
-			} else {
-				end = len(text)
-			}
-			remove(start, end)
+			remove(start, contentEnd)
 		}
 	}
 	if err := parser.Error(); err != nil {
 		return "", err
 	}
 	if ownedSection {
-		remove(sectionStart, len(text))
+		removeSection(len(text))
 	}
 	out.WriteString(text[offset:])
 	return out.String(), nil
