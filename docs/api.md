@@ -1685,6 +1685,8 @@ Advanced parameters:
 - `keep_alive`: controls how long the model will stay loaded into memory following the request (default: `5m`)
 - `dimensions`: number of dimensions for the embedding
 
+To find the embedding dimension a model produces, call [Show Model Information](#show-model-information) and read the model's `*.embedding_length` value from `model_info` (for example, `llama.embedding_length` in the response above). Models that support configurable dimensions can then be asked for a specific size with the `dimensions` parameter.
+
 ### Examples
 
 #### Request
