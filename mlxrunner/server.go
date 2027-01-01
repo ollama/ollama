@@ -32,6 +32,7 @@ func Execute(args []string) error {
 		modelName        string
 		port             int
 		requestedContext int
+		otherModels      int64
 		parentPipe       bool
 	)
 
@@ -39,6 +40,7 @@ func Execute(args []string) error {
 	flagSet.StringVar(&modelName, "model", "", "Model name")
 	flagSet.IntVar(&port, "port", 0, "Port to listen on")
 	flagSet.IntVar(&requestedContext, "ctx-size", 0, "Context size to report and plan for, or 0 for the most that fits")
+	flagSet.Int64Var(&otherModels, "other-models", 0, "Memory that the loaded models use on this GPU")
 	flagSet.BoolVar(&parentPipe, "parent-pipe", false, "Stop when the parent closes stdin")
 	_ = flagSet.Bool("verbose", false, "Enable debug logging")
 	flagSet.Parse(args)
@@ -53,14 +55,14 @@ func Execute(args []string) error {
 		}()
 	}
 
-	if err := run(runnerCtx, modelName, port, requestedContext); err != nil {
+	if err := run(runnerCtx, modelName, port, requestedContext, otherModels); err != nil {
 		return err
 	}
 	slog.Info("MLX runner stopped")
 	return finishProcess()
 }
 
-func run(runnerCtx context.Context, modelName string, port, requestedContext int) error {
+func run(runnerCtx context.Context, modelName string, port, requestedContext int, otherModels int64) error {
 	worker, err := mlxthread.Start("mlxrunner", func() error {
 		if err := mlx.CheckInit(); err != nil {
 			return fmt.Errorf("MLX not available: %w", err)
@@ -98,6 +100,7 @@ func run(runnerCtx context.Context, modelName string, port, requestedContext int
 
 	runner := Runner{
 		requestedContext: requestedContext,
+		otherModels:      otherModels,
 		parallel:         int(envconfig.NumParallel()),
 		Requests:         make(chan queuedRequest),
 		mlxThread:        worker,
@@ -134,6 +137,7 @@ func run(runnerCtx context.Context, modelName string, port, requestedContext int
 			Status:        0,
 			Progress:      100,
 			ContextLength: runner.servingContext,
+			FullMemory:    runner.fullMemory,
 			Memory:        memoryCache.Memory(),
 		}
 		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {

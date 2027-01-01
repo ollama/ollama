@@ -58,9 +58,9 @@ func TestClientCompletionContextError(t *testing.T) {
 }
 
 func TestClientUsesFirstSupportedGPU(t *testing.T) {
-	amd := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "ROCm", ID: "0"}, FreeMemory: 16 << 30}
-	nvidia := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, FreeMemory: 8 << 30}
-	second := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, FreeMemory: 16 << 30}
+	amd := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "ROCm", ID: "0"}, TotalMemory: 16 << 30, FreeMemory: 16 << 30}
+	nvidia := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 8 << 30, FreeMemory: 8 << 30}
+	second := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, TotalMemory: 16 << 30, FreeMemory: 16 << 30}
 	c := &Client{client: http.DefaultClient}
 	c.memory.Store(10 << 30)
 
@@ -76,6 +76,42 @@ func TestClientUsesFirstSupportedGPU(t *testing.T) {
 		if got := c.VRAMByGPU(gpu.DeviceID); got != want {
 			t.Errorf("uses %d bytes on %v, want %d", got, gpu.DeviceID, want)
 		}
+	}
+}
+
+// A running model shares its GPU only if its full context fits next to the others.
+func TestClientLoadChecksFullContext(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		name       string
+		library    string
+		free       uint64 // of 24 GiB, next to 4 GiB of other models and 8 GiB of its own
+		numCtx     int
+		fullMemory uint64
+		want       error
+	}{
+		{"fits", "CUDA", 12 * gib, 0, 18 * gib, nil},
+		{"doesn't fit", "CUDA", 12 * gib, 0, 21 * gib, llm.ErrLoadRequiredFull},
+		{"other programs use memory too", "CUDA", 6 * gib, 0, 18 * gib, llm.ErrLoadRequiredFull},
+		{"fits on a Mac", "Metal", 20 * gib, 0, 18 * gib, nil},
+		{"doesn't fit on a Mac", "Metal", 20 * gib, 0, 21 * gib, llm.ErrLoadRequiredFull},
+		{"context length is set", "CUDA", 12 * gib, 4096, 21 * gib, nil},
+		{"doesn't know, like embedding models", "CUDA", 12 * gib, 0, 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				json.NewEncoder(w).Encode(statusResponse{Memory: 8 * gib, FullMemory: tc.fullMemory})
+			}))
+			defer srv.Close()
+			c := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client(), numCtx: tc.numCtx, cmd: &exec.Cmd{}, done: make(chan struct{})}
+			gpu := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: tc.library, ID: "0"}, TotalMemory: 24 * gib, FreeMemory: tc.free, LoadedMemory: 4 * gib}
+			if _, err := c.Load(t.Context(), ml.SystemInfo{}, []ml.DeviceInfo{gpu}, true); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if _, err := c.Load(t.Context(), ml.SystemInfo{}, []ml.DeviceInfo{gpu}, false); err != nil {
+				t.Fatalf("with nothing left to unload: %v", err)
+			}
+		})
 	}
 }
 

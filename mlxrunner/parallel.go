@@ -91,7 +91,7 @@ func (r *Runner) configureContext() {
 	if r.cacheContextBytes <= 0 {
 		return
 	}
-	available, err := availableMemory()
+	available, err := availableMemory(r.otherModels)
 	if err != nil {
 		slog.Warn("Unable to read free GPU memory; reporting the full context", "error", err)
 		return
@@ -103,15 +103,17 @@ func (r *Runner) configureContext() {
 		return
 	}
 	r.servingContext = servingContextLength(r.contextLength, bytesPerToken, available)
+	r.fullMemory = uint64(int64(mlx.ActiveMemory()) + servingWorkspace + int64(r.contextLength)*bytesPerToken)
 	slog.Info("MLX context", "context_length", r.servingContext, "max", r.contextLength, "available", available, "cache_per_token", cache, "scratch_per_token", scratch)
 }
 
-// availableMemory returns how much more memory this process can use on the GPU.
-func availableMemory() (int64, error) {
+// availableMemory returns how much more memory this process can use on the GPU,
+// without the other models. A Mac doesn't count what they use.
+func availableMemory(otherModels int64) (int64, error) {
 	overhead := int64(envconfig.GpuOverhead())
 	if mlx.CUDAIsAvailable() {
 		free, err := mlx.FreeMemory()
-		return int64(free) - overhead, err
+		return int64(free) + otherModels - overhead, err
 	}
 	limit, err := mlx.MaxRecommendedWorkingSetSize()
 	return int64(limit) - int64(mlx.ActiveMemory()) - overhead, err
@@ -148,7 +150,7 @@ func (r *Runner) configureParallelism() {
 	if !mlx.MetalIsAvailable() || r.fullContextBytes <= 0 {
 		return
 	}
-	available, err := availableMemory()
+	available, err := availableMemory(r.otherModels)
 	if err != nil {
 		return
 	}
