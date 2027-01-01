@@ -117,4 +117,5 @@ Pass an array of strings to `input`.
 
 - Use cosine similarity for most semantic search use cases.
 - Use the same embedding model for both indexing and querying.
+- Inputs longer than the [context length](/context-length) the model is loaded with are cut. `prompt_eval_count` in the response says how many tokens were read. Set `truncate` to `false` to get an error instead.
 

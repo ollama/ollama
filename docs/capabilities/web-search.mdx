@@ -305,7 +305,7 @@ These updates highlight Ollama's focus on efficiency, performance, and expanded 
 
 ### Context length and agents
 
-Web search results can return thousands of tokens. It is recommended to increase the context length of the model to at least ~32000 tokens. Search agents work best with full context length. [Ollama's cloud models](https://docs.ollama.com/cloud) run at the full context length.
+Web search results can return thousands of tokens, so search agents work best with a long [context](/context-length). Ollama uses the longest one that fits in memory, and `ollama ps` shows it. [Ollama's cloud models](https://docs.ollama.com/cloud) run at the full context length.
 
 ## MCP Server
 

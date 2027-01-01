@@ -51,6 +51,12 @@ For build prerequisites, platform notes, and backend selection, see the
   memory/offload log lines, `system_info:`, flash-attention logging,
   `--main-gpu`, split-mode behavior, and scheduler-sensitive flags consumed by
   `llm/llama_server.go` or `server/sched.go`.
+- Context fitting (`common/fit.cpp`, `llm/llama_server.go`, `server/sched.go`):
+  `--fit-ctx`, `LLAMA_ARG_FIT_TARGET`, and `--cache-ram` semantics (Ollama
+  strips `LLAMA_ARG_CTX_SIZE`), GPU-before-CPU backend load ordering (`cmd.Dir`
+  so projector memory targets the right device), host-RAM assumptions for CPU
+  and shared-RAM Linux GPUs, the `cannot meet free memory target` log line, and
+  per-slot `default_generation_settings.n_ctx` from `/props`.
 - Streaming: any new SSE frame shape, heartbeat, keepalive ping, completion
   marker, or response cadence on paths Ollama parses directly.
 - Model and conversion surfaces: new architectures, tensor names, GGUF
