@@ -396,7 +396,7 @@ func runAllMiniLMEmbedTruncate(t *testing.T) {
 			},
 		},
 		{
-			name: "input after truncate error",
+			name: "automatic context",
 			request: api.EmbedRequest{
 				Model:    "all-minilm",
 				Input:    "why is the sky blue?",
@@ -404,7 +404,9 @@ func runAllMiniLMEmbedTruncate(t *testing.T) {
 				Options:  map[string]any{"num_ctx": 0},
 			},
 			check: func(t *testing.T, res *api.EmbedResponse, err error) {
-				requireEmbedErrorContainsAny(t, err, "input after truncation exceeds maximum context length", "input exceeds maximum context length and cannot be truncated further")
+				if err != nil {
+					t.Fatal(err)
+				}
 			},
 		},
 		{

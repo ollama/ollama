@@ -112,7 +112,6 @@ var mode string = gin.DebugMode
 type Server struct {
 	addr          net.Addr
 	sched         *Scheduler
-	defaultNumCtx int
 	requestLogger *inferenceRequestLogger
 	modelCaches   *modelCaches
 	metrics       metrics.Metrics
@@ -135,26 +134,20 @@ func init() {
 
 var errRequired = errors.New("is required")
 
-func (s *Server) modelOptions(model *Model, requestOpts map[string]any) (api.Options, error) {
-	return s.modelOptionsWithEmbeddingBatchDefault(model, requestOpts, shouldApplyEmbeddingBatchDefault(model, requestOpts))
-}
-
-func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts map[string]any, applyEmbeddingBatchDefault bool) (api.Options, error) {
+func (s *Server) modelOptions(m *Model, requestOpts map[string]any) (api.Options, error) {
 	opts := api.DefaultOptions()
-	if opts.NumCtx == 0 {
-		opts.NumCtx = s.defaultNumCtx
-	}
+	opts.NumBatch = 0 // automatic, unless the model or request sets it
 
 	// api.Options stores defaulted values, so lower layers cannot distinguish
 	// an unset draft_num_predict from the default. Track that while we still
 	// have the raw model/request option maps.
 	draftNumPredictSet := hasOption(requestOpts, "draft_num_predict")
-	if model != nil {
-		draftNumPredictSet = draftNumPredictSet || hasOption(model.Options, "draft_num_predict")
-		if err := opts.FromMap(model.GenerationDefaults); err != nil {
+	if m != nil {
+		draftNumPredictSet = draftNumPredictSet || hasOption(m.Options, "draft_num_predict")
+		if err := opts.FromMap(m.GenerationDefaults); err != nil {
 			return api.Options{}, err
 		}
-		if err := opts.FromMap(model.Options); err != nil {
+		if err := opts.FromMap(m.Options); err != nil {
 			return api.Options{}, err
 		}
 	}
@@ -164,11 +157,11 @@ func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts
 		return api.Options{}, err
 	}
 
-	if applyEmbeddingBatchDefault {
+	if shouldApplyEmbeddingBatchDefault(m, requestOpts) {
 		opts.NumBatch = llm.DefaultEmbeddingNumBatch
 	}
 
-	if model != nil && model.DraftPath == "" && !draftNumPredictSet {
+	if m != nil && m.DraftPath == "" && !draftNumPredictSet {
 		opts.DraftNumPredict = 0
 	}
 
@@ -185,9 +178,9 @@ func shouldApplyEmbeddingBatchDefault(m *Model, requestOpts map[string]any) bool
 	return m.ModelPath != "" && m.CheckCapabilities(model.CapabilityEmbedding) == nil
 }
 
+// hasOption reports whether an option is set. Some clients send null when it isn't.
 func hasOption(opts map[string]any, name string) bool {
-	_, ok := opts[name]
-	return ok
+	return opts[name] != nil
 }
 
 // deprecatedOptions may still be set per request, and reach the runner, but
@@ -200,30 +193,6 @@ func warnDeprecatedOptions(opts map[string]any) {
 			slog.Warn("deprecated option provided", "option", name)
 		}
 	}
-}
-
-func usesAutomaticNumCtx(model *Model, requestOpts map[string]any) bool {
-	if _, ok := requestOpts["num_ctx"]; ok {
-		return false
-	}
-	if model != nil {
-		if _, ok := model.Options["num_ctx"]; ok {
-			return false
-		}
-	}
-	return envconfig.ContextLength() == 0
-}
-
-func usesAutomaticNumBatch(model *Model, requestOpts map[string]any) bool {
-	if _, ok := requestOpts["num_batch"]; ok {
-		return false
-	}
-	if model != nil {
-		if _, ok := model.Options["num_batch"]; ok {
-			return false
-		}
-	}
-	return true
 }
 
 func normalizeRunner(runner string) (string, error) {
@@ -278,18 +247,24 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, fmt.Errorf("%s %w", m.Name, err)
 	}
 
-	numCtxAuto := usesAutomaticNumCtx(m, requestOpts)
-	embeddingBatchDefault := shouldApplyEmbeddingBatchDefault(m, requestOpts)
-	numBatchAuto := usesAutomaticNumBatch(m, requestOpts) && !embeddingBatchDefault
-	opts, err := s.modelOptionsWithEmbeddingBatchDefault(m, requestOpts, embeddingBatchDefault)
+	opts, err := s.modelOptions(m, requestOpts)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+
+	loadOpts := opts
+	numCtxAuto := loadOpts.NumCtx <= 0 // not set by the request, the model or OLLAMA_CONTEXT_LENGTH
+	if loadOpts.NumCtx <= 0 {
+		loadOpts.NumCtx = minAutoContext
+		if slices.Contains(caps, model.CapabilityTools) {
+			loadOpts.NumCtx = minAutoContextTools
+		}
 	}
 
 	req := metrics.FromContext(ctx)
 	ready := req.Wait()
 	defer ready()
-	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
+	runnerCh, errCh := s.sched.getRunner(ctx, m, loadOpts, keepAlive, numCtxAuto, shift)
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:
@@ -302,6 +277,11 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, ctx.Err()
 	}
 
+	if numCtxAuto && !m.IsMLX() {
+		if numCtx := runner.llama.ContextLength(); numCtx > 0 {
+			opts.NumCtx = numCtx
+		}
+	}
 	return runner.llama, m, &opts, nil
 }
 
@@ -1901,7 +1881,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 // An automatic context may be reduced when the model is loaded. Its target,
 // or an allocation made for a different request, is not a usable fixed limit.
 func (s *Server) localServingContextLength(m *Model, requestOpts map[string]any) int {
-	if m == nil || m.Config.RemoteHost != "" || m.Config.ModelFormat != "gguf" || usesAutomaticNumCtx(m, requestOpts) {
+	if m == nil || m.Config.RemoteHost != "" || m.Config.ModelFormat != "gguf" {
 		return 0
 	}
 	opts, err := s.modelOptions(m, requestOpts)
@@ -2647,23 +2627,6 @@ func Serve(ln net.Listener) error {
 	// This will log warnings to the log in case we have problems with detected GPUs
 	gpus := discover.GPUDevices(ctx, nil)
 	discover.LogDetails(gpus)
-
-	var totalVRAM uint64
-	for _, gpu := range gpus {
-		totalVRAM += gpu.TotalMemory - envconfig.GpuOverhead()
-	}
-
-	// Set default context based on VRAM tier
-	// Use slightly lower thresholds (47/23 GiB vs. 48/24 GiB) to account for small differences in the exact value
-	switch {
-	case totalVRAM >= 47*format.GibiByte:
-		s.defaultNumCtx = 262144
-	case totalVRAM >= 23*format.GibiByte:
-		s.defaultNumCtx = 32768
-	default:
-		s.defaultNumCtx = 4096
-	}
-	slog.Info("vram-based default context", "total_vram", format.HumanBytes2(totalVRAM), "default_num_ctx", s.defaultNumCtx)
 
 	err = srvr.Serve(ln)
 	// If server is closed from the signal handler, wait for the ctx to be done
