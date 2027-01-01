@@ -11,12 +11,26 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
+        no_start: ['1', '']
+        exclude:
+          - os: macos-latest
+            no_start: ''
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Run install script
         run: sh ./scripts/install.sh
         env:
-          OLLAMA_NO_START: 1 # do not start app
+          OLLAMA_NO_START: ${{ matrix.no_start }} # if set, do not start app or service
       - name: Verify ollama is available
         run: ollama --version
+      - name: Verify ollama service is not enabled or started
+        if: runner.os == 'Linux' && matrix.no_start != ''
+        run: |
+          [ "$(systemctl is-enabled ollama)" = "disabled" ]
+          [ "$(systemctl is-active ollama)" = "inactive" ]
+      - name: Verify ollama service is enabled and started
+        if: runner.os == 'Linux' && matrix.no_start == ''
+        run: |
+          [ "$(systemctl is-enabled ollama)" = "enabled" ]
+          [ "$(systemctl is-active ollama)" = "active" ]
