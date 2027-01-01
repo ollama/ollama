@@ -9,7 +9,6 @@
 #include <errno.h>
 #include <libproc.h>
 #include <stdlib.h>
-#include <sys/file.h>
 #include <unistd.h>
 
 extern NSString *SystemWidePath;
@@ -701,31 +700,6 @@ char *stageAppForMove(void) {
         }
         return strdup(staged.fileSystemRepresentation);
     }
-}
-
-bool launchInstalledApp(const char *source, int moveLock) {
-    // The new app stops this process on startup. Finish any Downloads
-    // permission prompt before giving it control.
-    NSFileManager *files = NSFileManager.defaultManager;
-    NSURL *original = nil;
-    NSURL *trashed = nil;
-    NSError *error = nil;
-    if (*source) {
-        original = [NSURL fileURLWithPath:@(source)];
-        if (![files trashItemAtURL:original resultingItemURL:&trashed error:&error]) {
-            appLogInfo([NSString stringWithFormat:@"unable to trash %@: %@", original.path, error]);
-        }
-    }
-
-    if (flock(moveLock, LOCK_UN) != 0) {
-        appLogInfo([NSString stringWithFormat:@"unable to release app move lock: %s", strerror(errno)]);
-    } else if (launchApp(SystemWidePath.UTF8String)) {
-        return true;
-    }
-    if (trashed && ![files moveItemAtURL:trashed toURL:original error:&error]) {
-        appLogInfo([NSString stringWithFormat:@"unable to restore %@: %@", original.path, error]);
-    }
-    return false;
 }
 
 bool launchApp(const char *appPath) {
