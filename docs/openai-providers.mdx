@@ -1,0 +1,106 @@
+---
+title: Using OpenAI-compatible providers
+sidebarTitle: OpenAI-compatible providers
+description: Use the OpenAI SDK with local Ollama, Ollama Cloud, or a third-party OpenAI-compatible provider.
+---
+
+Ollama exposes an [OpenAI-compatible API](/api/openai-compatibility), and the OpenAI SDK can talk to both local Ollama and hosted OpenAI-compatible providers. This guide shows how to switch between them without changing your application code.
+
+## Choose a backend
+
+| Backend | `base_url` | `api_key` | Model names |
+| --- | --- | --- | --- |
+| Local Ollama | `http://localhost:11434/v1` | Any non-empty value (for example `ollama`) | Names from `ollama list` |
+| Ollama Cloud | `https://ollama.com/v1` | Your [Ollama API key](/cloud/api) | Names from the [cloud model library](https://ollama.com/search?c=cloud) |
+| Third-party OpenAI-compatible provider | Provider's OpenAI-compatible base URL | Provider API key | Names from the provider |
+
+The OpenAI SDK requires an API key argument, but a local Ollama server ignores its value. Never commit provider API keys to source control; read them from environment variables.
+
+## Python
+
+Install the SDK:
+
+```bash
+pip install openai
+```
+
+Point the client at local Ollama by default, or at a remote provider when `OPENAI_BASE_URL` and `OPENAI_API_KEY` are set:
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url=os.environ.get("OPENAI_BASE_URL", "http://localhost:11434/v1"),
+    api_key=os.environ.get("OPENAI_API_KEY", "ollama"),
+)
+
+response = client.chat.completions.create(
+    model=os.environ.get("OPENAI_MODEL", "qwen3:8b"),
+    messages=[{"role": "user", "content": "Say hello in one sentence."}],
+)
+print(response.choices[0].message.content)
+```
+
+You can also create separate clients side by side, for example to keep a local model and a remote provider in the same process:
+
+```python
+import os
+from openai import OpenAI
+
+local = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
+remote = OpenAI(
+    base_url=os.environ["REMOTE_OPENAI_BASE_URL"],
+    api_key=os.environ["REMOTE_OPENAI_API_KEY"],
+)
+
+local_reply = local.chat.completions.create(
+    model="qwen3:8b",
+    messages=[{"role": "user", "content": "Summarize this note locally."}],
+)
+remote_reply = remote.chat.completions.create(
+    model=os.environ["REMOTE_OPENAI_MODEL"],
+    messages=[{"role": "user", "content": "Draft a longer version of the summary."}],
+)
+```
+
+## JavaScript
+
+Install the SDK:
+
+```bash
+npm install openai
+```
+
+```javascript
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: process.env.OPENAI_BASE_URL ?? "http://localhost:11434/v1",
+  apiKey: process.env.OPENAI_API_KEY ?? "ollama",
+});
+
+const response = await client.chat.completions.create({
+  model: process.env.OPENAI_MODEL ?? "qwen3:8b",
+  messages: [{ role: "user", content: "Say hello in one sentence." }],
+});
+console.log(response.choices[0].message.content);
+```
+
+## Switching between local and remote
+
+Use environment variables rather than editing code when moving between environments:
+
+```bash
+# Local Ollama
+export OPENAI_BASE_URL="http://localhost:11434/v1"
+export OPENAI_API_KEY="ollama"
+export OPENAI_MODEL="qwen3:8b"
+
+# Ollama Cloud
+export OPENAI_BASE_URL="https://ollama.com/v1"
+export OPENAI_API_KEY="<your-ollama-api-key>"
+export OPENAI_MODEL="gemma4:31b"
+```
+
+For a third-party provider, set `OPENAI_BASE_URL` to the base URL from its documentation (usually ending in `/v1`), set `OPENAI_API_KEY` to its key, and set `OPENAI_MODEL` to one of its model names. Model capabilities such as streaming, tool calling, structured outputs, and vision vary by provider and model; check the provider's documentation and the [Ollama capabilities docs](/capabilities/streaming) for supported features.
