@@ -52,6 +52,55 @@ func TestHost(t *testing.T) {
 	}
 }
 
+func TestHostPort(t *testing.T) {
+	cases := map[string]struct {
+		value   string
+		expect  string
+		wantErr bool
+	}{
+		"empty":            {"", "127.0.0.1:11434", false},
+		"only address":     {"1.2.3.4", "1.2.3.4:11434", false},
+		"address and port": {"1.2.3.4:1234", "1.2.3.4:1234", false},
+		"zero port":        {":0", ":0", false},
+		"empty port":       {"1.2.3.4:", "1.2.3.4:11434", false},
+		"http port":        {"http://1.2.3.4:4321", "1.2.3.4:4321", false},
+		"https":            {"https://1.2.3.4", "1.2.3.4:443", false},
+		"ipv6 + port":      {"[::1]:1337", "[::1]:1337", false},
+
+		"port too large":    {"127.0.0.1:99999", "127.0.0.1:11434", true},
+		"port too large 2":  {":66000", ":11434", true},
+		"port negative":     {":-1", ":11434", true},
+		"port not a number": {"127.0.0.1:http", "127.0.0.1:11434", true},
+		"http port too big": {"http://127.0.0.1:99999", "127.0.0.1:80", true},
+		"https port too big": {
+			"https://127.0.0.1:99999", "127.0.0.1:443", true,
+		},
+	}
+
+	for name, tt := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("OLLAMA_HOST", tt.value)
+			addr, err := HostPort()
+			if tt.wantErr != (err != nil) {
+				t.Fatalf("expected error %v, got %v", tt.wantErr, err)
+			}
+			if tt.wantErr {
+				if addr != "" {
+					t.Errorf("expected no address on error, got %s", addr)
+				}
+				// Host still falls back so client commands keep working.
+				if host := Host(); host.Host != tt.expect {
+					t.Errorf("Host fallback: expected %s, got %s", tt.expect, host.Host)
+				}
+				return
+			}
+			if addr != tt.expect {
+				t.Errorf("expected %s, got %s", tt.expect, addr)
+			}
+		})
+	}
+}
+
 func TestConnectableHost(t *testing.T) {
 	cases := map[string]struct {
 		value  string
