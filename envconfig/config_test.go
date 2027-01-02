@@ -39,6 +39,10 @@ func TestHost(t *testing.T) {
 		"https":               {"https://1.2.3.4", "https://1.2.3.4:443"},
 		"https port":          {"https://1.2.3.4:4321", "https://1.2.3.4:4321"},
 		"proxy path":          {"https://example.com/ollama", "https://example.com:443/ollama"},
+		"escaped proxy path":  {"https://example.com/team%20one", "https://example.com:443/team%20one"},
+		"escaped slash":       {"https://example.com/team%2Fone", "https://example.com:443/team%2Fone"},
+		"escaped percent":     {"https://example.com/team%2520one", "https://example.com:443/team%2520one"},
+		"escaped unicode":     {"https://example.com/%E7%8C%AB", "https://example.com:443/%E7%8C%AB"},
 		"ollama.com":          {"ollama.com", "https://ollama.com:443"},
 	}
 
