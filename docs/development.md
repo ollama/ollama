@@ -175,6 +175,15 @@ To run tests, use `go test`:
 go test ./...
 ```
 
+On macOS and Windows, the desktop app embeds the built UI from
+`app/ui/app/dist`, so build it once with [Node.js](https://nodejs.org/)
+before running the tests:
+
+```shell
+npm --prefix app/ui/app ci
+npm --prefix app/ui/app run build
+```
+
 ## Library detection
 
 Ollama looks for native helper binaries and acceleration libraries in installed and local development layouts:
