@@ -321,6 +321,7 @@ console.log(response.message.content);
 - [Serene Pub](https://github.com/doolijb/serene-pub) - AI roleplaying app
 - [Mayan EDMS](https://gitlab.com/mayan-edms/mayan-edms) - Document management with Ollama workflows
 - [TagSpaces](https://www.tagspaces.org) - File management with [AI tagging](https://docs.tagspaces.org/ai/)
+- [OpenAvisio](https://github.com/openavisio/openavisio) - Self-hosted AI assistant for family caregivers that uses Ollama to extract information from medical documents
 
 ### Observability & Monitoring
 
