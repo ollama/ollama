@@ -1499,6 +1499,126 @@ func TestSchedAlreadyCanceled(t *testing.T) {
 	require.Empty(t, scenario1a.req.successCh)
 }
 
+// startSharedLoad starts loading a model for request a, then queues request b
+// for the same model while the load is still in progress.
+func startSharedLoad(t *testing.T, bNumCtx int) (s *Scheduler, a, b *reqBundle, loadCtx context.Context) {
+	t.Helper()
+	s = InitScheduler(t.Context())
+	s.getGpuFn = getGpuFn
+	s.getSystemInfoFn = getSystemInfoFn
+	keepAlive := &api.Duration{Duration: time.Hour}
+	a = newScenarioRequest(t, t.Context(), "ollama-model-1", 10, keepAlive, nil)
+	b = newScenarioRequest(t, t.Context(), "ollama-model-1", 10, keepAlive, nil)
+	b.req.model = a.req.model
+	b.req.opts.NumCtx = bNumCtx
+	a.srv.loadStarted = make(chan context.Context, 2)
+	a.srv.loadRelease = make(chan struct{})
+	s.newServerFn = a.newServer
+
+	go s.processPending(t.Context())
+	go s.processCompleted(t.Context())
+
+	a.req.successCh, a.req.errCh = s.getRunner(a.ctx, a.req.model, a.req.opts, keepAlive, false, false, nil)
+	loadCtx = <-a.srv.loadStarted
+	b.req.successCh, b.req.errCh = s.getRunner(b.ctx, b.req.model, b.req.opts, keepAlive, false, false, nil)
+	return s, a, b, loadCtx
+}
+
+func TestSchedLoadContinuesForWaitingRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, a, b, loadCtx := startSharedLoad(t, api.DefaultOptions().NumCtx)
+		defer b.ctxDone()
+
+		a.ctxDone()
+		synctest.Wait()
+		require.NoError(t, loadCtx.Err())
+		close(a.srv.loadRelease)
+
+		var runner *runnerRef
+		select {
+		case runner = <-b.req.successCh:
+		case err := <-b.req.errCh:
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		require.Empty(t, a.srv.loadStarted, "model was loaded twice")
+
+		// Only B still holds the runner, which then stays for its keep-alive.
+		runner.refMu.Lock()
+		require.Equal(t, uint(1), runner.refCount)
+		runner.refMu.Unlock()
+		b.ctxDone()
+		synctest.Wait()
+		runner.refMu.Lock()
+		defer runner.refMu.Unlock()
+		require.Zero(t, runner.refCount)
+		require.NotNil(t, runner.expireTimer)
+		runner.expireTimer.Stop()
+		require.True(t, hasLoadedRunner(s))
+	})
+}
+
+func TestSchedLoadCanceledWhenAllRequestsLeave(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, a, b, loadCtx := startSharedLoad(t, api.DefaultOptions().NumCtx)
+
+		a.ctxDone()
+		synctest.Wait()
+		require.NoError(t, loadCtx.Err())
+		b.ctxDone()
+
+		require.ErrorIs(t, <-a.req.errCh, context.Canceled)
+		synctest.Wait()
+		require.Empty(t, a.srv.loadStarted)
+		require.False(t, hasLoadedRunner(s))
+	})
+}
+
+func TestSchedLoadNotKeptForRejectedRequest(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_QUEUE", "1")
+	synctest.Test(t, func(t *testing.T) {
+		// B takes the only place in the queue.
+		s, a, b, loadCtx := startSharedLoad(t, api.DefaultOptions().NumCtx)
+		c := newScenarioRequest(t, t.Context(), "ollama-model-1", 10, nil, nil)
+		defer c.ctxDone()
+		_, errCh := s.getRunner(c.ctx, a.req.model, b.req.opts, nil, false, false, nil)
+		require.ErrorIs(t, <-errCh, ErrMaxQueue)
+
+		a.ctxDone()
+		synctest.Wait()
+		require.NoError(t, loadCtx.Err())
+		b.ctxDone()
+		synctest.Wait()
+		require.ErrorIs(t, loadCtx.Err(), context.Canceled)
+		require.NoError(t, c.ctx.Err())
+	})
+}
+
+func TestSchedLoadNotKeptForIncompatibleRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, a, b, _ := startSharedLoad(t, 16)
+		defer b.ctxDone()
+
+		a.ctxDone()
+		require.ErrorIs(t, <-a.req.errCh, context.Canceled)
+
+		// B then loads the model with its own options.
+		<-a.srv.loadStarted
+		close(a.srv.loadRelease)
+		select {
+		case runner := <-b.req.successCh:
+			require.Equal(t, 16, runner.Options.NumCtx)
+			b.ctxDone()
+			synctest.Wait()
+			runner.refMu.Lock()
+			defer runner.refMu.Unlock()
+			runner.expireTimer.Stop()
+		case err := <-b.req.errCh:
+			t.Fatal(err)
+		}
+	})
+}
+
 // hasLoadedRunner is a test helper that checks if any runner is loaded.
 func hasLoadedRunner(s *Scheduler) bool {
 	s.loadedMu.Lock()
@@ -2384,6 +2504,11 @@ type mockLlm struct {
 	// loadErr, if non-nil, is returned from Load() to simulate a post-spawn
 	// load failure (e.g. llama-server crashing due to under-predicted VRAM).
 	loadErr error
+
+	// loadStarted and loadRelease, if non-nil, make Load() report that it
+	// started and then block until released or canceled.
+	loadStarted chan context.Context
+	loadRelease chan struct{}
 }
 
 func (s *mockLlm) ModelPath() string {
@@ -2391,6 +2516,16 @@ func (s *mockLlm) ModelPath() string {
 }
 
 func (s *mockLlm) Load(ctx context.Context, sytemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
+	if s.loadRelease != nil {
+		s.loadStarted <- ctx
+		select {
+		case <-s.loadRelease:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
 	if s.loadErr != nil {
 		return nil, s.loadErr
 	}
