@@ -73,6 +73,31 @@ func TestQwen3ParserThinkingEnabledWithSplitOpeningTag(t *testing.T) {
 	}
 }
 
+func TestQwen3ParserThinkingEnabledWithExplicitOpeningTagThenNewlineChunk(t *testing.T) {
+	parser := &Qwen3Parser{hasThinkingSupport: true, defaultThinking: true}
+	parser.Init(nil, nil, &api.ThinkValue{Value: true})
+
+	var content, thinking string
+	for i, chunk := range []string{"<think>", "\n", "Let me think...", "</think>", "Answer."} {
+		c, th, calls, err := parser.Add(chunk, i == 4)
+		if err != nil {
+			t.Fatalf("parse failed on chunk %d: %v", i, err)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("expected no tool calls, got %d", len(calls))
+		}
+		content += c
+		thinking += th
+	}
+
+	if thinking != "Let me think..." {
+		t.Fatalf("expected thinking %q, got %q", "Let me think...", thinking)
+	}
+	if content != "Answer." {
+		t.Fatalf("expected content %q, got %q", "Answer.", content)
+	}
+}
+
 func TestQwen3ParserThinkingDisabled(t *testing.T) {
 	parser := &Qwen3Parser{hasThinkingSupport: false, defaultThinking: false}
 	parser.Init(nil, nil, &api.ThinkValue{Value: false})
