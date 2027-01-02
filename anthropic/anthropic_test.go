@@ -362,6 +362,68 @@ func TestFromMessagesRequest_WithImage(t *testing.T) {
 	}
 }
 
+func TestFromMessagesRequest_InterleavedImages(t *testing.T) {
+	image := ContentBlock{
+		Type: "image",
+		Source: &ImageSource{
+			Type:      "base64",
+			MediaType: "image/png",
+			Data:      testImage,
+		},
+	}
+	text := func(s string) ContentBlock { return ContentBlock{Type: "text", Text: ptr(s)} }
+
+	type message struct {
+		content string
+		images  int
+	}
+
+	// images are rendered ahead of their message's text, so each image
+	// followed by text must start the message holding that text, and a
+	// trailing image keeps its own message unless only one text run precedes it
+	cases := []struct {
+		name    string
+		content []ContentBlock
+		want    []message
+	}{
+		{
+			name:    "text and images",
+			content: []ContentBlock{text("before "), image, text("middle "), image, text("after"), image},
+			want:    []message{{"before ", 0}, {"middle ", 1}, {"after", 1}, {"", 1}},
+		},
+		{
+			name:    "image, text, image",
+			content: []ContentBlock{image, text("A"), image},
+			want:    []message{{"A", 1}, {"", 1}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := MessagesRequest{
+				Model:     "test-model",
+				MaxTokens: 1024,
+				Messages:  []MessageParam{{Role: "user", Content: tc.content}},
+			}
+
+			result, err := FromMessagesRequest(req)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if len(result.Messages) != len(tc.want) {
+				t.Fatalf("expected %d messages, got %d", len(tc.want), len(result.Messages))
+			}
+			for i, w := range tc.want {
+				msg := result.Messages[i]
+				if msg.Role != "user" || msg.Content != w.content || len(msg.Images) != w.images {
+					t.Errorf("message %d = {role %q, content %q, images %d}, want {role user, content %q, images %d}", i, msg.Role, msg.Content, len(msg.Images), w.content, w.images)
+				}
+			}
+		})
+	}
+}
+
 func TestFromMessagesRequest_WithToolUse(t *testing.T) {
 	req := MessagesRequest{
 		Model:     "test-model",
