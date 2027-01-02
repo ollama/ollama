@@ -216,6 +216,7 @@ func TestSystemOneHandler(t *testing.T) {
 		{"old-clef", "qwen35", "clef", ""},
 		{"laya-native", "modern-bert", "laya", ""},
 		{"renamed-d3", "qwen35", "vllm-d3", ""},
+		{"thx03-native", "thx03", "thx03", ""},
 		{"gguf-tev1", "qwen35", "", "tev1"},
 	} {
 		kv := gguftest.KV{"general.architecture": gguf.architecture}
@@ -223,7 +224,7 @@ func TestSystemOneHandler(t *testing.T) {
 		if gguf.decisionType != "" {
 			kv[gguf.architecture+".decision.type"] = gguf.decisionType
 		}
-		if gguf.decisionType == "clef" {
+		if gguf.decisionType == "clef" || gguf.decisionType == "thx03" {
 			caps = append(caps, "vision")
 		}
 		_, digest := createBinFile(t, kv, nil)
@@ -279,6 +280,8 @@ func TestSystemOneHandler(t *testing.T) {
 		{"old-format decision GGUF", `{"model":"gguf-tev1","state":"x","questions":{"refund":{"type":"noul","instructions":"q"}}}`, nil, 400, 0, false},
 		{"old-format Clef GGUF", `{"model":"old-clef","state":"x","questions":{"refund":{"type":"noul","instructions":"q"}}}`, nil, 400, 0, false},
 		{"llama.cpp 65 questions", nativeQuestions(65), nil, 400, 0, false},
+		{"thx03 image", `{"model":"thx03-native","state":"x","images":["aW1hZ2U="],"questions":{"refund":{"type":"noul","instructions":"q"}}}`, nil, 200, 1, false},
+		{"thx03 empty state", `{"model":"thx03-native","state":" ","questions":{"refund":{"type":"noul","instructions":"q"}}}`, nil, 400, 0, false},
 		{"vllm-d3 empty state", `{"model":"renamed-d3","state":"","questions":{"refund":{"type":"choice","instructions":"Which reply is shorter?","criteria":{"Yes.":null,"Yes, I can help with that.":null}}}}`, nil, 200, 1, false},
 		{"vllm-d3 whitespace state", `{"model":"renamed-d3","state":" ","questions":{"refund":{"type":"noul","instructions":"q"}}}`, nil, 200, 1, false},
 		{"safetensors empty state", `{"model":"decision-test","state":"","questions":{"refund":{"type":"noul","instructions":"q"}}}`, nil, 400, 0, false},
