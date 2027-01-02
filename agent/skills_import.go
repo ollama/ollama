@@ -78,6 +78,9 @@ func importSkillsFromDir(source, sourceDir, destination string) (SkillImportResu
 	}
 	for _, entry := range entries {
 		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
 		path := filepath.Join(sourceDir, name)
 		if entry.Type()&os.ModeSymlink != 0 {
 			result.Failures = append(result.Failures, SkillImportFailure{Name: name, Err: errors.New("symlinked skill directories are not supported")})

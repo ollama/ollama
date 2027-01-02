@@ -560,6 +560,9 @@ func TestTaskImportAndInvokeSkill(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: release-notes\ndescription: Write release notes.\n---\nKeep it short."), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex", "skills", ".system", "skill-creator"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	session := taskSession{dir: t.TempDir(), info: &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}}
 	if err := session.loadSkills(t.Context(), nil); err != nil {
 		t.Fatal(err)

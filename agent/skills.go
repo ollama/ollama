@@ -107,6 +107,9 @@ func DiscoverSkills(dir string) (*SkillCatalog, error) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
 		// A symlink can point to a shared skill. Its name in this directory is the catalog name.
 		info, err := os.Stat(filepath.Join(dir, name))
 		if err != nil {
