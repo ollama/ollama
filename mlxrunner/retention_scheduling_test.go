@@ -56,7 +56,7 @@ func TestCachelessSchedulerDoesNotInitializeRetention(t *testing.T) {
 func TestSnapshotLimitBeforeObservation(t *testing.T) {
 	for _, parallel := range []int{0, 1, 4} {
 		r := &Runner{parallel: parallel}
-		if got, want := r.snapshotLimit(), maxPagedOutBytes/int64(max(1, parallel)); got != want {
+		if got, want := r.snapshotLimit(), prefixCacheBudget()/int64(max(1, parallel)); got != want {
 			t.Fatalf("parallel %d: initial allowance = %d, want %d", parallel, got, want)
 		}
 	}
