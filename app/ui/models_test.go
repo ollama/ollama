@@ -699,6 +699,28 @@ func TestChatModel(t *testing.T) {
 	}
 }
 
+func TestNewChatUsesPickedModel(t *testing.T) {
+	ts := httptest.NewServer(&model{})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	pick := func(name, effort string) {
+		t.Helper()
+		handle[any](t, s, "prefs.set", map[string]any{"prefs": map[string]string{"model": name, "effort": effort}})
+	}
+	for _, incognito := range []bool{false, true} {
+		args := map[string]bool{"incognito": incognito}
+		pick("fake", "low")
+		blank := handle[Summary](t, s, "chat.new", args)
+		pick("other", "high")
+		again := handle[Summary](t, s, "chat.new", args)
+		if blank.Model != "fake" || again.ID != blank.ID || again.Model != "other" || again.Effort != "high" {
+			t.Errorf("incognito %v: blank chat %+v, reused %+v", incognito, blank, again)
+		}
+	}
+}
+
 // An edit sends the original files to the model picked for the edit, even
 // if another model has been saved by the time it gets here.
 func TestEditModel(t *testing.T) {

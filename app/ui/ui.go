@@ -456,10 +456,11 @@ func (s *Server) find(text string) ([]store.Found, error) {
 // newChat returns a chat with no messages yet, starting one if there
 // isn't one, in Ollama's own folder. An incognito chat is never kept and isn't listed.
 func (s *Server) newChat(ctx context.Context, incognito bool) (Summary, error) {
-	if c, ok := s.chats.reuseEmpty(incognito); ok {
+	p := s.prefs(ctx)
+	if c, ok := s.chats.reuseEmpty(p, incognito); ok {
 		return c, nil
 	}
-	return s.chats.create(s.prefs(ctx), incognito)
+	return s.chats.create(p, incognito)
 }
 
 // setFolder changes the folder a chat works in.
