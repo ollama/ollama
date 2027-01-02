@@ -163,6 +163,23 @@ func LoadTimeout() (loadTimeout time.Duration) {
 	return loadTimeout
 }
 
+// MLXCacheLimit returns the hard limit in bytes on retained paged-out
+// snapshots in each MLX runner prompt and prefix cache. It bounds saved
+// history, not the live request's KV cache, and each parallel slot can hold
+// two caches (generation and scoring), so the runner's total ceiling is
+// roughly the limit times the number of live caches. Zero leaves the
+// memory-pressure-derived limit in place. MLXCacheLimit can be configured via
+// the OLLAMA_MLX_CACHE_LIMIT environment variable.
+func MLXCacheLimit() int64 {
+	if s := Var("OLLAMA_MLX_CACHE_LIMIT"); s != "" {
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+
+	return 0
+}
+
 func Remotes() []string {
 	var r []string
 	raw := strings.TrimSpace(Var("OLLAMA_REMOTES"))
@@ -356,6 +373,12 @@ func AsMap() map[string]EnvVar {
 		"HTTP_PROXY":  {"HTTP_PROXY", String("HTTP_PROXY")(), "HTTP proxy"},
 		"HTTPS_PROXY": {"HTTPS_PROXY", String("HTTPS_PROXY")(), "HTTPS proxy"},
 		"NO_PROXY":    {"NO_PROXY", String("NO_PROXY")(), "No proxy"},
+	}
+
+	ret["OLLAMA_MLX_CACHE_LIMIT"] = EnvVar{
+		"OLLAMA_MLX_CACHE_LIMIT",
+		MLXCacheLimit(),
+		"Hard limit in bytes on retained snapshots in each MLX runner prompt/prefix cache; the total scales with OLLAMA_NUM_PARALLEL and each slot's caches (default: memory-pressure-derived)",
 	}
 
 	if runtime.GOOS != "windows" {

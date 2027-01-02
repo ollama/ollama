@@ -62,6 +62,70 @@ func TestSnapshotLimitBeforeObservation(t *testing.T) {
 	}
 }
 
+func TestSnapshotLimitUsesMLXCacheLimit(t *testing.T) {
+	t.Setenv("OLLAMA_MLX_CACHE_LIMIT", "1073741824")
+	r := &Runner{parallel: 4}
+	if got := r.snapshotLimit(); got != 1073741824 {
+		t.Fatalf("snapshot limit = %d, want 1073741824", got)
+	}
+
+	t.Setenv("OLLAMA_MLX_CACHE_LIMIT", "")
+	if got, want := r.snapshotLimit(), maxPagedOutBytes/int64(max(1, r.parallel)); got != want {
+		t.Fatalf("snapshot limit = %d, want %d when unset", got, want)
+	}
+}
+
+func TestMLXCacheLimitAppliesWithoutEviction(t *testing.T) {
+	gen, score := newPrefixCache(nil), newPrefixCache(nil)
+	gen.ensureRoot()
+	score.ensureRoot()
+	s := &batchScheduler{r: &Runner{parallel: 1}, slots: []*batchSlot{{cache: gen, scoreCache: score}}}
+	s.enforceCacheLimit(s.cacheSlots(), nil, nil, -1, 1<<20)
+	for _, c := range []*prefixCache{gen, score} {
+		if c.limitBytes != 1<<20 {
+			t.Fatalf("cache limit = %d, want %d", c.limitBytes, 1<<20)
+		}
+		if c.pagedOutBytes != 0 {
+			t.Fatalf("cache with no history retained %d bytes", c.pagedOutBytes)
+		}
+	}
+}
+
+func TestMLXCacheLimitEvictsRetainedHistory(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.GPUIsAvailable() {
+			t.Skip("GPU allocator counters required")
+		}
+		c := nativeRetentionHistory()
+		defer c.close()
+		if len(c.activePath) < 2 {
+			t.Fatal("fixture has no history")
+		}
+		end := c.activePath[len(c.activePath)-1].endOffset
+		before := c.pagedOutBytes
+		if before == 0 {
+			t.Fatal("fixture has no retained history")
+		}
+		limit := before * 2 / 3
+		s := &batchScheduler{r: &Runner{parallel: 1}, slots: []*batchSlot{{cache: c}}}
+		// The incoming request matches the oldest checkpoint; a hard limit may
+		// still evict it, but only after the other history.
+		s.enforceCacheLimit(s.cacheSlots(), nil, request{Tokens: []int32{1, 2, 3, 4}}, 0, limit)
+		if c.limitBytes != limit {
+			t.Fatalf("cache limit = %d, want %d", c.limitBytes, limit)
+		}
+		if c.pagedOutBytes > limit {
+			t.Fatalf("retained %d bytes, want at most %d", c.pagedOutBytes, limit)
+		}
+		if c.pagedOutBytes >= before {
+			t.Fatal("limit eviction released no history")
+		}
+		if len(c.activePath) < 2 || c.activePath[len(c.activePath)-1].endOffset < end {
+			t.Fatal("limit eviction discarded the active path")
+		}
+	})
+}
+
 func TestCancelledAdmissionDoesNotTrimHistory(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		c := nativeRetentionHistory()

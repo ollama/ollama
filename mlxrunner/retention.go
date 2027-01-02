@@ -4,9 +4,11 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/ollama/ollama/discover"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
 )
@@ -46,7 +48,11 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 			}
 		}
 	}
+	cacheLimit := envconfig.MLXCacheLimit()
 	s.limitArrays(caches, idle, incoming, destination)
+	if cacheLimit > 0 {
+		s.enforceCacheLimit(caches, idle, incoming, destination, cacheLimit)
+	}
 	var observation discover.MemoryHeadroom
 	var err error
 	if s.memory == nil {
@@ -56,40 +62,24 @@ func (s *batchScheduler) trimSnapshots(incoming queuedRequest, destination int) 
 		observation, err = s.memory.Read()
 	}
 	if err != nil {
-		s.r.snapshotLimitBytes = maxPagedOutBytes / int64(max(1, s.r.parallel))
-		overLimit := false
-		for _, c := range caches {
-			if c == nil {
-				continue
-			}
-			c.limitBytes = s.r.snapshotLimitBytes
-			overLimit = overLimit || c.pagedOutBytes > c.limitBytes
+		limit := maxPagedOutBytes / int64(max(1, s.r.parallel))
+		if cacheLimit > 0 {
+			limit = cacheLimit
 		}
-		if overLimit {
-			mlx.DefaultStream().Synchronize()
-			preferred := s.matchingHistory(incoming, destination)
-			// Keep scheduler slot numbers even while enforcing one cache's
-			// fallback limit, so a peer can replay the same eviction.
-			candidates := make([]*prefixCache, len(caches))
-			for i, c := range caches {
-				if c == nil {
-					continue
-				}
-				candidates[i] = c
-				for c.pagedOutBytes > c.limitBytes && evictColdHistory(candidates, nil, preferred, false) {
-				}
-				candidates[i] = nil
-			}
-			mlx.ClearCache()
-		}
+		s.r.snapshotLimitBytes = limit
+		s.enforceCacheLimit(caches, idle, incoming, destination, limit)
 		return
 	}
-	s.r.snapshotLimitBytes = math.MaxInt64
+	limit := int64(math.MaxInt64)
+	if cacheLimit > 0 {
+		limit = cacheLimit
+	}
+	s.r.snapshotLimitBytes = limit
 	for _, c := range caches {
 		if c == nil {
 			continue
 		}
-		c.limitBytes = math.MaxInt64
+		c.limitBytes = limit
 	}
 	// Active rows may need a copy before writing shared buffers. The idle-row
 	// allowance is measured during trimming because eviction can release it.
@@ -119,6 +109,45 @@ func (s *batchScheduler) limitArrays(caches, idle []*prefixCache, incoming queue
 func trimArrays(caches, idle []*prefixCache, preferred map[*trieNode]int, limit int) {
 	for mlx.LiveArrays() > limit && evictColdHistory(caches, idle, preferred, false) {
 	}
+}
+
+// enforceCacheLimit holds each cache's retained snapshot history to the fixed
+// OLLAMA_MLX_CACHE_LIMIT ceiling. It reuses the scheduler's protected
+// selection rather than walking one cache's trie: the arriving request's
+// matches are evicted last, a merge that would need a copy is skipped, an idle
+// cache may release its frontier, and the victim is chosen once so every rank
+// replays the same eviction.
+func (s *batchScheduler) enforceCacheLimit(caches, idle []*prefixCache, incoming queuedRequest, destination int, limit int64) {
+	overLimit := false
+	for _, c := range caches {
+		if c == nil {
+			continue
+		}
+		c.limitBytes = limit
+		overLimit = overLimit || c.pagedOutBytes > limit
+	}
+	if !overLimit {
+		return
+	}
+	mlx.DefaultStream().Synchronize()
+	preferred := s.matchingHistory(incoming, destination)
+	// Keep scheduler slot numbers even while enforcing one cache's limit, so a
+	// peer can replay the same eviction.
+	candidates := make([]*prefixCache, len(caches))
+	for i, c := range caches {
+		if c == nil {
+			continue
+		}
+		candidates[i] = c
+		var idleCaches []*prefixCache
+		if slices.Contains(idle, c) {
+			idleCaches = []*prefixCache{c}
+		}
+		for c.pagedOutBytes > limit && evictColdHistory(candidates, idleCaches, preferred, false) {
+		}
+		candidates[i] = nil
+	}
+	mlx.ClearCache()
 }
 
 // Prefer the arriving request's matching paths, including peer-slot donors.
