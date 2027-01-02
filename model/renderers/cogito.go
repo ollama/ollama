@@ -54,10 +54,14 @@ func (r *CogitoRenderer) Render(messages []api.Message, tools []api.Tool, thinkV
 			finalSystemPrompt = "You have the following functions available:\n"
 		}
 
+		var toolList strings.Builder
 		for _, tool := range tools {
 			toolJSON, _ := json.MarshalIndent(tool, "", "    ") // TODO(gguo): double check json format
-			finalSystemPrompt += "```json\n" + string(toolJSON) + "\n```\n"
+			toolList.WriteString("```json\n")
+			toolList.Write(toolJSON)
+			toolList.WriteString("\n```\n")
 		}
+		finalSystemPrompt += toolList.String()
 	}
 
 	sb.WriteString("<｜begin▁of▁sentence｜>" + finalSystemPrompt)
