@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/fs/gguf"
 )
 
@@ -151,6 +152,10 @@ func modelFileSize(path string, model *gguf.Model) uint64 {
 
 // PruneSplitModelDirs removes split-model alias directories older than before.
 func PruneSplitModelDirs(root string, before time.Time) error {
+	if envconfig.NoPrune() {
+		return nil
+	}
+
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return err
