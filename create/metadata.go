@@ -243,7 +243,7 @@ func alwaysSupportsThinking(architectures []string, modelType string) bool {
 
 func isQwen35Family(s string) bool {
 	s = strings.ToLower(s)
-	return strings.Contains(s, "qwen3_5") || strings.Contains(s, "qwen3next")
+	return strings.Contains(s, "qwen3_5") || strings.Contains(s, "qwen35") || strings.Contains(s, "qwen3next")
 }
 
 func isQwen4Family(s string) bool {
@@ -359,6 +359,8 @@ func parserNameForIdentifier(modelDir, s, chatTemplate string) (string, error) {
 		return "deepseek3", nil
 	case strings.Contains(s, "gemma4"):
 		return "gemma4", nil
+	case strings.Contains(s, "ornith"):
+		return "ornith", nil
 	case isQwen4Moe(s):
 		return "qwen4", nil
 	case isQwen4Family(s), isQwen35Family(s):
@@ -417,6 +419,8 @@ func rendererNameForIdentifier(modelDir, s, chatTemplate string) (string, error)
 		return "glm-4.7", nil
 	case strings.Contains(s, "deepseek"):
 		return "deepseek3", nil
+	case strings.Contains(s, "ornith"):
+		return "ornith", nil
 	case isQwen4Moe(s):
 		return "qwen4", nil
 	case isQwen4Family(s):
