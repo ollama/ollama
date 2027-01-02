@@ -54,8 +54,9 @@ type prefixCache struct {
 
 	// draftLookahead is how far the draft caches' entries reference past
 	// their own slot; trie keys pack each token with its look-ahead (see key).
-	draftLookahead int
-	alignPrefill   bool
+	draftLookahead  int
+	alignPrefill    bool
+	turnStartTokens []int32
 }
 
 // pendingSnapshot is a snapshot scheduled to be taken during prefill.

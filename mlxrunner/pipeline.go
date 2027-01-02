@@ -80,10 +80,48 @@ func prefillSnapshotOffsets(length int) []int {
 	return offsets
 }
 
+const maxTurnStartSnapshots = 4
+
+// turnStartTokens returns the special token IDs that mark the start of a chat
+// turn for the given tokenizer.
+func turnStartTokens(tok *tokenizer.Tokenizer) []int32 {
+	if tok == nil {
+		return nil
+	}
+	var ids []int32
+	for _, marker := range []string{"<|im_start|>", "<|start_header_id|>", "<start_of_turn>"} {
+		if id, ok := tok.GetSpecialToken(marker); ok {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// lastTurnStartOffsets returns up to limit token offsets where a turn-start
+// token appears, excluding offset 0, in ascending order.
+func lastTurnStartOffsets(tokens, turnStarts []int32, limit int) []int {
+	if len(turnStarts) == 0 || limit <= 0 {
+		return nil
+	}
+	var offsets []int
+	for i := len(tokens) - 1; i > 0 && len(offsets) < limit; i-- {
+		if slices.Contains(turnStarts, tokens[i]) {
+			offsets = append(offsets, i)
+		}
+	}
+	slices.Reverse(offsets)
+	return offsets
+}
+
 // A longer prompt can reuse states at unchanged prefill widths. Keep the
-// last full batch in addition to the usual periodic and terminal captures.
+// last full batch in addition to the usual periodic and terminal captures,
+// plus the start of the last few chat turns so edits to the previous turn do
+// not fall back to the last periodic snapshot.
 func (s *cacheSession) scheduleGenerationSnapshots() {
 	offsets := prefillSnapshotOffsets(len(s.inputs))
+	if s.cache != nil {
+		offsets = append(offsets, lastTurnStartOffsets(s.inputs, s.cache.turnStartTokens, maxTurnStartSnapshots)...)
+	}
 	for i := len(s.prefill) - 1; i >= 0; i-- {
 		start := 0
 		if i > 0 {
