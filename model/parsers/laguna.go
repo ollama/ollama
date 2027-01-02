@@ -199,8 +199,8 @@ func (p *LagunaParser) consumeThinking(done bool) (bool, string) {
 	}
 
 	overlapLen := max(overlap(acc, lagunaThinkingCloseTag), overlap(acc, lagunaToolCallOpenTag))
-	trailingLen := trailingWhitespaceLen(acc)
-	keep := max(overlapLen, trailingLen)
+	// Keep whitespace before a partial tag until we know whether to trim it.
+	keep := overlapLen + trailingWhitespaceLen(acc[:len(acc)-overlapLen])
 	if keep > 0 && keep < len(acc) {
 		emit := acc[:len(acc)-keep]
 		p.buffer.Reset()

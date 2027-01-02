@@ -700,3 +700,23 @@ func TestLagunaParserPartialThinkCloseFakeoutAtContentStart(t *testing.T) {
 		})
 	}
 }
+
+func TestLagunaParserWhitespaceBeforeSplitTag(t *testing.T) {
+	for _, tc := range []struct {
+		input, thinking, content string
+		calls                    int
+	}{
+		{"Reasoning. \n</think>\nAnswer.", "Reasoning.", "Answer.", 0},
+		{"Checking.\n<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>SF</arg_value>\n</tool_call>", "Checking.", "", 1},
+		{"Compare \n</thing> literally.</think>OK", "Compare \n</thing> literally.", "OK", 0},
+	} {
+		for i := 1; i < len(tc.input); i++ {
+			parser := ParserForName("laguna")
+			parser.Init(lagunaTestTools(), nil, &api.ThinkValue{Value: true})
+			content, thinking, calls := lagunaParseChunks(t, parser, tc.input[:i], tc.input[i:])
+			if thinking != tc.thinking || content != tc.content || len(calls) != tc.calls {
+				t.Errorf("split after %q: thinking=%q content=%q calls=%d", tc.input[:i], thinking, content, len(calls))
+			}
+		}
+	}
+}
