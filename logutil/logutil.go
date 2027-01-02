@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const LevelTrace slog.Level = -8
@@ -19,6 +21,12 @@ func NewLogger(w io.Writer, level slog.Level) *slog.Logger {
 	sep := string(filepath.Separator)
 	home, _ := os.UserHomeDir()
 	home = strings.TrimRight(home, sep)
+	homes := []string{home}
+	// Windows paths are also written with forward slashes, for example in
+	// URLs and in errors from libraries that use path rather than filepath.
+	if slash := strings.ReplaceAll(home, `\`, "/"); slash != home {
+		homes = append(homes, slash)
+	}
 
 	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{
 		Level:     level,
@@ -37,7 +45,7 @@ func NewLogger(w io.Writer, level slog.Level) *slog.Logger {
 			default:
 				if kind := attr.Value.Kind(); home != "" && (kind == slog.KindString || kind == slog.KindAny) {
 					s := fmt.Sprintf("%+v", attr.Value.Any())
-					if short := strings.ReplaceAll(s, home+sep, "~"+sep); short != s {
+					if short := shortenHome(s, homes); short != s {
 						attr.Value = slog.StringValue(short)
 					}
 				}
@@ -45,6 +53,51 @@ func NewLogger(w io.Writer, level slog.Level) *slog.Logger {
 			return attr
 		},
 	}))
+}
+
+// shortenHome writes home as ~ wherever it appears as a whole path, not only
+// when a separator follows it: a log line naming the home folder itself, or
+// ending a quoted or punctuated path there, should not leak it either. A
+// sibling folder that merely starts with the same characters is left alone.
+func shortenHome(s string, homes []string) string {
+	found := false
+	for _, home := range homes {
+		if home != "" && strings.Contains(s, home) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		matched := ""
+		for _, home := range homes {
+			if home == "" || !strings.HasPrefix(s[i:], home) {
+				continue
+			}
+			rest := s[i+len(home):]
+			if rest == "" {
+				matched = home
+				break
+			}
+			if r, _ := utf8.DecodeRuneInString(rest); !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '.' && r != '_' && r != '-' {
+				matched = home
+				break
+			}
+		}
+		if matched == "" {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		b.WriteByte('~')
+		i += len(matched)
+	}
+	return b.String()
 }
 
 type key string
