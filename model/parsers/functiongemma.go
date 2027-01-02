@@ -191,7 +191,7 @@ func (p *FunctionGemmaParser) parseArguments(argsStr string) api.ToolCallFunctio
 			continue
 		}
 
-		key := part[:colonIdx]
+		key := strings.TrimSpace(part[:colonIdx])
 		value := part[colonIdx+1:]
 
 		// Parse the value
@@ -253,10 +253,12 @@ func (p *FunctionGemmaParser) splitArguments(argsStr string) []string {
 
 // parseValue parses a single value from the FunctionGemma format
 func (p *FunctionGemmaParser) parseValue(value string) any {
-	// Check for escaped string
-	if strings.HasPrefix(value, "<escape>") && strings.HasSuffix(value, "<escape>") {
-		// Remove the escape tags
-		return value[8 : len(value)-8]
+	// Trim separator whitespace, preserving spaces inside escaped strings.
+	value = strings.TrimSpace(value)
+	if rest, ok := strings.CutPrefix(value, "<escape>"); ok {
+		if text, ok := strings.CutSuffix(rest, "<escape>"); ok {
+			return text
+		}
 	}
 
 	// Check for boolean
@@ -305,7 +307,7 @@ func (p *FunctionGemmaParser) parseObject(content string) map[string]any {
 		if colonIdx == -1 {
 			continue
 		}
-		key := part[:colonIdx]
+		key := strings.TrimSpace(part[:colonIdx])
 		value := part[colonIdx+1:]
 		result[key] = p.parseValue(value)
 	}
