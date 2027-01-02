@@ -76,3 +76,22 @@ func TestParseHFGenerationDefaultsSkipsInvalidValues(t *testing.T) {
 		t.Fatalf("top_p = %#v, want %#v", got, float64(0.8))
 	}
 }
+
+func TestParseHFGenerationDefaultsSkipsOverflow(t *testing.T) {
+	for _, input := range []string{"9223372036854775808", "-9223372036854775809", "1e25", "-1e25"} {
+		defaults, err := ParseHFGenerationDefaults([]byte(`{
+			"top_k": ` + input + `,
+			"repeat_last_n": ` + input + `,
+			"penalty_last_n": 64.0
+		}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := defaults["top_k"]; ok {
+			t.Errorf("expected top_k %s to be skipped, got %v", input, got)
+		}
+		if got := defaults["repeat_last_n"]; got != int64(64) {
+			t.Errorf("expected fallback penalty_last_n of 64 for %s, got %v", input, got)
+		}
+	}
+}
