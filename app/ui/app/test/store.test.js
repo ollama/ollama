@@ -363,6 +363,40 @@ test("a failed change to Ask keeps the draft out of Auto", async () => {
   assert.equal(page.get().open.chat.mode, "auto");
 });
 
+test("a late New Chat reply leaves a newer incognito chat alone", async (t) => {
+  const create = go["chat.new"];
+  t.after(() => (go["chat.new"] = create));
+  let finish;
+  go["chat.new"] = ({ incognito }) =>
+    incognito
+      ? chat("ghost next")
+      : new Promise((resolve) => (finish = () => resolve(chat("late"))));
+
+  const earlier = page.newChat();
+  await page.newIncognito();
+  page.draft("ghost next", { text: "unsent" });
+  const calls = asked.length;
+  finish();
+  await earlier;
+  assert.equal(page.get().open.chat.id, "ghost next");
+  assert.equal(page.draftOf("ghost next").text, "unsent");
+  assert.ok(!asked.slice(calls).includes("chat.delete"));
+});
+
+test("a chat picked while New Incognito is pending stays open", async (t) => {
+  const create = go["chat.new"];
+  t.after(() => (go["chat.new"] = create));
+  let finish;
+  go["chat.new"] = () =>
+    new Promise((resolve) => (finish = () => resolve(chat("ghost late"))));
+
+  const earlier = page.newIncognito();
+  await page.openChat("b");
+  finish();
+  await earlier;
+  assert.equal(page.get().open.chat.id, "b");
+});
+
 test("New Chat waits for a pending Auto choice before reusing an empty chat", async (t) => {
   go["app.state"] = () => ({ prefs: { agent: true, model: "local" } });
   await page.refreshState();
@@ -406,6 +440,16 @@ test("New Chat waits for a pending Auto choice before reusing an empty chat", as
   await Promise.all([change, next]);
   assert.deepEqual(operations, ["auto", "new"]);
   assert.equal(page.get().open.chat.mode, "ask");
+
+  // If another chat is picked while Auto is being saved, don't reset
+  // the empty chat to Ask at all.
+  const again = page.setMode("auto");
+  const pending = page.newChat();
+  await page.openChat("other");
+  finish();
+  await Promise.all([again, pending]);
+  assert.deepEqual(operations, ["auto", "new", "auto"]);
+  assert.equal(page.get().open.chat.id, "other");
 });
 
 test("a chat keeps its own model when another chat picks a cloud model", async () => {
@@ -757,6 +801,40 @@ test("too many attachments warns and leaves the draft intact", async () => {
   assert.deepEqual(page.draftOf("a"), draft);
   await page.addFiles(Promise.resolve(Array(9).fill(photo)));
   assert.equal(page.draftOf("a").files.length, 10);
+});
+
+test("a draft can't be sent until all its attachments are ready", async (t) => {
+  const sent = [];
+  go["chat.send"] = ({ text, files }) =>
+    sent.push([text, files.map((f) => f.name)]);
+  t.after(() => delete go["chat.send"]);
+  page.draft("a", { text: "Summarize" });
+  let read;
+  const added = page.addFiles(new Promise((r) => (read = r)));
+  assert.equal(page.sendDraft("a", "Summarize"), false);
+  await page.addFiles(Promise.resolve([photo]));
+  assert.equal(page.sendDraft("a", "Summarize"), false);
+  assert.deepEqual(page.draftOf("a"), { text: "Summarize", files: [photo] });
+
+  read([{ name: "notes.txt", data: "AAAA" }]);
+  await added;
+  assert.deepEqual(sent, []);
+  assert.equal(page.sendDraft("a", "Summarize"), true);
+  page.draft("a", { text: "Next" });
+  assert.equal(page.sendDraft("a", "Next"), true);
+  await new Promise(setImmediate);
+  assert.deepEqual(sent, [
+    ["Summarize", ["photo.png", "notes.txt"]],
+    ["Next", []],
+  ]);
+});
+
+test("a failed file read leaves the draft available to send", async () => {
+  page.draft("a", { text: "Keep me", files: [photo] });
+  await page.addFiles(Promise.reject(new Error("couldn't read the file")));
+  assert.deepEqual(page.draftOf("a"), { text: "Keep me", files: [photo] });
+  assert.equal(page.sendDraft("a", "Keep me"), true);
+  await new Promise(setImmediate);
 });
 
 test("files still being read when another chat opens go to the first", async () => {

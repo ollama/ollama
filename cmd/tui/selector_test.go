@@ -531,6 +531,87 @@ func TestSelectorBackspaceRemovesWholeRune(t *testing.T) {
 	}
 }
 
+func TestSelectorPgDownWithNoMatches(t *testing.T) {
+	tests := []struct {
+		name             string
+		initialItems     []SelectItem
+		filter           string
+		wantCursor       int
+		wantScrollOffset int
+		updatedItems     []SelectItem
+		wantRendered     string
+	}{
+		{
+			name:             "filter with no matches",
+			initialItems:     items("alpha", "beta"),
+			filter:           "zzz",
+			wantCursor:       0,
+			wantScrollOffset: 0,
+			updatedItems:     items("alpha", "zzz-model"),
+			wantRendered:     "zzz-model",
+		},
+		{
+			name:             "empty items",
+			initialItems:     nil,
+			filter:           "",
+			wantCursor:       0,
+			wantScrollOffset: 0,
+			updatedItems:     items("alpha"),
+			wantRendered:     "alpha",
+		},
+		{
+			name:             "non-empty matches",
+			initialItems:     items("alpha", "beta", "gamma"),
+			filter:           "",
+			wantCursor:       2,
+			wantScrollOffset: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			single := selectorModelWithCurrent("Pick:", tt.initialItems, "")
+			single.filter = tt.filter
+			updated, _ := single.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+			single = updated.(selectorModel)
+			if single.cursor != tt.wantCursor {
+				t.Errorf("selector cursor = %d, want %d", single.cursor, tt.wantCursor)
+			}
+			if single.scrollOffset != tt.wantScrollOffset {
+				t.Errorf("selector scrollOffset = %d, want %d", single.scrollOffset, tt.wantScrollOffset)
+			}
+			if len(tt.updatedItems) > 0 {
+				updated, _ = single.Update(selectorItemsUpdatedMsg{items: tt.updatedItems})
+				single = updated.(selectorModel)
+				if view := single.View(); !strings.Contains(view, tt.wantRendered) {
+					t.Errorf("selector View() missing %q:\n%s", tt.wantRendered, view)
+				}
+				if content := single.RenderContent(); !strings.Contains(content, tt.wantRendered) {
+					t.Errorf("selector RenderContent() missing %q:\n%s", tt.wantRendered, content)
+				}
+			}
+
+			multi := newMultiSelectorModel("Pick:", tt.initialItems, nil)
+			multi.filter = tt.filter
+			updated, _ = multi.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+			multi = updated.(multiSelectorModel)
+			if multi.cursor != tt.wantCursor {
+				t.Errorf("multi selector cursor = %d, want %d", multi.cursor, tt.wantCursor)
+			}
+			if multi.scrollOffset != tt.wantScrollOffset {
+				t.Errorf("multi selector scrollOffset = %d, want %d", multi.scrollOffset, tt.wantScrollOffset)
+			}
+			if len(tt.updatedItems) > 0 {
+				updated, _ = multi.Update(selectorItemsUpdatedMsg{items: tt.updatedItems})
+				multi = updated.(multiSelectorModel)
+				if view := multi.View(); !strings.Contains(view, tt.wantRendered) {
+					t.Errorf("multi selector View() missing %q:\n%s", tt.wantRendered, view)
+				}
+			}
+		})
+	}
+}
+
 // --- cursorForCurrent ---
 
 func TestCursorForCurrent(t *testing.T) {

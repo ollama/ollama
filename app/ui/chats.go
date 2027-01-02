@@ -227,6 +227,13 @@ type chats struct {
 	prefs Prefs
 }
 
+// A reply grows one delta at a time. Keep the block's index since appending
+// to the transcript can move its backing array.
+type writingBlock struct {
+	index int
+	text  strings.Builder
+}
+
 // view is one chat.
 type view struct {
 	info   chat
@@ -234,7 +241,7 @@ type view struct {
 	next   int
 	// writing is the text or thinking block the model is adding to, and
 	// calls maps the turn's tool call IDs to their blocks.
-	writing string
+	writing *writingBlock
 	calls   map[string]string
 	note    string
 	// incognito says the chat is never kept, and the lists leave it out.
@@ -272,7 +279,7 @@ func newChats(events *Events, saved func(string, bool), client *api.Client, web 
 
 // finish closes a reply, with the files it changed.
 func (cs *chats) finish(v *view) {
-	v.writing = ""
+	v.writing = nil
 	for i := range v.blocks {
 		if b := &v.blocks[i]; (b.Kind == "tool" || b.Kind == "notice") && (b.State == "running" || b.State == "waiting") && !v.away(b.ID) {
 			// One the person stopped, with the reply, did run.
@@ -553,12 +560,13 @@ func (cs *chats) write(v *view, kind, delta string) {
 	if delta == "" {
 		return
 	}
-	b := v.block(v.writing)
-	if b == nil || b.Kind != kind {
-		b = cs.add(v, Block{Kind: kind})
-		v.writing = b.ID
+	if v.writing == nil || v.blocks[v.writing.index].Kind != kind {
+		cs.add(v, Block{Kind: kind})
+		v.writing = &writingBlock{index: len(v.blocks) - 1}
 	}
-	b.Text += delta
+	b := &v.blocks[v.writing.index]
+	v.writing.text.WriteString(delta)
+	b.Text = v.writing.text.String()
 	cs.events.Emit("chat.text", map[string]any{"id": v.info.ID, "block": b.ID, "delta": delta})
 	cs.dirty(v)
 }
@@ -566,7 +574,7 @@ func (cs *chats) write(v *view, kind, delta string) {
 // tool sets a tool call's block to state, adding the block the first time
 // the call comes up. always is the block's Always.
 func (cs *chats) tool(v *view, id, name string, args map[string]any, state string, review *Review, always string) *Block {
-	v.writing = ""
+	v.writing = nil
 	if b := v.block(v.calls[id]); b != nil {
 		b.State = state
 		b.Always = always

@@ -200,6 +200,21 @@ func TestHistoryReadsOldChats(t *testing.T) {
 	}
 }
 
+func TestHistoryKeepsTextBeforeToolCall(t *testing.T) {
+	// The old app could save a reply's text and tool calls in the same message.
+	messages := earlier([]store.Message{
+		{Role: "user", Content: "Plan a weekend."},
+		{Role: "assistant", Content: "First stop: Lisbon.", ToolCalls: []store.ToolCall{
+			{Type: "function", Function: store.ToolFunction{Name: "web_search", Arguments: `{"query":"Lisbon"}`}},
+		}},
+		{Role: "tool", ToolName: "web_search", Content: "results"},
+		{Role: "assistant", Content: "Then visit Porto."},
+	})
+	if len(messages) != 2 || messages[1].Content != "First stop: Lisbon.\n\nThen visit Porto." {
+		t.Errorf("the model sees %+v", messages)
+	}
+}
+
 func TestChatMetadataKeepsMessages(t *testing.T) {
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()

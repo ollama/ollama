@@ -3556,8 +3556,8 @@ func (s *Server) ChatHandler(c *gin.Context) {
 
 			if thinkTagParser != nil {
 				thinkingContent, remainingContent := thinkTagParser.AddContent(res.Message.Content)
-				if thinkingContent == "" && remainingContent == "" && !r.Done {
-					// need to accumulate more to decide what to send
+				// The parser can buffer a tag while its token logprobs are ready.
+				if thinkingContent == "" && remainingContent == "" && !r.Done && len(res.Logprobs) == 0 {
 					return
 				}
 				res.Message.Thinking = thinkingContent

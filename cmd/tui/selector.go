@@ -258,11 +258,13 @@ func (m *selectorModel) updateNavigation(msg tea.KeyMsg) {
 		m.updateScroll(otherStart)
 
 	case tea.KeyPgDown:
-		m.cursor += maxSelectorItems
-		if m.cursor >= len(filtered) {
-			m.cursor = len(filtered) - 1
+		if len(filtered) > 0 {
+			m.cursor += maxSelectorItems
+			if m.cursor >= len(filtered) {
+				m.cursor = len(filtered) - 1
+			}
+			m.updateScroll(otherStart)
 		}
-		m.updateScroll(otherStart)
 
 	case tea.KeyBackspace:
 		if len(m.filter) > 0 {
@@ -1001,11 +1003,13 @@ func (m multiSelectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.updateScroll(m.otherStart())
 
 		case tea.KeyPgDown:
-			m.cursor += maxSelectorItems
-			if m.cursor >= len(filtered) {
-				m.cursor = len(filtered) - 1
+			if len(filtered) > 0 {
+				m.cursor += maxSelectorItems
+				if m.cursor >= len(filtered) {
+					m.cursor = len(filtered) - 1
+				}
+				m.updateScroll(m.otherStart())
 			}
-			m.updateScroll(m.otherStart())
 
 		case tea.KeyBackspace:
 			if len(m.filter) > 0 {
