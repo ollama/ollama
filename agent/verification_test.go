@@ -320,3 +320,65 @@ func TestAutoVerifyOverflowAfterInterjectAndCompaction(t *testing.T) {
 		t.Fatalf("verification reminder missing after recovery: %+v", lastMessages)
 	}
 }
+
+func TestRecoverContextAfterCompactionWithZeroTurnStart(t *testing.T) {
+	// When runCompactionStep compacts with verifyAt == 0, r.turnStart is reset to 0.
+	// A subsequent overflow recovery with !partial && toolRounds == 0 && verifyAt == 0
+	// must fall back to compacting r.messages instead of slicing an empty history [:0].
+	client := &scriptedClient{steps: []scriptedStep{
+		{responses: []api.ChatResponse{verifyAnswer("compacted summary")}},
+		{responses: []api.ChatResponse{verifyAnswer("recovered summary")}},
+	}}
+	s := &Session{
+		Client: client,
+		Compactor: &SimpleCompactor{
+			Client: client,
+			Options: CompactionOptions{
+				ContextWindowTokens: 16000,
+				KeepUserTurns:       1,
+				Threshold:           0.5,
+			},
+		},
+	}
+
+	opts := RunOptions{
+		Model:       "writer",
+		AutoVerify:  false,
+		NewMessages: []api.Message{{Role: "user", Content: "finish the task"}},
+	}
+	r := &run{
+		session: s,
+		runID:   "run-zero-turn-start",
+		opts:    opts,
+		budget:  s.PromptBudget(opts),
+		messages: []api.Message{
+			{Role: "user", Content: "earlier question " + strings.Repeat("x", 150)},
+			{Role: "assistant", Content: "earlier answer " + strings.Repeat("y", 150)},
+			{Role: "user", Content: "finish the task"},
+			{Role: "assistant", Content: "working on it"},
+		},
+		turnStart: 2,
+		latest: api.ChatResponse{
+			Done:    true,
+			Metrics: api.Metrics{PromptEvalCount: 12000},
+		},
+	}
+
+	if err := r.runCompactionStep(t.Context()); err != nil {
+		t.Fatalf("runCompactionStep error: %v", err)
+	}
+	if r.turnStart != 0 || r.verifyAt != 0 {
+		t.Fatalf("after compaction: turnStart=%d verifyAt=%d, want 0 and 0", r.turnStart, r.verifyAt)
+	}
+
+	if !r.recoverContext(t.Context(), false) {
+		t.Fatal("recoverContext failed when turnStart == 0 after compaction")
+	}
+	if len(client.requests) != 2 {
+		t.Fatalf("requests = %d, want 2 (initial compaction + recovery compaction)", len(client.requests))
+	}
+	last := r.messages[len(r.messages)-1]
+	if last.Role != "user" || !strings.Contains(last.Content, "finish the task") || !strings.Contains(last.Content, "Continue the current task from the summary.") {
+		t.Fatalf("unexpected recovery turn message: %+v", last)
+	}
+}

@@ -195,7 +195,7 @@ func (r *run) recoverContext(ctx context.Context, partial bool) bool {
 	r.recoveredContext = true
 	history := r.messages
 	var turn []api.Message
-	if !partial && r.toolRounds == 0 && r.verifyAt == 0 && r.turnStart <= len(r.messages) {
+	if !partial && r.toolRounds == 0 && r.verifyAt == 0 && r.turnStart > 0 && r.turnStart <= len(r.messages) {
 		history, turn = r.messages[:r.turnStart], r.messages[r.turnStart:]
 	} else {
 		task := taskContent(r.opts.NewMessages)
