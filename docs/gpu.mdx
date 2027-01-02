@@ -46,6 +46,11 @@ Numeric IDs may be used, however ordering may vary, so UUIDs are more reliable.
 You can discover the UUID of your GPUs by running `nvidia-smi -L` If you want to
 ignore the GPUs and force CPU usage, use an invalid GPU ID (e.g., "-1")
 
+On systems with both NVIDIA and AMD GPUs, setting `CUDA_VISIBLE_DEVICES=-1`
+can also hide AMD GPUs from Ollama's ROCm backend. For CUDA compatibility,
+[ROCm](https://rocm.docs.amd.com/en/develop/reference/system-optimization/gpu-isolation.html)
+treats `CUDA_VISIBLE_DEVICES` as an alias for `HIP_VISIBLE_DEVICES`.
+
 ### Linux Suspend Resume
 
 On linux, after a suspend/resume cycle, sometimes Ollama will fail to discover
