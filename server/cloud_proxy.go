@@ -58,6 +58,10 @@ var hopByHopHeaders = map[string]struct{}{
 	"upgrade":             {},
 }
 
+// privateRequestHeaders carry the caller's cookies and trace context, which are
+// not for the cloud. Other end-to-end headers are still forwarded.
+var privateRequestHeaders = []string{"Cookie", "Traceparent", "Tracestate", "Baggage"}
+
 func init() {
 	baseURL, signingHost, overridden, err := resolveCloudProxyBaseURL(envconfig.Var(cloudProxyBaseURLEnv), mode)
 	if err != nil {
@@ -204,6 +208,9 @@ func proxyCloudRequestWithPath(c *gin.Context, body []byte, path string, disable
 	}
 
 	copyProxyHeaders(outReq.Header, c.Request.Header)
+	for _, name := range privateRequestHeaders {
+		outReq.Header.Del(name)
+	}
 	transformChat := path == "/api/chat" && c.GetBool(cloudWebSearchOrchestrationKey)
 	if transformChat {
 		// Let net/http negotiate and decode gzip. Client encodings describe the
