@@ -38,9 +38,17 @@ func readCUDABuild(libDirs []string) cudaBuild {
 		}
 	}
 
-	// Older installations only have the runtime library and directory names.
+	// Older installations only have the runtime library and directory names, so
+	// Minor may be cudaRuntimeMinorUnknown.
 	major, minor, _ := cudaRuntimeVersion(libDirs)
 	return cudaBuild{Major: major, Minor: minor}
+}
+
+// minorAtLeast treats an unknown minor version as new enough. Guessing low would
+// skip the driver floors and let llama-server abort while JITing PTX for a
+// driver that can't consume it.
+func (b cudaBuild) minorAtLeast(minor int) bool {
+	return b.Minor == cudaRuntimeMinorUnknown || b.Minor >= minor
 }
 
 func (b cudaBuild) needsJIT(dev ml.DeviceInfo) bool {
@@ -72,7 +80,7 @@ func filterOldCUDADriver(_ context.Context, devices []ml.DeviceInfo) []ml.Device
 
 	// Each discovery pass probes one backend, which can be a custom build.
 	build := readCUDABuild(devices[i].LibraryPath)
-	if build.Major != cudaV12RuntimeMajor || build.Minor < minFatbinCompressionCUDARuntimeMinor {
+	if build.Major != cudaV12RuntimeMajor || !build.minorAtLeast(minFatbinCompressionCUDARuntimeMinor) {
 		return devices
 	}
 
@@ -87,7 +95,7 @@ func filterOldCUDADriver(_ context.Context, devices []ml.DeviceInfo) []ml.Device
 				"device", dev.Description, "compute", dev.Compute(), "driver", driver, "required_driver", "550 or newer")
 			continue
 		}
-		if build.Minor >= minPTXJITCUDARuntimeMinor && build.needsJIT(dev) {
+		if build.minorAtLeast(minPTXJITCUDARuntimeMinor) && build.needsJIT(dev) {
 			slog.Warn("NVIDIA driver too old",
 				"device", dev.Description, "compute", dev.Compute(), "driver", driver, "required_driver", "570 or newer")
 			continue

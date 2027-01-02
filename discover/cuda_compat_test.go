@@ -86,6 +86,18 @@ func TestFilterOldCUDADriver(t *testing.T) {
 			wantIDs:    all,
 		},
 		{
+			name:       "legacy Windows package without build information before fatbin compression support",
+			runtimeLib: "cudart64_12.dll",
+			driver:     535,
+			wantIDs:    []string{"Vulkan"},
+		},
+		{
+			name:       "legacy Windows package without build information before PTX support",
+			runtimeLib: "cudart64_12.dll",
+			driver:     560,
+			wantIDs:    []string{"75", "Vulkan"},
+		},
+		{
 			name:       "unknown driver",
 			runtimeLib: "libcudart.so.12.8.90",
 			build:      linux,
