@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/modelref"
 )
 
 // Saved conversations identify compaction by this synthetic tool exchange.
@@ -274,6 +275,13 @@ func (c *SimpleCompactor) summarize(ctx context.Context, req CompactionRequest, 
 		},
 		Options: make(map[string]any, len(req.Options)+1),
 		Think:   req.Think,
+	}
+	// The character estimate can be low. Fail instead of replacing history
+	// with a summary of input the local runner silently shortened.
+	if !modelref.HasExplicitCloudSource(req.Model) {
+		reject := false
+		chatReq.Truncate = &reject
+		chatReq.Shift = &reject
 	}
 	maps.Copy(chatReq.Options, req.Options)
 	delete(chatReq.Options, "stop")
