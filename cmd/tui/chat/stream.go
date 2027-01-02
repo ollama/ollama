@@ -339,7 +339,7 @@ func (m *transcript) event(e agent.Event, s State) {
 		}
 		m.live.output = ""
 	case *agent.ToolOutput:
-		m.live.output += tui.TerminalText(data.Content)
+		m.live.output += strings.ToValidUTF8(data.Content, "�")
 		if over := len(m.live.output) - outputKept; over > outputKept {
 			m.live.output = strings.ToValidUTF8(strings.Clone(m.live.output[over:]), "")
 		}

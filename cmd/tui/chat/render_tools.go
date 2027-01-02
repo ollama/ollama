@@ -129,6 +129,15 @@ func isShellToolName(name string) bool {
 	return name == "bash" || name == "powershell"
 }
 
+func plainOutput(output string) string {
+	lines := strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		line = strings.TrimRight(ansi.Strip(line), "\r")
+		lines[i] = line[strings.LastIndexByte(line, '\r')+1:]
+	}
+	return strings.Join(lines, "\n")
+}
+
 func formatDisplayArgs(args map[string]any) string {
 	parts := make([]string, 0, len(args))
 	for _, key := range slices.Sorted(maps.Keys(args)) {
