@@ -50,6 +50,26 @@ func TestDoUpgrade(t *testing.T) {
 		t.Fatalf("unexpected error with corrupt zip file: %s", err)
 	}
 
+	// A readable archive can still be incomplete.
+	exe := filepath.Join(appContents, "MacOS", "Ollama")
+	if err := os.WriteFile(exe, []byte("original app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := zipCreationHelper(bundle, []testPayload{
+		{Name: "Ollama.app/Contents/Resources/ollama", Body: []byte("only the CLI")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := DoUpgrade(false); err == nil {
+		t.Fatal("installed an update missing its executable")
+	}
+	if b, err := os.ReadFile(exe); err != nil || string(b) != "original app" {
+		t.Fatalf("lost the working executable: %q, %v", b, err)
+	}
+	if _, err := os.Stat(UpgradeMarkerFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("marked incomplete update as installed: %v", err)
+	}
+
 	// Generate valid (partial) zip file for remaining scenarios
 	if err := zipCreationHelper(bundle, []testPayload{
 		{
@@ -68,12 +88,12 @@ func TestDoUpgrade(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Permission failure on rename
+	// Permission failure on exchange
 	if err := os.Chmod(BundlePath, 0o500); err != nil {
 		t.Fatal("failed to remove write permission")
 	}
 	if err := DoUpgrade(false); err == nil {
-		t.Fatal("expected failure with no permission to rename Contents")
+		t.Fatal("expected failure with no permission to exchange bundles")
 	} else if !strings.Contains(err.Error(), "permission problems") {
 		t.Fatalf("unexpected error with permission failure: %s", err)
 	}
@@ -94,20 +114,23 @@ func TestDoUpgrade(t *testing.T) {
 		t.Fatal("failed to cleanup dir")
 	}
 
-	// TODO - a failure mode where we revert the backup
+	// An interruption during extraction can leave a partial staging directory.
+	partial := filepath.Join(appBackupDir, "incoming-interrupted", "Ollama.app", "Contents")
+	if err := os.MkdirAll(partial, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
-	// Happy path
 	if err := DoUpgrade(false); err != nil {
 		t.Fatalf("unexpected error with clean setup: %s", err)
 	}
-	if _, err := os.Stat(appContentsOld); err != nil {
-		t.Fatalf("missing %s", appContentsOld)
+	if b, err := os.ReadFile(filepath.Join(appContentsOld, "MacOS", "Ollama")); err != nil || string(b) != "original app" {
+		t.Fatalf("lost the original app in backup: %q, %v", b, err)
 	}
 	if _, err := os.Stat(UpgradeMarkerFile); err != nil {
 		t.Fatalf("missing marker %s", UpgradeMarkerFile)
 	}
-	if _, err := os.Stat(filepath.Join(BundlePath, "Contents", "MacOS", "Ollama")); err != nil {
-		t.Fatalf("missing new App")
+	if b, err := os.ReadFile(exe); err != nil || string(b) != "would be app binary" {
+		t.Fatalf("wrong installed executable: %q, %v", b, err)
 	}
 	if _, err := os.Stat(filepath.Join(BundlePath, "Contents", "Resources", "ollama")); err != nil {
 		t.Fatalf("missing new cli")
@@ -117,13 +140,16 @@ func TestDoUpgrade(t *testing.T) {
 	if err := DoPostUpgradeCleanup(); err != nil {
 		t.Fatal("failed to cleanup dir")
 	}
+	if _, err := os.Stat(partial); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("interrupted extraction still present after cleanup: %v", err)
+	}
 
 	err = os.MkdirAll(filepath.Dir(bundle), 0o755)
 	if err != nil {
 		t.Fatal("failed to create empty dirs")
 	}
 
-	// Zip file with one corrupt file within to trigger a rollback
+	// A corrupt entry should fail extraction before the exchange.
 	if err := os.WriteFile(bundle, corruptZipData, 0o755); err != nil {
 		t.Fatalf("failed to create intentionally corrupt zip file: %s", err)
 	}
@@ -132,7 +158,7 @@ func TestDoUpgrade(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "failed to open bundle file") {
 		t.Fatalf("unexpected error with corrupt zip file: %s", err)
 	}
-	// Make sure things were restored on partial failure
+	// Make sure the installed app is still intact.
 	if _, err := os.Stat(appContents); err != nil {
 		t.Fatalf("missing %s", appContents)
 	}

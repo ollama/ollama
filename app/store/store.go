@@ -182,16 +182,9 @@ type legacyData struct {
 }
 
 func (s *Store) ensureDB() error {
-	// Fast path: check if db is already initialized
-	if s.db != nil {
-		return nil
-	}
-
-	// Slow path: initialize database with lock
 	s.dbMu.Lock()
 	defer s.dbMu.Unlock()
 
-	// Double-check after acquiring lock
 	if s.db != nil {
 		return nil
 	}
@@ -211,23 +204,39 @@ func (s *Store) ensureDB() error {
 		return fmt.Errorf("open database: %w", err)
 	}
 
-	// Generate device ID if needed
+	// Only publish a fully initialized database. A later caller can retry
+	// if another writer prevented startup or a migration failed.
+	if err := s.initSettings(database); err != nil {
+		database.conn.Close()
+		return err
+	}
+	s.db = database
+	return nil
+}
+
+func (s *Store) initSettings(database *database) error {
 	id, err := database.getID()
-	if err != nil || id == "" {
-		// Generate new UUID for device
+	if err != nil {
+		return err
+	}
+	if id == "" {
 		u, err := uuid.NewV7()
-		if err == nil {
-			database.setID(u.String())
+		if err != nil {
+			return fmt.Errorf("generate device ID: %w", err)
+		}
+		if err := database.setID(u.String()); err != nil {
+			return err
 		}
 	}
 
-	s.db = database
-
 	// Check if we need to migrate from config.json
 	migrated, err := database.isConfigMigrated()
-	if err != nil || !migrated {
+	if err != nil {
+		return err
+	}
+	if !migrated {
 		if err := s.migrateFromConfig(database); err != nil {
-			slog.Warn("failed to migrate from config.json", "error", err)
+			return fmt.Errorf("migrate from config.json: %w", err)
 		}
 	}
 
@@ -270,18 +279,15 @@ func (s *Store) migrateCloudSetting(database *database) error {
 
 // migrateFromConfig attempts to migrate ID and FirstTimeRun from config.json
 func (s *Store) migrateFromConfig(database *database) error {
-	configPath := legacyConfigPath
-
-	// Check if config.json exists
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		// No config to migrate, mark as migrated
+	b, err := os.ReadFile(legacyConfigPath)
+	if os.IsNotExist(err) {
 		return database.setConfigMigrated(true)
 	}
-
-	// Read the config file
-	b, err := os.ReadFile(configPath)
 	if err != nil {
-		return fmt.Errorf("read legacy config: %w", err)
+		// An unreadable legacy file needn't block startup. Leave it
+		// unmarked so the next launch can try again.
+		slog.Warn("failed to read legacy config.json", "error", err)
+		return nil
 	}
 
 	var legacy legacyData

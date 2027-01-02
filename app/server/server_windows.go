@@ -77,6 +77,20 @@ func terminate(proc *os.Process) error {
 	return nil
 }
 
+func processStartNanos(pid int) (int64, error) {
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(process)
+
+	var created, exited, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(process, &created, &exited, &kernel, &user); err != nil {
+		return 0, err
+	}
+	return created.Nanoseconds(), nil
+}
+
 const STILL_ACTIVE = 259
 
 func terminated(pid int) (bool, error) {
