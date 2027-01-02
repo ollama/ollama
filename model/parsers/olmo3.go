@@ -364,13 +364,22 @@ func splitArguments(s string) []string {
 	return parts
 }
 
+// isOlmo3Quoted reports whether s is wrapped in matching double or single
+// quotes. A lone quote character is both prefix and suffix, so it needs at
+// least two bytes before the quotes can be sliced off.
+func isOlmo3Quoted(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	return (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')
+}
+
 // parseOlmo3Value parses a value which can be a string, number, boolean, null, array, or object
 func parseOlmo3Value(s string) (any, error) {
 	s = strings.TrimSpace(s)
 
 	// Check for quoted string
-	if (strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`)) ||
-		(strings.HasPrefix(s, `'`) && strings.HasSuffix(s, `'`)) {
+	if isOlmo3Quoted(s) {
 		// Remove quotes and unescape
 		inner := s[1 : len(s)-1]
 		return unescapeString(inner), nil
@@ -454,8 +463,7 @@ func parseOlmo3Object(s string) (map[string]any, error) {
 		valueStr := strings.TrimSpace(part[colonIdx+1:])
 
 		// Remove quotes from key if present
-		if (strings.HasPrefix(keyStr, `"`) && strings.HasSuffix(keyStr, `"`)) ||
-			(strings.HasPrefix(keyStr, `'`) && strings.HasSuffix(keyStr, `'`)) {
+		if isOlmo3Quoted(keyStr) {
 			keyStr = keyStr[1 : len(keyStr)-1]
 		}
 

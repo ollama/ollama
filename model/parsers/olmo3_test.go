@@ -446,6 +446,29 @@ get_time(timezone="PST")`,
 	}
 }
 
+func TestOlmo3Parser_LoneQuoteArgument(t *testing.T) {
+	// A model can stop a string argument right after its opening quote.
+	// Parsing that must not panic, since the parser runs on the server's
+	// completion goroutine.
+	parser := &Olmo3Parser{}
+	parser.Init(nil, nil, nil)
+
+	var calls []api.ToolCall
+	chunks := []string{"<function_calls>", `f(x=")`, "</function_calls>", ""}
+	for i, chunk := range chunks {
+		_, _, c, err := parser.Add(chunk, i == len(chunks)-1)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		calls = append(calls, c...)
+	}
+
+	want := []api.ToolCall{{Function: api.ToolCallFunction{Name: "f", Arguments: testArgs(map[string]any{"x": `"`})}}}
+	if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+		t.Errorf("calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestParseOlmo3Value(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -469,6 +492,11 @@ func TestParseOlmo3Value(t *testing.T) {
 		{"simple object", `{"name": "John"}`, map[string]any{"name": "John"}},
 		{"object with number", `{"age": 30}`, map[string]any{"age": int64(30)}},
 		{"object with multiple keys", `{"a": 1, "b": 2}`, map[string]any{"a": int64(1), "b": int64(2)}},
+		{"empty double quoted string", `""`, ""},
+		{"empty single quoted string", `''`, ""},
+		{"lone double quote", `"`, `"`},
+		{"lone single quote", `'`, `'`},
+		{"object with lone quote key", `{": 1}`, map[string]any{`"`: int64(1)}},
 	}
 
 	for _, tt := range tests {
