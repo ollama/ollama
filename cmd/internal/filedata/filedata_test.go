@@ -107,6 +107,20 @@ func TestExtractNamesDragDropPaths(t *testing.T) {
 	assertContains(t, res[3], `.\relative\four.png`)
 }
 
+func TestExtractNamesIgnoresInlineSlashes(t *testing.T) {
+	input := "ingredients and/or description at https://example.com/page (/tmp/menu_card.jpg), '/tmp/b.png' file:///tmp/c.webp `/tmp/cat.png` </tmp/a.png> */tmp/x.png*"
+	res := ExtractNames(input)
+	want := []string{"/tmp/menu_card.jpg", "/tmp/b.png", "file:///tmp/c.webp", "/tmp/cat.png", "/tmp/a.png", "/tmp/x.png"}
+	if len(res) != len(want) {
+		t.Fatalf("got %q, want %q", res, want)
+	}
+	for i := range want {
+		if res[i] != want[i] {
+			t.Fatalf("res[%d] = %q, want %q (all: %q)", i, res[i], want[i], res)
+		}
+	}
+}
+
 func TestNormalizePathFileURL(t *testing.T) {
 	got := NormalizePath("file:///C:/Users/jdoe/Pictures/img.png")
 	want := filepath.FromSlash("C:/Users/jdoe/Pictures/img.png")

@@ -67,6 +67,40 @@ d:\path with\spaces\thirteen.WEBP some ending
 	assert.Contains(t, res[12], "d:")
 }
 
+func TestExtractFilenamesIgnoresInlineSlashes(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{
+			name:  "and/or before path",
+			input: "From this menu card photo extract data: 3) ingredients and/or description 4) price (number without currency. /home/user/Downloads/menu_card.jpg",
+			want:  []string{"/home/user/Downloads/menu_card.jpg"},
+		},
+		{
+			name:  "url before path",
+			input: "Compare https://example.com/page with /tmp/photo.png",
+			want:  []string{"/tmp/photo.png"},
+		},
+		{
+			name:  "delimiters around paths",
+			input: "Answer yes/no (/tmp/a.png), '/tmp/b.jpg' --image=/tmp/c.webp",
+			want:  []string{"/tmp/a.png", "/tmp/b.jpg", "/tmp/c.webp"},
+		},
+		{
+			name:  "backtick angle bracket and emphasis",
+			input: "What's in `/tmp/cat.png`? See </tmp/a.png> and */tmp/x.png*",
+			want:  []string{"/tmp/cat.png", "/tmp/a.png", "/tmp/x.png"},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, extractFileNames(tt.input))
+		})
+	}
+}
+
 // Ensure that file paths wrapped in single quotes are removed with the quotes.
 func TestExtractFileDataRemovesQuotedFilepath(t *testing.T) {
 	dir := t.TempDir()
