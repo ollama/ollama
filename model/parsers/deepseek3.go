@@ -76,7 +76,9 @@ func (p *DeepSeek3Parser) setInitialState(lastMessage *api.Message, tools []api.
 		return
 	}
 
-	if prefill && lastMessage.Content != "" {
+	// The DeepSeek 3.1 renderer does not open a new <think> block after tool output.
+	toolResult := lastMessage != nil && lastMessage.Role == "tool"
+	if toolResult || (prefill && lastMessage.Content != "") {
 		p.state = DeepSeekCollectingContent
 		return
 	}
