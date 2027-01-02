@@ -3,7 +3,6 @@ package chat
 import (
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -68,14 +67,11 @@ func renderInputTextWithCursorStyle(line string, style lipgloss.Style) string {
 }
 
 func inputCursorCell(after string) (string, string) {
-	if after == "" {
-		return "", ""
-	}
-	r, size := utf8.DecodeRuneInString(after)
-	if r == '\n' {
+	if after == "" || after[0] == '\n' {
 		return "", after
 	}
-	return after[:size], after[size:]
+	cell, rest, _, _ := ansi.FirstGraphemeCluster(after, -1)
+	return cell, rest
 }
 
 // renderInputCursorCell inverts the whole cell. A block character doesn't fill it in every
