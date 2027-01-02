@@ -317,6 +317,7 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("invalid model name: %s", modelName)
 	}
 
+	draftQuantize, _ := cmd.Flags().GetString("draft-quantize")
 	list, _ := cmd.Flags().GetStringSlice("combine")
 	if len(list) > 0 {
 		if quantize, _ := cmd.Flags().GetString("quantize"); quantize != "" {
@@ -324,6 +325,9 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 		}
 		if cmd.Flags().Changed("file") {
 			return errors.New("--combine cannot be used with --file")
+		}
+		if draftQuantize != "" {
+			return errors.New("--combine cannot be used with --draft-quantize")
 		}
 
 		client, err := api.ClientFromEnvironment()
@@ -353,7 +357,6 @@ func CreateHandler(cmd *cobra.Command, args []string) error {
 		return client.Create(cmd.Context(), req, fn)
 	}
 
-	draftQuantize, _ := cmd.Flags().GetString("draft-quantize")
 	quantize, _ := cmd.Flags().GetString("quantize")
 	force, _ := cmd.Flags().GetBool("force")
 	modelfile, filename, err := readCreateModelfile(cmd)
