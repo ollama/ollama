@@ -8,10 +8,22 @@ const topKChunk = 2048
 // axis, in argpartition's order. Argpartition sorts the whole row, so long rows
 // are sorted in chunks and only each chunk's top k is sorted again.
 func TopKIndices(a *Array, k int) *Array {
+	return topKIndices(a, k, topKSorted)
+}
+
+// SortedTopKIndices returns IDs in descending score order, including on backends
+// where argpartition does not order elements within a partition.
+func SortedTopKIndices(a *Array, k int) *Array {
+	return topKIndices(a, k, func(a *Array, k int) *Array {
+		return firstKIndices(a.Negative().ArgsortAxis(-1), k)
+	})
+}
+
+func topKIndices(a *Array, k int, finalSelection func(*Array, int) *Array) *Array {
 	dims := a.Dims()
 	n := dims[len(dims)-1]
 	if k >= topKChunk || n <= topKChunk {
-		return topKSorted(a, k)
+		return finalSelection(a, k)
 	}
 
 	rows := a.Size() / n
@@ -27,16 +39,20 @@ func TopKIndices(a *Array, k int) *Array {
 		candidates = Concatenate([]*Array{candidates, BroadcastTo(tail, int32(rows), int32(n-split))}, -1)
 	}
 
-	best := topKSorted(x.TakeAlongAxis(candidates, -1), k)
+	best := finalSelection(x.TakeAlongAxis(candidates, -1), k)
 	return candidates.TakeAlongAxis(best, -1).Reshape(append(dims[:len(dims)-1:len(dims)-1], k)...)
 }
 
 // topKSorted is TopKIndices in a single sort.
 func topKSorted(a *Array, k int) *Array {
-	slices := make([]slice, a.NumDims())
+	return firstKIndices(a.Negative().ArgpartitionAxis(k-1, -1), k)
+}
+
+func firstKIndices(indices *Array, k int) *Array {
+	slices := make([]slice, indices.NumDims())
 	for i := range slices {
 		slices[i] = Slice()
 	}
 	slices[len(slices)-1] = Slice(0, k)
-	return a.Negative().ArgpartitionAxis(k-1, -1).Slice(slices...).AsType(DTypeInt32)
+	return indices.Slice(slices...).AsType(DTypeInt32)
 }
