@@ -483,6 +483,22 @@ test("a chat keeps its own model when another chat picks a cloud model", async (
   ]);
 });
 
+test("a chat keeps its cloud model with the cloud off, but a new one doesn't", async () => {
+  const open = go["chat.open"];
+  go["app.state"] = () => ({ cloudOff: true, prefs: { model: "local" } });
+  go["chat.open"] = ({ id }) => ({
+    chat: chat(id, { model: "other:cloud" }),
+    blocks: id === "new" ? [] : [{ id: "b1", kind: "user", text: "hi" }],
+    seq: 0,
+  });
+  await page.refreshState();
+  await page.openChat("talked");
+  assert.equal(page.selectedModel(page.get()), "other:cloud");
+  await page.openChat("new");
+  assert.equal(page.selectedModel(page.get()), "local");
+  go["chat.open"] = open;
+});
+
 test("a message waits for the model picked when it was sent", async () => {
   go["app.state"] = () => ({ prefs: { model: "old:cloud", effort: "high" } });
   await page.refreshState();

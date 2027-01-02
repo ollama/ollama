@@ -22,6 +22,7 @@ import (
 	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
+	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/internal/modelref"
 )
 
@@ -980,6 +981,9 @@ func (cs *chats) session(ctx context.Context, c chat, k keeper) (*agent.Session,
 	// Use the API name from the picker. The agent's cloud/ shorthand
 	// would redirect a local model in a namespace literally named cloud.
 	cloud := catalog.IsCloud(c.Model)
+	if cloud && cs.web != nil && !cs.web() {
+		return nil, agent.RunOptions{}, errors.New(internalcloud.DisabledError(""))
+	}
 	if cloud && cs.signedOut() {
 		return nil, agent.RunOptions{}, errors.New("unauthorized")
 	}

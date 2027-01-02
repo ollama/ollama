@@ -29,10 +29,14 @@ import {
   openURL,
   pull,
   selectedModel,
+  setOllama,
   showPanel,
   signIn,
   skipWeb,
   startEditing,
+  toast,
+  up,
+  useKept,
   useStore,
   waiting,
 } from "./store";
@@ -1222,6 +1226,8 @@ function ProblemCard({
   web?: boolean;
 }) {
   const signedIn = useStore((s) => s.account?.signedIn);
+  const cloudOff = useStore((s) => s.app?.cloudOff);
+  const [o] = useKept("ollama");
   const model = useStore(selectedModel);
   const [went, setWent] = useState(false);
   // Back from signing in, the message goes.
@@ -1231,9 +1237,14 @@ function ProblemCard({
     signing.current = false;
     if (retry && !other && !web) again(retry);
   }, [signedIn]);
-  const { kind, title, detail, link, url } = problem;
+  const { kind, title, link, url } = problem;
+  const locked = kind === "cloud" && o?.cloudLocked;
+  const detail = locked ? "Turned off by OLLAMA_NO_CLOUD." : problem.detail;
   const other = problem.model && problem.model !== model;
-  const fixed = (kind === "signin" && signedIn) || (!web && !isCloud(model));
+  const fixed =
+    (kind === "signin" && signedIn) ||
+    (kind === "cloud" && !cloudOff) ||
+    (!web && !isCloud(model));
 
   type Button = { label: string; onClick(): void };
   const buttons: Button[] = [];
@@ -1248,6 +1259,19 @@ function ProblemCard({
             signIn();
           },
         });
+      else if (kind === "cloud" && link && !locked)
+        buttons.push({
+          label: link,
+          onClick: async () => {
+            try {
+              await setOllama({ cloud: true });
+              up();
+              again(retry);
+            } catch (err) {
+              toast(err);
+            }
+          },
+        });
       else if (url && link)
         buttons.push({
           label: link,
@@ -1257,9 +1281,9 @@ function ProblemCard({
           },
         });
     }
-    // The same model still can't see.
-    const blind = kind === "images" && !other;
-    if (!blind && (fixed || went || !buttons.length))
+    // The same model still can't see, or use the cloud.
+    const stuck = (kind === "images" || locked) && !other;
+    if (!stuck && (fixed || went || !buttons.length))
       buttons.unshift({
         label: "Try again",
         onClick: () => again(retry),

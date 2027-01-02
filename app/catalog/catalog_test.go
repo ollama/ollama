@@ -141,6 +141,7 @@ func TestProblemOf(t *testing.T) {
 		{"403 Forbidden: your subscription is no longer active. renew it at https://ollama.com/settings/billing", &Problem{Kind: "billing"}},
 		{"403 Forbidden: this model is not allowed by your team, contact a team admin to request access", &Problem{Kind: "team"}},
 		{"403 Forbidden: web search and fetch are disabled by your team, contact a team admin to request access", &Problem{Kind: "team"}},
+		{"403 Forbidden: ollama cloud is disabled: remote inference is unavailable", &Problem{Kind: "cloud"}},
 		{"401 unauthorized", &Problem{Kind: "signin"}},
 		{`404 Not Found: model "fake" not found`, &Problem{Kind: "missing"}},
 		{"dial tcp 127.0.0.1:11434: connect: connection refused", &Problem{Kind: "server"}},

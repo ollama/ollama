@@ -40,7 +40,7 @@ func TestReopenKeepsChatEffort(t *testing.T) {
 	again := newServer(t, path)
 	defer again.Close()
 	for id, want := range wants {
-		p, err := again.messagePrefs(t.Context(), id, "", "")
+		p, err := again.messagePrefs(id, "", "")
 		if err != nil || p.Model != "fake" || p.Effort != want {
 			t.Errorf("reopened model %q effort %q, want fake %q: %v", p.Model, p.Effort, want, err)
 		}
