@@ -2,8 +2,12 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -157,6 +161,83 @@ func TestListModelsKeepsUnloadableModel(t *testing.T) {
 	got := listedModel(t, "broken:latest")
 	if got.Details.Family != "test" {
 		t.Errorf("details = %+v, want the manifest config's family", got.Details)
+	}
+}
+
+func TestListModelsKeepsModelWithUnreadableConfig(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, broken := range []string{"missing", "invalid"} {
+		t.Run(broken, func(t *testing.T) {
+			setTestHome(t, t.TempDir())
+			createListedModelFromKV(t, "healthy", map[string]any{"test.context_length": uint32(1024)}, "")
+			name := model.ParseName("broken")
+			cfg := makeManifestListConfig(t, manifest.FormatGGUF)
+			if err := manifest.WriteManifest(name, cfg, nil); err != nil {
+				t.Fatal(err)
+			}
+			mf, err := manifest.ParseNamedManifest(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path, err := manifest.BlobsPath(cfg.Digest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if broken == "missing" {
+				err = os.Rename(path, path+".missing")
+			} else {
+				err = os.WriteFile(path, []byte(`{"model_format":"gguf","model_family":[]}`), 0o644)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var s Server
+			router, err := s.GenerateRoutes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			list := func() map[string]api.ListModelResponse {
+				t.Helper()
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/tags", nil))
+				if w.Code != http.StatusOK {
+					t.Fatalf("list: %d: %s", w.Code, w.Body.String())
+				}
+				var resp api.ListResponse
+				if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+					t.Fatal(err)
+				}
+				rows := make(map[string]api.ListModelResponse)
+				for _, row := range resp.Models {
+					rows[row.Name] = row
+				}
+				return rows
+			}
+			rows := list()
+			if rows["healthy:latest"].Details.Family != "test" {
+				t.Fatalf("healthy model missing details: %+v", rows)
+			}
+			got, ok := rows["broken:latest"]
+			if !ok {
+				t.Fatal("GET /api/tags omitted the named manifest with unreadable config")
+			}
+			if got.Model != "broken:latest" || got.Digest != strings.TrimPrefix(mf.Digest(), "sha256:") || got.Size != mf.Size() || got.ModifiedAt.IsZero() {
+				t.Errorf("manifest identity = %+v", got)
+			}
+			if got.Details.Format != "" || got.Details.Runner != "" || len(got.Capabilities) != 0 {
+				t.Errorf("unexpected inferred metadata: %+v", got)
+			}
+
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/delete", strings.NewReader(`{"model":"broken"}`)))
+			if w.Code != http.StatusOK {
+				t.Fatalf("delete: %d: %s", w.Code, w.Body.String())
+			}
+			if rows := list(); len(rows) != 1 || rows["healthy:latest"].Name == "" {
+				t.Errorf("models after delete: %+v", rows)
+			}
+		})
 	}
 }
 
