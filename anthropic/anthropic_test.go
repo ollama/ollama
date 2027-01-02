@@ -443,6 +443,37 @@ func TestFromMessagesRequest_WithToolResult(t *testing.T) {
 	}
 }
 
+func TestFromMessagesRequest_ToolResultErrors(t *testing.T) {
+	var req MessagesRequest
+	err := json.Unmarshal([]byte(`{
+		"model": "test-model",
+		"max_tokens": 1024,
+		"messages": [{"role": "user", "content": [
+			{"type": "tool_result", "tool_use_id": "a", "content": "0", "is_error": false},
+			{"type": "tool_result", "tool_use_id": "b", "content": "0", "is_error": true},
+			{"type": "tool_result", "tool_use_id": "c", "content": [{"type": "text", "text": "timeout"}], "is_error": true},
+			{"type": "tool_result", "tool_use_id": "d", "is_error": true}
+		]}]
+	}`), &req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := FromMessagesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []api.Message{
+		{Role: "tool", ToolCallID: "a", Content: "0"},
+		{Role: "tool", ToolCallID: "b", Content: "tool_result_error: 0"},
+		{Role: "tool", ToolCallID: "c", Content: "tool_result_error: timeout"},
+		{Role: "tool", ToolCallID: "d", Content: "tool_result_error"},
+	}
+	if diff := cmp.Diff(want, got.Messages); diff != "" {
+		t.Errorf("tool results mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestFromMessagesRequest_WithToolResultImage(t *testing.T) {
 	imgData, _ := base64.StdEncoding.DecodeString(testImage)
 
