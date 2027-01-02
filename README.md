@@ -174,6 +174,7 @@ console.log(response.message.content);
 - [chat](https://github.com/swuecho/chat) - Chat web app for teams
 - [Ollama RAG Chatbot](https://github.com/datvodinh/rag-chatbot.git) - Chat with multiple PDFs using RAG
 - [Tkinter-based client](https://github.com/chyok/ollama-gui) - Python desktop client
+- [Guaardvark](https://github.com/guaardvark/guaardvark) - Self-hosted AI studio: chat and document Q&A on Ollama, with image, video, music and voice generation on the same GPU
 
 #### Desktop
 
