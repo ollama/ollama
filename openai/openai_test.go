@@ -1536,3 +1536,22 @@ func TestNonStreamingResponsesOmitTimings(t *testing.T) {
 		t.Errorf("completion unexpectedly contains timings: %s", completion)
 	}
 }
+
+func TestFromRequestInvalidStop(t *testing.T) {
+	for _, stop := range []any{123, true, map[string]any{}, []any{"ok", 123}, []any{nil}} {
+		if _, err := FromChatRequest(ChatCompletionRequest{Model: "m", Messages: []Message{{Role: "user", Content: "hi"}}, Stop: stop}); err == nil || !strings.Contains(err.Error(), "invalid type for 'stop' field") {
+			t.Errorf("FromChatRequest stop %T: err = %v", stop, err)
+		}
+		if _, err := FromCompleteRequest(CompletionRequest{Model: "m", Prompt: "hi", Stop: stop}); err == nil || !strings.Contains(err.Error(), "invalid type for 'stop' field") {
+			t.Errorf("FromCompleteRequest stop %T: err = %v", stop, err)
+		}
+	}
+	for _, stop := range []any{nil, "END", []string{"a", "b"}, []any{"a", "b"}} {
+		if _, err := FromChatRequest(ChatCompletionRequest{Model: "m", Messages: []Message{{Role: "user", Content: "hi"}}, Stop: stop}); err != nil {
+			t.Errorf("FromChatRequest stop %T: err = %v", stop, err)
+		}
+		if _, err := FromCompleteRequest(CompletionRequest{Model: "m", Prompt: "hi", Stop: stop}); err != nil {
+			t.Errorf("FromCompleteRequest stop %T: err = %v", stop, err)
+		}
+	}
+}

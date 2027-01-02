@@ -770,16 +770,23 @@ func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api
 	options := make(map[string]any)
 
 	switch stop := r.Stop.(type) {
+	case nil:
 	case string:
 		options["stop"] = []string{stop}
+	case []string:
+		options["stop"] = stop
 	case []any:
 		var stops []string
 		for _, s := range stop {
 			if str, ok := s.(string); ok {
 				stops = append(stops, str)
+			} else {
+				return nil, fmt.Errorf("invalid type for 'stop' field: %T", s)
 			}
 		}
 		options["stop"] = stops
+	default:
+		return nil, fmt.Errorf("invalid type for 'stop' field: %T", stop)
 	}
 
 	if r.MaxCompletionTokens != nil && *r.MaxCompletionTokens > 0 {
@@ -915,8 +922,11 @@ func FromCompleteRequest(r CompletionRequest) (api.GenerateRequest, error) {
 	options := make(map[string]any)
 
 	switch stop := r.Stop.(type) {
+	case nil:
 	case string:
 		options["stop"] = []string{stop}
+	case []string:
+		options["stop"] = stop
 	case []any:
 		var stops []string
 		for _, s := range stop {
@@ -927,6 +937,8 @@ func FromCompleteRequest(r CompletionRequest) (api.GenerateRequest, error) {
 			}
 		}
 		options["stop"] = stops
+	default:
+		return api.GenerateRequest{}, fmt.Errorf("invalid type for 'stop' field: %T", stop)
 	}
 
 	if r.MaxTokens != nil {
