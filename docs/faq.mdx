@@ -291,7 +291,7 @@ properties.
 
 ## How can I preload a model into Ollama to get faster response times?
 
-If you are using the API you can preload a model by sending the Ollama server an empty request. This works with both the `/api/generate` and `/api/chat` API endpoints.
+If you are using the API you can preload a model by sending the Ollama server an empty request. This works with the `/api/generate`, `/api/chat`, and `/api/embed` API endpoints.
 
 To preload the mistral model using the generate endpoint, use:
 
@@ -303,6 +303,12 @@ To use the chat completions endpoint, use:
 
 ```shell
 curl http://localhost:11434/api/chat -d '{"model": "mistral"}'
+```
+
+To preload an embedding model using the embed endpoint, use:
+
+```shell
+curl http://localhost:11434/api/embed -d '{"model": "all-minilm"}'
 ```
 
 To preload a model using the CLI, use the command:
