@@ -1,7 +1,10 @@
 package renderers
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -152,14 +155,7 @@ func (r *FunctionGemmaRenderer) renderToolDeclaration(tool api.Tool) string {
 			if needsComma {
 				sb.WriteString(",")
 			}
-			sb.WriteString("required:[")
-			for i, req := range fn.Parameters.Required {
-				if i > 0 {
-					sb.WriteString(",")
-				}
-				sb.WriteString("<escape>" + req + "<escape>")
-			}
-			sb.WriteString("]")
+			r.writeRequired(&sb, fn.Parameters.Required)
 			needsComma = true
 		}
 
@@ -175,6 +171,17 @@ func (r *FunctionGemmaRenderer) renderToolDeclaration(tool api.Tool) string {
 
 	sb.WriteString("}<end_function_declaration>")
 	return sb.String()
+}
+
+func (r *FunctionGemmaRenderer) writeRequired(sb *strings.Builder, required []string) {
+	sb.WriteString("required:[")
+	for i, req := range required {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		sb.WriteString("<escape>" + req + "<escape>")
+	}
+	sb.WriteString("]")
 }
 
 func (r *FunctionGemmaRenderer) writeProperties(sb *strings.Builder, props *api.ToolPropertiesMap) {
@@ -197,10 +204,66 @@ func (r *FunctionGemmaRenderer) writeProperties(sb *strings.Builder, props *api.
 		sb.WriteString("<escape>")
 
 		if len(prop.Type) > 0 {
+			switch strings.ToLower(prop.Type[0]) {
+			case "object":
+				sb.WriteString(",properties:{")
+				r.writeProperties(sb, prop.Properties)
+				sb.WriteString("}")
+				if len(prop.Required) > 0 {
+					sb.WriteString(",")
+					r.writeRequired(sb, prop.Required)
+				}
+			case "array":
+				if items, ok := prop.Items.(map[string]any); ok && len(items) > 0 {
+					sb.WriteString(",items:{")
+					r.writeItems(sb, items)
+					sb.WriteString("}")
+				}
+			}
 			sb.WriteString(",type:<escape>" + strings.ToUpper(prop.Type[0]) + "<escape>")
 		}
 
 		sb.WriteString("}")
+	}
+}
+
+func (r *FunctionGemmaRenderer) writeItems(sb *strings.Builder, items map[string]any) {
+	first := true
+	for _, key := range slices.Sorted(maps.Keys(items)) {
+		value := items[key]
+		if value == nil {
+			continue
+		}
+		if !first {
+			sb.WriteString(",")
+		}
+		first = false
+
+		sb.WriteString(key + ":")
+		switch key {
+		case "properties":
+			props := api.NewToolPropertiesMap()
+			if b, err := json.Marshal(value); err == nil {
+				_ = json.Unmarshal(b, props)
+			}
+			sb.WriteString("{")
+			r.writeProperties(sb, props)
+			sb.WriteString("}")
+		case "type":
+			switch v := value.(type) {
+			case string:
+				value = strings.ToUpper(v)
+			case []any:
+				types := make([]any, len(v))
+				for i, t := range v {
+					types[i] = strings.ToUpper(fmt.Sprint(t))
+				}
+				value = types
+			}
+			sb.WriteString(r.formatArgValue(value))
+		default:
+			sb.WriteString(r.formatArgValue(value))
+		}
 	}
 }
 
