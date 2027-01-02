@@ -278,18 +278,20 @@ func TestDroidEdit_CorruptedJSON(t *testing.T) {
 	settingsPath := filepath.Join(settingsDir, "settings.json")
 
 	os.MkdirAll(settingsDir, 0o755)
-	os.WriteFile(settingsPath, []byte(`{corrupted json content`), 0o644)
-
-	// Corrupted JSON should return an error so user knows something is wrong
-	err := d.Edit(testLaunchModels("model-a"))
-	if err == nil {
-		t.Fatal("expected error for corrupted JSON, got nil")
-	}
-
-	// Original corrupted file should be preserved (not overwritten)
-	data, _ := os.ReadFile(settingsPath)
-	if string(data) != `{corrupted json content` {
-		t.Errorf("corrupted file was modified: got %s", string(data))
+	for _, original := range []string{`{corrupted json content`, `{} {}`} {
+		if err := os.WriteFile(settingsPath, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Edit(testLaunchModels("model-a")); err == nil {
+			t.Errorf("expected error for invalid settings %q", original)
+		}
+		data, err := os.ReadFile(settingsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != original {
+			t.Errorf("invalid settings %q were modified: got %s", original, data)
+		}
 	}
 }
 
@@ -836,7 +838,7 @@ func TestDroidEdit_LargeNumbers(t *testing.T) {
 	// Large numbers and timestamps (common in settings files)
 	original := `{
 		"timestamp": 1763081579486,
-		"largeInt": 9007199254740991,
+		"largeInt": 9007199254740993,
 		"negativeNum": -12345,
 		"floatNum": 3.141592653589793,
 		"scientificNotation": 1.23e10,
@@ -850,19 +852,26 @@ func TestDroidEdit_LargeNumbers(t *testing.T) {
 	}
 
 	data, _ := os.ReadFile(settingsPath)
-	var settings map[string]any
-	json.Unmarshal(data, &settings)
+	var settings struct {
+		Timestamp   int64
+		LargeInt    int64
+		NegativeNum int
+		FloatNum    float64
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		t.Fatal(err)
+	}
 
-	if settings["timestamp"] != float64(1763081579486) {
-		t.Errorf("timestamp not preserved: got %v", settings["timestamp"])
+	if settings.Timestamp != 1763081579486 {
+		t.Errorf("timestamp not preserved: got %v", settings.Timestamp)
 	}
-	if settings["largeInt"] != float64(9007199254740991) {
-		t.Errorf("largeInt not preserved: got %v", settings["largeInt"])
+	if settings.LargeInt != 9007199254740993 {
+		t.Errorf("largeInt not preserved: got %v", settings.LargeInt)
 	}
-	if settings["negativeNum"] != float64(-12345) {
+	if settings.NegativeNum != -12345 {
 		t.Error("negativeNum not preserved")
 	}
-	if settings["floatNum"] != 3.141592653589793 {
+	if settings.FloatNum != 3.141592653589793 {
 		t.Error("floatNum not preserved")
 	}
 }
