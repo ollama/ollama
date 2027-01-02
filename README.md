@@ -201,6 +201,7 @@ console.log(response.message.content);
 - [Kerlig AI](https://www.kerlig.com/) - AI writing assistant for macOS
 - [Hillnote](https://hillnote.com) - Markdown-first AI workspace
 - [Perfect Memory AI](https://www.perfectmemory.ai/) - Productivity AI personalized by screen and meeting history
+- [Nyx AI](https://github.com/nyxaiapp/nyxai) - AI workspace for Windows that makes and edits documents, spreadsheets and slides
 
 #### Mobile
 
