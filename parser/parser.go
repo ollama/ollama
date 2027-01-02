@@ -488,7 +488,7 @@ func ParseFile(r io.Reader) (*Modelfile, error) {
 	var cmd Command
 	var curr state
 	var currLine int = 1
-	var b bytes.Buffer
+	var b strings.Builder
 	var role string
 
 	var f Modelfile

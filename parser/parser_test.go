@@ -1355,3 +1355,23 @@ func TestFilesForModel(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkParseFileSystem(b *testing.B) {
+	for _, lines := range []int{64, 1024} {
+		b.Run(fmt.Sprintf("%dLines", lines), func(b *testing.B) {
+			prompt := strings.Repeat("Answer in complete sentences.\n", lines)
+			input := "FROM model\nSYSTEM \"\"\"" + prompt + "\"\"\"\n"
+			b.SetBytes(int64(len(input)))
+			b.ReportAllocs()
+			for b.Loop() {
+				mf, err := ParseFile(strings.NewReader(input))
+				if err != nil {
+					b.Fatal(err)
+				}
+				if mf.Commands[1].Args != prompt {
+					b.Fatal("system prompt changed")
+				}
+			}
+		})
+	}
+}
