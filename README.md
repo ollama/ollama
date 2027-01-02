@@ -270,6 +270,7 @@ console.log(response.message.content);
 - [Stakpak](https://github.com/stakpak/agent) - Open source DevOps agent
 - [Hexabot](https://github.com/hexastack/hexabot) - Conversational AI builder
 - [Neuro SAN](https://github.com/cognizant-ai-lab/neuro-san-studio) - Multi-agent orchestration ([docs](https://github.com/cognizant-ai-lab/neuro-san-studio/blob/main/docs/user_guide.md#ollama))
+- [SynapseOrch](https://github.com/synapseorch-ai/synapse-ai) - AI workflows with human approval steps, on local or cloud models ([docs](https://docs.synapseorch.com/llm-providers/local))
 
 ### RAG & Knowledge Bases
 
