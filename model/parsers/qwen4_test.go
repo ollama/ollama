@@ -177,3 +177,47 @@ func TestQwen4ParserCapabilities(t *testing.T) {
 		t.Fatalf("ThinkingClose() = %v", got)
 	}
 }
+
+// The server usually ends a response with an empty chunk, so text held back for
+// a possible tool call has to come out then.
+func TestQwen4ParserEmptyFinalChunkFlushesHeldText(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		input string
+		tools []api.Tool
+	}{
+		{name: "quoted tool call tag", input: "The tag `<tool_call>` starts it. Done."},
+		{name: "space before tag", input: "Write <tool_call> first.\n\nThen the function."},
+		{name: "newline before tag", input: "Example:\n<tool_call>\n<function=get_weather>"},
+		{name: "tag at end", input: "It starts with <tool_call>"},
+		{name: "partial tag at end", input: "It starts with <tool_"},
+		{name: "with tools", input: "The tag `<tool_call>` starts it. Done.", tools: qwen4TestTools()},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, think := range []bool{false, true} {
+				input, wantThinking := tt.input, ""
+				if think {
+					input, wantThinking = "Plan"+qwen4TestThinkClose+input, "Plan"
+				}
+				for _, chunks := range rippleChunkings(input) {
+					parser := ParserForName("qwen4")
+					parser.Init(tt.tools, nil, &api.ThinkValue{Value: think})
+
+					var content, thinking string
+					for i, chunk := range append(chunks[:len(chunks):len(chunks)], "") {
+						c, th, calls, err := parser.Add(chunk, i == len(chunks))
+						if err != nil || len(calls) != 0 {
+							t.Fatalf("chunks %q: calls=%v err=%v", chunks, calls, err)
+						}
+						content += c
+						thinking += th
+					}
+					if content != tt.input || thinking != wantThinking {
+						t.Fatalf("chunks %q: content=%q thinking=%q; want content=%q thinking=%q",
+							chunks, content, thinking, tt.input, wantThinking)
+					}
+				}
+			}
+		})
+	}
+}
