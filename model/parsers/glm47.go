@@ -11,6 +11,7 @@ type GLM47Parser struct {
 
 func (p *GLM47Parser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	tools = p.GLM46Parser.Init(tools, lastMessage, thinkValue)
+	p.preserveToolMarkupWithoutTools = len(tools) == 0
 	// When thinking is enabled (nil or true), the prompt ends with <think>,
 	// so model output starts directly with thinking content (no opening tag).
 	if p.thinkingEnabled {
