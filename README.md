@@ -304,6 +304,7 @@ console.log(response.message.content);
 - [LLM-X](https://github.com/mrdjohnson/llm-x) - Progressive web app for LLMs
 - [cmdh](https://github.com/pgibler/cmdh) - Natural language to shell commands
 - [VT](https://github.com/vinhnx/vt.ai) - Minimal multimodal AI chat app
+- [weights-ledger](https://github.com/zhangyuanyang3217/weights-ledger) - Read-only disk ledger showing exactly how much space deleting each Ollama model frees
 
 ### Productivity & Apps
 
