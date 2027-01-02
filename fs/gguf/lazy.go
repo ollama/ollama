@@ -1,7 +1,6 @@
 package gguf
 
 import (
-	"encoding/binary"
 	"fmt"
 	"iter"
 )
@@ -18,21 +17,15 @@ type lazy[T any] struct {
 }
 
 func newLazy[T any](f *File, fn func() (T, error)) (*lazy[T], error) {
-	it := lazy[T]{}
-	if f.Version == 1 {
-		var count uint32
-		if err := binary.Read(f.reader, f.byteOrder, &count); err != nil {
-			return nil, err
-		}
-		it.count = uint64(count)
-	} else if err := binary.Read(f.reader, f.byteOrder, &it.count); err != nil {
+	count, err := readLength(f)
+	if err != nil {
 		return nil, err
 	}
-	if it.count > uint64(maxInt()) {
-		return nil, fmt.Errorf("GGUF item count %d exceeds maximum %d", it.count, maxInt())
+	if count > uint64(maxInt()) {
+		return nil, fmt.Errorf("GGUF item count %d exceeds maximum %d", count, maxInt())
 	}
 
-	it.values = make([]T, 0)
+	it := lazy[T]{count: count, values: make([]T, 0)}
 	it.next, it.stop = iter.Pull(func(yield func(T) bool) {
 		for i := range it.count {
 			t, err := fn()
