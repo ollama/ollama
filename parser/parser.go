@@ -187,18 +187,35 @@ func (f Modelfile) CreateRequest(relativeDir string) (*api.CreateRequest, error)
 	return req, nil
 }
 
+// A directory supplied by the caller is literal, even when it contains glob
+// metacharacters. On Windows a backslash separates directories, not escapes.
+func quoteGlobDir(dir string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ReplaceAll(dir, "[", "[[]")
+	}
+	return strings.NewReplacer(`\`, `\\`, `[`, `\[`, `*`, `\*`, `?`, `\?`).Replace(dir)
+}
+
 func expandPaths(path, relativeDir string) ([]string, error) {
-	path, err := expandPath(path, relativeDir)
+	dir, err := filepath.Abs(relativeDir)
+	if err != nil {
+		return nil, err
+	}
+	pattern, err := expandPath(path, quoteGlobDir(dir))
 	if err != nil {
 		return nil, err
 	}
 
-	matches, err := filepath.Glob(path)
+	matches, err := filepath.Glob(pattern)
 	if err != nil {
 		return nil, err
 	}
 	if len(matches) == 0 {
-		return []string{path}, nil
+		literal, err := expandPath(path, dir)
+		if err != nil {
+			return nil, err
+		}
+		return []string{literal}, nil
 	}
 	return matches, nil
 }
@@ -331,6 +348,8 @@ func digestForFile(filename string) (string, error) {
 }
 
 func filesForModel(path string) ([]string, error) {
+	path = quoteGlobDir(path)
+
 	detectContentType := func(path string) (string, error) {
 		f, err := os.Open(path)
 		if err != nil {

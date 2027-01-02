@@ -931,6 +931,39 @@ func TestCreateRequestFiles(t *testing.T) {
 	}
 }
 
+func TestCreateRequestInBracketedDirectory(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "model [Q4]")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "model-1.gguf")
+	data := []byte("GGUF\x00")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{path: fmt.Sprintf("sha256:%x", sha256.Sum256(data))}
+
+	for _, from := range []string{".", "model-*.gguf", "model-[12].gguf"} {
+		t.Run(from, func(t *testing.T) {
+			mf, err := ParseFile(strings.NewReader("FROM " + from + "\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := mf.CreateRequest(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(want, req.Files); diff != "" {
+				t.Errorf("files mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestCreateRequestFileGlob(t *testing.T) {
 	dir := t.TempDir()
 	files := map[string]string{
