@@ -141,3 +141,34 @@ func TestLFM3ParserThinkingOnUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func TestLFM3ThinkingOffPreservesToolArguments(t *testing.T) {
+	const body = "Example <think>literal</think> text"
+	const input = "<think>before</think><tool_call><function=write_note><parameter=body>\n" +
+		body + "\n</parameter></function></tool_call><think>after</think>Done."
+	tools := []api.Tool{{Function: api.ToolFunction{Name: "write_note"}}}
+	for _, name := range []string{"lfm3", "lfm3-audio"} {
+		t.Run(name, func(t *testing.T) {
+			for split := 0; split <= len(input); split++ {
+				p := ParserForName(name)
+				p.Init(tools, nil, &api.ThinkValue{Value: false})
+				var content strings.Builder
+				var calls []api.ToolCall
+				for i, chunk := range []string{input[:split], input[split:]} {
+					text, thinking, got, err := p.Add(chunk, i == 1)
+					if err != nil || thinking != "" {
+						t.Fatalf("split %d: thinking=%q err=%v", split, thinking, err)
+					}
+					content.WriteString(text)
+					calls = append(calls, got...)
+				}
+				if content.String() != "Done." || len(calls) != 1 {
+					t.Fatalf("split %d: content=%q calls=%+v", split, content.String(), calls)
+				}
+				if got, _ := calls[0].Function.Arguments.Get("body"); got != body {
+					t.Fatalf("split %d: body=%q, want %q", split, got, body)
+				}
+			}
+		})
+	}
+}

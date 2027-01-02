@@ -48,7 +48,7 @@ func (p *LFM3AudioParser) Init(tools []api.Tool, lastMessage *api.Message, think
 	case thinkValue != nil:
 		// The prompt already closed an empty thinking block.
 		p.state = lfm3AudioAfterThinking
-		p.filter = &lfm3ThinkFilter{}
+		p.filter = &lfm3ThinkFilter{hasTools: len(tools) > 0}
 	default:
 		p.state = lfm3AudioStart
 	}
