@@ -179,6 +179,9 @@ func (s *Server) attach(agentMode bool, uploads []upload) ([]Attached, error) {
 				return nil, fmt.Errorf("couldn't find %s", filepath.Base(u.Path))
 			}
 			f.Name = filepath.Base(u.Path)
+			if info.Size() > maxData && !agentMode {
+				return nil, fmt.Errorf("%s is too big. Files can be up to %d MB", f.Name, maxData>>20)
+			}
 			f.data, _ = readFile(u.Path)
 		default:
 			continue

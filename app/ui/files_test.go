@@ -124,6 +124,39 @@ func TestPickerRejectsOversizedBatch(t *testing.T) {
 	}
 }
 
+func TestAttachLargeFile(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "chat.db"))
+	defer s.Close()
+	path := filepath.Join(t.TempDir(), "scan.pdf")
+	os.WriteFile(path, makePDF("Revenue rose"), 0o644)
+	for _, tt := range []struct {
+		name      string
+		size      int64
+		agentMode bool
+		want      string
+	}{
+		{"at the limit", maxData, false, ""},
+		{"over the limit", maxData + 1, false, "scan.pdf is too big. Files can be up to 20 MB"},
+		{"over the limit in agent mode", maxData + 1, true, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := os.Truncate(path, tt.size); err != nil {
+				t.Fatal(err)
+			}
+			files, err := s.attach(tt.agentMode, []upload{{Path: path}})
+			if tt.want != "" {
+				if err == nil || err.Error() != tt.want {
+					t.Errorf("got %v, want %q", err, tt.want)
+				}
+				return
+			}
+			if err != nil || len(files) != 1 || files[0].Path != path {
+				t.Errorf("got %+v, %v", files, err)
+			}
+		})
+	}
+}
+
 // TestFiles checks the files a message comes with: chosen ones say what
 // they are; a model that can't see isn't sent images; a model that can sees
 // them, reads the PDFs and text files, and hears where the files are; and
