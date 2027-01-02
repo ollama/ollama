@@ -212,6 +212,30 @@ func TestMidLineTabCompletionReplacesTokenKeepingRest(t *testing.T) {
 	}
 }
 
+func TestEnterSendsMessageThatEndsInPath(t *testing.T) {
+	command := func(_, _ string) Invocation { return Local{} }
+	skill := func(name, prompt string) Invocation { return Skill{Name: name, Prompt: prompt} }
+	for _, tc := range []struct{ typed, left, sent string }{
+		{"how much space is left on /", "", "how much space is left on /"},
+		{"what does Linux keep in /sys", "", "what does Linux keep in /sys"},
+		{"write /rel", "write /release-notes", ""},
+		{"/", "/help", ""},
+		{" /sys", " /system", ""},
+	} {
+		m := chatModel{ctx: t.Context(), turn: testTurn(t), layout: newLayout(60, 14)}
+		m.state.Commands = Catalog{{Name: "/help", Resolve: command}, {Name: "/system", Resolve: command}, {Name: "/release-notes", Resolve: skill}}
+		m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(tc.typed)})
+		m.key(tea.KeyMsg{Type: tea.KeyEnter})
+		sent := ""
+		if len(m.queued) > 0 {
+			sent = m.queued[0].input.Text
+		}
+		if left := string(m.composer.input); left != tc.left || sent != tc.sent {
+			t.Errorf("%q: left %q and sent %q, want %q and %q", tc.typed, left, sent, tc.left, tc.sent)
+		}
+	}
+}
+
 // The reader has what the conversation leaves out, also when the screen was cleared.
 func TestReaderHasEverything(t *testing.T) {
 	m := openWindow(t, "", 80, 24)
