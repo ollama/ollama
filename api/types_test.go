@@ -304,6 +304,54 @@ func TestMainGPUFormatParams(t *testing.T) {
 	assert.Equal(t, int64(0), resp["main_gpu"])
 }
 
+func TestReplicatePerGPUFormatParams(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vals []string
+		want bool
+		err  string
+	}{
+		{name: "true", vals: []string{"true"}, want: true},
+		{name: "false", vals: []string{"false"}, want: false},
+		{name: "numeric true", vals: []string{"1"}, want: true},
+		{name: "numeric false", vals: []string{"0"}, want: false},
+		{name: "invalid", vals: []string{"invalid"}, err: "invalid bool value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := FormatParams(map[string][]string{"replicate_per_gpu": tc.vals})
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got["replicate_per_gpu"])
+		})
+	}
+}
+
+func TestReplicatePerGPUParsingFromJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{name: "unset", body: `{}`, want: false},
+		{name: "true", body: `{"replicate_per_gpu": true}`, want: true},
+		{name: "false", body: `{"replicate_per_gpu": false}`, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var m map[string]any
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &m))
+			opts := DefaultOptions()
+			require.NoError(t, opts.FromMap(m))
+			require.Equal(t, tc.want, opts.ReplicatePerGPU)
+		})
+	}
+
+	var opts Options
+	require.ErrorContains(t, opts.FromMap(map[string]any{"replicate_per_gpu": "true"}), "must be of type boolean")
+}
+
 func TestMessage_UnmarshalJSON(t *testing.T) {
 	tests := []struct {
 		input    string

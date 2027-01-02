@@ -608,6 +608,7 @@ func TestParseFileParameters(t *testing.T) {
 		"num_gpu 1":                    {"num_gpu", "1"},
 		"main_gpu 1":                   {"main_gpu", "1"},
 		"use_mmap true":                {"use_mmap", "true"},
+		"replicate_per_gpu true":       {"replicate_per_gpu", "true"},
 		"num_thread 1":                 {"num_thread", "1"},
 		"num_keep 1":                   {"num_keep", "1"},
 		"seed 1":                       {"seed", "1"},
@@ -838,6 +839,7 @@ MESSAGE user Hello
 			`FROM test
 PARAMETER temperature 0.5
 PARAMETER top_k 1
+PARAMETER replicate_per_gpu true
 SYSTEM You are a bot.
 LICENSE license1
 LICENSE license2
@@ -848,7 +850,7 @@ MESSAGE assistant Hi! How are you?
 				From:       "test",
 				License:    []string{"license1", "license2"},
 				System:     "You are a bot.",
-				Parameters: map[string]any{"temperature": float32(0.5), "top_k": int64(1)},
+				Parameters: map[string]any{"temperature": float32(0.5), "top_k": int64(1), "replicate_per_gpu": true},
 				Messages: []api.Message{
 					{Role: "user", Content: "Hello there!"},
 					{Role: "assistant", Content: "Hi! How are you?"},
