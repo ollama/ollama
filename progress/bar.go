@@ -197,18 +197,18 @@ func (b *Bar) rate() float64 {
 
 	if !b.stopped.IsZero() {
 		numerator = float64(b.currentValue - b.initialValue)
-		denominator = b.stopped.Sub(b.started).Round(time.Second).Seconds()
+		denominator = b.stopped.Sub(b.started).Seconds()
 	} else {
 		switch len(b.buckets) {
 		case 0:
 			// noop
 		case 1:
 			numerator = float64(b.buckets[0].value - b.initialValue)
-			denominator = b.buckets[0].updated.Sub(b.started).Round(time.Second).Seconds()
+			denominator = b.buckets[0].updated.Sub(b.started).Seconds()
 		default:
 			first, last := b.buckets[0], b.buckets[len(b.buckets)-1]
 			numerator = float64(last.value - first.value)
-			denominator = last.updated.Sub(first.updated).Round(time.Second).Seconds()
+			denominator = last.updated.Sub(first.updated).Seconds()
 		}
 	}
 
