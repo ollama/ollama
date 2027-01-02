@@ -479,7 +479,8 @@ func diffLines(s string) []string {
 	if last := len(lines) - 1; lines[last] == "" {
 		return lines[:last]
 	} else if !strings.HasSuffix(lines[last], "\n") {
-		lines[last] += "\n"
+		// Keep the marker in the same element so it doesn't count as a line in the hunk.
+		lines[last] += "\n\\ No newline at end of file\n"
 	}
 	return lines
 }
