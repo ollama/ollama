@@ -1044,3 +1044,76 @@ func TestCompactionStopsBeforeSendingOversizedPrompt(t *testing.T) {
 		t.Fatalf("result %+v, requests %d, err %v", res, len(client.requests), err)
 	}
 }
+
+func TestCompactionPreservesNonCompactionSummaryToolCalls(t *testing.T) {
+	t.Run("retained suffix keeps assistant call and avoids orphaned tool results", func(t *testing.T) {
+		client := &fakeClient{responses: [][]api.ChatResponse{
+			{{Done: true, Message: api.Message{Role: "assistant", Content: "earlier work"}}},
+		}}
+		c := SimpleCompactor{
+			Client: client,
+			Options: CompactionOptions{
+				ContextWindowTokens: 16000,
+				KeepUserTurns:       1,
+			},
+		}
+		assistantTurn := api.Message{
+			Role: "assistant",
+			ToolCalls: []api.ToolCall{
+				{ID: "call-1", Function: api.ToolCallFunction{Name: "bash"}},
+				{ID: "call-2", Function: api.ToolCallFunction{Name: CompactionToolName}},
+			},
+		}
+		msgs := []api.Message{
+			{Role: "user", Content: "old request"},
+			{Role: "assistant", Content: strings.Repeat("old answer ", 40)},
+			{Role: "user", Content: "recent request"},
+			assistantTurn,
+			{Role: "tool", ToolName: "bash", ToolCallID: "call-1", Content: "ok"},
+			{Role: "tool", ToolName: CompactionToolName, ToolCallID: "call-2", Content: "Error: unknown tool: summary"},
+			{Role: "assistant", Content: "done"},
+		}
+
+		res, err := c.MaybeCompact(t.Context(), CompactionRequest{Messages: msgs, Force: true})
+		if err != nil || !res.Compacted {
+			t.Fatalf("compacted=%t, err=%v", res.Compacted, err)
+		}
+		assertCompactionSummaryPair(t, res.Messages[:2])
+		suffix := res.Messages[2:]
+		if len(suffix) != 5 {
+			t.Fatalf("suffix len = %d, want 5: %#v", len(suffix), suffix)
+		}
+		if suffix[1].Role != "assistant" || len(suffix[1].ToolCalls) != 2 || suffix[1].ToolCalls[0].ID != "call-1" || suffix[1].ToolCalls[1].ID != "call-2" {
+			t.Fatalf("assistant tool-call message was dropped or altered: %#v", suffix)
+		}
+	})
+
+	t.Run("text-only conversion leaves non-compaction summary tool calls intact", func(t *testing.T) {
+		msgs := []api.Message{
+			{Role: "user", Content: "recent request"},
+			{
+				Role: "assistant",
+				ToolCalls: []api.ToolCall{
+					{ID: "call-1", Function: api.ToolCallFunction{Name: CompactionToolName}},
+					{ID: "call-2", Function: api.ToolCallFunction{Name: "bash"}},
+				},
+			},
+			{Role: "tool", ToolName: CompactionToolName, ToolCallID: "call-1", Content: CompactionSummaryMessagePrefix + "not synthetic"},
+			{Role: "tool", ToolName: "bash", ToolCallID: "call-2", Content: "ok"},
+		}
+		if IsCompactionToolCall(msgs[1]) {
+			t.Fatalf("non-compaction assistant call misidentified as compaction call: %#v", msgs[1])
+		}
+		if IsCompactionToolResult(msgs[2]) || IsCompactionSummary(msgs[2]) {
+			t.Fatalf("non-compaction tool result misidentified as compaction summary: %#v", msgs[2])
+		}
+		s := Session{DisableTools: true}
+		req := s.ChatRequest(RunOptions{Model: "text"}, msgs)
+		if len(req.Messages) != len(msgs) {
+			t.Fatalf("ChatRequest rewrote non-compaction summary messages: got %d, want %d (%#v)", len(req.Messages), len(msgs), req.Messages)
+		}
+		if req.Messages[1].Role != "assistant" || req.Messages[2].Role != "tool" {
+			t.Fatalf("unexpected message roles after ChatRequest: %#v", req.Messages)
+		}
+	})
+}

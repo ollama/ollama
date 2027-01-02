@@ -629,11 +629,9 @@ func splitCompactionMessages(messages []api.Message, keepUserTurns int) (prefix 
 			previousSummary = CompactionSummaryText(msg.Content)
 			continue
 		}
-		if isCompactionToolCall(msg) {
-			if i+1 < len(messages) && isCompactionSummary(messages[i+1]) {
-				previousSummary = CompactionSummaryText(messages[i+1].Content)
-				i++
-			}
+		if isCompactionToolCall(msg) && i+1 < len(messages) && IsCompactionToolResult(messages[i+1]) {
+			previousSummary = CompactionSummaryText(messages[i+1].Content)
+			i++
 			continue
 		}
 		candidates = append(candidates, msg)
@@ -669,7 +667,10 @@ func isCompactionToolName(name string) bool {
 }
 
 func isCompactionSummary(msg api.Message) bool {
-	return (msg.Role == "user" || msg.Role == "system" || (msg.Role == "tool" && isCompactionToolName(msg.ToolName))) &&
+	if IsCompactionToolResult(msg) {
+		return true
+	}
+	return (msg.Role == "user" || msg.Role == "system") &&
 		strings.HasPrefix(msg.Content, CompactionSummaryMessagePrefix)
 }
 
@@ -685,7 +686,10 @@ func CompactionSummaryContent(msg api.Message) (string, bool) {
 }
 
 func IsCompactionToolResult(msg api.Message) bool {
-	return msg.Role == "tool" && (isCompactionToolName(msg.ToolName) || msg.ToolCallID == CompactionToolCallID)
+	return msg.Role == "tool" &&
+		msg.ToolCallID == CompactionToolCallID &&
+		isCompactionToolName(msg.ToolName) &&
+		strings.HasPrefix(msg.Content, CompactionSummaryMessagePrefix)
 }
 
 func IsCompactionToolCall(msg api.Message) bool {
@@ -693,15 +697,11 @@ func IsCompactionToolCall(msg api.Message) bool {
 }
 
 func isCompactionToolCall(msg api.Message) bool {
-	if msg.Role != "assistant" {
+	if msg.Role != "assistant" || msg.Content != "" || msg.Thinking != "" || len(msg.ToolCalls) != 1 {
 		return false
 	}
-	for _, call := range msg.ToolCalls {
-		if isCompactionToolName(call.Function.Name) {
-			return true
-		}
-	}
-	return false
+	call := msg.ToolCalls[0]
+	return call.ID == CompactionToolCallID && isCompactionToolName(call.Function.Name)
 }
 
 // CompactionSummaryText strips the history prefix and continuation instruction for display.
