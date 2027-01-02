@@ -6,7 +6,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { call, windows } from "./bridge";
+import { call, files, windows } from "./bridge";
 import { named } from "./Keys";
 
 import {
@@ -160,7 +160,7 @@ function Places({ chat }: { chat: Summary }) {
           }
           title={
             canReveal
-              ? `Show ${tilde(chat.folder, home)} in ${windows ? "File Explorer" : "Finder"}`
+              ? `Show ${tilde(chat.folder, home)} in ${files}`
               : tilde(chat.folder, home)
           }
           onClick={canReveal ? () => reveal(chat.id) : undefined}
@@ -538,8 +538,8 @@ function FileDiff({
         {canReveal && !outside && f.state !== "deleted" && (
           <button
             type="button"
-            title={windows ? "Show in File Explorer" : "Show in Finder"}
-            aria-label={windows ? "Show in File Explorer" : "Show in Finder"}
+            title={`Show in ${files}`}
+            aria-label={`Show in ${files}`}
             onClick={() => reveal(chat.id, f.path)}
             className="grid size-6 place-items-center rounded-[6px] text-muted opacity-0 group-hover:opacity-100 hover:bg-active hover:text-ink focus-visible:opacity-100"
           >

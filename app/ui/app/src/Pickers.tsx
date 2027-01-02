@@ -6,7 +6,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { call, windows } from "./bridge";
+import { call, pc } from "./bridge";
 import { flushSync } from "react-dom";
 import { Drawn } from "./icons";
 import { Layer, Panel, Row, Rule, keepInView, panel } from "./Menu";
@@ -705,7 +705,7 @@ function FolderMenu({
         {pick && (
           <Row
             label="Choose another…"
-            hotkey={windows ? "Ctrl+O" : "⌘O"}
+            hotkey={pc ? "Ctrl+O" : "⌘O"}
             onClick={() => {
               onClose();
               pickFolder(chat.id);

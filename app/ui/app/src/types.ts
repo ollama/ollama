@@ -211,6 +211,10 @@ export type Ollama = {
   contextLength: number;
   defaultContextLength?: number;
   autoUpdate: boolean;
+  // managedBy is who runs the server, on Linux. readOnly says the app can't
+  // change how it runs.
+  managedBy?: "app" | "user" | "system" | "external" | "remote" | "none";
+  readOnly?: boolean;
 };
 
 // Model is one of the model menu's (catalog.Model).

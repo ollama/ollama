@@ -20,6 +20,17 @@ var (
 	serverLogPath = filepath.Join(os.Getenv("LOCALAPPDATA"), "Ollama", "server.log")
 )
 
+// legacyPIDFile is the same as pidFile on Windows, which never scoped the
+// record to an endpoint.
+var legacyPIDFile = pidFile
+
+// legacyProcessMatch keeps the command-line check for older pid files.
+func legacyProcessMatch(pid int) bool { return ollamaServeProcess(pid) }
+
+// processIdentity is not available on Windows: the pid file keeps only the PID
+// and cleanup falls back to inspecting the command line.
+func processIdentity(int) string { return "" }
+
 func commandContext(ctx context.Context, name string, arg ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, arg...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -127,11 +138,13 @@ func commandLine(pid uint32) ([]string, error) {
 	return windows.DecomposeCommandLine(strings.ToLower(buf[0].String()))
 }
 
-// reapServers kills external ollama serve processes except our own.
-func reapServers() error {
+// reapServers kills external ollama serve processes except our own. It reports
+// whether the processes could be listed.
+func reapServers() bool {
 	processes, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return fmt.Errorf("failed to list processes: %w", err)
+		slog.Warn("failed to stop existing ollama server", "err", err)
+		return false
 	}
 	defer windows.CloseHandle(processes)
 
@@ -149,5 +162,5 @@ func reapServers() error {
 		}
 	}
 
-	return nil
+	return true
 }

@@ -1,4 +1,4 @@
-import { windows } from "./bridge";
+import { pc } from "./bridge";
 import { Layer, panel } from "./Menu";
 import { agentMode, showKeys, useStore } from "./store";
 
@@ -52,7 +52,7 @@ const keys: [string, [string, string, "agent"?][]][] = [
 
 // named is a hotkey as this computer writes it.
 export const named = (key: string) =>
-  windows
+  pc
     ? key
         .replace(/⇧⌘/g, "Ctrl+Shift+")
         .replace(/⌥⌘/g, "Ctrl+Alt+")

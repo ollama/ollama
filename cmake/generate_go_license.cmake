@@ -56,7 +56,10 @@ foreach(_target IN LISTS TARGETS)
     list(GET _target_parts 1 _goarch)
 
     set(_packages .)
-    if(NOT CLI_ONLY AND (_goos STREQUAL "darwin" OR _goos STREQUAL "windows"))
+    if(APP_ONLY)
+        # The Linux app is packaged without the CLI.
+        set(_packages ./app/cmd/app)
+    elseif(NOT CLI_ONLY AND (_goos STREQUAL "darwin" OR _goos STREQUAL "windows"))
         list(APPEND _packages ./app/cmd/app)
     endif()
 

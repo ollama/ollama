@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { windows } from "./bridge";
+import { pc } from "./bridge";
 import { Layer, Panel, Row } from "./Menu";
 import { archive, exportChat, pin, remove, rename, useStore } from "./store";
 import type { Summary } from "./types";
@@ -51,7 +51,7 @@ export function ChatMenu({
   ].filter((row) => !archived || row.key !== "P");
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
-      const mod = windows ? e.ctrlKey : e.metaKey;
+      const mod = pc ? e.ctrlKey : e.metaKey;
       const bare = !(e.metaKey || e.ctrlKey || e.altKey);
       const key = e.key.toUpperCase();
       const row = rows.find((row) => row.key === key);

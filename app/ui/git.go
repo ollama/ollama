@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 package ui
 
@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,7 +32,7 @@ var gitPath = sync.OnceValue(func() string {
 	if err != nil {
 		return ""
 	}
-	if path == "/usr/bin/git" {
+	if runtime.GOOS == "darwin" && path == "/usr/bin/git" {
 		// On a Mac without the developer tools, it asks to install them.
 		out, err := exec.Command("/usr/bin/xcode-select", "-p").Output()
 		if err != nil || !isFile(filepath.Join(strings.TrimSpace(string(out)), "usr", "bin", "git")) {

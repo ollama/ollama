@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 // Package dialog asks the person to choose a folder or files, or where to save
 // one, with the system's own dialog:

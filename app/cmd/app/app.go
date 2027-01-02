@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 package main
 
@@ -22,13 +22,13 @@ import (
 
 	"github.com/ollama/ollama/app/auth"
 	"github.com/ollama/ollama/app/logrotate"
-	"github.com/ollama/ollama/app/server"
 	"github.com/ollama/ollama/app/store"
 	"github.com/ollama/ollama/app/ui"
 	"github.com/ollama/ollama/app/updater"
 	"github.com/ollama/ollama/app/version"
 )
 
+//nolint:unused,nolintlint // for the macOS and Windows hosts
 var appStore *store.Store
 
 const licensesFile = "LICENSES.txt"
@@ -201,15 +201,7 @@ func main() {
 	// ctx is the app-level context that will be used to stop the app
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// octx is the ollama server context that will be used to stop the ollama server
-	octx, ocancel := context.WithCancel(ctx)
-
-	done := make(chan error, 1)
-	osrv := server.New(st, devMode)
-	go func() {
-		slog.Info("starting ollama server")
-		done <- osrv.Run(octx)
-	}()
+	ollama := startOllama(ctx, st, devMode)
 
 	upd := &updater.Updater{Store: st}
 
@@ -217,23 +209,14 @@ func main() {
 	if !devMode {
 		login = systemLoginItem()
 	}
-	var restarting sync.Mutex
-	page, err = ui.New(ctx, ui.NewClient(), st, ui.Host{
-		PickFolder: pickFolder,
-		PickFiles:  pickFiles,
-		SaveFile:   saveFile,
-		Appearance: setAppearance,
-		LoginItem:  login,
-		RestartServer: func() {
-			restarting.Lock()
-			defer restarting.Unlock()
-			ocancel()
-			<-done
-			octx, ocancel = context.WithCancel(ctx)
-			go func() {
-				done <- osrv.Run(octx)
-			}()
-		},
+	host := ui.Host{
+		PickFolder:    pickFolder,
+		PickFiles:     pickFiles,
+		SaveFile:      saveFile,
+		Appearance:    setAppearance,
+		LoginItem:     login,
+		RestartServer: ollama.Restart,
+		ServerStatus:  ollama.Status(),
 		AutoUpdate: func(on bool) {
 			if !on {
 				upd.CancelOngoingDownload()
@@ -253,7 +236,12 @@ func main() {
 		Reveal:       reveal,
 		OpenLicenses: openLicenses,
 		Awake:        keepAwake,
-	})
+	}
+	// Linux updates come from the package manager.
+	if runtime.GOOS == "linux" {
+		host.AutoUpdate, host.Update = nil, nil
+	}
+	page, err = ui.New(ctx, ui.NewClient(), st, host)
 	if err != nil {
 		slog.Error("failed to start the chats", "error", err)
 		return
@@ -299,9 +287,10 @@ func main() {
 
 	slog.Info("shutting down ollama server")
 	cancel()
-	<-done
+	ollama.Stop()
 }
 
+//nolint:unused,nolintlint // for the macOS and Windows hosts
 func runInitialWindowsUI(
 	startHidden bool,
 	urlSchemeRequest string,
@@ -321,6 +310,7 @@ func runInitialWindowsUI(
 	showUIFn("/")
 }
 
+//nolint:unused,nolintlint // for the macOS and Windows hosts
 func startHiddenTasks() {
 	// If an upgrade is ready and we're in hidden mode, perform it at startup.
 	// If we're not in hidden mode, we want to start as fast as possible and not
@@ -409,14 +399,20 @@ func openInBrowser(url string) {
 	case "darwin":
 		cmd = "open"
 		args = []string{url}
-	default: // "linux", "freebsd", "openbsd", "netbsd"... should not reach here
+	case "linux":
+		cmd = "xdg-open"
+		args = []string{url}
+	default: // "freebsd", "openbsd", "netbsd"... should not reach here
 		slog.Warn("unsupported OS for openInBrowser", "os", runtime.GOOS)
 	}
 
 	slog.Info("executing browser command", "cmd", cmd, "args", args)
-	if err := exec.Command(cmd, args...).Start(); err != nil {
+	c := exec.Command(cmd, args...)
+	if err := c.Start(); err != nil {
 		slog.Error("failed to open URL in browser", "url", url, "cmd", cmd, "args", args, "error", err)
+		return
 	}
+	go func() { _ = c.Wait() }()
 }
 
 // parseURLScheme parses an ollama:// URL and validates it
