@@ -41,6 +41,7 @@ type nativeProbeDevice struct {
 	CUDADriverMinor     int    `json:"cuda_driver_minor,omitempty"`
 	NVIDIADriverMajor   int    `json:"nvidia_driver_major,omitempty"`
 	GFXTarget           string `json:"gfx_target,omitempty"`
+	IntelIPVersion      uint32 `json:"intel_ip_version,omitempty"`
 }
 
 type nativeProbeResult struct {
