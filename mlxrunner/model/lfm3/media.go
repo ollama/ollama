@@ -1,7 +1,6 @@
 package lfm3
 
 import (
-	"bytes"
 	"fmt"
 	"image"
 	"math"
@@ -146,9 +145,9 @@ func resizeBicubic(source *image.NRGBA, width, height int) *image.NRGBA {
 }
 
 func (v *VisionModel) preprocessImage(data []byte) ([]float32, preparedImage, error) {
-	source, _, err := image.Decode(bytes.NewReader(data))
+	source, err := model.DecodeImage(data)
 	if err != nil {
-		return nil, preparedImage{}, fmt.Errorf("decode LFM3 image: %w", err)
+		return nil, preparedImage{}, fmt.Errorf("LFM3: %w", err)
 	}
 	bounds := source.Bounds()
 	patch := v.Config.PatchSize

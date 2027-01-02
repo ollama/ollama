@@ -1,7 +1,6 @@
 package glimmer
 
 import (
-	"bytes"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -156,9 +155,9 @@ func computeImageSize(width, height, patchStride, maxTokens int) (targetWidth, t
 // resize, [-1,1] rescale, and patchify to the tower's layout — one row per
 // patch, (temporal, RGB, pixel row, pixel column) within it.
 func (m *Model) preprocessImage(data []byte) ([]float32, preparedImage, error) {
-	src, _, err := image.Decode(bytes.NewReader(data))
+	src, err := model.DecodeImage(data)
 	if err != nil {
-		return nil, preparedImage{}, fmt.Errorf("decode: %w", err)
+		return nil, preparedImage{}, err
 	}
 
 	bounds := src.Bounds()

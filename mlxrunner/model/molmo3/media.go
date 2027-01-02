@@ -33,7 +33,7 @@ type imageForwardState struct {
 
 var _ model.MediaModel = (*Model)(nil)
 
-const maxSourceImagePixels = 64 << 20
+const maxSourceImagePixels = model.MaxImagePixels
 
 func validateImageDimensions(width, height int) error {
 	if width <= 0 || height <= 0 || width > maxSourceImagePixels/height {

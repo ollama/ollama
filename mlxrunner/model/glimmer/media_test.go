@@ -2,8 +2,12 @@ package glimmer
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/png"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/mlxrunner/model"
@@ -94,5 +98,75 @@ func TestPrepareMediaRejectsUnsupportedKind(t *testing.T) {
 	_, err = text.PrepareMedia([]model.Segment{{Kind: "image", Data: []byte{1}}})
 	if err == nil {
 		t.Fatal("expected error for text-only model")
+	}
+}
+
+func TestPrepareMediaRejectsOversizedImage(t *testing.T) {
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:], 20000)
+	binary.BigEndian.PutUint32(ihdr[4:], 20000)
+	ihdr[8], ihdr[9] = 8, 6
+	chunk := append([]byte("IHDR"), ihdr[:]...)
+	bomb := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\x0d"), chunk...)
+	bomb = binary.BigEndian.AppendUint32(bomb, crc32.ChecksumIEEE(chunk))
+
+	// A uniform image survives resizing exactly, so every value is known.
+	gray := image.NewNRGBA(image.Rect(0, 0, 56, 56))
+	for i := range gray.Pix {
+		gray.Pix[i] = 51
+	}
+	var normal bytes.Buffer
+	if err := png.Encode(&normal, gray); err != nil {
+		t.Fatal(err)
+	}
+
+	m := testVisionModel()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := m.PrepareMedia([]model.Segment{
+		{Tokens: []int32{1}},
+		{Kind: "image", Data: normal.Bytes()},
+		{Kind: "image", Data: bomb},
+		{Tokens: []int32{2}},
+	})
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "exceed the 67108864-pixel limit") {
+		t.Fatalf("err = %v; want the pixel-limit error", err)
+	}
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 64<<20 {
+		t.Fatalf("rejected request allocated %d bytes", grew)
+	}
+
+	// About 4 KB; resizing it allocated over 1.5 GB without the aspect check.
+	var tall bytes.Buffer
+	if err := png.Encode(&tall, image.NewGray(image.Rect(0, 0, 1, 1<<20))); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&before)
+	_, err = m.PrepareMedia([]model.Segment{{Kind: "image", Data: tall.Bytes()}, {Tokens: []int32{2}}})
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "aspect ratio limit") {
+		t.Fatalf("tall image: err = %v; want the aspect-ratio error", err)
+	}
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 64<<20 {
+		t.Fatalf("rejected tall image allocated %d bytes", grew)
+	}
+
+	prepared, err := m.PrepareMedia([]model.Segment{
+		{Tokens: []int32{1}},
+		{Kind: "image", Data: normal.Bytes()},
+		{Tokens: []int32{2}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prepared.Items) != 1 {
+		t.Fatalf("items = %d, want 1", len(prepared.Items))
+	}
+	want := 2*float32(51)/255 - 1
+	for i, v := range prepared.Items[0].MediaData {
+		if v != want {
+			t.Fatalf("pixel %d = %v, want %v", i, v, want)
+		}
 	}
 }

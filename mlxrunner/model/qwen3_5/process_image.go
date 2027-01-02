@@ -1,12 +1,13 @@
 package qwen3_5
 
 import (
-	"bytes"
 	"fmt"
 	"image"
 	"math"
 
 	"golang.org/x/image/draw"
+
+	"github.com/ollama/ollama/mlxrunner/model"
 )
 
 // Processor bounds from the family's preprocessor config: total pixels are
@@ -67,9 +68,9 @@ func smartResize(height, width, factor, maxPixels int32) (int32, int32, error) {
 // (x/255-0.5)/0.5 normalization, and patchification into the tower's
 // block-major row layout.
 func (m *Model) preprocessImage(data []byte) (pixels []float32, prep preparedImage, err error) {
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, err := model.DecodeImage(data)
 	if err != nil {
-		return nil, preparedImage{}, fmt.Errorf("decode image: %w", err)
+		return nil, preparedImage{}, err
 	}
 
 	v := m.Vision
