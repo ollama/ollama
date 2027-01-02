@@ -12,6 +12,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/orderedmap"
+	"github.com/ollama/ollama/internal/toolargs"
 )
 
 // marshalWithSpaces marshals v to JSON and adds a space after each ':' and ','
@@ -102,15 +103,35 @@ func PythonJSON(v any, indent int) (string, error) {
 	if indent > 0 {
 		sep = ","
 	}
-	return pythonJSON(v, indent, sep, ": ")
+	return pythonJSON(v, indent, sep, ": ", pythonScalar)
 }
 
 // PythonJSONCompact renders v like json.dumps(v, ensure_ascii=False, separators=(",", ":")).
 func PythonJSONCompact(v any) (string, error) {
-	return pythonJSON(v, 0, ",", ":")
+	return pythonJSON(v, 0, ",", ":", pythonScalar)
 }
 
-func pythonJSON(v any, indent int, sep, colon string) (string, error) {
+func toolJSON(v any) (string, error) {
+	return pythonJSON(v, 0, ", ", ": ", toolScalar)
+}
+
+func compactToolJSON(v any) (string, error) {
+	return pythonJSON(v, 0, ",", ":", toolScalar)
+}
+
+// Keep Python's formatting unless it changes the value of a tool argument
+// or schema constraint. In particular, never render a JSON number as Infinity.
+func toolScalar(token json.Token) (string, error) {
+	if n, ok := token.(json.Number); ok && strings.ContainsAny(n.String(), ".eE") {
+		if f, ok := toolargs.Float64(n); ok {
+			return pythonFloat(f), nil
+		}
+		return n.String(), nil
+	}
+	return pythonScalar(token)
+}
+
+func pythonJSON(v any, indent int, sep, colon string, scalar func(json.Token) (string, error)) (string, error) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return "", err
@@ -128,7 +149,7 @@ func pythonJSON(v any, indent int, sep, colon string) (string, error) {
 		}
 		delim, ok := token.(json.Delim)
 		if !ok {
-			return pythonScalar(token)
+			return scalar(token)
 		}
 		var parts []string
 		for dec.More() {
@@ -214,15 +235,19 @@ func pythonScalar(token json.Token) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if a := math.Abs(n); a >= 1e16 || (a != 0 && a < 1e-4) {
-			return strconv.FormatFloat(n, 'e', -1, 64), nil
-		}
-		s := strconv.FormatFloat(n, 'f', -1, 64)
-		if !strings.ContainsRune(s, '.') {
-			s += ".0"
-		}
-		return s, nil
+		return pythonFloat(n), nil
 	default:
 		return "", fmt.Errorf("unsupported JSON value %T", token)
 	}
+}
+
+func pythonFloat(n float64) string {
+	if a := math.Abs(n); a >= 1e16 || (a != 0 && a < 1e-4) {
+		return strconv.FormatFloat(n, 'e', -1, 64)
+	}
+	s := strconv.FormatFloat(n, 'f', -1, 64)
+	if !strings.ContainsRune(s, '.') {
+		s += ".0"
+	}
+	return s
 }

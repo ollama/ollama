@@ -38,7 +38,7 @@ func (r *mimoRenderer) Render(messages []api.Message, tools []api.Tool, think *a
 	if len(tools) > 0 {
 		sb.WriteString("<|im_start|>system\nYou are provided with the following tools:\n\n<tools>")
 		for _, tool := range tools {
-			definition, err := PythonJSON(tool, 0)
+			definition, err := toolJSON(tool)
 			if err != nil {
 				return "", fmt.Errorf("render MiMo tool %q: %w", tool.Function.Name, err)
 			}
@@ -73,7 +73,7 @@ func (r *mimoRenderer) Render(messages []api.Message, tools []api.Tool, think *a
 					if s, ok := value.(string); ok {
 						sb.WriteString(s)
 					} else {
-						encoded, err := PythonJSON(value, 0)
+						encoded, err := toolJSON(value)
 						if err != nil {
 							return "", fmt.Errorf("render MiMo argument %q: %w", key, err)
 						}

@@ -33,7 +33,7 @@ func (r *RippleRenderer) Render(messages []api.Message, tools []api.Tool, _ *api
 		}
 		b.WriteString("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools> XML tags:\n<tools>")
 		for _, tool := range tools {
-			encoded, err := PythonJSON(tool, 0)
+			encoded, err := toolJSON(tool)
 			if err != nil {
 				return "", err
 			}
@@ -58,11 +58,11 @@ func (r *RippleRenderer) Render(messages []api.Message, tools []api.Tool, _ *api
 				b.WriteString("\n" + content)
 			}
 			for _, call := range message.ToolCalls {
-				name, err := PythonJSON(call.Function.Name, 0)
+				name, err := toolJSON(call.Function.Name)
 				if err != nil {
 					return "", err
 				}
-				arguments, err := PythonJSON(call.Function.Arguments, 0)
+				arguments, err := toolJSON(call.Function.Arguments)
 				if err != nil {
 					return "", err
 				}

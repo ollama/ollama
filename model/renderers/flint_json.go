@@ -20,7 +20,7 @@ func flintPythonJSON(value any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return PythonJSON(converted, 0)
+	return toolJSON(converted)
 }
 
 func flintJSONValue(value reflect.Value, depth int) (any, error) {

@@ -34,7 +34,7 @@ func (r *glm53Renderer) Render(messages []api.Message, tools []api.Tool, think *
 	if len(tools) > 0 {
 		out.WriteString(glmToolHeader)
 		for _, tool := range tools {
-			text, err := PythonJSON(tool.Function, 0)
+			text, err := toolJSON(tool.Function)
 			if err != nil {
 				return "", fmt.Errorf("render GLM tool %q: %w", tool.Function.Name, err)
 			}
@@ -117,7 +117,7 @@ func renderGLMToolCall(out *strings.Builder, function api.ToolCallFunction, newl
 		if value[0] == '"' {
 			err = json.Unmarshal(value, &text)
 		} else {
-			text, err = PythonJSON(value, 0)
+			text, err = toolJSON(value)
 		}
 		if err != nil {
 			return fmt.Errorf("render GLM tool call %q argument %q: %w", function.Name, name, err)

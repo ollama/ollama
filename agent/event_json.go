@@ -3,6 +3,8 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/ollama/ollama/internal/toolargs"
 )
 
 type eventHeader struct {
@@ -78,7 +80,7 @@ func (e *Event) UnmarshalJSON(data []byte) error {
 	default:
 		return fmt.Errorf("agent: unknown event type %q", h.Type)
 	}
-	if err := json.Unmarshal(data, payload); err != nil {
+	if err := toolargs.Unmarshal(data, payload); err != nil {
 		return err
 	}
 	*e = Event{EventMetadata: h.EventMetadata, Payload: payload}

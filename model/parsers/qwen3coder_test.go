@@ -676,6 +676,18 @@ func TestQwenToolCallValueParsing(t *testing.T) {
 			want:      -273.15,
 		},
 		{
+			desc:      "non-JSON decimal",
+			paramType: api.PropertyType{"number"},
+			raw:       "+.5",
+			want:      0.5,
+		},
+		{
+			desc:      "quoted number stays text",
+			paramType: api.PropertyType{"number"},
+			raw:       `"42"`,
+			want:      `"42"`,
+		},
+		{
 			desc:      "float without decimal part",
 			paramType: api.PropertyType{"number"},
 			raw:       "100.0",
@@ -697,19 +709,19 @@ func TestQwenToolCallValueParsing(t *testing.T) {
 			desc:      "whole number beyond int64",
 			paramType: api.PropertyType{"number"},
 			raw:       "1e20",
-			want:      1e20,
+			want:      json.Number("1e20"),
 		},
 		{
 			desc:      "negative whole number beyond int64",
 			paramType: api.PropertyType{"string", "number"},
 			raw:       "-18446744073709551616",
-			want:      -18446744073709551616.0,
+			want:      json.Number("-18446744073709551616"),
 		},
 		{
 			desc:      "smallest int64 with a decimal point",
 			paramType: api.PropertyType{"number"},
 			raw:       "-9223372036854775808.0",
-			want:      int64(-1 << 63),
+			want:      json.Number("-9223372036854775808.0"),
 		},
 		{
 			desc:      "scientific notation negative",
@@ -1356,8 +1368,7 @@ func TestOverlapFunction(t *testing.T) {
 	}
 }
 
-// JSON has no NaN or infinity, so returning one empties the whole response.
-func TestNonFiniteArgumentsStayText(t *testing.T) {
+func TestNumericToolArguments(t *testing.T) {
 	for name, parse := range map[string]func(string) any{
 		"typed":         func(s string) any { return parseTypedToolValue(s, api.PropertyType{"number"}) },
 		"functiongemma": func(s string) any { return (&FunctionGemmaParser{}).parseValue(s) },
@@ -1370,6 +1381,13 @@ func TestNonFiniteArgumentsStayText(t *testing.T) {
 			return v
 		},
 	} {
+		for _, value := range []string{"1.99999999999999999", "1e-400", "9007199254740993.0", "1000000000000000100.0", "18446744073709551617"} {
+			got, err := json.Marshal(parse(value))
+			if err != nil || string(got) != value {
+				t.Errorf("%s: %s became %s, %v", name, value, got, err)
+			}
+		}
+		// JSON has no NaN or infinity, so returning one empties the whole response.
 		for _, value := range []string{"NaN", "nan", "Infinity", "-inf", "1e400"} {
 			if got := parse(value); got != value {
 				t.Errorf("%s: %s became %v (%T)", name, value, got, got)

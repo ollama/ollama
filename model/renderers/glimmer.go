@@ -290,7 +290,7 @@ func (p *glimmerPrompt) assistant(m glimmerMessage, continued bool) error {
 		for key, value := range args.All() {
 			var text string
 			if json.Unmarshal(value, &text) != nil || string(value) == "null" {
-				if text, err = PythonJSON(value, 0); err != nil {
+				if text, err = toolJSON(value); err != nil {
 					return err
 				}
 			}
@@ -471,7 +471,7 @@ func (p *glimmerPrompt) tools(tools []api.Tool, namespaces []string) error {
 	p.WriteString(glimmerToolIntro)
 	object := func(fields ...any) error {
 		for i := 0; i < len(fields); i += 2 {
-			value, err := PythonJSON(fields[i+1], 0)
+			value, err := toolJSON(fields[i+1])
 			if err != nil {
 				return err
 			}

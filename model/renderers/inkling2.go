@@ -1,7 +1,6 @@
 package renderers
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -76,12 +76,9 @@ func inkling2Tools(tools []api.Tool) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		// Jinja sorts keys recursively for tool declarations. UseNumber
-		// retains JSON number types when canonicalizing schema fields.
+		// Jinja sorts keys recursively for tool declarations.
 		var parameters map[string]any
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		if err := decoder.Decode(&parameters); err != nil {
+		if err := toolargs.Unmarshal(raw, &parameters); err != nil {
 			return "", err
 		}
 		if tool.Function.Parameters.Type == "" {
@@ -101,7 +98,7 @@ func inkling2Tools(tools []api.Tool) (string, error) {
 			"type":        kind,
 		})
 	}
-	return PythonJSONCompact(specs)
+	return compactToolJSON(specs)
 }
 
 // RenderInkling2WithImages records each attachment tag's byte offset in the
@@ -245,7 +242,7 @@ func (r *inkling2Renderer) Render(messages []api.Message, tools []api.Tool, thin
 				if arguments == nil {
 					arguments = map[string]any{}
 				}
-				args, err := PythonJSONCompact(arguments)
+				args, err := compactToolJSON(arguments)
 				if err != nil {
 					return "", fmt.Errorf("Inkling 2 tool call %s: %w", call.Function.Name, err)
 				}

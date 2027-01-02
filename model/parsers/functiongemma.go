@@ -323,10 +323,5 @@ func parseNumber(s string) (any, bool) {
 		}
 	}
 
-	// Try float
-	if floatVal, ok := parseFiniteFloat(strings.TrimSpace(s)); ok {
-		return floatVal, true
-	}
-
-	return nil, false
+	return parseDecimalArgument(strings.TrimSpace(s))
 }
