@@ -78,6 +78,36 @@ for case in json.load(open(sys.argv[1])):
         sys.exit("%s/%s: template wrote %r" % (case["renderer"], case["name"], prompt))
 `
 
+// A system message that already states the date keeps the prompt identical
+// from one day to the next, so a prompt cache can still match after midnight.
+func TestGlimmerSystemDate(t *testing.T) {
+	for _, content := range []string{
+		"You are helpful.\nCurrent date: 2026-12-27.",
+		"You are helpful.\nCURRENT DATE: 2026-12-27.",
+	} {
+		r := GlimmerRenderer{v15: true, currentDate: "2026-07-29"}
+		got, err := r.Render([]api.Message{{Role: "system", Content: content}, {Role: "user", Content: "Hello"}}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\n" + content; !strings.HasPrefix(got, glimmerBOS+want) {
+			t.Errorf("got %q, want prefix %q", got, glimmerBOS+want)
+		}
+		if strings.Contains(got, "Current date: 2026-07-29.") {
+			t.Errorf("renderer wrote its own date: %q", got)
+		}
+	}
+
+	r := GlimmerRenderer{v15: true, currentDate: "2026-07-29"}
+	got, err := r.Render([]api.Message{{Role: "system", Content: "You are helpful."}, {Role: "user", Content: "Hello"}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "\n\nCurrent date: 2026-07-29.\n\nYou are helpful.") {
+		t.Errorf("renderer did not write the date: %q", got)
+	}
+}
+
 func TestGlimmerReasoningStrength(t *testing.T) {
 	for renderer, levels := range map[string]map[any]string{
 		"glimmer":     {nil: "high", true: "high", false: "none", "none": "none", "minimal": "low", "medium": "medium", "xhigh": "max", "ultra": "max"},
