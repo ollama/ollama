@@ -151,6 +151,16 @@ On Windows, Ollama inherits your user and system environment variables.
 
 6. Start the Ollama application from the Windows Start menu.
 
+### Checking the settings the server is using
+
+To confirm which values the running server picked up, ask it with `/api/status`:
+
+```shell
+curl http://localhost:11434/api/status
+```
+
+The `settings` object lists the context length, parallel requests, loaded-model limit, queue size, keep-alive, load timeout, flash attention, K/V cache type and GPU spread setting. `sources` shows whether each one came from its environment variable (`env`) or the default (`default`). A `0` for `num_parallel` or `max_loaded_models` means Ollama picks the value automatically.
+
 ## How do I use Ollama behind a proxy?
 
 Ollama pulls models from the Internet and may require a proxy server to access the models. Use `HTTPS_PROXY` to redirect outbound requests through the proxy. Ensure the proxy certificate is installed as a system certificate. Refer to the section above for how to use environment variables on your platform.
