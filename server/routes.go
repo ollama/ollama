@@ -2545,6 +2545,13 @@ func (s *Server) ModelRecommendationsExperimentalHandler(c *gin.Context) {
 	})
 }
 
+func pruneSplitModelDirs(blobsDir string) error {
+	if envconfig.NoPrune() {
+		return nil
+	}
+	return llm.PruneSplitModelDirs(blobsDir, time.Now().Add(-layerPruneGracePeriod))
+}
+
 func Serve(ln net.Listener) error {
 	slog.SetDefault(logutil.NewLogger(os.Stderr, envconfig.LogLevel()))
 	slog.Info("server config", "env", envconfig.Values())
@@ -2555,7 +2562,7 @@ func Serve(ln net.Listener) error {
 	if err != nil {
 		return err
 	}
-	if err := llm.PruneSplitModelDirs(blobsDir, time.Now().Add(-layerPruneGracePeriod)); err != nil {
+	if err := pruneSplitModelDirs(blobsDir); err != nil {
 		return err
 	}
 	if err := fixBlobs(blobsDir); err != nil {
