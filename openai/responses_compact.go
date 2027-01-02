@@ -442,7 +442,7 @@ func messageToResponsesItems(message api.Message, standaloneName compactionFunct
 				"type": "function_call_output", "call_id": message.ToolCallID, "output": output,
 			})
 		}
-	} else if message.Content != "" || len(message.Images) > 0 || len(message.ToolCalls) == 0 {
+	} else if message.Content != "" || len(message.Images) > 0 || (len(message.ToolCalls) == 0 && message.Thinking == "") {
 		content, err := responsesContentValue(message.Content, message.Images)
 		if err != nil {
 			return nil, err
