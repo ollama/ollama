@@ -477,38 +477,25 @@ func fetchModelInfo(ctx context.Context, client *api.Client, model string) Model
 	return info
 }
 
-func fetchMemoryUsage(ctx context.Context, client *api.Client, model string) (size, vram int64) {
+func fetchRunningModelInfo(ctx context.Context, client *api.Client, model string) (size, vram, numCtx int64) {
 	resp, err := client.ListRunning(ctx)
 	if err != nil {
 		if debug := os.Getenv("OLLAMA_DEBUG"); debug != "" {
 			fmt.Fprintf(os.Stderr, "WARNING: Could not fetch memory usage: %v\n", err)
 		}
-		return 0, 0
+		return 0, 0, 0
 	}
 	for _, m := range resp.Models {
 		if m.Name == model || m.Model == model {
-			return m.Size, m.SizeVRAM
+			return m.Size, m.SizeVRAM, int64(m.ContextLength)
 		}
 	}
 	for _, m := range resp.Models {
 		if strings.HasPrefix(m.Name, model) || strings.HasPrefix(m.Model, model) {
-			return m.Size, m.SizeVRAM
+			return m.Size, m.SizeVRAM, int64(m.ContextLength)
 		}
 	}
-	return 0, 0
-}
-
-func fetchContextLength(ctx context.Context, client *api.Client, model string) int64 {
-	resp, err := client.ListRunning(ctx)
-	if err != nil {
-		return 0
-	}
-	for _, m := range resp.Models {
-		if m.Name == model || m.Model == model || strings.HasPrefix(m.Name, model) || strings.HasPrefix(m.Model, model) {
-			return int64(m.ContextLength)
-		}
-	}
-	return 0
+	return 0, 0, 0
 }
 
 func outputFormatHeader(w io.Writer, format string, verbose bool) {
@@ -735,11 +722,9 @@ func benchmarkNativeModel(fOpt flagOptions, client *api.Client, model string, im
 		return err
 	}
 	memCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	info.SizeBytes, info.VRAMBytes = fetchMemoryUsage(memCtx, client, model)
+	info.SizeBytes, info.VRAMBytes, info.NumCtx = fetchRunningModelInfo(memCtx, client, model)
 	if fOpt.numCtx != nil && *fOpt.numCtx > 0 {
 		info.NumCtx = int64(*fOpt.numCtx)
-	} else {
-		info.NumCtx = fetchContextLength(memCtx, client, model)
 	}
 	cancel()
 	outputModelInfo(out, *fOpt.format, info)
