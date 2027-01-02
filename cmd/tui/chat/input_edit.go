@@ -277,6 +277,9 @@ func (m *composer) deleteInputWordForward() {
 func (m *composer) deleteInputRange(start, end int) {
 	start = clamp(start, 0, len(m.input))
 	end = clamp(end, start, len(m.input))
+	if start < end {
+		m.resetPromptHistoryCursor()
+	}
 	m.input = append(slices.Clone(m.input[:start]), m.input[end:]...)
 	m.inputCursor = start
 	m.inputCursorSet = true
@@ -445,7 +448,6 @@ func (m *composer) moveInputCursorHorizontal(delta int) bool {
 	}
 	m.inputCursor = cursor
 	m.inputCursorSet = true
-	m.resetPromptHistoryCursor()
 	m.complete = 0
 	return true
 }
@@ -458,7 +460,6 @@ func (m *composer) moveInputCursorToLineStart() bool {
 	}
 	m.inputCursor = start
 	m.inputCursorSet = true
-	m.resetPromptHistoryCursor()
 	m.complete = 0
 	return true
 }
@@ -471,7 +472,6 @@ func (m *composer) moveInputCursorToLineEnd() bool {
 	}
 	m.inputCursor = end
 	m.inputCursorSet = true
-	m.resetPromptHistoryCursor()
 	m.complete = 0
 	return true
 }
@@ -502,7 +502,6 @@ func (m *composer) moveInputCursorWord(delta int) bool {
 	}
 	m.inputCursor = target
 	m.inputCursorSet = true
-	m.resetPromptHistoryCursor()
 	m.complete = 0
 	return true
 }
@@ -558,7 +557,6 @@ func (m *composer) moveInputCursorVertical(delta int) bool {
 	}
 	m.inputCursor = target
 	m.inputCursorSet = true
-	m.resetPromptHistoryCursor()
 	m.complete = 0
 	return true
 }

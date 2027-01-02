@@ -70,6 +70,9 @@ func completionWindow(total, selected, limit int) (int, int) {
 }
 
 func (m *composer) completions(s State) []chatCompletion {
+	if m.promptActive {
+		return nil
+	}
 	if completions := m.slashCompletions(s); len(completions) > 0 {
 		return completions
 	}
@@ -166,7 +169,7 @@ func (m *composer) applyTokenSlashCompletion(s State) bool {
 	if !ok {
 		return false
 	}
-	matches := s.slashNameCompletions(token)
+	matches := m.completions(s)
 	if len(matches) == 0 || !completionIsSelectable(matches) {
 		return false
 	}
