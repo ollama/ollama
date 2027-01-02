@@ -44,9 +44,6 @@ type conversation struct {
 	// queue are messages sent while the chat worked, which the model hasn't
 	// got to.
 	queue []queued
-	// news is what the model hasn't heard yet, and hears at its next step, or
-	// with the next message.
-	news []news
 	// used is how much of the model's window the conversation takes, in
 	// tokens, or 0 if that isn't known, and system and tools how much of it
 	// Ollama's instructions and tools do.
@@ -58,29 +55,14 @@ type conversation struct {
 	outputs tools.ShellOutputs
 }
 
-// said is one of the person's messages: what the model saw before it, so the
-// chat can go back to it, and the news it heard with it.
+// said is one of the person's messages, and what the model saw before it, so
+// the chat can go back to it.
 type said struct {
 	block string
 	// before is nil and known false in a chat from history, where the
 	// blocks say what there is to say.
 	before        []api.Message
 	known, whited bool
-	news          []news
-}
-
-// news is how a command that ran in the background ended, by its block.
-type news struct {
-	block, text string
-}
-
-// inWords is news as the model hears it.
-func inWords(all []news) string {
-	var texts []string
-	for _, n := range all {
-		texts = append(texts, n.text)
-	}
-	return "[" + strings.Join(texts, " ") + "]"
 }
 
 // turn is one message and everything the agent does after it.
@@ -93,8 +75,12 @@ type turn struct {
 	// tools, goes.
 	p     Prefs
 	ready bool
-	// waiting are the tool calls waiting for the person, by their blocks.
-	waiting map[string]waiting
+	// waiting is the tool call waiting for the person, if any.
+	waiting *waiting
+	// reviews are what Auto review said of calls that haven't ended, by their IDs.
+	reviews map[string]*Review
+	// job is the one command this turn is running, if any.
+	job *job
 	// answer is what the model wrote since its last tool call.
 	answer  strings.Builder
 	failed  bool
@@ -127,8 +113,8 @@ func (t *turn) has(tool string) bool {
 // waiting is a tool call waiting for an answer. scope is what always
 // allowing it covers, or empty if it can only be allowed once.
 type waiting struct {
-	answers chan bool
-	scope   string
+	block, scope string
+	answer       chan bool
 }
 
 // message is what the person sent.
@@ -206,13 +192,8 @@ func (cs *chats) send(id string, m message, p Prefs) error {
 		v.queue = append(v.queue, queued{id: "q" + strconv.Itoa(v.next), m: m, p: p})
 		cs.queueChanged(v)
 		v.moveOn()
-		for block, w := range t.waiting {
-			delete(t.waiting, block)
-			if b := v.block(block); b != nil {
-				b.State = "denied"
-				cs.emit(v, b)
-			}
-			w.answers <- false
+		if t.waiting != nil {
+			cs.answer(v, false)
 		}
 		return nil
 	}
@@ -251,7 +232,7 @@ func (v *view) folderGone() error {
 // newTurn gives a chat a turn to run. The lock is held.
 func (v *view) newTurn(p Prefs) (context.Context, *turn) {
 	ctx, cancel := context.WithCancel(context.Background())
-	v.turn = &turn{cancel: cancel, done: make(chan struct{}), waiting: make(map[string]waiting), p: p}
+	v.turn = &turn{cancel: cancel, done: make(chan struct{}), p: p}
 	return ctx, v.turn
 }
 
@@ -303,11 +284,6 @@ func (cs *chats) take(v *view, t *turn, messages []api.Message) []api.Message {
 		defer cs.mu.Unlock()
 		if v.turn != t || t.stopped {
 			return nil
-		}
-		if len(v.news) > 0 {
-			taken = append(taken, api.Message{Role: "user", Content: inWords(v.news)})
-			last := v.said[len(v.said)-1]
-			last.news, v.news = append(last.news, v.news...), nil
 		}
 		fits := func(q queued) bool {
 			same := q.p.Model == v.info.Model && q.p.Effort == v.info.Effort && q.p.Agent == t.p.Agent && q.p.WebSearch == t.p.WebSearch
@@ -387,9 +363,8 @@ func (cs *chats) takeBack(id, item string) []Queued {
 	return back
 }
 
-// halt stops what a chat has done since one of its blocks: its turn, and then the
-// commands that went on in the background. It waits for them to end.
-func (cs *chats) halt(ctx context.Context, v *view, block string) error {
+// halt stops a chat's turn, and waits for it to end.
+func (cs *chats) halt(ctx context.Context, v *view) error {
 	cs.mu.Lock()
 	t := v.turn
 	if t != nil {
@@ -399,18 +374,10 @@ func (cs *chats) halt(ctx context.Context, v *view, block string) error {
 		t.cancel()
 	}
 	cs.mu.Unlock()
-	if t != nil {
-		if err := await(ctx, t.done); err != nil {
-			return err
-		}
+	if t == nil {
+		return nil
 	}
-	cs.mu.Lock()
-	var commands []chan struct{}
-	if from := v.at(block); from >= 0 {
-		commands = v.stopCommands(v.blocks[from:])
-	}
-	cs.mu.Unlock()
-	return await(ctx, commands...)
+	return await(ctx, t.done)
 }
 
 // await waits for what was stopped to end.
@@ -460,7 +427,7 @@ func (cs *chats) edit(ctx context.Context, id, block string, m message, p Prefs)
 	if err != nil {
 		return err
 	}
-	if err := cs.halt(ctx, v, block); err != nil {
+	if err := cs.halt(ctx, v); err != nil {
 		return err
 	}
 	cs.mu.Lock()
@@ -476,13 +443,7 @@ func (cs *chats) edit(ctx context.Context, id, block string, m message, p Prefs)
 	if v.messages, v.whited = slices.Clone(s.before), s.whited; !s.known {
 		v.messages, v.whited = earlier(toChat(v.info, v.blocks[:from]).Messages), false
 	}
-	// What it heard since of a command from before, it hasn't now.
-	var again []news
-	for _, s := range v.said[at:] {
-		again = append(again, s.news...)
-	}
 	v.blocks, v.said = slices.Clone(v.blocks[:from]), slices.Clone(v.said[:at])
-	v.news = slices.DeleteFunc(append(again, v.news...), func(n news) bool { return v.block(n.block) == nil })
 	if at == 0 {
 		v.info.First = ""
 		if v.auto {
@@ -590,9 +551,8 @@ func (cs *chats) stop(id string) error {
 	return nil
 }
 
-// approve answers a tool call waiting for the person, by its block. always
-// allows calls like it in the chat from now on, such as the same command,
-// and the ones waiting with it.
+// approve answers the tool call waiting for the person, by its block. always
+// allows calls like it in the chat from now on, such as the same command.
 func (cs *chats) approve(id, block string, allow, always bool) error {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
@@ -600,33 +560,32 @@ func (cs *chats) approve(id, block string, allow, always bool) error {
 	if v == nil || v.turn == nil {
 		return errNothingWaiting
 	}
-	w, ok := v.turn.waiting[block]
-	if !ok {
+	w := v.turn.waiting
+	if w == nil || w.block != block {
 		return errNothingWaiting
 	}
-	always = allow && always && w.scope != ""
-	if always {
+	if allow && always {
 		v.approvals.GrantScopes([]string{w.scope})
 	}
-	for id, other := range v.turn.waiting {
-		if id != block && !(always && other.scope == w.scope) {
-			continue
-		}
-		delete(v.turn.waiting, id)
-		if b := v.block(id); b != nil {
-			b.State = "running"
-			if !allow {
-				b.State = "denied"
-			}
-			cs.emit(v, b)
-		}
-		other.answers <- allow
-	}
+	cs.answer(v, allow)
 	return nil
 }
 
-// remove stops a chat's turn and commands, and forgets the chat, which it
-// returns.
+// answer lets the call that waits run, or not. The lock is held.
+func (cs *chats) answer(v *view, allow bool) {
+	w := v.turn.waiting
+	v.turn.waiting = nil
+	if b := v.block(w.block); b != nil {
+		b.State = "denied"
+		if allow {
+			b.State = "running"
+		}
+		cs.emit(v, b)
+	}
+	w.answer <- allow
+}
+
+// remove stops a chat's turn, and forgets the chat, which it returns.
 func (cs *chats) remove(id string) *view {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
@@ -636,7 +595,6 @@ func (cs *chats) remove(id string) *view {
 		v.turn.cancel()
 	}
 	if v != nil {
-		v.stopCommands(v.blocks)
 		v.outputs.Clear()
 	}
 	delete(cs.views, id)
@@ -683,7 +641,7 @@ func (cs *chats) restore(ctx context.Context, v *view) error {
 	return nil
 }
 
-// close stops every turn and command, and waits a little for them to end.
+// close stops every turn, and waits a little for them to end.
 func (cs *chats) close() {
 	cs.mu.Lock()
 	var done []chan struct{}
@@ -696,7 +654,6 @@ func (cs *chats) close() {
 			t.cancel()
 			done = append(done, t.done)
 		}
-		done = append(done, v.stopCommands(v.blocks)...)
 	}
 	cs.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -723,11 +680,8 @@ func (cs *chats) run(ctx context.Context, v *view, t *turn, c chat, m message, h
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	defer close(t.done)
-	if b := v.block(t.message); result == nil || b.missed {
-		// The model never got it, or the news with it.
-		last := v.said[len(v.said)-1]
-		v.news, last.news = append(last.news, v.news...), nil
-	} else {
+	// Without a result, or if it's missed, the model never got the message.
+	if b := v.block(t.message); result != nil && !b.missed {
 		v.messages, v.whited = result.Messages, true
 		if v.stats != nil && !t.stopped {
 			v.stats.Reason = result.Latest.DoneReason
@@ -907,10 +861,6 @@ func (cs *chats) agent(ctx context.Context, v *view, t *turn, c chat, m message,
 	user.Images = onWhite(user.Images)
 	cs.mu.Lock()
 	v.block(t.message).told = t.p.Agent
-	if len(v.news) > 0 {
-		user.Content = strings.TrimSpace(user.Content + "\n\n" + inWords(v.news))
-		v.said[len(v.said)-1].news, v.news = v.news, nil
-	}
 	cs.mu.Unlock()
 	opts.Messages, opts.NewMessages, opts.SkillName = history, []api.Message{user}, skillIn(s.Skills, m.text)
 	for {
@@ -1067,7 +1017,7 @@ func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, a
 	}
 	s.Tools = &agent.Registry{}
 	if p.Agent {
-		for _, tool := range []agent.Tool{&tools.Read{Outputs: &k.v.outputs}, &editTool{keeper: k}, &writeTool{keeper: k}, &commandTool{Bash: tools.Bash{Outputs: &k.v.outputs, Timeout: -1}, cs: cs, v: k.v}, &openFolder{cs, k.v, k.t}} {
+		for _, tool := range []agent.Tool{&tools.Read{Outputs: &k.v.outputs}, &editTool{keeper: k}, &writeTool{keeper: k}, &commandTool{Bash: tools.Bash{Outputs: &k.v.outputs}, keeper: k}, &openFolder{cs, k.v, k.t}} {
 			s.Tools.Register(tool)
 		}
 	}
@@ -1207,13 +1157,13 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 	case *agent.ThinkingDelta:
 		cs.write(v, "thinking", p.Thinking)
 	case *agent.ToolOutput:
-		cs.output(v, v.calls[p.ToolCallID], p.Content)
+		cs.output(v, t.job, p.Content)
 	case *agent.ToolStarted:
 		if !t.has(p.ToolName) {
 			break
 		}
 		t.answer.Reset()
-		cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "running", nil, "")
+		cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "running", t.reviews[p.ToolCallID], "")
 		v.note = doing(p.ToolName, p.Args)
 		cs.changed(v)
 	case *agent.ToolFinished:
@@ -1223,14 +1173,11 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 		}
 		b := v.block(v.calls[p.ToolCallID])
 		if b == nil {
-			b = cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "", nil, "")
+			b = cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "", t.reviews[p.ToolCallID], "")
 		}
-		if v.away(b.ID) {
-			// It shows as it runs on, until it ends.
-			break
-		}
-		j := v.jobs[b.ID]
-		delete(v.jobs, b.ID)
+		delete(t.reviews, p.ToolCallID)
+		j := t.job
+		t.job = nil
 		if t.stopped && b.State == "running" {
 			// It ends with the turn, and keeps what it printed.
 			if j != nil {
@@ -1373,8 +1320,8 @@ func unanswered(model string, full bool) Block {
 }
 
 // asker asks the person about the calls the agent wants to make, on the
-// page, and waits for their answers. A call they don't allow doesn't run,
-// nor do the others it came with, and the model hears so and carries on.
+// page, one at a time, each before it runs. A call they don't allow doesn't
+// run, nor do the ones after it, and the model hears so and carries on.
 // Calls they always allow don't ask again in the chat.
 type asker struct {
 	cs *chats
@@ -1382,53 +1329,45 @@ type asker struct {
 	t  *turn
 }
 
-func (a asker) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
+func (a asker) PromptApproval(_ context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
+	return agent.Approval{Decision: agent.AskEach(func(ctx context.Context, call agent.ApprovalToolCall) (agent.Approval, error) {
+		return a.ask(ctx, call, req.DeniedReview)
+	})}, nil
+}
+
+func (a asker) ask(ctx context.Context, call agent.ApprovalToolCall, denied *agent.ReviewDecision) (agent.Approval, error) {
 	cs, v, t := a.cs, a.v, a.t
-	answers := make(chan bool, len(req.Calls))
-	var blocks []string
 	cs.mu.Lock()
 	if v.turn != t {
 		cs.mu.Unlock()
 		return agent.Approval{}, context.Canceled
 	}
-	for _, call := range req.Calls {
-		b := cs.tool(v, call.ToolCallID, call.ToolName, call.Args, "waiting", review(req.DeniedReview), alwaysLabel(call))
-		t.waiting[b.ID] = waiting{answers: answers, scope: call.ApprovalScope}
-		blocks = append(blocks, b.ID)
-	}
-	if len(req.Calls) > 0 {
-		v.note = asking(req.Calls[0].ToolName, req.Calls[0].Args)
-	}
+	b := cs.tool(v, call.ToolCallID, call.ToolName, call.Args, "waiting", review(denied), alwaysLabel(call))
+	w := &waiting{block: b.ID, scope: call.ApprovalScope, answer: make(chan bool, 1)}
+	t.waiting = w
+	v.note = asking(call.ToolName, call.Args)
 	v.info.Status = "waiting"
 	cs.changed(v)
 	cs.notify(v, "Wants to "+lower(v.note))
 	cs.mu.Unlock()
 
-	allow := true
-	for range blocks {
-		select {
-		case allow = <-answers:
-		case <-ctx.Done():
-			return agent.Approval{}, ctx.Err()
-		}
-		if !allow {
-			break
-		}
+	var allow bool
+	select {
+	case allow = <-w.answer:
+	case <-ctx.Done():
+		return agent.Approval{}, ctx.Err()
 	}
 
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	for _, id := range blocks {
-		delete(t.waiting, id)
-	}
 	if v.turn == t {
 		v.info.Status = "working"
 		cs.changed(v)
 	}
 	if !allow {
 		reason := "The user declined this tool call."
-		if r := req.DeniedReview; r != nil && r.Rationale != "" {
-			reason += " " + r.Rationale
+		if denied != nil && denied.Rationale != "" {
+			reason += " " + denied.Rationale
 		}
 		return agent.Approval{Decision: agent.DenyAndContinue, Reason: reason}, nil
 	}
@@ -1463,13 +1402,14 @@ func (r reviewed) PromptApproval(ctx context.Context, req agent.ApprovalRequest)
 	if r.v.turn != r.t {
 		return a, nil
 	}
-	state := "running"
-	if !a.Allowed() {
-		state = "denied"
+	if _, asks := a.Decision.(agent.AskEach); !asks && !a.Allowed() {
 		r.t.refused, r.t.blocked = a.Review.Rationale, req.Calls[0].ToolName
 	}
+	if r.t.reviews == nil {
+		r.t.reviews = make(map[string]*Review)
+	}
 	for _, call := range req.Calls {
-		r.cs.tool(r.v, call.ToolCallID, call.ToolName, call.Args, state, review(a.Review), "")
+		r.t.reviews[call.ToolCallID] = review(a.Review)
 	}
 	return a, nil
 }

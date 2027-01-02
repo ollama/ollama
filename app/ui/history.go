@@ -488,10 +488,9 @@ func (p pages) name(b *Block) {
 	}
 }
 
-// leftOff is how a step that was kept ended. One that still ran, or waited for
-// the person, as the app went was never finished.
+// leftOff is how an unfinished step appears once its turn is over.
 func leftOff(state string) string {
-	if state == "running" || state == "waiting" {
+	if state == "waiting" || state == "running" {
 		return "skipped"
 	}
 	return state

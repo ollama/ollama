@@ -93,6 +93,12 @@ func (scopes ApproveScopes) matches(calls []ApprovalToolCall) bool {
 	return true
 }
 
+// AskEach approves nothing yet. The agent asks about each call just before it
+// runs, so the person sees how one went before the next. A refusal skips the rest.
+type AskEach func(context.Context, ApprovalToolCall) (Approval, error)
+
+func (AskEach) approvalDecision() {}
+
 // A zero Approval denies the batch and ends the turn.
 type Approval struct {
 	Decision ApprovalDecision
@@ -323,10 +329,14 @@ func (s *Session) authorizeToolCalls(ctx context.Context, req ApprovalRequest) (
 	if err != nil {
 		return Approval{}, err
 	}
-	if scopes, ok := result.Decision.(ApproveScopes); ok && !scopes.matches(req.Calls) {
+	return s.applyApproval(result, req.Calls), nil
+}
+
+func (s *Session) applyApproval(result Approval, calls []ApprovalToolCall) Approval {
+	if scopes, ok := result.Decision.(ApproveScopes); ok && !scopes.matches(calls) {
 		result.Decision, result.Reason = Deny, "Invalid scoped approval."
-		return result, nil
+		return result
 	}
 	s.ApprovalState.Apply(result)
-	return result, nil
+	return result
 }

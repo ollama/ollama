@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -89,169 +88,103 @@ func TestLookingSkipsSecrets(t *testing.T) {
 	}
 }
 
-// TestBackground checks a command that runs long goes on in the background
-// while the reply carries on, and that the model hears how it ended when
-// the person stops it.
-func TestBackground(t *testing.T) {
+// TestEditStopsCommand checks changing a message stops the command its reply was
+// running before the chat goes on from there, and the model doesn't hear of it.
+func TestEditStopsCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fake model runs a bash command")
 	}
-	was := foreground
-	foreground = 300 * time.Millisecond
-	t.Cleanup(func() { foreground = was })
-	fake := &model{command: "echo started; sleep 30; echo late"}
-	ts := httptest.NewServer(fake)
-	defer ts.Close()
-	t.Setenv("OLLAMA_HOST", ts.URL)
-	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
-	defer s.Close()
-
-	chat := handle[Summary](t, s, "chat.new", nil)
-	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "run it"})
-	b := waitFor(t, s, chat.ID, func(b Block) bool { return b.Kind == "tool" && b.State == "waiting" })
-	handle[any](t, s, "chat.approve", map[string]any{"id": chat.ID, "block": b.ID, "allow": true})
-	snap := waitDone(t, s, chat.ID)
-	tool := snap.Blocks[1]
-	if tool.State != "running" || !tool.Away {
-		t.Fatalf("the command = %+v", tool)
-	}
-	if req := fake.last(); !strings.Contains(req, "still running") || !strings.Contains(req, "started") {
-		t.Errorf("the model heard %s", req)
-	}
-
-	handle[any](t, s, "command.stop", map[string]string{"id": chat.ID, "block": tool.ID})
-	waitFor(t, s, chat.ID, func(b Block) bool { return b.ID == tool.ID && b.State == "stopped" })
-	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "how did it go?"})
-	waitDone(t, s, chat.ID)
-	if req := fake.last(); !strings.Contains(req, "was stopped by the user") {
-		t.Errorf("the model didn't hear the command stopped: %s", req)
-	}
-
-	// Deleting its chat stops one, which it still says if it's brought back.
-	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "run it"})
-	b = waitFor(t, s, chat.ID, func(b Block) bool { return b.State == "waiting" })
-	handle[any](t, s, "chat.approve", map[string]any{"id": chat.ID, "block": b.ID, "allow": true})
-	waitDone(t, s, chat.ID)
-	handle[any](t, s, "chat.delete", map[string]string{"id": chat.ID})
-	for deadline := time.Now().Add(10 * time.Second); s.chats.jobsIn(s.chats.deleted[chat.ID]) > 0 && time.Now().Before(deadline); {
-		time.Sleep(10 * time.Millisecond)
-	}
-	handle[any](t, s, "chat.restore", map[string]string{"id": chat.ID})
-	waitFor(t, s, chat.ID, func(o Block) bool { return o.ID == b.ID && o.State == "stopped" })
-}
-
-// TestEditStopsCommands checks changing a message stops the reply and the commands
-// that came of it and of what followed, and waits for them, before the chat goes on
-// from there; that what came before it, and in other chats, runs on; and that the
-// model hears of the ones that are still part of the chat, and no others.
-func TestEditStopsCommands(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the fake model runs a bash command")
-	}
-	was := foreground
-	foreground = 200 * time.Millisecond
-	t.Cleanup(func() { foreground = was })
-	fake := &model{}
+	fake := &model{command: "echo $$ > pid; sleep 60"}
 	ts := httptest.NewServer(fake)
 	defer ts.Close()
 	t.Setenv("OLLAMA_HOST", ts.URL)
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()
 	dir := inFolder(t)
-	// leave has a command go on in the background, and returns its message.
-	leave := func(chat, name string) string {
-		fake.mu.Lock()
-		fake.command = "echo $$ > " + name + "; sleep 60"
-		fake.mu.Unlock()
-		handle[any](t, s, "chat.send", map[string]string{"id": chat, "text": "run it"})
-		b := waitFor(t, s, chat, func(b Block) bool { return b.State == "waiting" })
-		handle[any](t, s, "chat.approve", map[string]any{"id": chat, "block": b.ID, "allow": true})
-		snap := waitDone(t, s, chat)
-		at := slices.IndexFunc(snap.Blocks, func(o Block) bool { return o.ID == b.ID })
-		if !snap.Blocks[at].Away {
-			t.Fatalf("the command = %+v", snap.Blocks[at])
-		}
-		return snap.Blocks[at-1].ID
-	}
-	running := func(name string) bool {
-		pid, err := strconv.Atoi(strings.TrimSpace(content(t, filepath.Join(dir, name))))
-		if err != nil {
-			t.Fatal(err)
-		}
-		p, err := os.FindProcess(pid)
-		return err == nil && p.Signal(syscall.Signal(0)) == nil
-	}
 
-	other := handle[Summary](t, s, "chat.new", nil).ID
-	leave(other, "other")
 	chat := handle[Summary](t, s, "chat.new", nil).ID
-	leave(chat, "first")
-	second := leave(chat, "second")
-	leave(chat, "third")
-	handle[any](t, s, "chat.send", map[string]string{"id": chat, "text": "keep going"})
-	waitFor(t, s, chat, func(b Block) bool { return b.Text == "On and on" })
-
-	handle[any](t, s, "chat.edit", map[string]string{"id": chat, "block": second, "text": "hello"})
-	for name, want := range map[string]bool{"other": true, "first": true, "second": false, "third": false} {
-		if got := running(name); got != want {
-			t.Errorf("changed the second message: the %s command runs = %v", name, got)
+	handle[any](t, s, "chat.send", map[string]string{"id": chat, "text": "run it"})
+	b := waitFor(t, s, chat, func(b Block) bool { return b.State == "waiting" })
+	handle[any](t, s, "chat.approve", map[string]any{"id": chat, "block": b.ID, "allow": true})
+	var pid int
+	for deadline := time.Now().Add(10 * time.Second); pid == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the command didn't start")
 		}
+		data, _ := os.ReadFile(filepath.Join(dir, "pid"))
+		pid, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+	}
+
+	sent := handle[Snapshot](t, s, "chat.open", map[string]string{"id": chat}).Blocks[0].ID
+	handle[any](t, s, "chat.edit", map[string]string{"id": chat, "block": sent, "text": "hello"})
+	if p, err := os.FindProcess(pid); err == nil && p.Signal(syscall.Signal(0)) == nil {
+		t.Error("the command runs on")
 	}
 	snap := waitDone(t, s, chat)
-	if got := blockKinds(snap.Blocks); got != "user tool text end user text end" || snap.Blocks[1].State != "running" {
+	if got := blockKinds(snap.Blocks); got != "user text end" {
 		t.Errorf("blocks = %s: %+v", got, snap.Blocks)
 	}
-	if req := fake.last(); !strings.Contains(req, "first") || strings.Contains(req, "second") || strings.Contains(req, "third") || strings.Contains(req, "stopped") {
-		t.Errorf("the model heard %s", req)
-	}
-
-	// The model hears how the first one ended, also once that message is changed.
-	handle[any](t, s, "command.stop", map[string]string{"id": chat, "block": snap.Blocks[1].ID})
-	waitFor(t, s, chat, func(b Block) bool { return b.State == "stopped" })
-	handle[any](t, s, "chat.send", map[string]string{"id": chat, "text": "how did it go?"})
-	snap = waitDone(t, s, chat)
-	handle[any](t, s, "chat.edit", map[string]string{"id": chat, "block": snap.Blocks[7].ID, "text": "well?"})
-	waitDone(t, s, chat)
-	if req := fake.last(); strings.Contains(req, "how did it go?") || strings.Count(req, "was stopped by the user") != 1 {
+	if req := fake.last(); strings.Contains(req, "sleep 60") || strings.Contains(req, "stopped") {
 		t.Errorf("the model heard %s", req)
 	}
 }
 
-// jobsIn counts a chat's commands that are running.
-func (cs *chats) jobsIn(v *view) int {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	return len(v.jobs)
-}
-
-// TestStopCommand checks stopping a command stops only it: the reply goes
-// on, and the model hears it was stopped.
+// TestStopCommand checks that only the command running now can be stopped.
+// Stopping it goes on to the next one. Deleting the chat stops them all.
 func TestStopCommand(t *testing.T) {
+	fake := &model{command: "echo started; sleep 30", moreCommands: []string{"echo second"}}
 	if runtime.GOOS == "windows" {
-		t.Skip("the fake model runs a bash command")
+		fake.command = "[Console]::WriteLine('started'); Start-Sleep -Seconds 30"
 	}
-	fake := &model{command: "sleep 30"}
 	ts := httptest.NewServer(fake)
 	defer ts.Close()
 	t.Setenv("OLLAMA_HOST", ts.URL)
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()
 
-	chat := handle[Summary](t, s, "chat.new", nil)
-	handle[any](t, s, "chat.send", map[string]string{"id": chat.ID, "text": "run it"})
-	b := waitFor(t, s, chat.ID, func(b Block) bool { return b.Kind == "tool" && b.State == "waiting" })
-	handle[any](t, s, "chat.approve", map[string]any{"id": chat.ID, "block": b.ID, "allow": true})
-	// The block runs a moment before its command does.
-	for deadline := time.Now().Add(10 * time.Second); s.chats.command(chat.ID, b.ID, true) != nil; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the command didn't start")
+	start := func(t *testing.T) Snapshot {
+		t.Helper()
+		id := handle[Summary](t, s, "chat.new", nil).ID
+		handle[any](t, s, "chat.send", map[string]string{"id": id, "text": "run it"})
+		b := waitFor(t, s, id, func(b Block) bool { return b.State == "waiting" })
+		handle[any](t, s, "chat.approve", map[string]any{"id": id, "block": b.ID, "allow": true})
+		waitFor(t, s, id, func(b Block) bool { return b.State == "running" && strings.Contains(b.Output, "started") })
+		return handle[Snapshot](t, s, "chat.open", map[string]string{"id": id})
+	}
+
+	t.Run("stop one", func(t *testing.T) {
+		snap := start(t)
+		id := snap.Chat.ID
+		first := snap.Blocks[1]
+		if got := blockKinds(snap.Blocks); got != "user tool" || first.State != "running" {
+			t.Errorf("before stopping: %s, %s", got, first.State)
 		}
-	}
-	snap := waitDone(t, s, chat.ID)
-	if tool := snap.Blocks[1]; tool.State != "stopped" {
-		t.Errorf("the command = %+v", tool)
-	}
-	if req := fake.last(); !strings.Contains(req, "The user stopped this command") {
-		t.Errorf("the model heard %s", req)
-	}
+		handle[any](t, s, "command.stop", map[string]string{"id": id, "block": first.ID})
+		second := waitFor(t, s, id, func(b Block) bool { return b.State == "waiting" })
+		if s.chats.stopCommand(id, second.ID) == nil {
+			t.Error("stopped a command that hadn't started")
+		}
+		handle[any](t, s, "chat.approve", map[string]any{"id": id, "block": second.ID, "allow": true})
+		done := waitDone(t, s, id)
+		if done.Blocks[1].State != "stopped" || done.Blocks[2].State != "done" || !strings.Contains(done.Blocks[2].Output, "second") {
+			t.Errorf("after stopping: %+v", done.Blocks)
+		}
+		if req := fake.last(); !strings.Contains(req, "The user stopped this command") {
+			t.Errorf("the model heard %s", req)
+		}
+	})
+
+	t.Run("delete and undo", func(t *testing.T) {
+		snap := start(t)
+		args := map[string]string{"id": snap.Chat.ID}
+		handle[any](t, s, "chat.delete", args)
+		handle[any](t, s, "chat.restore", args)
+		back := handle[Snapshot](t, s, "chat.open", args)
+		if blockKinds(back.Blocks) != "user tool end" || back.Blocks[1].State != "stopped" {
+			t.Errorf("after undo: %+v", back.Blocks)
+		}
+		if s.chats.stopCommand(snap.Chat.ID, snap.Blocks[1].ID) == nil {
+			t.Error("a stopped command came back with the chat")
+		}
+	})
 }

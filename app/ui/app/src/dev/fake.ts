@@ -654,14 +654,6 @@ export function fake(emit: (e: Event) => void) {
             event({ type: "chat.block", id: a.id, block: b });
           }
     },
-    "command.background": (a) => {
-      for (const c of chats.values())
-        for (const b of c.blocks)
-          if (b.id === a.block && c.chat.id === a.id) {
-            b.away = true;
-            event({ type: "chat.block", id: a.id, block: b });
-          }
-    },
     "chat.folder": (a) => {
       const c = chats.get(a.id)!;
       const branch = /shop/.test(a.folder) ? "fix/cart-total" : undefined;

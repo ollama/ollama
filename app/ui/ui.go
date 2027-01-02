@@ -252,8 +252,8 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		return findFiles(ctx, s.folderOf(a.ID), a.Text), nil
 	case "chat.changes":
 		return s.chats.changesIn(ctx, a.ID)
-	case "command.stop", "command.background":
-		return nil, s.chats.command(a.ID, a.Block, op == "command.stop")
+	case "command.stop":
+		return nil, s.chats.stopCommand(a.ID, a.Block)
 	case "chat.skipWeb":
 		s.chats.skipWeb(a.ID, true)
 		return nil, nil

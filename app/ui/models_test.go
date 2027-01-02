@@ -387,9 +387,6 @@ func TestStoppedEarly(t *testing.T) {
 			asked = nil
 			mu.Unlock()
 			id := handle[Summary](t, s, "chat.new", nil).ID
-			s.chats.mu.Lock()
-			s.chats.views[id].news = []news{{text: "A command ended."}}
-			s.chats.mu.Unlock()
 			send := func(text, model string, files ...upload) {
 				handle[any](t, s, "chat.send", map[string]any{"id": id, "text": text, "model": model, "files": files})
 			}
@@ -424,14 +421,10 @@ func TestStoppedEarly(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 			mu.Lock()
-			heard := strings.Join(asked, "\n")
 			for _, req := range asked {
 				if strings.Contains(req, `"model":"other:cloud"`) && strings.Contains(req, "secret") != begun {
 					t.Errorf("%s with %s: another model was sent %s", how, model, req)
 				}
-			}
-			if how == "stopped" && !strings.Contains(heard, "A command ended.") {
-				t.Errorf("stopped with %s: no model heard the news in %s", model, heard)
 			}
 			mu.Unlock()
 		}

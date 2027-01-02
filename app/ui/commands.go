@@ -5,7 +5,6 @@ package ui
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -18,123 +17,47 @@ import (
 	"github.com/ollama/ollama/agent/tools"
 )
 
-// A command runs for as long as it needs to. After a couple of minutes it
-// carries on in the background, so the reply can too, and the model hears
-// when it ends. The person can stop it, or send it to the background
-// sooner, where it shows in the chat. Quitting stops them all.
-
-// foreground is how long a command holds a reply up.
-var foreground = 2 * time.Minute
-
-// commandTool is the agent's shell tool, run as above.
+// commandTool is the agent's shell tool. What a command prints shows in the chat
+// as it runs, and the person can stop it without stopping the reply.
 type commandTool struct {
 	tools.Bash
-	cs *chats
-	v  *view
+	keeper
 }
 
-// job is a command that's running. Closing stop stops it, and away sends
-// it to the background. ended is closed once it's over, and has been told.
+// job is a command that's running.
 type job struct {
-	command             string
-	stop, away, ended   chan struct{}
-	stopped, background bool
-	leaving             bool
+	block   string
+	stop    context.CancelFunc
+	stopped bool
 	// output is the latest of what it printed, and showing says that's
 	// about to show.
 	output  string
 	showing bool
 }
 
-type ran struct {
-	r   agent.ToolResult
-	err error
-}
-
 func (c *commandTool) Execute(ctx context.Context, tc agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
 	cs, v := c.cs, c.v
 	command, _ := args["command"].(string)
-	j := &job{command: strings.TrimSpace(command), stop: make(chan struct{}), away: make(chan struct{}), ended: make(chan struct{})}
+	run, cancel := context.WithCancel(ctx)
+	defer cancel()
 	cs.mu.Lock()
-	block := v.calls[tc.ToolCallID]
-	if v.jobs == nil {
-		v.jobs = make(map[string]*job)
-	}
-	v.jobs[block] = j
-	// How long it's run is from now, not from when it asked.
-	if b := v.block(block); b != nil {
-		b.Time = time.Now().UnixMilli()
-		cs.emit(v, b)
-	}
+	j := &job{block: v.calls[tc.ToolCallID], stop: cancel}
+	c.t.job = j
 	cs.mu.Unlock()
 
-	run, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	done := make(chan ran, 1)
-	tc.Output = func(text string) {
-		cs.mu.Lock()
-		defer cs.mu.Unlock()
-		cs.output(v, block, text)
-	}
 	// One that ran without asking runs as one that can only look.
 	if look, ok := looking(run, command, tc.WorkingDir); ok {
 		args = maps.Clone(args)
 		args["command"] = look
 	}
-	go func() {
-		r, err := c.Bash.Execute(run, tc, args)
-		done <- ran{r, err}
-	}()
-	defer func() {
-		if !j.background {
-			close(j.ended)
-		}
-	}()
-	wait := time.NewTimer(foreground)
-	defer wait.Stop()
-	select {
-	case r := <-done:
-		cancel()
-		return r.r, r.err
-	case <-ctx.Done():
-		cancel()
-		<-done
-		cs.mu.Lock()
-		delete(v.jobs, block)
-		cs.mu.Unlock()
-		return agent.ToolResult{}, ctx.Err()
-	case <-j.stop:
-		cancel()
-		r := <-done
-		return agent.ToolResult{Content: strings.TrimSpace(r.r.Content + "\n\n[The user stopped this command.]")}, nil
-	case <-wait.C:
-	case <-j.away:
-	}
-
+	r, err := c.Bash.Execute(run, tc, args)
 	cs.mu.Lock()
-	j.background = true
-	so := j.output
-	if b := v.block(block); b != nil {
-		b.Away = true
-		cs.emit(v, b)
+	defer cs.mu.Unlock()
+	j.stop = nil
+	if j.stopped {
+		return agent.ToolResult{Content: strings.TrimSpace(r.Content + "\n\n[The user stopped this command.]")}, nil
 	}
-	cs.mu.Unlock()
-	go func() {
-		defer close(j.ended)
-		var r ran
-		select {
-		case r = <-done:
-		case <-j.stop:
-			cancel()
-			r = <-done
-		}
-		cancel()
-		cs.finished(v, block, j, r)
-	}()
-	note := "[This command is still running, in the background. You'll be told when it ends.]"
-	if so = strings.TrimSpace(plain(so)); so != "" {
-		note = tail(so, 4000) + "\n\n" + note
-	}
-	return agent.ToolResult{Content: note}, nil
+	return r, err
 }
 
 // RequiresApproval asks before a command, unless it only looks around the
@@ -145,83 +68,20 @@ func (c *commandTool) RequiresApproval(args map[string]any, folder string) bool 
 	return !ok
 }
 
-// finished tells of a command that ended in the background: where it shows in
-// the chat, and the model, at its next step if it's working, or else with
-// the next message.
-func (cs *chats) finished(v *view, block string, j *job, r ran) {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	delete(v.jobs, block)
-	state, how := "done", "ended"
-	switch {
-	case j.stopped:
-		state, how = "stopped", "was stopped by the user"
-	case r.err != nil:
-		state, how = "failed", "failed: "+r.err.Error()
-	}
-	b := v.block(block)
-	if b != nil {
-		b.State, b.Output = state, printed(r.r.Content)
-	}
-	note := fmt.Sprintf("The command `%s`, which ran in the background, %s.", j.command, how)
-	if out := strings.TrimSpace(plain(r.r.Content)); out != "" {
-		note += " The end of what it printed:\n" + tail(out, 4000)
-	}
-	v.news = append(v.news, news{block, note})
-	// Its chat may have been deleted, and may be brought back.
-	if cs.views[v.info.ID] != v {
-		return
-	}
-	if b != nil {
-		cs.emit(v, b)
-	}
-	cs.look(v)
-}
-
-// command stops a chat's command, or sends it to the background.
-func (cs *chats) command(id, block string, stop bool) error {
+// stopCommand stops a chat's command. Its reply goes on.
+func (cs *chats) stopCommand(id, block string) error {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	var j *job
-	if v := cs.views[id]; v != nil {
-		j = v.jobs[block]
+	if v := cs.views[id]; v != nil && v.turn != nil {
+		j = v.turn.job
 	}
-	if j == nil {
+	if j == nil || j.block != block || j.stop == nil {
 		return errors.New("that command isn't running")
 	}
-	switch {
-	case stop && !j.stopped:
-		j.stopped = true
-		close(j.stop)
-	case !stop && !j.leaving:
-		j.leaving = true
-		close(j.away)
-	}
+	j.stopped = true
+	j.stop()
 	return nil
-}
-
-// stopCommands stops the commands that began in some of a chat's blocks, and
-// returns what says each has ended. The lock is held.
-func (v *view) stopCommands(blocks []Block) []chan struct{} {
-	var ended []chan struct{}
-	for _, b := range blocks {
-		j := v.jobs[b.ID]
-		if j == nil {
-			continue
-		}
-		if !j.stopped {
-			j.stopped = true
-			close(j.stop)
-		}
-		ended = append(ended, j.ended)
-	}
-	return ended
-}
-
-// away says a block's command went on in the background. The lock is held.
-func (v *view) away(block string) bool {
-	j := v.jobs[block]
-	return j != nil && j.background
 }
 
 // maxOutput is how much of a running command's latest output shows.
@@ -229,8 +89,7 @@ const maxOutput = 16 << 10
 
 // output shows what a running command writes, as it does, ten times a
 // second at most. The lock is held.
-func (cs *chats) output(v *view, block, text string) {
-	j := v.jobs[block]
+func (cs *chats) output(v *view, j *job, text string) {
 	if j == nil {
 		return
 	}
@@ -249,25 +108,13 @@ func (cs *chats) output(v *view, block, text string) {
 		cs.mu.Lock()
 		defer cs.mu.Unlock()
 		j.showing = false
-		b := v.block(block)
+		b := v.block(j.block)
 		if cs.views[v.info.ID] != v || b == nil || b.State != "running" {
 			return
 		}
 		b.Output = plain(strings.ToValidUTF8(j.output, ""))
 		cs.events.Emit("chat.output", map[string]any{"id": v.info.ID, "block": b.ID, "output": b.Output})
 	})
-}
-
-// tail is the end of s, n bytes at most, from the start of a line.
-func tail(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	s = s[len(s)-n:]
-	if _, rest, ok := strings.Cut(s, "\n"); ok {
-		s = rest
-	}
-	return "…\n" + strings.ToValidUTF8(s, "")
 }
 
 // Some commands only look around a folder, as reading a file in it does,

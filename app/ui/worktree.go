@@ -146,7 +146,7 @@ func slug(title string) string {
 func (s *Server) removeWorktree(ctx context.Context, v *view) {
 	s.chats.mu.Lock()
 	c := v.info
-	busy := len(v.jobs) > 0
+	busy := false
 	if v.turn != nil {
 		select {
 		case <-v.turn.done:

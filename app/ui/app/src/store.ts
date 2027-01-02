@@ -947,14 +947,10 @@ export async function compact() {
   }
 }
 
-// commandTo stops a running command, or sends it to the background.
-export async function commandTo(
-  id: string,
-  block: string,
-  to: "stop" | "background",
-) {
+// stopCommand stops a running command. The reply goes on.
+export async function stopCommand(id: string, block: string) {
   try {
-    await call(`command.${to}`, { id, block });
+    await call("command.stop", { id, block });
   } catch (err) {
     toast(err);
   }
