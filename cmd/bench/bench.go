@@ -968,11 +968,12 @@ func openaiGenerate(ctx context.Context, baseURL, apiKey, model string, fOpt fla
 	// One event per line; a large delta can exceed bufio's 64 KiB default.
 	scanner.Buffer(make([]byte, 64<<10), 4<<20)
 	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
+		data, ok := strings.CutPrefix(scanner.Text(), "data:")
+		if !ok {
 			continue
 		}
-		data := strings.TrimPrefix(line, "data: ")
+		// SSE allows one optional space after the field separator.
+		data = strings.TrimPrefix(data, " ")
 		if data == "[DONE]" {
 			done = true
 			break
