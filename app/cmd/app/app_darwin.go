@@ -43,9 +43,12 @@ var ollamaPath = func() string {
 
 var (
 	isApp = updater.BundlePath != ""
-	// Includes Finder's "Keep Both" copies, e.g. /Applications/Ollama 2.app.
-	isInstalled = filepath.Dir(updater.BundlePath) == filepath.Dir(updater.SystemWidePath)
-	appLogPath  = filepath.Join(os.Getenv("HOME"), ".ollama", "logs", "app.log")
+	// Includes Finder's "Keep Both" copies and bundles within either Applications directory.
+	isInstalled = func() bool {
+		homeDir, _ := os.UserHomeDir()
+		return bundleInApplications(updater.BundlePath, updater.SystemWidePath, homeDir)
+	}()
+	appLogPath = filepath.Join(os.Getenv("HOME"), ".ollama", "logs", "app.log")
 )
 
 // StartUI shows the window at one of the app's paths, such as /settings.
