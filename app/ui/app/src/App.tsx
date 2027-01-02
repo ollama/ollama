@@ -11,6 +11,7 @@ import { call, windows } from "./bridge";
 import { Chat } from "./Chat";
 import { ChatTitle } from "./ChatTitle";
 import { Find, closeFind, findOpen, findStep, openFind } from "./Find";
+import { hotkey } from "./hotkey";
 import { Onboarding } from "./Onboarding";
 import { Keys, named } from "./Keys";
 import { Models } from "./Models";
@@ -257,7 +258,7 @@ function useWindowKeys() {
       }
       if (get().app?.onboarding) return;
       if (
-        e.key.toLowerCase() === "t" &&
+        hotkey(e) === "t" &&
         e.ctrlKey &&
         !(e.metaKey || e.altKey || e.shiftKey)
       ) {
@@ -275,7 +276,7 @@ function useWindowKeys() {
       const combo =
         (e.shiftKey ? "shift+" : "") +
         (!windows && e.ctrlKey ? "ctrl+" : "") +
-        e.key.toLowerCase();
+        hotkey(e);
       const run: Record<string, () => void> = {
         n: newChat,
         ",": () => show("settings"),

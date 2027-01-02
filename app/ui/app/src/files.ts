@@ -1,3 +1,5 @@
+import { hotkey } from "./hotkey";
+
 // Keep the limit in app/ui/files.go. Check before reading the file contents
 // and again when adding them, since another batch may have finished first.
 export function checkFileCount(count: number) {
@@ -5,7 +7,7 @@ export function checkFileCount(count: number) {
 }
 
 export function pasteShortcut(e: KeyboardEvent) {
-  return (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "v";
+  return (e.ctrlKey || e.metaKey) && !e.altKey && hotkey(e) === "v";
 }
 
 // A copied selection can include an image of the same text. Let the

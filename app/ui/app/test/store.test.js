@@ -760,6 +760,7 @@ test("Enter waits for the current search and ignores superseded results", async 
 test("paste focuses the composer on Windows and Mac and prefers clipboard text", () => {
   assert.ok(files.pasteShortcut({ ctrlKey: true, key: "v" }));
   assert.ok(files.pasteShortcut({ metaKey: true, key: "v" }));
+  assert.ok(files.pasteShortcut({ ctrlKey: true, key: "м", code: "KeyV" }));
   assert.ok(!files.pasteShortcut({ ctrlKey: true, altKey: true, key: "v" }));
   const data = { files: [photo], getData: () => "some cells" };
   assert.deepEqual(files.pastedFiles(data), []);
