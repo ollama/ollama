@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -169,5 +170,41 @@ func TestFromMessagesRequest_InvalidDeferredToolSchema(t *testing.T) {
 	}
 	if _, err := FromMessagesRequest(req); err == nil {
 		t.Fatal("expected an error for an invalid input_schema on a referenced tool")
+	}
+}
+
+func TestEstimateInputTokens_DeferredTools(t *testing.T) {
+	const serverSearch = `{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"}`
+	for _, tc := range []struct {
+		name string
+		req  MessagesRequest
+	}{
+		{"unloaded", ccPreLoad(t)},
+		{"referenced", ccPostLoad(t)},
+		{"called", ccRequest(t, ccMonitorTool,
+			`{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"Monitor","input":{}}]}`)},
+		{"server search", ccRequest(t, serverSearch+","+ccMonitorTool,
+			`{"role":"user","content":"watch the build"}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chat, err := FromMessagesRequest(tc.req)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Estimate the same request with only the tools sent to the model.
+			visible := tc.req
+			visible.Tools = nil
+			names := toolNames(chat.Tools)
+			for _, tool := range tc.req.Tools {
+				if slices.Contains(names, tool.Name) {
+					tool.DeferLoading = false
+					visible.Tools = append(visible.Tools, tool)
+				}
+			}
+			if got, want := EstimateInputTokens(tc.req), EstimateInputTokens(visible); got != want {
+				t.Errorf("input token estimate = %d, want %d for tools %v", got, want, names)
+			}
+		})
 	}
 }

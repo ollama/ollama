@@ -1279,14 +1279,44 @@ func EstimateCountTokens(req CountTokensRequest) int {
 	// Count system prompt
 	totalLen += countAnyContent(req.System)
 
+	// Match FromMessagesRequest: deferred tools only enter the prompt after
+	// a reference or call, unless server-side tool search is enabled.
+	deferred := make(map[string]bool)
+	if !hasToolType(req.Tools, "tool_search_tool") {
+		for _, tool := range req.Tools {
+			if tool.DeferLoading {
+				deferred[tool.Name] = true
+			}
+		}
+	}
+
 	for _, msg := range req.Messages {
-		// Count role (always present)
 		totalLen += len(msg.Role)
-		// Count content
-		totalLen += countAnyContent(msg.Content)
+		for _, block := range msg.Content {
+			totalLen += countContentBlock(block)
+			if len(deferred) == 0 {
+				continue
+			}
+			switch block.Type {
+			case "tool_use":
+				delete(deferred, block.Name)
+			case "tool_result":
+				parts, _ := block.Content.([]any)
+				for _, part := range parts {
+					ref, _ := part.(map[string]any)
+					if ref["type"] == "tool_reference" {
+						name, _ := ref["tool_name"].(string)
+						delete(deferred, name)
+					}
+				}
+			}
+		}
 	}
 
 	for _, tool := range req.Tools {
+		if tool.DeferLoading && deferred[tool.Name] {
+			continue
+		}
 		totalLen += len(tool.Name) + len(tool.Description) + len(tool.InputSchema)
 	}
 
