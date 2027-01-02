@@ -59,9 +59,9 @@ var (
 )
 
 // DeepSeekHarness is the Ollama-managed DeepSeek Harness integration.
-// It redirects only the settings provider for this invocation to an
-// Ollama-owned document. The user's normal DSH_HOME, profiles, sessions,
-// credentials, and patch layers remain available and untouched.
+// It passes an Ollama-owned Cordis patch file via --patch for this invocation.
+// The user's normal DSH_HOME, profiles, sessions, credentials, and other patch
+// layers remain available and untouched.
 type DeepSeekHarness struct{}
 
 func (d *DeepSeekHarness) String() string { return "DeepSeek Harness" }
@@ -205,12 +205,11 @@ func deepSeekHarnessIsCommandShim(path string) bool {
 }
 
 func (d *DeepSeekHarness) Paths() []string {
-	settingsPath, settingsErr := deepSeekHarnessSettingsPath()
-	patchPath, patchErr := deepSeekHarnessPatchPath()
-	if settingsErr != nil || patchErr != nil {
+	patchPath, err := deepSeekHarnessPatchPath()
+	if err != nil {
 		return nil
 	}
-	return []string{settingsPath, patchPath}
+	return []string{patchPath}
 }
 
 func (d *DeepSeekHarness) Configure(modelName string) error {
@@ -228,109 +227,91 @@ func (d *DeepSeekHarness) ConfigureWithModels(primary string, models []LaunchMod
 		primary = selected.Name
 	}
 
-	settingsPath, err := deepSeekHarnessSettingsPath()
-	if err != nil {
-		return err
-	}
-	settings, err := readDeepSeekHarnessYAMLDocument(settingsPath)
-	if err != nil {
-		return fmt.Errorf("parse deepseek harness launch settings: %w", err)
-	}
-	if err := applyDeepSeekHarnessSettings(settings, primary, models, shouldManageOllamaWebSearch()); err != nil {
-		return err
-	}
-
-	settingsData, err := yaml.Marshal(settings)
-	if err != nil {
-		return err
-	}
-	if err := writeDeepSeekHarnessFile(settingsPath, settingsData); err != nil {
-		return err
-	}
-
 	patchPath, err := deepSeekHarnessPatchPath()
 	if err != nil {
 		return err
 	}
-	patchData, err := yaml.Marshal([]map[string]any{
-		{
-			"id": "settings",
-			"config": map[string]any{
-				"path": settingsPath,
-			},
-		},
-	})
+	patchDoc, err := readDeepSeekHarnessPatchDocument(patchPath)
+	if err != nil {
+		return fmt.Errorf("parse deepseek harness launch patch: %w", err)
+	}
+	legacySettingsPath, err := deepSeekHarnessSettingsPath()
+	if err != nil {
+		return err
+	}
+	if err := applyDeepSeekHarnessPatch(patchDoc, primary, models, shouldManageOllamaWebSearch(), legacySettingsPath); err != nil {
+		return err
+	}
+
+	patchData, err := yaml.Marshal(patchDoc)
 	if err != nil {
 		return err
 	}
 	return writeDeepSeekHarnessFile(patchPath, patchData)
 }
 
-func readDeepSeekHarnessYAML(path string) (map[string]any, error) {
+func readDeepSeekHarnessPatch(path string) ([]map[string]any, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return make(map[string]any), nil
-		}
 		return nil, err
 	}
-	settings := make(map[string]any)
-	if err := yaml.Unmarshal(data, &settings); err != nil {
+	var patches []map[string]any
+	if err := yaml.Unmarshal(data, &patches); err != nil {
 		return nil, err
 	}
-	if settings == nil {
-		settings = make(map[string]any)
-	}
-	return settings, nil
+	return patches, nil
 }
 
-func readDeepSeekHarnessYAMLDocument(path string) (*yaml.Node, error) {
+func readDeepSeekHarnessPatchDocument(path string) (*yaml.Node, error) {
 	document := &yaml.Node{Kind: yaml.DocumentNode}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			return nil, err
 		}
-		document.Content = []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}
+		document.Content = []*yaml.Node{{Kind: yaml.SequenceNode, Tag: "!!seq"}}
 		return document, nil
 	}
 	if err := yaml.Unmarshal(data, document); err != nil {
 		return nil, err
 	}
 	if len(document.Content) == 0 || document.Content[0].Kind == yaml.ScalarNode && document.Content[0].Tag == "!!null" {
-		document.Content = []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}
+		document.Content = []*yaml.Node{{Kind: yaml.SequenceNode, Tag: "!!seq"}}
 	}
-	if document.Content[0].Kind != yaml.MappingNode {
-		return nil, fmt.Errorf("settings root must be a mapping")
+	if document.Content[0].Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("patch root must be a sequence")
 	}
 	return document, nil
 }
 
-func applyDeepSeekHarnessSettings(document *yaml.Node, primary string, models []LaunchModel, manageWebSearch bool) error {
-	settings := document.Content[0]
-	selected := deepSeekHarnessEnsureYAMLMapping(settings, "agent-default-model")
-	for key, value := range map[string]string{
-		"provider": deepSeekHarnessProvider,
-		"model":    primary,
-	} {
-		if err := deepSeekHarnessSetYAMLValue(selected, key, value); err != nil {
-			return err
-		}
+type deepSeekHarnessYAMLField struct {
+	key   string
+	value any
+}
+
+func applyDeepSeekHarnessPatch(document *yaml.Node, primary string, models []LaunchModel, manageWebSearch bool, legacySettingsPath string) error {
+	seq := document.Content[0]
+	deepSeekHarnessRemoveLegacySettingsEntry(seq, legacySettingsPath)
+
+	selected := deepSeekHarnessEnsurePatchConfig(seq, "agent-default-model")
+	if err := deepSeekHarnessSetYAMLFields(selected, []deepSeekHarnessYAMLField{
+		{"provider", deepSeekHarnessProvider},
+		{"model", primary},
+	}); err != nil {
+		return err
 	}
 
-	llm := deepSeekHarnessEnsureYAMLMapping(settings, "llm-pi-ai")
+	llm := deepSeekHarnessEnsurePatchConfig(seq, "llm-pi-ai")
 	providers := deepSeekHarnessEnsureYAMLMapping(llm, "providers")
 	provider := deepSeekHarnessEnsureYAMLMapping(providers, deepSeekHarnessProvider)
-	for key, value := range map[string]any{
-		"displayName": "Ollama",
-		"apiKeyEnv":   deepSeekHarnessAPIKeyEnv,
-		"api":         "openai-completions",
-		"baseURL":     deepSeekHarnessBaseURL(),
-		"models":      deepSeekHarnessModelConfigs(primary, models),
-	} {
-		if err := deepSeekHarnessSetYAMLValue(provider, key, value); err != nil {
-			return err
-		}
+	if err := deepSeekHarnessSetYAMLFields(provider, []deepSeekHarnessYAMLField{
+		{"displayName", "Ollama"},
+		{"apiKeyEnv", deepSeekHarnessAPIKeyEnv},
+		{"api", "openai-completions"},
+		{"baseURL", deepSeekHarnessBaseURL()},
+		{"models", deepSeekHarnessModelConfigs(primary, models)},
+	}); err != nil {
+		return err
 	}
 
 	if !manageWebSearch {
@@ -341,17 +322,79 @@ func applyDeepSeekHarnessSettings(document *yaml.Node, primary string, models []
 	// sends the Anthropic web_search server tool. This is separate from the main
 	// model provider above; Harness does not expose a configured way to send the
 	// native OpenAI Responses web_search tool.
-	web := deepSeekHarnessEnsureYAMLMapping(settings, deepSeekHarnessWebSettings)
-	for key, value := range map[string]string{
-		"apiKeyEnv": deepSeekHarnessAPIKeyEnv,
-		"baseURL":   deepSeekHarnessBaseURL(),
-		"model":     primary,
-	} {
-		if err := deepSeekHarnessSetYAMLValue(web, key, value); err != nil {
+	web := deepSeekHarnessEnsurePatchConfig(seq, deepSeekHarnessWebSettings)
+	return deepSeekHarnessSetYAMLFields(web, []deepSeekHarnessYAMLField{
+		{"apiKeyEnv", deepSeekHarnessAPIKeyEnv},
+		{"baseURL", deepSeekHarnessBaseURL()},
+		{"model", primary},
+	})
+}
+
+func deepSeekHarnessSetYAMLFields(mapping *yaml.Node, fields []deepSeekHarnessYAMLField) error {
+	for _, field := range fields {
+		if err := deepSeekHarnessSetYAMLValue(mapping, field.key, field.value); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// deepSeekHarnessRemoveLegacySettingsEntry strips the obsolete `- id: settings`
+// patch entry that earlier Ollama releases wrote for @deepseek-ai/dsh-settings-file.
+func deepSeekHarnessRemoveLegacySettingsEntry(seq *yaml.Node, legacySettingsPath string) {
+	if legacySettingsPath == "" {
+		return
+	}
+	filtered := seq.Content[:0]
+	for _, entry := range seq.Content {
+		if deepSeekHarnessIsLegacySettingsEntry(entry, legacySettingsPath) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	seq.Content = filtered
+}
+
+func deepSeekHarnessIsLegacySettingsEntry(entry *yaml.Node, legacySettingsPath string) bool {
+	if entry == nil || entry.Kind != yaml.MappingNode || len(entry.Content) != 4 {
+		return false
+	}
+	idNode := deepSeekHarnessYAMLValue(entry, "id")
+	if idNode == nil || idNode.Kind != yaml.ScalarNode || idNode.Value != "settings" {
+		return false
+	}
+	cfgNode := deepSeekHarnessYAMLValue(entry, "config")
+	if cfgNode == nil || cfgNode.Kind != yaml.MappingNode || len(cfgNode.Content) != 2 {
+		return false
+	}
+	pathNode := deepSeekHarnessYAMLValue(cfgNode, "path")
+	return pathNode != nil && pathNode.Kind == yaml.ScalarNode && pathNode.Value == legacySettingsPath
+}
+
+func deepSeekHarnessEnsurePatchConfig(seq *yaml.Node, id string) *yaml.Node {
+	for i := len(seq.Content) - 1; i >= 0; i-- {
+		entry := seq.Content[i]
+		if entry == nil || entry.Kind != yaml.MappingNode || deepSeekHarnessYAMLValue(entry, "insert") != nil {
+			continue
+		}
+		idNode := deepSeekHarnessYAMLValue(entry, "id")
+		if idNode != nil && idNode.Kind == yaml.ScalarNode && idNode.Value == id {
+			return deepSeekHarnessEnsureYAMLMapping(entry, "config")
+		}
+	}
+	configNode := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	entry := &yaml.Node{
+		Kind: yaml.MappingNode,
+		Tag:  "!!map",
+		Content: []*yaml.Node{
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "id"},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: id},
+			{Kind: yaml.ScalarNode, Tag: "!!str", Value: "config"},
+			configNode,
+		},
+	}
+	seq.Content = append(seq.Content, entry)
+	return configNode
 }
 
 func deepSeekHarnessEnsureYAMLMapping(mapping *yaml.Node, key string) *yaml.Node {
@@ -429,20 +472,17 @@ func deepSeekHarnessModelConfigs(primary string, models []LaunchModel) []any {
 }
 
 func (d *DeepSeekHarness) CurrentModel() string {
-	settingsPath, err := deepSeekHarnessSettingsPath()
+	patchPath, err := deepSeekHarnessPatchPath()
 	if err != nil {
 		return ""
 	}
-	if !deepSeekHarnessPatchHealthy(settingsPath) {
-		return ""
-	}
-	settings, err := readDeepSeekHarnessYAML(settingsPath)
+	patches, err := readDeepSeekHarnessPatch(patchPath)
 	if err != nil {
 		return ""
 	}
 
-	selected, _ := settings["agent-default-model"].(map[string]any)
-	if selected == nil || selected["provider"] != deepSeekHarnessProvider {
+	selected, ok := deepSeekHarnessPatchConfig(patches, "agent-default-model")
+	if !ok || selected["provider"] != deepSeekHarnessProvider {
 		return ""
 	}
 	modelName, _ := selected["model"].(string)
@@ -450,7 +490,10 @@ func (d *DeepSeekHarness) CurrentModel() string {
 		return ""
 	}
 
-	llm, _ := settings["llm-pi-ai"].(map[string]any)
+	llm, ok := deepSeekHarnessPatchConfig(patches, "llm-pi-ai")
+	if !ok {
+		return ""
+	}
 	providers, _ := llm["providers"].(map[string]any)
 	provider, _ := providers[deepSeekHarnessProvider].(map[string]any)
 	if !deepSeekHarnessProviderHealthy(provider, modelName) {
@@ -459,32 +502,32 @@ func (d *DeepSeekHarness) CurrentModel() string {
 	if !shouldManageOllamaWebSearch() {
 		return modelName
 	}
-	web, _ := settings[deepSeekHarnessWebSettings].(map[string]any)
-	if !deepSeekHarnessWebProviderHealthy(web, modelName) {
+	web, ok := deepSeekHarnessPatchConfig(patches, deepSeekHarnessWebSettings)
+	if !ok || !deepSeekHarnessWebProviderHealthy(web, modelName) {
 		return ""
 	}
 	return modelName
 }
 
-func deepSeekHarnessPatchHealthy(settingsPath string) bool {
-	patchPath, err := deepSeekHarnessPatchPath()
-	if err != nil {
-		return false
+func deepSeekHarnessPatchConfig(patches []map[string]any, id string) (map[string]any, bool) {
+	for i := len(patches) - 1; i >= 0; i-- {
+		entry := patches[i]
+		if entry == nil {
+			continue
+		}
+		if _, hasInsert := entry["insert"]; hasInsert {
+			continue
+		}
+		if entry["id"] != id {
+			continue
+		}
+		if disabled, _ := entry["disabled"].(bool); disabled {
+			return nil, false
+		}
+		cfg, _ := entry["config"].(map[string]any)
+		return cfg, cfg != nil
 	}
-	data, err := os.ReadFile(patchPath)
-	if err != nil {
-		return false
-	}
-	var patches []struct {
-		ID     string `yaml:"id"`
-		Config struct {
-			Path string `yaml:"path"`
-		} `yaml:"config"`
-	}
-	if err := yaml.Unmarshal(data, &patches); err != nil || len(patches) != 1 {
-		return false
-	}
-	return patches[0].ID == "settings" && patches[0].Config.Path == settingsPath
+	return nil, false
 }
 
 func deepSeekHarnessProviderHealthy(provider map[string]any, modelName string) bool {

@@ -32,20 +32,20 @@ func TestDeepSeekHarnessRegistry(t *testing.T) {
 	}
 }
 
-func TestDeepSeekHarnessConfigurePreservesSettingsAndIsIdempotent(t *testing.T) {
+func TestDeepSeekHarnessConfigureWritesPatchEntriesPreservesCustomizationsAndIsIdempotent(t *testing.T) {
 	home := t.TempDir()
 	setTestHome(t, home)
 	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:12345")
 
-	settingsPath, err := deepSeekHarnessSettingsPath()
+	patchPath, err := deepSeekHarnessPatchPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(patchPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	existing := []byte("# keep-comment\ndefaults: &defaults\n    mode: dark\ntheme: *defaults\nagent-default-model:\n    # keep-reasoning-comment\n    reasoningEffort: high\nllm-pi-ai:\n    providers:\n        custom:\n            api: openai-completions\n            baseURL: https://example.invalid/v1\n            models:\n                - id: custom-model\n        ollama:\n            # keep-retry-comment\n            retryPolicy:\n                maxAttempts: 2\nweb-search-deepseek:\n    maxUses: 3\n")
-	if err := os.WriteFile(settingsPath, existing, 0o600); err != nil {
+	existing := []byte("# keep-comment\n- id: defaults\n  config: &defaults\n    mode: dark\n- id: theme\n  config: *defaults\n- id: agent-default-model\n  config:\n    # keep-reasoning-comment\n    reasoningEffort: high\n- id: llm-pi-ai\n  config:\n    providers:\n      custom:\n        api: openai-completions\n        baseURL: https://example.invalid/v1\n        models:\n          - id: custom-model\n      ollama:\n        # keep-retry-comment\n        retryPolicy:\n          maxAttempts: 2\n- id: web-search-deepseek\n  config:\n    maxUses: 3\n")
+	if err := os.WriteFile(patchPath, existing, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -57,14 +57,6 @@ func TestDeepSeekHarnessConfigurePreservesSettingsAndIsIdempotent(t *testing.T) 
 	if err := dsh.ConfigureWithModels("qwen3.5", models); err != nil {
 		t.Fatal(err)
 	}
-	firstSettings, err := os.ReadFile(settingsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	patchPath, err := deepSeekHarnessPatchPath()
-	if err != nil {
-		t.Fatal(err)
-	}
 	firstPatch, err := os.ReadFile(patchPath)
 	if err != nil {
 		t.Fatal(err)
@@ -73,38 +65,49 @@ func TestDeepSeekHarnessConfigurePreservesSettingsAndIsIdempotent(t *testing.T) 
 	if err := dsh.ConfigureWithModels("qwen3.5", models); err != nil {
 		t.Fatal(err)
 	}
-	secondSettings, _ := os.ReadFile(settingsPath)
-	secondPatch, _ := os.ReadFile(patchPath)
-	if string(firstSettings) != string(secondSettings) || string(firstPatch) != string(secondPatch) {
-		t.Fatal("repeated configuration changed Ollama-managed files")
+	secondPatch, err := os.ReadFile(patchPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(firstPatch) != string(secondPatch) {
+		t.Fatal("repeated configuration changed Ollama-managed patch file")
 	}
 	for _, preserved := range []string{"# keep-comment", "&defaults", "*defaults", "# keep-reasoning-comment", "# keep-retry-comment"} {
-		if !strings.Contains(string(firstSettings), preserved) {
-			t.Fatalf("settings did not preserve %q:\n%s", preserved, firstSettings)
+		if !strings.Contains(string(firstPatch), preserved) {
+			t.Fatalf("patch did not preserve %q:\n%s", preserved, firstPatch)
 		}
 	}
 
-	var settings map[string]any
-	if err := yaml.Unmarshal(firstSettings, &settings); err != nil {
+	var patches []map[string]any
+	if err := yaml.Unmarshal(firstPatch, &patches); err != nil {
 		t.Fatal(err)
 	}
-	if theme, _ := settings["theme"].(map[string]any); theme["mode"] != "dark" {
-		t.Fatalf("unrelated settings were not preserved: %#v", settings["theme"])
+	byID := make(map[string]map[string]any, len(patches))
+	for _, entry := range patches {
+		id, _ := entry["id"].(string)
+		cfg, _ := entry["config"].(map[string]any)
+		byID[id] = cfg
 	}
-	selected, _ := settings["agent-default-model"].(map[string]any)
+	if _, hasLegacy := byID["settings"]; hasLegacy {
+		t.Fatalf("patch must not write obsolete settings plugin entry: %#v", patches)
+	}
+	if theme := byID["theme"]; theme["mode"] != "dark" {
+		t.Fatalf("unrelated patch entries were not preserved: %#v", theme)
+	}
+	selected := byID["agent-default-model"]
 	if selected["provider"] != deepSeekHarnessProvider || selected["model"] != "qwen3.5:latest" {
 		t.Fatalf("default model = %#v", selected)
 	}
 	if selected["reasoningEffort"] != "high" {
 		t.Fatalf("default model settings were not preserved: %#v", selected)
 	}
-	llm, _ := settings["llm-pi-ai"].(map[string]any)
+	llm := byID["llm-pi-ai"]
 	providers, _ := llm["providers"].(map[string]any)
 	if providers["custom"] == nil {
 		t.Fatal("custom provider was removed")
 	}
 	provider, _ := providers[deepSeekHarnessProvider].(map[string]any)
-	if provider["baseURL"] != "http://127.0.0.1:12345/v1" || provider["apiKeyEnv"] != deepSeekHarnessAPIKeyEnv {
+	if provider["displayName"] != "Ollama" || provider["baseURL"] != "http://127.0.0.1:12345/v1" || provider["apiKeyEnv"] != deepSeekHarnessAPIKeyEnv {
 		t.Fatalf("Ollama provider = %#v", provider)
 	}
 	retryPolicy, _ := provider["retryPolicy"].(map[string]any)
@@ -126,27 +129,65 @@ func TestDeepSeekHarnessConfigurePreservesSettingsAndIsIdempotent(t *testing.T) 
 	if cloud["id"] != "kimi-k2.6:cloud" || cloud["contextWindow"] != 262144 || cloud["maxTokens"] != 32768 {
 		t.Fatalf("cloud model = %#v, want maxTokens clamped to a quarter of the compaction budget", cloud)
 	}
-	web, _ := settings[deepSeekHarnessWebSettings].(map[string]any)
+	web := byID[deepSeekHarnessWebSettings]
 	if web["baseURL"] != "http://127.0.0.1:12345/v1" || web["apiKeyEnv"] != deepSeekHarnessAPIKeyEnv || web["model"] != "qwen3.5:latest" {
 		t.Fatalf("Ollama web search provider = %#v", web)
 	}
 	if web["maxUses"] != 3 {
 		t.Fatalf("existing web search settings were not preserved: %#v", web)
 	}
-
-	var patches []map[string]any
-	if err := yaml.Unmarshal(firstPatch, &patches); err != nil {
-		t.Fatal(err)
-	}
-	if len(patches) != 1 || patches[0]["id"] != "settings" {
-		t.Fatalf("patches = %#v", patches)
-	}
-	patchConfig, _ := patches[0]["config"].(map[string]any)
-	if patchConfig["path"] != settingsPath {
-		t.Fatalf("settings patch path = %#v", patchConfig["path"])
-	}
 	if got := dsh.CurrentModel(); got != "qwen3.5:latest" {
 		t.Fatalf("CurrentModel() = %q", got)
+	}
+	if got := dsh.Paths(); !slices.Equal(got, []string{patchPath}) {
+		t.Fatalf("Paths() = %v, want [%s]", got, patchPath)
+	}
+}
+
+func TestDeepSeekHarnessConfigureMigratesLegacySettingsPatch(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+
+	patchPath, err := deepSeekHarnessPatchPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settingsPath, err := deepSeekHarnessSettingsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(patchPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyPatch := fmt.Sprintf("- id: settings\n  config:\n    path: %s\n", settingsPath)
+	if err := os.WriteFile(patchPath, []byte(legacyPatch), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dsh := &DeepSeekHarness{}
+	if got := dsh.CurrentModel(); got != "" {
+		t.Fatalf("CurrentModel() on legacy patch = %q, want empty", got)
+	}
+	if err := dsh.Configure("qwen3.5"); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(patchPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var patches []map[string]any
+	if err := yaml.Unmarshal(data, &patches); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range patches {
+		if entry["id"] == "settings" {
+			t.Fatalf("legacy settings entry was not removed: %#v", patches)
+		}
+	}
+	if got := dsh.CurrentModel(); got != "qwen3.5" {
+		t.Fatalf("CurrentModel() after migration = %q, want %q", got, "qwen3.5")
 	}
 }
 
@@ -163,15 +204,15 @@ func TestDeepSeekHarnessConfigureSkipsWebSearchWhenCloudDisabled(t *testing.T) {
 	t.Cleanup(srv.Close)
 	t.Setenv("OLLAMA_HOST", srv.URL)
 
-	settingsPath, err := deepSeekHarnessSettingsPath()
+	patchPath, err := deepSeekHarnessPatchPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(patchPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	existing := []byte("web-search-deepseek:\n    maxUses: 3\n")
-	if err := os.WriteFile(settingsPath, existing, 0o600); err != nil {
+	existing := []byte("- id: web-search-deepseek\n  config:\n    maxUses: 3\n")
+	if err := os.WriteFile(patchPath, existing, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -180,11 +221,11 @@ func TestDeepSeekHarnessConfigureSkipsWebSearchWhenCloudDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	settings, err := readDeepSeekHarnessYAML(settingsPath)
+	patches, err := readDeepSeekHarnessPatch(patchPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	web, _ := settings[deepSeekHarnessWebSettings].(map[string]any)
+	web, _ := deepSeekHarnessPatchConfig(patches, deepSeekHarnessWebSettings)
 	if len(web) != 1 || web["maxUses"] != 3 {
 		t.Fatalf("web search settings = %#v", web)
 	}
@@ -207,27 +248,39 @@ func TestDeepSeekHarnessCurrentModelRejectsDrift(t *testing.T) {
 }
 
 func TestDeepSeekHarnessCurrentModelRejectsPatchDrift(t *testing.T) {
-	setTestHome(t, t.TempDir())
 	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
 	dsh := &DeepSeekHarness{}
-	if err := dsh.Configure("qwen3.5"); err != nil {
-		t.Fatal(err)
-	}
-	patchPath, err := deepSeekHarnessPatchPath()
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	for name, data := range map[string][]byte{
 		"missing":   nil,
 		"malformed": []byte("["),
-		"wrong path": []byte(`- id: settings
+		"legacy settings": []byte(`- id: settings
   config:
     path: /tmp/not-managed.yaml
 `),
+		"disabled llm-pi-ai": []byte(`- id: agent-default-model
+  config:
+    provider: ollama
+    model: qwen3.5
+- id: llm-pi-ai
+  disabled: true
+  config:
+    providers:
+      ollama:
+        api: openai-completions
+        apiKeyEnv: OLLAMA_LAUNCH_DSH_API_KEY
+        baseURL: http://127.0.0.1:11434/v1
+        models:
+          - id: qwen3.5
+`),
 	} {
 		t.Run(name, func(t *testing.T) {
+			setTestHome(t, t.TempDir())
 			if err := dsh.Configure("qwen3.5"); err != nil {
+				t.Fatal(err)
+			}
+			patchPath, err := deepSeekHarnessPatchPath()
+			if err != nil {
 				t.Fatal(err)
 			}
 			if data == nil {
@@ -244,43 +297,43 @@ func TestDeepSeekHarnessCurrentModelRejectsPatchDrift(t *testing.T) {
 	}
 }
 
-func TestDeepSeekHarnessConfigureRejectsMalformedSettingsWithoutOverwrite(t *testing.T) {
+func TestDeepSeekHarnessConfigureRejectsMalformedPatchWithoutOverwrite(t *testing.T) {
 	setTestHome(t, t.TempDir())
-	settingsPath, err := deepSeekHarnessSettingsPath()
+	patchPath, err := deepSeekHarnessPatchPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(patchPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	malformed := []byte("llm-pi-ai: [")
-	if err := os.WriteFile(settingsPath, malformed, 0o600); err != nil {
+	malformed := []byte("- id: [")
+	if err := os.WriteFile(patchPath, malformed, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	err = (&DeepSeekHarness{}).Configure("qwen3.5")
-	if err == nil || !strings.Contains(err.Error(), "parse deepseek harness launch settings") {
+	if err == nil || !strings.Contains(err.Error(), "parse deepseek harness launch patch") {
 		t.Fatalf("Configure() error = %v", err)
 	}
-	got, err := os.ReadFile(settingsPath)
+	got, err := os.ReadFile(patchPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(got, malformed) {
-		t.Fatalf("malformed settings were overwritten: %q", got)
+		t.Fatalf("malformed patch was overwritten: %q", got)
 	}
 }
 
-func TestDeepSeekHarnessConfigureAcceptsNullSettings(t *testing.T) {
+func TestDeepSeekHarnessConfigureAcceptsNullPatch(t *testing.T) {
 	setTestHome(t, t.TempDir())
-	settingsPath, err := deepSeekHarnessSettingsPath()
+	patchPath, err := deepSeekHarnessPatchPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(patchPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(settingsPath, []byte("null\n"), 0o600); err != nil {
+	if err := os.WriteFile(patchPath, []byte("null\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := (&DeepSeekHarness{}).Configure("qwen3.5"); err != nil {
