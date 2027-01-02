@@ -321,6 +321,7 @@ console.log(response.message.content);
 - [Serene Pub](https://github.com/doolijb/serene-pub) - AI roleplaying app
 - [Mayan EDMS](https://gitlab.com/mayan-edms/mayan-edms) - Document management with Ollama workflows
 - [TagSpaces](https://www.tagspaces.org) - File management with [AI tagging](https://docs.tagspaces.org/ai/)
+- [Deixa](https://github.com/paulopierrondi/deixa) - Local-first macOS meeting copilot with Whisper transcription, grounded notes, offline Vision OCR, and SVG diagrams
 
 ### Observability & Monitoring
 
