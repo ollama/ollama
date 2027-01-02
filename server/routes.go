@@ -3738,7 +3738,7 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 			}
 		}
 
-		if ctxLen <= opts.NumCtx {
+		if chatPromptFits(m, opts, req.Messages[i:], ctxLen) {
 			currMsgIdx = i
 			break
 		}
