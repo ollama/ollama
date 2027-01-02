@@ -15,9 +15,19 @@ status() { echo ">>> $*" >&2; }
 error() { echo "${red}ERROR:${plain} $*"; exit 1; }
 warning() { echo "${red}WARNING:${plain} $*"; }
 
+SUDO=
+STAGING_DIR=
 TEMP_DIR=$(mktemp -d)
-cleanup() { rm -rf $TEMP_DIR; }
+cleanup() {
+    rm -rf "$TEMP_DIR"
+    if [ -n "$STAGING_DIR" ]; then
+        $SUDO rm -rf "$STAGING_DIR" || true
+    fi
+}
 trap cleanup EXIT
+# dash does not run the EXIT trap when it is killed by a signal
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 available() { command -v $1 >/dev/null; }
 require() {
@@ -115,7 +125,6 @@ case "$KERN" in
     *) ;;
 esac
 
-SUDO=
 if [ "$(id -u)" -ne 0 ]; then
     # Running as root, no need for sudo
     if ! available sudo; then
@@ -125,7 +134,7 @@ if [ "$(id -u)" -ne 0 ]; then
     SUDO="sudo"
 fi
 
-NEEDS=$(require curl awk grep sed tee xargs)
+NEEDS=$(require curl awk grep sed sha256sum tee xargs)
 if [ -n "$NEEDS" ]; then
     status "ERROR: The following tools are required but missing:"
     for NEED in $NEEDS; do
@@ -134,49 +143,93 @@ if [ -n "$NEEDS" ]; then
     exit 1
 fi
 
-# Function to download and extract with fallback from zst to tgz
-download_and_extract() {
-    local url_base="$1"
-    local dest_dir="$2"
-    local filename="$3"
+DOWNLOAD_BASE="https://ollama.com/download"
+CHECKSUMS="$TEMP_DIR/sha256sum.txt"
 
-    # Check if .tar.zst is available
-    if curl --fail --silent --head --location "${url_base}/${filename}.tar.zst${DOWNLOAD_PARAM}" >/dev/null 2>&1; then
-        # zst file exists - check if we have zstd tool
-        if ! available zstd; then
-            error "This version requires zstd for extraction. Please install zstd and try again:
+# Print the published SHA-256 digest of a release file, or nothing if the
+# release doesn't include that file.
+published_checksum() {
+    awk -v name="$1" '{ sub(/^\*?(\.\/)?/, "", $2) } $2 == name { print $1; exit }' "$CHECKSUMS"
+}
+
+# Download a bundle and verify it against the checksums published with the
+# release. Sets ARCHIVE to the verified file. Uses .tar.zst when the release has
+# it, and .tgz for older versions.
+download_bundle() {
+    local filename="$1.tar.zst"
+    local expected
+    local actual
+
+    expected=$(published_checksum "$filename")
+    if [ -z "$expected" ]; then
+        filename="$1.tgz"
+        expected=$(published_checksum "$filename")
+    fi
+    if [ -z "$expected" ]; then
+        error "No published checksum found for $1. Not installing an unverified download."
+    fi
+
+    case "$filename" in
+        *.tar.zst)
+            if ! available zstd; then
+                error "This version requires zstd for extraction. Please install zstd and try again:
   - Debian/Ubuntu: sudo apt-get install zstd
   - RHEL/CentOS/Fedora: sudo dnf install zstd
   - Arch: sudo pacman -S zstd"
-        fi
+            fi
+            ;;
+    esac
 
-        status "Downloading ${filename}.tar.zst"
-        curl --fail --show-error --location --progress-bar \
-            "${url_base}/${filename}.tar.zst${DOWNLOAD_PARAM}" | \
-            zstd -d | $SUDO tar -xf - -C "${dest_dir}"
-        return 0
-    fi
-
-    # Fall back to .tgz for older versions
-    status "Downloading ${filename}.tgz"
+    ARCHIVE="$STAGING_DIR/$filename"
+    status "Downloading $filename"
     curl --fail --show-error --location --progress-bar \
-        "${url_base}/${filename}.tgz${DOWNLOAD_PARAM}" | \
-        $SUDO tar -xzf - -C "${dest_dir}"
+        "$DOWNLOAD_BASE/$filename$DOWNLOAD_PARAM" | $SUDO tee "$ARCHIVE" >/dev/null
+
+    # This also catches a failed or partial download, since the pipeline above
+    # only reports the exit status of tee.
+    status "Verifying $filename"
+    actual=$($SUDO sha256sum "$ARCHIVE" | awk '{ print $1 }')
+    if [ "$actual" != "$expected" ]; then
+        error "Checksum verification failed for $filename. The download may be incomplete or corrupted, please try again.
+  - Expected: $expected
+  - Actual:   $actual"
+    fi
 }
+
+# Extract the bundle in ARCHIVE, then delete it to free up disk space.
+extract_bundle() {
+    case "$ARCHIVE" in
+        *.tar.zst) $SUDO cat "$ARCHIVE" | zstd -d | $SUDO tar -xf - -C "$1" ;;
+        *) $SUDO tar -xzf "$ARCHIVE" -C "$1" ;;
+    esac
+    $SUDO rm -f "$ARCHIVE"
+}
+
+if ! curl --fail --silent --show-error --location -o "$CHECKSUMS" "$DOWNLOAD_BASE/sha256sum.txt$DOWNLOAD_PARAM"; then
+    error "Unable to download the checksums for this release. Not installing an unverified download."
+fi
 
 for BINDIR in /usr/local/bin /usr/bin /bin; do
     echo $PATH | grep -q $BINDIR && break || continue
 done
 OLLAMA_INSTALL_DIR=$(dirname ${BINDIR})
 
+# Stage bundles next to the install, since they can be too large for a
+# memory-backed /tmp. The directory is only accessible by root, so a bundle can't
+# change between being verified and being extracted.
+$SUDO install -o0 -g0 -m755 -d $BINDIR
+STAGING_DIR=$($SUDO mktemp -d "$OLLAMA_INSTALL_DIR/.ollama-install.XXXXXX")
+
+# Verify the new version before removing the old one
+download_bundle "ollama-linux-${ARCH}"
+
 if [ -d "$OLLAMA_INSTALL_DIR/lib/ollama" ] ; then
     status "Cleaning up old version at $OLLAMA_INSTALL_DIR/lib/ollama"
     $SUDO rm -rf "$OLLAMA_INSTALL_DIR/lib/ollama"
 fi
 status "Installing ollama to $OLLAMA_INSTALL_DIR"
-$SUDO install -o0 -g0 -m755 -d $BINDIR
 $SUDO install -o0 -g0 -m755 -d "$OLLAMA_INSTALL_DIR/lib/ollama"
-download_and_extract "https://ollama.com/download" "$OLLAMA_INSTALL_DIR" "ollama-linux-${ARCH}"
+extract_bundle "$OLLAMA_INSTALL_DIR"
 
 if [ "$OLLAMA_INSTALL_DIR/bin/ollama" != "$BINDIR/ollama" ] ; then
     status "Making ollama accessible in the PATH in $BINDIR"
@@ -186,7 +239,8 @@ fi
 # Check for NVIDIA JetPack systems with additional downloads
 if [ -f /etc/nv_tegra_release ] ; then
     if grep R36 /etc/nv_tegra_release > /dev/null ; then
-        download_and_extract "https://ollama.com/download" "$OLLAMA_INSTALL_DIR" "ollama-linux-${ARCH}-jetpack6"
+        download_bundle "ollama-linux-${ARCH}-jetpack6"
+        extract_bundle "$OLLAMA_INSTALL_DIR"
     else
         warning "Unsupported JetPack version detected.  GPU may not be supported"
     fi
@@ -196,7 +250,7 @@ install_success() {
     status 'The Ollama API is now available at 127.0.0.1:11434.'
     status 'Install complete. Run "ollama" from the command line.'
 }
-trap install_success EXIT
+trap 'cleanup; install_success' EXIT
 
 # Everything from this point onwards is optional.
 
@@ -242,7 +296,7 @@ EOF
             $SUDO systemctl enable ollama
 
             start_service() { $SUDO systemctl restart ollama; }
-            trap start_service EXIT
+            trap 'cleanup; start_service' EXIT
             ;;
         *)
             warning "systemd is not running"
@@ -309,7 +363,8 @@ if ! check_gpu lspci nvidia && ! check_gpu lshw nvidia && ! check_gpu lspci amdg
 fi
 
 if check_gpu lspci amdgpu || check_gpu lshw amdgpu; then
-    download_and_extract "https://ollama.com/download" "$OLLAMA_INSTALL_DIR" "ollama-linux-${ARCH}-rocm"
+    download_bundle "ollama-linux-${ARCH}-rocm"
+    extract_bundle "$OLLAMA_INSTALL_DIR"
 
     install_success
     status "AMD GPU ready."
