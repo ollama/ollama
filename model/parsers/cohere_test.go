@@ -148,6 +148,44 @@ func TestCohereParsePrefillContinuation(t *testing.T) {
 	}
 }
 
+func TestCohereParseEmptyPrefill(t *testing.T) {
+	// The renderer leaves <|START_TEXT|> open even when the prefill is empty.
+	for _, role := range []string{"assistant", "chatbot"} {
+		t.Run(role, func(t *testing.T) {
+			p := &CohereParser{}
+			p.Init(nil, &api.Message{Role: role}, nil)
+
+			content, thinking, _ := cohereAddAll(t, p, []string{"42<|END_TEXT|>"})
+			if thinking != "" {
+				t.Errorf("thinking = %q", thinking)
+			}
+			if content != "42" {
+				t.Errorf("content = %q", content)
+			}
+		})
+	}
+}
+
+func TestCohereParseToolCallIsNotPrefill(t *testing.T) {
+	// The renderer closes an assistant turn that has tool calls and starts a
+	// new one with the usual thinking prompt, even if the message has content.
+	p := &CohereParser{}
+	last := &api.Message{
+		Role:      "assistant",
+		Content:   "Checking.",
+		ToolCalls: []api.ToolCall{{Function: api.ToolCallFunction{Name: "get_weather"}}},
+	}
+	p.Init(nil, last, nil)
+
+	content, thinking, _ := cohereAddAll(t, p, []string{"plan<|END_THINKING|><|START_TEXT|>answer<|END_TEXT|>"})
+	if thinking != "plan" {
+		t.Errorf("thinking = %q", thinking)
+	}
+	if content != "answer" {
+		t.Errorf("content = %q", content)
+	}
+}
+
 func TestCohereParserRegistered(t *testing.T) {
 	p := ParserForName("cohere")
 	if p == nil {
