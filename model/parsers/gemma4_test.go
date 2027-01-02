@@ -1883,3 +1883,186 @@ func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
 		})
 	}
 }
+
+func TestGemma4Parser_RawLiteralPrefixBeforeQuotedKey(t *testing.T) {
+	tests := []struct {
+		name   string
+		raw    string
+		suffix string
+		key    string
+	}{
+		{"for", "for (;;);", `,"path":"example.js"`, "path"},
+		{"function", "function render() {}", `,"path":"example.js"`, "path"},
+		{"try", "try {", `,"path":"example.js"`, "path"},
+		{"new", "new Date()", `,"path":"example.js"`, "path"},
+		{"false", "false alarm", `,"path":"example.js"`, "path"},
+		{"true", "true to form", `,"path":"example.js"`, "path"},
+		{"null", "null check", `,"path":"example.js"`, "path"},
+		{"minus", "- item", `,"path":"example.js"`, "path"},
+		{"digit", "2027 plan", `,"path":"example.js"`, "path"},
+		{"escaped_key", "function f()", `, "p\u0061th" : "example.js"`, "path"},
+		{"quote_in_key", "for (;;);", `,"file\"name":"example.js"`, "file\"name"},
+		{"undeclared_key_is_raw_text", `for (;;);,"other":"text"`, `,"path":"example.js"`, "path"},
+		{"malformed_key_is_raw_text", `for (;;);,"pa\x74h":"text"`, `,"path":"example.js"`, "path"},
+		{"bare_key_control", "for (;;);", `,path:<|"|>example.js<|"|>`, "path"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := `<|tool_call>call:edit{literal:true,extra:17,snippet:` + tt.raw + tt.suffix + `}<tool_call|>`
+			want := []api.ToolCall{{Function: api.ToolCallFunction{
+				Name: "edit",
+				Arguments: testArgs(map[string]any{
+					"literal": true, "extra": float64(17), "snippet": tt.raw, tt.key: "example.js",
+				}),
+			}}}
+			check := func(chunks []string) {
+				t.Helper()
+				parser := &Gemma4Parser{hasThinkingSupport: true}
+				parser.Init([]api.Tool{gemma4TestStringTool("edit", "literal", "snippet", tt.key)}, nil, &api.ThinkValue{Value: false})
+				var calls []api.ToolCall
+				for i, chunk := range chunks {
+					_, _, got, err := parser.Add(chunk, i == len(chunks)-1)
+					if err != nil {
+						t.Fatalf("chunks %q: %v", chunks, err)
+					}
+					calls = append(calls, got...)
+				}
+				if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+					t.Fatalf("chunks %q: tool calls mismatch (-want +got):\n%s", chunks, diff)
+				}
+			}
+			check([]string{input})
+			for i := 1; i < len(input); i++ {
+				check([]string{input[:i], input[i:]})
+			}
+			bytes := make([]string, len(input))
+			for i := range bytes {
+				bytes[i] = input[i : i+1]
+			}
+			check(bytes)
+		})
+	}
+}
+
+func TestGemma4Parser_RawObjectBeforeQuotedSibling(t *testing.T) {
+	const object = `const cfg = {"name":"x","path":"y"};`
+	tests := []struct {
+		name, raw, args string
+	}{
+		{"terminal_raw_object", object, `path:<|"|>a.js<|"|>,content:` + object},
+		{"following_bare_key", object, `content:` + object + `,path:"a.js"`},
+		{"following_quoted_key", object, `content:` + object + `,"path":"a.js"`},
+		{"following_escaped_key", object, `content:` + object + `,"p\u0061th":"a.js"`},
+		{"brace_in_quoted_string", `const cfg = {"name":"}","path":"y"};`, `content:const cfg = {"name":"}","path":"y"};,"path":"a.js"`},
+		{"escaped_quote_and_brace", `const cfg = {"name":"\"}","path":"y"};`, `content:const cfg = {"name":"\"}","path":"y"};,"path":"a.js"`},
+		{"nested_objects", `const cfg = {"inner":{"name":"x","path":"y"},"path":"z"};`, `content:const cfg = {"inner":{"name":"x","path":"y"},"path":"z"};,"path":"a.js"`},
+		{"bare_inside_object", `const cfg = {name:"x",path:"y"};`, `content:const cfg = {name:"x",path:"y"};,"path":"a.js"`},
+		{"closed_object_inside_open_block", `try { const cfg = {"name":"x","path":"y"};`, `content:try { const cfg = {"name":"x","path":"y"};,"path":"a.js"`},
+		{"unpaired_quote_before_json_value", `a 5" pipe`, `content:a 5" pipe,path:"a.js"`},
+		{"unpaired_quote_before_gemma_value", `a 5" pipe`, `content:a 5" pipe,path:<|"|>a.js<|"|>`},
+		{"unpaired_quote_before_quoted_key", `a 5" pipe`, `content:a 5" pipe,"path":"a.js"`},
+		{"unpaired_quote_inside_unclosed_block", `try { a 5" pipe`, `content:try { a 5" pipe,path:"a.js"`},
+		{"paired_quotes_in_raw_text", `print("the label, path: fake");`, `content:print("the label, path: fake");,path:"a.js"`},
+		{"paired_quote_with_key_like_literal", `print("the label, path: 5");`, `content:print("the label, path: 5");,path:"a.js"`},
+		{"unpaired_quote_before_escaped_key", `a 5" pipe`, `content:a 5" pipe,"p\u0061th":<|"|>a.js<|"|>`},
+		{"paired_quotes_with_braces_in_raw_text", `print("} ,path: fake");`, `content:print("} ,path: fake");,path:<|"|>a.js<|"|>`},
+		{"unclosed_brace_control", `try {`, `content:try {,"path":"a.js"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := `<|tool_call>call:write{` + tt.args + `}<tool_call|>`
+			want := []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "write",
+				Arguments: testArgs(map[string]any{"path": "a.js", "content": tt.raw}),
+			}}}
+			check := func(chunks []string) {
+				t.Helper()
+				parser := &Gemma4Parser{hasThinkingSupport: true}
+				parser.Init([]api.Tool{gemma4TestStringTool("write", "path", "content")}, nil, &api.ThinkValue{Value: false})
+				var calls []api.ToolCall
+				for i, chunk := range chunks {
+					_, _, got, err := parser.Add(chunk, i == len(chunks)-1)
+					if err != nil {
+						t.Fatalf("chunks %q: %v", chunks, err)
+					}
+					calls = append(calls, got...)
+				}
+				if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+					t.Fatalf("chunks %q: tool calls mismatch (-want +got):\n%s", chunks, diff)
+				}
+			}
+			check([]string{input})
+			for i := 1; i < len(input); i++ {
+				check([]string{input[:i], input[i:]})
+			}
+			bytes := make([]string, len(input))
+			for i := range bytes {
+				bytes[i] = input[i : i+1]
+			}
+			check(bytes)
+		})
+	}
+}
+
+func TestParseGemma4ToolCall_RawUnpairedQuoteBeforeMultipleSiblings(t *testing.T) {
+	tools := []api.Tool{gemma4TestStringTool("write", "content", "path", "mode")}
+	got, err := parseGemma4ToolCall(`call:write{content:a 5" pipe,path:"a.js",mode:<|"|>append<|"|>}`, tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"content": `a 5" pipe`, "path": "a.js", "mode": "append"}
+	if diff := cmp.Diff(want, got.Function.Arguments.ToMap()); diff != "" {
+		t.Fatalf("arguments mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGemma4Parser_RawQuoteBeforeRepairedSiblingList(t *testing.T) {
+	tests := []struct {
+		name, raw, args, tail string
+		wantMode              bool
+	}{
+		{"single_quoted_mode", `a 5" pipe`, `content:a 5" pipe,path:"a.js",mode:'append'`, "}<tool_call|>", true},
+		{"single_quote_and_quoted_key", `a 5" pipe`, `content:a 5" pipe,"path":"a.js",mode:'append'`, "}<tool_call|>", true},
+		{"single_quote_and_escaped_key", `a 5" pipe`, `content:a 5" pipe,"p\u0061th":"a.js",mode:'append'`, "}<tool_call|>", true},
+		{"missing_object_close", `a 5" pipe`, `content:a 5" pipe,path:"a.js"`, "<tool_call|>", false},
+		{"single_quote_and_missing_close", `a 5" pipe`, `content:a 5" pipe,path:"a.js",mode:'append'`, "<tool_call|>", true},
+		{"paired_quote_control", `print("text, path: 5");`, `content:print("text, path: 5");,path:"a.js",mode:'append'`, "}<tool_call|>", true},
+		{"embedded_object_control", `const cfg = {"path":"fake"};`, `content:const cfg = {"path":"fake"};,path:"a.js",mode:'append'`, "}<tool_call|>", true},
+		{"ordinary_json_control", `a 5" pipe`, `content:a 5" pipe,path:"a.js",mode:"append"`, "}<tool_call|>", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := "<|tool_call>call:write{" + tt.args + tt.tail
+			args := map[string]any{"content": tt.raw, "path": "a.js"}
+			if tt.wantMode {
+				args["mode"] = "append"
+			}
+			want := []api.ToolCall{{Function: api.ToolCallFunction{Name: "write", Arguments: testArgs(args)}}}
+			check := func(chunks []string) {
+				t.Helper()
+				parser := &Gemma4Parser{hasThinkingSupport: true}
+				parser.Init([]api.Tool{gemma4TestStringTool("write", "content", "path", "mode")}, nil, &api.ThinkValue{Value: false})
+				var calls []api.ToolCall
+				for i, chunk := range chunks {
+					_, _, got, err := parser.Add(chunk, i == len(chunks)-1)
+					if err != nil {
+						t.Fatalf("chunks %q: %v", chunks, err)
+					}
+					calls = append(calls, got...)
+				}
+				if diff := cmp.Diff(want, calls, argsComparer); diff != "" {
+					t.Fatalf("chunks %q: tool calls mismatch (-want +got):\n%s", chunks, diff)
+				}
+			}
+			check([]string{input})
+			for i := 1; i < len(input); i++ {
+				check([]string{input[:i], input[i:]})
+			}
+			chunks := make([]string, len(input))
+			for i := range chunks {
+				chunks[i] = input[i : i+1]
+			}
+			check(chunks)
+		})
+	}
+}

@@ -694,12 +694,7 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	seen := map[string]bool{}
 	var candidates []string
 	addCandidate := func(candidate string, allowMissingObjectClose bool) {
-		original := candidate
-		candidate = repairGemma4SingleQuotedValues(candidate)
-		candidate = repairGemma4MissingStringDelimiter(candidate)
-		if allowMissingObjectClose || candidate != original {
-			candidate = repairGemma4MissingObjectClose(candidate)
-		}
+		candidate = normalizeGemma4RepairCandidate(candidate, allowMissingObjectClose)
 		if !seen[candidate] {
 			candidates = append(candidates, candidate)
 			seen[candidate] = true
@@ -713,6 +708,18 @@ func gemma4RepairCandidates(argsStr, toolName string, tools []api.Tool) []string
 	}
 
 	return candidates
+}
+
+// normalizeGemma4RepairCandidate applies the same repairs to a candidate
+// argument list and to the suffix checked during raw-string recovery.
+func normalizeGemma4RepairCandidate(candidate string, allowMissingObjectClose bool) string {
+	original := candidate
+	candidate = repairGemma4SingleQuotedValues(candidate)
+	candidate = repairGemma4MissingStringDelimiter(candidate)
+	if allowMissingObjectClose || candidate != original {
+		candidate = repairGemma4MissingObjectClose(candidate)
+	}
+	return candidate
 }
 
 // repairGemma4MissingBrackets adds the "}" the model left out when it closes a
@@ -992,30 +999,85 @@ func gemma4FindValueStartForKey(s, key string, searchStart int) (int, bool) {
 }
 
 func gemma4RawStringValueEnd(s string, start int, props *api.ToolPropertiesMap) int {
-	for i := start; i < len(s); i++ {
-		if s[i] != ',' {
-			continue
-		}
-
-		keyStart := gemma4SkipSpace(s, i+1)
-		keyEnd := gemma4BareKeyEnd(s, keyStart)
-		if keyEnd == keyStart {
-			continue
-		}
-
-		colon := gemma4SkipSpace(s, keyEnd)
-		if colon < len(s) && s[colon] == ':' {
-			if _, ok := props.Get(s[keyStart:keyEnd]); ok {
-				return i
-			}
-		}
-	}
-
 	end := gemma4TrimRightSpaceIndex(s)
 	if end > start && s[end-1] == '}' {
-		return end - 1
+		end-- // The tool call's closing brace is not part of the raw value.
+	} else {
+		end = len(s)
 	}
-	return len(s)
+
+	// Each open brace stores the first possible sibling boundary inside it.
+	// A matching close confirms that the comma was part of the raw object;
+	// an unfinished block (e.g. "try {") may still precede a real sibling.
+	var pending []int
+	for i := start; i < end; i++ {
+		if stringEnd := gemma4StringEnd(s, i); stringEnd != -1 && stringEnd <= end {
+			if s[i] == '"' {
+				// A quote in malformed raw text can pair with the opening
+				// quote of a real sibling. Only recover such a boundary if
+				// the entire remaining argument list parses independently
+				// after the same repairs allowed for the raw candidate.
+				for j := i + 1; j < stringEnd; j++ {
+					if s[j] == ',' && gemma4DeclaredKeyFollows(s, j+1, props) &&
+						json.Valid([]byte(gemma4ArgsToJSON(normalizeGemma4RepairCandidate("{"+s[j+1:], true)))) {
+						return j
+					}
+				}
+			}
+			i = stringEnd - 1
+			continue
+		}
+		switch s[i] {
+		case '{':
+			pending = append(pending, -1)
+		case '}':
+			if len(pending) > 0 {
+				pending = pending[:len(pending)-1]
+			}
+		}
+		if s[i] != ',' || !gemma4DeclaredKeyFollows(s, i+1, props) {
+			continue
+		}
+
+		if len(pending) == 0 {
+			return i
+		}
+		if last := len(pending) - 1; pending[last] == -1 {
+			pending[last] = i
+		}
+	}
+
+	for _, candidate := range pending {
+		if candidate != -1 {
+			return candidate
+		}
+	}
+	return end
+}
+
+func gemma4DeclaredKeyFollows(s string, start int, props *api.ToolPropertiesMap) bool {
+	keyStart := gemma4SkipSpace(s, start)
+	var key string
+	var keyEnd int
+	if keyStart < len(s) && s[keyStart] == '"' {
+		keyEnd = gemma4JSONQuotedStringEnd(s, keyStart)
+		if keyEnd < 0 || json.Unmarshal([]byte(s[keyStart:keyEnd]), &key) != nil {
+			return false
+		}
+	} else {
+		keyEnd = gemma4BareKeyEnd(s, keyStart)
+		if keyEnd == keyStart {
+			return false
+		}
+		key = s[keyStart:keyEnd]
+	}
+
+	colon := gemma4SkipSpace(s, keyEnd)
+	if colon >= len(s) || s[colon] != ':' {
+		return false
+	}
+	_, ok := props.Get(key)
+	return ok
 }
 
 func gemma4ValueStartsStructured(s string, pos int) bool {
