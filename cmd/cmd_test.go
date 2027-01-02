@@ -2888,6 +2888,47 @@ func TestNewCreateRequest(t *testing.T) {
 				},
 			},
 		},
+		{
+			"loaded system prompt is preserved when saving from parent model",
+			"newmodel",
+			runOptions{
+				Model:        "mymodel",
+				ParentModel:  "parentmodel",
+				LoadedSystem: "custom model system prompt",
+			},
+			&api.CreateRequest{
+				From:   "parentmodel",
+				Model:  "newmodel",
+				System: "custom model system prompt",
+			},
+		},
+		{
+			"session system prompt overrides loaded system prompt",
+			"newmodel",
+			runOptions{
+				Model:        "mymodel",
+				ParentModel:  "parentmodel",
+				LoadedSystem: "custom model system prompt",
+				System:       "session override",
+			},
+			&api.CreateRequest{
+				From:   "parentmodel",
+				Model:  "newmodel",
+				System: "session override",
+			},
+		},
+		{
+			"loaded system prompt is omitted when saving without parent model",
+			"newmodel",
+			runOptions{
+				Model:        "mymodel",
+				LoadedSystem: "custom model system prompt",
+			},
+			&api.CreateRequest{
+				From:  "mymodel",
+				Model: "newmodel",
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -2903,6 +2944,7 @@ func TestNewCreateRequest(t *testing.T) {
 func TestApplyShowResponseToRunOptions(t *testing.T) {
 	opts := runOptions{}
 	info := &api.ShowResponse{
+		System: "custom system",
 		Details: api.ModelDetails{
 			ParentModel: "parentmodel",
 		},
@@ -2915,6 +2957,10 @@ func TestApplyShowResponseToRunOptions(t *testing.T) {
 
 	if opts.ParentModel != "parentmodel" {
 		t.Fatalf("ParentModel = %q, want %q", opts.ParentModel, "parentmodel")
+	}
+
+	if opts.LoadedSystem != "custom system" || opts.System != "" {
+		t.Fatalf("LoadedSystem = %q, System = %q; want %q, %q", opts.LoadedSystem, opts.System, "custom system", "")
 	}
 
 	if !cmp.Equal(opts.LoadedMessages, info.Messages) {
@@ -3050,6 +3096,7 @@ func TestRunOptions_Copy(t *testing.T) {
 	original := runOptions{
 		Model:          "test-model",
 		ParentModel:    "parent-model",
+		LoadedSystem:   "loaded system",
 		LoadedMessages: []api.Message{{Role: "assistant", Content: "loaded hello"}},
 		Prompt:         "test prompt",
 		Messages: []api.Message{
@@ -3091,6 +3138,7 @@ func TestRunOptions_Copy(t *testing.T) {
 	}{
 		{"Model", copied.Model, original.Model},
 		{"ParentModel", copied.ParentModel, original.ParentModel},
+		{"LoadedSystem", copied.LoadedSystem, original.LoadedSystem},
 		{"LoadedMessages", copied.LoadedMessages, original.LoadedMessages},
 		{"Prompt", copied.Prompt, original.Prompt},
 		{"WordWrap", copied.WordWrap, original.WordWrap},
