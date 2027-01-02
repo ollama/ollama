@@ -2346,6 +2346,75 @@ func TestHeadBlobHandler(t *testing.T) {
 	}
 }
 
+func TestCreateBlobHandlerRepairsEmptyBlob(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	var s Server
+
+	data := []byte("recover this blob")
+	digest := createTestBlob(t, data)
+	blobPath, err := manifest.BlobsPath(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(blobPath, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if w := headBlobRequest(t, &s, digest); w.Code != http.StatusNotFound {
+		t.Fatalf("HEAD status = %d, want %d; body: %s", w.Code, http.StatusNotFound, w.Body.String())
+	}
+
+	if w := createBlobRequest(t, &s, digest, []byte("wrong content")); w.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched POST status = %d, want %d; body: %s", w.Code, http.StatusBadRequest, w.Body.String())
+	}
+	info, err := os.Stat(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("mismatched POST left %d bytes at the requested digest, want 0", info.Size())
+	}
+
+	w := createBlobRequest(t, &s, digest, data)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("POST status = %d, want %d; body: %s", w.Code, http.StatusCreated, w.Body.String())
+	}
+	got, err := os.ReadFile(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("repaired blob = %q, want %q", got, data)
+	}
+	if w := headBlobRequest(t, &s, digest); w.Code != http.StatusOK {
+		t.Fatalf("repaired HEAD status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	if w := createBlobRequest(t, &s, digest, data); w.Code != http.StatusOK {
+		t.Fatalf("repeat POST status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	emptyDigest := createTestBlob(t, nil)
+	if w := headBlobRequest(t, &s, emptyDigest); w.Code != http.StatusOK {
+		t.Fatalf("empty HEAD status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+	if w := createBlobRequest(t, &s, emptyDigest, nil); w.Code != http.StatusOK {
+		t.Fatalf("empty POST status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+}
+
+func createBlobRequest(t *testing.T, s *Server, digest string, data []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	router := gin.New()
+	router.POST("/api/blobs/:digest", s.CreateBlobHandler)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/blobs/"+digest, bytes.NewReader(data))
+	router.ServeHTTP(w, req)
+	return w
+}
+
 func TestHeadBlobHandlerReturnsStatErrors(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("chmod permission semantics differ on windows")
