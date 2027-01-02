@@ -36,6 +36,13 @@ func TestParseRef(t *testing.T) {
 			wantStripOK:  true,
 		},
 		{
+			name:         "bare legacy cloud suffix is not explicit cloud",
+			input:        "llama3:-cloud",
+			wantBase:     "llama3:-cloud",
+			wantSource:   ModelSourceUnspecified,
+			wantStripped: "llama3:-cloud",
+		},
+		{
 			name:         "local suffix",
 			input:        "qwen3:8b:local",
 			wantBase:     "qwen3:8b",
