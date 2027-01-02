@@ -495,6 +495,66 @@ theme: monochrome
 	}
 }
 
+func TestOMPConfigureWithModelsKeepsUnreadableConfig(t *testing.T) {
+	const valid = `providers:
+  work:
+    baseUrl: https://example.com/v1
+    apiKey: secret
+`
+	for name, config := range map[string]string{
+		"tab indentation": valid + "\tapi: openai-responses\n",
+		"duplicate key":   valid + "    apiKey: other\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			setOMPTestHome(t, t.TempDir())
+			path, err := ompModelsPath()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			err = (&OMP{}).ConfigureWithModels("gemma4", testLaunchModels("gemma4"))
+			if err == nil || !strings.Contains(err.Error(), path) {
+				t.Errorf("ConfigureWithModels() error = %v, want an error naming %s", err, path)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != config {
+				t.Errorf("unreadable config was rewritten: %s", got)
+			}
+		})
+	}
+}
+
+func TestOMPConfigureWithModelsTreatsBlankConfigAsEmpty(t *testing.T) {
+	setOMPTestHome(t, t.TempDir())
+	path, err := ompModelsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	o := &OMP{}
+	if err := o.ConfigureWithModels("gemma4", testLaunchModels("gemma4")); err != nil {
+		t.Fatal(err)
+	}
+	if got := o.CurrentModel(); got != "gemma4" {
+		t.Errorf("CurrentModel() = %q, want gemma4", got)
+	}
+}
+
 func TestOMPConfigureWithModelsAlwaysMarksSetupComplete(t *testing.T) {
 	home := t.TempDir()
 	setOMPTestHome(t, home)

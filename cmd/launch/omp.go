@@ -270,9 +270,11 @@ func writeOMPModelsConfig(primary string, models []LaunchModel) error {
 		return err
 	}
 
-	cfg := make(map[string]any)
-	if existing, err := readOMPModelsConfig(); err == nil {
-		cfg = existing
+	cfg, err := readOMPModelsConfig()
+	if os.IsNotExist(err) {
+		cfg = make(map[string]any)
+	} else if err != nil {
+		return fmt.Errorf("failed to read config: %w, at: %s", err, path)
 	}
 
 	provider := ensureOMPProvider(cfg)

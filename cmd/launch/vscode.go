@@ -1,6 +1,7 @@
 package launch
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -250,8 +251,11 @@ func (v *VSCode) Edit(models []LaunchModel) error {
 	}
 
 	var entries []map[string]any
-	if data, err := os.ReadFile(clmPath); err == nil {
-		_ = json.Unmarshal(data, &entries)
+	if data, err := os.ReadFile(clmPath); err == nil && len(bytes.TrimSpace(data)) > 0 {
+		// VS Code accepts comments here. Never replace a file we can't parse.
+		if err := json.Unmarshal(data, &entries); err != nil {
+			return fmt.Errorf("failed to parse config: %w, at: %s (comments and trailing commas are not supported)", err, clmPath)
+		}
 	}
 
 	// Remove any existing Ollama entries, preserve others

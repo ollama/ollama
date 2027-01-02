@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -92,14 +93,11 @@ func TestVSCodeEdit(t *testing.T) {
 			},
 		},
 		{
-			name:   "corrupted JSON treated as empty",
-			setup:  `{corrupted json`,
+			name:   "blank file treated as empty",
+			setup:  "\n",
 			models: []string{"llama3.2"},
 			validate: func(t *testing.T, data []byte) {
-				var entries []map[string]any
-				if err := json.Unmarshal(data, &entries); err != nil {
-					t.Errorf("result is not valid JSON: %v", err)
-				}
+				assertOllamaVendorConfigured(t, data)
 			},
 		},
 	}
@@ -119,6 +117,42 @@ func TestVSCodeEdit(t *testing.T) {
 
 			data, _ := os.ReadFile(clmPath)
 			tt.validate(t, data)
+		})
+	}
+}
+
+func TestVSCodeEditKeepsUnreadableConfig(t *testing.T) {
+	for name, config := range map[string]string{
+		"comment": `[
+  // work account
+  {"vendor": "azure", "name": "Azure", "url": "https://example.com"}
+]`,
+		"trailing comma": `[{"vendor": "azure", "name": "Azure", "url": "https://example.com"},]`,
+		"truncated":      `[{"vendor": "azure", "name": "Azure"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			setTestHome(t, tmpDir)
+			t.Setenv("XDG_CONFIG_HOME", "")
+			path := testVSCodePath(t, tmpDir, "chatLanguageModels.json")
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			err := (&VSCode{}).Edit(testLaunchModels("llama3.2"))
+			if err == nil || !strings.Contains(err.Error(), path) {
+				t.Errorf("Edit() error = %v, want an error naming %s", err, path)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != config {
+				t.Errorf("unreadable config was rewritten: %s", got)
+			}
 		})
 	}
 }
