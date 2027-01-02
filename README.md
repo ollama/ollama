@@ -206,6 +206,7 @@ console.log(response.message.content);
 
 - [Ollama Android Chat](https://github.com/sunshine0523/OllamaServer) - One-click Ollama on Android
 - [Quock](https://github.com/matteocelani/quock) - Native iOS client for Ollama Cloud
+- [SkyPilot](https://github.com/omarourrami0-droid/skypilot-android) - Android agent that taps and types in your apps, with a vision model on Ollama over your local network
 
 > SwiftChat, Enchanted, Maid, Ollama App, Reins, and ConfiChat listed above also support mobile platforms.
 
