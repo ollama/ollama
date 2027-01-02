@@ -312,6 +312,9 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 		return err
 	}
 
+	if err := file.Sync(); err != nil {
+		return err
+	}
 	// explicitly close the file so we can rename it
 	if err := file.Close(); err != nil {
 		return err
@@ -327,7 +330,7 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 		return err
 	}
 
-	return nil
+	return manifest.SyncDir(filepath.Dir(b.Name))
 }
 
 // downloadDiscoveryRedirect follows only redirects within the original
