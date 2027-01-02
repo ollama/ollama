@@ -79,3 +79,38 @@ func TestNemotron3NanoRendererSchemaKeywords(t *testing.T) {
 		t.Fatalf("rendered tool block mismatch, got:\n%s", rendered)
 	}
 }
+
+func TestNemotron3NanoRendererUnicodeWhitespaceToggle(t *testing.T) {
+	tests := []struct {
+		name     string
+		content  string
+		think    *api.ThinkValue
+		expected string
+	}{
+		{
+			name:     "nbsp before think toggle",
+			content:  "Be helpful.\u00a0/think",
+			think:    thinkFalse(),
+			expected: "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nBe helpful.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+		},
+		{
+			name:     "ideographic space before no_think toggle",
+			content:  "Be helpful.\u3000/no_think",
+			think:    thinkTrue(),
+			expected: "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nBe helpful.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			renderer := &Nemotron3NanoRenderer{}
+			rendered, err := renderer.Render([]api.Message{{Role: "user", Content: tt.content}}, nil, tt.think)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tt.expected, rendered); diff != "" {
+				t.Fatalf("mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

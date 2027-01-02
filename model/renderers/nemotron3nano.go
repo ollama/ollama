@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/types/model"
@@ -375,13 +377,26 @@ func (r *Nemotron3NanoRenderer) resolveThinking(messages []api.Message, thinkVal
 			continue
 		}
 		content := message.Content
-		if strings.Contains(strings.ReplaceAll(content, "</think>", ""), "/think") {
+		if hasStandaloneThinkToggle(content, "/think") {
 			enableThinking = true
-		} else if strings.Contains(content, "/no_think") {
+		} else if hasStandaloneThinkToggle(content, "/no_think") {
 			enableThinking = false
 		}
 	}
 	return enableThinking
+}
+
+// hasStandaloneThinkToggle reports whether toggle appears as a standalone
+// whitespace-delimited token, e.g. "Hello /no_think" or "/think please".
+// Substrings inside ordinary text such as "src/thinking/plan.py" or
+// "</think>" must not match.
+func hasStandaloneThinkToggle(content, toggle string) bool {
+	for _, field := range strings.Fields(content) {
+		if field == toggle {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Nemotron3NanoRenderer) sanitizeSystemMessage(content string) string {
@@ -392,14 +407,50 @@ func (r *Nemotron3NanoRenderer) sanitizeSystemMessage(content string) string {
 	return stripThinkToggles(system)
 }
 
-// stripThinkToggles removes the inline /think and /no_think markers the
+// stripThinkToggles removes standalone /think and /no_think markers the
 // template deletes once they have been read, while preserving a genuine
-// </think> tag that would otherwise be caught by the /think match.
+// </think> tag and substrings inside ordinary text such as
+// "src/thinking/plan.py".
 func stripThinkToggles(s string) string {
-	s = strings.ReplaceAll(s, "</think>", "<_end_think>")
-	s = strings.ReplaceAll(s, "/think", "")
-	s = strings.ReplaceAll(s, "/no_think", "")
-	return strings.ReplaceAll(s, "<_end_think>", "</think>")
+	s = stripStandaloneToggle(s, "/no_think")
+	s = stripStandaloneToggle(s, "/think")
+	return s
+}
+
+// stripStandaloneToggle removes standalone whitespace-delimited occurrences
+// of toggle while preserving all surrounding whitespace and text.
+func stripStandaloneToggle(s, toggle string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if strings.HasPrefix(s[i:], toggle) && isToggleBoundary(s, i, toggle) {
+			i += len(toggle)
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+// isToggleBoundary reports whether the toggle at offset i is delimited by
+// start/end of string or whitespace on both sides. Whitespace is determined
+// with unicode.IsSpace so that detection (strings.Fields) and stripping agree
+// on all Unicode whitespace, not just ASCII.
+func isToggleBoundary(s string, i int, toggle string) bool {
+	if i > 0 {
+		r, _ := utf8.DecodeLastRuneInString(s[:i])
+		if !unicode.IsSpace(r) {
+			return false
+		}
+	}
+	end := i + len(toggle)
+	if end < len(s) {
+		r, _ := utf8.DecodeRuneInString(s[end:])
+		if !unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Nemotron3NanoRenderer) formatPropertyType(propertyType api.PropertyType) string {

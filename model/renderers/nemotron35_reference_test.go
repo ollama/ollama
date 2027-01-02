@@ -21,6 +21,8 @@ var nemotron35Expected = map[string]string{
 	"no system explicit thinking off":                    "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
 	"literal endthink does not enable thinking":          "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nliteral </think> only<|im_end|>\n<|im_start|>assistant\n<think></think>",
 	"user no think toggle":                               "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHello /no_think<|im_end|>\n<|im_start|>assistant\n<think>\n",
+	"path containing think substring preserved":          "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nFix the bug in src/thinking/plan.py, please.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+	"path containing no_think substring preserved":       "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nOpen /no_thinking/notes.txt please<|im_end|>\n<|im_start|>assistant\n<think>\n",
 	"system think toggle overrides false":                "<|im_start|>system\nPolicy /think<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
 	"later toggle wins":                                  "<|im_start|>system\nPolicy /no_think<|im_end|>\n<|im_start|>user\nActually /think<|im_end|>\n<|im_start|>assistant\n<think></think>",
 	"system sanitizes toggles but preserves closing tag": "<|im_start|>system\nA /think B /no_think C </think><|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
