@@ -252,3 +252,71 @@ func TestAutoVerifyStops(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoVerifyOverflowAfterInterjectAndCompaction(t *testing.T) {
+	// 1. Model executes 5 tools (qualifies for AutoVerify).
+	// 2. Mid-run interjection sets turnStart past the history and resets toolRounds=0.
+	// 3. Model answers with high prompt token count, triggering compaction that shrinks r.messages below turnStart.
+	// 4. Verification request hits context overflow and invokes recoverContext.
+	// 5. Recovery compacts the history and verification completes cleanly.
+	answer := verifyAnswer("All done.")
+	answer.Metrics.PromptEvalCount = 12000
+	client := &scriptedClient{steps: []scriptedStep{
+		{responses: []api.ChatResponse{verifyToolCalls("echo_tool", 5)}},
+		{responses: []api.ChatResponse{answer}},
+		{responses: []api.ChatResponse{verifyAnswer("compacted history")}},
+		{err: api.StatusError{StatusCode: 400, ErrorMessage: "context length exceeded"}},
+		{responses: []api.ChatResponse{verifyAnswer("recovered summary")}},
+		{responses: []api.ChatResponse{verifyAnswer(verificationAck)}},
+	}}
+
+	interjected := false
+	s := Session{
+		Client: client,
+		Tools:  &Registry{},
+		Compactor: &SimpleCompactor{
+			Client: client,
+			Options: CompactionOptions{
+				ContextWindowTokens: 16000,
+				KeepUserTurns:       1,
+				Threshold:           0.5,
+			},
+		},
+		Interject: func([]api.Message) []api.Message {
+			if interjected {
+				return nil
+			}
+			interjected = true
+			return []api.Message{{Role: "user", Content: "also double check"}}
+		},
+	}
+	s.Tools.Register(staticTool{})
+
+	prior := make([]api.Message, 0, 6)
+	for i := range 3 {
+		prior = append(prior,
+			api.Message{Role: "user", Content: fmt.Sprintf("earlier question %d %s", i, strings.Repeat("x", 150))},
+			api.Message{Role: "assistant", Content: fmt.Sprintf("earlier answer %d %s", i, strings.Repeat("y", 150))},
+		)
+	}
+
+	result, err := s.Run(t.Context(), RunOptions{
+		Model:       "writer",
+		AutoVerify:  true,
+		Messages:    prior,
+		NewMessages: []api.Message{{Role: "user", Content: "do work"}},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Status != RunStatusDone {
+		t.Fatalf("status = %s, want %s", result.Status, RunStatusDone)
+	}
+	if len(client.requests) != len(client.steps) {
+		t.Fatalf("requests = %d, want %d", len(client.requests), len(client.steps))
+	}
+	lastMessages := client.requests[len(client.requests)-1].Messages
+	if lastMessages[len(lastMessages)-1].Content != verificationReminder {
+		t.Fatalf("verification reminder missing after recovery: %+v", lastMessages)
+	}
+}
