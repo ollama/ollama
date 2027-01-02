@@ -1,6 +1,7 @@
 package renderers
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -511,4 +512,33 @@ func TestFunctionGemmaRenderer(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestFunctionGemmaRendererStringEnum(t *testing.T) {
+	var req api.ChatRequest
+	err := json.Unmarshal([]byte(`{
+		"messages": [{"role": "user", "content": "Weather?"}],
+		"tools": [{"type": "function", "function": {
+			"name": "get_weather", "description": "Get weather",
+			"parameters": {"type": "object", "required": ["unit"], "properties": {
+				"unit": {"type": "string", "description": "Temperature unit", "enum": ["celsius", "fahrenheit"]},
+				"city": {"type": "string", "description": "City"}
+			}}
+		}}]
+	}`), &req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderer := &FunctionGemmaRenderer{}
+	got, err := renderer.Render(req.Messages, req.Tools, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "<bos><start_of_turn>developer\nYou can do function calling with the following functions:" +
+		"<start_function_declaration>declaration:get_weather{description:<escape>Get weather<escape>," +
+		"parameters:{properties:{city:{description:<escape>City<escape>,type:<escape>STRING<escape>}," +
+		"unit:{description:<escape>Temperature unit<escape>,enum:[<escape>celsius<escape>,<escape>fahrenheit<escape>],type:<escape>STRING<escape>}}," +
+		"required:[<escape>unit<escape>],type:<escape>OBJECT<escape>}}<end_function_declaration>" +
+		"<end_of_turn>\n<start_of_turn>user\nWeather?<end_of_turn>\n<start_of_turn>model\n"
+	assert.Equal(t, want, got)
 }

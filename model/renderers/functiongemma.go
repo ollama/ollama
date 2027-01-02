@@ -197,6 +197,9 @@ func (r *FunctionGemmaRenderer) writeProperties(sb *strings.Builder, props *api.
 		sb.WriteString("<escape>")
 
 		if len(prop.Type) > 0 {
+			if strings.EqualFold(prop.Type[0], "string") && len(prop.Enum) > 0 {
+				sb.WriteString(",enum:" + r.formatArrayValue(prop.Enum))
+			}
 			sb.WriteString(",type:<escape>" + strings.ToUpper(prop.Type[0]) + "<escape>")
 		}
 
