@@ -16,6 +16,7 @@ package api
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -226,8 +227,8 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	})
 	for scanner.Scan() {
 		var errorResponse struct {
-			Error     string `json:"error,omitempty"`
-			SigninURL string `json:"signin_url,omitempty"`
+			Error     *string `json:"error,omitempty"`
+			SigninURL string  `json:"signin_url,omitempty"`
 		}
 
 		bts := scanner.Bytes()
@@ -259,15 +260,16 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 				SigninURL:  errorResponse.SigninURL,
 			}
 		} else if response.StatusCode >= http.StatusBadRequest {
-			return StatusError{
-				StatusCode:   response.StatusCode,
-				Status:       response.Status,
-				ErrorMessage: errorResponse.Error,
+			err := StatusError{StatusCode: response.StatusCode, Status: response.Status}
+			if errorResponse.Error != nil {
+				err.ErrorMessage = *errorResponse.Error
 			}
+			return err
 		}
 
-		if errorResponse.Error != "" {
-			return errors.New(errorResponse.Error)
+		// An in-band error ends the stream even when its message is empty.
+		if errorResponse.Error != nil {
+			return errors.New(cmp.Or(*errorResponse.Error, "server returned an error without a message"))
 		}
 
 		if err := fn(bts); err != nil {

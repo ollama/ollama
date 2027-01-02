@@ -291,6 +291,14 @@ func TestClientGenerationStreamRequiresDone(t *testing.T) {
 				{name: "complete stream", body: "{\"done\":false}\n{\"done\":true}\n", wantDone: []bool{false, true}},
 				{name: "complete final JSON without newline", body: partial + `{"done":true}`, wantDone: []bool{false, true}, wantText: "partial"},
 				{name: "server error", body: "{\"done\":false}\n{\"error\":\"runner failed\"}\n", wantDone: []bool{false}, wantMessage: "runner failed"},
+				{name: "empty error message", body: partial + `{"error":""}`, wantDone: []bool{false}, wantText: "partial", wantMessage: "server returned an error without a message"},
+				{name: "null error", body: `{"error":null,"done":true}`, wantDone: []bool{true}},
+				{
+					name:       "empty HTTP error message",
+					statusCode: http.StatusServiceUnavailable,
+					body:       `{"error":""}`,
+					wantErr:    StatusError{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"},
+				},
 				{name: "callback error", body: "{\"done\":false}\n", callbackErr: callbackErr, wantDone: []bool{false}, wantErr: callbackErr},
 				{name: "canceled", body: "{\"done\":false}\n", cancel: true, wantDone: []bool{false}, wantErr: context.Canceled},
 				{name: "non-streaming", body: "{\"done\":false}", stream: &stopStreaming, wantDone: []bool{false}},
@@ -346,6 +354,28 @@ func TestClientGenerationStreamRequiresDone(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestClientPullEmptyErrorMessage(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		fmt.Fprintln(w, `{"status":"pulling manifest"}`)
+		fmt.Fprintln(w, `{"error":""}`)
+	}))
+	defer ts.Close()
+
+	client := NewClient(&url.URL{Scheme: "http", Host: ts.Listener.Addr().String()}, ts.Client())
+	var statuses []string
+	err := client.Pull(t.Context(), &PullRequest{Model: "test"}, func(p ProgressResponse) error {
+		statuses = append(statuses, p.Status)
+		return nil
+	})
+	if err == nil || err.Error() == "" {
+		t.Errorf("expected a non-empty error, got %v", err)
+	}
+	if !slices.Equal(statuses, []string{"pulling manifest"}) {
+		t.Errorf("unexpected progress callbacks: %q", statuses)
 	}
 }
 
