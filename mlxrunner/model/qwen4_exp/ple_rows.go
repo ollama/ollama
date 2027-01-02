@@ -176,11 +176,12 @@ type pleStageResult struct {
 func (t *hostPLETable) stageIDs(ids []int32) (pleStageResult, error) {
 	start := time.Now()
 	var result pleStageResult
-	maxID := int32(len(t.shards) * t.rows)
+	// The exclusive bound can exceed the largest representable row ID.
+	rowCount := int64(len(t.shards)) * int64(t.rows)
 	distinct := make(map[int32]int32, min(len(ids), pleQueueRows))
 	for _, id := range ids {
-		if id < 0 || id >= maxID {
-			return result, fmt.Errorf("Qwen PLE row ID %d outside [0,%d)", id, maxID)
+		if id < 0 || int64(id) >= rowCount {
+			return result, fmt.Errorf("Qwen PLE row ID %d outside [0,%d)", id, rowCount)
 		}
 		if _, ok := distinct[id]; !ok {
 			distinct[id] = int32(len(distinct))
