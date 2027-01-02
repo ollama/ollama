@@ -78,10 +78,10 @@ func (s *Session) compactForToolOutputOverflow(ctx context.Context, runID string
 				toolName = overflow.toolName
 			}
 		}
-		refit := budget.FitToolResult(toolName, msg.ToolCallID, content, historyTokens+batchTokens, CeilingContextWindow)
+		refit, cost := budget.fitToolResult(toolName, msg.ToolCallID, content, historyTokens+batchTokens, CeilingContextWindow)
 		refit.Images = msg.Images
 		compacted = append(compacted, refit)
-		batchTokens += estimateMessagesTokens([]api.Message{refit})
+		batchTokens += cost
 	}
 
 	result.Messages = compacted

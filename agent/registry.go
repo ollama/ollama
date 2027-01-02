@@ -13,7 +13,9 @@ type ToolContext struct {
 	Output func(string)
 	// OutputLimit estimates how many characters can fit in the next request.
 	OutputLimit int
-	WorkingDir  string
+	// OutputFits checks a completed result against the remaining prompt budget.
+	OutputFits func(content string, err error) bool
+	WorkingDir string
 	// ApprovedScope is the exact grant for this call. Unprompted, trusted
 	// operations have no grant to use if their target changes.
 	ApprovedScope string

@@ -287,3 +287,50 @@ func TestShellOutputShortAndPending(t *testing.T) {
 		t.Fatalf("late completion retained a log: %v", err)
 	}
 }
+
+func TestShellOutputEscapedPreview(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		window, limit int
+		text          string
+		save          bool
+	}{
+		{"plain", 4096, 3200, strings.Repeat("x", 2500), false},
+		{"fits", 4096, 3200, strings.Repeat("<", 600), false},
+		{"over budget", 4096, 3200, strings.Repeat("<", 2500), true},
+		{"large window", 131072, 60000, strings.Repeat("<", 10001), false},
+		{"disabled", 0, 60000, strings.Repeat("<", 10001), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var outputs ShellOutputs
+			t.Cleanup(outputs.Close)
+			budget := agent.NewPromptBudget(tc.window, 0.8, "", nil, "")
+			ctx := agent.ToolContext{WorkingDir: t.TempDir(), OutputLimit: tc.limit, OutputFits: func(text string, _ error) bool {
+				return budget.FitToolResult("bash", "t", text, 16, agent.CeilingThreshold).Content == text
+			}}
+			cmd := shellTestCommand("printf '%s' '"+tc.text+"'", "[Console]::Write('"+tc.text+"')")
+			result, err := (&Bash{Outputs: &outputs}).Execute(t.Context(), ctx, map[string]any{"command": cmd})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.save {
+				if len(outputs.files) != 0 || result.Content != tc.text {
+					t.Fatal("result fit but created a log or changed output")
+				}
+				return
+			}
+			if len(outputs.files) != 1 {
+				t.Fatal("missing log for truncated output")
+			}
+			path := outputs.files[0].file.Name()
+			preview := budget.FitToolResult("bash", "t", result.Content, 16, agent.CeilingThreshold)
+			if !strings.Contains(preview.Content, path) {
+				t.Fatal("missing log path in preview")
+			}
+			got, err := (&Read{Outputs: &outputs}).Execute(t.Context(), ctx, map[string]any{"path": path})
+			if err != nil || got.Content != tc.text {
+				t.Fatalf("could not recover the original output: %v", err)
+			}
+		})
+	}
+}

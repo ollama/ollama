@@ -105,3 +105,100 @@ func TestPromptBudgetEstimateBindsShape(t *testing.T) {
 		t.Fatalf("bound system prompt should raise estimate: with=%d without=%d", with, without)
 	}
 }
+
+func TestFitToolResultCountsEscapedContent(t *testing.T) {
+	budget := NewPromptBudget(4096, 0.8, "", nil, "")
+	history := []api.Message{{Role: "user", Content: strings.Repeat("x", 8800)}}
+	base := budget.Estimate(history)
+	for _, tt := range []struct {
+		name, text string
+		ceiling    BudgetCeiling
+		limit      int
+		unchanged  bool
+	}{
+		{"plain", strings.Repeat("x", 2800), CeilingThreshold, budget.Threshold(), true},
+		{"short JSON", "[\"a\", \"b\"]", CeilingThreshold, budget.Threshold(), true},
+		{"unicode", strings.Repeat("图", 2800), CeilingThreshold, budget.Threshold(), true},
+		{"quotes", strings.Repeat("\"a\"", 900), CeilingThreshold, budget.Threshold(), false},
+		{"HTML after compaction", strings.Repeat("<i>", 900), CeilingContextWindow, budget.ContextWindow(), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := budget.FitToolResult("read", "c1", tt.text, base, tt.ceiling)
+			if got := budget.Estimate(append(history, msg)); got >= tt.limit {
+				t.Fatalf("estimated %d tokens with tool result, want below %d", got, tt.limit)
+			}
+			if (msg.Content == tt.text) != tt.unchanged || toolOutputFullyOmitted(msg.Content) {
+				t.Fatalf("kept %d of %d bytes, want unchanged=%t and a nonempty preview", len(msg.Content), len(tt.text), tt.unchanged)
+			}
+		})
+	}
+}
+
+func TestToolBatchCountsEscapedEarlierResults(t *testing.T) {
+	budget := NewPromptBudget(4096, 0.8, "", nil, "")
+	history := []api.Message{{Role: "user", Content: strings.Repeat("x", 7800)}}
+	first, second := strings.Repeat("<i>", 280), strings.Repeat("y", 2600)
+	batch := (&Session{}).newToolBatch("run", RunOptions{}, budget, history)
+	for _, result := range []struct{ id, text string }{{"a", first}, {"b", second}} {
+		plan := toolCallPlan{toolName: "read", call: api.ToolCall{ID: result.id}}
+		if err := batch.settle(t.Context(), plan, toolDone(ToolResult{Content: result.text})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	msgs := batch.result.messages
+	if got := budget.Estimate(append(history, msgs...)); got >= budget.Threshold() {
+		t.Fatalf("estimated %d tokens after two results, want below %d", got, budget.Threshold())
+	}
+	if msgs[0].Content != first || msgs[1].Content == second || toolOutputFullyOmitted(msgs[1].Content) {
+		t.Fatal("want the full first result and a partial second result")
+	}
+}
+
+func TestFitToolResultNearCeiling(t *testing.T) {
+	budget := NewPromptBudget(4096, 0.8, "", nil, "")
+	text := strings.Repeat("x", 400)
+	history := []api.Message{{Role: "user", Content: "question"}}
+	full := api.Message{Role: "tool", ToolName: "read", ToolCallID: "c1", Content: text}
+	needed := budget.Estimate(append(history, full))
+	for _, spare := range []int{0, 1} {
+		history[0].Content = "question" + strings.Repeat("x", 4*(budget.Threshold()-needed-spare))
+		msg := budget.FitToolResult("read", "c1", text, budget.Estimate(history), CeilingThreshold)
+		if got := budget.Estimate(append(history, msg)); got >= budget.Threshold() {
+			t.Fatalf("estimated %d with %d spare tokens, want below %d", got, spare, budget.Threshold())
+		}
+		if (msg.Content == text) != (spare > 0) {
+			t.Fatalf("kept %d bytes with %d spare tokens", len(msg.Content), spare)
+		}
+	}
+}
+
+func TestRefitToolBatchCountsEscapedEarlierResults(t *testing.T) {
+	budget := NewPromptBudget(4096, 0.8, "", nil, "")
+	first, second := strings.Repeat("<i>", 1000), strings.Repeat("y", 3200)
+	tools := []api.Message{
+		{Role: "tool", ToolName: "read", ToolCallID: "a", Content: first},
+		{Role: "tool", ToolName: "read", ToolCallID: "b", Content: toolOutputFullOmissionPrefix},
+	}
+	overflow := []toolOutputOverflow{{toolCallID: "b", content: second}}
+	s := Session{Compactor: &recordingCompactor{}}
+	msgs, compacted, _, err := s.compactForToolOutputOverflow(t.Context(), "run", RunOptions{}, budget, tools, api.ChatResponse{}, api.Message{}, tools, overflow, false)
+	if err != nil || !compacted {
+		t.Fatalf("expected a successful refit after compaction, got compacted=%t, err=%v", compacted, err)
+	}
+	if len(msgs) < 2 || msgs[len(msgs)-2].Content != first || !strings.Contains(msgs[len(msgs)-1].Content, "tool output truncated: showing first") {
+		t.Fatal("want the full first result and a partial second result after compaction")
+	}
+}
+
+func TestFitToolResultCountsSanitizedPreview(t *testing.T) {
+	history := []api.Message{{Role: "user", Content: "z"}}
+	text := strings.Repeat("a", maxToolResultRunes+1)
+	capped := toolMessage("read", "bb", text)
+	// The marker makes the capped preview long enough to be sanitized again.
+	window := (PromptBudget{}).Estimate(append(history, capped))
+	budget := NewPromptBudget(window, 1, "", nil, "")
+	msg := budget.FitToolResult("read", "bb", text, budget.Estimate(history), CeilingThreshold)
+	if got := budget.Estimate(append(history, msg)); got >= window {
+		t.Fatalf("estimated %d after sanitizing the preview, want below %d", got, window)
+	}
+}

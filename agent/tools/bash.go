@@ -153,7 +153,6 @@ func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 
 	err = runBashCommand(cmd)
 	var sb strings.Builder
-	sb.WriteString(log.finish().notice())
 	if stdout.Len() > 0 {
 		sb.WriteString(stdout.String("stdout"))
 	}
@@ -175,13 +174,18 @@ func (b *Bash) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		case commandCtx.Err() == context.DeadlineExceeded:
 			err = fmt.Errorf("command timed out after %s: %w", timeout, commandCtx.Err())
 		}
-		return agent.ToolResult{Content: sb.String()}, err
 	}
 
-	if sb.Len() == 0 {
-		return agent.ToolResult{Content: "(no output)"}, nil
+	// Escaping the result for the prompt can overflow the budget even
+	// when the raw output fits the preview.
+	if len(log.prefix) > 0 && toolCtx.OutputFits != nil && !toolCtx.OutputFits(sb.String(), err) {
+		log.spill()
 	}
-	return agent.ToolResult{Content: sb.String()}, nil
+	content := log.finish().notice() + sb.String()
+	if err == nil && content == "" {
+		content = "(no output)"
+	}
+	return agent.ToolResult{Content: content}, err
 }
 
 // This blocklist catches common dangerous commands. Tool approval remains the permission boundary.
