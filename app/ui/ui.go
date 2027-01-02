@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 // Package ui is everything the app's page can do and hear. The page sends
 // operations, a name and JSON arguments, through the window's message
@@ -70,6 +70,9 @@ type Host struct {
 	// RestartServer starts the Ollama server again, for the settings it
 	// reads only when it starts.
 	RestartServer func()
+	// ServerStatus says who runs the Ollama server, and whether the app
+	// can't change how it does. It's nil when the app always runs it.
+	ServerStatus func(context.Context) (managedBy string, readOnly bool)
 	// AutoUpdate turns downloading updates on or off.
 	AutoUpdate func(on bool)
 	// LoginItem controls starting Ollama in the background at login.
@@ -310,7 +313,7 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		}
 		return s.state(ctx), nil
 	case "ollama.get":
-		return s.ollama(ctx)
+		return s.shownOllama(ctx)
 	case "ollama.set":
 		if len(a.Ollama) == 0 || string(a.Ollama) == "null" {
 			return nil, errors.New("no settings")
@@ -318,12 +321,12 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		if err := s.setOllama(a.Ollama); err != nil {
 			return nil, err
 		}
-		return s.ollama(ctx)
+		return s.shownOllama(ctx)
 	case "ollama.reset":
 		if err := s.setOllama(nil); err != nil {
 			return nil, err
 		}
-		return s.ollama(ctx)
+		return s.shownOllama(ctx)
 	case "startup.set":
 		if s.Host.LoginItem == nil || a.Enabled == nil {
 			return nil, errors.New("can't change startup at login")

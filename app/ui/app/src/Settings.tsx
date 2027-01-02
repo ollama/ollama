@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { call, windows } from "./bridge";
+import { call, linux, windows } from "./bridge";
 import {
   refreshAccount,
   setOllama,
@@ -20,6 +20,15 @@ import { Drawn } from "./icons";
 // lengths are the context lengths to choose from. 0 is the server's own, by
 // how much memory the computer has.
 const lengths = [0, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
+
+// readOnly says why the app can't change how Ollama runs.
+const readOnly = {
+  system:
+    "Ollama is managed by the system service. Edit its unit, then run sudo systemctl daemon-reload && sudo systemctl restart ollama.",
+  external:
+    "Ollama is running outside a service, so the app can't change how it runs.",
+  remote: "Ollama is on another computer, so the app can't change how it runs.",
+};
 
 // Settings is a page of its own, laid out as the Ollama app's Settings
 // always were: the account, then how Ollama runs, then where chats work.
@@ -100,9 +109,11 @@ export function Settings() {
   if (startupError) {
     startupDetail = "Couldn't check whether Ollama starts at login.";
   } else if (startup?.locked) {
-    startupDetail = windows
-      ? "Enable Ollama in Task Manager under Startup apps."
-      : "Allow Ollama in System Settings under Login Items.";
+    startupDetail = linux
+      ? "Turned off in your desktop's startup settings."
+      : windows
+        ? "Enable Ollama in Task Manager under Startup apps."
+        : "Allow Ollama in System Settings under Login Items.";
   }
 
   return (
@@ -115,6 +126,14 @@ export function Settings() {
       >
         <h1 className="m-0 mb-2 text-[28px] font-semibold">Settings</h1>
         <AccountCard />
+        {o?.readOnly && (
+          <Card>
+            <p role="status" className="m-0 text-[14px]/6 text-muted">
+              {readOnly[o.managedBy as keyof typeof readOnly] ??
+                "There's no Ollama service the app can change."}
+            </p>
+          </Card>
+        )}
         {o && (
           <Card>
             <Row
@@ -129,7 +148,7 @@ export function Settings() {
                 <Switch
                   label="Cloud"
                   checked={o.cloud}
-                  disabled={o.cloudLocked}
+                  disabled={o.cloudLocked || o.readOnly}
                   onChange={(cloud) => change({ cloud })}
                 />
               }
@@ -187,6 +206,7 @@ export function Settings() {
                 <Switch
                   label="Share with other devices"
                   checked={o.expose}
+                  disabled={o.readOnly}
                   onChange={(expose) => change({ expose })}
                 />
               }
@@ -215,6 +235,7 @@ export function Settings() {
               <Path
                 value={o.models}
                 browse={
+                  !o.readOnly &&
                   app?.host.folders &&
                   (() =>
                     browse("Model location", (models) => change({ models })))
@@ -227,6 +248,7 @@ export function Settings() {
               detail="A bigger window fits longer chats and files but uses more memory."
             >
               <Stops
+                disabled={o.readOnly}
                 value={o.contextLength}
                 usual={o.defaultContextLength}
                 onChange={(contextLength) => change({ contextLength })}
@@ -445,10 +467,12 @@ function Path({
 function Stops({
   value,
   usual,
+  disabled,
   onChange,
 }: {
   value: number;
   usual?: number;
+  disabled?: boolean;
   onChange(v: number): void;
 }) {
   const [at, setAt] = useState(value);
@@ -478,7 +502,9 @@ function Stops({
         aria-valuemax={lengths[lengths.length - 1]}
         aria-valuenow={at}
         aria-valuetext={name(at)}
-        tabIndex={0}
+        aria-disabled={disabled}
+        tabIndex={disabled ? -1 : 0}
+        inert={disabled}
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
           setAt(nearest(e.clientX));
@@ -501,7 +527,7 @@ function Stops({
           e.preventDefault();
           onChange(lengths[i]);
         }}
-        className="relative mx-3.5 h-5 cursor-pointer rounded-full outline-none focus-visible:ring-2 focus-visible:ring-blue"
+        className="relative mx-3.5 h-5 cursor-pointer rounded-full outline-none focus-visible:ring-2 focus-visible:ring-blue aria-disabled:cursor-default aria-disabled:opacity-50"
       >
         <div className="absolute inset-x-0 top-2 h-1 rounded-full bg-active" />
         {lengths.map((l, i) => (

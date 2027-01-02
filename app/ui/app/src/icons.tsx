@@ -1,16 +1,17 @@
 import { useSyncExternalStore } from "react";
+import { mac } from "./bridge";
 
 // Icons are SF Symbols, sized and weighted as Swift's
 // Image(systemName:).font(.system(size:weight:)). On
 // a Mac the window draws each symbol (window_darwin.m serves
 // /symbol/<name>?size=&weight= as an image at three times its size), and
 // the page paints it in the text's color through a mask, at the symbol's
-// own size. Elsewhere (Windows, and a browser during `npm run dev`) a line
+// own size. Elsewhere (Windows, Linux, and a browser during `npm run dev`) a line
 // drawing of the same name stands in.
 
 export type Weight = "regular" | "medium" | "semibold" | "bold";
 
-const symbols = !!window.webkit?.messageHandlers?.ollama;
+const symbols = mac && !!window.webkit?.messageHandlers?.ollama;
 
 // The drawings, on the design guide's 24-point grid.
 const drawings: Record<string, string> = {

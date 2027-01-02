@@ -4,7 +4,8 @@ import type { Event } from "./types";
 // and resolves with its result; on hears Go's events. There's no server: on
 // macOS the page posts to a WKScriptMessageHandlerWithReply, whose promise
 // Go answers, and Go sends events with callAsyncJavaScript. On Windows the
-// page posts to WebView2, and Go posts replies and events back. In a plain
+// page posts to WebView2, and Go posts replies and events back. Linux's
+// WebKitGTK works as the Mac's does. In a plain
 // browser, during `npm run dev`, src/dev/fake.ts plays Go.
 
 declare global {
@@ -27,16 +28,34 @@ declare global {
   }
 }
 
-// windows says the page runs in Windows' WebView2, under a native title
-// bar, rather than in the Mac's WKWebView, which runs it under the window's
-// buttons. During `npm run dev`, ?windows in the address plays Windows.
-export const windows =
-  !!window.chrome?.webview ||
-  (import.meta.env.DEV && new URLSearchParams(location.search).has("windows"));
-document.documentElement.dataset.platform = windows ? "windows" : "mac";
+// The window is a WKWebView on a Mac, WebView2 on Windows and WebKitGTK on
+// Linux. During `npm run dev`, ?windows or ?linux in the address plays one.
+const plays = (name: string) =>
+  import.meta.env.DEV && new URLSearchParams(location.search).has(name);
+export const windows = !!window.chrome?.webview || plays("windows");
+export const linux =
+  (!!window.webkit?.messageHandlers?.ollama &&
+    /Linux/.test(globalThis.navigator?.userAgent ?? "")) ||
+  plays("linux");
+export const mac = !windows && !linux;
+// pc is Windows and Linux, where the page is under a native title bar and
+// the keys are Ctrl's. A Mac runs it under the window's buttons.
+export const pc = !mac;
+document.documentElement.dataset.platform = windows
+  ? "windows"
+  : linux
+    ? "linux"
+    : "mac";
 
 // computer is what the person calls the computer this runs on.
-export const computer = windows ? "PC" : "Mac";
+export const computer = windows ? "PC" : mac ? "Mac" : "computer";
+
+// files is what the person calls the computer's file manager.
+export const files = windows
+  ? "File Explorer"
+  : mac
+    ? "Finder"
+    : "your file manager";
 
 type Send = (op: string, args: object) => Promise<unknown>;
 

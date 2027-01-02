@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 package ui
 
@@ -226,7 +226,23 @@ type Ollama struct {
 	DefaultContextLength int `json:"defaultContextLength,omitempty"`
 	// AutoUpdate downloads updates when they're out.
 	AutoUpdate bool `json:"autoUpdate"`
+	// ManagedBy is who runs the server, on Linux. ReadOnly says the app
+	// can't change how it runs.
+	ManagedBy string `json:"managedBy,omitempty"`
+	ReadOnly  bool   `json:"readOnly,omitempty"`
 }
+
+// shownOllama is how Ollama runs, with who runs it. Asking takes a moment,
+// so only Settings does.
+func (s *Server) shownOllama(ctx context.Context) (Ollama, error) {
+	o, err := s.ollama(ctx)
+	if err == nil && s.Host.ServerStatus != nil {
+		o.ManagedBy, o.ReadOnly = s.Host.ServerStatus(ctx)
+	}
+	return o, err
+}
+
+var errReadOnly = errors.New("Ollama is managed outside the app, so this can't be changed here")
 
 // ollama returns how Ollama runs.
 func (s *Server) ollama(ctx context.Context) (Ollama, error) {
@@ -278,6 +294,17 @@ func (s *Server) setOllama(change json.RawMessage) error {
 	if err != nil {
 		return err
 	}
+	readOnly := false
+	if s.Host.ServerStatus != nil {
+		_, readOnly = s.Host.ServerStatus(context.Background())
+	}
+	// A reset leaves a server the app can't change as it is.
+	if readOnly && change == nil {
+		if s.Host.LoginItem != nil {
+			return s.setStartAtLogin(true)
+		}
+		return nil
+	}
 	o := Ollama{Cloud: true, AutoUpdate: true}
 	if change != nil {
 		o = ollamaSettings(old, disabled, source)
@@ -294,6 +321,10 @@ func (s *Server) setOllama(change json.RawMessage) error {
 	}
 	if o.ContextLength < 0 {
 		return errors.New("the context window can't be negative")
+	}
+	if readOnly && (o.Expose != old.Expose || o.Models != cmp.Or(old.Models, envconfig.Models()) ||
+		o.ContextLength != old.ContextLength || o.Cloud == disabled) {
+		return errReadOnly
 	}
 	n := old
 	n.Expose, n.Models, n.ContextLength, n.AutoUpdateEnabled = o.Expose, o.Models, o.ContextLength, o.AutoUpdate

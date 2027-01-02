@@ -361,7 +361,7 @@
 /* win: styles what differs on Windows, where the page sits under a native
    title bar instead of running under the window's buttons (bridge.ts sets
    data-platform). */
-@custom-variant win (&:where([data-platform="windows"], [data-platform="windows"] *));
+@custom-variant win (&:where(:is([data-platform="windows"], [data-platform="linux"]), :is([data-platform="windows"], [data-platform="linux"]) *));
 
 /* Hover shows what the pointer is over, whatever the device says it is: a
    Windows laptop with a touch screen can say it has no hover, which would
@@ -545,8 +545,9 @@
   }
 }
 
-/* Windows has a title bar of its own above the page. */
-:root[data-platform="windows"] {
+/* Windows and Linux have a title bar of their own above the page. */
+:root[data-platform="windows"],
+:root[data-platform="linux"] {
   --row: 24px;
   --bar: 50px;
   --color-side: var(--color-page);

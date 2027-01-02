@@ -7,7 +7,7 @@ import {
   type MouseEvent,
   type RefObject,
 } from "react";
-import { windows } from "./bridge";
+import { pc } from "./bridge";
 import { ChatMenu, RenameBox } from "./ChatTitle";
 import { named } from "./Keys";
 import { Layer, Panel, Row as Item, Rule } from "./Menu";
@@ -536,7 +536,7 @@ function Row({
             className={`grid h-[18px] shrink-0 place-items-center text-[11.5px] text-muted tabular-nums group-hover:opacity-0 ${menu ? "opacity-0" : ""}`}
           >
             {shortcut ? (
-              `${windows ? "Ctrl+" : "⌘"}${shortcut}`
+              `${pc ? "Ctrl+" : "⌘"}${shortcut}`
             ) : which ? (
               which
             ) : dot ? (
@@ -594,7 +594,7 @@ function Match({ text }: { text: string }) {
 function useHeld() {
   const [held, setHeld] = useState(false);
   useEffect(() => {
-    const key = windows ? "Control" : "Meta";
+    const key = pc ? "Control" : "Meta";
     let timer = 0;
     const drop = () => {
       clearTimeout(timer);

@@ -7,7 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { Apps } from "./Apps";
-import { call, windows } from "./bridge";
+import { call, mac, pc, windows } from "./bridge";
 import { Chat } from "./Chat";
 import { ChatTitle } from "./ChatTitle";
 import { Find, closeFind, findOpen, findStep, openFind } from "./Find";
@@ -88,7 +88,7 @@ export default function App() {
   // The Mac's Help menu ticks Developer Mode while it's on.
   const developer = useStore((s) => !!s.app?.prefs.developer);
   useEffect(() => {
-    if (!windows) call("window.view", { developer }).catch(() => {});
+    if (mac) call("window.view", { developer }).catch(() => {});
   }, [developer]);
 
   return (
@@ -96,11 +96,11 @@ export default function App() {
     // there it's black at once, and so is leaving, where only the sidebar would
     // fade.
     <div
-      className={`fixed inset-0 flex overflow-hidden ${incognito ? "bg-black" : ""} ${incognito && !windows ? "transition-colors duration-300" : ""}`}
+      className={`fixed inset-0 flex overflow-hidden ${incognito ? "bg-black" : ""} ${incognito && mac ? "transition-colors duration-300" : ""}`}
     >
       {/* This strip is the Mac's title bar: it moves the window. It ends
           where the panel does, whose own top moves the window too. */}
-      {!windows && (
+      {mac && (
         <div
           className="absolute top-0 right-(--panel) left-0 z-[9] h-(--bar)"
           {...drag}
@@ -231,7 +231,7 @@ function onChat(f: (chat: Summary) => void) {
 function useWindowKeys() {
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
-      const mod = windows ? e.ctrlKey : e.metaKey;
+      const mod = pc ? e.ctrlKey : e.metaKey;
       const t = e.target as HTMLInputElement;
       if (e.key === "Escape") {
         if (e.defaultPrevented || document.querySelector("[data-layer]"))
@@ -274,7 +274,7 @@ function useWindowKeys() {
       }
       const combo =
         (e.shiftKey ? "shift+" : "") +
-        (!windows && e.ctrlKey ? "ctrl+" : "") +
+        (mac && e.ctrlKey ? "ctrl+" : "") +
         e.key.toLowerCase();
       const run: Record<string, () => void> = {
         n: newChat,
@@ -297,7 +297,7 @@ function useWindowKeys() {
         "shift++": () => zoomBy(1),
         "-": () => zoomBy(-1),
         "0": () => zoomBy(0),
-        [windows ? "shift+s" : "ctrl+s"]: toggleSidebar,
+        [pc ? "shift+s" : "ctrl+s"]: toggleSidebar,
         b: toggleSidebar,
         k: () => search(""),
         ...(agentMode(get()) && {
@@ -329,7 +329,7 @@ function useWindowKeys() {
       e.preventDefault();
     };
     const top = (e: MouseEvent) => {
-      if (windows || e.button !== 0 || e.clientY >= 24 / zoomed() + 26) return;
+      if (pc || e.button !== 0 || e.clientY >= 24 / zoomed() + 26) return;
       if (!(e.target as HTMLElement).matches?.("[data-backdrop]")) return;
       if (e.detail === 1) call("window.drag").catch(() => {});
       else if (e.detail === 2) call("window.zoom").catch(() => {});
@@ -485,7 +485,7 @@ function Room() {
   const fit = () => {
     const el = root();
     // Beside the window's buttons, or in full screen, in line with the chats.
-    const tools = full ? 14 : windows ? 16 : 88 / zoomed();
+    const tools = full ? 14 : pc ? 16 : 88 / zoomed();
     const all = el.clientWidth;
     const width = chat()?.clientWidth ?? 0;
     const room = width || all;

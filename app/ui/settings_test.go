@@ -1,8 +1,9 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 package ui
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -331,5 +332,24 @@ func TestRestarts(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", folder)
 	if o, err := s.ollama(t.Context()); err != nil || o.Models != folder || !o.ModelsDefault {
 		t.Errorf("with OLLAMA_MODELS, models are in %q, %v", o.Models, err)
+	}
+}
+
+func TestReadOnlyServerSettings(t *testing.T) {
+	restarted := false
+	s := &Server{Store: &store.Store{DBPath: filepath.Join(t.TempDir(), "db.sqlite")}, Host: Host{
+		ServerStatus:  func(context.Context) (string, bool) { return "system", true },
+		RestartServer: func() { restarted = true },
+	}}
+	for _, change := range []string{`{"expose":true}`, `{"contextLength":8192}`, `{"cloud":false}`} {
+		if err := s.setOllama([]byte(change)); !errors.Is(err, errReadOnly) {
+			t.Errorf("setOllama(%s) = %v, want %v", change, err, errReadOnly)
+		}
+	}
+	if err := s.setOllama(nil); err != nil {
+		t.Errorf("reset: %v", err)
+	}
+	if restarted {
+		t.Error("restarted a server the app can't change")
 	}
 }
