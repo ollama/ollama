@@ -204,6 +204,7 @@ console.log(response.message.content);
 
 #### Mobile
 
+- [local-chat](https://github.com/yu-ken0207/local-chat) - iPhone app for chatting with models on your own computer; adds calendar events and reminders after you confirm
 - [Ollama Android Chat](https://github.com/sunshine0523/OllamaServer) - One-click Ollama on Android
 - [Quock](https://github.com/matteocelani/quock) - Native iOS client for Ollama Cloud
 
