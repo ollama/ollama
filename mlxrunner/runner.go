@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
@@ -111,6 +112,7 @@ type Runner struct {
 	weights          *mlx.Scope
 	Tokenizer        *tokenizer.Tokenizer
 	Requests         chan queuedRequest
+	memory           atomic.Uint64 // MLX memory in use, as of the last publishMemory
 	Sampler          *sample.Sampler
 	cache            *prefixCache
 	contextLength    int
