@@ -106,7 +106,7 @@ func (qwen35EventThinkingContent) isQwen35Event() {}
 
 func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
-	events := p.parseEvents()
+	events := p.parseEvents(done)
 
 	var contentSb strings.Builder
 	var thinkingSb strings.Builder
@@ -128,13 +128,13 @@ func (p *Qwen35Parser) Add(s string, done bool) (content string, thinking string
 	return contentSb.String(), thinkingSb.String(), calls, nil
 }
 
-func (p *Qwen35Parser) parseEvents() []qwen35Event {
+func (p *Qwen35Parser) parseEvents(done bool) []qwen35Event {
 	var all []qwen35Event
 
 	keepLooping := true
 	for keepLooping {
 		var events []qwen35Event
-		events, keepLooping = p.eat()
+		events, keepLooping = p.eat(done)
 		if len(events) > 0 {
 			all = append(all, events...)
 		}
@@ -191,7 +191,7 @@ func (p *Qwen35Parser) maybeConsumeLeadingThinkOpenTag(acc string) (bool, bool) 
 	return false, false
 }
 
-func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
+func (p *Qwen35Parser) eat(done bool) ([]qwen35Event, bool) {
 	var events []qwen35Event
 
 	switch p.state {
@@ -222,6 +222,31 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 				p.state = qwen35ParserStateCollectingContent
 			}
 			return events, true
+		} else if toolCallIdx := strings.Index(acc, qwen35ToolCallOpenTag); toolCallIdx >= 0 {
+			if !done {
+				// A <tool_call> inside thinking may be an example the model is
+				// quoting, with the real </think> still to come, or the start
+				// of an actual call after a forgotten </think>. The two are
+				// indistinguishable until either </think> arrives or the
+				// stream ends, so hold everything from the tag onward rather
+				// than guessing based on where a chunk boundary fell.
+				ambiguousStart := toolCallIdx - trailingWhitespaceLen(acc[:toolCallIdx])
+				unambiguous := acc[:ambiguousStart]
+				ambiguous := acc[ambiguousStart:]
+				p.buffer.Reset()
+				p.buffer.WriteString(ambiguous)
+				if len(unambiguous) > 0 {
+					events = append(events, qwen35EventThinkingContent{content: unambiguous})
+				}
+				return events, false
+			}
+			// qwen3.5:9b model forgets sometimes to use </think> tag before the <tool_call> block starts
+			// this condition ends the Think block and continues with the <tool_call> when the tag
+			// is found
+			thinking, tooling := p.splitAtTag(qwen35ToolCallOpenTag, true)
+			p.buffer.Reset()
+			p.buffer.WriteString(thinking + qwen35ThinkingCloseTag + qwen35ToolCallOpenTag + tooling)
+			return events, true
 		} else if overlapLen := max(overlap(acc, qwen35ThinkingCloseTag), overlap(acc, qwen35ToolCallOpenTag)); overlapLen > 0 {
 			beforePartialTag := acc[:len(acc)-overlapLen]
 			trailingWsLen := trailingWhitespaceLen(beforePartialTag)
@@ -235,14 +260,6 @@ func (p *Qwen35Parser) eat() ([]qwen35Event, bool) {
 				events = append(events, qwen35EventThinkingContent{content: unambiguous})
 			}
 			return events, false
-		} else if strings.Contains(acc, qwen35ToolCallOpenTag) {
-			// qwen3.5:9b model forgets sometimes to use </think> tag before the <tool_call> block starts
-			// this condition ends the Think block and continues with the <tool_call> when the tag
-			// is found
-			thinking, tooling := p.splitAtTag(qwen35ToolCallOpenTag, true)
-			p.buffer.Reset()
-			p.buffer.WriteString(thinking + qwen35ThinkingCloseTag + qwen35ToolCallOpenTag + tooling)
-			return events, true
 		}
 
 		whitespaceLen := trailingWhitespaceLen(acc)
