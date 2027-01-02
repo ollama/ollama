@@ -187,12 +187,36 @@ func speechPieces(ctx context.Context, r io.Reader) <-chan string {
 // now: after the last paragraph break or sentence end, once a paragraph or at
 // least minSpeechPiece characters have arrived. It returns 0 to wait.
 func speechCut(text string) int {
-	para := strings.LastIndex(text, "\n\n")
+	para := lastParagraphBreak(text)
 	cut := max(para, lastSentenceEnd(text))
 	if para > 0 || (cut > 0 && utf8.RuneCountInString(text[:cut]) >= minSpeechPiece) {
 		return cut
 	}
 	return 0
+}
+
+// lastParagraphBreak returns the byte index of the start of the last paragraph
+// break (two or more consecutive LF or CRLF line endings) in s, or -1.
+func lastParagraphBreak(s string) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] != '\n' {
+			continue
+		}
+		j := i
+		lines := 0
+		for j >= 0 && s[j] == '\n' {
+			lines++
+			j--
+			if j >= 0 && s[j] == '\r' {
+				j--
+			}
+		}
+		if lines >= 2 {
+			return j + 1
+		}
+		i = j + 1
+	}
+	return -1
 }
 
 // maxSpeechInput is the most characters /v1/audio/speech accepts at once.
@@ -228,7 +252,7 @@ func speechChunks(text string, limit int) []string {
 // that is followed by whitespace, or -1.
 func lastSentenceEnd(s string) int {
 	for i := len(s) - 2; i > 0; i-- {
-		if strings.IndexByte(".!?", s[i]) >= 0 && (s[i+1] == ' ' || s[i+1] == '\n') {
+		if strings.IndexByte(".!?", s[i]) >= 0 && strings.IndexByte(" \t\r\n", s[i+1]) >= 0 {
 			return i + 1
 		}
 	}
