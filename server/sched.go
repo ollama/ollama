@@ -565,10 +565,12 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool {
 	numParallel := max(int(envconfig.NumParallel()), 1)
 	completion := req.model.CheckCapabilities(model.CapabilityCompletion) == nil
+	embedding := req.model.CheckCapabilities(model.CapabilityEmbedding) == nil
 
 	// MLX owns batching for generation, scoring, embeddings and speech.
-	// Keep the existing serial load for llama.cpp non-completion models.
-	if !completion && !req.model.IsMLX() {
+	// For llama.cpp, honor OLLAMA_NUM_PARALLEL only for models that
+	// support completion or embeddings.
+	if !completion && !embedding && !req.model.IsMLX() {
 		numParallel = 1
 	}
 

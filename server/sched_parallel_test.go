@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,11 +13,22 @@ import (
 )
 
 func TestSchedParallelCapacity(t *testing.T) {
-	for _, family := range []string{"llama", "mllama", "qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe", "qwen3next", "lfm2", "lfm2moe", "nemotron_h", "nemotron_h_moe", "nemotron_h_omni"} {
+	cases := []struct {
+		capabilities    []string
+		forceSerialGGUF bool
+	}{
+		{[]string{"completion"}, false},
+		{[]string{"embedding"}, false},
+		{[]string{"tools", "thinking", "embedding"}, false},
+		{[]string{"tools", "embedding"}, false},
+		{[]string{"decision"}, true},
+		{[]string{"speech"}, true},
+	}
+	for _, family := range []string{"qwen3", "llama", "mllama", "qwen3vl", "qwen3vlmoe", "qwen35", "qwen35moe", "qwen3next", "lfm2", "lfm2moe", "nemotron_h", "nemotron_h_moe", "nemotron_h_omni"} {
 		for _, format := range []string{"gguf", "safetensors"} {
-			for _, parallel := range []int{1, 2} {
-				for _, capability := range []string{"completion", "embedding", "decision", "speech"} {
-					t.Run(fmt.Sprintf("%s/%s/%d/%s", family, format, parallel, capability), func(t *testing.T) {
+			for _, parallel := range []int{0, 1, 2, 8} {
+				for _, tc := range cases {
+					t.Run(fmt.Sprintf("%s/%s/%d/%s", family, format, parallel, strings.Join(tc.capabilities, "+")), func(t *testing.T) {
 						t.Setenv("OLLAMA_NUM_PARALLEL", fmt.Sprint(parallel))
 						ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 						defer cancel()
@@ -27,14 +39,14 @@ func TestSchedParallelCapacity(t *testing.T) {
 						req := &LlmRequest{
 							ctx: ctx,
 							model: &Model{ShortName: "test", Config: model.ConfigV2{
-								ModelFormat: format, ModelFamily: family, Capabilities: []string{capability},
+								ModelFormat: format, ModelFamily: family, Capabilities: tc.capabilities,
 							}},
 							opts:      api.DefaultOptions(),
 							successCh: make(chan *runnerRef, 1),
 							errCh:     make(chan error, 1),
 						}
-						want := parallel
-						if format == "gguf" && capability != "completion" {
+						want := max(1, parallel)
+						if format == "gguf" && tc.forceSerialGGUF {
 							want = 1
 						}
 						if s.load(req, ml.SystemInfo{}, nil, false) {
