@@ -77,7 +77,10 @@ func (l *transformerLayer) attend(input, positions *mlx.Array, b *batch.Batch, s
 	var histories []*nn.KVHistory
 	if state != nil {
 		stored := mlx.Transpose(keys, 0, 2, 1, 3)
-		history := state.(cache.Attention).Update(b, stored, stored)
+		// Attention reads only the K slot, but the disk checkpoint requires
+		// nonempty tensors in both, so V holds one unread byte per key.
+		unread := mlx.Zeros(mlx.DTypeUint8, stored.Dim(0), stored.Dim(1), stored.Dim(2), 1)
+		history := state.(cache.Attention).Update(b, stored, unread)
 		histories = history.Rows()
 		if histories == nil {
 			histories = []*nn.KVHistory{history}
