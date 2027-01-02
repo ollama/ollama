@@ -51,12 +51,13 @@ type Skill = { name: string; description: string };
 // given after it, and where it begins.
 export function word(text: string, cursor: number) {
   const before = text.slice(0, cursor);
-  const given = /^\/([a-z]+) ([^\n]*)$/.exec(before);
-  if (given) return { kind: given[1], typed: given[2], from: 0 };
   const found = /(?:^|\s)([/@])(\S*)$/.exec(before);
-  if (!found) return null;
-  const [, kind, typed] = found;
-  return { kind, typed, from: cursor - typed.length - 1 };
+  if (found) {
+    const [, kind, typed] = found;
+    return { kind, typed, from: cursor - typed.length - 1 };
+  }
+  const given = /^\/([a-z]+) ([^\n]*)$/.exec(before);
+  return given && { kind: given[1], typed: given[2], from: 0 };
 }
 
 // Handle is how the message box asks: whether a key was for the commands, and
