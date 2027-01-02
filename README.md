@@ -51,11 +51,11 @@ The official [Ollama Docker image](https://hub.docker.com/r/ollama/ollama) `olla
 
 ## Get started
 
-```
+```shell
 ollama
 ```
 
-You'll be prompted to run a model or connect Ollama to your existing agents or applications such as `Claude Code`, `OpenClaw`, `OpenCode` , `Codex`, `Copilot`,  and more.
+You'll be prompted to run a model or connect Ollama to your existing agents or applications such as `Claude Code`, `OpenClaw`, `OpenCode`, `Codex`, `Copilot`, and more.
 
 ### Coding
 
@@ -106,7 +106,7 @@ See the [API documentation](https://docs.ollama.com/api) for all endpoints.
 
 ### Python
 
-```
+```shell
 pip install ollama
 ```
 
@@ -124,7 +124,7 @@ print(response.message.content)
 
 ### JavaScript
 
-```
+```shell
 npm i ollama
 ```
 
