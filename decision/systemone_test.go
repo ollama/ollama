@@ -255,7 +255,8 @@ func TestValidateLimitsEmptyState(t *testing.T) {
 				req := testRequest(t)
 				req.State = json.RawMessage(state)
 				err := ValidateLimits(req, decisionType)
-				if (err == nil) != (decisionType == "vllm-d3") {
+				allowed := decisionType == "clef" || decisionType == "vllm-d3"
+				if (err == nil) != allowed {
 					t.Fatalf("ValidateLimits(%q) error = %v", decisionType, err)
 				}
 			})

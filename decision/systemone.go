@@ -40,7 +40,10 @@ func ValidateLimits(req Request, decisionType string) error {
 	if len(req.Videos) > 0 {
 		return fmt.Errorf("video inputs are not supported")
 	}
-	if state, err := Content(req.State); decisionType != "vllm-d3" && err == nil && strings.TrimSpace(state) == "" && len(req.Images) == 0 {
+	// Clef and vllm-d3 prompts stay well formed without a state: the questions
+	// can carry all of the input.
+	allowsEmptyState := decisionType == "clef" || decisionType == "vllm-d3"
+	if state, err := Content(req.State); !allowsEmptyState && err == nil && strings.TrimSpace(state) == "" && len(req.Images) == 0 {
 		return fmt.Errorf("state must not be empty")
 	}
 	for name, q := range req.Questions.All() {
@@ -142,9 +145,6 @@ func Compile(req Request, encoding string) (*Compiled, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("state: %w", err)
-	}
-	if strings.TrimSpace(context) == "" && len(req.Images) == 0 {
-		return nil, fmt.Errorf("state must not be empty")
 	}
 	c := &Compiled{Request: llm.ScoreRequest{State: context, Images: req.Images}, encoding: encoding}
 	if encoding == "strands" {
