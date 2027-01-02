@@ -37,7 +37,8 @@ const (
 // A letter right after "<|tool_call>" starts a call. Otherwise the tag is just text.
 var (
 	gemma4ToolCallStartRe = regexp.MustCompile(`<\|tool_call>[A-Za-z_]`)
-	gemma4TagRe           = regexp.MustCompile(`<\|channel>|<channel\|>|<\|tool_call>[A-Za-z_]`)
+	gemma4ChannelTagRe    = regexp.MustCompile(`<\|channel>|<channel\|>`)
+	gemma4TagRe           = regexp.MustCompile(gemma4ChannelTagRe.String() + "|" + gemma4ToolCallStartRe.String())
 )
 
 // gemma4:12b sometimes leaves out the tag. This also matches as much of "call:name{"
@@ -258,7 +259,7 @@ func (p *Gemma4Parser) indexTag(s string, tag *regexp.Regexp) int {
 // false until the call has ended.
 func (p *Gemma4Parser) untaggedCall(s string, done bool) (start int, complete bool) {
 	start = p.indexTag(s, gemma4UntaggedCallRe)
-	if start < 0 || len(p.tools) == 0 || p.structured {
+	if start < 0 || p.structured {
 		return -1, false
 	}
 	end := gemma4ToolCallEnd(s[start:], done)
@@ -285,7 +286,12 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 	}
 
 	pending := 0 // how much of the end may still turn into a tag or a call
-	if p.state == Gemma4CollectingContent || p.state == Gemma4CollectingThinking {
+	tags := gemma4TagRe
+	if len(p.tools) == 0 {
+		// Without tools, examples of tool syntax are ordinary text.
+		tags = gemma4ChannelTagRe
+		pending = longestOverlap(bufStr, gemma4ThinkingOpenTag, gemma4ThinkingCloseTag)
+	} else if p.state == Gemma4CollectingContent || p.state == Gemma4CollectingThinking {
 		start, complete := p.untaggedCall(bufStr, done)
 		if complete {
 			// With its tag back, it is a call like any other.
@@ -310,7 +316,7 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		}
 
 		// The first tag counts, so one inside a call's arguments belongs to the call.
-		if at := p.indexTag(bufStr, gemma4TagRe); at >= 0 {
+		if at := p.indexTag(bufStr, tags); at >= 0 {
 			contentBefore, remaining := bufStr[:at], bufStr[at:]
 			if thought, ok := strings.CutPrefix(remaining, gemma4ThinkingOpenTag); ok {
 				remaining = thought
@@ -396,8 +402,10 @@ func (p *Gemma4Parser) eat(done bool) ([]gemma4Event, bool) {
 		thinking, remaining, ended := strings.Cut(bufStr, gemma4ThinkingCloseTag)
 		remaining = strings.TrimLeftFunc(remaining, unicode.IsSpace)
 		// A call can start before the thought is closed, and ends it.
-		if call := p.indexTag(thinking, gemma4ToolCallStartRe); call >= 0 && !p.structured {
-			thinking, remaining, ended = bufStr[:call], bufStr[call:], true
+		if len(p.tools) > 0 && !p.structured {
+			if call := p.indexTag(thinking, gemma4ToolCallStartRe); call >= 0 {
+				thinking, remaining, ended = bufStr[:call], bufStr[call:], true
+			}
 		}
 		if ended {
 			thinking = strings.TrimRightFunc(thinking, unicode.IsSpace)

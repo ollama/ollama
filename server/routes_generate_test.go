@@ -725,6 +725,55 @@ func TestChatHandlerFallbackParserKeepsTextAndToolCalls(t *testing.T) {
 	}
 }
 
+func TestChatHandlerGemma4WithoutTools(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	const example = `<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>`
+	mock := mockRunner{
+		CompletionFn: func(ctx context.Context, r llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
+			fn(llm.CompletionResponse{Content: example})
+			fn(llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonStop})
+			return nil
+		},
+	}
+	s := newServerWithMockRunner(t, &mock)
+	createParserModel(t, s, "gemma4-example", "gemma4")
+
+	for _, tt := range []struct {
+		name   string
+		stream bool
+	}{{"streaming", true}, {"non-streaming", false}} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := createRequest(t, s.ChatHandler, api.ChatRequest{
+				Model:    "gemma4-example",
+				Messages: []api.Message{{Role: "user", Content: "Show a tool call example."}},
+				Stream:   &tt.stream,
+			})
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+			}
+			var content strings.Builder
+			decoder := json.NewDecoder(w.Body)
+			for {
+				var resp api.ChatResponse
+				if err := decoder.Decode(&resp); err == io.EOF {
+					break
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if len(resp.Message.ToolCalls) > 0 {
+					t.Errorf("unexpected tool calls: %v", resp.Message.ToolCalls)
+				}
+				content.WriteString(resp.Message.Content)
+			}
+			if got := content.String(); got != example {
+				t.Errorf("content = %q, want %q", got, example)
+			}
+		})
+	}
+}
+
 func TestChatHandlerHarmonyPreservesStructuralTokens(t *testing.T) {
 	t.Setenv("OLLAMA_CONTEXT_LENGTH", "4096")
 	t.Setenv("OLLAMA_GO_TEMPLATE", "")

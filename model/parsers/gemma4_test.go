@@ -534,7 +534,11 @@ Do not enable "mxfp8" by default.
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			parser := &Gemma4Parser{hasThinkingSupport: true}
-			parser.Init(nil, tt.lastMessage, &api.ThinkValue{Value: tt.thinkingEnabled})
+			var tools []api.Tool
+			if len(tt.expectedToolCalls) > 0 {
+				tools = []api.Tool{gemma4TestStringTool(tt.expectedToolCalls[0].Function.Name)}
+			}
+			parser.Init(tools, tt.lastMessage, &api.ThinkValue{Value: tt.thinkingEnabled})
 
 			content, thinking, toolCalls, err := parser.Add(tt.input, true)
 			if err != nil {
@@ -747,9 +751,45 @@ func TestGemma4Parser_ToolResponseContinuationStartsInThinking(t *testing.T) {
 	}
 }
 
+func TestGemma4ParserToolSyntaxWithoutTools(t *testing.T) {
+	const example = `<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>`
+	for _, tt := range []struct{ thinking, content string }{
+		{"Plan", example},
+		{"Plan", "Example: <|tool_call>not a call<tool_call|>."},
+		{example, "Done."},
+		{"Plan", "call:get_weather{}<tool_call|>"},
+	} {
+		input := "<|channel>thought\n" + tt.thinking + "<channel|>" + tt.content
+		for split := range len(input) + 1 {
+			p := &Gemma4Parser{hasThinkingSupport: true}
+			p.Init(nil, nil, &api.ThinkValue{Value: true})
+			first, thought, calls, err := p.Add(input[:split], false)
+			if err != nil || len(calls) != 0 {
+				t.Fatalf("%q split at %d: calls %v, error %v", input, split, calls, err)
+			}
+			rest, thinking, calls, err := p.Add(input[split:], true)
+			if err != nil || len(calls) != 0 || thought+thinking != tt.thinking || first+rest != tt.content {
+				t.Fatalf("%q split at %d: content %q, thinking %q, calls %v, error %v", input, split, first+rest, thought+thinking, calls, err)
+			}
+		}
+	}
+}
+
+func TestGemma4Parser_StreamsPartialToolTagWithoutTools(t *testing.T) {
+	// Once the prefix cannot be a channel tag, it can be emitted immediately.
+	for _, text := range []string{"Example: <|tool_ca", "Example: call:"} {
+		p := &Gemma4Parser{}
+		p.Init(nil, nil, nil)
+		content, _, calls, err := p.Add(text, false)
+		if err != nil || len(calls) != 0 || content != text {
+			t.Fatalf("got content %q, calls %v, error %v, want %q and no calls", content, calls, err, text)
+		}
+	}
+}
+
 func TestGemma4Parser_StreamingToolCall(t *testing.T) {
 	parser := &Gemma4Parser{hasThinkingSupport: false}
-	parser.Init(nil, nil, nil)
+	parser.Init([]api.Tool{gemma4TestStringTool("get_weather", "location")}, nil, nil)
 
 	chunks := []string{
 		`<|tool_call>`,
@@ -805,7 +845,7 @@ func TestGemma4ParserQuotedMarkers(t *testing.T) {
 	}}}
 	for _, size := range []int{len(input), 1} {
 		p := &Gemma4Parser{}
-		p.Init(nil, nil, nil)
+		p.Init([]api.Tool{gemma4TestStringTool("record card")}, nil, nil)
 		var text strings.Builder
 		var calls []api.ToolCall
 		for i := 0; i < len(input); i += size {
@@ -870,7 +910,7 @@ func TestGemma4Parser_IgnoresExtraToolCallCloseTags(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			parser := &Gemma4Parser{hasThinkingSupport: false}
-			parser.Init(nil, nil, nil)
+			parser.Init([]api.Tool{gemma4TestStringTool("get_weather", "location")}, nil, nil)
 
 			var finalContent strings.Builder
 			var finalToolCalls []api.ToolCall
@@ -941,7 +981,7 @@ func TestGemma4Parser_IgnoresToolResponseBoundaryAfterToolCall(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			parser := &Gemma4Parser{hasThinkingSupport: false}
-			parser.Init(nil, nil, nil)
+			parser.Init([]api.Tool{gemma4TestStringTool("get_weather", "location")}, nil, nil)
 
 			var finalContent strings.Builder
 			var finalToolCalls []api.ToolCall
@@ -972,6 +1012,7 @@ func TestGemma4Parser_StreamingSplitThinkingTag(t *testing.T) {
 	tests := []struct {
 		name             string
 		chunks           []string
+		tools            []api.Tool
 		expectedContent  string
 		expectedThinking string
 	}{
@@ -1000,6 +1041,7 @@ func TestGemma4Parser_StreamingSplitThinkingTag(t *testing.T) {
 		},
 		{
 			name:            "stray_close_tag_before_tool_call",
+			tools:           []api.Tool{gemma4TestStringTool("read")},
 			chunks:          []string{"Reading it.", "<channel|>", "<|tool_call>", "call:read{}<tool_call|>"},
 			expectedContent: "Reading it.",
 		},
@@ -1008,7 +1050,7 @@ func TestGemma4Parser_StreamingSplitThinkingTag(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			parser := &Gemma4Parser{hasThinkingSupport: true}
-			parser.Init(nil, nil, &api.ThinkValue{Value: true})
+			parser.Init(tt.tools, nil, &api.ThinkValue{Value: true})
 
 			var finalContent, finalThinking strings.Builder
 			for i, chunk := range tt.chunks {
@@ -1814,7 +1856,7 @@ func TestParseGemma4ToolCall_RawQuotedStructuralString(t *testing.T) {
 
 func TestGemma4Parser_RepairsObjectLeftOpenInArray(t *testing.T) {
 	parser := &Gemma4Parser{hasThinkingSupport: true}
-	parser.Init(nil, nil, &api.ThinkValue{Value: false})
+	parser.Init([]api.Tool{gemma4TestStringTool("request_user_input")}, nil, &api.ThinkValue{Value: false})
 
 	input := `<|tool_call>call:request_user_input{questions:[{header:<|"|>Scope<|"|>,id:<|"|>scope<|"|>,options:[{label:<|"|>All<|"|>,description:<|"|>Every item<|"|>},{label:<|"|>Some<|"|>,description:<|"|>A subset<|"|>}],question:<|"|>Which items [A or B]?<|"|>]}<tool_call|>`
 	content, _, toolCalls, err := parser.Add(input, true)
@@ -1865,7 +1907,7 @@ func TestGemma4Parser_UnrepairableToolCallReturnsError(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			parser := &Gemma4Parser{hasThinkingSupport: true}
-			parser.Init(nil, nil, &api.ThinkValue{Value: false})
+			parser.Init([]api.Tool{gemma4TestStringTool("request_user_input")}, nil, &api.ThinkValue{Value: false})
 
 			var err error
 			for i, chunk := range tt.chunks {
