@@ -96,6 +96,37 @@ func TestInferenceMissingModelResponses(t *testing.T) {
 	}
 }
 
+func TestEmbedHandlerRejectsNegativeDimensions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	s := &Server{}
+
+	w := createRequest(t, s.EmbedHandler, api.EmbedRequest{
+		Model:      "missing-model",
+		Input:      "hello",
+		Dimensions: -1,
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusBadRequest, w.Body.String())
+	}
+	if got, want := strings.TrimSpace(w.Body.String()), `{"error":"dimensions must be greater than 0"}`; got != want {
+		t.Fatalf("response = %s, want %s", got, want)
+	}
+}
+
+func TestEmbedHandlerAllowsZeroDimensions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	s := &Server{}
+
+	w := createRequest(t, s.EmbedHandler, api.EmbedRequest{
+		Model:      "missing-model",
+		Input:      "hello",
+		Dimensions: 0,
+	})
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusNotFound, w.Body.String())
+	}
+}
+
 func TestLoadedModelLookupReportsCorruptManifest(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	name := model.ParseName("corrupt-manifest")
