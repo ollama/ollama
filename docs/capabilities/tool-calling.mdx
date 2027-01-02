@@ -749,7 +749,6 @@ This loop streams the assistant response, accumulates partial fields, passes the
 
 ## Using functions as tools with Ollama Python SDK
 The Python SDK automatically parses functions as a tool schema so we can pass them directly.
-Schemas can still be passed if needed.
 
 ```python
 from ollama import chat
@@ -772,6 +771,20 @@ def get_temperature(city: str) -> str:
 available_functions = {
   'get_temperature': get_temperature,
 }
-# directly pass the function as part of the tools list
+messages = [{'role': 'user', 'content': 'What is the temperature in New York?'}]
 response = chat(model='qwen3', messages=messages, tools=available_functions.values(), think=True)
 ```
+
+When passing a schema directly, wrap it in Ollama's `function` object. For example, given the JSON `result` of `tools/list` from [Bitpont's hosted MCP server](https://www.bitpont.com/help/ai-agents/connect-bitpont-mcp/), select one tool and map its `inputSchema` to `parameters`.
+
+```python
+def example_tool(result):
+  tool = next(t for t in result['tools'] if t['name'] == 'bitpont_getToolExamples')
+  return {'type': 'function', 'function': {
+    'name': tool['name'],
+    'description': tool.get('description', ''),
+    'parameters': tool['inputSchema'],
+  }}
+```
+
+Pass `tools=[example_tool(result)]` to `chat`. The schema describes the tool. The application still needs to validate the arguments, call the tool and return its result to the model.
