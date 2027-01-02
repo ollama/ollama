@@ -539,6 +539,9 @@ func (w *ResponsesWriter) writeEvent(eventType string, data any) error {
 	if err != nil {
 		return err
 	}
+	if !w.ResponseWriter.Written() {
+		w.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+	}
 	_, err = w.ResponseWriter.Write([]byte(fmt.Sprintf("event: %s\ndata: %s\n\n", eventType, d)))
 	if err != nil {
 		return err
@@ -662,6 +665,12 @@ func (w *WebSearchResponsesWriter) WriteHeaderNow() {
 		w.ResponseWriter.WriteHeader(w.status)
 	}
 	w.ResponseWriter.WriteHeaderNow()
+}
+
+func (w *WebSearchResponsesWriter) Flush() {
+	if w.ResponseWriter.Written() {
+		w.ResponseWriter.Flush()
+	}
 }
 
 func (w *WebSearchResponsesWriter) Status() int {
