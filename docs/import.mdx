@@ -52,6 +52,20 @@ Once you have created your `Modelfile`, use the `ollama create` command to build
 ollama create my-model
 ```
 
+### NVFP4 and FP8 weight scale errors
+
+Some older GGUF files can fail to load after an Ollama upgrade. If the error says
+an NVFP4 or FP8 E4M3 tensor `requires a weight scale`, the current llama.cpp
+loader needs a companion tensor such as `blk.0.attn_q.scale` for
+`blk.0.attn_q.weight`. For some architectures the loader cannot use a scale
+for a particular tensor, even when the file includes it.
+
+Download an updated GGUF from the publisher or choose a different quantization.
+If you converted the model yourself, convert it again from the original weights
+with a current converter that supports the architecture. Reimporting the same
+file does not restore missing scales. Guessing a scale such as `1.0` can change
+the model's output.
+
 ## Sharing your model on ollama.com
 
 You can share any model you have created by pushing it to [ollama.com](https://ollama.com) so that other users can try it out.
