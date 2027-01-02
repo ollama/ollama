@@ -66,6 +66,7 @@ type mockRunner struct {
 	Template     string
 	TemplateFn   func(context.Context, llm.ChatRequest) (string, error)
 	DetokenizeFn func(context.Context, []int) (string, error)
+	EmbeddingFn  func(context.Context, string, [][]byte) ([]float32, int, error)
 	// TokenizeSegmentsFn, if set, tokenizes segmented prompts; otherwise
 	// they are tokenized whole.
 	TokenizeSegmentsFn func(context.Context, string, []llm.PromptSegment) ([]int, error)
@@ -77,6 +78,13 @@ func (m *mockRunner) TokenizeSegments(ctx context.Context, prompt string, segmen
 		return m.TokenizeSegmentsFn(ctx, prompt, segments)
 	}
 	return m.Tokenize(ctx, prompt)
+}
+
+func (m *mockRunner) Embedding(ctx context.Context, input string, media [][]byte) ([]float32, int, error) {
+	if m.EmbeddingFn != nil {
+		return m.EmbeddingFn(ctx, input, media)
+	}
+	return nil, 0, nil
 }
 
 func (m *mockRunner) Completion(ctx context.Context, r llm.CompletionRequest, fn func(r llm.CompletionResponse)) error {
