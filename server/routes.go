@@ -3687,8 +3687,8 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		}
 	}
 
-	if currMsgIdx > 0 {
-		slog.Warn("truncating native chat messages which exceed context length", "truncated", currMsgIdx, "context_length", opts.NumCtx)
+	if dropped := currMsgIdx - len(system); dropped > 0 {
+		slog.Warn("truncating native chat messages which exceed context length", "truncated", dropped, "context_length", opts.NumCtx)
 	}
 
 	system = system[:0]
