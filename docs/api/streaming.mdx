@@ -4,7 +4,7 @@ title: Streaming
 
 Certain API endpoints stream responses by default, such as `/api/generate`. These responses are provided in the newline-delimited JSON format (i.e. the `application/x-ndjson` content type). For example:
 
-```json
+```jsonl
 {"model":"gemma4","created_at":"2025-10-26T17:15:24.097767Z","response":"That","done":false}
 {"model":"gemma4","created_at":"2025-10-26T17:15:24.109172Z","response":"'","done":false}
 {"model":"gemma4","created_at":"2025-10-26T17:15:24.121485Z","response":"s","done":false}
@@ -13,6 +13,8 @@ Certain API endpoints stream responses by default, such as `/api/generate`. Thes
 {"model":"gemma4","created_at":"2025-10-26T17:15:24.155176Z","response":" question","done":false}
 {"model":"gemma4","created_at":"2025-10-26T17:15:24.166576Z","response":"!","done":true, "done_reason": "stop"}
 ```
+
+Each line is a separate JSON object. Network chunks can split a line or contain several lines, so buffer incomplete lines before parsing.
 
 ## Disabling streaming
 
