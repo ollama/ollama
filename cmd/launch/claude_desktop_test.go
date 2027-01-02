@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -820,6 +821,18 @@ func TestWaitForClaudeDesktopExitUsesRunningHook(t *testing.T) {
 	}
 }
 
+func TestWaitForClaudeDesktopExitTimesOutDuringCheck(t *testing.T) {
+	withClaudeDesktopPlatform(t, "darwin")
+	ctx, cancel := context.WithCancel(context.Background())
+	claudeDesktopIsRunning = func(ctx context.Context) (bool, error) {
+		cancel()
+		return false, ctx.Err()
+	}
+	if err := waitForClaudeDesktopExit(ctx); err == nil || !strings.Contains(err.Error(), "did not quit") {
+		t.Fatalf("error = %v, want that Claude did not quit", err)
+	}
+}
+
 func TestClaudeDesktopWindowsOpenDoesNotFallBackToClaudeCommand(t *testing.T) {
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
@@ -1141,6 +1154,72 @@ func TestClaudeDesktopRunRestartsRunningAppWhenConfirmed(t *testing.T) {
 	profile := claudeDesktopReadJSON(t, paths.profile)
 	if profile["chatTabEnabled"] != true {
 		t.Fatalf("chatTabEnabled = %v, want true after Claude shutdown write", profile["chatTabEnabled"])
+	}
+}
+
+// stubClaudeDesktopAppleScript answers for osascript, so tests never look for or quit
+// the real Claude. Claude is running while the returned file exists.
+func stubClaudeDesktopAppleScript(t *testing.T, quit string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the stub is a shell script")
+	}
+	withClaudeDesktopPlatform(t, "darwin")
+	claudeDesktopIsRunning = defaultClaudeDesktopRunning
+	dir := t.TempDir()
+	running := filepath.Join(dir, "running")
+	if err := os.WriteFile(running, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+case "$2" in
+*'runningApplicationsWithBundleIdentifier:"com.anthropic.claudefordesktop"'*) ;;
+*) echo "unexpected script: $2" >&2; exit 1 ;;
+esac
+case "$2" in
+*"terminate()"*) ` + quit + ` ;;
+*) if [ -e "$RUNNING" ]; then echo true; else echo false; fi ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "osascript"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RUNNING", running)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return running
+}
+
+func TestClaudeDesktopDarwinRestart(t *testing.T) {
+	running := stubClaudeDesktopAppleScript(t, `rm "$RUNNING"`)
+	oldOpen := claudeDesktopOpenApp
+	t.Cleanup(func() { claudeDesktopOpenApp = oldOpen })
+	var steps []string
+	step := func(name string) func() error {
+		return func() error {
+			if _, err := os.Stat(running); !os.IsNotExist(err) {
+				t.Errorf("%s before Claude quit", name)
+			}
+			steps = append(steps, name)
+			return nil
+		}
+	}
+	claudeDesktopOpenApp = step("open")
+	if err := restartClaudeDesktop(step("reapply")); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"reapply", "open"}; !slices.Equal(steps, want) {
+		t.Fatalf("steps = %q, want %q", steps, want)
+	}
+}
+
+func TestClaudeDesktopDarwinQuitFailureKeepsProfile(t *testing.T) {
+	stubClaudeDesktopAppleScript(t, `echo "quit was refused" >&2; exit 1`)
+	err := restartClaudeDesktop(func() error {
+		t.Error("changed the profile while Claude was still running")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "quit was refused") {
+		t.Fatalf("error = %v, want the reason from osascript", err)
 	}
 }
 
