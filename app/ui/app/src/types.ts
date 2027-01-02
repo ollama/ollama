@@ -22,8 +22,6 @@ export type Block = {
   // A tool: waiting, running, done, failed, denied or skipped. A notice:
   // running, done, failed or skipped.
   state?: string;
-  // away says a command went on in the background.
-  away?: boolean;
   output?: string;
   review?: Review;
   patch?: string;

@@ -58,8 +58,6 @@ type Block struct {
 	Always string `json:"always,omitempty"`
 	// Changes are the files the reply an end block closes changed.
 	Changes []Changed `json:"changes,omitempty"`
-	// Away says a command went on in the background.
-	Away bool `json:"away,omitempty"`
 	// told says the model was told where a user block's files are, and missed
 	// that it hasn't got the message, and won't if its reply stops or fails first.
 	told, missed bool
@@ -281,7 +279,7 @@ func newChats(events *Events, saved func(string, bool), client *api.Client, web 
 func (cs *chats) finish(v *view) {
 	v.writing = nil
 	for i := range v.blocks {
-		if b := &v.blocks[i]; (b.Kind == "tool" || b.Kind == "notice") && (b.State == "running" || b.State == "waiting") && !v.away(b.ID) {
+		if b := &v.blocks[i]; (b.Kind == "tool" || b.Kind == "notice") && (b.State == "running" || b.State == "waiting") {
 			// One the person stopped, with the reply, did run.
 			stopped := b.Kind == "tool" && b.State == "running" && v.info.Status == "stopped"
 			b.State = "skipped"
@@ -458,7 +456,7 @@ func (cs *chats) mark(id string, pinned, archived bool) error {
 	if v == nil {
 		return errors.New("that chat is gone")
 	}
-	if archived && (v.turn != nil || len(v.jobs) > 0) {
+	if archived && v.turn != nil {
 		return errWorking
 	}
 	v.info.Pinned, v.info.Archived = pinned && !archived, archived
@@ -508,7 +506,7 @@ func (cs *chats) changed(v *view) {
 }
 
 // stir keeps the computer awake while a chat works. While all there is waits
-// for the person, or runs in the background, it may sleep.
+// for the person, it may sleep.
 func (cs *chats) stir() {
 	working := false
 	for _, v := range cs.views {

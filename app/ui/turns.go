@@ -44,9 +44,6 @@ type conversation struct {
 	// queue are messages sent while the chat worked, which the model hasn't
 	// got to.
 	queue []queued
-	// news is what the model hasn't heard yet, and hears at its next step, or
-	// with the next message.
-	news []news
 	// used is how much of the model's window the conversation takes, in
 	// tokens, or 0 if that isn't known, and system and tools how much of it
 	// Ollama's instructions and tools do.
@@ -58,29 +55,14 @@ type conversation struct {
 	outputs tools.ShellOutputs
 }
 
-// said is one of the person's messages: what the model saw before it, so the
-// chat can go back to it, and the news it heard with it.
+// said is one of the person's messages, and what the model saw before it, so
+// the chat can go back to it.
 type said struct {
 	block string
 	// before is nil and known false in a chat from history, where the
 	// blocks say what there is to say.
 	before        []api.Message
 	known, whited bool
-	news          []news
-}
-
-// news is how a command that ran in the background ended, by its block.
-type news struct {
-	block, text string
-}
-
-// inWords is news as the model hears it.
-func inWords(all []news) string {
-	var texts []string
-	for _, n := range all {
-		texts = append(texts, n.text)
-	}
-	return "[" + strings.Join(texts, " ") + "]"
 }
 
 // turn is one message and everything the agent does after it.
@@ -304,11 +286,6 @@ func (cs *chats) take(v *view, t *turn, messages []api.Message) []api.Message {
 		if v.turn != t || t.stopped {
 			return nil
 		}
-		if len(v.news) > 0 {
-			taken = append(taken, api.Message{Role: "user", Content: inWords(v.news)})
-			last := v.said[len(v.said)-1]
-			last.news, v.news = append(last.news, v.news...), nil
-		}
 		fits := func(q queued) bool {
 			same := q.p.Model == v.info.Model && q.p.Effort == v.info.Effort && q.p.Agent == t.p.Agent && q.p.WebSearch == t.p.WebSearch
 			sees := t.sees || !slices.ContainsFunc(q.m.files, func(f Attached) bool { return isImage(f.data) })
@@ -387,9 +364,8 @@ func (cs *chats) takeBack(id, item string) []Queued {
 	return back
 }
 
-// halt stops what a chat has done since one of its blocks: its turn, and then the
-// commands that went on in the background. It waits for them to end.
-func (cs *chats) halt(ctx context.Context, v *view, block string) error {
+// halt stops a chat's turn, and waits for it to end.
+func (cs *chats) halt(ctx context.Context, v *view) error {
 	cs.mu.Lock()
 	t := v.turn
 	if t != nil {
@@ -399,18 +375,10 @@ func (cs *chats) halt(ctx context.Context, v *view, block string) error {
 		t.cancel()
 	}
 	cs.mu.Unlock()
-	if t != nil {
-		if err := await(ctx, t.done); err != nil {
-			return err
-		}
+	if t == nil {
+		return nil
 	}
-	cs.mu.Lock()
-	var commands []chan struct{}
-	if from := v.at(block); from >= 0 {
-		commands = v.stopCommands(v.blocks[from:])
-	}
-	cs.mu.Unlock()
-	return await(ctx, commands...)
+	return await(ctx, t.done)
 }
 
 // await waits for what was stopped to end.
@@ -460,7 +428,7 @@ func (cs *chats) edit(ctx context.Context, id, block string, m message, p Prefs)
 	if err != nil {
 		return err
 	}
-	if err := cs.halt(ctx, v, block); err != nil {
+	if err := cs.halt(ctx, v); err != nil {
 		return err
 	}
 	cs.mu.Lock()
@@ -476,13 +444,7 @@ func (cs *chats) edit(ctx context.Context, id, block string, m message, p Prefs)
 	if v.messages, v.whited = slices.Clone(s.before), s.whited; !s.known {
 		v.messages, v.whited = earlier(toChat(v.info, v.blocks[:from]).Messages), false
 	}
-	// What it heard since of a command from before, it hasn't now.
-	var again []news
-	for _, s := range v.said[at:] {
-		again = append(again, s.news...)
-	}
 	v.blocks, v.said = slices.Clone(v.blocks[:from]), slices.Clone(v.said[:at])
-	v.news = slices.DeleteFunc(append(again, v.news...), func(n news) bool { return v.block(n.block) == nil })
 	if at == 0 {
 		v.info.First = ""
 		if v.auto {
@@ -625,8 +587,7 @@ func (cs *chats) approve(id, block string, allow, always bool) error {
 	return nil
 }
 
-// remove stops a chat's turn and commands, and forgets the chat, which it
-// returns.
+// remove stops a chat's turn, and forgets the chat, which it returns.
 func (cs *chats) remove(id string) *view {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
@@ -636,7 +597,6 @@ func (cs *chats) remove(id string) *view {
 		v.turn.cancel()
 	}
 	if v != nil {
-		v.stopCommands(v.blocks)
 		v.outputs.Clear()
 	}
 	delete(cs.views, id)
@@ -683,7 +643,7 @@ func (cs *chats) restore(ctx context.Context, v *view) error {
 	return nil
 }
 
-// close stops every turn and command, and waits a little for them to end.
+// close stops every turn, and waits a little for them to end.
 func (cs *chats) close() {
 	cs.mu.Lock()
 	var done []chan struct{}
@@ -696,7 +656,6 @@ func (cs *chats) close() {
 			t.cancel()
 			done = append(done, t.done)
 		}
-		done = append(done, v.stopCommands(v.blocks)...)
 	}
 	cs.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -723,11 +682,8 @@ func (cs *chats) run(ctx context.Context, v *view, t *turn, c chat, m message, h
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	defer close(t.done)
-	if b := v.block(t.message); result == nil || b.missed {
-		// The model never got it, or the news with it.
-		last := v.said[len(v.said)-1]
-		v.news, last.news = append(last.news, v.news...), nil
-	} else {
+	// Without a result, or if it's missed, the model never got the message.
+	if b := v.block(t.message); result != nil && !b.missed {
 		v.messages, v.whited = result.Messages, true
 		if v.stats != nil && !t.stopped {
 			v.stats.Reason = result.Latest.DoneReason
@@ -907,10 +863,6 @@ func (cs *chats) agent(ctx context.Context, v *view, t *turn, c chat, m message,
 	user.Images = onWhite(user.Images)
 	cs.mu.Lock()
 	v.block(t.message).told = t.p.Agent
-	if len(v.news) > 0 {
-		user.Content = strings.TrimSpace(user.Content + "\n\n" + inWords(v.news))
-		v.said[len(v.said)-1].news, v.news = v.news, nil
-	}
 	cs.mu.Unlock()
 	opts.Messages, opts.NewMessages, opts.SkillName = history, []api.Message{user}, skillIn(s.Skills, m.text)
 	for {
@@ -1067,7 +1019,7 @@ func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, a
 	}
 	s.Tools = &agent.Registry{}
 	if p.Agent {
-		for _, tool := range []agent.Tool{&tools.Read{Outputs: &k.v.outputs}, &editTool{keeper: k}, &writeTool{keeper: k}, &commandTool{Bash: tools.Bash{Outputs: &k.v.outputs, Timeout: -1}, cs: cs, v: k.v}, &openFolder{cs, k.v, k.t}} {
+		for _, tool := range []agent.Tool{&tools.Read{Outputs: &k.v.outputs}, &editTool{keeper: k}, &writeTool{keeper: k}, &commandTool{Bash: tools.Bash{Outputs: &k.v.outputs}, cs: cs, v: k.v}, &openFolder{cs, k.v, k.t}} {
 			s.Tools.Register(tool)
 		}
 	}
@@ -1224,10 +1176,6 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 		b := v.block(v.calls[p.ToolCallID])
 		if b == nil {
 			b = cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "", nil, "")
-		}
-		if v.away(b.ID) {
-			// It shows as it runs on, until it ends.
-			break
 		}
 		j := v.jobs[b.ID]
 		delete(v.jobs, b.ID)

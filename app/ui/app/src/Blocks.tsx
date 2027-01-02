@@ -19,7 +19,6 @@ import { changed } from "./motion";
 import { Counts, Diff, filesChanged } from "./Side";
 import {
   agentMode,
-  commandTo,
   again,
   approve,
   asks,
@@ -33,6 +32,7 @@ import {
   signIn,
   skipWeb,
   startEditing,
+  stopCommand,
   useStore,
   waiting,
 } from "./store";
@@ -110,7 +110,7 @@ export function Thread({ chat, blocks }: { chat: Summary; blocks: Block[] }) {
   if (came.current.words !== words) came.current = { words, at: Date.now() };
   const quiet = useAfter(came.current.at, quietWait, working && !!words);
   const running = blocks.some(
-    (b) => b.kind === "tool" && b.state === "running" && !b.away,
+    (b) => b.kind === "tool" && b.state === "running",
   );
   const ran = useRef({ running, at: 0 });
   if (ran.current.running !== running)
@@ -1387,7 +1387,7 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
   if (!many) return row(steps[0]);
 
   const running = steps.filter((s) => s.live || s.block.state === "running");
-  const now = running.findLast((s) => !s.block.away) ?? running.at(-1);
+  const now = running.at(-1);
   return (
     <div className="flex min-w-0 flex-col items-start gap-2">
       <button
@@ -1429,7 +1429,7 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
 }, sameSteps);
 
 // Show the tail of a long-running call until its full output is open.
-// A command can be stopped or sent to the background in either view.
+// A command can be stopped in either view.
 function Live({
   block: b,
   expanded,
@@ -1444,18 +1444,11 @@ function Live({
   const [shown] = useState(Date.now);
   const start = b.time ?? shown;
   const out = !expanded && b.output?.trimEnd();
-  const long = useAfter(start, b.output || b.away ? 700 : 3000, true);
+  const long = useAfter(start, b.output ? 700 : 3000, true);
   const now = useNow(developer);
   const controls = toolOf(b.name) === "bash" && !!chat;
-  const status = [
-    b.away && "In the background",
-    developer && elapsed(start, now),
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const status = developer && elapsed(start, now);
   if (!long || (!out && !controls && !status)) return null;
-  const quiet =
-    "rounded-[6px] px-1.5 py-0.5 text-text2 hover:bg-active hover:text-ink";
   return (
     <div
       className={`animate-fade ${expanded ? "-mt-1.5" : "rounded-[10px] bg-hover px-3 py-2"} ${inList ? "mx-3 mb-3" : "w-full"}`}
@@ -1477,21 +1470,11 @@ function Live({
           className={`-mr-1.5 flex flex-wrap items-center gap-1 text-[12px] text-muted tabular-nums ${out ? "mt-1.5" : ""}`}
         >
           <span className="flex-1">{status}</span>
-          {controls && !b.away && (
-            <button
-              type="button"
-              title="Let the reply go on while it runs"
-              onClick={() => commandTo(chat, b.id, "background")}
-              className={quiet}
-            >
-              Run in background
-            </button>
-          )}
           {controls && (
             <button
               type="button"
-              onClick={() => commandTo(chat, b.id, "stop")}
-              className={quiet}
+              onClick={() => stopCommand(chat, b.id)}
+              className="rounded-[6px] px-1.5 py-0.5 text-text2 hover:bg-active hover:text-ink"
             >
               Stop
             </button>

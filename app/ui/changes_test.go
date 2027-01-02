@@ -485,7 +485,7 @@ func TestEditFromHistory(t *testing.T) {
 	snap := handle[Snapshot](t, s, "chat.open", map[string]string{"id": chat.ID})
 	handle[any](t, s, "chat.edit", map[string]any{"id": chat.ID, "block": snap.Blocks[3].ID, "text": "instead"})
 	waitDone(t, s, chat.ID)
-	if req := fake.last(); !strings.Contains(req, "first") || strings.Contains(req, "second") || strings.Contains(req, "third") || !strings.Contains(req, "instead") {
+	if req := fake.last(); !strings.Contains(req, `"first"`) || strings.Contains(req, `"second"`) || strings.Contains(req, `"third"`) || !strings.Contains(req, `"instead"`) {
 		t.Errorf("the model heard %s", req)
 	}
 }
