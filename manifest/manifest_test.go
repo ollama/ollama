@@ -544,6 +544,30 @@ func TestRemoveNamedByDigestReference(t *testing.T) {
 	}
 }
 
+func TestRemoveDigestChecksOtherManifestsBeforeUnlinking(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	name := model.ParseName("example")
+	if err := WriteManifest(name, Layer{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	m, err := ParseNamedManifest(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteManifestData(model.ParseName("broken"), []byte("{")); err != nil {
+		t.Fatal(err)
+	}
+
+	digestRef := strings.Replace(m.BlobDigest(), ":", "-", 1)
+	if _, err := RemoveNamed(model.ParseName(digestRef)); err == nil {
+		t.Fatal("expected digest removal to fail with an unreadable manifest")
+	}
+	if _, err := ParseNamedManifest(name); err != nil {
+		t.Fatalf("expected original name and blob to remain readable: %v", err)
+	}
+}
+
 func TestSelectManifestUsesRunnerPreference(t *testing.T) {
 	ml := Manifest{
 		SchemaVersion: 2,
@@ -988,6 +1012,55 @@ func TestRemoveNamedRemovesUnreferencedManifestBlob(t *testing.T) {
 
 	if _, err := os.Stat(blobPath); !os.IsNotExist(err) {
 		t.Fatalf("manifest blob still exists: %v", err)
+	}
+}
+
+func TestRemoveNamedPreservesBlobsWhenAnotherManifestIsCorrupt(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	shared := Layer{Digest: writeManifestBlobForTest(t, []byte("shared weights"))}
+	a, b := model.ParseName("example-a"), model.ParseName("example-b")
+	for _, name := range []model.Name{a, b} {
+		config := Layer{Digest: writeManifestBlobForTest(t, []byte(name.String()))}
+		if err := WriteManifest(name, config, []Layer{shared}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	path, err := V2PathForName(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if removed, err := RemoveNamed(b); err != nil || len(removed) != 0 {
+		t.Fatalf("removing healthy model: removed = %v, err = %v", removed, err)
+	}
+	if _, err := ResolvePathForName(b); !os.IsNotExist(err) {
+		t.Fatalf("healthy name still present or unexpected error: %v", err)
+	}
+	blob, err := BlobsPath(shared.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(blob); err != nil {
+		t.Fatalf("shared blob missing: %v", err)
+	}
+
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RemoveNamed(a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(blob); !os.IsNotExist(err) {
+		t.Fatalf("expected unreferenced blob to be removed, got %v", err)
 	}
 }
 
