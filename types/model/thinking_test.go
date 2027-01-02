@@ -80,7 +80,7 @@ func TestThinkingDisabled(t *testing.T) {
 func TestThinkValueJSON(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
-		value *ThinkValue
+		value any
 		want  string
 	}{
 		{"false", &ThinkValue{Value: false}, `false`},
@@ -88,6 +88,10 @@ func TestThinkValueJSON(t *testing.T) {
 		{"level", &ThinkValue{Value: "xhigh"}, `"xhigh"`},
 		{"unset", &ThinkValue{}, `null`},
 		{"nil pointer", (*ThinkValue)(nil), `null`},
+		{"false by value", ThinkValue{Value: false}, `false`},
+		{"true by value", ThinkValue{Value: true}, `true`},
+		{"level by value", ThinkValue{Value: "xhigh"}, `"xhigh"`},
+		{"unset by value", ThinkValue{}, `null`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := json.Marshal(tt.value)
