@@ -912,3 +912,162 @@ func TestChatPromptNemoChonkDeveloperIsSystem(t *testing.T) {
 		t.Errorf("developer prompt %q, system prompt %q", dev, sys)
 	}
 }
+
+func toolCallMessage(ids ...string) api.Message {
+	msg := api.Message{Role: "assistant"}
+	for _, id := range ids {
+		msg.ToolCalls = append(msg.ToolCalls, api.ToolCall{ID: id, Function: api.ToolCallFunction{
+			Name:      "get_weather",
+			Arguments: testArgs(map[string]any{"city": "city " + id}),
+		}})
+	}
+	return msg
+}
+
+func toolResult(id, content string) api.Message {
+	return api.Message{Role: "tool", ToolCallID: id, ToolName: "get_weather", Content: content}
+}
+
+func TestChatMessagesForRequestToolResultOrder(t *testing.T) {
+	user := api.Message{Role: "user", Content: "next"}
+
+	tests := []struct {
+		name string
+		msgs []api.Message
+		want []string // tool result contents, in order
+	}{
+		{
+			name: "in order",
+			msgs: []api.Message{toolCallMessage("a", "b"), toolResult("a", "A"), toolResult("b", "B")},
+			want: []string{"A", "B"},
+		},
+		{
+			name: "out of order",
+			msgs: []api.Message{toolCallMessage("a", "b", "c"), toolResult("c", "C"), toolResult("a", "A"), toolResult("b", "B")},
+			want: []string{"A", "B", "C"},
+		},
+		{
+			name: "each turn on its own",
+			msgs: []api.Message{
+				toolCallMessage("a", "b"), toolResult("b", "B1"), toolResult("a", "A1"),
+				toolCallMessage("b", "a"), toolResult("a", "A2"), toolResult("b", "B2"), user,
+			},
+			want: []string{"A1", "B1", "B2", "A2"},
+		},
+		{
+			// as the OpenAI API passes on text and image parts
+			name: "result split over messages",
+			msgs: []api.Message{toolCallMessage("a", "b"), toolResult("b", "B1"), toolResult("b", "B2"), toolResult("a", "A1"), toolResult("a", "A2")},
+			want: []string{"A1", "A2", "B1", "B2"},
+		},
+		{
+			name: "no ids",
+			msgs: []api.Message{toolCallMessage("", ""), toolResult("", "B"), toolResult("", "A")},
+			want: []string{"B", "A"},
+		},
+		{
+			name: "result without id",
+			msgs: []api.Message{toolCallMessage("a", "b"), toolResult("b", "B"), toolResult("", "A")},
+			want: []string{"B", "A"},
+		},
+		{
+			name: "result with unknown id",
+			msgs: []api.Message{toolCallMessage("a", "b"), toolResult("b", "B"), toolResult("a", "A"), toolResult("x", "X")},
+			want: []string{"B", "A", "X"},
+		},
+		{
+			name: "call without result",
+			msgs: []api.Message{toolCallMessage("a", "b", "c"), toolResult("b", "B"), toolResult("a", "A")},
+			want: []string{"A", "B"},
+		},
+		{
+			name: "calls share an id",
+			msgs: []api.Message{toolCallMessage("a", "b", "a"), toolResult("b", "B"), toolResult("a", "A")},
+			want: []string{"B", "A"},
+		},
+		{
+			name: "call answered twice",
+			msgs: []api.Message{toolCallMessage("a", "b"), toolResult("b", "B1"), toolResult("a", "A"), toolResult("b", "B2")},
+			want: []string{"B1", "A", "B2"},
+		},
+		{
+			name: "results interrupted by another message",
+			msgs: []api.Message{toolCallMessage("a", "b"), toolResult("b", "B"), user, toolResult("a", "A")},
+			want: []string{"B", "A"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			saved := []api.Message{toolCallMessage("a", "b"), toolResult("b", "saved B"), toolResult("a", "saved A")}
+			m := &Model{System: "system", Messages: slices.Clone(saved)}
+			request := slices.Clone(tt.msgs)
+
+			var got []string
+			for _, msg := range chatMessagesForRequest(m, request) {
+				if msg.Role == "tool" {
+					got = append(got, msg.Content)
+				}
+			}
+			if diff := cmp.Diff(append([]string{"saved A", "saved B"}, tt.want...), got); diff != "" {
+				t.Errorf("tool results mismatch (-want +got):\n%s", diff)
+			}
+			if !reflect.DeepEqual(request, tt.msgs) {
+				t.Errorf("request messages were modified: %+v", request)
+			}
+			if !reflect.DeepEqual(m.Messages, saved) {
+				t.Errorf("model messages were modified: %+v", m.Messages)
+			}
+		})
+	}
+}
+
+// Results sent in call order must render exactly as before, and results sent in
+// another order must render the same way, including the media they carry.
+func TestChatPromptToolResultOrder(t *testing.T) {
+	call := toolCallMessage("a", "b")
+	resultA, resultB := toolResult("a", "sunny"), toolResult("b", "rain")
+	user := api.Message{Role: "user", Content: "Weather?"}
+
+	for _, renderer := range []string{
+		"cohere", "deepseek-v41", "deepseek3.1", "functiongemma", "gemma4", "glimmer", "glm-4.7",
+		"glm-5.3", "lfm3", "nemochonk", "olmo3.1", "qwen3-coder", "qwen3-vl-instruct", "qwen3.5", "qwen3.8", "qwen4",
+	} {
+		t.Run(renderer, func(t *testing.T) {
+			want, err := renderers.RenderWithRenderer(renderer, []api.Message{user, call, resultA, resultB}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			m := &Model{Config: testConfigWithRenderer(renderer)}
+			opts := api.DefaultOptions()
+			for _, results := range [][]api.Message{{resultA, resultB}, {resultB, resultA}} {
+				msgs := chatMessagesForRequest(m, append([]api.Message{user, call}, results...))
+				got, _, _, err := chatPrompt(t.Context(), m, nil, &opts, msgs, nil, nil, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Errorf("%s first: prompt mismatch (-want +got):\n%s", results[0].Content, diff)
+				}
+			}
+		})
+	}
+
+	t.Run("images", func(t *testing.T) {
+		resultA.Images = []api.ImageData{[]byte("img-a")}
+		resultB.Images = []api.ImageData{[]byte("img-b")}
+		m := &Model{Config: testConfigWithRenderer("qwen3-vl-instruct")}
+		opts := api.DefaultOptions()
+		msgs := chatMessagesForRequest(m, []api.Message{user, call, resultB, resultA})
+		prompt, media, _, err := chatPrompt(t.Context(), m, nil, &opts, msgs, nil, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(media) != 2 || string(media[0].Data) != "img-a" || string(media[1].Data) != "img-b" {
+			t.Errorf("media out of order: %+v", media)
+		}
+		if a, b := strings.Index(prompt, "[img-0] sunny"), strings.Index(prompt, "[img-1] rain"); a < 0 || b < a {
+			t.Errorf("images do not match their results: %q", prompt)
+		}
+	})
+}

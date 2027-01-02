@@ -28,6 +28,45 @@ func promptTokenizer(r llm.LlamaServer) tokenizeFunc {
 	}
 }
 
+// sortParallelToolResults sorts tool results to match the calls they answer.
+// APIs identify a result by its call ID and accept results in any order, but
+// most prompt formats leave the ID out, so a model sees only their order. A
+// call may be unanswered, but if an ID is missing, unknown or used twice, the
+// results stay as sent.
+func sortParallelToolResults(msgs []api.Message) {
+	for i, msg := range msgs {
+		position := make(map[string]int, len(msg.ToolCalls))
+		for j, call := range msg.ToolCalls {
+			if call.ID != "" {
+				position[call.ID] = j
+			}
+		}
+		if len(position) < 2 || len(position) != len(msg.ToolCalls) {
+			continue
+		}
+
+		end, paired := i+1, true
+		answered := make(map[string]bool, len(position))
+		for ; end < len(msgs) && msgs[end].Role == "tool"; end++ {
+			id := msgs[end].ToolCallID
+			if answered[id] && msgs[end-1].ToolCallID == id {
+				continue // another part of the same result
+			}
+			if _, ok := position[id]; !ok || answered[id] {
+				paired = false
+			}
+			answered[id] = true
+		}
+		if !paired {
+			continue
+		}
+
+		slices.SortStableFunc(msgs[i+1:end], func(a, b api.Message) int {
+			return position[a.ToolCallID] - position[b.ToolCallID]
+		})
+	}
+}
+
 // chatPrompt accepts a list of messages and returns the prompt and media that should be used for the next chat turn.
 // chatPrompt truncates any messages that exceed the context window of the model, making sure to always include 1) the
 // latest message and 2) system messages
