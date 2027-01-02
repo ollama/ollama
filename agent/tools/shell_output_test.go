@@ -245,6 +245,60 @@ func TestShellLogDistinctPrefixesAndEviction(t *testing.T) {
 	}
 }
 
+func TestShellLogStalePrefix(t *testing.T) {
+	// An unlinked handle can still match "second". An empty suffix forces
+	// the prefix to be saved at finish instead of during a write.
+	for _, suffix := range []string{"third", "second", ""} {
+		t.Run("abc-"+suffix, func(t *testing.T) {
+			var outputs ShellOutputs
+			defer outputs.Close()
+			captureLog(t, &outputs, "abc-first")
+			second := captureLog(t, &outputs, "abc-second")
+			log := shellLog{outputs: &outputs, threshold: 1}
+			log.Write([]byte("abc-"))
+			if suffix != "" && runtime.GOOS != "windows" {
+				if err := os.Remove(second.path); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := outputs.files[1].file.Truncate(0); err != nil {
+				t.Fatal(err)
+			}
+			if suffix != "" {
+				log.Write([]byte(suffix))
+			}
+			got := log.finish()
+			if data, err := os.ReadFile(got.path); err != nil || string(data) != "abc-"+suffix {
+				t.Fatalf("saved log = %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestShellLogPrefixCopyFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	var outputs ShellOutputs
+	defer outputs.Close()
+	captureLog(t, &outputs, "abc-first")
+	log := shellLog{outputs: &outputs, threshold: 1}
+	log.Write([]byte("abc-"))
+	// The path still matches, but reading the prefix will fail.
+	if err := outputs.files[0].file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	log.Write([]byte("next"))
+	if log.pending.file != nil {
+		t.Error("failed copy left a file attached to the stream")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Errorf("expected only the original log, got %v, %v", entries, err)
+	}
+	if got := log.finish(); got.path != "" {
+		t.Fatalf("saved a log without its prefix: %s", got.path)
+	}
+}
+
 func TestShellOutputLargeLog(t *testing.T) {
 	var outputs ShellOutputs
 	defer outputs.Close()

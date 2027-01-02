@@ -94,34 +94,49 @@ func (o *ShellOutputs) evict() {
 	removeShellLog(old.file)
 }
 
-// A new stream may share a prefix with a retained file. Stream that prefix
-// from its handle unless the budget requires evicting the source itself.
-func (o *ShellOutputs) materialize(p *pendingLog, source savedLog) bool {
+func (o *ShellOutputs) materialize(p *pendingLog) bool {
+	// Prefer the newest intact match so older logs can be evicted first.
+	var source savedLog
+	if p.size > 0 {
+		for _, log := range slices.Backward(p.matches) {
+			if log.current() {
+				source = log
+				break
+			}
+		}
+		if source.file == nil {
+			return false
+		}
+	}
 	f, err := os.CreateTemp("", "ollama-output-*.log")
 	if err != nil {
 		return false
 	}
-	p.file = f
-	if p.size == 0 {
-		return true
-	}
-	if !source.current() {
+	if p.size > 0 && o.copyPrefix(f, source, p.size) != nil {
+		removeShellLog(f)
 		return false
 	}
-	for o.used+p.size > o.limit() && o.files[0].file != source.file {
+	p.file = f
+	return true
+}
+
+// Stream the prefix from its handle unless the budget requires evicting
+// the source itself.
+func (o *ShellOutputs) copyPrefix(f *os.File, source savedLog, size int64) error {
+	for o.used+size > o.limit() && o.files[0].file != source.file {
 		o.evict()
 	}
-	if o.used+p.size > o.limit() {
-		buf := make([]byte, p.size)
+	if o.used+size > o.limit() {
+		buf := make([]byte, size)
 		if _, err := source.file.ReadAt(buf, 0); err != nil {
-			return false
+			return err
 		}
 		o.evict()
-		_, err = f.Write(buf)
-	} else {
-		_, err = io.CopyN(f, io.NewSectionReader(source.file, 0, p.size), p.size)
+		_, err := f.Write(buf)
+		return err
 	}
-	return err == nil
+	_, err := io.CopyN(f, io.NewSectionReader(source.file, 0, size), size)
+	return err
 }
 
 func (o *ShellOutputs) write(p *pendingLog, data []byte) int {
@@ -132,18 +147,20 @@ func (o *ShellOutputs) write(p *pendingLog, data []byte) int {
 	}
 	data = data[:min(int64(len(data)), o.limit()-p.size)]
 	if p.file == nil {
-		var source savedLog
-		if len(p.matches) > 0 {
-			source = p.matches[len(p.matches)-1]
-			p.matches = slices.DeleteFunc(p.matches, func(log savedLog) bool {
-				return !p.matchesBytes(log, data)
-			})
+		// If none match this chunk, keep all candidates for the prefix.
+		matches := p.matches[:0]
+		for _, log := range p.matches {
+			if p.matchesBytes(log, data) && log.current() {
+				matches = append(matches, log)
+			}
 		}
-		if len(p.matches) > 0 {
+		if len(matches) > 0 {
+			p.matches = matches
 			p.size += int64(len(data))
 			return len(data)
 		}
-		if !o.materialize(p, source) {
+		if !o.materialize(p) {
+			p.matches = nil
 			return 0
 		}
 	}
@@ -168,10 +185,7 @@ func (o *ShellOutputs) finish(p *pendingLog) string {
 				return log.file.Name()
 			}
 		}
-		if len(p.matches) == 0 || !o.materialize(p, p.matches[len(p.matches)-1]) {
-			if p.file != nil {
-				removeShellLog(p.file)
-			}
+		if len(p.matches) == 0 || !o.materialize(p) {
 			return ""
 		}
 	}
