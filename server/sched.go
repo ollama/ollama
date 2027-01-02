@@ -123,11 +123,12 @@ var ErrMaxQueue = errors.New("server busy, please try again.  maximum pending re
 
 func InitScheduler(ctx context.Context) *Scheduler {
 	maxQueue := envconfig.MaxQueue()
+	internalQueue := max(1, maxQueue)
 	sched := &Scheduler{
 		pendingReqCh:    make(chan *LlmRequest, maxQueue),
-		finishedReqCh:   make(chan *LlmRequest, maxQueue),
-		expiredCh:       make(chan *runnerRef, maxQueue),
-		unloadedCh:      make(chan any, maxQueue),
+		finishedReqCh:   make(chan *LlmRequest, internalQueue),
+		expiredCh:       make(chan *runnerRef, internalQueue),
+		unloadedCh:      make(chan any, internalQueue),
 		cachePruneCh:    make(chan struct{}, 1),
 		loaded:          make(map[string]*runnerRef),
 		newServerFn:     llm.NewLlamaServer,
@@ -451,7 +452,13 @@ func (s *Scheduler) processCompleted(ctx context.Context) {
 						runner.expireTimer.Stop()
 						runner.expireTimer = nil
 					}
-					s.expiredCh <- runner
+					// This loop also drains expiredCh, so it cannot wait to send.
+					go func() {
+						select {
+						case s.expiredCh <- runner:
+						case <-ctx.Done():
+						}
+					}()
 				} else if runner.expireTimer == nil {
 					slog.Debug("runner with non-zero duration has gone idle, adding timer", "runner", runner, "duration", runner.sessionDuration)
 					runner.expireTimer = time.AfterFunc(runner.sessionDuration, func() {

@@ -1499,6 +1499,96 @@ func TestSchedAlreadyCanceled(t *testing.T) {
 	require.Empty(t, scenario1a.req.successCh)
 }
 
+func TestSchedZeroQueueDoesNotBlockExpiration(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_QUEUE", "0")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	s := InitScheduler(ctx)
+	runner := &runnerRef{
+		modelKey:        "model",
+		refCount:        1,
+		sessionDuration: 0,
+	}
+	s.loaded["model"] = runner
+	unloaded := make(chan struct{})
+	runner.unloaded = func() {
+		close(unloaded)
+	}
+
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	reqCancel()
+	req := &LlmRequest{
+		ctx:   reqCtx,
+		model: &Model{ModelPath: "model"},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		s.processCompleted(ctx)
+		close(done)
+	}()
+
+	s.finishedReqCh <- req
+
+	select {
+	case <-unloaded:
+	case <-time.After(100 * time.Millisecond):
+		cancel()
+		t.Fatal("scheduler completion loop blocked while expiring an idle runner")
+	}
+	<-s.unloadedCh
+	cancel()
+	<-done
+}
+
+func TestSchedZeroQueueExpiresTwoFinishedRunners(t *testing.T) {
+	t.Setenv("OLLAMA_MAX_QUEUE", "0")
+
+	// After the first completion, select can choose either the second
+	// completion or the first expiration. Exercise that choice repeatedly.
+	for range 32 {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := InitScheduler(ctx)
+			reqCtx, finishRequests := context.WithCancel(ctx)
+			for _, key := range []string{"model-a", "model-b"} {
+				runner := &runnerRef{modelKey: key, sessionDuration: time.Minute}
+				s.loaded[key] = runner
+				req := &LlmRequest{
+					ctx:             reqCtx,
+					model:           &Model{ModelPath: key},
+					successCh:       make(chan *runnerRef, 1),
+					sessionDuration: &api.Duration{Duration: 0},
+				}
+				req.useLoadedRunner(runner, s.finishedReqCh)
+			}
+			finishRequests()
+			// One finished request fills the channel and the other waits to send.
+			synctest.Wait()
+			go s.processCompleted(ctx)
+
+			for i := range 2 {
+				synctest.Wait()
+				select {
+				case <-s.unloadedCh:
+				default:
+					// Release a blocked sender so a regression fails cleanly.
+					select {
+					case <-s.expiredCh:
+					default:
+					}
+					t.Fatalf("completion loop stopped after unloading %d of 2 runners", i)
+				}
+			}
+		})
+		if t.Failed() {
+			return
+		}
+	}
+}
+
 // hasLoadedRunner is a test helper that checks if any runner is loaded.
 func hasLoadedRunner(s *Scheduler) bool {
 	s.loadedMu.Lock()
