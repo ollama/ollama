@@ -1405,6 +1405,60 @@ func TestToChatCompletion_FinishReasonPrecedence(t *testing.T) {
 	if got := *ToChatCompletion("test-id", newToolCallResponse("unload")).Choices[0].FinishReason; got != "unload" {
 		t.Fatalf("expected unknown finish reason %q to pass through, got %q", "unload", got)
 	}
+	// A finished response without a done reason defaults to "tool_calls" when
+	// tool calls are present, matching FinishChunk.
+	if got := ToChatCompletion("test-id", newToolCallResponse("")).Choices[0].FinishReason; got == nil || *got != "tool_calls" {
+		t.Fatalf("expected finish reason %q for tool-call response with empty reason, got %v", "tool_calls", got)
+	}
+}
+
+func TestEmptyDoneReasonDefaultsToStopWhenDone(t *testing.T) {
+	formatReason := func(reason *string) string {
+		if reason == nil {
+			return "<nil>"
+		}
+		return *reason
+	}
+
+	tests := []struct {
+		name string
+		got  *string
+		want string
+	}{
+		{
+			name: "chat completion without tool calls",
+			got:  ToChatCompletion("test-id", api.ChatResponse{Model: "test-model", Done: true}).Choices[0].FinishReason,
+			want: "stop",
+		},
+		{
+			name: "unfinished chat response",
+			got:  ToChatCompletion("test-id", api.ChatResponse{Model: "test-model"}).Choices[0].FinishReason,
+			want: "<nil>",
+		},
+		{
+			name: "completion",
+			got:  ToCompletion("test-id", api.GenerateResponse{Model: "test-model", Done: true}).Choices[0].FinishReason,
+			want: "stop",
+		},
+		{
+			name: "final completion chunk",
+			got:  ToCompleteChunk("test-id", api.GenerateResponse{Model: "test-model", Done: true}).Choices[0].FinishReason,
+			want: "stop",
+		},
+		{
+			name: "non-final completion chunk",
+			got:  ToCompleteChunk("test-id", api.GenerateResponse{Model: "test-model", Response: "hi"}).Choices[0].FinishReason,
+			want: "<nil>",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := formatReason(tt.got); got != tt.want {
+				t.Fatalf("expected finish reason %q, got %q", tt.want, got)
+			}
+		})
+	}
 }
 
 func TestFinishChunk_UsesResponseCreatedAt(t *testing.T) {

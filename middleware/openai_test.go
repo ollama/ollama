@@ -1593,6 +1593,106 @@ func TestCompletionsMiddleware(t *testing.T) {
 	}
 }
 
+func TestEmptyDoneReasonReportsStopWhenDone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	write := func(t *testing.T, stream bool, responses ...any) string {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		context, _ := gin.CreateTestContext(recorder)
+		for _, resp := range responses {
+			data, _ := json.Marshal(resp)
+			var (
+				n   int
+				err error
+			)
+			switch resp.(type) {
+			case api.ChatResponse:
+				w := &ChatWriter{stream: stream, id: "chatcmpl-test", BaseWriter: BaseWriter{ResponseWriter: context.Writer}}
+				n, err = w.Write(data)
+			case api.GenerateResponse:
+				w := &CompleteWriter{stream: stream, id: "cmpl-test", BaseWriter: BaseWriter{ResponseWriter: context.Writer}}
+				n, err = w.Write(data)
+			}
+			if err != nil || n != len(data) {
+				t.Fatalf("write: n=%d err=%v", n, err)
+			}
+		}
+		return recorder.Body.String()
+	}
+
+	lastFinishReason := func(t *testing.T, body string, stream bool) any {
+		t.Helper()
+		if stream {
+			frames := sseDataFrames(body)
+			for i := len(frames) - 1; i >= 0; i-- {
+				if frames[i] == "[DONE]" {
+					continue
+				}
+				var raw map[string]any
+				if err := json.Unmarshal([]byte(frames[i]), &raw); err != nil {
+					t.Fatalf("unmarshal frame: %v", err)
+				}
+				if choices := raw["choices"].([]any); len(choices) > 0 {
+					return choices[0].(map[string]any)["finish_reason"]
+				}
+			}
+			t.Fatalf("no choices frame found in %q", body)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(body), &raw); err != nil {
+			t.Fatalf("unmarshal body: %v", err)
+		}
+		return raw["choices"].([]any)[0].(map[string]any)["finish_reason"]
+	}
+
+	toolCallResp := api.ChatResponse{
+		Model: "test-model",
+		Message: api.Message{
+			Role: "assistant",
+			ToolCalls: []api.ToolCall{{
+				ID:       "call_1",
+				Function: api.ToolCallFunction{Name: "get_weather", Arguments: testArgs(map[string]any{"location": "Seattle"})},
+			}},
+		},
+	}
+	toolDone := api.ChatResponse{
+		Model:     "test-model",
+		Message:   toolCallResp.Message,
+		Done:      true,
+		CreatedAt: time.Unix(1700000000, 0),
+	}
+	textDone := api.ChatResponse{
+		Model:     "test-model",
+		Message:   api.Message{Role: "assistant", Content: "hi"},
+		Done:      true,
+		CreatedAt: time.Unix(1700000000, 0),
+	}
+	completeDone := api.GenerateResponse{Model: "test-model", Response: "hi", Done: true, CreatedAt: time.Unix(1700000000, 0)}
+
+	tests := []struct {
+		name   string
+		stream bool
+		resps  []any
+		want   any
+	}{
+		{"chat non-stream tool calls", false, []any{toolDone}, "tool_calls"},
+		{"chat stream tool calls", true, []any{toolCallResp, toolDone}, "tool_calls"},
+		{"chat non-stream text", false, []any{textDone}, "stop"},
+		{"completions non-stream", false, []any{completeDone}, "stop"},
+		{"completions stream", true, []any{completeDone}, "stop"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := write(t, tt.stream, tt.resps...)
+			if got := lastFinishReason(t, body, tt.stream); got != tt.want {
+				t.Fatalf("finish_reason = %v, want %v (body: %s)", got, tt.want, body)
+			}
+		})
+	}
+}
+
 func TestSamplerOptionsPassThrough(t *testing.T) {
 	endpoints := []struct {
 		name       string
