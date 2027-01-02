@@ -2,8 +2,35 @@ package toolargs
 
 import (
 	"encoding/json"
+	"math"
+	"strconv"
 	"testing"
 )
+
+func TestInt(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  int
+		ok    bool
+	}{
+		{"20e-1", 2, true},
+		{"-0.00120E+4", -12, true},
+		{"-0.0e999999999999999999999", 0, true},
+		{strconv.Itoa(math.MinInt) + ".0", math.MinInt, true},
+		{strconv.Itoa(math.MaxInt) + ".0", math.MaxInt, true},
+		{"1.99999999999999999", 0, false},
+		{"1e-400", 0, false},
+		{"1e19", 0, false},
+		{"10e" + strconv.Itoa(math.MaxInt), 0, false},
+		{"0.1e" + strconv.Itoa(math.MinInt), 0, false},
+		{"1e999999999999999999999", 0, false},
+		{"1e", 0, false},
+	} {
+		if got, ok := Int(json.Number(tc.input)); ok != tc.ok || ok && got != tc.want {
+			t.Errorf("Int(%s) = %d, %t, want %d, %t", tc.input, got, ok, tc.want, tc.ok)
+		}
+	}
+}
 
 func TestFloat64(t *testing.T) {
 	for _, tc := range []struct {
