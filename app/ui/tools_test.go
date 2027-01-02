@@ -237,7 +237,7 @@ func TestFolderGone(t *testing.T) {
 func TestSeen(t *testing.T) {
 	cs := &chats{}
 	v := &view{blocks: []Block{
-		{Kind: "user", Text: "what's new on ollama.com/blog? and https://example.com/a?b=1"},
+		{Kind: "user", Text: "what's new on ollama.com/blog? and https://example.com/a?b=1, or GitHub.com/ollama/Models"},
 		{Kind: "tool", Name: "web_search", State: "done", Output: "1. News\n   URL: https://www.example.org/news/\n"},
 		{Kind: "tool", Name: "bash", State: "done", Output: "https://files.example"},
 		{Kind: "text", Text: "see https://made.up"},
@@ -248,8 +248,12 @@ func TestSeen(t *testing.T) {
 		"https://example.com/a?b=1":           true,
 		"https://example.com/a?b=secret":      false,
 		"https://example.org/news":            true,
+		"https://github.com/ollama/Models":    true,
+		"https://GITHUB.com/ollama/Models":    true,
+		"https://github.com/ollama/models":    false,
 		"https://files.example":               false,
 		"https://made.up":                     false,
+		"https://ollama.com/blog\xff":         false,
 		"https://":                            false,
 		"":                                    false,
 	} {
