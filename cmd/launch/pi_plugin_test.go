@@ -1,6 +1,7 @@
 package launch
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ollama/ollama/cmd/config"
@@ -137,6 +139,118 @@ exit 1
 	log, err = os.ReadFile(logPath)
 	if err != nil || strings.Count(string(log), "launch=1\n") != 3 {
 		t.Fatalf("explicit models must use the same Launch handoff: %s (%v)", log, err)
+	}
+}
+
+func TestPiLaunchExplicitModelDownload(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX fake Pi executable")
+	}
+	const model = "fixture:1b"
+	for _, tt := range []struct {
+		name       string
+		args       []string
+		showStatus int
+		wantLaunch string
+		wantPull   bool
+		wantErr    string
+	}{
+		{
+			name: "installed model", args: []string{"--model", model},
+			showStatus: http.StatusOK, wantLaunch: "--provider ollama --model ollama/" + model,
+		},
+		{
+			name: "approved download", args: []string{"--yes", "--model", "ollama/" + model},
+			showStatus: http.StatusNotFound, wantPull: true, wantLaunch: "--provider ollama --model ollama/" + model,
+		},
+		{
+			name: "headless requires approval", args: []string{"--model", model},
+			showStatus: http.StatusNotFound, wantErr: "ollama pull " + model,
+		},
+		{
+			name: "offline skips download even with approval", args: []string{"--yes", "--model", model, "--", "--offline"},
+			showStatus: http.StatusNotFound, wantErr: "cannot be downloaded offline",
+		},
+		{
+			name: "unavailable server", args: []string{"--model", model},
+			showStatus: http.StatusServiceUnavailable, wantLaunch: "--provider ollama --model ollama/" + model,
+		},
+		{
+			name: "native model takes precedence", args: []string{"--yes", "--model", model, "--", "--model", "other/native"},
+			wantLaunch: "--model other/native",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			setTestHome(t, root)
+			t.Setenv("PATH", root)
+			t.Setenv("PI_OFFLINE", "")
+			t.Setenv("PI_CODING_AGENT_DIR", root)
+			const settings = `{"defaultProvider":"other","defaultModel":"keep","packages":["npm:@ollama/pi"]}`
+			if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(settings), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			logPath := filepath.Join(root, "launch")
+			linkScript(t, filepath.Join(root, "pi"), fmt.Sprintf(`#!/bin/sh
+case "$1" in
+  --version) echo 1.5.2; exit 0 ;;
+  --no-extensions) echo ollama-pi-ready; exit 0 ;;
+esac
+echo "$@" > %q
+`, logPath))
+			var pulled atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Model, Name string }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || cmp.Or(req.Model, req.Name) != model {
+					t.Errorf("%s got model %q (%v)", r.URL.Path, cmp.Or(req.Model, req.Name), err)
+				}
+				switch r.URL.Path {
+				case "/api/show":
+					if tt.showStatus == 0 {
+						t.Errorf("unexpected model lookup")
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					w.WriteHeader(tt.showStatus)
+					fmt.Fprintln(w, `{}`)
+				case "/api/pull":
+					pulled.Store(true)
+					fmt.Fprintln(w, `{"status":"success"}`)
+				default:
+					t.Errorf("unexpected request: %s", r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+			oldInteractive := isInteractiveSession
+			isInteractiveSession = func() bool { return false }
+			t.Cleanup(func() { isInteractiveSession = oldInteractive })
+
+			cmd := LaunchCmd(func(_ *cobra.Command, _ []string) error {
+				t.Fatal("Pi must not require the daemon preflight")
+				return nil
+			}, func(_ *cobra.Command) {})
+			cmd.SetArgs(append([]string{"pi"}, tt.args...))
+			err := cmd.Execute()
+			if tt.wantErr == "" && err != nil || tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Fatalf("launch error = %v, want %q", err, tt.wantErr)
+			}
+			if pulled.Load() != tt.wantPull {
+				t.Fatalf("downloaded model = %v, want %v", pulled.Load(), tt.wantPull)
+			}
+			log, err := os.ReadFile(logPath)
+			if tt.wantLaunch == "" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("Pi launch log = %q (%v), want no launch", log, err)
+				}
+			} else if err != nil || strings.TrimSpace(string(log)) != tt.wantLaunch {
+				t.Fatalf("Pi launch = %q (%v), want %q", log, err, tt.wantLaunch)
+			}
+			if got, err := os.ReadFile(filepath.Join(root, "settings.json")); err != nil || string(got) != settings {
+				t.Fatalf("Pi settings changed: %q (%v)", got, err)
+			}
+		})
 	}
 }
 
