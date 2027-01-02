@@ -273,6 +273,11 @@ if(APPLE AND TARGET ggml-metal)
     target_link_libraries(ggml-metal PRIVATE "-framework CoreGraphics")
 endif()
 
+# Windows HIP kernels compile as C++, so CMAKE_HIP_FLAGS does not reach them.
+if(WIN32 AND OLLAMA_RUNNER_DIR STREQUAL "rocm_v7_1" AND TARGET ggml-hip)
+    target_compile_options(ggml-hip PRIVATE --offload-compress)
+endif()
+
 # Link the Ollama-compat source files into the fetched llama target.
 # Kept separate from the hook patch so our .cpp/.h stay
 # on-disk in llama/compat/ rather than being copied into _deps/.
