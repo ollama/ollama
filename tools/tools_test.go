@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"text/template"
@@ -1348,6 +1349,39 @@ func TestFindArguments(t *testing.T) {
 			want: map[string]any{
 				"format":   "fahrenheit",
 				"location": "San Francisco, CA",
+			},
+		},
+		{
+			name:   "raw control characters in string",
+			buffer: []byte("{\"name\": \"edit\", \"arguments\": {\"code\": \"\tif (true) {\n\t\treturn;\n\t}\"}}"),
+			want: map[string]any{
+				"code": "\tif (true) {\n\t\treturn;\n\t}",
+			},
+		},
+		{
+			name:   "raw control characters in stringified arguments",
+			buffer: []byte("{\"name\": \"edit\", \"arguments\": \"{\\\"code\\\": \\\"\tif (true) {\\n\t\treturn;\\n\t}\\\"}\"}"),
+			want: map[string]any{
+				"code": "\tif (true) {\n\t\treturn;\n\t}",
+			},
+		},
+		{
+			name:   "raw controls preserve large integers",
+			buffer: []byte("{\"name\":\"edit\",\"parameters\":{\"id\":9007199254740993,\"code\":\"a\x00b\x1fc\"}}"),
+			want: map[string]any{
+				"id":   json.Number("9007199254740993"),
+				"code": "a\x00b\x1fc",
+			},
+		},
+		{
+			name:   "control byte outside a string remains invalid",
+			buffer: []byte("{\"name\":\x01\"edit\",\"arguments\":{\"code\":\"a\tb\"}}"),
+		},
+		{
+			name:   "escaped quote before raw tab",
+			buffer: []byte("{\"name\": \"edit\", \"arguments\": {\"code\": \"say \\\"hi\\\"\tnow\"}}"),
+			want: map[string]any{
+				"code": "say \"hi\"\tnow",
 			},
 		},
 	}

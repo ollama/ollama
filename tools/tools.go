@@ -269,7 +269,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 				object := buffer[start : i+1]
 
 				var data map[string]any
-				if err := toolargs.Unmarshal(object, &data); err != nil {
+				if err := unmarshalToolJSON(object, &data); err != nil {
 					// not a valid object, keep looking
 					start = -1
 					continue
@@ -283,7 +283,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 						}
 						if argsStr, ok := obj[name].(string); ok {
 							var argsData map[string]interface{}
-							if err := toolargs.Unmarshal([]byte(argsStr), &argsData); err == nil {
+							if err := unmarshalToolJSON([]byte(argsStr), &argsData); err == nil {
 								return argsData, ok
 							}
 						}
@@ -336,6 +336,35 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 	}
 
 	return nil, 0
+}
+
+func unmarshalToolJSON(data []byte, dst *map[string]any) error {
+	err := toolargs.Unmarshal(data, dst)
+	if err == nil {
+		return nil
+	}
+
+	const hex = "0123456789abcdef"
+	var repaired []byte
+	start := 0
+	inString := false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		switch {
+		case c == '"':
+			inString = !inString
+		case inString && c == '\\':
+			i++
+		case inString && c < 0x20:
+			repaired = append(repaired, data[start:i]...)
+			repaired = append(repaired, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
+			start = i + 1
+		}
+	}
+	if start == 0 {
+		return err
+	}
+	return toolargs.Unmarshal(append(repaired, data[start:]...), dst)
 }
 
 // done checks if the parser is done parsing by looking
