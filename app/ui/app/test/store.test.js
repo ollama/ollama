@@ -803,6 +803,40 @@ test("too many attachments warns and leaves the draft intact", async () => {
   assert.equal(page.draftOf("a").files.length, 10);
 });
 
+test("a draft can't be sent until all its attachments are ready", async (t) => {
+  const sent = [];
+  go["chat.send"] = ({ text, files }) =>
+    sent.push([text, files.map((f) => f.name)]);
+  t.after(() => delete go["chat.send"]);
+  page.draft("a", { text: "Summarize" });
+  let read;
+  const added = page.addFiles(new Promise((r) => (read = r)));
+  assert.equal(page.sendDraft("a", "Summarize"), false);
+  await page.addFiles(Promise.resolve([photo]));
+  assert.equal(page.sendDraft("a", "Summarize"), false);
+  assert.deepEqual(page.draftOf("a"), { text: "Summarize", files: [photo] });
+
+  read([{ name: "notes.txt", data: "AAAA" }]);
+  await added;
+  assert.deepEqual(sent, []);
+  assert.equal(page.sendDraft("a", "Summarize"), true);
+  page.draft("a", { text: "Next" });
+  assert.equal(page.sendDraft("a", "Next"), true);
+  await new Promise(setImmediate);
+  assert.deepEqual(sent, [
+    ["Summarize", ["photo.png", "notes.txt"]],
+    ["Next", []],
+  ]);
+});
+
+test("a failed file read leaves the draft available to send", async () => {
+  page.draft("a", { text: "Keep me", files: [photo] });
+  await page.addFiles(Promise.reject(new Error("couldn't read the file")));
+  assert.deepEqual(page.draftOf("a"), { text: "Keep me", files: [photo] });
+  assert.equal(page.sendDraft("a", "Keep me"), true);
+  await new Promise(setImmediate);
+});
+
 test("files still being read when another chat opens go to the first", async () => {
   let read;
   const added = page.addFiles(new Promise((r) => (read = r)));

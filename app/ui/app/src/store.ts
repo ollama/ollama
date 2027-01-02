@@ -84,6 +84,8 @@ export type State = {
   // quits, and an incognito chat's when it does, which leaves null, so that nothing
   // on its way there is kept.
   drafts: Record<string, Draft | null>;
+  // attaching counts batches of files still being read for each chat.
+  attaching: Record<string, number>;
   // editing is the block of the message being changed, if one is.
   editing: string | null;
   // panel is what the panel beside a chat shows, or null while it's away,
@@ -137,6 +139,7 @@ let state: State = {
   undo: null,
   seen: JSON.parse(seenBefore || "{}"),
   drafts: {},
+  attaching: {},
   editing: null,
   panel: null,
   reply: null,
@@ -846,11 +849,24 @@ export function draft(id: string, to: Partial<Draft>) {
   set({ drafts: { ...state.drafts, [id]: { ...draftOf(id), ...to } } });
 }
 
+// Take the files from the draft at send time. A paste or drop can start
+// before the Send button has had a chance to update.
+export function sendDraft(id: string, text: string) {
+  if (state.open?.chat.id !== id || state.attaching[id]) return false;
+  const { files } = draftOf(id);
+  if (!text.trim() && !files.length) return false;
+  draft(id, empty);
+  send(text, files);
+  return true;
+}
+
 // addFiles keeps a batch with the chat where it was added, even if another
 // chat opens before the files have been read.
 export async function addFiles(reading: Promise<Outgoing[]>) {
   const id = state.open?.chat.id;
   if (!id) return;
+  const count = state.attaching[id] ?? 0;
+  set({ attaching: { ...state.attaching, [id]: count + 1 } });
   try {
     const files = await reading;
     const all = [...draftOf(id).files, ...files];
@@ -859,6 +875,10 @@ export async function addFiles(reading: Promise<Outgoing[]>) {
     focusComposer(id);
   } catch (err) {
     toast(err);
+  } finally {
+    const attaching = { ...state.attaching };
+    if (--attaching[id] === 0) delete attaching[id];
+    set({ attaching });
   }
 }
 

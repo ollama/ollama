@@ -32,7 +32,7 @@ import {
   focusComposer,
   get,
   selectedModel,
-  send,
+  sendDraft,
   stop,
   toast,
   unqueue,
@@ -69,6 +69,7 @@ export function Composer({
   const { text, files } = useStore((s) => draftOf(s.open?.chat.id, s));
   const direction = useMemo(() => messageDirection(text), [text]);
   const chat = open?.chat.id ?? "";
+  const attaching = useStore((s) => !!s.attaching[chat]);
   const setText = (text: string) => draft(chat, { text });
   const canAdd = useStore((s) => s.app?.host.files);
   const works = useStore(agentMode);
@@ -166,12 +167,9 @@ export function Composer({
   }, [open?.chat.id]);
 
   const submit = (what = text) => {
-    if (!what.trim() && !files.length) return;
     const said = what.trim();
     if (commands.current?.ran(said)) return;
-    draft(chat, { text: "", files: [] });
-    onSend();
-    send(said, files);
+    if (sendDraft(chat, said)) onSend();
   };
 
   return (
@@ -300,16 +298,22 @@ export function Composer({
             />
             <button
               type="button"
-              title={stops ? "Stop (Esc)" : "Send"}
+              title={
+                stops ? "Stop (Esc)" : attaching ? "Adding files…" : "Send"
+              }
               aria-label={stops ? "Stop" : "Send"}
+              aria-busy={attaching && !stops}
+              disabled={attaching && !stops}
               // The second click of two on Send isn't to stop the reply.
               onClick={(e) =>
                 stops ? e.detail < 2 && stop(open!.chat.id) : submit()
               }
-              className={`grid size-[34px] shrink-0 place-items-center rounded-full transition-colors ${stops ? "bg-glass-active text-ink" : typed ? "bg-ink text-page" : "text-subtle"}`}
+              className={`grid size-[34px] shrink-0 place-items-center rounded-full transition-colors ${stops ? "bg-glass-active text-ink" : typed && !attaching ? "bg-ink text-page" : "text-subtle"}`}
             >
               {stops ? (
                 <Icon name="stop.fill" size={12} weight="bold" />
+              ) : attaching ? (
+                <span className="size-3.5 animate-spin rounded-full border-2 border-subtle/40 border-t-subtle" />
               ) : (
                 <Icon name="arrow.up" size={14} weight="bold" />
               )}
