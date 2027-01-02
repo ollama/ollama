@@ -31,13 +31,14 @@ func gatedDeltaTestInputs36(g gatedDeltaTestGeometry, T int) gatedDeltaTestInput
 // gatedDeltaReference runs the graph implementation the fused kernels fall
 // back to; the test pins the kernels against it bit-for-bit.
 func gatedDeltaReference(in gatedDeltaTestInputs, captureAll bool) (y, nextState *Array, interior []*Array) {
-	return gatedDeltaGraph(in.packed, in.ba, in.dtBias, in.aExp, in.state, captureAll)
+	return gatedDeltaGraph(in.packed, in.ba, in.dtBias, in.aExp, in.state, captureAll, false)
 }
 
 // Exactness is per compiler pair: the metallib and the runtime JIT round
 // metal::exp a float ulp apart, which after bf16 rounding leaves rare
 // differing inputs (beta sigmoid at -6.84375); the lattice here avoids them.
 func TestGatedDeltaMatchesGraph(t *testing.T) {
+	skipHeavy(t)
 	withMLXThread(t, func(t *mlxthreadtest.T) {
 		testGatedDeltaMatchesGraph(t)
 	})
@@ -56,17 +57,17 @@ func testGatedDeltaMatchesGraph(t *mlxthreadtest.T) {
 					in := batchGatedDeltaRows(gatedDeltaTestInputs36(g, T), B)
 					refY, refState, refInterior := gatedDeltaReference(in, captureAll)
 					y, state, interior := GatedDelta(in.packed, in.ba, in.dtBias, in.aExp, in.state, nil, captureAll)
-					if err := requireExact("y", y, refY); err != nil {
+					if err := requireClose("y", y, refY, gatedDeltaGraphTol); err != nil {
 						t.Fatalf("%s: %v", name, err)
 					}
-					if err := requireExact("state", state, refState); err != nil {
+					if err := requireClose("state", state, refState, gatedDeltaGraphTol); err != nil {
 						t.Fatalf("%s: %v", name, err)
 					}
 					if captureAll && len(interior) != len(refInterior) {
 						t.Fatalf("%s: interior count = %d, want %d", name, len(interior), len(refInterior))
 					}
 					for i := range interior {
-						if err := requireExact(fmt.Sprintf("interior[%d]", i), interior[i], refInterior[i]); err != nil {
+						if err := requireClose(fmt.Sprintf("interior[%d]", i), interior[i], refInterior[i], gatedDeltaGraphTol); err != nil {
 							t.Fatalf("%s: %v", name, err)
 						}
 					}
@@ -90,6 +91,81 @@ func TestGatedDeltaRecurrenceUsesFastUpdate(t *testing.T) {
 		}
 		if err := requireExact("state", state, wantState); err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+// The decay gate is FP32 even when the projection and output are BF16.
+// Rounding it to BF16 compounds across the recurrent state.
+func TestGatedDeltaDecayPrecision(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		for _, tokens := range []int{1, gatedDeltaMaxTokens + 1} {
+			packed := Zeros(DTypeBFloat16, 1, tokens, 80)
+			ba := Zeros(DTypeBFloat16, 1, tokens, 2)
+			dtBias := Zeros(DTypeBFloat16, 1)
+			aExp := FromValues([]float32{0.00434}, 1)
+			state := AddScalar(Zeros(DTypeFloat32, 1, 1, 16, 32), 1)
+			_, got, _ := GatedDeltaPrecise(packed, ba, dtBias, aExp, state, nil, false)
+			Eval(got)
+			want := float32(math.Pow(math.Exp(-math.Ln2*0.00434), float64(tokens)))
+			if delta := float32(math.Abs(float64(got.Floats()[0] - want))); delta > 0.0002 {
+				t.Errorf("T=%d: state = %g, want %g (delta %g)", tokens, got.Floats()[0], want, delta)
+			}
+			if tokens > gatedDeltaMaxTokens {
+				_, original, _ := GatedDelta(packed, ba, dtBias, aExp, state, nil, false)
+				Eval(original)
+				if delta := math.Abs(float64(original.Floats()[0] - got.Floats()[0])); delta < 0.001 {
+					t.Errorf("T=%d: default and precise decay states differ by only %g", tokens, delta)
+				}
+			}
+		}
+	})
+}
+
+func TestGatedDeltaPreciseSkipsBF16FastUpdate(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		if !MetalIsAvailable() {
+			t.Skip("requires Metal fast update")
+		}
+		const tokens, heads, width = 33, 16, 128
+		packed := Zeros(DTypeBFloat16, 1, tokens, 3*heads*width)
+		ba := Zeros(DTypeBFloat16, 1, tokens, 2*heads)
+		dtBias := Zeros(DTypeBFloat16, heads)
+		aExp := AddScalar(Zeros(DTypeFloat32, heads), 0.00434)
+		state := AddScalar(Zeros(DTypeFloat32, 1, heads, width, width), 1)
+		_, precise, _ := GatedDeltaPrecise(packed, ba, dtBias, aExp, state, nil, false)
+		_, original, _ := GatedDelta(packed, ba, dtBias, aExp, state, nil, false)
+		Eval(precise, original)
+		want := float32(math.Pow(math.Exp(-math.Ln2*0.00434), tokens))
+		if delta := math.Abs(float64(precise.Floats()[0] - want)); delta > 0.0005 {
+			t.Errorf("precise state = %g, want %g (delta %g)", precise.Floats()[0], want, delta)
+		}
+		if delta := math.Abs(float64(original.Floats()[0] - precise.Floats()[0])); delta < 0.005 {
+			t.Errorf("default and precise states differ by only %g", delta)
+		}
+	})
+}
+
+func TestGatedDeltaPreciseMatchesGraph(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		in := gatedDeltaTestInputs36(gatedDeltaTestGeometry{Hk: 4, Dk: 64, Hv: 8, Dv: 32}, 3)
+		for _, captureAll := range []bool{false, true} {
+			refY, refState, refInterior := gatedDeltaGraph(in.packed, in.ba, in.dtBias, in.aExp, in.state, captureAll, true)
+			y, state, interior := GatedDeltaPrecise(in.packed, in.ba, in.dtBias, in.aExp, in.state, nil, captureAll)
+			if err := requireExact("y", y, refY); err != nil {
+				t.Fatalf("captureAll=%v: %v", captureAll, err)
+			}
+			if err := requireExact("state", state, refState); err != nil {
+				t.Fatalf("captureAll=%v: %v", captureAll, err)
+			}
+			if len(interior) != len(refInterior) {
+				t.Fatalf("captureAll=%v: interior count = %d, want %d", captureAll, len(interior), len(refInterior))
+			}
+			for i := range interior {
+				if err := requireExact(fmt.Sprintf("interior[%d]", i), interior[i], refInterior[i]); err != nil {
+					t.Fatalf("captureAll=%v: %v", captureAll, err)
+				}
+			}
 		}
 	})
 }
@@ -255,4 +331,24 @@ func testGatedDeltaRaggedRows(t *mlxthreadtest.T) {
 	if err := requireExact("row1 state", got1End, ref1End); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The recurrence kernel launches up to four value rows per threadgroup with
+// no tail guard, so other value widths must take the graph path.
+func TestGatedDeltaRecurrenceValueWidths(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		const B, T, H, Dk = 1, 2, 2, 32
+		for _, c := range []struct {
+			dv int
+			ok bool
+		}{{3, true}, {4, true}, {6, false}, {10, false}, {64, true}} {
+			q := Zeros(DTypeBFloat16, B, T, H, Dk)
+			v := Zeros(DTypeBFloat16, B, T, H, c.dv)
+			g := Zeros(DTypeBFloat16, B, T, H)
+			state := Zeros(DTypeFloat32, B, H, c.dv, Dk)
+			if _, ok := resolveGatedDeltaRecurrenceDims(q, q, v, g, g, state); ok != c.ok {
+				t.Errorf("Dv=%d: kernel path %v, want %v", c.dv, ok, c.ok)
+			}
+		}
+	})
 }

@@ -43,6 +43,7 @@ func TestBuiltInRendererStillWorks(t *testing.T) {
 		{name: "qwen3.8"},
 		{name: "nemotron-3-nano"},
 		{name: "nemotron-3.5-nano"},
+		{name: "nemotron-cascade-3"},
 	}
 
 	messages := []api.Message{
@@ -70,6 +71,7 @@ func TestLeadingBOSForRenderer(t *testing.T) {
 		{name: "gemma4", want: "<bos>"},
 		{name: "gemma4-small", want: "<bos>"},
 		{name: "gemma4-large", want: "<bos>"},
+		{name: "gemma4-nemotron", want: "<bos>"},
 		{name: "functiongemma", want: "<bos>"},
 		{name: "lfm2", want: "<|startoftext|>"},
 		{name: "lfm2-thinking", want: "<|startoftext|>"},

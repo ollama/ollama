@@ -1,10 +1,56 @@
 package mlx
 
 import (
+	"math"
+	"slices"
 	"testing"
 
 	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
 )
+
+func TestContiguousDetachesLargeView(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		ClearCache()
+		baseline := ActiveMemory()
+		holder := NewScope()
+		defer holder.Close()
+		var compact *Array
+		const stateElements = 16 * 128 * 128
+		const stateBytes = stateElements * 4
+
+		Scoped(func() {
+			values := make([]float32, 3*stateElements)
+			values[stateElements] = math.Float32frombits(0x80000000)
+			values[stateElements+1] = math.Float32frombits(0x7fc01234)
+			values[stateElements+2] = 1
+			source := FromValues(values, 3, 1, 16, 128, 128)
+			Eval(source)
+			view := SliceStartStop(source,
+				[]int32{1, 0, 0, 0, 0}, []int32{2, 1, 16, 128, 128}).Reshape(1, 16, 128, 128)
+			compact = Contiguous(view.Clone(), false)
+			Eval(compact)
+			holder.Attach(compact)
+		})
+		copied := compact.Floats()
+		for i, want := range []uint32{0x80000000, 0x7fc01234, 0x3f800000} {
+			if got := math.Float32bits(copied[i]); got != want {
+				t.Fatalf("copied state bits[%d] = %08x, want %08x", i, got, want)
+			}
+		}
+
+		// A dependent GPU operation drains any in-flight use of the source.
+		// A shallow clone still keeps the full 3 MiB after this point.
+		Scoped(func() {
+			Eval(Add(compact, FromValues([]float32{2}, 1)))
+		})
+		ClearCache()
+		// The compact state and dependent output can each occupy one state.
+		// A shared view would also keep the three-state source buffer.
+		if retained := ActiveMemory() - baseline; retained > 2*stateBytes+stateBytes/2 {
+			t.Fatalf("one-state copy retained %d bytes of its 3 MiB source", retained)
+		}
+	})
+}
 
 func TestFromValue(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
@@ -95,6 +141,60 @@ func TestEmptyArrayData(t *testing.T) {
 		}
 		if got := Zeros(DTypeInt32, 0).Ints(); len(got) != 0 {
 			t.Fatalf("Ints() = %v, want empty", got)
+		}
+	})
+}
+
+// TestReadersFollowStrides checks that Ints and Floats return a view's
+// logical elements in row-major order, not the raw buffer behind it.
+func TestReadersFollowStrides(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		// base is the 3x4 matrix 0..11. AsType would copy a view into
+		// row-major order, so each dtype builds its own.
+		base := func(dtype DType) *Array { return Arange(0, 12, 1, dtype).Reshape(3, 4) }
+		cases := []struct {
+			name string
+			view func(DType) *Array
+			want []int32
+		}{
+			{
+				name: "broadcast",
+				view: func(dtype DType) *Array { return BroadcastTo(Arange(0, 4, 1, dtype), 3, 4) },
+				want: []int32{0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3},
+			},
+			{
+				name: "transpose",
+				view: func(dtype DType) *Array { return base(dtype).Transpose(1, 0) },
+				want: []int32{0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11},
+			},
+			{
+				name: "column slice",
+				view: func(dtype DType) *Array { return SliceStartStop(base(dtype), []int32{0, 1}, []int32{3, 3}) },
+				want: []int32{1, 2, 5, 6, 9, 10},
+			},
+			{
+				name: "row slice",
+				view: func(dtype DType) *Array { return SliceStartStop(base(dtype), []int32{1, 0}, []int32{3, 4}) },
+				want: []int32{4, 5, 6, 7, 8, 9, 10, 11},
+			},
+		}
+		for _, tc := range cases {
+			Scoped(func() {
+				ints, longs, floats := tc.view(DTypeInt32), tc.view(DTypeInt64), tc.view(DTypeFloat32)
+				live := LiveArrays()
+				if got := ints.Ints(); !slices.Equal(got, tc.want) {
+					t.Errorf("%s: Ints() = %v, want %v", tc.name, got, tc.want)
+				}
+				if got := longs.Int64s(); !slices.EqualFunc(got, tc.want, func(l int64, i int32) bool { return l == int64(i) }) {
+					t.Errorf("%s: Int64s() = %v, want %v", tc.name, got, tc.want)
+				}
+				if got := floats.Floats(); !slices.EqualFunc(got, tc.want, func(f float32, i int32) bool { return f == float32(i) }) {
+					t.Errorf("%s: Floats() = %v, want %v", tc.name, got, tc.want)
+				}
+				if got := LiveArrays(); got != live {
+					t.Errorf("%s: reading left %d live arrays, want %d", tc.name, got, live)
+				}
+			})
 		}
 	})
 }

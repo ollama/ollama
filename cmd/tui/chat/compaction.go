@@ -1,0 +1,49 @@
+package chat
+
+import (
+	"fmt"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/ollama/ollama/agent"
+)
+
+type Compaction struct {
+	Summary string
+	Stats   agent.CompactionStats
+}
+
+func (c Compaction) apply(m *chatModel) tea.Cmd {
+	m.transcript.compacted(c, "Manual (/compact)")
+	return nil
+}
+
+func (t *transcript) compacted(c Compaction, detail string) {
+	stats := c.Stats
+	if stats.AfterTokens > 0 {
+		t.tokens, t.estimated = stats.AfterTokens, true
+	}
+	label := ""
+	if stats.BeforeTokens > 0 && stats.AfterTokens > 0 {
+		before, after := tokenEstimate(stats.BeforeTokens), tokenEstimate(stats.AfterTokens)
+		if before == after {
+			before, after = formatInteger(stats.BeforeTokens), formatInteger(stats.AfterTokens)
+		}
+		label = fmt.Sprintf(", %s to %s tokens", before, after)
+	}
+	if stats.KeptTurns == 1 {
+		detail += ". Last turn kept in full"
+	} else if stats.KeptTurns > 1 {
+		detail += fmt.Sprintf(". Last %d turns kept in full", stats.KeptTurns)
+	}
+	entry := newChatEntry(chatEntry{
+		role: "compaction_summary", content: agent.CompactionSummaryText(c.Summary), label: label, detail: detail,
+	})
+	t.add(summaryBlock(entry))
+}
+
+func tokenEstimate(tokens int) string {
+	if tokens >= 1024 && tokens < 10*1024 {
+		return fmt.Sprintf("%.2gK", float64(tokens)/1024)
+	}
+	return contextLabel(tokens)
+}

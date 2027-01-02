@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/ollama/ollama/fs/safetensors"
 )
@@ -13,7 +14,13 @@ import (
 // Clef's config and shard index describe only its backbone. RENDERER clef adds
 // the joint head and normalizes the output architecture without changing source files.
 func prepareClefInventory(inv Inventory) (Inventory, error) {
-	if inv.Config.Architecture() != "Qwen3_5ForConditionalGeneration" {
+	var architecture string
+	switch inv.Config.Architecture() {
+	case "Qwen3_5ForConditionalGeneration":
+		architecture = "ClefForDecision"
+	case "Qwen4MoeForConditionalGeneration":
+		architecture = "Clef2ForDecision"
+	default:
 		return Inventory{}, fmt.Errorf("unsupported Clef backbone %q", inv.Config.Architecture())
 	}
 	var backbone struct {
@@ -70,31 +77,29 @@ func prepareClefInventory(inv Inventory) (Inventory, error) {
 	if err := json.Unmarshal(inv.RawConfig, &output); err != nil {
 		return Inventory{}, err
 	}
-	output["architectures"] = json.RawMessage(`["ClefForDecision"]`)
+	inv.Config.Architectures = []string{architecture}
+	output["architectures"], err = json.Marshal(inv.Config.Architectures)
+	if err != nil {
+		return Inventory{}, err
+	}
 	inv.RawConfig, err = json.Marshal(output)
 	if err != nil {
 		return Inventory{}, err
 	}
-	inv.Config.Architectures = []string{"ClefForDecision"}
 	return inv, nil
 }
 
-// The publisher's head is not in the shard index. Transfer it without using
-// its presence to select a model architecture.
-func clefWeightFiles(dir string, files []string) ([]string, error) {
-	info, err := os.Stat(filepath.Join(dir, "joint_head.safetensors"))
-	if os.IsNotExist(err) {
-		return files, nil
+type clef2ImportTransform struct{}
+
+func newClef2ImportTransform(json.RawMessage) (quantizePolicy, error) {
+	return clef2ImportTransform{}, nil
+}
+
+func (clef2ImportTransform) quantizationType(name string, shape []int32, requested string) string {
+	// The readout uses full-precision lexical embeddings from lm_head as
+	// well as the separate joint head.
+	if !strings.HasPrefix(name, "model.") && !strings.HasPrefix(name, "mtp.") {
+		return ""
 	}
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("Clef joint_head.safetensors must be a regular file")
-	}
-	if !slices.Contains(files, "joint_head.safetensors") {
-		files = append(files, "joint_head.safetensors")
-		slices.Sort(files)
-	}
-	return files, nil
+	return qwen4ExpImportTransform{}.quantizationType(name, shape, requested)
 }
