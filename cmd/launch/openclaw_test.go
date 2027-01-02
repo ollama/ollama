@@ -2748,3 +2748,245 @@ func TestClearSessionModelOverride(t *testing.T) {
 		clearSessionModelOverride("new-model") // should not panic or error
 	})
 }
+
+func TestOpenclawPathEnvironment(t *testing.T) {
+	const config = `{
+		"wizard": {"lastRunAt": "2026-01-01T00:00:00Z"},
+		"gateway": {"port": 19999, "auth": {"token": "custom-token"}},
+		"channels": {"telegram": {"botToken": "secret"}},
+		"models": {"providers": {"ollama": {"models": [{"id": "saved-model"}]}}},
+		"theme": "dark"
+	}`
+
+	tests := []struct {
+		name       string
+		env        map[string]string
+		wantConfig string
+		wantState  string
+	}{
+		{
+			name:       "defaults",
+			wantConfig: "home/.openclaw/openclaw.json",
+			wantState:  "home/.openclaw",
+		},
+		{
+			name:       "state dir",
+			env:        map[string]string{"OPENCLAW_STATE_DIR": "$ROOT/state"},
+			wantConfig: "state/openclaw.json",
+			wantState:  "state",
+		},
+		{
+			name:       "config path only moves the config",
+			env:        map[string]string{"OPENCLAW_CONFIG_PATH": "$ROOT/etc/custom.json"},
+			wantConfig: "etc/custom.json",
+			wantState:  "home/.openclaw",
+		},
+		{
+			name: "config path wins over state dir",
+			env: map[string]string{
+				"OPENCLAW_CONFIG_PATH": "$ROOT/etc/custom.json",
+				"OPENCLAW_STATE_DIR":   "$ROOT/state",
+			},
+			wantConfig: "etc/custom.json",
+			wantState:  "state",
+		},
+		{
+			name:       "openclaw home",
+			env:        map[string]string{"OPENCLAW_HOME": "$ROOT/service"},
+			wantConfig: "service/.openclaw/openclaw.json",
+			wantState:  "service/.openclaw",
+		},
+		{
+			name:       "profile",
+			env:        map[string]string{"OPENCLAW_PROFILE": "work"},
+			wantConfig: "home/.openclaw-work/openclaw.json",
+			wantState:  "home/.openclaw-work",
+		},
+		{
+			name:       "profile under openclaw home",
+			env:        map[string]string{"OPENCLAW_PROFILE": "work", "OPENCLAW_HOME": "$ROOT/service"},
+			wantConfig: "service/.openclaw-work/openclaw.json",
+			wantState:  "service/.openclaw-work",
+		},
+		{
+			name:       "state dir wins over profile",
+			env:        map[string]string{"OPENCLAW_PROFILE": "work", "OPENCLAW_STATE_DIR": "$ROOT/state"},
+			wantConfig: "state/openclaw.json",
+			wantState:  "state",
+		},
+		{
+			name:       "default profile",
+			env:        map[string]string{"OPENCLAW_PROFILE": "Default"},
+			wantConfig: "home/.openclaw/openclaw.json",
+			wantState:  "home/.openclaw",
+		},
+		{
+			name:       "invalid profile",
+			env:        map[string]string{"OPENCLAW_PROFILE": "../work"},
+			wantConfig: "home/.openclaw/openclaw.json",
+			wantState:  "home/.openclaw",
+		},
+		{
+			name:       "tilde and surrounding space",
+			env:        map[string]string{"OPENCLAW_STATE_DIR": " ~/state "},
+			wantConfig: "home/state/openclaw.json",
+			wantState:  "home/state",
+		},
+		{
+			name:       "tilde follows openclaw home",
+			env:        map[string]string{"OPENCLAW_HOME": "~/service", "OPENCLAW_CONFIG_PATH": "~/custom.json"},
+			wantConfig: "home/service/custom.json",
+			wantState:  "home/service/.openclaw",
+		},
+		{
+			name:       "relative state dir",
+			env:        map[string]string{"OPENCLAW_STATE_DIR": "state"},
+			wantConfig: "cwd/state/openclaw.json",
+			wantState:  "cwd/state",
+		},
+		{
+			name:       "blank values",
+			env:        map[string]string{"OPENCLAW_STATE_DIR": "  ", "OPENCLAW_CONFIG_PATH": " ", "OPENCLAW_HOME": " "},
+			wantConfig: "home/.openclaw/openclaw.json",
+			wantState:  "home/.openclaw",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			write := func(path, content string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, dir := range []string{"home", "cwd"} {
+				if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setTestHome(t, filepath.Join(root, "home"))
+			t.Chdir(filepath.Join(root, "cwd"))
+			for key, value := range tt.env {
+				t.Setenv(key, strings.ReplaceAll(value, "$ROOT", root))
+			}
+
+			configPath := filepath.Join(root, filepath.FromSlash(tt.wantConfig))
+			stateDir := filepath.Join(root, filepath.FromSlash(tt.wantState))
+			sessionsPath := filepath.Join(stateDir, "agents", "main", "sessions", "sessions.json")
+			pairedPath := filepath.Join(stateDir, "devices", "paired.json")
+			write(configPath, config)
+			write(sessionsPath, `{"main": {"model": "saved-model"}}`)
+			write(filepath.Join(stateDir, "identity", "device-auth.json"), `{"deviceId": "dev-1"}`)
+			write(pairedPath, `{"dev-1": {"scopes": ["operator.read"]}}`)
+
+			defaultConfig := filepath.Join(root, "home", ".openclaw", "openclaw.json")
+			const untouched = `{"untouched": true}`
+			if configPath != defaultConfig {
+				write(defaultConfig, untouched)
+			}
+
+			c := &Openclaw{}
+			if got := c.Paths(); len(got) != 1 || got[0] != configPath {
+				t.Errorf("Paths() = %v, want [%s]", got, configPath)
+			}
+			if got := c.Models(); len(got) != 1 || got[0] != "saved-model" {
+				t.Errorf("Models() = %v, want [saved-model]", got)
+			}
+			if !c.onboarded() {
+				t.Error("onboarded() = false, want true")
+			}
+			if !c.channelsConfigured() {
+				t.Error("channelsConfigured() = false, want true")
+			}
+			if token, port := c.gatewayInfo(); token != "custom-token" || port != 19999 {
+				t.Errorf("gatewayInfo() = %q, %d, want custom-token, 19999", token, port)
+			}
+			if got, want := openclawPluginStageDir(), filepath.Join(stateDir, "plugin-runtime-deps"); got != want {
+				t.Errorf("openclawPluginStageDir() = %q, want %q", got, want)
+			}
+
+			if err := c.Edit(testLaunchModels("new-model")); err != nil {
+				t.Fatal(err)
+			}
+			configureOllamaWebSearch()
+			patchDeviceScopes()
+
+			if got := c.Models(); len(got) != 1 || got[0] != "new-model" {
+				t.Errorf("Models() after Edit = %v, want [new-model]", got)
+			}
+			for path, want := range map[string][]string{
+				configPath:   {`"ollama/new-model"`, `"theme": "dark"`, `"provider": "ollama"`},
+				sessionsPath: {`"new-model"`},
+				pairedPath:   {`"operator.pairing"`},
+			} {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, s := range want {
+					if !strings.Contains(string(data), s) {
+						t.Errorf("%s does not contain %s:\n%s", path, s, data)
+					}
+				}
+			}
+			if configPath != defaultConfig {
+				data, err := os.ReadFile(defaultConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(data) != untouched {
+					t.Errorf("default config was changed:\n%s", data)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenclawLegacyConfigFallback(t *testing.T) {
+	const legacy = `{"wizard": {"lastRunAt": "2026-01-01T00:00:00Z"}, "theme": "legacy"}`
+
+	tests := []struct {
+		name  string
+		key   string
+		value string
+		home  string
+		want  bool
+	}{
+		{name: "default home", home: "home", want: true},
+		{name: "openclaw home", key: "OPENCLAW_HOME", value: "service", home: "service", want: true},
+		{name: "state dir", key: "OPENCLAW_STATE_DIR", value: "state", home: "home"},
+		{name: "config path", key: "OPENCLAW_CONFIG_PATH", value: "custom.json", home: "home"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			setTestHome(t, filepath.Join(root, "home"))
+			if tt.key != "" {
+				t.Setenv(tt.key, filepath.Join(root, tt.value))
+			}
+			legacyPath := filepath.Join(root, tt.home, ".clawdbot", "clawdbot.json")
+			if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(legacyPath, []byte(legacy), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			c := &Openclaw{}
+			if got := c.onboarded(); got != tt.want {
+				t.Errorf("onboarded() = %v, want %v", got, tt.want)
+			}
+			if got := len(c.Paths()) == 1; got != tt.want {
+				t.Errorf("Paths() = %v, want legacy path: %v", c.Paths(), tt.want)
+			}
+		})
+	}
+}
