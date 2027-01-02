@@ -30,3 +30,20 @@ test("the composer and the sent message read in the same direction", async (t) =
     assert.ok(sent.includes(`dir="${dir}"`), text);
   }
 });
+
+test("files and skills are offered after a skill", async () => {
+  const { word } = await vite.ssrLoadModule("/src/Commands.tsx");
+  for (const [text, kind, typed, from] of [
+    ["look at @ma", "@", "ma", 8],
+    ["/review look at @ma", "@", "ma", 16],
+    ["/code-review look at @ma", "@", "ma", 21],
+    ["/review @", "@", "", 8],
+    ["/review and /te", "/", "te", 12],
+    ["/rev", "/", "rev", 0],
+    ["/model ", "model", "", 0],
+    ["/model hf.co/unsloth/ge", "model", "hf.co/unsloth/ge", 0],
+    ["/skills import cl", "skills", "import cl", 0],
+  ]) {
+    assert.deepEqual(word(text, text.length), { kind, typed, from }, text);
+  }
+});
