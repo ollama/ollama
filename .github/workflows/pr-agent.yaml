@@ -33,14 +33,21 @@ jobs:
       cancel-in-progress: true
     permissions:
       actions: read
-      pull-requests: read
+      # Posting a reaction on a comment that belongs to a pull request needs
+      # pull-requests: write; issues: write alone is refused.
+      pull-requests: write
       issues: write
     steps:
       # PR Agent resolves the pull request of a workflow_run from
       # workflow_run.pull_requests, which GitHub leaves empty when the run
-      # came from a fork. The gate passes the number instead; write a copy of
-      # the event with that field filled in, and without the gate's own
-      # conclusion so it is not reported to the reviewer as CI status.
+      # came from a fork. The gate passes the number instead; replace the
+      # event file with one holding exactly the fields PR Agent reads on this
+      # path, and without the gate's own conclusion so it is not reported to
+      # the reviewer as CI status. It must be replaced in place: for a docker
+      # action the runner resets every GITHUB_* variable, GITHUB_EVENT_PATH
+      # included, to the original event file, so the container cannot be
+      # pointed elsewhere. It is printed so a skip can be diagnosed from the
+      # run; ${{ github.event }} is unaffected.
       - name: Read gate result
         id: gate-artifact
         if: github.event_name == 'workflow_run'
@@ -58,8 +65,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPOSITORY: ${{ github.repository }}
           PR_FILE: ${{ runner.temp }}/review-gate-pr/number
-          EVENT_PATH: ${{ github.event_path }}
-          EVENT_OUT: ${{ github.workspace }}/.pr-agent/event.json
         run: |
           set -euo pipefail
           pr=$(tr -d '[:space:]' < "$PR_FILE")
@@ -75,15 +80,13 @@ jobs:
             echo "pull request $pr is not open for review"
             exit 0
           fi
-          mkdir -p "$(dirname "$EVENT_OUT")"
-          jq --arg url "$(jq -r '.url' <<<"$pr_json")" '
-            .workflow_run.pull_requests = [{url: $url}]
-            | .workflow_run.conclusion = null
-          ' "$EVENT_PATH" > "$EVENT_OUT"
-          {
-            echo "allow=true"
-            echo "event_path=/github/workspace/.pr-agent/event.json"
-          } >> "$GITHUB_OUTPUT"
+          event=$(mktemp "$RUNNER_TEMP/event.XXXXXX")
+          jq -n --arg url "$(jq -r '.url' <<<"$pr_json")" '{
+            action: "completed",
+            workflow_run: {event: "pull_request", conclusion: null, pull_requests: [{url: $url}]}
+          }' | tee "$event"
+          mv "$event" "$GITHUB_EVENT_PATH"
+          echo "allow=true" >> "$GITHUB_OUTPUT"
 
       - name: Authorize comment
         id: comment
@@ -97,30 +100,32 @@ jobs:
         run: |
           set -euo pipefail
 
+          # The reaction is a courtesy and must never decide or fail the run.
           deny() {
-            gh api --method POST "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" -f content="confused" >/dev/null
+            echo "not reviewing: $1"
+            gh api --method POST "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" -f content="confused" >/dev/null || echo "could not react"
             exit 0
           }
 
           if ! pr_json="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")"; then
-            deny
+            deny "pull request not found"
           fi
           if ! jq -e '
             .state == "open" and
             .draft == false and
             ([.labels[].name] | index("skip-review") | not)
           ' <<<"$pr_json" >/dev/null; then
-            deny
+            deny "pull request is closed, a draft, or opted out"
           fi
 
           if ! permission="$(gh api "repos/${REPOSITORY}/collaborators/${COMMENTER}/permission" --jq '.permission')"; then
-            deny
+            deny "could not look up permission for ${COMMENTER}"
           fi
           if [[ "$permission" != "write" && "$permission" != "admin" ]]; then
-            deny
+            deny "${COMMENTER} has '${permission}' permission"
           fi
 
-          gh api --method POST "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" -f content="eyes" >/dev/null
+          gh api --method POST "repos/${REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" -f content="eyes" >/dev/null || echo "could not react"
           echo "allow=true" >> "$GITHUB_OUTPUT"
 
       - name: Create reviewer app token
@@ -144,7 +149,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.agent-token.outputs.token }}
           GITHUB__AGENT_LOGIN: '${{ steps.agent-token.outputs.app-slug }}[bot]'
-          GITHUB_EVENT_PATH: ${{ steps.gate.outputs.event_path || github.event_path }}
           OPENAI__KEY: ${{ secrets.OLLAMA_CODE_REVIEW }}
           OPENAI__API_BASE: https://ollama.com/v1
           CONFIG__MODEL: openai/kimi-k3.1-pro
@@ -159,7 +163,8 @@ jobs:
           GITHUB_ACTION_CONFIG__AUTO_IMPROVE: 'false'
           PR_REVIEWER__ENABLE_REVIEW_LABELS_SECURITY: 'false'
           PR_REVIEWER__ENABLE_REVIEW_LABELS_EFFORT: 'false'
-          CONFIG__LOG_LEVEL: WARNING
+          # The default. WARNING hides the reason whenever the agent skips a review.
+          CONFIG__LOG_LEVEL: INFO
           OTEL__IS_ENABLED: 'false'
           LITELLM__ENABLE_CALLBACKS: 'false'
           LITELLM__CUSTOM_LLM_PROVIDER: openai
