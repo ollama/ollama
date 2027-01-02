@@ -1644,6 +1644,9 @@ components:
             quantization_level:
               type: string
               description: Quantization level used (for example `Q4_0`)
+            runner:
+              type: string
+              description: Runner for the listed model, when known. For a manifest list, this is the runner of the locally selected child.
     ListResponse:
       type: object
       properties:
