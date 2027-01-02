@@ -700,3 +700,28 @@ func TestLagunaParserPartialThinkCloseFakeoutAtContentStart(t *testing.T) {
 		})
 	}
 }
+
+func TestLagunaParserToolCallChunkEndingWithThinkPrefix(t *testing.T) {
+	parser := ParserForName("laguna")
+	parser.Init(lagunaTestTools(), nil, &api.ThinkValue{Value: false})
+
+	content, thinking, calls := lagunaParseChunks(
+		t,
+		parser,
+		"<tool_call>get_weather\n<",
+		"arg_key>location</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>",
+	)
+	if content != "" || thinking != "" {
+		t.Fatalf("expected empty content and thinking, got content=%q thinking=%q", content, thinking)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 tool call, got %d", len(calls))
+	}
+	if calls[0].Function.Name != "get_weather" {
+		t.Fatalf("expected function name get_weather, got %q", calls[0].Function.Name)
+	}
+	loc, ok := calls[0].Function.Arguments.Get("location")
+	if !ok || loc != "Paris" {
+		t.Fatalf("expected location=Paris, got %v (ok=%v)", loc, ok)
+	}
+}
