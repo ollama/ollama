@@ -587,6 +587,12 @@ func applyCreateInfo(config *model.ConfigV2, info map[string]any) error {
 	if err := setStringFromInfo("base_name", &config.BaseName); err != nil {
 		return err
 	}
+	if err := setStringFromInfo("source_url", &config.SourceURL); err != nil {
+		return err
+	}
+	if err := setStringFromInfo("source_revision", &config.SourceRevision); err != nil {
+		return err
+	}
 	if err := setStringFromInfo("quantization_level", &config.FileType); err != nil {
 		return err
 	}

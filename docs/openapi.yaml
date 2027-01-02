@@ -1590,6 +1590,12 @@ components:
         template_source:
           type: string
           description: Where the chat prompt actually comes from; one of `renderer_parser`, `renderer`, `parser` (a Go renderer runs and any packaged template is inert), `harmony`, `go_template`, `gguf_chat_template` (the runner renders the GGUF's embedded jinja), or `none`
+        source_url:
+          type: string
+          description: The upstream release the model's weights were converted from (for example a Hugging Face repository), when the model records one
+        source_revision:
+          type: string
+          description: The revision of that upstream release (for example a commit hash), when the model records one
         capabilities:
           type: array
           items:

@@ -162,6 +162,27 @@ func TestShowInfo(t *testing.T) {
 		}
 	})
 
+	t.Run("source", func(t *testing.T) {
+		var b bytes.Buffer
+		if err := showInfo(&api.ShowResponse{
+			Details: api.ModelDetails{
+				Family:            "test",
+				ParameterSize:     "7B",
+				QuantizationLevel: "FP16",
+			},
+			SourceURL:      "https://huggingface.co/org/model",
+			SourceRevision: "0123abc",
+		}, false, &b); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, want := range []string{"source", "https://huggingface.co/org/model", "source revision", "0123abc"} {
+			if !strings.Contains(b.String(), want) {
+				t.Errorf("expected output to contain %q:\n%s", want, b.String())
+			}
+		}
+	})
+
 	t.Run("renderer fields omitted when empty", func(t *testing.T) {
 		var b bytes.Buffer
 		if err := showInfo(&api.ShowResponse{

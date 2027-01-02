@@ -27,6 +27,10 @@ type ConfigV2 struct {
 	Voices   []string `json:"voices,omitempty"`
 	BaseName string   `json:"base_name,omitempty"`
 	Draft    *Draft   `json:"draft,omitempty"`
+	// SourceURL and SourceRevision record the upstream release the weights
+	// were converted from, such as a Hugging Face repository and commit.
+	SourceURL      string `json:"source_url,omitempty"`
+	SourceRevision string `json:"source_revision,omitempty"`
 }
 
 // AddCapabilities preserves inherited and inferred capabilities.
