@@ -304,6 +304,7 @@ console.log(response.message.content);
 - [LLM-X](https://github.com/mrdjohnson/llm-x) - Progressive web app for LLMs
 - [cmdh](https://github.com/pgibler/cmdh) - Natural language to shell commands
 - [VT](https://github.com/vinhnx/vt.ai) - Minimal multimodal AI chat app
+- [Novyx](https://github.com/artemrecomendac-collab/novyxai) - Terminal coding agent with multi-file edits and browser checks for generated sites
 
 ### Productivity & Apps
 
