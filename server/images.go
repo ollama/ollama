@@ -1544,7 +1544,7 @@ func downloadWithTransfer(ctx context.Context, n model.Name, layers []manifest.L
 			Realm:   challenge.Realm,
 			Service: challenge.Service,
 			Scope:   challenge.Scope,
-		}, base.Host)
+		}, base)
 	}
 
 	if err := transfer.Download(ctx, transfer.DownloadOptions{
@@ -1638,7 +1638,7 @@ func pushWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer
 			Realm:   challenge.Realm,
 			Service: challenge.Service,
 			Scope:   challenge.Scope,
-		}, base.Host)
+		}, base)
 	}
 
 	return transfer.Upload(ctx, transfer.UploadOptions{
@@ -1712,7 +1712,7 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 
 			// Handle authentication error with one retry
 			challenge := parseRegistryChallenge(resp.Header.Get("www-authenticate"))
-			token, err := getAuthorizationToken(ctx, challenge, requestURL.Host)
+			token, err := getAuthorizationToken(ctx, challenge, requestURL)
 			if err != nil {
 				return nil, err
 			}

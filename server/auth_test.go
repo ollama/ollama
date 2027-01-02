@@ -1,36 +1,44 @@
 package server
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 )
 
-func TestGetAuthorizationTokenRejectsCrossDomain(t *testing.T) {
-	// With no signing key the matching-host cases stop before making a request.
+func TestGetAuthorizationTokenRealmValidation(t *testing.T) {
+	// With no signing key, allowed cases stop before making a request.
 	setTestHome(t, t.TempDir())
 	tests := []struct {
-		realm        string
-		originalHost string
-		wantMismatch bool
+		name     string
+		realm    string
+		original string
+		wantErr  string
 	}{
-		{"https://example.com/token", "example.com", false},
-		{"https://example.com/token", "other.com", true},
-		{"https://example.com/token", "localhost:8000", true},
-		{"https://localhost:5000/token", "localhost:5000", false},
-		{"https://localhost:5000/token", "localhost:6000", true},
+		{"matching https", "https://example.com/token", "https://example.com", ""},
+		{"cross host", "https://example.com/token", "https://other.com", "does not match"},
+		{"https to http downgrade", "http://example.com/token", "https://example.com", "downgrade"},
+		{"explicit http", "http://localhost:5000/token", "http://localhost:5000", ""},
+		{"http to https upgrade", "https://localhost:5000/token", "http://localhost:5000", ""},
+		{"realm user info", "https://user:pass@example.com/token", "https://example.com", "user info"},
+		{"unsupported scheme", "ftp://example.com/token", "https://example.com", "unsupported scheme"},
 	}
-
 	for _, tt := range tests {
-		t.Run(tt.originalHost, func(t *testing.T) {
-			challenge := registryChallenge{Realm: tt.realm, Service: "test", Scope: "repo:x:pull"}
-			_, err := getAuthorizationToken(t.Context(), challenge, tt.originalHost)
-
-			isMismatch := err != nil && strings.Contains(err.Error(), "does not match")
-			if tt.wantMismatch && !isMismatch {
-				t.Errorf("expected domain mismatch error, got: %v", err)
+		t.Run(tt.name, func(t *testing.T) {
+			original, err := url.Parse(tt.original)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if !tt.wantMismatch && isMismatch {
-				t.Errorf("unexpected domain mismatch error: %v", err)
+			challenge := registryChallenge{Realm: tt.realm, Service: "test", Scope: "repo:x:pull"}
+			_, err = getAuthorizationToken(t.Context(), challenge, original)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("expected error containing %q, got: %v", tt.wantErr, err)
+				}
+				return
+			}
+			if err != nil && (strings.Contains(err.Error(), "does not match") || strings.Contains(err.Error(), "downgrade") || strings.Contains(err.Error(), "user info") || strings.Contains(err.Error(), "unsupported scheme")) {
+				t.Errorf("unexpected realm validation error: %v", err)
 			}
 		})
 	}
