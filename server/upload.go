@@ -251,11 +251,18 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 	switch {
 	case resp.StatusCode == http.StatusTemporaryRedirect:
 		w.Rollback()
-		b.nextURL <- nextURL
 
 		redirectURL, err := resp.Location()
 		if err != nil {
 			return err
+		}
+
+		if method == http.MethodPatch {
+			select {
+			case b.nextURL <- nextURL:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 
 		// retry uploading to the redirect URL
@@ -299,7 +306,11 @@ func (b *blobUpload) uploadPart(ctx context.Context, method string, requestURL *
 	}
 
 	if method == http.MethodPatch {
-		b.nextURL <- nextURL
+		select {
+		case b.nextURL <- nextURL:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	part.Hash = md5sum
