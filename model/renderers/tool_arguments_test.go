@@ -8,6 +8,40 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+func TestToolNumbersInPrompt(t *testing.T) {
+	tool := api.Tool{Type: "function", Function: api.ToolFunction{Name: "lookup"}}
+	tool.Function.Parameters.Type = "object"
+	tool.Function.Parameters.Properties = propsMap(`{"start":{"type":"number","maximum":2.00000000000000001}}`)
+	call := api.ToolCall{Function: api.ToolCallFunction{
+		Name:      "lookup",
+		Arguments: args(`{"start":1.99999999999999999,"items":[9007199254740993.0,1e-400,1e400]}`),
+	}}
+	messages := []api.Message{{Role: "user", Content: "Look up."}, {Role: "assistant", ToolCalls: []api.ToolCall{call}}}
+	for _, r := range []Renderer{
+		&RippleRenderer{}, &FlintRenderer{}, &GlimmerRenderer{}, &GLM47Renderer{}, &glm53Renderer{},
+		&inkling2Renderer{}, &mimoRenderer{}, &NemoChonkRenderer{}, &qwen4Renderer{},
+	} {
+		got, err := r.Render(messages, []api.Tool{tool}, nil)
+		if err != nil {
+			t.Errorf("%T: %v", r, err)
+			continue
+		}
+		for _, want := range []string{"2.00000000000000001", "1.99999999999999999", "9007199254740993.0", "1e-400", "1e400"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("%T lost %s", r, want)
+			}
+		}
+	}
+}
+
+func TestNemotronRawToolNumbers(t *testing.T) {
+	raw := json.RawMessage(`{"id":9007199254740993,"start":1.99999999999999999}`)
+	got := (&Nemotron3NanoRenderer{}).formatArgValue(raw)
+	if want := `{"id": 9007199254740993, "start": 1.99999999999999999}`; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
 // These renderers use different tool-call syntax, but each must retain the
 // distinction between JSON integers and decimals in a decoded API request.
 func TestDecodedToolArgumentNumbersAcrossRenderers(t *testing.T) {

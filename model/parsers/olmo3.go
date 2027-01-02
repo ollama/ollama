@@ -393,8 +393,8 @@ func parseOlmo3Value(s string) (any, error) {
 	if i, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return i, nil
 	}
-	if f, ok := parseFiniteFloat(s); ok {
-		return f, nil
+	if v, ok := parseDecimalArgument(s); ok {
+		return v, nil
 	}
 
 	// Check for array [...]

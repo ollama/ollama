@@ -1,0 +1,29 @@
+package toolargs
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestFloat64(t *testing.T) {
+	for _, tc := range []struct {
+		input json.Number
+		want  float64
+	}{
+		{"0.1", 0.1},
+		{"-5.00E-1", -0.5},
+		{"12300e-2", 123},
+		{"-0.0e999999999999999999999", 0},
+		{"5e-324", 5e-324},
+		{"1e16", 1e16},
+	} {
+		if got, ok := Float64(tc.input); !ok || got != tc.want {
+			t.Errorf("Float64(%s) = %v, %t, want %v, true", tc.input, got, ok, tc.want)
+		}
+	}
+	for _, n := range []json.Number{"1.99999999999999999", "-9007199254740993.0", "1e-400", "1e1000000000"} {
+		if got, ok := Float64(n); ok {
+			t.Errorf("Float64(%s) would change the value to %v", n, got)
+		}
+	}
+}

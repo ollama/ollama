@@ -141,7 +141,7 @@ func (*NemoChonkRenderer) RenderSegments(messages []api.Message, tools []api.Too
 				b.write(s.Text, s.Content)
 			}
 			for _, call := range calls {
-				encoded, err := PythonJSON(call.Function.Arguments, 0)
+				encoded, err := toolJSON(call.Function.Arguments)
 				if err != nil {
 					return nil, err
 				}
@@ -211,7 +211,7 @@ func nemoChonkTools(tools []api.Tool) (string, error) {
 		}
 		out[i] = tool{typ, function{t.Function.Name, t.Function.Description, params}}
 	}
-	return PythonJSON(out, 0)
+	return toolJSON(out)
 }
 
 // nemoChonkParameters encodes a tool's parameters without the empty type and

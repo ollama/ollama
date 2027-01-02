@@ -2,6 +2,7 @@ package parsers
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"log/slog"
@@ -331,8 +332,25 @@ func parseValue(raw string, paramType api.PropertyType) any {
 	return parseTypedToolValue(raw, paramType)
 }
 
-// parseFiniteFloat leaves out NaN and infinity, which JSON can't represent.
-func parseFiniteFloat(s string) (float64, bool) {
+// parseDecimalArgument keeps the usual float result when it round-trips.
+// Above 2^53, converting a float to an integer can change even a decimal
+// that prints the same way.
+func parseDecimalArgument(s string) (any, bool) {
+	if len(s) > 0 && (s[0] == '-' || s[0] >= '0' && s[0] <= '9') {
+		var n json.Number
+		if err := toolargs.Unmarshal([]byte(s), &n); err == nil && n.String() == s {
+			f, ok := toolargs.Float64(n)
+			if math.IsInf(f, 0) {
+				return nil, false // These parsers leave overflowing literals as text.
+			}
+			if !ok || math.Abs(f) >= 1<<53 {
+				return n, true
+			}
+			return f, true
+		}
+	}
+
+	// Some models also write non-JSON literals such as +3.5 and .5.
 	f, err := strconv.ParseFloat(s, 64)
 	return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 }
@@ -386,18 +404,18 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 		}
 	}
 
-	// Try number (float)
+	// Try number
 	if typeSet["number"] {
-		if f, ok := parseFiniteFloat(raw); ok {
+		if value, ok := parseDecimalArgument(raw); ok {
 			// If the number has no decimal part, return as int (matching reference)
-			if f == math.Trunc(f) && f >= math.MinInt64 && f < 1<<63 {
+			if f, ok := value.(float64); ok && f == math.Trunc(f) && f >= math.MinInt64 && f < 1<<63 {
 				i := int64(f)
 				if i >= math.MinInt32 && i <= math.MaxInt32 {
 					return int(i)
 				}
 				return i
 			}
-			return f
+			return value
 		}
 		// If number is the only type and parsing failed, fall back to string
 		if len(paramType) == 1 {

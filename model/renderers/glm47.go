@@ -113,7 +113,7 @@ const glmToolFooter = glmToolInstructions +
 func renderGLM4ToolList(out *strings.Builder, tools []api.Tool) error {
 	out.WriteString(glmToolHeader)
 	for _, tool := range tools {
-		text, err := PythonJSON(tool, 0)
+		text, err := toolJSON(tool)
 		if err != nil {
 			return fmt.Errorf("render GLM tool %q: %w", tool.Function.Name, err)
 		}

@@ -9,7 +9,6 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"text/template"
@@ -19,6 +18,7 @@ import (
 	"github.com/agnivade/levenshtein"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 )
 
 //go:embed index.json
@@ -339,36 +339,12 @@ func (t templateTools) String() string {
 // templateArgs is a map type with JSON string output for templates.
 type templateArgs map[string]any
 
-// decimalParts gives 5e-1 and 0.50 the same digits and power of ten.
-func decimalParts(s string) (string, int) {
-	mantissa, exp, hasExp := strings.Cut(strings.ToLower(s), "e")
-	whole, fraction, _ := strings.Cut(strings.TrimPrefix(mantissa, "-"), ".")
-	digits := strings.TrimRight(whole+fraction, "0")
-	if digits == "" {
-		return "", 0
-	}
-	var power int
-	if hasExp {
-		power, _ = strconv.Atoi(exp)
-	}
-	return strings.TrimLeft(digits, "0"), power + len(whole) - len(digits)
-}
-
 // Go templates treat json.Number as a string, making even zero truthy.
 // Restore float64 for comparisons unless it would round the value.
 func templateArgument(value any) any {
 	switch v := value.(type) {
 	case json.Number:
-		f, err := v.Float64()
-		if err != nil || math.Abs(f) >= 1<<53 {
-			return v
-		}
-		s := strconv.FormatFloat(f, 'g', -1, 64)
-		if s == v.String() {
-			return f
-		}
-		digits, power := decimalParts(v.String())
-		if d, p := decimalParts(s); d == digits && p == power {
+		if f, ok := toolargs.Float64(v); ok && math.Abs(f) < 1<<53 {
 			return f
 		}
 	case []any:

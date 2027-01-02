@@ -91,13 +91,13 @@ func qwen4ArgumentText(value any) (string, error) {
 	if text, ok := value.(string); ok {
 		return text, nil
 	}
-	return PythonJSON(value, 0)
+	return toolJSON(value)
 }
 
 func writeQwen4Tools(sb *strings.Builder, tools []api.Tool) error {
 	sb.WriteString(qwen4ToolPreamble)
 	for _, tool := range tools {
-		definition, err := PythonJSON(tool, 0)
+		definition, err := toolJSON(tool)
 		if err != nil {
 			return fmt.Errorf("render Qwen4 tool %q: %w", tool.Function.Name, err)
 		}

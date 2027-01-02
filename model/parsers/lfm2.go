@@ -763,7 +763,7 @@ func parsePythonLiteral(token string) (any, error) {
 	if v, err := strconv.ParseInt(token, 10, 64); err == nil {
 		return v, nil
 	}
-	if v, ok := parseFiniteFloat(token); ok {
+	if v, ok := parseDecimalArgument(token); ok {
 		return v, nil
 	}
 

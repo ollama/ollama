@@ -62,6 +62,20 @@ func TestEventWireFormat(t *testing.T) {
 	}
 }
 
+func TestToolEventNumbers(t *testing.T) {
+	for _, kind := range []EventType{EventToolStarted, EventToolFinished} {
+		wire := `{"type":"` + string(kind) + `","args":{"id":9007199254740993,"values":[1.99999999999999999,1e-400,1e400]}}`
+		var event Event
+		if err := json.Unmarshal([]byte(wire), &event); err != nil {
+			t.Fatal(err)
+		}
+		got, err := json.Marshal(event)
+		if err != nil || string(got) != wire {
+			t.Errorf("round trip got %s, %v, want %s", got, err, wire)
+		}
+	}
+}
+
 func TestInvalidEventDoesNotReplaceDecodedValue(t *testing.T) {
 	prior := Event{Payload: &MessageDelta{Content: "previous"}}
 	for _, input := range []string{`{}`, `{"type":"unknown"}`, `{"type":"compaction_progress","tokens":"invalid"}`} {

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -552,7 +553,7 @@ func (r *Nemotron3NanoRenderer) pythonJSON(v any) string {
 			return "null"
 		}
 		var generic any
-		if err := json.Unmarshal(b, &generic); err != nil {
+		if err := toolargs.Unmarshal(b, &generic); err != nil {
 			return string(b)
 		}
 		return r.pythonJSON(generic)
