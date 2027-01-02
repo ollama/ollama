@@ -876,6 +876,28 @@ test("stopping a reply gives back only what's still waiting", async () => {
   assert.deepEqual(page.draftOf("b"), { text: "", files: [] });
 });
 
+test("stopping a reply takes back follow-ups waiting for a model pick", async () => {
+  go["app.state"] = () => ({ prefs: { model: "local" } });
+  await page.refreshState();
+  let save;
+  go["prefs.set"] = ({ prefs }) =>
+    new Promise((resolve) => (save = () => resolve({ prefs })));
+  const sent = [];
+  go["chat.send"] = ({ text }) => sent.push(text);
+  go["chat.stop"] = () => [{ id: "q1", text: "queued" }];
+
+  const picked = page.pickModel({ name: "next" });
+  const pending = page.send("describe this", [photo]);
+  await page.stop("a");
+  save();
+  await Promise.all([picked, pending]);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(page.draftOf("a"), {
+    text: "queued\n\ndescribe this",
+    files: [photo],
+  });
+});
+
 test("undoing a deletion gives back what was still waiting", async () => {
   go["chat.restore"] = () => [{ id: "q1", text: "later", files: [photo] }];
   page.draft("a", { text: "typing" });

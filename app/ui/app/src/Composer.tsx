@@ -304,9 +304,9 @@ export function Composer({
               aria-label={stops ? "Stop" : "Send"}
               aria-busy={attaching && !stops}
               disabled={attaching && !stops}
-              // The second click of two on Send isn't to stop the reply.
+              // Send and Stop share this button. Only act on the first click.
               onClick={(e) =>
-                stops ? e.detail < 2 && stop(open!.chat.id) : submit()
+                e.detail < 2 && (stops ? stop(open!.chat.id) : submit())
               }
               className={`grid size-[34px] shrink-0 place-items-center rounded-full transition-colors ${stops ? "bg-glass-active text-ink" : typed && !attaching ? "bg-ink text-page" : "text-subtle"}`}
             >
