@@ -1,0 +1,89 @@
+---
+title: Nodecode
+---
+
+[Nodecode](https://nodecode.ai/) is an open-source Common Lisp coding agent for the terminal. It runs as a live image with a single Lisp evaluation tool and keeps definitions across sessions.
+
+Ollama configures Nodecode to use local and cloud models.
+
+## Install
+
+Install [Nodecode](https://nodecode.ai/docs/install):
+
+<CodeGroup>
+
+```shell macOS / Linux
+curl -fsSL https://nodecode.ai/install.sh | sh
+```
+
+```powershell Windows (PowerShell)
+irm https://nodecode.ai/install.ps1 | iex
+```
+
+</CodeGroup>
+
+## Usage with Ollama
+
+### Quick setup
+
+```shell
+ollama launch nodecode
+```
+
+This configures Ollama as a provider in `~/.nodecode/config.jsonc`, sets the selected model as the default, and starts an interactive Nodecode session.
+
+To configure without launching:
+
+```shell
+ollama launch nodecode --config
+```
+
+### Run directly with a model
+
+```shell
+ollama launch nodecode --model qwen3.5
+```
+
+To use a cloud model:
+
+```shell
+ollama launch nodecode --model kimi-k2.7-code:cloud
+```
+
+### Pass a prompt to Nodecode
+
+Arguments after `--` are passed directly to Nodecode. Nodecode uses its own `--` separator before an initial prompt:
+
+```shell
+ollama launch nodecode --model qwen3.5 -- -- "summarize this repository"
+```
+
+## Context length
+
+Agent workloads need a large context window. We recommend at least 64k tokens. With a local Ollama server, set `OLLAMA_CONTEXT_LENGTH=65536` before starting `ollama serve`, or adjust it in the Ollama app. See the [context length documentation](/context-length) for details.
+
+## Manual setup
+
+Nodecode includes built-in local Ollama discovery. When Ollama is running on `http://127.0.0.1:11434` (or the address in `OLLAMA_HOST`), open `/models` in Nodecode to select any installed Ollama model without editing configuration files.
+
+To configure Ollama explicitly in `~/.nodecode/config.jsonc`:
+
+```jsonc
+{
+  "general": {
+    "default_model": {
+      "provider": "ollama",
+      "model": "qwen3.5"
+    }
+  },
+  "providers": {
+    "ollama": {
+      "sdk": "openai-completions",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "api_key": "ollama"
+    }
+  }
+}
+```
+
+See the [Nodecode models documentation](https://nodecode.ai/docs/models) for additional provider and environment options.
