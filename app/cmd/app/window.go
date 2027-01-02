@@ -1,4 +1,4 @@
-//go:build windows || darwin
+//go:build windows || darwin || linux
 
 package main
 
@@ -19,7 +19,8 @@ import (
 // JSON arguments, and gets back a result or an error. Go talks to the page
 // one way: it sends events. On macOS the window is a WKWebView, and the
 // page's messages come through a WKScriptMessageHandlerWithReply
-// (window_darwin.m); on Windows it's WebView2 (window_windows.go).
+// (window_darwin.m); on Windows it's WebView2 (window_windows.go); on Linux
+// it's WebKitGTK (window_linux.c).
 
 // page runs the page's operations. It's set before the window opens.
 var page *ui.Server
