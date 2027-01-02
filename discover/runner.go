@@ -83,18 +83,10 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 		// times concurrently leading to memory contention
 		for dir := range libDirs {
 			// Typically bootstrapping takes < 1s, but on some systems, with devices
-			// in low power/idle mode, initialization can take multiple seconds.  We
-			// set a longer timeout just for bootstrap discovery to reduce the chance
-			// of giving up too quickly
-			bootstrapTimeout := 30 * time.Second
-			if runtime.GOOS == "windows" {
-				// On Windows with Defender enabled, AV scanning of the DLLs
-				// takes place sequentially and this can significantly increase
-				// the time it takes too do the initial discovery pass.
-				// Subsequent loads will be faster as the scan results are
-				// cached
-				bootstrapTimeout = 90 * time.Second
-			}
+			// in low power/idle mode, initialization can take multiple seconds.
+			// OLLAMA_GPU_DISCOVERY_TIMEOUT can extend this for slow network
+			// filesystems or other cold-start environments.
+			bootstrapTimeout := envconfig.GPUDiscoveryTimeout()
 			var dirs []string
 			if dir != "" {
 				if requested != "" && !strings.HasPrefix(requested, "mlx_") && filepath.Base(dir) != requested {
