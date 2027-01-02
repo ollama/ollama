@@ -650,7 +650,7 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 	}
 
 	protected := []string{
-		outside, "../other", ".git/hooks/pre-commit", "new/.ollama/config", "new/credentials.json", "agents.md", "docs/CLAUDE.md", "GEMINI.md",
+		outside, "../other", "~/other", ".git/hooks/pre-commit", "new/.ollama/config", "new/credentials.json", "agents.md", "docs/CLAUDE.md", "GEMINI.md",
 		"AGENTS.md.", "AGENTS.md ", "server.key.", "GIT~1/hooks/pre-commit",
 		"LaunchAgents/agent.plist", "WindowsPowerShell/Microsoft.PowerShell_profile.ps1", "Start Menu/Programs/Startup/run.cmd",
 		"id_r\u017fa", "LaunchAgent\u017f/agent.plist",
@@ -666,7 +666,7 @@ func TestApprovalTrustsOrdinaryProjectFilesOnly(t *testing.T) {
 			t.Errorf("expected approval for %q", name)
 		}
 	}
-	for _, name := range []string{".gitignore", ".github/workflows/test.yaml", ".config/nextest.toml", ".claude/worktrees/fix/main.go", ".ollama/worktrees/fix/main.go"} {
+	for _, name := range []string{"./~/other", "~other", ".gitignore", ".github/workflows/test.yaml", ".config/nextest.toml", ".claude/worktrees/fix/main.go", ".ollama/worktrees/fix/main.go"} {
 		if !(&Write{}).IsProjectEdit(map[string]any{"path": name}, dir) {
 			t.Errorf("unexpected approval for %q", name)
 		}
@@ -913,6 +913,39 @@ func TestApprovedExternalFileToolsResolveMissingDirectories(t *testing.T) {
 	// and read returned the result.
 	if data, err := os.ReadFile(path); err != nil || string(data) != "edited notes" {
 		t.Fatalf("content = %q, %v", data, err)
+	}
+}
+
+func TestFileToolsWorkInHomeFolder(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	const path = "~/notes/todo.md"
+	absolute := filepath.Join(home, "notes", "todo.md")
+	for _, step := range []struct {
+		tool agent.Tool
+		args map[string]any
+		want string
+	}{
+		{&Write{}, map[string]any{"path": path, "content": "buy milk"}, "Wrote 8 bytes to " + path},
+		{&Edit{}, map[string]any{"path": path, "old_text": "milk", "new_text": "bread"}, "Updated " + path},
+		{&Read{}, map[string]any{"path": path}, "buy bread"},
+	} {
+		tc := agent.ToolContext{WorkingDir: project}
+		if _, err := step.tool.Execute(t.Context(), tc, step.args); err == nil {
+			t.Errorf("%s worked without approval", step.tool.Name())
+		}
+		tc.ApprovedScope = step.tool.ApprovalScopeIn(map[string]any{"path": absolute}, project)
+		result, err := step.tool.Execute(t.Context(), tc, step.args)
+		if err != nil || !strings.HasPrefix(result.Content, step.want) {
+			t.Errorf("%s = %q, %v, want prefix %q", step.tool.Name(), result.Content, err, step.want)
+		}
+	}
+	if data, err := os.ReadFile(absolute); err != nil || string(data) != "buy bread" {
+		t.Errorf("content = %q, %v", data, err)
+	}
+	if left, err := os.ReadDir(project); err != nil || len(left) > 0 {
+		t.Errorf("left %v in the project, %v", left, err)
 	}
 }
 
