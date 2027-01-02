@@ -22,7 +22,7 @@ func TestGLM53PublisherToolReplay(t *testing.T) {
 	const reasoning = " Check 東京.\n "
 	const content = "Checking."
 	const lookup = "<tool_call>lookup" +
-		"<arg_key>text</arg_key><arg_value>\n 東京 &amp; <literal> <arg_key>\r\n</arg_value>" +
+		"<arg_key>text</arg_key><arg_value>\n 東京 &amp; <literal> <arg_key> </tool_call>\r\n</arg_value>" +
 		"<arg_key>literal</arg_key><arg_value>null</arg_value>" +
 		"<arg_key>empty</arg_key><arg_value></arg_value>" +
 		`<arg_key>structured</arg_key><arg_value>{"z":[{"β":9007199254740993,"a":-0.0}],"b":false}</arg_value>` +
@@ -32,7 +32,7 @@ func TestGLM53PublisherToolReplay(t *testing.T) {
 		"<arg_key>days</arg_key><arg_value>2</arg_value><arg_key>id</arg_key><arg_value>9007199254740993</arg_value>" +
 		"<arg_key>magnitude</arg_key><arg_value>1e30</arg_value></tool_call>"
 	const clock = "<tool_call>clock</tool_call>"
-	const args = `{"text":"\n 東京 \u0026amp; \u003cliteral\u003e \u003carg_key\u003e\r\n","literal":"null","empty":"","structured":{"z":[{"β":9007199254740993,"a":-0.0}],"b":false},"array":[{"z":1.0,"a":2},null,true],"flag":false,"missing":null,"days":2,"id":9007199254740993,"magnitude":1e30}`
+	const args = `{"text":"\n 東京 \u0026amp; \u003cliteral\u003e \u003carg_key\u003e \u003c/tool_call\u003e\r\n","literal":"null","empty":"","structured":{"z":[{"β":9007199254740993,"a":-0.0}],"b":false},"array":[{"z":1.0,"a":2},null,true],"flag":false,"missing":null,"days":2,"id":9007199254740993,"magnitude":1e30}`
 	const replay = reasoning + "</think>" + content + lookup + clock
 	check := func(t *testing.T, chunks []string) {
 		t.Helper()
@@ -214,5 +214,22 @@ func TestGLM53PublisherToolReplayAtEndOfStream(t *testing.T) {
 				t.Fatalf("content = %q, arguments = %s", content, calls[0].Function.Arguments.String())
 			}
 		})
+	}
+}
+
+func TestGLM53ParserQuotedArgumentOpeningBeforeContent(t *testing.T) {
+	for _, value := range []string{
+		"Use <arg_key>k</arg_key><arg_value> for values",
+		"Use <tool_call>f<arg_key>k</arg_key><arg_value> for calls",
+	} {
+		parser := ParserForName("glm-5.3")
+		parser.Init(nil, nil, nil)
+		content, _, calls, err := parser.Add("</think><tool_call>lookup<arg_key>label</arg_key><arg_value>"+value+"</arg_value></tool_call>Done.", true)
+		if err != nil || len(calls) != 1 || content != "Done." {
+			t.Fatalf("content = %q, calls = %v, error = %v", content, calls, err)
+		}
+		if got, _ := calls[0].Function.Arguments.Get("label"); got != value {
+			t.Errorf("label = %q, want %q", got, value)
+		}
 	}
 }
