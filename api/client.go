@@ -46,7 +46,7 @@ func checkError(resp *http.Response, body []byte) error {
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		authError := AuthorizationError{StatusCode: resp.StatusCode}
+		authError := AuthorizationError{StatusCode: resp.StatusCode, Status: resp.Status}
 		json.Unmarshal(body, &authError)
 		return authError
 	}
@@ -57,6 +57,9 @@ func checkError(resp *http.Response, body []byte) error {
 	if err != nil {
 		// Use the full body as the message if we fail to decode a response.
 		apiError.ErrorMessage = string(body)
+	}
+	if apiError.ErrorMessage == "" {
+		apiError.Status = resp.Status
 	}
 
 	return apiError
