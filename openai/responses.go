@@ -738,12 +738,15 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 				msg.Thinking = pendingThinking
 				pendingThinking = ""
 			}
-			// Responses may replay an assistant message between a function_call and
-			// its function_call_output. Keep those items in one Chat assistant message
+			// Responses may replay an assistant message between a function or tool
+			// search call and its output. Keep those items in one Chat assistant message
 			// so the tool result immediately follows the call it answers.
 			var outputCallID string
 			if i+1 < len(r.Input.Items) {
-				if output, ok := r.Input.Items[i+1].(ResponsesFunctionCallOutput); ok {
+				switch output := r.Input.Items[i+1].(type) {
+				case ResponsesFunctionCallOutput:
+					outputCallID = output.CallID
+				case ResponsesToolSearchOutput:
 					outputCallID = output.CallID
 				}
 			}

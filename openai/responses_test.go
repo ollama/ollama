@@ -789,6 +789,35 @@ func TestFromResponsesRequest_ToolSearchOutputBecomesToolContent(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequest_ToolSearchReplayWithAssistantText(t *testing.T) {
+	// A streamed response can emit a search call followed by commentary.
+	// The client replays both items before providing the search result.
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(`{"model":"test","input":[
+		{"type":"tool_search_call","call_id":"call_search","execution":"client","arguments":{"query":"orders"}},
+		{"type":"reasoning","summary":[{"type":"summary_text","text":"Find the lookup tool"}]},
+		{"role":"assistant","content":"Checking orders."},
+		{"type":"tool_search_output","call_id":"call_search","execution":"client","tools":[{"type":"function","name":"lookup_order"}]}
+	]}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.Messages) != 2 {
+		t.Fatalf("tool search pair split: %+v", chat.Messages)
+	}
+	call, result := chat.Messages[0], chat.Messages[1]
+	if call.Role != "assistant" || call.Content != "Checking orders." || call.Thinking != "Find the lookup tool" ||
+		len(call.ToolCalls) != 1 || call.ToolCalls[0].ID != "call_search" {
+		t.Fatalf("search call = %+v", call)
+	}
+	if result.Role != "tool" || result.ToolName != "tool_search" || result.ToolCallID != "call_search" {
+		t.Fatalf("search result = %+v", result)
+	}
+}
+
 func TestFromResponsesRequest_ToolSearchOutputFlattensNamespaceMembers(t *testing.T) {
 	namespace := json.RawMessage(`{
 		"type":"namespace",
