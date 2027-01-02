@@ -175,6 +175,44 @@ func TestComposerHistoryPasteAndCompletion(t *testing.T) {
 	}
 }
 
+func TestArrowsGoThroughPastPrompts(t *testing.T) {
+	const up, down, backspace, tab = tea.KeyUp, tea.KeyDown, tea.KeyBackspace, tea.KeyTab
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.TrimSpace(strings.Repeat("word ", 20))
+	for _, tc := range []struct {
+		past string
+		keys []tea.KeyType
+		want string
+	}{
+		{"/help", []tea.KeyType{up, up, up}, "oldest"},
+		{"/help", []tea.KeyType{up, up, down, down}, "draft"},
+		{"explain @README.md", []tea.KeyType{up, up, up}, "oldest"},
+		{"one\ntwo", []tea.KeyType{up, up, up, up}, "oldest"},
+		{"one\ntwo", []tea.KeyType{up, up, up, down, down, down}, "draft"},
+		{long, []tea.KeyType{up, up, up, up}, "oldest"},
+		{"/help", []tea.KeyType{up, up, backspace, tab}, "/help"},
+		{"explain this", []tea.KeyType{up, up, backspace, up, down}, "explain thi"},
+		{"explain this", []tea.KeyType{up, up, tea.KeyCtrlK, down, down}, "draft"},
+	} {
+		m := chatModel{ctx: t.Context(), layout: newLayout(60, 14)}
+		m.state.Dir, m.state.Commands = dir, Catalog{{Name: "/help"}}
+		for _, prompt := range []string{"oldest", tc.past, "newest"} {
+			m.composer.addPromptHistory(prompt)
+		}
+		m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("draft")})
+		for _, key := range tc.keys {
+			m.key(tea.KeyMsg{Type: key})
+			m.shows()
+		}
+		if got := string(m.composer.input); got != tc.want {
+			t.Errorf("%q: %v left %q, want %q", tc.past, tc.keys, got, tc.want)
+		}
+	}
+}
+
 func TestComposerCursorOnIndentedWrappedLine(t *testing.T) {
 	m := chatModel{ctx: t.Context(), layout: newLayout(80, 24)}
 	text := "    " + strings.Repeat("a", 151)
