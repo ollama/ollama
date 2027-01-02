@@ -163,6 +163,25 @@ func TestExtractFileURL(t *testing.T) {
 	}
 }
 
+func TestExtractFileURLWithLiteralPercentEscape(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "slide%201.png")
+	for _, name := range []string{path, filepath.Join(dir, "slide 1.png")} {
+		if err := os.WriteFile(name, []byte("\x89PNG\r\n\x1a\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fileURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+	_, files, err := ExtractWithFiles(fileURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Path != path {
+		t.Fatalf("files = %v, want %q", files, path)
+	}
+}
+
 func TestExtractWAV(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "sample.wav")
