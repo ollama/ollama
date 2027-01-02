@@ -898,7 +898,12 @@ func RunHandler(cmd *cobra.Command, args []string) error {
 	if keepAlive != "" {
 		d, err := time.ParseDuration(keepAlive)
 		if err != nil {
-			return err
+			// A plain number is in seconds, as in OLLAMA_KEEP_ALIVE and the API.
+			n, numErr := strconv.ParseInt(keepAlive, 10, 64)
+			if numErr != nil || n > int64(math.MaxInt64/time.Second) || n < int64(math.MinInt64/time.Second) {
+				return err
+			}
+			d = time.Duration(n) * time.Second
 		}
 		opts.KeepAlive = &api.Duration{Duration: d}
 	}
