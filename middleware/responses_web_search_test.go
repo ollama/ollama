@@ -202,6 +202,75 @@ func TestResponsesMiddlewareWebSearchStatusOnlyResponse(t *testing.T) {
 	}
 }
 
+func TestResponsesMiddlewareStreamingContentType(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tt := range []struct {
+		name      string
+		tools     string
+		first     api.Message
+		wantEvent string
+	}{
+		{
+			name:  "client function first",
+			tools: `[{"type":"web_search"},{"type":"function","name":"get_weather","parameters":{"type":"object"}}]`,
+			first: api.Message{ToolCalls: []api.ToolCall{{ID: "call_weather", Function: api.ToolCallFunction{
+				Name: "get_weather", Arguments: testArgs(map[string]any{"city": "SF"}),
+			}}}},
+			wantEvent: "response.function_call_arguments.delta",
+		},
+		{
+			name:  "web search first",
+			tools: `[{"type":"web_search"}]`,
+			first: api.Message{ToolCalls: []api.ToolCall{{ID: "call_search", Function: api.ToolCallFunction{
+				Name: "web_search", Arguments: testArgs(map[string]any{"query": "weather"}),
+			}}}},
+			wantEvent: "response.web_search_call.completed",
+		},
+		{
+			name:      "no web search",
+			tools:     `[]`,
+			first:     api.Message{Content: "hello"},
+			wantEvent: "response.output_text.delta",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			router := gin.New()
+			router.POST("/v1/responses", ResponsesMiddleware(), func(c *gin.Context) {
+				// The native stream handler overwrites the middleware's SSE header.
+				c.Header("Content-Type", "application/x-ndjson")
+				if writer, ok := c.Writer.(*WebSearchResponsesWriter); ok {
+					writer.search = func(context.Context, string) (*api.WebSearchResponse, error) {
+						return &api.WebSearchResponse{}, nil
+					}
+					writer.followUpChat = func(context.Context, []api.Message, api.Tools) (api.ChatResponse, error) {
+						return api.ChatResponse{Done: true, Message: api.Message{Content: "done"}}, nil
+					}
+				}
+				for _, chunk := range []api.ChatResponse{{Message: tt.first}, {Done: true}} {
+					if err := json.NewEncoder(c.Writer).Encode(chunk); err != nil {
+						t.Fatal(err)
+					}
+					c.Writer.Flush()
+				}
+			})
+			body := fmt.Sprintf(`{"model":"test-model","input":"hello","stream":true,"tools":%s}`, tt.tools)
+			request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+			}
+			if got := recorder.Result().Header.Get("Content-Type"); got != "text/event-stream" {
+				t.Fatalf("content type = %q, want text/event-stream", got)
+			}
+			if body := recorder.Body.String(); !strings.Contains(body, "event: "+tt.wantEvent+"\n") || !strings.Contains(body, "event: response.completed\n") {
+				t.Fatalf("unexpected response stream: %s", body)
+			}
+		})
+	}
+}
+
 func TestWebSearchResponsesWriterPreservesFollowUpErrors(t *testing.T) {
 	tests := []struct {
 		name       string
