@@ -85,6 +85,40 @@ test("Find spans inline formatting within a block", () => {
   assert.deepEqual(matchesIn(block("p", "Now press ", "Enter"), ""), []);
 });
 
+test("Find does not rescan a code block for every highlighted token", () => {
+  const nodes = block("pre", ...Array(128).fill(["id", ": "]).flat());
+  let reads = 0;
+  for (const node of nodes) {
+    Object.defineProperty(node, "length", {
+      get() {
+        reads++;
+        return node.data.length;
+      },
+    });
+  }
+
+  const matches = matchesIn(nodes, "id:");
+  assert.equal(matches.length, 128);
+  for (const [i, match] of matches.entries()) {
+    assert.deepEqual(match.start, [nodes[2 * i], 0]);
+    assert.deepEqual(match.end, [nodes[2 * i + 1], 1]);
+  }
+  // Count node visits instead of timing the search on a particular machine.
+  assert.ok(reads <= 10 * nodes.length, `read node lengths ${reads} times`);
+});
+
+test("Find measures a shared parent once and checks it again on the next search", () => {
+  const nodes = block("pre", "sum(", "n", ")");
+  const code = nodes[0].parentElement;
+  nodes[2].parentElement = code;
+  let measurements = 0;
+  code.getClientRects = () => (++measurements === 1 ? [{}] : []);
+
+  assert.equal(matchesIn(nodes, "sum(n)").length, 1);
+  assert.equal(measurements, 1);
+  assert.equal(matchesIn(nodes, "sum(n)").length, 0);
+});
+
 test("Find keeps separate paragraphs, list items and table cells apart", () => {
   for (const tag of ["p", "li", "td"]) {
     const nodes = [...block(tag, "first"), ...block(tag, "second")];
