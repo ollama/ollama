@@ -2562,3 +2562,41 @@ func TestGenerateInklingStructuredFormat(t *testing.T) {
 		})
 	}
 }
+
+func TestCORSPrivateNetworkPreflight(t *testing.T) {
+	t.Setenv("OLLAMA_ORIGINS", "https://trusted.example")
+	gin.SetMode(gin.TestMode)
+	s := &Server{addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 11434}}
+	handler, err := s.GenerateRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		origin     string
+		wantStatus int
+		wantPNA    string
+	}{
+		{"allowed origin", "https://trusted.example", http.StatusNoContent, "true"},
+		{"disallowed origin", "https://untrusted.example", http.StatusForbidden, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodOptions, "/api/generate", nil)
+			req.Host = "127.0.0.1:11434"
+			req.Header.Set("Origin", tc.origin)
+			req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+			req.Header.Set("Access-Control-Request-Private-Network", "true")
+
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", w.Code, tc.wantStatus)
+			}
+			if got := w.Header().Get("Access-Control-Allow-Private-Network"); got != tc.wantPNA {
+				t.Fatalf("Access-Control-Allow-Private-Network = %q, want %q", got, tc.wantPNA)
+			}
+		})
+	}
+}

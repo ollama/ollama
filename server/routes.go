@@ -2425,6 +2425,7 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	corsConfig := cors.DefaultConfig()
 	corsConfig.AllowWildcard = true
 	corsConfig.AllowBrowserExtensions = true
+	corsConfig.AllowPrivateNetwork = true
 	corsConfig.AllowHeaders = []string{
 		"Authorization",
 		"Content-Type",
