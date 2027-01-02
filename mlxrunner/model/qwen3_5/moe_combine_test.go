@@ -12,11 +12,12 @@ import (
 // expert within bf16 rounding.
 func TestMoECombineMatchesGraph(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
-		const topK, hidden = 8, 2048
-		for _, rows := range []int{1, 8} {
+		const topK = 8
+		for _, tc := range []struct{ rows, hidden int }{{1, 2048}, {8, 2048}, {4, 300}} {
+			rows, hidden := tc.rows, tc.hidden
 			bf := func(v []float32, shape ...int) *mlx.Array {
 				return mlx.FromValues(v, shape...).AsType(mlx.DTypeBFloat16)
 			}
@@ -48,8 +49,8 @@ func TestMoECombineMatchesGraph(t *testing.T) {
 func TestMoECombineSortedMatchesPermuted(t *testing.T) {
 	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		const topK, hidden = 8, 2048
 		for _, rows := range []int{8, 64, 2048} {
@@ -94,8 +95,8 @@ func TestMoECombineSortedMatchesPermuted(t *testing.T) {
 // garbage.
 func TestMoECombineDeclines(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		const rows, topK, hidden = 2, 8, 2048
 		bf := func(v []float32, shape ...int) *mlx.Array {

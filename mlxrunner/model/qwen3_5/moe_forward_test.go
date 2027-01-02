@@ -136,14 +136,14 @@ func requireMoEClose(t *mlxtest.T, label string, got, want *mlx.Array, rel float
 // banks shipped without a global scale, the layout of the nvfp4 35b-a3b
 // packages, and over the same banks dequantized at load. The reference is the
 // graph's router and combine around the routed experts in route order. The
-// quantized banks take the fused expert kernels on short forwards and the
-// dense banks the combine kernel; both take the route scatter and the sorted
+// quantized banks take the fused expert kernels on short Metal forwards and
+// the combine kernel otherwise; both take the route scatter and the sorted
 // combine on long ones.
 func TestSparseMoEForwardMatchesGraphPath(t *testing.T) {
 	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		random := rand.New(rand.NewPCG(23, 29))
 		const experts = 16
@@ -183,7 +183,7 @@ func TestSparseMoEForwardMatchesGraphPath(t *testing.T) {
 			for _, shape := range [][2]int{{1, 1}, {2, 20}, {1, 64}, {4, 80}} {
 				rows := shape[0] * shape[1]
 				path := "combine"
-				if banks.moe.SwitchMLP.GateUpWeightQ != nil {
+				if banks.moe.SwitchMLP.GateUpWeightQ != nil && mlx.MetalIsAvailable() {
 					path = "fused"
 				}
 				if rows >= 64 {
@@ -218,8 +218,8 @@ func TestSparseMoEForwardMatchesGraphPath(t *testing.T) {
 // weighted sum over the routed experts in route order.
 func TestSparseMoEForwardKeepsGraphOptions(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		random := rand.New(rand.NewPCG(31, 37))
 		const experts = 16
@@ -246,8 +246,8 @@ func TestSparseMoEForwardKeepsGraphOptions(t *testing.T) {
 // reference is the graph's router and combine around the routed experts.
 func TestSparseMoEForwardAfterLoadScope(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		if !mlx.MetalIsAvailable() {
-			t.Skip("Metal unavailable")
+		if !(mlx.MetalIsAvailable() || mlx.CUDAIsAvailable()) {
+			t.Skip("GPU backend unavailable")
 		}
 		random := rand.New(rand.NewPCG(41, 43))
 		const experts = 16
