@@ -479,6 +479,7 @@ func (s *batchScheduler) admitGeneration(request request, best int) {
 		}
 		slot.targets = targets
 		slot.cache = newPrefixCache(slices.Concat(targets, draft))
+		slot.cache.turnStartTokens = turnStartTokens(s.r.Tokenizer)
 		_, slot.cache.alignPrefill = s.r.Model.(snapshotAlignedPrefill)
 		slot.cache.limitBytes = s.r.snapshotLimit()
 		if s.r.spec != nil {

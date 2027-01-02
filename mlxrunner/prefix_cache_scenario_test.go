@@ -404,3 +404,62 @@ func TestScenarioDivergentCancels(t *testing.T) {
 	}
 	checkSnapshotCoverage(t, e.pc, e.kvLayers())
 }
+
+// TestScenarioEditedPreviousTurn verifies that editing the previous user turn
+// in a multi-turn hybrid conversation restores to the edited turn's start
+// rather than falling back to the previous periodic snapshot.
+func TestScenarioEditedPreviousTurn(t *testing.T) {
+	logs := captureWarns(t)
+	e := newHybridEnv()
+	const imStart int32 = 999999
+	e.pc.turnStartTokens = []int32{imStart}
+	ts := &tokenStream{}
+	begins := &beginLog{t: t, logs: logs}
+
+	// Build a 3-turn prompt well below prefillSnapshotInterval (8192):
+	// system [0..60), user1 [60..120), user2 [120..180), assistant [180..185).
+	sys := append([]int32{imStart}, ts.fresh(59)...)
+	user1 := append([]int32{imStart}, ts.fresh(59)...)
+	user2 := append([]int32{imStart}, ts.fresh(59)...)
+	asst := append([]int32{imStart}, ts.fresh(4)...)
+	prompt := slices.Concat(sys, user1, user2, asst)
+	gen := ts.fresh(10)
+
+	runWithGenSnapshots := func(inputs, generated []int32) {
+		session := e.pc.begin(inputs, nil)
+		session.scheduleGenerationSnapshots()
+		base := e.pc.minCacheOffset()
+		seed := len(inputs) - 1
+		if base < seed {
+			feedAll(e.pc.caches, inputs[base:seed])
+		}
+		session.attachPrefillSnapshots()
+		if len(generated) > 0 {
+			session.outputs = generated
+			feedAll(e.pc.caches, inputs[seed:])
+			feedAll(e.pc.caches, generated[:len(generated)-1])
+		}
+		session.close()
+	}
+
+	runWithGenSnapshots(prompt, gen)
+	begins.next()
+
+	// Next turn edits user2 (e.g. a date stamp or RAG context changed inside
+	// user2) while keeping sys and user1 intact.
+	editedUser2 := append(slices.Clone(user2[:5]), ts.fresh(55)...)
+	nextPrompt := slices.Concat(sys, user1, editedUser2, asst)
+	runWithGenSnapshots(nextPrompt, ts.fresh(8))
+
+	_, matched, cached, _ := begins.next()
+	wantMinCached := len(sys) + len(user1) - e.pc.draftLookahead
+	if cached < wantMinCached {
+		t.Errorf("edited previous turn restored cached=%d (matched=%d), want >= %d (turn start %d - lookahead %d)",
+			cached, matched, wantMinCached, len(sys)+len(user1), e.pc.draftLookahead)
+	}
+
+	if out := logs(); strings.Contains(out, "failed to restore cache") {
+		t.Errorf("freeAll warn fired:\n%s", out)
+	}
+	checkSnapshotCoverage(t, e.pc, e.kvLayers())
+}

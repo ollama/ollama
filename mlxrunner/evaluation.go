@@ -126,6 +126,7 @@ func (r *Runner) openEvaluation(slot *batchSlot, input *model.PreparedRequest, i
 		if len(cs) > 0 {
 			slot.scoreHidden = cache.NewHiddenCache()
 			slot.scoreCache = newPrefixCache(append(cs, slot.scoreHidden))
+			slot.scoreCache.turnStartTokens = turnStartTokens(r.Tokenizer)
 			_, slot.scoreCache.alignPrefill = r.Model.(snapshotAlignedPrefill)
 			slot.scoreCache.limitBytes = r.snapshotLimit()
 		}

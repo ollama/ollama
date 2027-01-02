@@ -150,3 +150,27 @@ func TestPrefixCacheRestoresLastFullPrefillBatch(t *testing.T) {
 		}
 	}
 }
+
+func TestLastTurnStarts(t *testing.T) {
+	const imStart int32 = 100
+	tokens := slices.Repeat([]int32{1}, 60)
+	for _, pos := range []int{0, 10, 20, 30, 40, 50} {
+		tokens[pos] = imStart
+	}
+
+	got := lastTurnStartOffsets(tokens, []int32{imStart}, maxTurnStartSnapshots)
+	want := []int{20, 30, 40, 50}
+	if !slices.Equal(got, want) {
+		t.Fatalf("lastTurnStartOffsets = %v, want %v", got, want)
+	}
+
+	if got := lastTurnStartOffsets(tokens, nil, maxTurnStartSnapshots); len(got) != 0 {
+		t.Fatalf("lastTurnStartOffsets(nil) = %v, want empty", got)
+	}
+	if got := lastTurnStartOffsets([]int32{imStart, 1, 2}, []int32{imStart}, maxTurnStartSnapshots); len(got) != 0 {
+		t.Fatalf("lastTurnStartOffsets(only index 0) = %v, want empty", got)
+	}
+	if got := turnStartTokens(nil); len(got) != 0 {
+		t.Fatalf("turnStartTokens(nil) = %v, want empty", got)
+	}
+}

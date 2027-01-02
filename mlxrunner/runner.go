@@ -242,6 +242,7 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		caches := m.NewCaches()
 		draftCaches := newDraftCaches(draftModel)
 		r.cache = newPrefixCache(slices.Concat(caches, draftCaches))
+		r.cache.turnStartTokens = turnStartTokens(r.Tokenizer)
 		r.Sampler = sample.New(r.contextLength)
 		r.spec = newSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
 		var capacity int
