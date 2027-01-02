@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
@@ -88,11 +89,16 @@ func TestBoldMarks(t *testing.T) {
 		// math and code
 		{"sqrt(x ** 2 + y ** 2)", "sqrt(x ** 2 + y ** 2)"},
 		{"2**10 and 3**2", "2**10 and 3**2"},
+		{"sin(x)**2 + cos(x)**2 = 1", "sin(x)**2 + cos(x)**2 = 1"},
+		{"長さ**2 + 幅**2", "長さ**2 + 幅**2"},
 		{"**x ** 2 = 4** or not", "<x ** 2 = 4> or not"},
 		{"f(**kwargs) calls g(**kwargs)", "f(**kwargs) calls g(**kwargs)"},
 		{"f(*args, **kwargs) or g(*args, **kwargs)", "f(*args, **kwargs) or g(*args, **kwargs)"},
 		{"{**defaults, **overrides} is a **new** dict", "{**defaults, **overrides} is a <new> dict"},
 		{"char **argv, char **envp", "char **argv, char **envp"},
+		{"f(**a) and g(**b). A **word** (or **two**)", "f(**a) and g(**b). A <word> (or <two>)"},
+		{"Save (-**75%)**. (**Cmd+[** or **Cmd+]** on macOS)", "Save (-<75%)>. (<Cmd+[> or <Cmd+]> on macOS)"},
+		{"**some **nested**** text", "<some nested> text"},
 		{"**/*.ts and **/*.js", "**/*.ts and **/*.js"},
 		{"a **** b", "a **** b"},
 
@@ -101,6 +107,7 @@ func TestBoldMarks(t *testing.T) {
 		{"使用API**接口**调用，共**3**个", "使用API<接口>调用，共<3>个"},
 		{"他说**“你好”**然后离开", "他说<“你好”>然后离开"},
 		{"看https://ollama.com，然后**运行**它", "看https://ollama.com，然后<运行>它"},
+		{"https://example.com/路径**v1**/文件", "https://example.com/路径**v1**/文件"},
 		{"これは**重要**です。", "これは<重要>です。"},
 		{"한국어로**굵게**쓰기", "한국어로<굵게>쓰기"},
 		{"中__文__字", "中__文__字"},
@@ -121,6 +128,10 @@ func TestBoldMarks(t *testing.T) {
 			t.Errorf("%q: got %q, want %q", text, got, want)
 		}
 	}
+	// The address of a link doesn't go on after it.
+	if got := stripChatANSI(renderAnswer("See [this](https://example.com)**.** Or", 80, true)); got != "See this. Or" {
+		t.Errorf("after a link: %q", got)
+	}
 }
 
 // Marks that aren't for bold text don't get others at the end of what's written so far.
@@ -132,6 +143,9 @@ func TestBoldMarksWhileStreaming(t *testing.T) {
 		"some **bold words** of": "some bold words of",
 		"see **this (one)** too": "see this (one) too",
 		"这是**重要**的内容":            "这是重要的内容",
+		"長さ**2 + 幅**2":           "長さ**2 + 幅**2",
+		"f(x)**2 + g(x)**2":      "f(x)**2 + g(x)**2",
+		"**bold **nested** text": "bold nested text",
 	} {
 		m := answering(t, 80, 24, true)
 		stream(m, text, 1, func(sofar string) {
@@ -142,6 +156,32 @@ func TestBoldMarksWhileStreaming(t *testing.T) {
 				t.Errorf("%q shows %q", sofar, got)
 			}
 		})
+	}
+}
+
+// It's clear soon enough that marks in code aren't for bold text, so they don't hold back
+// the rows of a long line until it ends.
+func TestMarksInCodeDoNotHoldRows(t *testing.T) {
+	for _, text := range []string{
+		"f(**a) and g(**b).", "char **argv, char **envp.", "**/*.ts and **/*.js.", "長さ**2", "sin(x)**2",
+	} {
+		m := answering(t, 80, 24, true)
+		stream(m, text+strings.Repeat(" some more words", 200), 16, func(string) { m.transcript.print() })
+		printed := strings.TrimSpace(strings.Join(m.transcript.there(false), "\n"))
+		if rows := strings.Count(printed, "\n"); !strings.HasPrefix(printed, text) || rows < 30 {
+			t.Errorf("%q: %d rows are printed, from %.40q", text, rows, printed)
+		}
+	}
+}
+
+// A line is read once for all of its marks, not for each of them.
+func TestManyBoldMarksStayCheap(t *testing.T) {
+	for _, text := range []string{"f(**x) ", "char **x, ", "**a ", "a,**b", "長さ**2 ", "**a **b** "} {
+		line, start := strings.Repeat(text, 50_000), time.Now()
+		parseMarkdownInline(line, 0)
+		if took := time.Since(start); took > 3*time.Second { // It takes milliseconds.
+			t.Errorf("%q: %v", text, took)
+		}
 	}
 }
 
