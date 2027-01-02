@@ -2,6 +2,7 @@ package chat
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -73,8 +74,8 @@ func (m *composer) completions(s State) []chatCompletion {
 	if completions := m.slashCompletions(s); len(completions) > 0 {
 		return completions
 	}
-	if start, token, ok := activeSlashToken(m.input, m.normalizedInputCursor()); ok && start > 0 {
-		if matches := s.slashNameCompletions(token); len(matches) > 0 {
+	if start, token, ok := activeSlashToken(m.input, m.normalizedInputCursor()); ok && start > 0 && token != "/" {
+		if matches := s.skillCompletions(token); len(matches) > 0 {
 			return matches
 		}
 	}
@@ -166,7 +167,7 @@ func (m *composer) applyTokenSlashCompletion(s State) bool {
 	if !ok {
 		return false
 	}
-	matches := s.slashNameCompletions(token)
+	matches := m.completions(s)
 	if len(matches) == 0 || !completionIsSelectable(matches) {
 		return false
 	}
@@ -202,6 +203,12 @@ func (s State) slashNameCompletions(prefix string) []chatCompletion {
 		}
 	}
 	return out
+}
+
+func (s State) skillCompletions(prefix string) []chatCompletion {
+	return slices.DeleteFunc(s.slashNameCompletions(prefix), func(c chatCompletion) bool {
+		return !toModel(s.Commands.Resolve(c.value))
+	})
 }
 
 func (m *composer) slashCompletions(s State) []chatCompletion {
