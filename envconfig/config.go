@@ -236,6 +236,8 @@ var (
 	SchedSpread = Bool("OLLAMA_SCHED_SPREAD")
 	// ContextLength sets the default context length
 	ContextLength = Uint("OLLAMA_CONTEXT_LENGTH", 0)
+	// DraftNumPredict sets the default speculative decoding depth. Zero disables.
+	DraftNumPredict = Uint("OLLAMA_DRAFT_NUM_PREDICT", 4)
 	// Auth enables authentication between the Ollama client and server
 	UseAuth = Bool("OLLAMA_AUTH")
 	// EnableVulkan controls Vulkan backend discovery.
