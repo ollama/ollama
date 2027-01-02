@@ -1478,7 +1478,7 @@ components:
           type: object
           description: Key-value parameters for the model
         messages:
-          description: Message history to use for the model
+          description: Message history to use for the model. When creating from an existing model, omit to keep its messages or pass an empty list to remove them.
           type: array
           items:
             $ref: "#/components/schemas/ChatMessage"

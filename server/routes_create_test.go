@@ -1457,6 +1457,52 @@ func TestCreateMergeParameters(t *testing.T) {
 	}
 }
 
+func TestCreateFromModelMessages(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	var s Server
+
+	inherited := []api.Message{{Role: "user", Content: "hello"}}
+	_, digest := createBinFile(t, nil, nil)
+	w := createRequest(t, s.CreateHandler, api.CreateRequest{
+		Model:    "base",
+		Files:    map[string]string{"base.gguf": digest},
+		Messages: inherited,
+		Stream:   &stream,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("create base: status %d: %s", w.Code, w.Body)
+	}
+
+	for _, tt := range []struct {
+		name     string
+		messages []api.Message
+		want     []api.Message
+	}{
+		{"omitted inherits", nil, inherited},
+		{"empty clears", []api.Message{}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := createRequest(t, s.CreateHandler, api.CreateRequest{
+				Model:    "child",
+				From:     "base",
+				Messages: tt.messages,
+				Stream:   &stream,
+			})
+			if w.Code != http.StatusOK {
+				t.Fatalf("create child: status %d: %s", w.Code, w.Body)
+			}
+			m, err := GetModel("child")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := gocmp.Diff(tt.want, m.Messages); diff != "" {
+				t.Errorf("messages mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestCreateReplacesMessages(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

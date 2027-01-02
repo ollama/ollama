@@ -2742,146 +2742,54 @@ func TestSafetensorsCreateOptionsPreservesRequires(t *testing.T) {
 func TestNewCreateRequest(t *testing.T) {
 	tests := []struct {
 		name     string
-		from     string
 		opts     runOptions
 		expected *api.CreateRequest
 	}{
 		{
-			"basic test",
-			"newmodel",
-			runOptions{
-				Model:       "mymodel",
-				ParentModel: "",
-				Prompt:      "You are a fun AI agent",
-				Messages:    []api.Message{},
-				WordWrap:    true,
-			},
+			// The empty list is explicit so that messages dropped by /clear
+			// are not inherited again from the running model.
+			"no messages",
+			runOptions{Model: "mymodel"},
 			&api.CreateRequest{
-				From:  "mymodel",
-				Model: "newmodel",
+				Model:    "newmodel",
+				From:     "mymodel",
+				Messages: []api.Message{},
 			},
 		},
 		{
-			"parent model test",
-			"newmodel",
-			runOptions{
-				Model:       "mymodel",
-				ParentModel: "parentmodel",
-				Messages:    []api.Message{},
-				WordWrap:    true,
-			},
+			"cloud model keeps its source",
+			runOptions{Model: "qwen3.5:cloud"},
 			&api.CreateRequest{
-				From:  "parentmodel",
-				Model: "newmodel",
+				Model:    "newmodel",
+				From:     "qwen3.5:cloud",
+				Messages: []api.Message{},
 			},
 		},
 		{
-			"explicit cloud model preserves source when parent lacks it",
-			"newmodel",
+			"system and options",
 			runOptions{
-				Model:       "qwen3.5:cloud",
-				ParentModel: "qwen3.5",
-				Messages:    []api.Message{},
-				WordWrap:    true,
+				Model:   "mymodel",
+				System:  "You are a fun AI agent",
+				Options: map[string]any{"temperature": 1.0},
 			},
 			&api.CreateRequest{
-				From:  "qwen3.5:cloud",
-				Model: "newmodel",
-			},
-		},
-		{
-			"parent model as filepath test",
-			"newmodel",
-			runOptions{
-				Model:       "mymodel",
-				ParentModel: "/some/file/like/etc/passwd",
-				Messages:    []api.Message{},
-				WordWrap:    true,
-			},
-			&api.CreateRequest{
-				From:  "mymodel",
-				Model: "newmodel",
-			},
-		},
-		{
-			"parent model as windows filepath test",
-			"newmodel",
-			runOptions{
-				Model:       "mymodel",
-				ParentModel: "D:\\some\\file\\like\\etc\\passwd",
-				Messages:    []api.Message{},
-				WordWrap:    true,
-			},
-			&api.CreateRequest{
-				From:  "mymodel",
-				Model: "newmodel",
-			},
-		},
-		{
-			"options test",
-			"newmodel",
-			runOptions{
-				Model:       "mymodel",
-				ParentModel: "parentmodel",
-				Options: map[string]any{
-					"temperature": 1.0,
-				},
-			},
-			&api.CreateRequest{
-				From:  "parentmodel",
-				Model: "newmodel",
-				Parameters: map[string]any{
-					"temperature": 1.0,
-				},
-			},
-		},
-		{
-			"messages test",
-			"newmodel",
-			runOptions{
-				Model:       "mymodel",
-				ParentModel: "parentmodel",
-				System:      "You are a fun AI agent",
-				Messages: []api.Message{
-					{
-						Role:    "user",
-						Content: "hello there!",
-					},
-					{
-						Role:    "assistant",
-						Content: "hello to you!",
-					},
-				},
-				WordWrap: true,
-			},
-			&api.CreateRequest{
-				From:   "parentmodel",
-				Model:  "newmodel",
-				System: "You are a fun AI agent",
-				Messages: []api.Message{
-					{
-						Role:    "user",
-						Content: "hello there!",
-					},
-					{
-						Role:    "assistant",
-						Content: "hello to you!",
-					},
-				},
+				Model:      "newmodel",
+				From:       "mymodel",
+				System:     "You are a fun AI agent",
+				Parameters: map[string]any{"temperature": 1.0},
+				Messages:   []api.Message{},
 			},
 		},
 		{
 			"loaded messages are preserved when saving",
-			"newmodel",
 			runOptions{
 				Model:          "mymodel",
-				ParentModel:    "parentmodel",
 				LoadedMessages: []api.Message{{Role: "assistant", Content: "loaded"}},
 				Messages:       []api.Message{{Role: "user", Content: "new"}},
 			},
 			&api.CreateRequest{
-				From:  "parentmodel",
 				Model: "newmodel",
+				From:  "mymodel",
 				Messages: []api.Message{
 					{Role: "assistant", Content: "loaded"},
 					{Role: "user", Content: "new"},
@@ -2892,30 +2800,35 @@ func TestNewCreateRequest(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			actual := NewCreateRequest(tt.from, tt.opts)
-			if !cmp.Equal(actual, tt.expected) {
-				t.Errorf("expected output %#v, got %#v", tt.expected, actual)
+			actual := NewCreateRequest("newmodel", tt.opts)
+			if diff := cmp.Diff(tt.expected, actual); diff != "" {
+				t.Errorf("request mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// A model derived from another one must be saved from itself, not from its
+// parent, or everything its own Modelfile added is lost.
+func TestNewCreateRequestUsesRunningModel(t *testing.T) {
+	opts := runOptions{Model: "derived"}
+	applyShowResponseToRunOptions(&opts, &api.ShowResponse{
+		Details: api.ModelDetails{ParentModel: "base"},
+	})
+	if got := NewCreateRequest("newmodel", opts).From; got != "derived" {
+		t.Errorf("From = %q, want %q", got, "derived")
 	}
 }
 
 func TestApplyShowResponseToRunOptions(t *testing.T) {
 	opts := runOptions{}
 	info := &api.ShowResponse{
-		Details: api.ModelDetails{
-			ParentModel: "parentmodel",
-		},
 		Messages: []api.Message{
 			{Role: "assistant", Content: "loaded"},
 		},
 	}
 
 	applyShowResponseToRunOptions(&opts, info)
-
-	if opts.ParentModel != "parentmodel" {
-		t.Fatalf("ParentModel = %q, want %q", opts.ParentModel, "parentmodel")
-	}
 
 	if !cmp.Equal(opts.LoadedMessages, info.Messages) {
 		t.Fatalf("LoadedMessages = %#v, want %#v", opts.LoadedMessages, info.Messages)
@@ -3049,7 +2962,6 @@ func TestRunOptions_Copy(t *testing.T) {
 
 	original := runOptions{
 		Model:          "test-model",
-		ParentModel:    "parent-model",
 		LoadedMessages: []api.Message{{Role: "assistant", Content: "loaded hello"}},
 		Prompt:         "test prompt",
 		Messages: []api.Message{
@@ -3090,7 +3002,6 @@ func TestRunOptions_Copy(t *testing.T) {
 		want interface{}
 	}{
 		{"Model", copied.Model, original.Model},
-		{"ParentModel", copied.ParentModel, original.ParentModel},
 		{"LoadedMessages", copied.LoadedMessages, original.LoadedMessages},
 		{"Prompt", copied.Prompt, original.Prompt},
 		{"WordWrap", copied.WordWrap, original.WordWrap},

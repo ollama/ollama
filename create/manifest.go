@@ -249,8 +249,11 @@ func ApplyModelfileLayers(layers []manifest.Layer, opts ModelfileLayerOptions) (
 		layers = append(layers, layer)
 	}
 
-	if len(opts.Messages) > 0 {
+	// An empty, non-nil list drops inherited messages without replacing them.
+	if opts.Messages != nil {
 		layers = removeLayersByMediaType(layers, "application/vnd.ollama.image.messages")
+	}
+	if len(opts.Messages) > 0 {
 		var b bytes.Buffer
 		if err := json.NewEncoder(&b).Encode(opts.Messages); err != nil {
 			return nil, fmt.Errorf("failed to encode messages: %w", err)
