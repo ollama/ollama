@@ -80,7 +80,7 @@ func TestDownloadChunkRedirects(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			var body bytes.Buffer
-			err := download.downloadChunk(ctx, client, requestURL, &body, part)
+			err := download.downloadChunk(ctx, client, requestURL, &body, part, nil)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("downloadChunk() error = %v, want %q", err, tc.wantErr)
@@ -217,7 +217,7 @@ func BenchmarkDownloadChunkCompletion(b *testing.B) {
 	for range b.N {
 		download := &blobDownload{Name: downloadPath, Digest: digest}
 		part := &blobDownloadPart{Size: int64(len(data)), blobDownload: download}
-		if err := download.downloadChunk(b.Context(), server.Client(), requestURL, io.Discard, part); err != nil {
+		if err := download.downloadChunk(b.Context(), server.Client(), requestURL, io.Discard, part, nil); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -244,7 +244,7 @@ func TestDownloadChunkReturnsWhenTransferCompletes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 	defer cancel()
 
-	if err := download.downloadChunk(ctx, server.Client(), requestURL, io.Discard, part); err != nil {
+	if err := download.downloadChunk(ctx, server.Client(), requestURL, io.Discard, part, nil); err != nil {
 		t.Fatalf("downloadChunk() error = %v, want nil", err)
 	}
 }
@@ -300,7 +300,7 @@ func TestDownloadChunkDetectsStallBeforeFirstByte(t *testing.T) {
 	})
 
 	started := time.Now()
-	err = download.downloadChunk(ctx, server.Client(), requestURL, io.Discard, part)
+	err = download.downloadChunk(ctx, server.Client(), requestURL, io.Discard, part, nil)
 	elapsed := time.Since(started)
 
 	select {
@@ -343,4 +343,104 @@ func TestDownloadBlobPanicInPrepareReleasesDigest(t *testing.T) {
 	if _, ok := blobDownloadManager.Load(digest); ok {
 		t.Fatal("digest still registered after Prepare panicked; later pulls of it would hang")
 	}
+}
+
+func TestDownloadChunkAuth(t *testing.T) {
+	var gotAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("x"))
+	}))
+	t.Cleanup(server.Close)
+	u, _ := url.Parse(server.URL)
+
+	for _, tc := range []struct {
+		name string
+		opts *registryOptions
+		want string
+	}{
+		{"none", nil, ""},
+		{"bearer", &registryOptions{Token: "tok123"}, "Bearer tok123"},
+		{"basic", &registryOptions{Username: "alice", Password: "secret"}, "Basic YWxpY2U6c2VjcmV0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAuth = ""
+			download := &blobDownload{
+				Name:   filepath.Join(t.TempDir(), "blob"),
+				Digest: "sha256:" + strings.Repeat("0", 64),
+			}
+			part := &blobDownloadPart{Size: 1, blobDownload: download}
+			var body bytes.Buffer
+			if err := download.downloadChunk(t.Context(), server.Client(), u, &body, part, tc.opts); err != nil {
+				t.Fatalf("downloadChunk() error = %v", err)
+			}
+			if gotAuth != tc.want {
+				t.Fatalf("Authorization = %q, want %q", gotAuth, tc.want)
+			}
+		})
+	}
+}
+
+func TestDownloadRunAuthScoping(t *testing.T) {
+	var cdnAuth atomic.Value
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cdnAuth.Store(r.Header.Get("Authorization"))
+		w.Write([]byte("x"))
+	}))
+	t.Cleanup(cdn.Close)
+
+	t.Run("same origin receives token", func(t *testing.T) {
+		var gotRangeAuth atomic.Value
+		var srvURL string
+		registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Range") != "" {
+				gotRangeAuth.Store(r.Header.Get("Authorization"))
+				w.Write([]byte("x"))
+				return
+			}
+			w.Header().Set("Location", srvURL+"/blob")
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(registry.Close)
+		srvURL = registry.URL
+		reqURL, _ := url.Parse(registry.URL + "/manifest")
+		download := &blobDownload{
+			Name:   filepath.Join(t.TempDir(), "blob"),
+			Total:  1,
+			Digest: "sha256:" + strings.Repeat("2", 64),
+		}
+		if err := download.newPart(0, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := download.run(t.Context(), reqURL, &registryOptions{Insecure: true, Token: "reg-tok"}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := gotRangeAuth.Load().(string); got != "Bearer reg-tok" {
+			t.Fatalf("same-origin Authorization = %q, want %q", got, "Bearer reg-tok")
+		}
+	})
+
+	t.Run("cross origin omits token", func(t *testing.T) {
+		cdnAuth.Store("unset")
+		registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, cdn.URL+"/blob", http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(registry.Close)
+		reqURL, _ := url.Parse(registry.URL + "/manifest")
+		download := &blobDownload{
+			Name:   filepath.Join(t.TempDir(), "blob"),
+			Total:  1,
+			Digest: "sha256:" + strings.Repeat("3", 64),
+		}
+		if err := download.newPart(0, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := download.run(t.Context(), reqURL, &registryOptions{Insecure: true, Token: "reg-tok"}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := cdnAuth.Load().(string); got != "" {
+			t.Fatalf("cross-origin Authorization = %q, want empty", got)
+		}
+	})
 }

@@ -272,7 +272,19 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 	}
 
 	client := transfer.NewRedirectClient(requestURL.String(), opts.Insecure)
+	baseCheckRedirect := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !sameRegistryOrigin(req.URL, requestURL) {
+			req.Header.Del("Authorization")
+		}
+		return baseCheckRedirect(req, via)
+	}
 	defer client.CloseIdleConnections()
+
+	var chunkOpts *registryOptions
+	if opts != nil && sameRegistryOrigin(directURL, requestURL) {
+		chunkOpts = opts
+	}
 
 	g, inner := errgroup.WithContext(ctx)
 	g.SetLimit(numDownloadParts)
@@ -286,7 +298,7 @@ func (b *blobDownload) run(ctx context.Context, requestURL *url.URL, opts *regis
 			var err error
 			for try := 0; try < maxRetries; try++ {
 				w := io.NewOffsetWriter(file, part.StartsAt())
-				err = b.downloadChunk(inner, client, directURL, w, part)
+				err = b.downloadChunk(inner, client, directURL, w, part, chunkOpts)
 				switch {
 				case errors.Is(err, context.Canceled), errors.Is(err, syscall.ENOSPC):
 					// return immediately if the context is canceled or the device is out of space
@@ -364,7 +376,7 @@ func sameRegistryOrigin(a, b *url.URL) bool {
 	return port(a) == port(b)
 }
 
-func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, requestURL *url.URL, w io.Writer, part *blobDownloadPart) error {
+func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, requestURL *url.URL, w io.Writer, part *blobDownloadPart, regOpts *registryOptions) error {
 	g, ctx := errgroup.WithContext(ctx)
 	attemptStarted := time.Now()
 	transferDone := make(chan struct{})
@@ -374,6 +386,13 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
 		if err != nil {
 			return err
+		}
+		if regOpts != nil {
+			if regOpts.Token != "" {
+				req.Header.Set("Authorization", "Bearer "+regOpts.Token)
+			} else if regOpts.Username != "" && regOpts.Password != "" {
+				req.SetBasicAuth(regOpts.Username, regOpts.Password)
+			}
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", part.StartsAt(), part.StopsAt()-1))
 		resp, err := transfer.Do(client, req)
