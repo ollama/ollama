@@ -205,6 +205,7 @@ console.log(response.message.content);
 #### Mobile
 
 - [Ollama Android Chat](https://github.com/sunshine0523/OllamaServer) - One-click Ollama on Android
+- [OneLLM](https://www.1stdo.com/guides/local-ai-models#runtime) - Android and iOS client for chatting with an Ollama server on a computer.
 - [Quock](https://github.com/matteocelani/quock) - Native iOS client for Ollama Cloud
 
 > SwiftChat, Enchanted, Maid, Ollama App, Reins, and ConfiChat listed above also support mobile platforms.
