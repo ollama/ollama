@@ -3,6 +3,7 @@ package readline
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/emirpasic/gods/v2/lists/arraylist"
 	"github.com/mattn/go-runewidth"
@@ -513,13 +514,18 @@ func (b *Buffer) StringN(n int) string {
 }
 
 func (b *Buffer) StringNM(n, m int) string {
-	var s string
 	if m == 0 {
 		m = b.Buf.Size()
 	}
+	if n >= m {
+		return ""
+	}
+
+	var s strings.Builder
+	s.Grow(m - n)
 	for cnt := n; cnt < m; cnt++ {
 		c, _ := b.Buf.Get(cnt)
-		s += string(c)
+		s.WriteRune(c)
 	}
-	return s
+	return s.String()
 }
