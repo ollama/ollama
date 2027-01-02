@@ -30,6 +30,9 @@ var blobUploadManager sync.Map
 type blobUpload struct {
 	manifest.Layer
 
+	ready      chan struct{}
+	prepareErr error
+
 	Total     int64
 	Completed atomic.Int64
 
@@ -128,7 +131,6 @@ func (b *blobUpload) Prepare(ctx context.Context, requestURL *url.URL, opts *reg
 // in parallel as defined by Prepare. Otherwise, parts will be uploaded serially. Run sets b.err on error.
 func (b *blobUpload) Run(ctx context.Context, opts *registryOptions) {
 	defer blobUploadManager.Delete(b.Digest)
-	ctx, b.CancelFunc = context.WithCancel(ctx)
 
 	p, err := manifest.BlobsPath(b.Digest)
 	if err != nil {
@@ -311,7 +313,7 @@ func (b *blobUpload) acquire() {
 }
 
 func (b *blobUpload) release() {
-	if b.references.Add(-1) == 0 {
+	if b.references.Add(-1) == 0 && b.prepareErr == nil {
 		b.CancelFunc()
 	}
 }
@@ -320,6 +322,18 @@ func (b *blobUpload) Wait(ctx context.Context, fn func(api.ProgressResponse)) er
 	b.acquire()
 	defer b.release()
 
+	select {
+	case <-b.ready:
+		if b.prepareErr != nil {
+			return b.prepareErr
+		}
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return b.waitForCompletion(ctx, fn)
+}
+
+func (b *blobUpload) waitForCompletion(ctx context.Context, fn func(api.ProgressResponse)) error {
 	ticker := time.NewTicker(60 * time.Millisecond)
 	for {
 		select {
@@ -387,26 +401,40 @@ func uploadBlob(ctx context.Context, n model.Name, layer manifest.Layer, opts *r
 		return nil
 	}
 
-	data, ok := blobUploadManager.LoadOrStore(layer.Digest, &blobUpload{Layer: layer})
+	// Keep the first push's reference while preparing, even if a waiter cancels.
+	pending := &blobUpload{Layer: layer, ready: make(chan struct{})}
+	pending.acquire()
+	data, ok := blobUploadManager.LoadOrStore(layer.Digest, pending)
 	upload := data.(*blobUpload)
-	if !ok {
-		requestURL := n.BaseURL()
-		requestURL = requestURL.JoinPath("v2", n.DisplayNamespaceModel(), "blobs/uploads/")
-		// Deferred so a panic in Prepare doesn't leave the digest stuck.
-		prepared := false
-		defer func() {
-			if !prepared {
-				blobUploadManager.Delete(layer.Digest)
-			}
-		}()
-		if err := upload.Prepare(ctx, requestURL, opts); err != nil {
-			return err
-		}
-		prepared = true
+	if ok {
+		return upload.Wait(ctx, fn)
+	}
+	defer upload.release()
 
-		//nolint:contextcheck
-		go upload.Run(context.Background(), opts)
+	requestURL = n.BaseURL().JoinPath("v2", n.DisplayNamespaceModel(), "blobs/uploads/")
+	if err := upload.start(ctx, requestURL, opts); err != nil {
+		return err
+	}
+	return upload.waitForCompletion(ctx, fn)
+}
+
+func (b *blobUpload) start(ctx context.Context, requestURL *url.URL, opts *registryOptions) error {
+	// A push that already found this upload needs the result even if Prepare panics.
+	defer close(b.ready)
+	b.prepareErr = errors.New("upload preparation aborted")
+	defer func() {
+		if b.prepareErr != nil {
+			blobUploadManager.Delete(b.Digest)
+		}
+	}()
+	b.prepareErr = b.Prepare(ctx, requestURL, opts)
+	if b.prepareErr != nil {
+		return b.prepareErr
 	}
 
-	return upload.Wait(ctx, fn)
+	//nolint:contextcheck
+	runCtx, cancel := context.WithCancel(context.Background())
+	b.CancelFunc = cancel
+	go b.Run(runCtx, opts)
+	return nil
 }
