@@ -1,5 +1,6 @@
 package mlx
 
+// #include <stdlib.h>
 // #include "generated.h"
 import "C"
 
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"runtime"
 	"strings"
 	"unsafe"
 )
@@ -77,7 +79,7 @@ func FromValues[S ~[]E, E arrayTypes](s S, shape ...int) *Array {
 	}
 
 	var dtype DType
-	switch reflect.TypeOf(s).Elem().Kind() {
+	switch reflect.TypeFor[E]().Kind() {
 	case reflect.Bool:
 		dtype = DTypeBool
 	case reflect.Uint8:
@@ -106,15 +108,37 @@ func FromValues[S ~[]E, E arrayTypes](s S, shape ...int) *Array {
 		panic("unsupported type")
 	}
 
-	bts := make([]byte, binary.Size(s))
-	if _, err := binary.Encode(bts, binary.LittleEndian, s); err != nil {
-		panic(err)
+	if len(s) == 0 {
+		panic("values must not be empty")
+	}
+
+	// mlx_array_new_data copies the buffer synchronously, so a temporary C
+	// buffer suffices. Go memory is never handed to C: cgocheck would scan the
+	// whole Go object a pointer into it belongs to, and reject it if that
+	// object holds other Go pointers.
+	var data unsafe.Pointer
+	if nativeLittleEndian {
+		size := len(s) * int(unsafe.Sizeof(s[0]))
+		data = C.malloc(C.size_t(size))
+		defer C.free(data)
+		copy(unsafe.Slice((*byte)(data), size), unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(s))), size))
+	} else {
+		bts := make([]byte, binary.Size(s))
+		if _, err := binary.Encode(bts, binary.LittleEndian, s); err != nil {
+			panic(err)
+		}
+		cbuf := C.CBytes(bts)
+		defer C.free(cbuf)
+		data = cbuf
 	}
 
 	tt := New("")
-	tt.ctx = mlxCheck(C.mlx_array_new_data(unsafe.Pointer(&bts[0]), unsafe.SliceData(cShape), C.int(len(cShape)), C.mlx_dtype(dtype)))
+	tt.ctx = mlxCheck(C.mlx_array_new_data(data, unsafe.SliceData(cShape), C.int(len(cShape)), C.mlx_dtype(dtype)))
+	runtime.KeepAlive(s)
 	return tt
 }
+
+var nativeLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
 
 func (t *Array) Set(other *Array) {
 	mlxCheck(C.mlx_array_set(&t.ctx, other.ctx))
