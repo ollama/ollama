@@ -274,7 +274,7 @@ func (u *uploader) exists(ctx context.Context, blob Blob) (bool, error) {
 		req.Header.Set("Authorization", "Bearer "+prev)
 	}
 
-	resp, err := u.client.Do(req)
+	resp, err := Do(u.client, req)
 	if err != nil {
 		return false, err
 	}
@@ -338,7 +338,7 @@ func (u *uploader) initUpload(ctx context.Context, blob Blob) (uploadEndpoint, e
 			req.Header.Set("Authorization", "Bearer "+prev)
 		}
 
-		resp, err := u.client.Do(req)
+		resp, err := Do(u.client, req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -462,7 +462,7 @@ func (u *uploader) streamPutBody(ctx context.Context, ep uploadEndpoint, f *os.F
 	maps.Copy(req.Header, ep.signedHeaders)
 	// No Authorization — the direct-upload URL carries its own credential.
 
-	resp, err := u.client.Do(req)
+	resp, err := Do(u.client, req)
 	if err != nil {
 		return pr, fmt.Errorf("direct put: %w", err)
 	}
@@ -510,7 +510,7 @@ func (u *uploader) bodylessRegistryPUT(ctx context.Context, url string, op strin
 			req.Header.Set("Authorization", "Bearer "+prev)
 		}
 
-		resp, err := u.client.Do(req)
+		resp, err := Do(u.client, req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -646,7 +646,7 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 		req.Header.Set("Authorization", "Bearer "+prev)
 	}
 
-	resp, err := u.client.Do(req)
+	resp, err := Do(u.client, req)
 	if err != nil {
 		return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: %w", part.n, err)
 	}
@@ -661,9 +661,22 @@ func (u *uploader) uploadOnePart(ctx context.Context, sessionURL *url.URL, part 
 	}
 	var next *url.URL
 	if loc != "" {
-		next, _ = url.Parse(loc)
+		var parseErr error
+		next, parseErr = url.Parse(loc)
+		if parseErr != nil {
+			return nil, nil, pr.bytes(), fmt.Errorf("patch part %d: invalid next URL: %w", part.n, parseErr)
+		}
 		if next != nil && !next.IsAbs() {
 			next = sessionURL.ResolveReference(next)
+		}
+		if err := ValidateRedirectScheme(next, u.baseURL); err != nil {
+			return nil, nil, pr.bytes(), err
+		}
+		base, _ := url.Parse(u.baseURL)
+		if !sameOrigin(next, base) {
+			if err := ValidateRedirectTarget(ctx, next, u.baseURL, u.allowPrivate); err != nil {
+				return nil, nil, pr.bytes(), err
+			}
 		}
 	}
 
@@ -724,7 +737,7 @@ func (u *uploader) putPartToCDN(ctx context.Context, cdnURL *url.URL, part *uplo
 	req.Header.Set("User-Agent", u.userAgent)
 	// No Authorization — the redirect URL carries its own credential.
 
-	resp, err := u.client.Do(req)
+	resp, err := Do(u.client, req)
 	if err != nil {
 		return nil, pr.bytes(), fmt.Errorf("cdn put part %d: %w", part.n, err)
 	}
@@ -787,7 +800,7 @@ func (u *uploader) pushManifest(ctx context.Context, repo, ref string, manifest 
 		req.Header.Set("Authorization", "Bearer "+prev)
 	}
 
-	resp, err := u.client.Do(req)
+	resp, err := Do(u.client, req)
 	if err != nil {
 		return err
 	}

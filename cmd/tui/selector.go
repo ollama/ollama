@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -59,6 +60,7 @@ var ErrCancelled = launch.ErrCancelled
 
 type SelectItem struct {
 	Name              string
+	Value             string // Optional command argument when the label differs.
 	Description       string
 	Recommended       bool
 	AvailabilityBadge string
@@ -264,7 +266,8 @@ func (m *selectorModel) updateNavigation(msg tea.KeyMsg) {
 
 	case tea.KeyBackspace:
 		if len(m.filter) > 0 {
-			m.filter = m.filter[:len(m.filter)-1]
+			_, size := utf8.DecodeLastRuneInString(m.filter)
+			m.filter = m.filter[:len(m.filter)-size]
 			m.cursor = 0
 			m.scrollOffset = 0
 		}
@@ -358,6 +361,17 @@ func (m *selectorModel) updateScroll(otherStart int) {
 	}
 }
 
+// SetItems preserves the active filter and selected name across a refresh.
+// On the first result, select the current model if it matches the filter.
+func (m *selectorModel) SetItems(items []SelectItem, current string) {
+	if len(m.items) > 0 {
+		current = currentItemName(m.filteredItems(), m.cursor)
+	}
+	m.items = items
+	m.cursor = cursorForItemName(m.filteredItems(), current, m.cursor)
+	m.updateScroll(m.otherStart())
+}
+
 func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -369,10 +383,7 @@ func (m selectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case selectorItemsUpdatedMsg:
-		current := currentItemName(m.filteredItems(), m.cursor)
-		m.items = msg.items
-		m.cursor = cursorForItemName(m.filteredItems(), current, m.cursor)
-		m.updateScroll(m.otherStart())
+		m.SetItems(msg.items, "")
 		return m, waitForSelectorItems(m.updates)
 
 	case tea.KeyMsg:
@@ -527,17 +538,18 @@ func (m selectorModel) renderContent() string {
 func (m selectorModel) RenderCompactContent(maxItems int) string {
 	var s strings.Builder
 
-	s.WriteString(selectorTitleStyle.Render(m.title))
-	s.WriteString(" ")
+	s.WriteString("  " + selectorTitleStyle.Render(m.title) + "   ")
 	if m.filter == "" {
-		s.WriteString(selectorFilterStyle.Render("Type to filter..."))
+		s.WriteString(selectorFilterStyle.Render("type to filter"))
 	} else {
 		s.WriteString(selectorInputStyle.Render(m.filter))
 	}
 	s.WriteString("\n")
 
 	filtered := m.filteredItems()
-	if len(filtered) == 0 {
+	if len(m.items) == 0 {
+		s.WriteString("\n")
+	} else if len(filtered) == 0 {
 		s.WriteString(selectorItemStyle.Render(selectorDescStyle.Render("(no matches)")))
 		s.WriteString("\n")
 	} else {
@@ -554,25 +566,19 @@ func (m selectorModel) RenderCompactContent(maxItems int) string {
 		}
 		end := min(len(filtered), start+maxItems)
 		if start > 0 {
-			s.WriteString(selectorMoreStyle.Render(fmt.Sprintf("... %d more above", start)))
+			s.WriteString(selectorMoreStyle.Render(fmt.Sprintf("%d more above", start)))
 			s.WriteString("\n")
 		}
 		for idx := start; idx < end; idx++ {
 			m.renderCompactItem(&s, filtered[idx], idx)
 		}
 		if remaining := len(filtered) - end; remaining > 0 {
-			s.WriteString(selectorMoreStyle.Render(fmt.Sprintf("... and %d more", remaining)))
+			s.WriteString(selectorMoreStyle.Render(fmt.Sprintf("%d more", remaining)))
 			s.WriteString("\n")
 		}
 	}
 
-	help := "↑/↓ navigate • enter select • esc cancel"
-	if m.helpText != "" {
-		help = m.helpText
-	}
-	s.WriteString(selectorHelpStyle.Render(help))
-
-	return s.String()
+	return strings.TrimSuffix(s.String(), "\n")
 }
 
 func (m selectorModel) View() string {
@@ -1003,7 +1009,8 @@ func (m multiSelectorModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case tea.KeyBackspace:
 			if len(m.filter) > 0 {
-				m.filter = m.filter[:len(m.filter)-1]
+				_, size := utf8.DecodeLastRuneInString(m.filter)
+				m.filter = m.filter[:len(m.filter)-size]
 				m.cursor = 0
 				m.scrollOffset = 0
 			}

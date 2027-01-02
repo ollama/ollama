@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Run cmd/tui/chat/testdata/streaming ./ollama /tmp/chat-screens.
+
+Plays one short session of ollama run -x in a real terminal, with a pretend model. It needs
+tmux, takes a few seconds, and leaves every screen it checked in the folder.
+"""
+
+import argparse
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+CHECK = "if grep -q Tuesday notes.txt; then echo ok; else echo 'FAIL: wrong day'; exit 3; fi\n"
+ROWS = [f"Row {n:02d} is here once, however wide the window is, and in its place." for n in range(60)]
+STEPS = [  # What the model thinks, says and uses. It goes by how many steps it has seen.
+    ("I need to look first.", "I'll run the check.", ("bash", {"command": "sh check.sh"})),
+    ("", "The day is wrong.", ("edit", {"path": "notes.txt", "old_text": "Monday", "new_text": "Tuesday"})),
+    ("", "", ("bash", {"command": "sh check.sh"})),
+]
+asked, resized = threading.Event(), threading.Event()
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        self.send_response(200)
+        self.end_headers()
+        if self.path == "/api/show":
+            self.send({"capabilities": ["completion", "tools", "thinking"], "model_info": {"writer.context_length": 65536}})
+        elif self.path == "/api/chat":
+            self.chat(body)
+        else:
+            self.send({"models": []})
+
+    do_GET = do_HEAD = do_POST
+
+    def send(self, value):
+        self.wfile.write(json.dumps(value).encode() + b"\n")
+        self.wfile.flush()
+
+    def say(self, **message):
+        self.send({"message": {"role": "assistant", **message}})
+
+    def chat(self, body):
+        messages = body["messages"]
+        prompt = max(i for i, m in enumerate(messages) if m["role"] == "user")
+        steps, prompt = sum(m["role"] == "tool" for m in messages[prompt:]), messages[prompt]["content"]
+        if not body.get("tools"):
+            self.say(content="The day was wrong.")
+        elif prompt == "Wait":
+            time.sleep(20)
+        elif prompt != "Fix the notes":
+            self.say(content="Finished " + prompt)
+        elif steps < len(STEPS):
+            asked.wait(20)
+            thinking, words, (name, args) = STEPS[steps]
+            self.say(thinking=thinking, content=words)
+            self.say(tool_calls=[{"function": {"name": name, "arguments": args}}])
+        else:
+            for row in ROWS:
+                self.say(content="- " + row[:9])
+                self.say(content=row[9:] + "\n")
+                if row == ROWS[20]:
+                    resized.wait(20)
+        self.send({"done": True, "done_reason": "stop", "message": {"role": "assistant"}, "prompt_eval_count": 6000, "eval_count": 30})
+
+
+def run(host, root, binary, screens):
+    home, project = root / "home", root / "project"
+    home.mkdir()
+    project.mkdir()
+    (project / "check.sh").write_text(CHECK)
+    (project / "notes.txt").write_text("Meet on Monday.\n")
+    env = {"PATH": "/usr/bin:/bin", "SHELL": "/bin/sh", "LANG": "en_US.UTF-8", "HOME": str(home),
+           "TERM": "xterm-256color", "COLORTERM": "truecolor", "OLLAMA_HOST": host}
+    tmux = [shutil.which("tmux"), "-S", str(root / "tmux.sock"), "-f", "/dev/null"]
+
+    def tm(*args):
+        return subprocess.run(tmux + list(args), cwd=project, env=env, text=True, stdout=subprocess.PIPE, check=True).stdout
+
+    def see(name, *expected, absent=(), history=False):
+        """Waits until the terminal shows all of this, one below the other."""
+        end = time.monotonic() + 5
+        while True:
+            colored = tm("capture-pane", "-ep", *(["-S", "-"] if history else []))
+            plain = "\n".join(line.rstrip() for line in re.sub(r"\x1b\[[0-9;:]*m", "", colored).splitlines())
+            at = -1
+            missing = [part for part in expected if (at := plain.find(part, max(at, 0))) < 0]
+            missing += ["no " + part for part in absent if part in plain]
+            if not missing or time.monotonic() > end:
+                break
+            time.sleep(.02)
+        (screens / f"{name}.ansi").write_text(colored)
+        assert not missing, f"{name}: {missing}\n{plain}"
+        print("PASS", name, flush=True)
+        return plain
+
+    def send(text):
+        tm("send-keys", "-l", text)
+        tm("send-keys", "Enter")
+
+    def answer(name, question, *details):
+        see(name, question, *details, "▸ 1. Yes", "Enter to choose")
+        time.sleep(.5)  # A key only counts once the question could be read.
+        tm("send-keys", "Enter")
+
+    try:
+        tm("new-session", "-d", "-x", "100", "-y", "30", "/bin/sh")
+        send(shlex.join([str(binary), "run", "-x", "writer"]))
+        first = see("start", ">>> Send a message (/? for help)", "   writer")
+        for _ in range(3):
+            if "ask   writer" not in first:
+                tm("send-keys", "BTab")
+                time.sleep(.1)
+                first = tm("capture-pane", "-p")
+        see("ask", "\nask   writer")
+
+        send("Fix the notes")
+        see("sent", "\n>>> Fix the notes\n\nLoading writer…\n\n>>>\n\nask   writer")
+        asked.set()
+        answer("command", "Run this command?", "sh check.sh")
+        see("change", "I'll run the check.", "\n  $ sh check.sh\n    exit status 3\n    FAIL: wrong day\n",
+            "\nThe day is wrong.\n\n  Edit notes.txt +1 -1\n    - Meet on Monday.\n    + Meet on Tuesday.\n")
+        answer("again", "Run this command?", "sh check.sh")
+
+        see("answer", "• Row 20")
+        for width in (60, 45, 100):  # in the middle of the answer
+            tm("resize-window", "-x", str(width), "-y", "30")
+            time.sleep(.4)
+        send("Thanks")
+        see("queued", "Next: Thanks\n>>>")
+        resized.set()
+        see("next", "• Row 59", "\n>>> Thanks\n\nFinished Thanks\n\n>>>\n\nask   writer   9%")
+        whole = see("history", "\n>>> Fix the notes\n", "Row 00", "Row 59", "\n>>> Thanks\n", history=True)
+        rows = re.findall(r"Row \d\d", whole)
+        assert rows == [row[:6] for row in ROWS], f"lost, repeated or moved: {rows}\n{whole}"
+
+        tm("send-keys", "C-t")
+        see("hidden", "Finished Thanks\n\n>>>", "Thinking hidden.", absent=("Full conversation",))
+        tm("send-keys", "C-t")
+        see("shown", "Finished Thanks\n\n>>>", "Thinking shown.", absent=("Full conversation",))
+        tm("send-keys", "C-o")
+        see("reader", "Full conversation")
+        tm("send-keys", "Home")
+        see("conversation", ">>> Fix the notes", "I need to look first.", "$ sh check.sh", "Full conversation")
+        tm("send-keys", "C-o")
+
+        send("Wait")
+        see("waiting", ">>> Wait\n\nThinking…")
+        tm("send-keys", "Escape")
+        see("stopped", ">>> Wait\n\nStopped.\n\n>>>\n")
+        tm("send-keys", "Escape")
+        tm("send-keys", "Escape")
+        see("edit", "Stopped.\n\n>>> Wait\n")
+        tm("send-keys", "-l", "ed")
+        tm("send-keys", "Enter")
+        see("edited", ">>> Waited\n\nFinished Waited\n\n>>>", absent=("Stopped.",))
+        send("/compact")
+        see("compact", ">>> /compact\n\nCompacted conversation, ")
+
+        tm("send-keys", "C-d")
+        see("quit", "Press Ctrl+D again to quit.")
+        tm("send-keys", "C-d")
+        time.sleep(.3)
+        send("echo the shell is ba''ck")
+        see("shell", "echo the shell is ba''ck\nthe shell is back\n")
+    finally:
+        subprocess.run(tmux + ["kill-server"], env=env, stderr=subprocess.DEVNULL, check=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("ollama", type=Path)
+    parser.add_argument("screens", type=Path)
+    args = parser.parse_args()
+    args.screens.mkdir(parents=True, exist_ok=True)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    with tempfile.TemporaryDirectory(prefix="chat-", dir="/tmp") as root:
+        run(f"http://127.0.0.1:{server.server_port}", Path(root).resolve(), args.ollama.resolve(), args.screens)
+
+
+if __name__ == "__main__":
+    main()

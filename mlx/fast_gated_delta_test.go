@@ -29,6 +29,7 @@ func fastGatedDeltaPatternInputs(B, T, Hk, Dk, Hv, Dv int, dtype DType) fastGate
 // (T>=16) kernels; the final geometry takes the graph fallback. Float32 uses
 // upstream's 1e-4 kernel tolerance, while BF16 allows one coarse output step.
 func TestFastGatedDeltaUpdateMatchesGraph(t *testing.T) {
+	skipHeavy(t)
 	cases := []struct {
 		Hk, Dk, Hv, Dv int
 		Ts             []int

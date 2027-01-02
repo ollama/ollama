@@ -1,0 +1,71 @@
+---
+title: Metrics
+---
+
+Ollama serves metrics for [Prometheus](https://prometheus.io) and compatible tools at `/metrics`:
+
+```shell
+curl http://localhost:11434/metrics
+```
+
+To collect them, add Ollama to `prometheus.yml`:
+
+```yaml
+scrape_configs:
+  - job_name: ollama
+    static_configs:
+      - targets: ["localhost:11434"]
+```
+
+## Metrics
+
+| Metric | Type | Description |
+| :- | :- | :- |
+| `ollama_requests_running` | gauge | Requests being processed by a model |
+| `ollama_requests_waiting` | gauge | Requests waiting for a model to load or for a free slot |
+| `ollama_requests_total` | counter | Finished requests by `status` |
+| `ollama_request_duration_seconds` | histogram | Time from receiving a request to finishing it, for successful requests |
+| `ollama_time_to_first_token_seconds` | histogram | Time from receiving a request to its first token, including loading the model |
+| `ollama_time_per_output_token_seconds` | histogram | Average time per generated token for each request |
+| `ollama_prompt_tokens_total` | counter | Prompt tokens, including cached ones |
+| `ollama_cached_tokens_total` | counter | Prompt tokens reused from the cache |
+| `ollama_completion_tokens_total` | counter | Generated tokens |
+| `ollama_model_loads_total` | counter | Model loads by `outcome`: `success` or `error` |
+| `ollama_memory_bytes` | gauge | Memory used by loaded models by `device`: `gpu` or `cpu` |
+
+`status` is one of these:
+
+| Status | Meaning |
+| :- | :- |
+| `200` | Finished |
+| `400` | Invalid request |
+| `404` | Model not found |
+| `499` | Canceled by the client |
+| `500` | Failed, including partway through a response |
+| `503` | Turned away because the queue was full |
+
+Requests to cloud models aren't counted. Tokens are counted when a response finishes, so canceled and failed requests don't add any.
+
+## Example queries
+
+Requests that failed, as a share of all requests:
+
+```
+sum(rate(ollama_requests_total{status=~"5.."}[5m])) / sum(rate(ollama_requests_total[5m]))
+```
+
+Time to first token for the slowest 5% of requests:
+
+```
+histogram_quantile(0.95, rate(ollama_time_to_first_token_seconds_bucket[5m]))
+```
+
+Prompt tokens served from the cache:
+
+```
+rate(ollama_cached_tokens_total[5m]) / rate(ollama_prompt_tokens_total[5m])
+```
+
+## Privacy
+
+Metrics never include prompts, responses, model names, API keys or addresses. They do show how busy the server is, to anyone who can reach it.
