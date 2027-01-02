@@ -665,7 +665,9 @@ func generateInteractive(cmd *cobra.Command, opts runOptions) error {
 
 			if opts.MultiModal {
 				if newMessage.Content, newMessage.Images, err = extractFileData(input); err != nil {
-					return err
+					// Already reported. Keep the session so a file that can't be
+					// attached doesn't cost the user their conversation.
+					continue
 				}
 			}
 
