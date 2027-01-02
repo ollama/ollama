@@ -147,3 +147,22 @@ func TestRunNudgesModelOnToolCallParseError(t *testing.T) {
 		t.Fatalf("history = %d messages, want prompt + correction + answer", len(result.Messages))
 	}
 }
+
+func TestRunStopsAfterToolCallCorrections(t *testing.T) {
+	noRetryDelays(t)
+	for _, message := range []string{
+		"invalid tool call: no opening parenthesis",
+		"incomplete DeepSeek V4.1 tool call block",
+	} {
+		t.Run(message, func(t *testing.T) {
+			fail := scriptedStep{err: api.StatusError{StatusCode: 500, ErrorMessage: message}}
+			_, client, sink, err := runScripted(t, fail, fail, fail, okStep)
+			if len(client.requests) != 3 || err != fail.err {
+				t.Fatalf("got %d requests and error %v, want the parse error after two corrections", len(client.requests), err)
+			}
+			if got := countEvents(sink.events, EventModelRetry); got != 0 {
+				t.Fatalf("got %d transient retries for a parse error", got)
+			}
+		})
+	}
+}
