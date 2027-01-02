@@ -197,9 +197,10 @@ func TestAcceptDraftRaggedMatchesSolo(t *testing.T) {
 }
 
 // TestAcceptDraftRaggedEqualLengthsMatchSolo covers rounds that can verify
-// packed but keep the same number of drafts: they verify through one
-// equal-length forward, and still commit the tokens, positions and cache
-// state of their solo verifies.
+// packed and keep the same number of drafts: they still share one packed
+// forward (concatenated rows, not a rectangular [B, L] batch) so recurrent
+// state stays per-request, and commit the tokens, positions and cache state
+// of their solo verifies.
 func TestAcceptDraftRaggedEqualLengthsMatchSolo(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		tok := newTestTokenizer(t, []int32{7})
@@ -212,9 +213,16 @@ func TestAcceptDraftRaggedEqualLengthsMatchSolo(t *testing.T) {
 		if len(sharedM.forwards) != 1 {
 			t.Fatalf("shared verify ran %d forwards, want one", len(sharedM.forwards))
 		}
-		if got := sharedM.batches[0]; got != len(equalLengthCases) || sharedM.forwards[0].n != 4 {
-			t.Fatalf("shared verify ran %d rows of %d tokens, want one equal-length forward of %d rows and 4 tokens",
-				got, sharedM.forwards[0].n, len(equalLengthCases))
+		rows := 0
+		for _, tc := range equalLengthCases {
+			rows += len(tc.drafts) + 1
+		}
+		if int(sharedM.forwards[0].n) != rows || sharedM.forwards[0].offset != 0 {
+			t.Fatalf("shared verify forward {%d %d}, want a packed %d-row forward at offset 0",
+				sharedM.forwards[0].offset, sharedM.forwards[0].n, rows)
+		}
+		if sharedM.batches[len(sharedM.batches)-1] != 1 {
+			t.Fatalf("shared verify batch width %d, want one packed row", sharedM.batches[len(sharedM.batches)-1])
 		}
 	})
 }
@@ -261,7 +269,12 @@ func TestAcceptDraftRaggedPreservesSampling(t *testing.T) {
 // path: each request's conv and delta state advance from its own prior state
 // with its own snapshot boundaries. The solo path runs the same recurrence for
 // one request.
-type packedRecurrentModel struct{ recurrentSchedulingModel }
+type packedRecurrentModel struct {
+	recurrentSchedulingModel
+	// batchRows records each Forward's InputIDs batch dimension so tests can
+	// tell a packed shared verify (1) from a rectangular one (B).
+	batchRows []int
+}
 
 func (m *packedRecurrentModel) PackedRows() bool { return true }
 
@@ -291,6 +304,7 @@ func (m *packedRecurrentModel) advance(rec cache.Recurrent, b *batch.Batch, leng
 }
 
 func (m *packedRecurrentModel) Forward(b *batch.Batch, cs []cache.Layer) (*mlx.Array, *mlx.Array) {
+	m.batchRows = append(m.batchRows, b.InputIDs.Dim(0))
 	if rows, ok := cs[0].(cache.RowCaches); ok && b.Packed() {
 		outs := make([]*mlx.Array, len(rows.RowCaches()))
 		for i, row := range rows.RowCaches() {
@@ -312,8 +326,8 @@ func TestAcceptDraftRaggedRollbackPerRequest(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		tok := newTestTokenizer(t, []int32{7})
 		predict := map[int32]int32{1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 1}
-		soloM := &packedRecurrentModel{recurrentSchedulingModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: predict}}}
-		sharedM := &packedRecurrentModel{recurrentSchedulingModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: predict}}}
+		soloM := &packedRecurrentModel{recurrentSchedulingModel: recurrentSchedulingModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: predict}}}
+		sharedM := &packedRecurrentModel{recurrentSchedulingModel: recurrentSchedulingModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: predict}}}
 		solo := runRaggedVerify(t, soloM, tok, raggedVerifyCases, false, greedyRagged)
 		shared := runRaggedVerify(t, sharedM, tok, raggedVerifyCases, true, greedyRagged)
 		compareRaggedOutcomes(t, solo, shared)
@@ -323,6 +337,25 @@ func TestAcceptDraftRaggedRollbackPerRequest(t *testing.T) {
 		}
 		if len(seen) < 2 {
 			t.Fatalf("fixture did not exercise distinct acceptance lengths: %v", seen)
+		}
+	})
+}
+
+// TestAcceptDraftEqualLengthsRollbackPerRequest is the #20402 shape: several
+// requests share one verify with the same draft depth (MTP's common case). The
+// packed equal-length forward must still isolate each request's recurrent
+// state so rollback matches solo.
+func TestAcceptDraftEqualLengthsRollbackPerRequest(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		tok := newTestTokenizer(t, []int32{7})
+		predict := map[int32]int32{1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 1}
+		soloM := &packedRecurrentModel{recurrentSchedulingModel: recurrentSchedulingModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: predict}}}
+		sharedM := &packedRecurrentModel{recurrentSchedulingModel: recurrentSchedulingModel{fakeMTPModel: fakeMTPModel{tok: tok, predict: predict}}}
+		solo := runRaggedVerify(t, soloM, tok, equalLengthCases, false, greedyRagged)
+		shared := runRaggedVerify(t, sharedM, tok, equalLengthCases, true, greedyRagged)
+		compareRaggedOutcomes(t, solo, shared)
+		if len(sharedM.batchRows) == 0 || sharedM.batchRows[len(sharedM.batchRows)-1] != 1 {
+			t.Fatalf("equal-length shared verify batch width %v, want one packed row", sharedM.batchRows)
 		}
 	})
 }

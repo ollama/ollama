@@ -605,23 +605,21 @@ type draftOutcome struct {
 }
 
 // raggedVerify reports whether these rounds share one packed verification
-// forward with different row counts: every round verifies packed and at least
-// two row counts differ. Other rounds keep the equal-length forward, whose
-// rows all carry the widest round's count.
+// forward: every round verifies packed. Equal-length rounds pack too — a
+// rectangular [B, L] verify would run qwen4's gated-delta and Engram scans
+// across requests in one window, mixing recurrent state (see #20402). Packed
+// rows keep each request's conv/delta/PLE history isolated the same way
+// unequal lengths already did.
 func raggedVerify(rounds []draftRound) bool {
 	if len(rounds) < 2 {
 		return false
 	}
-	distinct := false
 	for _, round := range rounds {
 		if !round.s.verifiesPacked() {
 			return false
 		}
-		if round.candidates.tokens.Dim(1) != rounds[0].candidates.tokens.Dim(1) {
-			distinct = true
-		}
 	}
-	return distinct
+	return true
 }
 
 // remaining is the output budget of a request decoding alone, which may draft

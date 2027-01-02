@@ -457,21 +457,31 @@ func (p *PLE) forwardRagged(hidden *mlx.Array, b *batch.Batch, tokens engramStat
 		convs[i] = mlx.Reshape(mlx.SiLU(conv), 1, int32(row.Dim(1)), cfg.HCCount, cfg.HiddenSize)
 		engram.put(bi, rowIDs[i], row)
 	}
-	conv := mlx.Concatenate(convs, 1)
+	conv := mlx.Concatenate(convs, b.RowConcatenateAxis(1))
 
 	return mlx.Reshape(mlx.Add(value, conv), B, L, cfg.HCCount*cfg.HiddenSize).AsType(hidden.DType())
 }
 
-// packedRows returns a packed batch's per-request engram caches: its n-gram
-// IDs and conv tails are each request's own, concatenated like the packed
-// rows.
+// packedRows returns per-request engram caches for a multi-request forward:
+// packed rows, or an equal-length rectangular verify (L>1). Those forwards
+// must keep each request's n-gram IDs and conv tails isolated (#20402).
 func packedRows(b *batch.Batch, tokens engramState) ([]*engramCache, bool) {
 	rows, ok := tokens.(cache.RowCaches)
-	if !ok || !b.Packed() {
+	if !ok {
 		return nil, false
 	}
-	engrams := make([]*engramCache, len(rows.RowCaches()))
-	for i, row := range rows.RowCaches() {
+	owners := rows.RowCaches()
+	if len(owners) == 0 {
+		return nil, false
+	}
+	if !b.Packed() {
+		_, length := b.Rows()
+		if len(owners) < 2 || length < 2 {
+			return nil, false
+		}
+	}
+	engrams := make([]*engramCache, len(owners))
+	for i, row := range owners {
 		engrams[i] = row.(*engramCache)
 	}
 	return engrams, true

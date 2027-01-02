@@ -233,14 +233,12 @@ func (c *speculativeRecurrent) PutReplay(b *batch.Batch, window *mlx.Array, end 
 	c.inputs, c.window, c.end = &inputs, c.batch.keep(window), c.batch.keep(end)
 }
 
-// PutReplayRows defers one packed forward's per-request scans: row i's conv
-// window, its forward-end delta state, and its scan inputs. Each entry matches
-// the row's own solo forward, exactly as the packed layer computed it.
+// PutReplayRows defers one multi-request forward's per-request scans: row i's
+// conv window, its forward-end delta state, and its scan inputs. Each entry
+// matches the row's own solo forward. Used for packed verifies and for
+// equal-length rectangular verifies that isolate recurrence per request.
 func (c *speculativeRecurrent) PutReplayRows(b *batch.Batch, windows []*mlx.Array, ends []*mlx.Array, inputs []nn.GatedDeltaReplay) {
 	c.check(b)
-	if !b.Packed() {
-		panic("speculative recurrence: per-row deferral needs packed rows")
-	}
 	if c.supplied() || c.batch.resolved {
 		panic("speculative recurrence: forward already supplied")
 	}
@@ -252,7 +250,14 @@ func (c *speculativeRecurrent) PutReplayRows(b *batch.Batch, windows []*mlx.Arra
 		row := &deferredRow{}
 		c.deferred[i] = row
 		length := int(b.SeqQueryLens[i])
-		if length < 2 || b.InputIDs.Dim(1) < length {
+		if length < 2 {
+			panic("speculative recurrence: deferred rows must be unpadded")
+		}
+		if b.Packed() {
+			if b.InputIDs.Dim(1) < length {
+				panic("speculative recurrence: deferred rows must be unpadded")
+			}
+		} else if b.InputIDs.Dim(1) != length {
 			panic("speculative recurrence: deferred rows must be unpadded")
 		}
 		row.boundaries = append(owner.(Recurrent).SnapshotSplits(length), length)
