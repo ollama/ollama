@@ -721,7 +721,7 @@ func SelectSingleWithUpdates(title string, items []SelectItem, current string, u
 	m := selectorModelWithCurrent(title, items, current)
 	m.updates = updates
 
-	p := tea.NewProgram(m)
+	p := newProgram(m)
 	finalModel, err := p.Run()
 	if err != nil {
 		return "", fmt.Errorf("error running selector: %w", err)
@@ -1205,7 +1205,7 @@ func SelectMultipleWithUpdates(title string, items []SelectItem, preChecked []st
 	m := newMultiSelectorModel(title, items, preChecked)
 	m.updates = updates
 
-	p := tea.NewProgram(m)
+	p := newProgram(m)
 	finalModel, err := p.Run()
 	if err != nil {
 		return nil, fmt.Errorf("error running selector: %w", err)

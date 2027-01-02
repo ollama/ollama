@@ -287,6 +287,7 @@ type TerminalTrustPrompter struct{}
 
 func (TerminalTrustPrompter) TrustFolder(ctx context.Context, dir string) (bool, error) {
 	m := &approvalModel{approvalPrompt: newApprovalPrompt(approvalMsg{trustDir: dir}), width: 80, height: 24}
+	tui.DetectBackground()
 	_, err := tea.NewProgram(m, tea.WithContext(ctx), tea.WithOutput(os.Stderr), tea.WithoutSignalHandler()).Run()
 	if ctx.Err() != nil {
 		return false, ctx.Err()

@@ -112,7 +112,7 @@ func RunConfirmWithOptions(prompt string, options ConfirmOptions) (bool, error) 
 		yes:      options.Default != launch.ConfirmDefaultNo,
 	}
 
-	p := tea.NewProgram(m)
+	p := newProgram(m)
 	finalModel, err := p.Run()
 	if err != nil {
 		return false, fmt.Errorf("error running confirm: %w", err)

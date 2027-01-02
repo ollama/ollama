@@ -84,7 +84,7 @@ func (m welcomeModel) introView() string {
 
 // RunWelcome introduces Ollama. Returning successfully leads to the regular launcher.
 func RunWelcome(options WelcomeOptions) error {
-	finalModel, err := tea.NewProgram(welcomeModel{options: options}).Run()
+	finalModel, err := newProgram(welcomeModel{options: options}).Run()
 	if err != nil {
 		return fmt.Errorf("show welcome: %w", err)
 	}
