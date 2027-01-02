@@ -344,6 +344,7 @@ func (r *run) interject(answered bool) bool {
 	r.toolRounds, r.verifyAt = 0, 0
 	if answered {
 		r.executedTools = 0
+		r.recoveredContext = false
 	}
 	return true
 }

@@ -77,3 +77,60 @@ func TestTaskContent(t *testing.T) {
 		t.Errorf("task = %q", got)
 	}
 }
+
+func TestInterjectContextRecovery(t *testing.T) {
+	overflow := scriptedStep{err: api.StatusError{StatusCode: 400, ErrorMessage: "input too long for context window"}}
+	answer := scriptedStep{responses: []api.ChatResponse{{
+		Done: true, Message: api.Message{Role: "assistant", Content: strings.Repeat("answer ", 100)},
+	}}}
+	call := scriptedStep{responses: []api.ChatResponse{{
+		Done: true, Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
+			ID: "a", Function: api.ToolCallFunction{Name: "echo_tool"},
+		}}},
+	}}}
+	followUp := []api.Message{{Role: "user", Content: "second question"}}
+	for _, tt := range []struct {
+		name         string
+		step         scriptedStep
+		added        []api.Message
+		recoverAgain bool
+	}{
+		{"after the answer", answer, followUp, true},
+		{"between tool rounds", call, followUp, false},
+		{"no new messages", call, nil, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Each recovery needs one summary and one fresh model request.
+			client := &scriptedClient{steps: []scriptedStep{overflow, okStep, tt.step, overflow, okStep, okStep}}
+			tools := &Registry{}
+			tools.Register(staticTool{})
+			pending := tt.added
+			s := Session{
+				Client: client, Tools: tools,
+				Compactor: &SimpleCompactor{Client: client, Options: CompactionOptions{ContextWindowTokens: 8192}},
+				Interject: func([]api.Message) []api.Message {
+					out := pending
+					pending = nil
+					return out
+				},
+			}
+			result, err := s.Run(t.Context(), RunOptions{
+				Model:       "writer",
+				Messages:    []api.Message{{Role: "user", Content: strings.Repeat("earlier ", 100)}, {Role: "assistant", Content: "ok"}},
+				NewMessages: []api.Message{{Role: "user", Content: "first question"}},
+			})
+			if !tt.recoverAgain {
+				if err != overflow.err || len(client.requests) != 4 {
+					t.Fatalf("same turn retried: requests=%d err=%v", len(client.requests), err)
+				}
+				return
+			}
+			if err != nil || len(client.requests) != 6 {
+				t.Fatalf("second turn did not recover: requests=%d err=%v", len(client.requests), err)
+			}
+			if got := contents(result.Messages); !strings.HasSuffix(got, "|user:second question|assistant:ok") {
+				t.Errorf("second question missing after recovery: %s", got)
+			}
+		})
+	}
+}
