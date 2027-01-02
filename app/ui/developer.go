@@ -7,26 +7,30 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/ollama/ollama/api"
 )
 
 // Stats are how a reply went, for developer mode. A reply that used tools took
-// several requests, and these are of all of them. Times are in milliseconds.
+// several requests, and these are of all of them.
 type Stats struct {
 	Requests int `json:"requests"`
 	// Reason is why the last one stopped, as the API says it.
-	Reason     string `json:"reason,omitempty"`
-	Prompt     int    `json:"prompt,omitempty"`
-	Cached     int    `json:"cached,omitempty"`
-	Reply      int    `json:"reply,omitempty"`
-	Load       int64  `json:"load,omitempty"`
-	PromptTime int64  `json:"promptTime,omitempty"`
-	ReplyTime  int64  `json:"replyTime,omitempty"`
-	Total      int64  `json:"total,omitempty"`
+	Reason         string        `json:"reason,omitempty"`
+	Prompt         int           `json:"prompt,omitempty"`
+	Cached         int           `json:"cached,omitempty"`
+	Reply          int           `json:"reply,omitempty"`
+	Load           int64         `json:"load,omitempty"`
+	PromptTime     int64         `json:"promptTime,omitempty"`
+	ReplyTime      int64         `json:"replyTime,omitempty"`
+	Total          int64         `json:"total,omitempty"`
+	PromptDuration time.Duration `json:"promptDuration,omitempty"`
+	ReplyDuration  time.Duration `json:"replyDuration,omitempty"`
+	FirstToken     time.Duration `json:"firstToken,omitempty"`
 }
 
-func (s *Stats) add(m *api.Metrics) {
+func (s *Stats) add(m *api.Metrics, firstToken time.Duration) {
 	s.Requests++
 	s.Prompt += m.PromptEvalCount
 	if m.PromptEvalCachedCount != nil {
@@ -37,6 +41,11 @@ func (s *Stats) add(m *api.Metrics) {
 	s.PromptTime += m.PromptEvalDuration.Milliseconds()
 	s.ReplyTime += m.EvalDuration.Milliseconds()
 	s.Total += m.TotalDuration.Milliseconds()
+	s.PromptDuration += m.PromptEvalDuration
+	s.ReplyDuration += m.EvalDuration
+	if firstToken > 0 && s.FirstToken == 0 {
+		s.FirstToken = firstToken
+	}
 }
 
 // request is the request one of the person's messages began a reply with, or the

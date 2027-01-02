@@ -55,7 +55,6 @@ export type Block = {
 // Code is a request as an API takes it (ui.Code).
 export type Code = { url: string; body: string };
 
-// Times are in milliseconds.
 export type Stats = {
   requests: number;
   reason?: string;
@@ -66,6 +65,9 @@ export type Stats = {
   promptTime?: number;
   replyTime?: number;
   total?: number;
+  promptDuration?: number;
+  replyDuration?: number;
+  firstToken?: number;
 };
 
 // A reply uses absolute paths for files outside its folder. Git changes

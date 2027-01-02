@@ -163,6 +163,10 @@ type RunError struct {
 
 type MetricsEvent struct {
 	Metrics *api.Metrics `json:"metrics,omitempty"`
+	// FirstToken is how long the client waited from starting the first model
+	// request to receiving its first streamed chunk. It is zero on later
+	// model rounds of a reply, such as those after tool calls.
+	FirstToken time.Duration `json:"firstToken,omitempty"`
 }
 
 type ApprovalReviewed struct {
