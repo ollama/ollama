@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -56,11 +57,20 @@ func (cs *chats) seen(v *view, address string) bool {
 	if address == "" {
 		return false
 	}
+	// Case doesn't matter in a host, as in GitHub.com, but it does after it.
+	host := address
+	if i := strings.IndexAny(address, "/?"); i >= 0 {
+		host = address[:i]
+	}
+	said, err := regexp.Compile("(?i:" + regexp.QuoteMeta(host) + ")" + regexp.QuoteMeta(address[len(host):]))
+	if err != nil {
+		return false
+	}
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	return slices.ContainsFunc(v.blocks, func(b Block) bool {
-		return b.Kind == "user" && strings.Contains(b.Text, address) ||
-			strings.HasPrefix(b.Name, "web_") && b.State == "done" && strings.Contains(b.Output, address)
+		return b.Kind == "user" && said.MatchString(b.Text) ||
+			strings.HasPrefix(b.Name, "web_") && b.State == "done" && said.MatchString(b.Output)
 	})
 }
 
