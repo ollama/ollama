@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -214,7 +215,29 @@ func (c *Client) stream(ctx context.Context, method, path string, data any, fn f
 	}
 	defer response.Body.Close()
 
-	scanner := bufio.NewScanner(response.Body)
+	var body io.Reader = response.Body
+	if response.StatusCode >= http.StatusBadRequest && response.StatusCode != http.StatusUnauthorized {
+		// HTTP errors can be a single JSON object spanning several lines,
+		// even when the successful response would be NDJSON.
+		if mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type")); mediaType == "application/json" {
+			var prefix bytes.Buffer
+			var msg struct {
+				Error string `json:"error"`
+			}
+			dec := json.NewDecoder(io.TeeReader(io.LimitReader(body, maxBufferSize), &prefix))
+			err := dec.Decode(&msg)
+			if err == nil && dec.InputOffset() < maxBufferSize {
+				return StatusError{StatusCode: response.StatusCode, Status: response.Status, ErrorMessage: msg.Error}
+			}
+			if prefix.Len() == 0 && err != io.EOF {
+				return err
+			}
+			// Replay the bytes read by the decoder for the usual first-line fallback.
+			body = io.MultiReader(&prefix, body)
+		}
+	}
+
+	scanner := bufio.NewScanner(body)
 	// increase the buffer size to avoid running out of space
 	scanBuf := make([]byte, 0, maxBufferSize)
 	scanner.Buffer(scanBuf, maxBufferSize)
