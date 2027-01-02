@@ -20,6 +20,25 @@ import (
 // Host returns the scheme and host. Host can be configured via the OLLAMA_HOST environment variable.
 // Default is scheme "http" and host "127.0.0.1:11434"
 func Host() *url.URL {
+	u, _ := parseHost()
+	return u
+}
+
+// HostPort returns the host and port the server should listen on. It is Host
+// for a value that names a usable port, and an error when OLLAMA_HOST names a
+// port that cannot be used, so a typo fails startup instead of quietly serving
+// on the default port. A host without a port is not an error: the default
+// port applies, as it does for Host.
+func HostPort() (string, error) {
+	u, err := parseHost()
+	if err != nil {
+		return "", err
+	}
+
+	return u.Host, nil
+}
+
+func parseHost() (*url.URL, error) {
 	defaultPort := "11434"
 
 	s := strings.TrimSpace(Var("OLLAMA_HOST"))
@@ -47,8 +66,17 @@ func Host() *url.URL {
 		}
 	}
 
-	if n, err := strconv.ParseInt(port, 10, 32); err != nil || n > 65535 || n < 0 {
-		slog.Warn("invalid port, using default", "port", port, "default", defaultPort)
+	// A port that was given has to be usable: falling back to the default
+	// would serve somewhere nobody asked for. An empty port means none was
+	// given, which the default covers.
+	var portErr error
+	if port != "" {
+		if n, err := strconv.ParseInt(port, 10, 32); err != nil || n > 65535 || n < 0 {
+			portErr = fmt.Errorf("invalid port %q in OLLAMA_HOST: use a number between 0 and 65535", port)
+			slog.Warn("invalid port, using default", "port", port, "default", defaultPort)
+			port = defaultPort
+		}
+	} else {
 		port = defaultPort
 	}
 
@@ -56,7 +84,7 @@ func Host() *url.URL {
 		Scheme: scheme,
 		Host:   net.JoinHostPort(host, port),
 		Path:   path,
-	}
+	}, portErr
 }
 
 // ConnectableHost returns Host() with unspecified bind addresses (0.0.0.0, ::)
