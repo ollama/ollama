@@ -51,8 +51,8 @@ func chatAttemptSettled(retries, maxTokens int, s chatSample) bool {
 
 // runChatRequests runs a bounded, closed-loop workload. The caller prepares
 // transport state; one must honor its context so cancellation can drain workers.
-// Only this function's collector owns the returned samples, never the workers;
-// it also hands each attempt to report, when set, as the attempt finishes.
+// Workers append completed attempts in arrival order. The collector reports
+// them in that order without holding up the next request on a slow writer.
 func runChatRequests(ctx context.Context, total, concurrency, retries, maxTokens int, timeout, pause time.Duration, report func(chatSample), one func(context.Context, int, int) chatSample) chatRun {
 	if total < 0 || concurrency < 1 || retries < 0 || timeout <= 0 || pause < 0 {
 		return chatRun{Err: errors.New("invalid chat scheduler parameters")}
@@ -63,7 +63,9 @@ func runChatRequests(ctx context.Context, total, concurrency, retries, maxTokens
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	concurrency = min(concurrency, total)
-	results := make(chan chatSample, concurrency)
+	var run chatRun
+	var samplesMu sync.Mutex
+	samplesReady := make(chan struct{}, 1)
 	start := make(chan struct{})
 	var ready, workers sync.WaitGroup
 	var next, inFlight, peak atomic.Int64
@@ -108,7 +110,14 @@ func runChatRequests(ctx context.Context, total, concurrency, retries, maxTokens
 					if sample.Finished.IsZero() {
 						sample.Finished = finished
 					}
-					results <- sample
+					samplesMu.Lock()
+					run.Samples = append(run.Samples, sample)
+					samplesMu.Unlock()
+					// One notification covers all samples the collector has yet to read.
+					select {
+					case samplesReady <- struct{}{}:
+					default:
+					}
 					if chatAttemptSettled(retries, maxTokens, sample) {
 						break
 					}
@@ -133,17 +142,21 @@ func runChatRequests(ctx context.Context, total, concurrency, retries, maxTokens
 	close(start)
 	go func() {
 		workers.Wait()
-		close(results)
+		close(samplesReady)
 	}()
-	var run chatRun
-	for sample := range results {
-		run.Samples = append(run.Samples, sample)
-		// Result delivery, collection and report's printing must not extend the
-		// measured interval, which ends with the attempt's own finish time.
-		run.Elapsed = max(run.Elapsed, sample.Finished.Sub(started))
-		if report != nil {
-			report(sample)
+	collected := 0
+	for range samplesReady {
+		// Workers only append, so this batch stays valid after we release the lock.
+		samplesMu.Lock()
+		batch := run.Samples[collected:]
+		samplesMu.Unlock()
+		for _, sample := range batch {
+			run.Elapsed = max(run.Elapsed, sample.Finished.Sub(started))
+			if report != nil {
+				report(sample)
+			}
 		}
+		collected += len(batch)
 	}
 	run.PeakInFlight = int(peak.Load())
 	run.Err = context.Cause(runCtx)
