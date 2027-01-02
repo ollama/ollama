@@ -321,6 +321,7 @@ console.log(response.message.content);
 - [Serene Pub](https://github.com/doolijb/serene-pub) - AI roleplaying app
 - [Mayan EDMS](https://gitlab.com/mayan-edms/mayan-edms) - Document management with Ollama workflows
 - [TagSpaces](https://www.tagspaces.org) - File management with [AI tagging](https://docs.tagspaces.org/ai/)
+- [Kenma](https://github.com/GhayyurAbbas/Kenma) - Windows tray app that rewrites rough prompts into structured ones, fully offline with Ollama
 
 ### Observability & Monitoring
 
