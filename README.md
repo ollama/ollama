@@ -219,6 +219,7 @@ console.log(response.message.content);
 - [gptel Emacs client](https://github.com/karthink/gptel) - LLM client for Emacs
 - [Ollama Copilot](https://github.com/bernardo-bruning/ollama-copilot) - Use Ollama as GitHub Copilot
 - [Obsidian Local GPT](https://github.com/pfrankov/obsidian-local-gpt) - Local AI for Obsidian
+- [Private AI for Obsidian](https://github.com/ServerKarma/ObsidianPrivateAI) - Chat with your Obsidian notes using a fully local model
 - [Ellama Emacs client](https://github.com/s-kostyaev/ellama) - LLM tool for Emacs
 - [orbiton](https://github.com/xyproto/orbiton) - Config-free text editor with Ollama tab completion
 - [AI ST Completion](https://github.com/yaroslavyaroslav/OpenAI-sublime-text) - Sublime Text 4 AI assistant
