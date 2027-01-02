@@ -356,6 +356,10 @@ func recoverStreamPanic(ctx context.Context, ch chan<- any) {
 // staging them as a normal model directory and running the shared create
 // pipeline on the server.
 func createSafetensorsModel(ctx context.Context, r api.CreateRequest, name model.Name, fn func(resp api.ProgressResponse)) error {
+	return createSafetensorsModelWithValidation(ctx, r, name, create.MLXValidationOptions{}, fn)
+}
+
+func createSafetensorsModelWithValidation(ctx context.Context, r api.CreateRequest, name model.Name, validation create.MLXValidationOptions, fn func(resp api.ProgressResponse)) error {
 	if len(r.Files) == 0 {
 		return errNoFilesProvided
 	}
@@ -371,6 +375,23 @@ func createSafetensorsModel(ctx context.Context, r api.CreateRequest, name model
 		return fmt.Errorf("%w: %v", errInvalidCreateInfo, err)
 	}
 
+	store := &create.TrackingBlobStore{}
+	var succeeded bool
+	defer func() {
+		if succeeded || envconfig.NoPrune() {
+			return
+		}
+		// Registered before stageSafetensorsSourceFiles cleanups so LIFO defer
+		// order removes staged links and closes handles before unlinking blobs.
+		if created := store.CreatedDigests(); len(created) > 0 {
+			removed, pruneErr := manifest.RemoveUnreferencedBlobs(created...)
+			removeGGUFMetadata(removed...)
+			if pruneErr != nil {
+				slog.Warn("failed to prune blobs from failed safetensors create", "error", pruneErr)
+			}
+		}
+	}()
+
 	modelDir, cleanup, err := stageSafetensorsSourceFiles(ctx, r.Files)
 	if err != nil {
 		return err
@@ -382,7 +403,6 @@ func createSafetensorsModel(ctx context.Context, r api.CreateRequest, name model
 	progressFn := func(status string) {
 		fn(api.ProgressResponse{Status: status})
 	}
-	store := create.ManifestBlobStore{}
 
 	var draftDir string
 	var draftCleanup func()
@@ -397,14 +417,20 @@ func createSafetensorsModel(ctx context.Context, r api.CreateRequest, name model
 		defer draftCleanup()
 	}
 
-	return create.Create(ctx, name.String(), modelDir, create.PipelineOptions{
+	if err := create.Create(ctx, name.String(), modelDir, create.PipelineOptions{
 		Quantize:      cmp.Or(r.Quantize, r.Quantization),
 		Parser:        r.Parser,
 		Renderer:      r.Renderer,
 		Requires:      r.Requires,
 		DraftDir:      draftDir,
 		DraftQuantize: r.DraftQuantize,
-	}, store, writeSafetensorsManifest(r, draftDir, fn), progressFn)
+		Validation:    validation,
+	}, store, writeSafetensorsManifest(r, draftDir, fn), progressFn); err != nil {
+		return err
+	}
+
+	succeeded = true
+	return nil
 }
 
 func createSafetensorsErrorResponse(err error) gin.H {

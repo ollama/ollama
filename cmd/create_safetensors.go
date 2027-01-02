@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/create"
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx/quant"
 	"github.com/ollama/ollama/parser"
@@ -160,6 +162,32 @@ func createModel(ctx context.Context, opts createOptions, p *progress.Progress) 
 		return err
 	}
 
+	var oldManifestDigests []string
+	if name := model.ParseName(opts.ModelName); name.IsValid() {
+		oldManifestDigests, _ = manifest.ReferencedBlobDigestsForName(name)
+	}
+
+	store := &create.TrackingBlobStore{}
+	var succeeded bool
+	defer func() {
+		if envconfig.NoPrune() {
+			return
+		}
+		if !succeeded {
+			if created := store.CreatedDigests(); len(created) > 0 {
+				if _, err := manifest.RemoveUnreferencedBlobs(created...); err != nil {
+					slog.Warn("failed to prune blobs from failed create", "error", err)
+				}
+			}
+			return
+		}
+		if len(oldManifestDigests) > 0 {
+			if _, err := manifest.RemoveUnreferencedBlobs(oldManifestDigests...); err != nil {
+				slog.Warn("failed to prune replaced model blobs", "error", err)
+			}
+		}
+	}()
+
 	spinnerKey := "create"
 	mlxOpts := create.MLXValidationOptions{
 		Force: opts.Force,
@@ -190,7 +218,7 @@ func createModel(ctx context.Context, opts createOptions, p *progress.Progress) 
 			"draft/",
 			opts.DraftQuantize,
 			mlxOpts,
-			create.ManifestBlobStore{},
+			store,
 			progressFn,
 		)
 		if err != nil {
@@ -203,6 +231,7 @@ func createModel(ctx context.Context, opts createOptions, p *progress.Progress) 
 		if err != nil {
 			return err
 		}
+		succeeded = true
 		fmt.Printf("Created safetensors model '%s'\n", opts.ModelName)
 		return nil
 	}
@@ -223,7 +252,7 @@ func createModel(ctx context.Context, opts createOptions, p *progress.Progress) 
 	err := create.Create(
 		ctx,
 		opts.ModelName, opts.ModelDir, pipelineOpts,
-		create.ManifestBlobStore{},
+		store,
 		newManifestWriter(opts),
 		progressFn,
 	)
@@ -233,6 +262,7 @@ func createModel(ctx context.Context, opts createOptions, p *progress.Progress) 
 		return err
 	}
 
+	succeeded = true
 	fmt.Printf("Created safetensors model '%s'\n", opts.ModelName)
 	return nil
 }

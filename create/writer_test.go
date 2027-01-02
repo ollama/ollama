@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	st "github.com/ollama/ollama/fs/safetensors"
+	"github.com/ollama/ollama/manifest"
 	"github.com/ollama/ollama/mlx/mlxtest"
 )
 
@@ -590,5 +591,39 @@ func TestWriteBlobsRejectsNonFiniteScalarFP8(t *testing.T) {
 		if _, err := WriteBlobs(t.Context(), specs, dir, store); err == nil || !strings.Contains(err.Error(), "finite") || len(store.blobs) != 0 {
 			t.Errorf("scale %v: wrote %v, error %v", value, store.names(), err)
 		}
+	}
+}
+
+func TestTrackingBlobStoreRecordsOnlyNewlyCreatedBlobs(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+
+	existing, err := manifest.NewLayer(strings.NewReader("already-present"), manifest.MediaTypeImageJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var store TrackingBlobStore
+	if _, err := store.WriteBlob(strings.NewReader("already-present"), manifest.MediaTypeImageJSON, "existing.json"); err != nil {
+		t.Fatal(err)
+	}
+	created, err := store.WriteBlob(strings.NewReader("brand-new"), manifest.MediaTypeImageTensor, "new.weight")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Writing the same new content a second time should not duplicate its digest.
+	if _, err := store.WriteBlob(strings.NewReader("brand-new"), manifest.MediaTypeImageTensor, "new-dup.weight"); err != nil {
+		t.Fatal(err)
+	}
+
+	got := store.CreatedDigests()
+	want := []string{created.Digest}
+	if !slices.Equal(got, want) {
+		t.Fatalf("CreatedDigests() = %v, want %v (existing was %s)", got, want, existing.Digest)
+	}
+
+	// Mutating the returned slice must not affect the store's recorded digests.
+	got[0] = "sha256:mutated"
+	if after := store.CreatedDigests(); !slices.Equal(after, want) {
+		t.Fatalf("CreatedDigests() mutated = %v, want %v", after, want)
 	}
 }

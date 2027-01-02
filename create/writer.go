@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 
 	"github.com/ollama/ollama/fs/safetensors"
 	"github.com/ollama/ollama/manifest"
@@ -46,6 +49,46 @@ func (ManifestBlobStore) WriteBlob(r io.Reader, mediaType, name string) (LayerIn
 		MediaType: layer.MediaType,
 		Name:      name,
 	}, nil
+}
+
+// TrackingBlobStore writes blobs to the local content-addressed manifest store
+// and records digests that did not already exist before this write, so callers
+// can prune partial outputs on failure without touching pre-existing blobs.
+type TrackingBlobStore struct {
+	mu      sync.Mutex
+	created []string
+	seen    map[string]struct{}
+}
+
+func (s *TrackingBlobStore) WriteBlob(r io.Reader, mediaType, name string) (LayerInfo, error) {
+	layer, err := manifest.NewLayer(r, mediaType)
+	if err != nil {
+		return LayerInfo{}, err
+	}
+	if strings.HasPrefix(layer.Status, "creating new layer ") {
+		s.mu.Lock()
+		if s.seen == nil {
+			s.seen = make(map[string]struct{})
+		}
+		if _, ok := s.seen[layer.Digest]; !ok {
+			s.seen[layer.Digest] = struct{}{}
+			s.created = append(s.created, layer.Digest)
+		}
+		s.mu.Unlock()
+	}
+	return LayerInfo{
+		Digest:    layer.Digest,
+		Size:      layer.Size,
+		MediaType: layer.MediaType,
+		Name:      name,
+	}, nil
+}
+
+// CreatedDigests returns a copy of the digests newly created through this store.
+func (s *TrackingBlobStore) CreatedDigests() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.created)
 }
 
 // WriteBlobs executes a plan's blobs: for each blob it resolves the tensors'
