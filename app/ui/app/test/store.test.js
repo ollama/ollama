@@ -483,6 +483,44 @@ test("a chat keeps its own model when another chat picks a cloud model", async (
   ]);
 });
 
+test("New Chat uses the model picked last when it reuses an empty chat", async (t) => {
+  const open = go["chat.open"];
+  const create = go["chat.new"];
+  t.after(() => {
+    go["chat.open"] = open;
+    go["chat.new"] = create;
+  });
+  let prefs = { model: "local", effort: "low" };
+  go["app.state"] = () => ({ prefs });
+  go["prefs.set"] = (args) => {
+    prefs = args.prefs;
+    return { prefs };
+  };
+  go["chat.new"] = () => chat("empty", { ...prefs, empty: true });
+  go["chat.open"] = (args) =>
+    args.id === "empty"
+      ? { chat: go["chat.new"](), blocks: [], seq: 0 }
+      : open(args);
+  await page.refreshState();
+  await page.newChat();
+  await page.pickModel({ name: "first" });
+  await page.openChat("b");
+  await page.pickModel({ name: "second" });
+  await page.newChat();
+  assert.equal(page.get().open.chat.id, "empty");
+  assert.equal(page.selectedModel(page.get()), "second");
+
+  let save;
+  go["prefs.set"] = (args) =>
+    new Promise((resolve) => (save = () => resolve({ prefs: args.prefs })));
+  const picked = page.pickModel({ name: "third" });
+  await page.newChat();
+  await new Promise(setImmediate);
+  save();
+  await picked;
+  assert.equal(page.selectedModel(page.get()), "third");
+});
+
 test("a message waits for the model picked when it was sent", async () => {
   go["app.state"] = () => ({ prefs: { model: "old:cloud", effort: "high" } });
   await page.refreshState();

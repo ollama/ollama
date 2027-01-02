@@ -399,14 +399,16 @@ func (cs *chats) open() []Summary {
 }
 
 // reuseEmpty returns a blank chat for New Chat. As with a new chat, start
-// in the usual folder and require an explicit choice to use Auto.
-func (cs *chats) reuseEmpty(incognito bool) (Summary, bool) {
+// in the usual folder on the usual model, and require an explicit choice to
+// use Auto.
+func (cs *chats) reuseEmpty(p Prefs, incognito bool) (Summary, bool) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	for _, v := range cs.views {
 		if s := v.summary(); s.Empty && s.Incognito == incognito {
-			if v.info.Mode != agent.ApprovalModeReview {
+			if v.info.Mode != agent.ApprovalModeReview || v.info.Model != p.Model || v.info.Effort != p.Effort {
 				v.setMode(agent.ApprovalModeReview)
+				v.info.Model, v.info.Effort = p.Model, p.Effort
 				cs.changed(v)
 			}
 			cs.move(v, ownFolder())

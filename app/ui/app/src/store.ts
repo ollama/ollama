@@ -742,6 +742,10 @@ async function openNewChat(incognito: boolean) {
     if (n !== opens) return;
     const chat = await call<Summary>("chat.new", { incognito });
     if (n !== opens) return;
+    if (!picking.has(chat.id)) {
+      const { [chat.id]: _, ...picks } = state.picks;
+      set({ picks });
+    }
     if (!incognito) {
       // It doesn't still say a model was updated.
       const { [chat.id]: was, ...updates } = state.updates;

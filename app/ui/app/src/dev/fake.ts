@@ -527,7 +527,8 @@ export function fake(emit: (e: Event) => void) {
         (c) => !c.blocks.length && c.chat.incognito === incognito,
       );
       if (empty) {
-        empty.chat = { ...empty.chat, mode: "ask" };
+        const { model, effort } = state.prefs;
+        empty.chat = { ...empty.chat, mode: "ask", model, effort };
         return empty.chat;
       }
       const id = `new-${chats.size}`;
