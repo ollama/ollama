@@ -66,7 +66,11 @@ MinVersion=10.0.10240
 ; MinVersion=10.0.18362
 
 ; quiet...
-DisableDirPage=yes
+; Allow picking the install destination during an interactive install
+; (the default remains %LOCALAPPDATA%\Programs\Ollama). Silent installs,
+; including in-app upgrades, automatically skip this page and keep the
+; previously chosen location; the /DIR= command line parameter overrides it.
+DisableDirPage=no
 DisableFinishedPage=yes
 DisableReadyMemo=yes
 DisableReadyPage=yes
@@ -135,7 +139,12 @@ Filename: "{cmd}"; Parameters: "/c timeout 5"; Flags: runhidden
 [UninstallDelete]
 Type: filesandordirs; Name: "{%TEMP}\ollama*"
 Type: filesandordirs; Name: "{%LOCALAPPDATA}\Ollama"
-Type: filesandordirs; Name: "{%LOCALAPPDATA}\Programs\Ollama"
+; Clean runtime runner libraries inside the actual install directory. Scoped
+; to {app}\lib\ollama so an uninstall never touches anything outside the
+; installed subtree: with custom install destinations now supported, a blanket
+; delete of the old default path could wipe the files of a different instance.
+; [InstallDelete] scopes its pre-install sweep the same way.
+Type: filesandordirs; Name: "{app}\lib\ollama"
 Type: filesandordirs; Name: "{%USERPROFILE}\.ollama\history"
 Type: filesandordirs; Name: "{userstartup}\{#MyAppName}.lnk"
 ; NOTE: if the user has a custom OLLAMA_MODELS it will be preserved
