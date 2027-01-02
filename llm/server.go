@@ -114,8 +114,43 @@ func NewLlamaServer(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath st
 		opts.NumCtx = int(trainCtx)
 	}
 
-	kvct := strings.ToLower(envconfig.KvCacheType())
+	kvct := usableKVCacheType(strings.ToLower(envconfig.KvCacheType()), f.KV(), LlamaServerFlashAttention(gpus))
 	return NewLlamaServerRunner(gpus, modelPath, f, adapters, projectors, opts, numParallel, kvct, config)
+}
+
+// usableKVCacheType returns the K/V cache type to pass to llama-server. The
+// setting applies to every model, but llama-server exits at startup if it can't
+// use the type, so fall back to its default of f16 instead.
+func usableKVCacheType(kvct string, kv *gguf.Metadata, flashAttention ml.FlashAttentionType) string {
+	switch kvct {
+	case "", "f32", "f16", "bf16", "f8_e4m3":
+		return kvct
+	case "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1":
+	default:
+		slog.Warn("unknown OLLAMA_KV_CACHE_TYPE, using f16", "type", kvct)
+		return ""
+	}
+
+	// llama.cpp always turns flash attention off for grok.
+	if flashAttention == ml.FlashAttentionDisabled || kv.Architecture() == "grok" {
+		slog.Warn("quantized OLLAMA_KV_CACHE_TYPE requires flash attention, using f16", "type", kvct)
+		return ""
+	}
+
+	// Quantized types store 32 values per block, and a head can't share a block.
+	const blockSize = 32
+	headSize := kv.EmbeddingLength() / max(kv.HeadCountMax(), 1)
+	for _, key := range []string{"key_length", "value_length", "key_length_swa", "value_length_swa"} {
+		size, ok := kv.UintOK("attention." + key)
+		if !ok && !strings.HasSuffix(key, "_swa") {
+			size = headSize
+		}
+		if size%blockSize != 0 {
+			slog.Warn("model does not support quantized OLLAMA_KV_CACHE_TYPE, using f16", "type", kvct, "head_size", size)
+			return ""
+		}
+	}
+	return kvct
 }
 
 // Server status types
