@@ -126,8 +126,8 @@ func (b *blobUpload) Prepare(ctx context.Context, requestURL *url.URL, opts *reg
 
 // Run uploads blob parts to the upstream. If the upstream supports redirection, parts will be uploaded
 // in parallel as defined by Prepare. Otherwise, parts will be uploaded serially. Run sets b.err on error.
-func (b *blobUpload) Run(ctx context.Context, opts *registryOptions) {
-	defer blobUploadManager.Delete(b.Digest)
+func (b *blobUpload) Run(ctx context.Context, destination string, opts *registryOptions) {
+	defer blobUploadManager.Delete(destination)
 	ctx, b.CancelFunc = context.WithCancel(ctx)
 
 	p, err := manifest.BlobsPath(b.Digest)
@@ -387,7 +387,9 @@ func uploadBlob(ctx context.Context, n model.Name, layer manifest.Layer, opts *r
 		return nil
 	}
 
-	data, ok := blobUploadManager.LoadOrStore(layer.Digest, &blobUpload{Layer: layer})
+	// Uploads are scoped to a registry and repository, even for the same blob.
+	destination := requestURL.String()
+	data, ok := blobUploadManager.LoadOrStore(destination, &blobUpload{Layer: layer})
 	upload := data.(*blobUpload)
 	if !ok {
 		requestURL := n.BaseURL()
@@ -396,7 +398,7 @@ func uploadBlob(ctx context.Context, n model.Name, layer manifest.Layer, opts *r
 		prepared := false
 		defer func() {
 			if !prepared {
-				blobUploadManager.Delete(layer.Digest)
+				blobUploadManager.Delete(destination)
 			}
 		}()
 		if err := upload.Prepare(ctx, requestURL, opts); err != nil {
@@ -405,7 +407,7 @@ func uploadBlob(ctx context.Context, n model.Name, layer manifest.Layer, opts *r
 		prepared = true
 
 		//nolint:contextcheck
-		go upload.Run(context.Background(), opts)
+		go upload.Run(context.Background(), destination, opts)
 	}
 
 	return upload.Wait(ctx, fn)
