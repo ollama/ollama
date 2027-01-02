@@ -341,6 +341,9 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 			} else {
 				dev.Integrated = dev.Integrated || nativeDevice.Integrated
 			}
+			if nativeDevice.DedicatedMemory > 0 {
+				dev.DedicatedMemory = nativeDevice.DedicatedMemory
+			}
 			if dev.ComputeMajor == 0 && nativeDevice.ComputeMajor > 0 {
 				dev.ComputeMajor = nativeDevice.ComputeMajor
 				dev.ComputeMinor = nativeDevice.ComputeMinor

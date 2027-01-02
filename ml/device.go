@@ -52,6 +52,10 @@ type DeviceInfo struct {
 	// FreeMemory is the amount of memory currently available on the device for loading models
 	FreeMemory uint64 `json:"free_memory,omitempty"`
 
+	// DedicatedMemory is the memory the driver reports as the device's own
+	// (VRAM, or a firmware carve-out on an integrated GPU), when known.
+	DedicatedMemory uint64 `json:"dedicated_memory,omitempty"`
+
 	// ComputeMajor is the major version of capabilities of the device
 	// if unsupported by the backend, -1 will be returned
 	ComputeMajor int
