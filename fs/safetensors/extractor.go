@@ -68,13 +68,20 @@ func (td *TensorData) Offset() int64 {
 	return offset
 }
 
+func nonNilShape(shape []int32) []int32 {
+	if shape == nil {
+		return []int32{}
+	}
+	return shape
+}
+
 // safetensorsHeader builds the JSON header for a minimal safetensors blob
 // containing a single tensor keyed by its name.
 func (td *TensorData) safetensorsHeader() []byte {
 	header := map[string]any{
 		td.Name: tensorInfo{
 			Dtype:       td.Dtype,
-			Shape:       td.Shape,
+			Shape:       nonNilShape(td.Shape),
 			DataOffsets: []int64{0, td.Size},
 		},
 	}
@@ -137,10 +144,12 @@ func ConcatTensorData(name, dtype string, shape []int32, parts []*TensorData) (*
 		size += part.Size
 		ends[i] = size
 	}
+	shapeCopy := make([]int32, len(shape))
+	copy(shapeCopy, shape)
 	return &TensorData{
 		Name:   name,
 		Dtype:  dtype,
-		Shape:  append([]int32(nil), shape...),
+		Shape:  shapeCopy,
 		Size:   size,
 		reader: io.NewSectionReader(&tensorPartsReaderAt{parts: parts, ends: ends}, 0, size),
 	}, nil
@@ -260,7 +269,7 @@ func BuildPackedSafetensorsReaderWithMetadata(tensors []*TensorData, metadata ma
 	for _, td := range tensors {
 		header[td.Name] = tensorInfo{
 			Dtype:       td.Dtype,
-			Shape:       td.Shape,
+			Shape:       nonNilShape(td.Shape),
 			DataOffsets: []int64{offset, offset + td.Size},
 		}
 		offset += td.Size
