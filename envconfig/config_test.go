@@ -30,6 +30,10 @@ func TestHost(t *testing.T) {
 		"ipv6 world open":     {"[::]", "http://[::]:11434"},
 		"ipv6 no brackets":    {"::1", "http://[::1]:11434"},
 		"ipv6 + port":         {"[::1]:1337", "http://[::1]:1337"},
+		"ipv6 zone":           {"[fe80::1%eth0]", "http://[fe80::1%25eth0]:11434"},
+		"ipv6 zone + port":    {"[fe80::1%eth0]:1337", "http://[fe80::1%25eth0]:1337"},
+		"ipv6 URL zone":       {"http://[fe80::1%25eth0]", "http://[fe80::1%25eth0]:80"},
+		"ipv6 URL zone+port":  {"http://[fe80::1%25eth0]:1337", "http://[fe80::1%25eth0]:1337"},
 		"extra space":         {" 1.2.3.4 ", "http://1.2.3.4:11434"},
 		"extra quotes":        {"\"1.2.3.4\"", "http://1.2.3.4:11434"},
 		"extra space+quotes":  {" \" 1.2.3.4 \" ", "http://1.2.3.4:11434"},
@@ -71,6 +75,8 @@ func TestConnectableHost(t *testing.T) {
 		"hostname":                 {"example.com", "http://example.com:11434"},
 		"hostname and port":        {"example.com:1234", "http://example.com:1234"},
 		"https unspecified + port": {"https://0.0.0.0:4321", "https://127.0.0.1:4321"},
+		"ipv6 URL zone":            {"http://[fe80::1%25eth0]", "http://[fe80::1%25eth0]:80"},
+		"ipv6 URL zone + port":     {"http://[fe80::1%25eth0]:1337", "http://[fe80::1%25eth0]:1337"},
 	}
 
 	for name, tt := range cases {
