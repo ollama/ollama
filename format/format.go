@@ -14,6 +14,14 @@ const (
 
 func HumanNumber(b uint64) string {
 	switch {
+	case b >= 999_995_000 && b < Billion:
+		b = Billion
+
+	case b >= 999_500 && b < Million:
+		b = Million
+	}
+
+	switch {
 	case b >= Billion:
 		number := float64(b) / Billion
 		if number == math.Floor(number) {
