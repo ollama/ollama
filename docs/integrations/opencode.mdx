@@ -4,14 +4,34 @@ title: OpenCode
 
 [OpenCode](https://opencode.ai) is an open-source coding agent that runs in your terminal, reads your project, edits files, and runs commands.
 
-Ollama configures OpenCode to use local and cloud models.
+OpenCode can use local and cloud models from Ollama.
 
 ## Get started
 
-Launch OpenCode with Ollama:
+Start Ollama, then run the launcher.
 
 ```shell
 ollama launch opencode
+```
+
+For an existing OpenCode 1 install, the launcher configures Ollama models for that session. If OpenCode is missing, the launcher offers to install OpenCode 2.
+
+The launcher supports OpenCode 2.4.1 and later in the 2.x series. To update an older OpenCode 2 install, run `opencode upgrade`.
+
+<Note>
+  On OpenCode 2, the launcher installs the Ollama plugin if needed. First-time plugin installation currently requires GitHub credentials with access to the plugin repository. For OpenCode 2's built-in Ollama provider, follow [Manual setup](#manual-setup).
+</Note>
+
+To start a new chat with a specific model, pass `--model`.
+
+```shell
+ollama launch opencode --model qwen3.8:27b
+```
+
+To install and verify the OpenCode 2 plugin without starting an interactive session, run the setup command.
+
+```shell
+ollama launch opencode --config
 ```
 
 ## Capabilities
@@ -86,60 +106,19 @@ Choose a model with enough context for your repository.
 
 ## Manual setup
 
-<p className="manual-step-title">1. Install OpenCode</p>
+### OpenCode 2
 
-<CodeGroup>
-
-```shell macOS / Linux
-curl -fsSL https://opencode.ai/install | bash
-```
-
-```powershell Windows
-npm install -g opencode-ai
-```
-
-</CodeGroup>
-
-<p className="manual-step-title">2. Configure Ollama as a provider</p>
-
-Add an Ollama provider to `opencode.json`:
-
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "provider": {
-    "ollama": {
-      "npm": "@ai-sdk/openai-compatible",
-      "name": "Ollama",
-      "options": {
-        "baseURL": "http://localhost:11434/v1"
-      },
-      "models": {
-        "qwen3.5": {
-          "name": "qwen3.5"
-        }
-      }
-    }
-  }
-}
-```
-
-<p className="manual-step-title">3. Run OpenCode</p>
+Install [OpenCode 2](https://opencode.ai/docs/#cli) and start Ollama.
 
 ```shell
+ollama pull qwen3.5:4b
 opencode
 ```
 
-To configure OpenCode with Ollama without starting an interactive session:
+In OpenCode, open `/models` and choose the Ollama model. To connect directly to Ollama Cloud, choose **Ollama Cloud** in `/connect` and enter an [Ollama API key](https://ollama.com/settings/keys).
 
-```shell
-ollama launch opencode --config
-```
+For a custom Ollama host, set `providers.ollama.settings.baseURL` in your [OpenCode provider settings](https://opencode.ai/docs/providers/#ollama) to the server URL ending in `/v1`. When you use `OLLAMA_HOST` with the launcher, point it at the same server's base URL.
 
-### Configuration precedence
+### OpenCode 1
 
-`ollama launch opencode` starts OpenCode with an inline config for the selected Ollama model. It does not overwrite `~/.config/opencode/opencode.json`; existing OpenCode settings still apply.
-
-Models defined only in `opencode.json` do not appear in the `ollama launch` model picker.
-
-See OpenCode's [config precedence](https://opencode.ai/docs/config/#precedence-order).
+Follow the [Ollama provider setup for OpenCode 1](https://opencode.ai/v1/docs/providers/#ollama).
