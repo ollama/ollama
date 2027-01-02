@@ -1,11 +1,9 @@
 package parsers
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"strings"
 
 	"github.com/ollama/ollama/api"
@@ -23,46 +21,6 @@ const (
 	inklingEndSample = "<|content_model_end_sampling|>"
 	inklingUnframed  = "unframed"
 )
-
-type inkling2ToolArguments struct{ api.ToolCallFunctionArguments }
-
-func (a *inkling2ToolArguments) UnmarshalJSON(data []byte) error {
-	if err := json.Unmarshal(data, &a.ToolCallFunctionArguments); err != nil {
-		return err
-	}
-	// The native argument decoder stores numbers as float64. Keep exact IDs
-	// in generated tool calls, including IDs in nested objects and arrays.
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var fields map[string]any
-	if err := dec.Decode(&fields); err != nil {
-		return err
-	}
-	for key := range a.All() {
-		a.Set(key, inkling2ToolValue(fields[key]))
-	}
-	return nil
-}
-
-func inkling2ToolValue(value any) any {
-	switch v := value.(type) {
-	case json.Number:
-		f, _ := v.Float64() // the native decoder already validated the number
-		if math.Abs(f) >= 1<<53 && !strings.ContainsAny(v.String(), ".eE") {
-			return v
-		}
-		return f
-	case []any:
-		for i, item := range v {
-			v[i] = inkling2ToolValue(item)
-		}
-	case map[string]any:
-		for key, item := range v {
-			v[key] = inkling2ToolValue(item)
-		}
-	}
-	return value
-}
 
 type inkling2Parser struct {
 	buffer           string
@@ -197,8 +155,8 @@ func (p *inkling2Parser) Add(s string, done bool) (string, string, []api.ToolCal
 			// The model's tool-error frame is suppressed in Ollama responses.
 		case inklingTool:
 			var invocation struct {
-				Name *string               `json:"name"`
-				Args inkling2ToolArguments `json:"args"`
+				Name *string                       `json:"name"`
+				Args api.ToolCallFunctionArguments `json:"args"`
 			}
 			if err := json.Unmarshal([]byte(body), &invocation); err != nil {
 				return content.String(), thinking.String(), calls, fmt.Errorf("invalid Inkling2 tool call: %w", err)
@@ -212,7 +170,7 @@ func (p *inkling2Parser) Add(s string, done bool) (string, string, []api.ToolCal
 			calls = append(calls, api.ToolCall{Function: api.ToolCallFunction{
 				Index:     p.callIndex,
 				Name:      *invocation.Name,
-				Arguments: invocation.Args.ToolCallFunctionArguments,
+				Arguments: invocation.Args,
 			}})
 			p.callIndex++
 		default:

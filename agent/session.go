@@ -34,6 +34,10 @@ type Session struct {
 	WorkingDir       string
 	Compactor        Compactor
 	SupportsImages   bool
+	// Interject returns messages the user sent since the run started, given the
+	// conversation so far. It is called between model rounds, and before the run
+	// finishes, which carries on if there are any.
+	Interject func(messages []api.Message) []api.Message
 }
 
 type RunOptions struct {
@@ -317,7 +321,37 @@ func (r *run) modelRequest(ctx context.Context) (*api.ChatRequest, error) {
 	return &req, nil
 }
 
+// interject adds messages the user sent during the run, and reports whether there were any.
+func (r *run) interject(answered bool) bool {
+	if r.session.Interject == nil {
+		return false
+	}
+	added := r.session.Interject(r.messages)
+	if len(added) == 0 {
+		return false
+	}
+	r.turnStart = len(r.messages)
+	for _, msg := range added {
+		r.messages = append(r.messages, sanitizeMessageForRun(msg))
+	}
+	// Work still under way is for the earlier messages too.
+	if answered {
+		r.opts.NewMessages = added
+	} else {
+		r.opts.NewMessages = append(slices.Clip(r.opts.NewMessages), added...)
+	}
+	// What's verified next is the work these ask for.
+	r.toolRounds, r.verifyAt = 0, 0
+	if answered {
+		r.executedTools = 0
+	}
+	return true
+}
+
 func (r *run) runModelStep(ctx context.Context) error {
+	if r.toolRounds > 0 {
+		r.interject(false)
+	}
 	opts := r.opts
 	meta := newEventMetadata(r.runID, opts)
 	req, err := r.modelRequest(ctx)
@@ -378,11 +412,11 @@ func (r *run) runModelStep(ctx context.Context) error {
 
 	if canceled {
 		skipped, skipErr := r.session.skipToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls, toolSkippedCanceled)
+		r.messages = append(r.messages, skipped...)
 		if skipErr != nil {
 			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
-		r.messages = append(r.messages, skipped...)
 		r.finishCanceled()
 		return nil
 	}
@@ -392,11 +426,11 @@ func (r *run) runModelStep(ctx context.Context) error {
 			return errors.New("model continued calling tools with tools disabled")
 		}
 		batch, skipErr := r.session.disabledToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls)
+		r.messages = append(r.messages, batch.messages...)
 		if skipErr != nil {
 			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
-		r.messages = append(r.messages, batch.messages...)
 		r.toolBatch = &batch
 		r.phase = runPhaseCompact
 		return nil
@@ -410,11 +444,11 @@ func (r *run) runModelStep(ctx context.Context) error {
 	if r.maxToolRounds >= 0 && r.toolRounds >= r.maxToolRounds {
 		content := fmt.Sprintf("Tool execution skipped because the max tool-round limit of %d was reached. Send another message to continue.", r.maxToolRounds)
 		toolMessages, skipErr := r.session.skipToolCalls(ctx, r.runID, opts, r.budget, r.messages, pendingToolCalls, content)
+		r.messages = append(r.messages, toolMessages...)
 		if skipErr != nil {
 			r.session.emit(meta.event(&RunError{Error: skipErr.Error()}))
 			return skipErr
 		}
-		r.messages = append(r.messages, toolMessages...)
 		err := fmt.Errorf("tool round limit reached after %d rounds; send another message to continue", r.maxToolRounds)
 		r.session.emit(meta.event(&RunError{Error: err.Error()}))
 		r.finishError(err)
@@ -427,13 +461,13 @@ func (r *run) runModelStep(ctx context.Context) error {
 
 func (r *run) runToolStep(ctx context.Context) error {
 	batch, err := r.session.executeToolCalls(ctx, r.runID, r.opts, r.budget, r.messages, r.pendingToolCalls, r.deniedTools)
+	r.messages = append(r.messages, batch.messages...)
+	r.executedTools += batch.executed
 	if err != nil {
 		r.session.emit(newEventMetadata(r.runID, r.opts).event(&RunError{Error: err.Error()}))
 		return err
 	}
 
-	r.messages = append(r.messages, batch.messages...)
-	r.executedTools += batch.executed
 	r.toolBatch = &batch
 	r.phase = runPhaseCompact
 	return nil
@@ -468,6 +502,11 @@ func (r *run) runCompactionStep(ctx context.Context) error {
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if r.interject(true) {
+			r.assistant = api.Message{}
+			r.phase = runPhaseModel
+			return nil
 		}
 		if r.shouldVerify() {
 			r.verifyAt = len(r.messages)

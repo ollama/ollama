@@ -2,21 +2,22 @@ package tools
 
 import (
 	"bufio"
-	"cmp"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/fileedit"
 	"github.com/pmezard/go-difflib/difflib"
+	"golang.org/x/text/cases"
 )
 
 const (
@@ -28,7 +29,18 @@ const (
 	editDiffMaxBytes = 1 << 20
 )
 
+type fileTool struct{}
+
+const externalFilePrefix = "external\x00"
+
+func (fileTool) RequiresUserApproval(scope string) bool {
+	return strings.HasPrefix(scope, externalFilePrefix)
+}
+
+const filePathDescription = "Relative or absolute file path. Access outside the working directory requires approval."
+
 type Read struct {
+	fileTool
 	Outputs *ShellOutputs
 }
 
@@ -37,14 +49,14 @@ func (r *Read) Name() string {
 }
 
 func (r *Read) Description() string {
-	return "Read a text file in the working directory or a command output log from this session. When the model supports images, image files (png, jpeg, webp) are returned as image data the model can see."
+	return "Read a text file or a command output log from this session. When the model supports images, image files (png, jpeg, webp) are returned as image data the model can see."
 }
 
 func (r *Read) Schema() api.ToolFunction {
 	props := api.NewToolPropertiesMap()
 	props.Set("path", api.ToolProperty{
 		Type:        api.PropertyType{"string"},
-		Description: "Relative or absolute path inside the working directory, or the exact log path returned by a shell command.",
+		Description: filePathDescription + " For a shell command log, use the exact path returned by the command.",
 	})
 	props.Set("start", api.ToolProperty{
 		Type:        api.PropertyType{"integer"},
@@ -70,21 +82,15 @@ func (r *Read) RequiresApproval(args map[string]any, workingDir string) bool {
 	if log, err := r.Outputs.reader(path); log != nil || err != nil {
 		return err != nil
 	}
-	if strings.TrimSpace(path) == "" {
+	file, err := resolveToolPath(workingDir, path)
+	if err != nil || file.external {
 		return true
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(workingDir, path)
-	}
-	target, err := filepath.EvalSymlinks(path)
+	target, err := filepath.EvalSymlinks(filepath.Join(file.root, file.rel))
 	if err != nil || sensitivePath(target) {
 		return true
 	}
-	root, err := filepath.EvalSymlinks(workingDir)
-	if err != nil {
-		return true
-	}
-	rel, err := filepath.Rel(root, target)
+	rel, err := filepath.Rel(file.root, target)
 	return err != nil || !filepath.IsLocal(rel)
 }
 
@@ -96,21 +102,54 @@ var sensitivePathNames = []string{
 
 var sensitiveDirNames = map[string]bool{".ssh": true, ".aws": true, ".gnupg": true, ".kube": true, ".docker": true}
 
+var (
+	protectedEditNames = []string{
+		"agents.md", "claude.md", "gemini.md", ".mcp.json", ".claude.json",
+		".gitconfig", ".gitmodules", ".envrc", ".ripgreprc", "*profile.ps1",
+		".bashrc", ".bash_profile", ".bash_login", ".bash_aliases", ".bash_logout",
+		".zshrc", ".zprofile", ".zshenv", ".zlogin", ".zlogout", ".profile",
+		".yarnrc", ".yarnrc.yml", ".pnp.cjs", ".pnp.loader.mjs", ".pnpmfile.cjs", "bunfig.toml", ".bunfig.toml",
+		".bazelrc", ".bazelversion", ".bazeliskrc", "gradle-wrapper.properties", "maven-wrapper.properties",
+		".pre-commit-config.yaml", "lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml",
+		".devcontainer.json", "pyrightconfig.json",
+	}
+	protectedEditDirs = map[string]bool{
+		".git": true, ".config/git": true, ".husky": true,
+		".agents": true, ".ollama": true, ".claude": true,
+		".vscode": true, ".idea": true, ".devcontainer": true,
+		".cargo": true, ".yarn": true, ".mvn": true,
+		"launchagents": true, "launchdaemons": true, "start menu": true, "autostart": true,
+	}
+)
+
 func sensitivePath(path string) bool {
-	parts := strings.FieldsFunc(strings.ToLower(path), func(r rune) bool { return r == '/' || r == '\\' })
+	return matchesPath(path, sensitivePathNames, sensitiveDirNames)
+}
+
+// worktreeDir is where Claude Code and the Ollama app keep whole checkouts, not
+// settings.
+var worktreeDir = regexp.MustCompile(`/\.(?:claude|ollama)/worktrees/([^/]+/)`)
+
+// ProtectedEdit reports whether path names a file or directory whose changes
+// can affect how other programs run, such as Git settings, shell profiles, or
+// agent instructions.
+func ProtectedEdit(path string) bool {
+	path = worktreeDir.ReplaceAllString(filepath.ToSlash(path), "/$1")
+	return matchesPath(path, protectedEditNames, protectedEditDirs)
+}
+
+func matchesPath(path string, names []string, dirs map[string]bool) bool {
+	parts := strings.FieldsFunc(cases.Fold().String(path), func(r rune) bool { return r == '/' || r == '\\' })
 	if len(parts) == 0 {
 		return false
 	}
-	for _, part := range parts[:len(parts)-1] {
-		if sensitiveDirNames[part] {
+	for i, part := range parts {
+		if dirs[part] || i > 0 && dirs[parts[i-1]+"/"+part] {
 			return true
 		}
 	}
 	base := parts[len(parts)-1]
-	if sensitiveDirNames[base] {
-		return true
-	}
-	for _, pattern := range sensitivePathNames {
+	for _, pattern := range names {
 		if ok, _ := filepath.Match(pattern, base); ok {
 			return true
 		}
@@ -120,7 +159,7 @@ func sensitivePath(path string) bool {
 
 func (r *Read) ApprovalScopeIn(args map[string]any, workingDir string) string {
 	path, _ := args["path"].(string)
-	return fileApprovalScope(r.Name(), workingDir, path, true)
+	return fileApprovalScope(r.Name(), workingDir, path)
 }
 
 func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
@@ -136,7 +175,12 @@ func (r *Read) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	if log != nil {
 		return readText(ctx, log, path, log.Size(), args)
 	}
-	file, info, err := openRegularFile(toolCtx.WorkingDir, path, true)
+	root, rel, err := openFileRoot(toolCtx, r.Name(), path, false)
+	if err != nil {
+		return agent.ToolResult{}, err
+	}
+	defer root.Close()
+	file, info, err := openRegularFile(root, rel, path)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
@@ -223,14 +267,84 @@ func sniffImageKind(file *os.File) (string, error) {
 	return readImageKinds[http.DetectContentType(buf[:n])], nil
 }
 
-type Edit struct{}
+var windowsAlias = regexp.MustCompile(`[. ]$|~[0-9]`)
+
+type projectEdit struct{ fileTool }
+
+func (projectEdit) RequiresApproval(map[string]any, string) bool { return true }
+
+func (projectEdit) IsProjectEdit(args map[string]any, workingDir string) bool {
+	path, _ := args["path"].(string)
+	rel, err := cleanFilePath(path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	root, err := openWorkingRoot(workingDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	full := filepath.Join(root.Name(), rel)
+	if holdsHome, err := ContainsHome(root.Name()); err != nil || holdsHome || sensitivePath(full) || ProtectedEdit(full) {
+		return false
+	}
+
+	var current string
+	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if windowsAlias.MatchString(part) {
+			return false
+		}
+		current = filepath.Join(current, part)
+		info, err := root.Lstat(current)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		if current == rel {
+			return info.Mode().IsRegular()
+		}
+		if !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// ContainsHome reports whether dir is the home folder or a folder above it.
+func ContainsHome(dir string) (bool, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return false, err
+	}
+	if home, err = canonicalPath(home); err != nil {
+		return false, err
+	}
+	for {
+		if parent, err := os.Stat(home); err == nil && os.SameFile(info, parent) {
+			return true, nil
+		}
+		next := filepath.Dir(home)
+		if next == home {
+			return false, nil
+		}
+		home = next
+	}
+}
+
+type Edit struct{ projectEdit }
 
 func (e *Edit) Name() string {
 	return "edit"
 }
 
 func (e *Edit) Description() string {
-	return "Edit a text file in the current working directory by replacing exact text. Pass multiple edits to change separate parts of the file in one call."
+	return "Edit a text file by replacing exact text. Pass multiple edits to change separate parts of the file in one call."
 }
 
 func (e *Edit) Schema() api.ToolFunction {
@@ -247,7 +361,7 @@ func (e *Edit) Schema() api.ToolFunction {
 	props := api.NewToolPropertiesMap()
 	props.Set("path", api.ToolProperty{
 		Type:        api.PropertyType{"string"},
-		Description: "Path to the file to edit, relative to the working directory.",
+		Description: filePathDescription,
 	})
 	props.Set("edits", api.ToolProperty{
 		Type: api.PropertyType{"array"},
@@ -273,13 +387,9 @@ func (e *Edit) Schema() api.ToolFunction {
 	}
 }
 
-func (e *Edit) RequiresApproval(map[string]any, string) bool {
-	return true
-}
-
 func (e *Edit) ApprovalScopeIn(args map[string]any, workingDir string) string {
 	path, _ := args["path"].(string)
-	return fileApprovalScope(e.Name(), workingDir, path, false)
+	return fileApprovalScope(e.Name(), workingDir, path)
 }
 
 func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[string]any) (agent.ToolResult, error) {
@@ -288,16 +398,18 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 		return agent.ToolResult{}, err
 	}
 
-	edits, replaceAll, err := parseEditArgs(args)
+	plan, err := fileedit.Parse(args)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
 
-	if err := rejectFinalSymlink(toolCtx.WorkingDir, path); err != nil {
+	root, rel, err := openFileRoot(toolCtx, e.Name(), path, false)
+	if err != nil {
 		return agent.ToolResult{}, err
 	}
+	defer root.Close()
 
-	file, info, err := openRegularFile(toolCtx.WorkingDir, path, false)
+	file, info, err := openRegularFile(root, rel, path)
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
@@ -322,172 +434,23 @@ func (e *Edit) Execute(ctx context.Context, toolCtx agent.ToolContext, args map[
 	}
 	content := string(contentBytes)
 
-	var updated string
-	replacements := 0
-	if replaceAll {
-		matches := strings.Count(content, edits[0].OldText)
-		if matches == 0 {
-			return agent.ToolResult{}, fmt.Errorf("old_text was not found in %s", path)
-		}
-		updated = strings.ReplaceAll(content, edits[0].OldText, edits[0].NewText)
-		replacements = matches
-	} else {
-		// Match edits against the original content so their target ranges are unambiguous.
-		matched := make([]editMatch, 0, len(edits))
-		for i, edit := range edits {
-			offset := strings.Index(content, edit.OldText)
-			if offset < 0 {
-				return agent.ToolResult{}, editNotFoundError(path, i, len(edits))
-			}
-			// Count skips overlapping matches, e.g. "aba" in "ababa".
-			if strings.Contains(content[offset+1:], edit.OldText) {
-				return agent.ToolResult{}, editAmbiguousError(path, i, len(edits), strings.Count(content, edit.OldText))
-			}
-			matched = append(matched, editMatch{
-				editIndex: i,
-				offset:    offset,
-				length:    len(edit.OldText),
-				newText:   edit.NewText,
-			})
-			replacements++
-		}
-
-		slices.SortFunc(matched, func(a, b editMatch) int { return cmp.Compare(a.offset, b.offset) })
-		for i := 1; i < len(matched); i++ {
-			prev, cur := matched[i-1], matched[i]
-			if prev.offset+prev.length > cur.offset {
-				return agent.ToolResult{}, fmt.Errorf("edits[%d] and edits[%d] overlap in %s; merge them into one edit or target disjoint text", prev.editIndex, cur.editIndex, path)
-			}
-		}
-
-		// Apply from the end of the file backwards so earlier offsets stay valid.
-		updated = content
-		for i := len(matched) - 1; i >= 0; i-- {
-			m := matched[i]
-			updated = updated[:m.offset] + m.newText + updated[m.offset+m.length:]
-		}
-	}
-
-	if updated == content {
-		return agent.ToolResult{}, fmt.Errorf("edit produced no changes in %s; replacement text is identical to the original", path)
-	}
-	if len(updated) > maxReadBytes {
-		return agent.ToolResult{}, fmt.Errorf("edited content is too large (%d bytes)", len(updated))
-	}
-
-	if err := writeFileAtomic(toolCtx.WorkingDir, path, []byte(updated), info.Mode().Perm()); err != nil {
+	updated, replacements, err := plan.Apply(path, content, maxReadBytes)
+	if err != nil {
 		return agent.ToolResult{}, err
 	}
 
-	message := fmt.Sprintf("Updated %s (%d edit%s, %d replacement%s).", path, len(edits), plural(len(edits)), replacements, plural(replacements))
+	if err := rejectRootFinalSymlink(root, rel, path); err != nil {
+		return agent.ToolResult{}, err
+	}
+	if err := writeRootFileAtomic(root, rel, []byte(updated), info.Mode().Perm()); err != nil {
+		return agent.ToolResult{}, rootPathError(path, err)
+	}
+
+	message := fmt.Sprintf("Updated %s (%d edit%s, %d replacement%s).", path, len(plan.Edits), plural(len(plan.Edits)), replacements, plural(replacements))
 	if diff := editUnifiedDiff(path, content, updated); diff != "" {
 		message += "\n" + diff
 	}
 	return agent.ToolResult{Content: message}, nil
-}
-
-type editReplacement struct {
-	OldText string
-	NewText string
-}
-
-type editMatch struct {
-	editIndex int
-	offset    int
-	length    int
-	newText   string
-}
-
-func parseEditArgs(args map[string]any) ([]editReplacement, bool, error) {
-	replaceAll, _ := agent.OptionalBoolArg(args, "replace_all")
-
-	var edits []editReplacement
-	if raw, ok := args["edits"]; ok {
-		parsed, err := parseEditArray(raw)
-		if err != nil {
-			return nil, false, err
-		}
-		edits = parsed
-	}
-
-	// Fold a legacy top-level old_text/new_text pair into edits.
-	if oldText, ok := args["old_text"].(string); ok {
-		newText, ok := args["new_text"].(string)
-		if !ok {
-			return nil, false, fmt.Errorf("new_text parameter is required")
-		}
-		edits = append(edits, editReplacement{OldText: oldText, NewText: newText})
-	}
-
-	if len(edits) == 0 {
-		return nil, false, fmt.Errorf("edits parameter is required")
-	}
-	for i, edit := range edits {
-		if edit.OldText == "" {
-			if len(edits) == 1 {
-				return nil, false, fmt.Errorf("old_text parameter is required")
-			}
-			return nil, false, fmt.Errorf("edits[%d].old_text must not be empty", i)
-		}
-	}
-	if replaceAll && len(edits) != 1 {
-		return nil, false, fmt.Errorf("replace_all only applies to a single edit")
-	}
-	return edits, replaceAll, nil
-}
-
-func parseEditArray(raw any) ([]editReplacement, error) {
-	if s, ok := raw.(string); ok {
-		// Some models serialize array arguments as a JSON string.
-		if err := json.Unmarshal([]byte(s), &raw); err != nil {
-			return nil, fmt.Errorf("edits must be an array of {old_text, new_text} objects")
-		}
-	}
-	items, ok := raw.([]any)
-	if !ok {
-		return nil, fmt.Errorf("edits must be an array of {old_text, new_text} objects")
-	}
-
-	edits := make([]editReplacement, 0, len(items))
-	for i, item := range items {
-		entry, ok := item.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("edits[%d] must be an object with old_text and new_text", i)
-		}
-		oldText, oldOK := editTextArg(entry, "old_text", "oldText")
-		newText, newOK := editTextArg(entry, "new_text", "newText")
-		if !oldOK || !newOK {
-			return nil, fmt.Errorf("edits[%d] must be an object with old_text and new_text", i)
-		}
-		edits = append(edits, editReplacement{OldText: oldText, NewText: newText})
-	}
-	return edits, nil
-}
-
-func editTextArg(entry map[string]any, keys ...string) (string, bool) {
-	for _, key := range keys {
-		if value, ok := entry[key].(string); ok {
-			return value, true
-		}
-	}
-	return "", false
-}
-
-func editNotFoundError(path string, editIndex, totalEdits int) error {
-	if totalEdits == 1 {
-		return fmt.Errorf("old_text was not found in %s", path)
-	}
-	return fmt.Errorf("edits[%d].old_text was not found in %s", editIndex, path)
-}
-
-func editAmbiguousError(path string, editIndex, totalEdits, occurrences int) error {
-	if occurrences == 1 {
-		return fmt.Errorf("edits[%d].old_text has overlapping matches in %s, provide more surrounding context", editIndex, path)
-	}
-	if totalEdits == 1 {
-		return fmt.Errorf("old_text matched %d times in %s; set replace_all to true to replace every match", occurrences, path)
-	}
-	return fmt.Errorf("edits[%d].old_text matched %d times in %s; each edit must match exactly once, so provide more surrounding context", editIndex, occurrences, path)
 }
 
 func editUnifiedDiff(path, original, updated string) string {
@@ -682,87 +645,252 @@ func scanInt(s string) (int, string, bool) {
 	return n, s[end:], true
 }
 
-func cleanRelativePath(path string) (string, error) {
+func cleanFilePath(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path parameter is required")
 	}
-	if filepath.IsAbs(path) {
-		return "", fmt.Errorf("absolute paths are not allowed")
-	}
 	cleaned := filepath.Clean(path)
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
+	if cleaned == "." || cleaned == ".." {
 		return "", fmt.Errorf("path escapes working directory")
 	}
 	return cleaned, nil
 }
 
-// Accept absolute paths within the working directory and reject escapes.
-func resolveWithinWorkingDir(workingDir, path string) (string, error) {
-	if strings.TrimSpace(path) == "" {
-		return "", fmt.Errorf("path parameter is required")
-	}
-	if !filepath.IsAbs(path) {
-		return cleanRelativePath(path)
-	}
-
-	root, err := workingDirAbs(workingDir)
-	if err != nil {
-		return "", err
-	}
-	cleaned := filepath.Clean(path)
-	parent, base := filepath.Dir(cleaned), filepath.Base(cleaned)
-	// Resolve the parent only: a symlink in the final component must stay
-	// visible so regularRootFileInfo can reject it.
-	canonicalParent, err := canonicalPath(parent)
-	if err != nil {
-		return "", err
-	}
-	rel, err := filepath.Rel(root, filepath.Join(canonicalParent, base))
-	if err != nil || filepath.IsAbs(rel) || rel == ".." ||
-		strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return "", fmt.Errorf("path escapes working directory")
-	}
-	return rel, nil
+// FileTarget is a resolved file path verified against a tool's approval scope.
+// Files outside the working directory are rooted at their closest existing
+// parent so a write can create missing directories after approval.
+type FileTarget struct {
+	root, rel string
+	external  bool
 }
 
-func resolveToolPath(workingDir, path string, allowAbsolute bool) (string, error) {
-	if !allowAbsolute {
-		return cleanRelativePath(path)
+func resolveToolPath(workingDir, path string) (FileTarget, error) {
+	root, err := workingDirAbs(workingDir)
+	if err != nil {
+		return FileTarget{}, err
 	}
-	return resolveWithinWorkingDir(workingDir, path)
+	cleaned, err := cleanFilePath(path)
+	if err != nil {
+		return FileTarget{}, err
+	}
+	// Give parent-relative paths the same approval scope as their absolute form.
+	if strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		cleaned = filepath.Join(root, cleaned)
+	}
+	if !filepath.IsAbs(cleaned) {
+		return FileTarget{root: root, rel: cleaned}, nil
+	}
+
+	// Leave the final component visible so regularRootFileInfo can reject symlinks.
+	parent := filepath.Dir(cleaned)
+	canonicalParent, err := filepath.EvalSymlinks(parent)
+	for os.IsNotExist(err) && parent != filepath.Dir(parent) {
+		parent = filepath.Dir(parent)
+		canonicalParent, err = filepath.EvalSymlinks(parent)
+	}
+	if err != nil {
+		return FileTarget{}, err
+	}
+	name, err := filepath.Rel(parent, cleaned)
+	if err != nil {
+		return FileTarget{}, err
+	}
+	rel, err := filepath.Rel(root, filepath.Join(canonicalParent, name))
+	if err == nil && filepath.IsLocal(rel) {
+		return FileTarget{root: root, rel: rel}, nil
+	}
+
+	// A symlink under the working directory cannot grant access elsewhere.
+	// Require the caller to name the file directly.
+	abs, err := filepath.Abs(workingDir)
+	if err != nil {
+		return FileTarget{}, err
+	}
+	for _, dir := range []string{abs, root} {
+		if rel, err := filepath.Rel(dir, cleaned); err == nil && filepath.IsLocal(rel) {
+			return FileTarget{}, errors.New("path escapes working directory")
+		}
+	}
+	return FileTarget{root: canonicalParent, rel: name, external: true}, nil
 }
 
-// fileApprovalScope keys approval to the resolved target path, so "always
-// allow" on one file does not grant access to the rest of the tree.
-func fileApprovalScope(toolName, workingDir, path string, allowAbsolute bool) string {
-	root, err := workingDirAbs(workingDir)
+func fileApprovalScope(toolName, workingDir, path string) string {
+	target, err := resolveToolPath(workingDir, path)
 	if err != nil {
 		return ""
 	}
-	rel, err := resolveToolPath(workingDir, path, allowAbsolute)
-	if err != nil {
-		return ""
-	}
-	return toolName + "\x00" + filepath.Join(root, rel)
+	return target.scope(toolName)
 }
 
-func openRegularFile(workingDir, path string, allowAbsolute bool) (*os.File, os.FileInfo, error) {
-	rel, err := resolveToolPath(workingDir, path, allowAbsolute)
-	if err != nil {
-		return nil, nil, err
+func (t FileTarget) scope(toolName string) string {
+	scope := toolName + "\x00" + filepath.Join(t.root, t.rel)
+	if t.external {
+		return externalFilePrefix + scope
 	}
-	root, err := openWorkingRoot(workingDir)
+	return scope
+}
+
+// ApprovedFileTarget resolves path against tc and verifies it matches the
+// approved scope for toolName.
+func ApprovedFileTarget(tc agent.ToolContext, toolName, path string) (FileTarget, error) {
+	target, err := resolveToolPath(tc.WorkingDir, path)
 	if err != nil {
-		return nil, nil, err
+		return FileTarget{}, err
+	}
+	if target.external && tc.ApprovedScope == "" {
+		return FileTarget{}, errors.New("path escapes working directory")
+	}
+	if tc.ApprovedScope != "" && tc.ApprovedScope != target.scope(toolName) {
+		return FileTarget{}, errors.New("file target changed after approval")
+	}
+	return target, nil
+}
+
+// Path returns the target path, relative to the working directory when inside
+// it or absolute when outside it.
+func (t FileTarget) Path() string {
+	if t.external {
+		return filepath.Join(t.root, t.rel)
+	}
+	return t.rel
+}
+
+// ReadFile reopens the approved target without creating missing directories or
+// following a replacement symlink, and returns its contents up to limit bytes.
+func (t FileTarget) ReadFile(limit int) ([]byte, error) {
+	if t.root == "" || t.rel == "" || limit < 0 {
+		return nil, os.ErrInvalid
+	}
+	path := t.Path()
+	root, rel, err := t.open(path, false)
+	if err != nil {
+		return nil, err
 	}
 	defer root.Close()
+	file, info, err := openRegularFile(root, rel, path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	if info.Size() > int64(limit) {
+		return nil, fmt.Errorf("%s is too large to read (%d bytes)", path, info.Size())
+	}
+	return readAllWithinLimit(file, limit)
+}
 
-	if _, err := regularRootFileInfo(root, rel, path); err != nil {
+func (t FileTarget) open(path string, create bool) (*os.Root, string, error) {
+	root, rel, err := t.openRoot(create)
+	if errors.Is(err, errTargetChanged) {
+		return nil, "", fmt.Errorf("%s changed while opening", path)
+	}
+	if err != nil {
+		return nil, "", rootPathError(path, err)
+	}
+	return root, rel, nil
+}
+
+// Recheck the approved action and path at execution, then use the same
+// directory handle for the entire operation, including atomic replacements.
+// create allows write to add the directories that were missing from an
+// external target when it was approved.
+func openFileRoot(tc agent.ToolContext, toolName, path string, create bool) (*os.Root, string, error) {
+	target, err := ApprovedFileTarget(tc, toolName, path)
+	if err != nil {
+		return nil, "", err
+	}
+	return target.open(path, create)
+}
+
+var errTargetChanged = errors.New("target changed while opening")
+
+// openRoot returns a handle that is bound to the checked target. The scope
+// comparison above trusted a canonical path, but os.OpenRoot would resolve
+// that name again and follow any symlink swapped into place since. Instead,
+// start at the volume root, which cannot be replaced, and open the canonical
+// path one component at a time through the parent's handle, confirming each
+// directory is the one just listed. A directory renamed after it was opened
+// keeps serving its files through the handle.
+func (t FileTarget) openRoot(create bool) (*os.Root, string, error) {
+	volume := filepath.VolumeName(t.root) + string(filepath.Separator)
+	root, err := os.OpenRoot(volume)
+	if err != nil {
+		return nil, "", err
+	}
+	if root, err = descendDirs(root, strings.TrimPrefix(t.root, volume), false); err != nil {
+		return nil, "", err
+	}
+	if !t.external {
+		return root, t.rel, nil
+	}
+	// External files are rooted at their closest existing parent. Walk the
+	// remaining directories too; write may create them.
+	if root, err = descendDirs(root, filepath.Dir(t.rel), create); err != nil {
+		return nil, "", err
+	}
+	return root, filepath.Base(t.rel), nil
+}
+
+// descendDirs takes ownership of root and returns the last open directory.
+func descendDirs(root *os.Root, path string, create bool) (*os.Root, error) {
+	if path == "" || path == "." {
+		return root, nil
+	}
+	for name := range strings.SplitSeq(path, string(filepath.Separator)) {
+		child, err := openChildDir(root, name, create)
+		root.Close()
+		if err != nil {
+			return nil, err
+		}
+		root = child
+	}
+	return root, nil
+}
+
+func openChildDir(parent *os.Root, name string, create bool) (*os.Root, error) {
+	before, err := parent.Lstat(name)
+	if create && os.IsNotExist(err) {
+		if err := parent.Mkdir(name, 0o755); err != nil {
+			return nil, err
+		}
+		before, err = parent.Lstat(name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// OpenRoot follows a symlink in its final component, so reject the link
+	// here rather than let the handle land in another directory.
+	if before.Mode()&os.ModeSymlink != 0 {
+		return nil, errTargetChanged
+	}
+	if !before.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", name)
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	// A symlink swapped in after Lstat can still lead elsewhere under parent.
+	// Check the opened handle before descending.
+	opened, err := child.Stat(".")
+	if err != nil {
+		child.Close()
+		return nil, err
+	}
+	if !os.SameFile(before, opened) {
+		child.Close()
+		return nil, errTargetChanged
+	}
+	return child, nil
+}
+
+func openRegularFile(root *os.Root, rel, path string) (*os.File, os.FileInfo, error) {
+	before, err := regularRootFileInfo(root, rel, path)
+	if err != nil {
 		return nil, nil, err
 	}
 	file, err := root.Open(rel)
 	if err != nil {
-		return nil, nil, rootPathError(err)
+		return nil, nil, rootPathError(path, err)
 	}
 	info, err := file.Stat()
 	if err != nil {
@@ -773,17 +901,21 @@ func openRegularFile(workingDir, path string, allowAbsolute bool) (*os.File, os.
 		file.Close()
 		return nil, nil, err
 	}
+	if !os.SameFile(before, info) {
+		file.Close()
+		return nil, nil, fmt.Errorf("%s changed while opening", path)
+	}
 	return file, info, nil
 }
 
 func regularRootFileInfo(root *os.Root, rel, path string) (os.FileInfo, error) {
 	info, err := root.Lstat(rel)
 	if err != nil {
-		return nil, rootPathError(err)
+		return nil, rootPathError(path, err)
 	}
 	// Require the final path component to name the file itself, even for symlinks within the root.
 	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%s is a symlink; read the target file directly", path)
+		return nil, fmt.Errorf("%s is a symlink. Use the target file directly", path)
 	}
 	if err := rejectNonRegularFile(path, info); err != nil {
 		return nil, err
@@ -801,23 +933,6 @@ func rejectNonRegularFile(path string, info os.FileInfo) error {
 	return nil
 }
 
-func writeFileAtomic(workingDir, path string, data []byte, perm os.FileMode) error {
-	rel, err := cleanRelativePath(path)
-	if err != nil {
-		return err
-	}
-	root, err := openWorkingRoot(workingDir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	if err := rejectRootFinalSymlink(root, rel, path); err != nil {
-		return err
-	}
-
-	return writeRootFileAtomic(root, rel, data, perm)
-}
-
 func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMode) error {
 	parent, name := filepath.Split(rel)
 	tmpBase := fmt.Sprintf(".%s.ollama-tmp-%d", name, os.Getpid())
@@ -832,7 +947,7 @@ func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMod
 			continue
 		}
 		if err != nil {
-			return rootPathError(err)
+			return err
 		}
 		if err := file.Chmod(perm); err != nil {
 			closeErr := file.Close()
@@ -853,29 +968,16 @@ func writeRootFileAtomic(root *os.Root, rel string, data []byte, perm os.FileMod
 		}
 		if err := root.Rename(candidate, rel); err != nil {
 			_ = root.Remove(candidate)
-			return rootPathError(err)
+			return err
 		}
 		return nil
 	}
 }
 
-func rejectFinalSymlink(workingDir, path string) error {
-	rel, err := cleanRelativePath(path)
-	if err != nil {
-		return err
-	}
-	root, err := openWorkingRoot(workingDir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	return rejectRootFinalSymlink(root, rel, path)
-}
-
 func rejectRootFinalSymlink(root *os.Root, rel, path string) error {
 	info, err := root.Lstat(rel)
 	if err != nil {
-		return rootPathError(err)
+		return rootPathError(path, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%s is a symlink; edit the target file directly", path)
@@ -883,11 +985,22 @@ func rejectRootFinalSymlink(root *os.Root, rel, path string) error {
 	return nil
 }
 
-func rootPathError(err error) error {
-	if err != nil && strings.Contains(err.Error(), "path escapes") {
+// Report the requested path even when the operation used a temporary file
+// or just one component of the path relative to an open directory.
+func rootPathError(path string, err error) error {
+	switch e := err.(type) {
+	case *os.PathError:
+		err = e.Err
+	case *os.LinkError:
+		err = e.Err
+	}
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		err = os.ErrNotExist
+	case strings.Contains(err.Error(), "path escapes"):
 		return fmt.Errorf("path escapes working directory")
 	}
-	return err
+	return fmt.Errorf("%s: %w", path, err)
 }
 
 func openWorkingRoot(workingDir string) (*os.Root, error) {

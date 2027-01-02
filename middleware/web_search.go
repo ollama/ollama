@@ -22,7 +22,6 @@ func doFollowUpChat(ctx context.Context, base api.ChatRequest, messages []api.Me
 	request.Stream = &stream
 	request.Tools = tools
 	if err := client.Chat(ctx, &request, func(response api.ChatResponse) error {
-		KeepArgumentNumbers(response.Message)
 		chatResponse = response
 		return nil
 	}); err != nil {
@@ -42,10 +41,7 @@ func streamFollowUpChat(ctx context.Context, base api.ChatRequest, messages []ap
 	request.Messages = messages
 	request.Stream = &stream
 	request.Tools = tools
-	return client.Chat(ctx, &request, func(response api.ChatResponse) error {
-		KeepArgumentNumbers(response.Message)
-		return yield(response)
-	})
+	return client.Chat(ctx, &request, yield)
 }
 
 func buildWebSearchAssistantMessage(response api.ChatResponse, webSearchCall api.ToolCall) api.Message {

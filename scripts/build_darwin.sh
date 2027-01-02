@@ -85,7 +85,9 @@ _build_darwin() {
             -DFETCHCONTENT_SOURCE_DIR_MLX-C=$MLX_C_SHARED_SRC \
             $MLX_EXTRA_ARGS
 
-        GOOS=darwin GOARCH=$ARCH CGO_ENABLED=1 CGO_CFLAGS="$MLX_CGO_CFLAGS" CGO_LDFLAGS="$MLX_CGO_LDFLAGS" \
+        # Ollama uses Gin's JSON bindings. Omit the unused MessagePack codec.
+        GOFLAGS="${GOFLAGS:+$GOFLAGS }-tags=nomsgpack" \
+            GOOS=darwin GOARCH=$ARCH CGO_ENABLED=1 CGO_CFLAGS="$MLX_CGO_CFLAGS" CGO_LDFLAGS="$MLX_CGO_LDFLAGS" \
             cmake --build "$BUILD_DIR" --target ollama-local --target ollama-mlx-backends --parallel "$BUILD_JOBS" -- -l "$BUILD_LOAD"
     done
 }
@@ -133,6 +135,14 @@ _merge_darwin_payload() {
             cp "$F" "$DEST/"
         done
     done
+
+    cmake -DPAYLOAD_DIR=dist/darwin/lib/ollama -DLICENSE_DIR=dist/darwin/lib/licenses \
+        -P cmake/stage_licenses.cmake
+}
+
+_darwin_licenses() {
+    cmake -DLICENSE_DIR=dist/darwin/lib/licenses "-DTARGETS=darwin/amd64;darwin/arm64" \
+        "$@" -P cmake/generate_licenses.cmake
 }
 
 _prepare_darwin_runtime() {
@@ -140,17 +150,22 @@ _prepare_darwin_runtime() {
     mkdir -p dist/darwin
     lipo -create -output dist/darwin/ollama dist/darwin-amd64/ollama dist/darwin-arm64/ollama
     chmod +x dist/darwin/ollama
-    lipo dist/darwin/ollama -verify_arch x86_64 arm64
 
     lipo -create -output dist/darwin/llama-server dist/darwin-amd64/lib/ollama/llama-server dist/darwin-arm64/lib/ollama/llama-server
     chmod +x dist/darwin/llama-server
-    lipo dist/darwin/llama-server -verify_arch x86_64 arm64
+
+    # Some versions of lipo parse a second architecture as an input file.
+    for ARCH in x86_64 arm64; do
+        lipo dist/darwin/ollama -verify_arch "$ARCH"
+        lipo dist/darwin/llama-server -verify_arch "$ARCH"
+    done
 
     _merge_darwin_payload
 }
 
 _create_darwin_runtime_tarball() {
     status "Creating universal tarball..."
+    _darwin_licenses -DOUTPUT_DIR=dist/darwin/lib/ollama
     rm -f dist/ollama-darwin.tar dist/ollama-darwin.tgz
     tar -cf dist/ollama-darwin.tar --strip-components 2 dist/darwin/ollama dist/darwin/llama-server
     tar -rf dist/ollama-darwin.tar --strip-components 4 dist/darwin/lib/ollama
@@ -167,7 +182,6 @@ _sign_darwin() {
     if [ -n "$APPLE_IDENTITY" ]; then
         for F in dist/darwin/ollama dist/darwin/llama-server dist/darwin/lib/ollama/* dist/darwin/lib/ollama/mlx_metal_v*/*; do
             [ -f "$F" ] && [ ! -L "$F" ] || continue
-            case "$F" in *_LICENSE|*_NOTICE) continue ;; esac
             codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier ai.ollama.ollama --options=runtime "$F"
         done
 
@@ -188,17 +202,8 @@ _build_macapp() {
         exit 1
     fi
 
-    if ! command -v tsc &> /dev/null; then
-        echo "Installing TypeScript compiler..."
-        npm install -g typescript
-    fi
-
-    echo "Installing required Go tools..."
-
-    cd app/ui/app
-    npm install
-    npm run build
-    cd ../../..
+    npm ci --prefix app/ui/app
+    go generate ./app/ui
 
     # Build the Ollama.app bundle
     rm -rf dist/Ollama.app
@@ -214,9 +219,10 @@ _build_macapp() {
     lipo -create -output dist/Ollama.app/Contents/MacOS/Ollama dist/darwin-app-amd64 dist/darwin-app-arm64
     rm -f dist/darwin-app-amd64 dist/darwin-app-arm64
 
-    # Create a mock Squirrel.framework bundle
+    # Keep the login item and legacy ShipIt paths without bundling a second GUI.
     mkdir -p dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/
-    cp -a dist/Ollama.app/Contents/MacOS/Ollama dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel
+    clang -Os -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 app/cmd/squirrel/main.c \
+        -o dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Squirrel
     ln -s ../Squirrel dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt
     cp -a ./app/cmd/squirrel/Info.plist dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/Info.plist
     ln -s A dist/Ollama.app/Contents/Frameworks/Squirrel.framework/Versions/Current
@@ -236,6 +242,8 @@ _build_macapp() {
         cp -a dist/darwin/lib/ollama/. dist/Ollama.app/Contents/Resources/
     fi
     chmod a+x dist/Ollama.app/Contents/Resources/ollama
+    _darwin_licenses -DOUTPUT_DIR=dist/Ollama.app/Contents/Resources \
+        -DAPP_LICENSE=app/ui/app/.vite/APP_LICENSE
 
     # Sign
     if [ -n "$APPLE_IDENTITY" ]; then
@@ -250,7 +258,6 @@ _build_macapp() {
 
     rm -f dist/Ollama-darwin.zip
     ditto -c -k --norsrc --keepParent dist/Ollama.app dist/Ollama-darwin.zip
-    (cd dist/Ollama.app/Contents/Resources/; tar -cf - ollama llama-server *.so *.dylib *.metallib *_LICENSE *_NOTICE mlx_metal_v*/ 2>/dev/null) | gzip -9vc > dist/ollama-darwin.tgz
 
     # Notarize and Staple
     if [ -n "$APPLE_IDENTITY" ]; then

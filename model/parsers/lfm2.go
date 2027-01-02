@@ -251,7 +251,6 @@ func (p *LFM2Parser) decodeJSONCall(raw string) (api.ToolCall, bool) {
 	if end, err := dec.Token(); err != nil || end != json.Delim('}') || strings.TrimSpace(body[dec.InputOffset():]) != "" {
 		return api.ToolCall{}, false
 	}
-	toolargs.KeepNumbers(args)
 	return api.ToolCall{Function: api.ToolCallFunction{Name: name, Arguments: *args}}, true
 }
 
@@ -770,12 +769,12 @@ func parsePythonLiteral(token string) (any, error) {
 
 	if strings.HasPrefix(token, "[") || strings.HasPrefix(token, "{") {
 		var parsed any
-		if err := json.Unmarshal([]byte(token), &parsed); err == nil {
+		if err := toolargs.Unmarshal([]byte(token), &parsed); err == nil {
 			return parsed, nil
 		}
 
 		if converted, err := pythonLiteralToJSON(token); err == nil {
-			if err := json.Unmarshal([]byte(converted), &parsed); err == nil {
+			if err := toolargs.Unmarshal([]byte(converted), &parsed); err == nil {
 				return parsed, nil
 			}
 		}

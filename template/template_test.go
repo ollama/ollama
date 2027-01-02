@@ -700,6 +700,31 @@ func TestTemplatePropertiesJSON(t *testing.T) {
 	}
 }
 
+func TestTemplateArgumentNumbers(t *testing.T) {
+	var messages []api.Message
+	const args = `{"count":0,"id":9007199254740993,"items":[{"price":5e-1},"0",1.0000000000000001]}`
+	const input = `[{"role":"assistant","tool_calls":[{"function":{"arguments":` + args + `}}]}]`
+	if err := json.Unmarshal([]byte(input), &messages); err != nil {
+		t.Fatal(err)
+	}
+	tmpl, err := Parse(`{{range .Messages}}{{range .ToolCalls}}{{with .Function.Arguments}}
+		{{- if .count}}nonzero{{end}}{{eq .count 0.0}} {{lt (index .items 0).price 1.0}} {{json .}}
+		{{- end}}{{end}}{{end}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, Values{Messages: messages}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := buf.String(), `true true {"count":0,"id":9007199254740993,"items":[{"price":0.5},"0",1.0000000000000001]}`; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if got := messages[0].ToolCalls[0].Function.Arguments.String(); got != args {
+		t.Errorf("rendering changed arguments to %s", got)
+	}
+}
+
 func TestTemplateArgumentsRange(t *testing.T) {
 	// Test that we can range over Arguments in templates
 	tmpl := `{{- range .Messages }}{{- range .ToolCalls }}{{- range $k, $v := .Function.Arguments }}{{ $k }}={{ $v }};{{- end }}{{- end }}{{- end }}`

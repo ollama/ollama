@@ -435,9 +435,9 @@ jobs:
           cache-dependency-path: |
             go.sum
             mlx/include/mlx/c/*.h
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version-file: app/.nvmrc
           cache: npm
           cache-dependency-path: app/ui/app/package-lock.json
       - name: Cache MLX Darwin release payload
@@ -453,9 +453,6 @@ jobs:
       - name: Install UI dependencies
         working-directory: ./app/ui/app
         run: npm ci --prefer-offline
-      - name: Install tscriptify
-        run: |
-          go install github.com/tkrajina/typescriptify-golang-structs/tscriptify@latest
       - name: Run UI tests
         if: ${{ startsWith(matrix.os, 'ubuntu') }}
         working-directory: ./app/ui/app
@@ -471,10 +468,6 @@ jobs:
             mlx/include/mlx/c
       - name: Run go generate
         run: go generate ./...
-
-      - name: Verify UI generated types are current
-        if: ${{ startsWith(matrix.os, 'ubuntu') }}
-        run: git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
 
       - name: Select macOS test packages
         if: runner.os == 'macOS' && needs.changes.outputs.skip_mlx == 'true'
@@ -548,9 +541,9 @@ jobs:
       - name: Prepare MLX Darwin release payload
         if: ${{ startsWith(matrix.os, 'macos') }}
         run: .github/scripts/prepare_mlx_darwin.sh
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version-file: app/.nvmrc
           cache: npm
           cache-dependency-path: app/ui/app/package-lock.json
       # app/ui embeds app/dist, so the UI has to be built before app/... will

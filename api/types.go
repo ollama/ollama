@@ -239,15 +239,11 @@ type ToolCallFunction struct {
 }
 
 // ToolCallFunctionArguments holds tool call arguments in insertion order.
+// JSON numbers decode as json.Number, including in nested objects and arrays.
 type ToolCallFunctionArguments struct {
 	om    *orderedmap.Map[string, any]
 	order *argumentOrder
-	rawState
 }
-
-// Embedding this private alias lets internal renderers recover JSON number
-// spelling without changing Get, All, or the public Go method set.
-type rawState = toolargs.State
 
 // NewToolCallFunctionArguments creates a new empty ToolCallFunctionArguments.
 func NewToolCallFunctionArguments() ToolCallFunctionArguments {
@@ -271,7 +267,6 @@ func (t *ToolCallFunctionArguments) Set(key string, value any) {
 		*t = NewToolCallFunctionArguments()
 	}
 	t.om.Set(key, value)
-	toolargs.Invalidate(&t.rawState, key)
 }
 
 // Len returns the number of arguments.
@@ -308,15 +303,22 @@ func (t *ToolCallFunctionArguments) String() string {
 
 func (t *ToolCallFunctionArguments) UnmarshalJSON(data []byte) error {
 	*t = NewToolCallFunctionArguments()
-	if err := t.decode(data); err != nil {
+	// The ordered map uses its own decoder. Decode its raw fields with UseNumber.
+	var fields orderedmap.Map[string, json.RawMessage]
+	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	state, err := toolargs.Decode(data)
-	if err != nil {
-		return err
+	if fields.Len() == 0 {
+		return json.Unmarshal(data, t.om) // preserve null versus {}
 	}
-	t.rawState = state
-	return nil
+	for key, field := range fields.All() {
+		var value any
+		if err := toolargs.Unmarshal(field, &value); err != nil {
+			return err
+		}
+		t.om.Set(key, value)
+	}
+	return t.recordOrder(data)
 }
 
 func (t ToolCallFunctionArguments) MarshalJSON() ([]byte, error) {
@@ -442,6 +444,7 @@ func (t *ToolPropertiesMap) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, t.om)
 }
 
+// ToolProperty decodes numbers in Items, Enum, and Extra as json.Number.
 type ToolProperty struct {
 	AnyOf       []ToolProperty     `json:"anyOf,omitempty"`
 	Type        PropertyType       `json:"type,omitempty"`
@@ -459,7 +462,7 @@ var toolPropertyKeys = []string{"anyOf", "type", "items", "description", "enum",
 func (tp *ToolProperty) UnmarshalJSON(data []byte) error {
 	type plain ToolProperty
 	var p plain
-	if err := json.Unmarshal(data, &p); err != nil {
+	if err := toolargs.Unmarshal(data, &p); err != nil {
 		return err
 	}
 	extra, err := unmodeledSchemaKeys(data, toolPropertyKeys)
@@ -521,6 +524,7 @@ func mapToTypeScriptType(jsonType string) string {
 	}
 }
 
+// ToolFunctionParameters decodes numbers in Defs, Items, and Extra as json.Number.
 type ToolFunctionParameters struct {
 	Type       string             `json:"type"`
 	Defs       any                `json:"$defs,omitempty"`
@@ -536,7 +540,7 @@ var toolFunctionParametersKeys = []string{"type", "$defs", "items", "required", 
 func (t *ToolFunctionParameters) UnmarshalJSON(data []byte) error {
 	type plain ToolFunctionParameters
 	var p plain
-	if err := json.Unmarshal(data, &p); err != nil {
+	if err := toolargs.Unmarshal(data, &p); err != nil {
 		return err
 	}
 	extra, err := unmodeledSchemaKeys(data, toolFunctionParametersKeys)
@@ -570,10 +574,8 @@ func unmodeledSchemaKeys(data []byte, known []string) (map[string]any, error) {
 		if isModeledKey(k, known) {
 			continue
 		}
-		dec := json.NewDecoder(bytes.NewReader(v))
-		dec.UseNumber()
 		var val any
-		if err := dec.Decode(&val); err != nil {
+		if err := toolargs.Unmarshal(v, &val); err != nil {
 			return nil, err
 		}
 		if extra == nil {

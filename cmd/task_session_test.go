@@ -1,18 +1,23 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/api"
+	chatui "github.com/ollama/ollama/cmd/tui/chat"
 	"github.com/ollama/ollama/types/model"
 )
 
@@ -48,6 +53,49 @@ func TestLauncherRunsEmbeddingModel(t *testing.T) {
 	out := captureStdout(t, func() { err = launchInteractiveModel(root, "embed") })
 	if err != nil || !strings.Contains(out, "0.25") {
 		t.Fatalf("launcher output %q, error %v", out, err)
+	}
+}
+
+func BenchmarkHeadlessAgentStream(b *testing.B) {
+	b.Chdir(b.TempDir())
+	home := b.TempDir()
+	b.Setenv("HOME", home)
+	b.Setenv("USERPROFILE", home)
+	b.Setenv("OLLAMA_NO_CLOUD", "true")
+	const chunks = 8192
+	const delta = "abcdefgh"
+	chunk := `{"message":{"role":"assistant","content":"` + delta + `"}}` + "\n"
+	stream := strings.Repeat(chunk, chunks) + `{"done":true}`
+	want := strings.Repeat(delta, chunks) + "\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/chat":
+			io.WriteString(w, stream)
+		case "/api/ps":
+			io.WriteString(w, "{}")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		b.Fatal(err)
+	}
+	client := api.NewClient(base, server.Client())
+	cmd := NewCLI()
+	cmd.SetContext(b.Context())
+	info := &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}
+	opts := runOptions{Model: "writer", Prompt: "hello"}
+	b.ReportAllocs()
+	b.SetBytes(int64(chunks * len(delta)))
+	for b.Loop() {
+		out := captureOutput(b, &os.Stdout, func() {
+			err = runAgentSession(cmd, client, opts, info, "ask", nil)
+		})
+		if err != nil || out != want {
+			b.Fatalf("got %d bytes, want %d, error: %v", len(out), len(want), err)
+		}
 	}
 }
 
@@ -92,6 +140,32 @@ func TestHeadlessRunOutput(t *testing.T) {
 				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", ToolCalls: calls}})
 				return
 			}
+			if last.Content == "test" || last.Content == "split" {
+				text := "Running tests."
+				if last.Content == "split" {
+					for _, chunk := range []string{text, "\n", "\n"} {
+						json.NewEncoder(w).Encode(api.ChatResponse{Message: api.Message{Role: "assistant", Content: chunk}})
+					}
+					text = ""
+				}
+				args := api.NewToolCallFunctionArguments()
+				args.Set("command", "go test ./...")
+				call := api.ToolCall{Function: api.ToolCallFunction{Name: (&tools.Bash{}).Name(), Arguments: args}}
+				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: text, ToolCalls: []api.ToolCall{call}}})
+				return
+			}
+			if last.Content == "edit" {
+				write, edit := api.NewToolCallFunctionArguments(), api.NewToolCallFunctionArguments()
+				write.Set("path", "note.txt")
+				write.Set("content", "old")
+				edit.Set("path", "note.txt")
+				edit.Set("edits", []any{map[string]any{"old_text": "old", "new_text": "new"}})
+				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{
+					{Function: api.ToolCallFunction{Name: "write", Arguments: write}},
+					{Function: api.ToolCallFunction{Name: "edit", Arguments: edit}},
+				}}})
+				return
+			}
 			if strings.HasPrefix(last.Content, "<harness-reminder>") {
 				verifications.Add(1)
 				text := "Verification complete."
@@ -125,6 +199,10 @@ func TestHeadlessRunOutput(t *testing.T) {
 		{"agent hidden", "hello", []string{"-x", "--yolo", "--think", "--hidethinking", "--verbose"}, "agent"},
 		{"verify", "verify", []string{"-x", "--auto", "--x-auto-verify", "--hidethinking"}, "agent"},
 		{"correction", "correct", []string{"-x", "--permission-mode", "ask", "--x-auto-verify", "--hidethinking"}, "agent\n\nI missed a file."},
+		{"split newlines before tool", "split", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "Running tests.\n\nagent"},
+		{"ask skips", "test", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "Running tests.\n\nagent"},
+		{"auto skips without a reviewer", "test", []string{"-x", "--auto", "--hidethinking"}, "Running tests.\n\nagent"},
+		{"ask prints edits", "edit", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "agent"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			verifications.Store(0)
@@ -153,6 +231,12 @@ func TestHeadlessRunOutput(t *testing.T) {
 			if err != nil || strings.TrimSpace(out) != tc.want || strings.Contains(diagnostics, "first thought") {
 				t.Fatalf("stdout %q, stderr %q, error %v", out, diagnostics, err)
 			}
+			if strings.Contains(diagnostics, "Skipped: go test ./... (") != (tc.stdin == "test" || tc.stdin == "split") {
+				t.Fatalf("skipped calls on stderr: %q", diagnostics)
+			}
+			if strings.Contains(diagnostics, "Wrote: note.txt\nEdited: note.txt\n") != (tc.stdin == "edit") {
+				t.Fatalf("edits on stderr: %q", diagnostics)
+			}
 			if cmd.Flags().Changed("verbose") && !strings.Contains(diagnostics, "eval count:") {
 				t.Fatalf("missing metrics on stderr: %q", diagnostics)
 			}
@@ -172,6 +256,23 @@ func TestHeadlessRunOutput(t *testing.T) {
 		}
 		if err := RunHandler(cmd, cmd.Flags().Args()); err == nil || !strings.Contains(err.Error(), "enable tools") {
 			t.Fatalf("one-shot verification changed permissions: %v", err)
+		}
+	})
+	t.Run("home folder", func(t *testing.T) {
+		for home, want := range map[string]string{dir: "in your home directory", filepath.Join(dir, "users", "me"): "in a directory containing your home directory"} {
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			cmd, _, err := NewCLI().Find([]string{"run"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd.SetContext(t.Context())
+			if err := cmd.ParseFlags([]string{"writer", "-x", "--permission-mode", "ask", "hello"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := RunHandler(cmd, cmd.Flags().Args()); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("home %s: got %v, want %q", home, err, want)
+			}
 		}
 	})
 	t.Run("save", func(t *testing.T) {
@@ -263,6 +364,21 @@ func TestAgentThinkingDispatch(t *testing.T) {
 	}
 }
 
+func TestSmallModelHasNoDefaultReviewer(t *testing.T) {
+	s := taskSession{opts: runOptions{Model: "gemma4:e2b"}, info: &api.ShowResponse{
+		Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools},
+		ModelInfo:    map[string]any{"general.parameter_count": float64(5_201_169_991)},
+	}}
+	s.setMode("auto")
+	for _, allocation := range []int{0, 128 << 10} {
+		s.setAllocation(allocation)
+		state := s.state()
+		if state.ReviewerPending || state.Reviewer != "" {
+			t.Errorf("allocation %d: reviewer = %q, pending = %v", allocation, state.Reviewer, state.ReviewerPending)
+		}
+	}
+}
+
 func TestLocalTurnRefreshesRunnerAllocation(t *testing.T) {
 	for _, tc := range []struct {
 		name, selectCmd, override string
@@ -276,7 +392,10 @@ func TestLocalTurnRefreshesRunnerAllocation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
-			info := api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}
+			info := api.ShowResponse{
+				Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools},
+				ModelInfo:    map[string]any{"general.parameter_count": 32e9},
+			}
 			var allocation atomic.Int32
 			allocation.Store(int32(tc.before))
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -324,7 +443,54 @@ func TestLocalTurnRefreshesRunnerAllocation(t *testing.T) {
 			if state.Reviewer != tc.reviewer || tc.after > 0 && state.Context != tc.after {
 				t.Fatalf("context = %d, reviewer = %q", state.Context, state.Reviewer)
 			}
+			s.info, s.window = &api.ShowResponse{}, 1 // Another model was picked meanwhile.
+			if state := commit(); state.Context != 1 {
+				t.Fatalf("that one got a context of %d", state.Context)
+			}
 		})
+	}
+}
+
+// The model loads while the person types. A message that comes first doesn't stop that.
+func TestLoadModelAtStart(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		loading, release := make(chan struct{}), make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/ps" {
+				json.NewEncoder(w).Encode(api.ProcessResponse{Models: []api.ProcessModelResponse{{Name: "writer:latest", Model: "writer:latest", ContextLength: 8192, ExpiresAt: time.Now().Add(time.Hour)}}})
+				return
+			}
+			var req api.GenerateRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || r.URL.Path != "/api/generate" || req.Model != "writer" || req.Prompt != "" {
+				t.Errorf("%s %+v, %v", r.URL.Path, req, err)
+			}
+			close(loading)
+			select {
+			case <-release:
+				json.NewEncoder(w).Encode(api.GenerateResponse{Done: true})
+			case <-r.Context().Done():
+				t.Error("the load was given up")
+			}
+		}))
+		base, _ := url.Parse(server.URL)
+		s := taskSession{client: api.NewClient(base, server.Client()), sessionCtx: t.Context(), info: &api.ShowResponse{}}
+		s.opts.Model = "writer"
+		ctx, message := context.WithCancel(t.Context())
+		commit := make(chan func() chatui.SessionState, 1)
+		go func() { commit <- s.loadModel()(ctx) }()
+		if <-loading; early {
+			message()
+			time.Sleep(50 * time.Millisecond)
+		}
+		close(release)
+		if state := (<-commit)(); state.Loaded == early {
+			t.Errorf("early message %v: loaded = %v", early, state.Loaded)
+		}
+		message()
+		server.Close()
+	}
+	if s := (&taskSession{cloud: true}); s.loadModel() != nil {
+		t.Error("loads a cloud model")
 	}
 }
 

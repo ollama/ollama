@@ -11,6 +11,7 @@ import (
 
 func TestDefaultReviewerUsesActiveAllocation(t *testing.T) {
 	now := time.Now()
+	info := &api.ShowResponse{ModelInfo: map[string]any{"general.parameter_count": 32e9}}
 	active := api.ProcessModelResponse{Name: "writer:latest", ContextLength: 131072, ExpiresAt: now.Add(time.Hour)}
 	short, expired := active, active
 	short.ContextLength--
@@ -29,13 +30,32 @@ func TestDefaultReviewerUsesActiveAllocation(t *testing.T) {
 		{"writer:local", []api.ProcessModelResponse{active}, "writer"},
 		{"writer:cloud", []api.ProcessModelResponse{active}, "deepseek-v4.1-flash:cloud"},
 	} {
-		got := DefaultReviewer(test.name, false, Allocation(test.name, test.runners, now))
+		got := DefaultReviewer(test.name, false, Allocation(test.name, test.runners, now), info)
 		if got != test.want {
 			t.Errorf("reviewer for %s with %v = %q, want %q", test.name, test.runners, got, test.want)
 		}
 	}
-	if got := DefaultReviewer("remote", true, 262144); got != DefaultCloudReviewer {
+	if got := DefaultReviewer("remote", true, 262144, nil); got != DefaultCloudReviewer {
 		t.Errorf("remote reviewer = %s", got)
+	}
+}
+
+func TestDefaultReviewerRequiresParameterCount(t *testing.T) {
+	const name = "writer:32b"
+	info := &api.ShowResponse{Details: api.ModelDetails{ParameterSize: "32B"}}
+	for _, tc := range []struct {
+		count any
+		want  string
+	}{
+		{nil, ""},
+		{"32B", ""},
+		{float64(LocalReviewerMinParameters - 1), ""},
+		{float64(LocalReviewerMinParameters), name},
+	} {
+		info.ModelInfo = map[string]any{"general.parameter_count": tc.count}
+		if got := DefaultReviewer(name, false, LocalReviewerMinContext, info); got != tc.want {
+			t.Errorf("parameter count %v: reviewer = %q, want %q", tc.count, got, tc.want)
+		}
 	}
 }
 

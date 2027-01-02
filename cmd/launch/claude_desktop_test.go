@@ -3,9 +3,7 @@ package launch
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,25 +13,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/ollama/ollama/cmd/config"
-	"github.com/ollama/ollama/internal/proxy"
+	"github.com/ollama/ollama/envconfig"
 )
 
 func withClaudeDesktopPlatform(t *testing.T, goos string) {
 	t.Helper()
 	oldGOOS := claudeDesktopGOOS
-	oldProbe := claudeDesktopProbeGateway
-	oldCatalog := claudeDesktopFetchCatalog
+	oldRecommended := claudeDesktopRecommended
+	oldRunning := claudeDesktopIsRunning
 	claudeDesktopGOOS = goos
-	claudeDesktopProbeGateway = func(context.Context, string) error { return nil }
-	// Most tests exercise profile plumbing, not the gateway catalog.
-	claudeDesktopFetchCatalog = func(context.Context, *http.Client, string, string) ([]proxy.ClaudeDesktopCatalogModel, error) {
-		return nil, errors.New("no gateway in tests")
-	}
+	claudeDesktopRecommended = "http://127.0.0.1:1"
+	claudeDesktopIsRunning = func(context.Context) (bool, error) { return false, nil }
 	t.Cleanup(func() {
 		claudeDesktopGOOS = oldGOOS
-		claudeDesktopProbeGateway = oldProbe
-		claudeDesktopFetchCatalog = oldCatalog
+		claudeDesktopRecommended = oldRecommended
+		claudeDesktopIsRunning = oldRunning
 	})
 }
 
@@ -109,11 +106,6 @@ func TestClaudeDesktopIntegration(t *testing.T) {
 	t.Run("implements managed autodiscovery integration", func(t *testing.T) {
 		var _ ManagedAutodiscoveryIntegration = c
 	})
-	t.Run("does not use Ollama Cloud auth gate", func(t *testing.T) {
-		if _, ok := any(c).(ManagedAutodiscoveryCloudIntegration); ok {
-			t.Fatal("Claude Desktop's loopback gateway should not require Ollama Cloud sign-in")
-		}
-	})
 	t.Run("implements restore", func(t *testing.T) {
 		var _ RestorableIntegration = c
 	})
@@ -129,7 +121,7 @@ func TestClaudeDesktopIntegration(t *testing.T) {
 	t.Run("has success messages", func(t *testing.T) {
 		var _ ConfigurationSuccessIntegration = c
 		var _ RestoreSuccessIntegration = c
-		if got := c.ConfigurationSuccessMessage(); got != "Claude Desktop profile changed to Ollama.\nTo restore the usual Claude profile, run: ollama launch claude-desktop --restore" {
+		if got := c.ConfigurationSuccessMessage(); got != "Claude Desktop profile changed to Ollama. Keep Ollama open while you use it.\nTo restore the usual Claude profile, run: ollama launch claude-desktop --restore" {
 			t.Fatalf("configuration success message = %q", got)
 		}
 		if got := c.RestoreSuccessMessage(); got != "Claude Desktop restored to the usual Claude profile." {
@@ -151,65 +143,295 @@ func TestClaudeDesktopSupportedOnlyOnDarwin(t *testing.T) {
 	}
 }
 
-func TestClaudeDesktopConfigureRequiresOllamaGateway(t *testing.T) {
+func TestClaudeDesktopConfigureRequiresOllamaOnThisComputer(t *testing.T) {
+	setTestHome(t, t.TempDir())
 	withClaudeDesktopPlatform(t, "darwin")
-	claudeDesktopProbeGateway = func(context.Context, string) error {
-		return errors.New("another service is using 127.0.0.1:11435")
-	}
-
-	err := (&ClaudeDesktop{}).ConfigureAutodiscovery()
-	if err == nil || !strings.Contains(err.Error(), "restart Ollama and try again") {
-		t.Fatalf("ConfigureAutodiscovery error = %v, want gateway recovery guidance", err)
+	t.Setenv("OLLAMA_HOST", "http://192.0.2.1:11434")
+	if err := (&ClaudeDesktop{}).ConfigureAutodiscovery(); err == nil || !strings.Contains(err.Error(), "on this computer") {
+		t.Fatalf("ConfigureAutodiscovery error = %v, want it to say where Ollama has to be", err)
 	}
 }
 
-func TestLaunchIntegration_ClaudeDesktopDoesNotRequireLocalCloudSignIn(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withClaudeDesktopPlatform(t, "darwin")
-	withInteractiveSession(t, true)
-	withLauncherHooks(t)
-	t.Setenv("OLLAMA_API_KEY", "test-api-key")
+// claudeDesktopShown returns the models in Claude Desktop's settings, and the address it
+// asks. It has to send Ollama's server the same ones.
+func claudeDesktopShown(t *testing.T, home string) ([]string, string) {
+	t.Helper()
+	settings := filepath.Join(home, "Library", "Application Support", "Claude-3p", "configLibrary", "00000000-0000-4000-8000-000000000114.json")
+	if _, err := os.Stat(settings); err != nil {
+		return nil, ""
+	}
+	var shown []string
+	profile := claudeDesktopReadJSON(t, settings)
+	headers, _ := profile["inferenceCustomHeaders"].(map[string]any)
+	sent := map[string]string{}
+	if err := json.Unmarshal([]byte(fmt.Sprint(headers["X-Ollama-Models"])), &sent); err != nil {
+		t.Errorf("Claude sends %v: %v", headers, err)
+	}
+	for _, m := range claudeDesktopAnySlice(profile["inferenceModels"]) {
+		m := m.(map[string]any)
+		shown = append(shown, fmt.Sprint(m["name"], " ", m["labelOverride"]))
+		if name, _ := m["name"].(string); sent[name] != m["labelOverride"] {
+			t.Errorf("Claude shows %v for %s, but sends %q", m["labelOverride"], name, sent[name])
+		}
+	}
+	return shown, fmt.Sprint(profile["inferenceGatewayBaseUrl"])
+}
 
-	if err := os.MkdirAll(filepath.Join(tmpDir, "Applications", "Claude.app"), 0o755); err != nil {
+// The command has Claude Desktop use the recommended models, with the one asked for
+// first and in place of the last, or just that one if the others take a plan. When
+// something's missing, it leaves Claude as it was.
+func TestLaunchCmdClaudeDesktop(t *testing.T) {
+	yours := []string{"claude-sonnet-5 qwen4"}
+	for _, tt := range []struct {
+		name     string
+		model    string
+		plan     string // of the account that's signed in
+		running  bool   // Claude
+		no       bool   // to restarting it
+		cancel   bool   // signing in
+		offline  bool
+		renamed  bool // Claude's names, on ollama.com
+		cloudOff bool
+		want     []string
+		wantSign bool
+		wantErr  string
+	}{
+		{name: "recommended", want: []string{"claude-opus-5 glm-5.4:cloud", "claude-sonnet-4-6 gemma4:31b-cloud"}, wantSign: true},
+		{name: "a local one", model: "qwen4", plan: "pro", running: true, want: []string{"claude-sonnet-4-6 qwen4", "claude-opus-5 glm-5.4:cloud"}},
+		{name: "a local one without a plan", model: "qwen4", plan: "free", want: yours},
+		{name: "a local one without signing in", model: "qwen4", want: yours},
+		{name: "another cloud one", model: "kimi-k4:cloud", want: []string{"claude-sonnet-4-6 kimi-k4:cloud", "claude-opus-5 glm-5.4:cloud"}, wantSign: true},
+		{name: "one that's recommended", model: "gemma4:31b-cloud", want: []string{"claude-sonnet-4-6 gemma4:31b-cloud", "claude-opus-5 glm-5.4:cloud"}, wantSign: true},
+		{name: "told not to restart", model: "qwen4", running: true, no: true, want: yours},
+		{name: "not signed in", running: true, cancel: true, wantSign: true},
+		{name: "offline", offline: true, wantErr: "check your connection"},
+		{name: "offline with a local one", model: "qwen4", plan: "pro", offline: true, want: yours},
+		{name: "names it doesn't know", renamed: true, wantErr: "couldn't get the recommended models"},
+		{name: "Cloud off", cloudOff: true, wantErr: "cloud is disabled"},
+		{name: "Cloud off with a local one", model: "qwen4", cloudOff: true, want: yours},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			setTestHome(t, home)
+			withClaudeDesktopPlatform(t, "darwin")
+			withInteractiveSession(t, true)
+			withLauncherHooks(t)
+			if err := os.MkdirAll(filepath.Join(home, "Applications", "Claude.app"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			signing, plan := false, tt.plan
+			ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/recommended" && tt.cloudOff:
+					t.Error("it asked ollama.com with Cloud off")
+				case r.URL.Path == "/recommended" && tt.renamed:
+					fmt.Fprint(w, `{"mappings":{"claude-opus-6":{"model":"glm-5.4"}}}`)
+				case r.URL.Path == "/recommended" && !tt.offline:
+					fmt.Fprint(w, `{"mappings":{"claude-opus-5":{"model":"glm-5.4"},"claude-sonnet-4-6":{"model":"gemma4:31b-cloud"}}}`)
+				case r.URL.Path == "/api/status":
+					fmt.Fprintf(w, `{"cloud":{"disabled":%t}}`, tt.cloudOff)
+				case r.URL.Path == "/api/me" && plan != "":
+					fmt.Fprintf(w, `{"name":"alex","plan":%q}`, plan)
+				case r.URL.Path == "/api/me":
+					w.WriteHeader(http.StatusUnauthorized)
+					fmt.Fprint(w, `{"error":"unauthorized","signin_url":"https://example.com/signin"}`)
+				case r.URL.Path == "/api/show":
+					fmt.Fprint(w, `{"capabilities":["completion","tools"]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ollama.Close()
+			t.Setenv("OLLAMA_HOST", ollama.URL)
+			claudeDesktopRecommended = ollama.URL + "/recommended"
+			DefaultSignIn = func(string, string) (string, error) {
+				signing = true
+				if tt.cancel {
+					return "", ErrCancelled
+				}
+				plan = "pro"
+				return "alex", nil
+			}
+			DefaultConfirmPrompt = func(string, ConfirmOptions) (bool, error) { return !tt.no, nil }
+			running, quit, opened := tt.running, 0, 0
+			withClaudeDesktopProcessHooks(t,
+				func() bool { return running },
+				func() error { running = false; quit++; return nil },
+				func() error { opened++; return nil },
+			)
+
+			cmd := LaunchCmd(func(*cobra.Command, []string) error { return nil }, func(*cobra.Command) {})
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			args := []string{"claude-desktop"}
+			if tt.model != "" {
+				args = append(args, "--model", tt.model)
+			}
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); (err == nil) != (tt.wantErr == "") || err != nil && !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("it said %v, want %q", err, tt.wantErr)
+			}
+			if signing != tt.wantSign {
+				t.Errorf("asked to sign in: %v, want %v", signing, tt.wantSign)
+			}
+			shown, address := claudeDesktopShown(t, home)
+			if !slices.Equal(shown, tt.want) || tt.want != nil && address != ollama.URL {
+				t.Errorf("Claude shows %q from %s, want %q from %s", shown, address, tt.want, ollama.URL)
+			}
+			if open := tt.want != nil && !tt.no; (opened == 1) != open || (quit == 1) != (open && tt.running) {
+				t.Errorf("opened Claude %d times and quit it %d times", opened, quit)
+			}
+		})
+	}
+}
+
+func TestClaudeDesktopDirectConnectionNeedsNoMigration(t *testing.T) {
+	for _, host := range []string{"127.0.0.1:11434", "127.0.0.1:11435", "0.0.0.0:11435", "localhost:11435", "127.0.0.1:011435"} {
+		t.Run(host, func(t *testing.T) {
+			setTestHome(t, t.TempDir())
+			withClaudeDesktopPlatform(t, "darwin")
+			t.Setenv("OLLAMA_HOST", host)
+			c := &ClaudeDesktop{models: []claudeDesktopModel{{Name: "claude-opus-5", Label: "qwen4"}}}
+			if err := c.ConfigureAutodiscovery(); err != nil {
+				t.Fatal(err)
+			}
+			claudeDesktopIsRunning = func(context.Context) (bool, error) { return true, nil }
+			if c.UsesOllamaGateway() {
+				t.Errorf("Claude already connects directly to %s", host)
+			}
+		})
+	}
+}
+
+// People who connected Claude Desktop with an earlier version of the app keep their
+// models when it moves to the server.
+func TestClaudeDesktopMoveToServer(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		shown  []claudeDesktopModel
+		picked map[string]string
+		want   []string
+	}{
+		{name: "named", shown: []claudeDesktopModel{{Name: "claude-opus-5", Label: "qwen4"}}, picked: map[string]string{"claude-opus-5": "llama4"}, want: []string{"claude-opus-5 qwen4"}},
+		{name: "preferred model first", shown: []claudeDesktopModel{{Name: "claude-sonnet-5", Label: "llama4"}, {Name: "claude-opus-5", Label: "qwen4"}}, want: []string{"claude-sonnet-5 llama4", "claude-opus-5 qwen4"}},
+		{name: "picked, before they were named", picked: map[string]string{"claude-opus-5": "llama4"}, want: []string{"claude-opus-5 llama4"}},
+		{name: "recommended, before they were named", want: []string{"claude-sonnet-5 glm-5.4:cloud"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			setTestHome(t, home)
+			withClaudeDesktopPlatform(t, "darwin")
+			ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `{"mappings":{"claude-sonnet-5":{"model":"glm-5.4:cloud"}}}`)
+			}))
+			defer ollama.Close()
+			claudeDesktopRecommended = ollama.URL
+			if err := config.SaveAliases(claudeDesktopIntegrationName, tt.picked); err != nil {
+				t.Fatal(err)
+			}
+			targets, err := claudeDesktopTargetPaths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := configureClaudeDesktopTargets(targets, "http://"+claudeDesktopAppAddr, "ollama", true, tt.shown); err != nil {
+				t.Fatal(err)
+			}
+			path := targets.thirdPartyProfiles[0].profile
+			profile := claudeDesktopReadJSON(t, path)
+			profile["inferenceCustomHeaders"] = map[string]any{"Other": "keep"}
+			profile["autoModeEnabled"] = false
+			if err := writeClaudeDesktopJSON(path, profile); err != nil {
+				t.Fatal(err)
+			}
+			claude := &ClaudeDesktop{}
+			if !claude.UsesOllamaGateway() {
+				t.Fatal("Claude isn't using the app's gateway to begin with")
+			}
+			if err := claude.PrepareMigration(); err != nil {
+				t.Fatal(err)
+			}
+			// Claude can write its settings back while quitting.
+			profile["savedOnExit"] = true
+			if err := writeClaudeDesktopJSON(path, profile); err != nil {
+				t.Fatal(err)
+			}
+			if err := claude.MoveToServer(); err != nil {
+				t.Fatal(err)
+			}
+			shown, address := claudeDesktopShown(t, home)
+			if want := envconfig.ConnectableHost().String(); !slices.Equal(shown, tt.want) || address != want || claude.UsesOllamaGateway() {
+				t.Errorf("Claude shows %q from %s, want %q from %s", shown, address, tt.want, want)
+			}
+
+			profile = claudeDesktopReadJSON(t, path)
+			headers, _ := profile["inferenceCustomHeaders"].(map[string]any)
+			if profile["autoModeEnabled"] != false || headers["Other"] != "keep" || profile["savedOnExit"] != true {
+				t.Errorf("migration changed unrelated settings: %v", profile)
+			}
+
+			// Opening Claude with an already migrated profile must not trigger
+			// another restart prompt or rewrite settings.
+			settings := targets.normalConfigs[0]
+			if err := os.WriteFile(settings, []byte(`{"theme":"dark","deploymentMode":"3p"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			claudeDesktopIsRunning = func(context.Context) (bool, error) { return true, nil }
+			if claude.UsesOllamaGateway() {
+				t.Error("Claude already connects directly to Ollama")
+			}
+			if err := claude.MoveToServer(); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := os.ReadFile(settings); string(got) != `{"theme":"dark","deploymentMode":"3p"}` {
+				t.Errorf("its settings were written again: %s", got)
+			}
+		})
+	}
+}
+
+func TestClaudeDesktopMigrationRechecksActiveProfile(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	withClaudeDesktopPlatform(t, "darwin")
+	t.Setenv("OLLAMA_HOST", "127.0.0.1:11434")
+	targets, err := claudeDesktopTargetPaths()
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/status":
-			w.WriteHeader(http.StatusNotFound)
-			fmt.Fprint(w, `{"error":"not found"}`)
-		case "/api/me":
-			w.WriteHeader(http.StatusUnauthorized)
-			fmt.Fprint(w, `{"error":"unauthorized","signin_url":"https://example.com/signin"}`)
-		default:
-			http.NotFound(w, r)
+	if err := configureClaudeDesktopTargets(targets, "http://"+claudeDesktopAppAddr, "ollama", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	target := targets.thirdPartyProfiles[0]
+	before, err := os.ReadFile(target.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &ClaudeDesktop{}
+	t.Run("remote Ollama server", func(t *testing.T) {
+		t.Setenv("OLLAMA_HOST", "http://192.0.2.1:11434")
+		if c.UsesOllamaGateway() {
+			t.Fatal("a remote server cannot replace the local gateway")
 		}
-	}))
-	defer srv.Close()
-	t.Setenv("OLLAMA_HOST", srv.URL)
-
-	DefaultSignIn = func(modelName, signInURL string) (string, error) {
-		t.Fatalf("Claude Desktop launch should not require Ollama Cloud sign-in, got %s at %s", modelName, signInURL)
-		return "", nil
+	})
+	if err := c.PrepareMigration(); err == nil {
+		t.Fatal("missing model recommendations should defer the restart")
 	}
-
-	var openCalls int
-	withClaudeDesktopProcessHooks(t,
-		func() bool { return false },
-		func() error { return nil },
-		func() error {
-			openCalls++
-			return nil
-		},
-	)
-
-	if err := LaunchIntegration(context.Background(), IntegrationLaunchRequest{Name: "claude-desktop"}); err != nil {
-		t.Fatalf("LaunchIntegration returned error: %v", err)
+	if err := config.SaveAliases(claudeDesktopIntegrationName, map[string]string{"claude-opus-5": "qwen4"}); err != nil {
+		t.Fatal(err)
 	}
-	if openCalls != 1 {
-		t.Fatalf("open calls = %d, want 1", openCalls)
+	if err := c.PrepareMigration(); err != nil {
+		t.Fatal(err)
+	}
+	// The person picked another profile while the restart prompt was up.
+	if err := writeClaudeDesktopMeta(target.meta, "custom", "Custom"); err != nil {
+		t.Fatal(err)
+	}
+	if c.UsesOllamaGateway() {
+		t.Fatal("should no longer ask to restart Claude")
+	}
+	if err := c.MoveToServer(); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(target.profile); err != nil || string(after) != string(before) || readClaudeDesktopAppliedID(target.meta) != "custom" {
+		t.Fatalf("migration changed an inactive profile: %s, %v", after, err)
 	}
 }
 
@@ -265,8 +487,8 @@ func TestClaudeDesktopConfigureWritesOllamaCloudProfile(t *testing.T) {
 	if profile["inferenceProvider"] != "gateway" {
 		t.Fatalf("inferenceProvider = %v, want gateway", profile["inferenceProvider"])
 	}
-	if profile["inferenceGatewayBaseUrl"] != claudeDesktopGatewayBaseURL {
-		t.Fatalf("base URL = %v, want %s", profile["inferenceGatewayBaseUrl"], claudeDesktopGatewayBaseURL)
+	if want := envconfig.ConnectableHost().String(); profile["inferenceGatewayBaseUrl"] != want {
+		t.Fatalf("base URL = %v, want %s", profile["inferenceGatewayBaseUrl"], want)
 	}
 	if profile["inferenceGatewayApiKey"] != "ollama" {
 		t.Fatal("expected local placeholder API key to be written")
@@ -402,11 +624,11 @@ func TestClaudeDesktopConfigureWritesSavedAutoModePreference(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if enabled, err := ClaudeDesktopAutoModeEnabled(); err != nil || !enabled {
+	if enabled, err := claudeDesktopAutoModePreference(); err != nil || !enabled {
 		t.Fatal("auto mode should default to enabled")
 	}
 
-	if err := SaveClaudeDesktopAutoMode(true); err != nil {
+	if err := config.SaveIntegrationAutoMode(claudeDesktopIntegrationName, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := (&ClaudeDesktop{}).ConfigureAutodiscovery(); err != nil {
@@ -417,7 +639,7 @@ func TestClaudeDesktopConfigureWritesSavedAutoModePreference(t *testing.T) {
 		t.Fatalf("autoModeEnabled = %v, want true", profile["autoModeEnabled"])
 	}
 
-	if err := SaveClaudeDesktopAutoMode(false); err != nil {
+	if err := config.SaveIntegrationAutoMode(claudeDesktopIntegrationName, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := (&ClaudeDesktop{}).ConfigureAutodiscovery(); err != nil {
@@ -437,49 +659,12 @@ func TestClaudeDesktopAutoModeDefaultsEnabledForLegacyIntegrationConfig(t *testi
 		t.Fatal(err)
 	}
 
-	enabled, err := ClaudeDesktopAutoModeEnabled()
+	enabled, err := claudeDesktopAutoModePreference()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !enabled {
 		t.Fatal("auto mode should default to enabled when a legacy integration has no saved preference")
-	}
-}
-
-func TestClaudeDesktopEffectiveAutoModeDoesNotChangeSavedPreference(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withClaudeDesktopPlatform(t, "darwin")
-	t.Setenv("OLLAMA_API_KEY", "test-api-key")
-
-	if err := SaveClaudeDesktopAutoMode(true); err != nil {
-		t.Fatal(err)
-	}
-	c := &ClaudeDesktop{}
-	if err := c.ConfigureAutodiscoveryWithAutoMode(false); err != nil {
-		t.Fatal(err)
-	}
-
-	paths, err := claudeDesktopConfigPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	profile := claudeDesktopReadJSON(t, paths.profile)
-	if profile["autoModeEnabled"] != false {
-		t.Fatalf("autoModeEnabled = %v, want effective false", profile["autoModeEnabled"])
-	}
-	if !c.AutodiscoveryConfiguredWithAutoMode(false) {
-		t.Fatal("expected profile to match the effective Auto mode state")
-	}
-	if c.AutodiscoveryConfigured() {
-		t.Fatal("saved preference check must detect the temporary effective state")
-	}
-	enabled, err := ClaudeDesktopAutoModeEnabled()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !enabled {
-		t.Fatal("effective Auto mode state changed the saved preference")
 	}
 }
 
@@ -741,200 +926,6 @@ func TestClaudeDesktopConfigureDoesNotPromptForExistingAPIKey(t *testing.T) {
 	}
 }
 
-func TestClaudeDesktopAutodiscoveryConfiguredRequiresAppliedOllamaProfile(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withClaudeDesktopPlatform(t, "darwin")
-	t.Setenv("OLLAMA_API_KEY", "test-api-key")
-
-	c := &ClaudeDesktop{}
-	if err := c.ConfigureAutodiscovery(); err != nil {
-		t.Fatalf("Configure returned error: %v", err)
-	}
-	if !c.AutodiscoveryConfigured() {
-		t.Fatal("expected Claude Desktop autodiscovery config to be detected")
-	}
-
-	paths, err := claudeDesktopConfigPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(paths.meta, []byte(`{"appliedId":"custom"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if c.AutodiscoveryConfigured() {
-		t.Fatal("expected another applied profile to hide Claude Desktop autodiscovery config")
-	}
-	if c.UsesOllamaGateway() {
-		t.Fatal("expected another applied profile to stop routing through Ollama")
-	}
-}
-
-func TestClaudeDesktopAutodiscoveryConfiguredRequiresAPIKey(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withClaudeDesktopPlatform(t, "darwin")
-	t.Setenv("OLLAMA_API_KEY", "test-api-key")
-
-	c := &ClaudeDesktop{}
-	if err := c.ConfigureAutodiscovery(); err != nil {
-		t.Fatalf("Configure returned error: %v", err)
-	}
-
-	paths, err := claudeDesktopConfigPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	profile := claudeDesktopReadJSON(t, paths.profile)
-	delete(profile, "inferenceGatewayApiKey")
-	data, err := json.Marshal(profile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(paths.profile, data, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	if c.AutodiscoveryConfigured() {
-		t.Fatal("expected missing gateway API key to force Claude Desktop reconfiguration")
-	}
-	if !c.UsesOllamaGateway() {
-		t.Fatal("expected missing gateway API key to leave Ollama routing active")
-	}
-}
-
-func TestClaudeDesktopAutodiscoveryConfiguredRequiresDisplayName(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withClaudeDesktopPlatform(t, "darwin")
-
-	c := &ClaudeDesktop{}
-	if err := c.ConfigureAutodiscovery(); err != nil {
-		t.Fatalf("Configure returned error: %v", err)
-	}
-
-	paths, err := claudeDesktopConfigPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	profile := claudeDesktopReadJSON(t, paths.profile)
-	delete(profile, "deploymentDisplayName")
-	if err := writeClaudeDesktopJSON(paths.profile, profile); err != nil {
-		t.Fatal(err)
-	}
-
-	if c.AutodiscoveryConfigured() {
-		t.Fatal("expected missing deployment display name to force Claude Desktop reconfiguration")
-	}
-	if !c.UsesOllamaGateway() {
-		t.Fatal("expected missing deployment display name to leave Ollama routing active")
-	}
-}
-
-func TestClaudeDesktopAutodiscoveryConfiguredRequiresTelemetryDisabled(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withClaudeDesktopPlatform(t, "darwin")
-
-	c := &ClaudeDesktop{}
-	if err := c.ConfigureAutodiscovery(); err != nil {
-		t.Fatalf("Configure returned error: %v", err)
-	}
-
-	paths, err := claudeDesktopConfigPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	profile := claudeDesktopReadJSON(t, paths.profile)
-	profile["disableEssentialTelemetry"] = false
-	if err := writeClaudeDesktopJSON(paths.profile, profile); err != nil {
-		t.Fatal(err)
-	}
-	if c.AutodiscoveryConfigured() {
-		t.Fatal("expected essential telemetry to force Claude Desktop profile reconfiguration")
-	}
-	if !c.UsesOllamaGateway() {
-		t.Fatal("expected essential telemetry drift to leave Ollama routing active")
-	}
-
-	profile["disableEssentialTelemetry"] = true
-	profile["disableNonessentialTelemetry"] = false
-	if err := writeClaudeDesktopJSON(paths.profile, profile); err != nil {
-		t.Fatal(err)
-	}
-
-	if c.AutodiscoveryConfigured() {
-		t.Fatal("expected nonessential telemetry to force Claude Desktop profile reconfiguration")
-	}
-	if !c.UsesOllamaGateway() {
-		t.Fatal("expected nonessential telemetry drift to leave Ollama routing active")
-	}
-}
-
-func TestClaudeDesktopAutodiscoveryConfiguredRequiresSavedAutoModePreference(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withClaudeDesktopPlatform(t, "darwin")
-
-	c := &ClaudeDesktop{}
-	if err := SaveClaudeDesktopAutoMode(true); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.ConfigureAutodiscovery(); err != nil {
-		t.Fatalf("Configure returned error: %v", err)
-	}
-
-	paths, err := claudeDesktopConfigPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	profile := claudeDesktopReadJSON(t, paths.profile)
-	profile["autoModeEnabled"] = false
-	if err := writeClaudeDesktopJSON(paths.profile, profile); err != nil {
-		t.Fatal(err)
-	}
-
-	if c.AutodiscoveryConfigured() {
-		t.Fatal("expected Auto mode preference drift to force Claude Desktop profile repair")
-	}
-	if !c.UsesOllamaGateway() {
-		t.Fatal("expected Auto mode drift to leave Ollama routing active")
-	}
-}
-
-func TestClaudeDesktopAutodiscoveryConfiguredRequiresEgressHosts(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withClaudeDesktopPlatform(t, "darwin")
-
-	c := &ClaudeDesktop{}
-	if err := c.ConfigureAutodiscovery(); err != nil {
-		t.Fatalf("Configure returned error: %v", err)
-	}
-	paths, err := claudeDesktopConfigPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	profile := claudeDesktopReadJSON(t, paths.profile)
-
-	for _, value := range []any{nil, []string{"github.com"}} {
-		if value == nil {
-			delete(profile, "coworkEgressAllowedHosts")
-		} else {
-			profile["coworkEgressAllowedHosts"] = value
-		}
-		if err := writeClaudeDesktopJSON(paths.profile, profile); err != nil {
-			t.Fatal(err)
-		}
-		if c.AutodiscoveryConfigured() {
-			t.Fatalf("expected egress hosts %v to force Claude Desktop profile reconfiguration", value)
-		}
-		if !c.UsesOllamaGateway() {
-			t.Fatalf("expected egress hosts %v to leave Ollama routing active", value)
-		}
-	}
-}
-
 func TestClaudeDesktopUsesOllamaGatewayRequiresCoreRoutingSettings(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	withClaudeDesktopPlatform(t, "darwin")
@@ -987,7 +978,11 @@ func TestClaudeDesktopUsesOllamaGatewayRequiresCoreRoutingSettings(t *testing.T)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := c.ConfigureAutodiscovery(); err != nil {
+			targets, err := claudeDesktopTargetPaths()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := configureClaudeDesktopTargets(targets, "http://"+claudeDesktopAppAddr, "ollama", true, nil); err != nil {
 				t.Fatal(err)
 			}
 			if !c.UsesOllamaGateway() {
@@ -1019,7 +1014,7 @@ func TestClaudeDesktopRestoreSwitchesBackToFirstPartyMode(t *testing.T) {
 	if err := os.WriteFile(paths.meta, []byte(`{"appliedId":"`+claudeDesktopProfileID+`","entries":[{"id":"`+claudeDesktopProfileID+`","name":"Ollama"}]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(paths.profile, []byte(`{"autoModeEnabled":true,"coworkEgressAllowedHosts":["github.com"],"deploymentDisplayName":"Ollama","disableDeploymentModeChooser":true,"disableEssentialTelemetry":true,"disableNonessentialTelemetry":true,"inferenceGatewayApiKey":"keep","inferenceProvider":"gateway","inferenceGatewayBaseUrl":"https://ollama.com","inferenceGatewayAuthScheme":"bearer","inferenceModels":["legacy"],"userOwned":"keep"}`), 0o644); err != nil {
+	if err := os.WriteFile(paths.profile, []byte(`{"autoModeEnabled":true,"coworkEgressAllowedHosts":["github.com"],"deploymentDisplayName":"Ollama","disableDeploymentModeChooser":true,"disableEssentialTelemetry":true,"disableNonessentialTelemetry":true,"inferenceGatewayApiKey":"keep","inferenceProvider":"gateway","inferenceGatewayBaseUrl":"https://ollama.com","inferenceGatewayAuthScheme":"bearer","inferenceModels":["legacy"],"inferenceCustomHeaders":{"X-Ollama-Models":"{}"},"userOwned":"keep"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1045,7 +1040,7 @@ func TestClaudeDesktopRestoreSwitchesBackToFirstPartyMode(t *testing.T) {
 	if profile["userOwned"] != "keep" {
 		t.Fatalf("restore should preserve user-owned profile state: %v", profile)
 	}
-	for _, key := range []string{"inferenceProvider", "inferenceGatewayBaseUrl", "inferenceGatewayAuthScheme", "deploymentDisplayName", "inferenceModels", "coworkEgressAllowedHosts", "autoModeEnabled", "disableEssentialTelemetry", "disableNonessentialTelemetry"} {
+	for _, key := range []string{"inferenceProvider", "inferenceGatewayBaseUrl", "inferenceGatewayAuthScheme", "deploymentDisplayName", "inferenceModels", "inferenceCustomHeaders", "coworkEgressAllowedHosts", "autoModeEnabled", "disableEssentialTelemetry", "disableNonessentialTelemetry"} {
 		if _, ok := profile[key]; ok {
 			t.Fatalf("restore should clear stale %s from the Ollama profile: %v", key, profile)
 		}
@@ -1053,9 +1048,6 @@ func TestClaudeDesktopRestoreSwitchesBackToFirstPartyMode(t *testing.T) {
 	meta := claudeDesktopReadJSON(t, paths.meta)
 	if _, ok := meta["appliedId"]; ok {
 		t.Fatalf("restore should clear the applied Ollama third-party profile: %v", meta)
-	}
-	if (&ClaudeDesktop{}).AutodiscoveryConfigured() {
-		t.Fatal("restore should leave Claude Desktop autodiscovery unconfigured")
 	}
 }
 
@@ -1152,468 +1144,6 @@ func TestClaudeDesktopRunRestartsRunningAppWhenConfirmed(t *testing.T) {
 	}
 }
 
-func TestClaudeDesktopSetInstalledFromDesktopRequiresRestartConfirmation(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	withClaudeDesktopPlatform(t, "darwin")
-	withClaudeDesktopProcessHooks(t,
-		func() bool { return true },
-		func() error { t.Fatal("Claude should not quit without confirmation"); return nil },
-		func() error { t.Fatal("Claude should not open without confirmation"); return nil },
-	)
-
-	err := (&ClaudeDesktop{}).SetInstalledFromDesktop(true, false)
-	if err == nil || !strings.Contains(err.Error(), "restart confirmation is required") {
-		t.Fatalf("SetInstalledFromDesktop error = %v, want restart confirmation error", err)
-	}
-}
-
-func TestClaudeDesktopModelsPersistInLauncherConfig(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	want := []string{"qwen3.8:27b", "glm-5.2:cloud"}
-	if err := SaveClaudeDesktopModels(want); err != nil {
-		t.Fatal(err)
-	}
-	if got := ClaudeDesktopModels(); !slices.Equal(got, want) {
-		t.Fatalf("ClaudeDesktopModels() = %v, want %v", got, want)
-	}
-	if err := SaveClaudeDesktopModels(nil); err == nil {
-		t.Fatal("SaveClaudeDesktopModels(nil) succeeded")
-	}
-}
-
-func TestClaudeDesktopModelMappingsPersistSharedRoutes(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	want := map[string]string{
-		"claude-fable-5":            "qwen3.8:27b",
-		"claude-opus-5":             "qwen3.8:27b",
-		"claude-sonnet-5":           "qwen3.8:27b",
-		"claude-haiku-4-5-20251001": "qwen3.8:27b",
-		"claude-sonnet-4-6":         "qwen3.8:27b",
-	}
-	if err := SaveClaudeDesktopModelMappings(want); err != nil {
-		t.Fatal(err)
-	}
-	if got := ClaudeDesktopModelMappings(); !maps.Equal(got, want) {
-		t.Fatalf("ClaudeDesktopModelMappings() = %v, want %v", got, want)
-	}
-	if got, wantModels := ClaudeDesktopModels(), []string{"qwen3.8:27b", "qwen3.8:27b", "qwen3.8:27b", "qwen3.8:27b", "qwen3.8:27b"}; !slices.Equal(got, wantModels) {
-		t.Fatalf("ClaudeDesktopModels() = %v, want %v", got, wantModels)
-	}
-	if err := SaveClaudeDesktopModels([]string{"glm-5.2:cloud"}); err != nil {
-		t.Fatal(err)
-	}
-	if got := ClaudeDesktopModelMappings(); len(got) != 0 {
-		t.Fatalf("legacy model selection left mappings behind: %v", got)
-	}
-}
-
-func TestClaudeDesktopModelMappingsAllowSparseRoutes(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	want := map[string]string{"claude-fable-5": "qwen3.8:27b"}
-	if err := SaveClaudeDesktopModelMappings(want); err != nil {
-		t.Fatal(err)
-	}
-	if got := ClaudeDesktopModelMappings(); !maps.Equal(got, want) {
-		t.Fatalf("ClaudeDesktopModelMappings() = %v, want %v", got, want)
-	}
-}
-
-func TestClaudeDesktopApplyProfileChangeDoesNotOpenStoppedClaude(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	withClaudeDesktopPlatform(t, "darwin")
-	withClaudeDesktopProcessHooks(t,
-		func() bool { return false },
-		func() error { t.Fatal("stopped Claude should not quit"); return nil },
-		func() error { t.Fatal("applying settings should not open Claude"); return nil },
-	)
-
-	changed := false
-	if err := (&ClaudeDesktop{}).ApplyProfileChange(func() error {
-		changed = true
-		return nil
-	}, true); err != nil {
-		t.Fatal(err)
-	}
-	if !changed {
-		t.Fatal("profile change was not applied")
-	}
-}
-
-func TestClaudeDesktopApplyProfileChangeRestartsRunningClaude(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	withClaudeDesktopPlatform(t, "darwin")
-	running := true
-	quitCalls, openCalls := 0, 0
-	withClaudeDesktopProcessHooks(t,
-		func() bool { return running },
-		func() error { quitCalls++; running = false; return nil },
-		func() error { openCalls++; return nil },
-	)
-
-	if err := (&ClaudeDesktop{}).ApplyProfileChange(func() error { return nil }, true); err != nil {
-		t.Fatal(err)
-	}
-	if quitCalls != 1 || openCalls != 1 {
-		t.Fatalf("quit/open calls = %d/%d, want 1/1", quitCalls, openCalls)
-	}
-}
-
-func TestClaudeDesktopApplyProfileChangeRequiresRestartConfirmation(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	withClaudeDesktopPlatform(t, "darwin")
-	changed := false
-	withClaudeDesktopProcessHooks(t,
-		func() bool { return true },
-		func() error { t.Fatal("unconfirmed change should not quit Claude"); return nil },
-		func() error { t.Fatal("unconfirmed change should not reopen Claude"); return nil },
-	)
-
-	err := (&ClaudeDesktop{}).ApplyProfileChange(func() error {
-		changed = true
-		return nil
-	}, false)
-	if !errors.Is(err, ErrClaudeDesktopRestartConfirmationRequired) {
-		t.Fatalf("error = %v, want restart confirmation", err)
-	}
-	if changed {
-		t.Fatal("unconfirmed profile change ran")
-	}
-}
-
-func TestClaudeDesktopConfigureOmitsInferenceModelsWithoutMappedIDs(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withClaudeDesktopPlatform(t, "darwin")
-
-	paths, err := claudeDesktopConfigPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(paths.desktopConfig), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(paths.meta), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(paths.desktopConfig, []byte(`{}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(paths.meta, []byte(`{"entries":[]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Persisted selections keep exact Ollama routes, but the generic configure
-	// path must not write them as inferenceModels: Claude Desktop autodiscovers
-	// the Claude-facing IDs the gateway advertises instead.
-	persisted := []string{"glm-5.2:cloud", "deepseek-v4-flash:cloud", "gemma4:26b:cloud", "qwen3:8b"}
-	if err := SaveClaudeDesktopModels(persisted); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&ClaudeDesktop{}).ConfigureAutodiscovery(); err != nil {
-		t.Fatal(err)
-	}
-
-	profile := claudeDesktopReadJSON(t, paths.profile)
-	if models, ok := profile["inferenceModels"]; ok {
-		t.Fatalf("inferenceModels = %v, want omitted so Claude discovers gateway models", models)
-	}
-	if got := ClaudeDesktopModels(); !slices.Equal(got, persisted) {
-		t.Fatalf("persisted models = %v, want Ollama routes %v", got, persisted)
-	}
-}
-
-func TestClaudeDesktopSetInstalledFromDesktopUsesGatewayDiscovery(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	withClaudeDesktopPlatform(t, "darwin")
-	openCalls := 0
-	withClaudeDesktopProcessHooks(t,
-		func() bool { return false },
-		func() error { t.Fatal("stopped Claude should not be quit"); return nil },
-		func() error { openCalls++; return nil },
-	)
-
-	paths, err := claudeDesktopConfigPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(paths.profile), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(paths.profile, []byte(`{"customSetting":{"nested":true},"inferenceModels":["kimi-k3:cloud"]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Settings persist exact Ollama routes while Claude discovers that selected
-	// catalog from the gateway instead of a stale profile list.
-	persisted := []string{"kimi-k3:cloud", "gemma4:26b:cloud"}
-	if err := SaveClaudeDesktopModels(persisted); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&ClaudeDesktop{}).SetInstalledFromDesktop(true, false); err != nil {
-		t.Fatalf("SetInstalledFromDesktop returned error: %v", err)
-	}
-	if openCalls != 1 {
-		t.Fatalf("open calls = %d, want 1", openCalls)
-	}
-
-	profile := claudeDesktopReadJSON(t, paths.profile)
-	if models, ok := profile["inferenceModels"]; ok {
-		t.Fatalf("inferenceModels = %v, want gateway discovery", models)
-	}
-	custom, _ := profile["customSetting"].(map[string]any)
-	if custom["nested"] != true {
-		t.Fatalf("unknown profile fields were not preserved: %v", profile)
-	}
-	if got := ClaudeDesktopModels(); !slices.Equal(got, persisted) {
-		t.Fatalf("persisted models = %v, want Ollama routes %v", got, persisted)
-	}
-}
-
-func TestClaudeDesktopSetInstalledFromDesktopOmitsInferenceModelsWithoutMappedIDs(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	withClaudeDesktopPlatform(t, "darwin")
-	withClaudeDesktopProcessHooks(t,
-		func() bool { return false },
-		func() error { t.Fatal("stopped Claude should not be quit"); return nil },
-		func() error { return nil },
-	)
-
-	paths, err := claudeDesktopConfigPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(paths.profile), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(paths.profile, []byte(`{"inferenceModels":["kimi-k3:cloud"]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := (&ClaudeDesktop{}).SetInstalledFromDesktop(true, false); err != nil {
-		t.Fatalf("SetInstalledFromDesktop returned error: %v", err)
-	}
-	profile := claudeDesktopReadJSON(t, paths.profile)
-	if models, ok := profile["inferenceModels"]; ok {
-		t.Fatalf("inferenceModels = %v, want omitted without mapped IDs", models)
-	}
-}
-
-func TestClaudeDesktopSetInstalledFromDesktopOpensStoppedAppWhenEnabled(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	withClaudeDesktopPlatform(t, "darwin")
-	openCalls := 0
-	withClaudeDesktopProcessHooks(t,
-		func() bool { return false },
-		func() error { t.Fatal("stopped Claude should not be quit"); return nil },
-		func() error { openCalls++; return nil },
-	)
-
-	c := &ClaudeDesktop{}
-	if err := c.SetInstalledFromDesktop(true, false); err != nil {
-		t.Fatalf("SetInstalledFromDesktop returned error: %v", err)
-	}
-	if openCalls != 1 || !c.AutodiscoveryConfigured() {
-		t.Fatalf("open calls/configured = %d/%v, want 1/true", openCalls, c.AutodiscoveryConfigured())
-	}
-}
-
-func TestClaudeDesktopSetInstalledFromDesktopDoesNotOpenStoppedAppWhenDisabled(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withClaudeDesktopPlatform(t, "darwin")
-	c := &ClaudeDesktop{}
-	if err := c.ConfigureAutodiscovery(); err != nil {
-		t.Fatal(err)
-	}
-	withClaudeDesktopProcessHooks(t,
-		func() bool { return false },
-		func() error { t.Fatal("stopped Claude should not be quit"); return nil },
-		func() error { t.Fatal("disabling should not open stopped Claude"); return nil },
-	)
-	configPath := filepath.Join(tmpDir, ".ollama", "config.json")
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(configPath, []byte(`{invalid`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := c.SetInstalledFromDesktop(false, false); err != nil {
-		t.Fatalf("SetInstalledFromDesktop returned error: %v", err)
-	}
-	if c.AutodiscoveryConfigured() {
-		t.Fatal("Claude gateway remains configured after disabling")
-	}
-}
-
-func TestOpenClaudeDesktop(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	withClaudeDesktopPlatform(t, "darwin")
-	openCalls := 0
-	withClaudeDesktopProcessHooks(t,
-		func() bool { return false },
-		func() error { t.Fatal("opening Claude should not quit it"); return nil },
-		func() error { openCalls++; return nil },
-	)
-
-	if err := OpenClaudeDesktop(); err != nil {
-		t.Fatalf("OpenClaudeDesktop returned error: %v", err)
-	}
-	if openCalls != 1 {
-		t.Fatalf("open calls = %d, want 1", openCalls)
-	}
-}
-
-func TestClaudeDesktopRestoreForShutdownDoesNotReopenApp(t *testing.T) {
-	tmpDir := t.TempDir()
-	setTestHome(t, tmpDir)
-	withClaudeDesktopPlatform(t, "darwin")
-	c := &ClaudeDesktop{}
-	if err := c.ConfigureAutodiscovery(); err != nil {
-		t.Fatal(err)
-	}
-	paths, err := claudeDesktopConfigPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	running := true
-	quitCalls := 0
-	withClaudeDesktopProcessHooks(t,
-		func() bool { return running },
-		func() error {
-			quitCalls++
-			running = false
-			return os.WriteFile(paths.profile, []byte(`{"provider":"ollama"}`), 0o644)
-		},
-		func() error {
-			t.Fatal("Claude reopened during shutdown")
-			return nil
-		},
-	)
-
-	if err := c.RestoreForShutdown(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if quitCalls != 1 {
-		t.Fatalf("quit calls = %d, want 1", quitCalls)
-	}
-	if c.UsesOllamaGateway() {
-		t.Fatal("Claude gateway remains configured after shutdown restore")
-	}
-}
-
-func TestClaudeDesktopRestoreForShutdownBoundsHungQuit(t *testing.T) {
-	withClaudeDesktopPlatform(t, "darwin")
-	oldRunning := claudeDesktopIsRunning
-	oldQuit := claudeDesktopQuitApp
-	claudeDesktopIsRunning = func(context.Context) (bool, error) { return true, nil }
-	claudeDesktopQuitApp = func(ctx context.Context) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	t.Cleanup(func() {
-		claudeDesktopIsRunning = oldRunning
-		claudeDesktopQuitApp = oldQuit
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	err := (&ClaudeDesktop{}).RestoreForShutdown(ctx)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("RestoreForShutdown error = %v, want deadline exceeded", err)
-	}
-}
-
-func TestClaudeDesktopRestoreForShutdownBoundsExitWait(t *testing.T) {
-	withClaudeDesktopPlatform(t, "darwin")
-	oldRunning := claudeDesktopIsRunning
-	oldQuit := claudeDesktopQuitApp
-	claudeDesktopIsRunning = func(context.Context) (bool, error) { return true, nil }
-	claudeDesktopQuitApp = func(context.Context) error { return nil }
-	t.Cleanup(func() {
-		claudeDesktopIsRunning = oldRunning
-		claudeDesktopQuitApp = oldQuit
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	err := (&ClaudeDesktop{}).RestoreForShutdown(ctx)
-	if err == nil || !strings.Contains(err.Error(), "did not quit") {
-		t.Fatalf("RestoreForShutdown error = %v, want bounded exit error", err)
-	}
-}
-
-func TestClaudeDesktopRestoreForShutdownPreservesProfileWhenInitialCheckExpires(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	withClaudeDesktopPlatform(t, "darwin")
-	c := &ClaudeDesktop{}
-	if err := c.ConfigureAutodiscovery(); err != nil {
-		t.Fatal(err)
-	}
-
-	oldRunning := claudeDesktopIsRunning
-	oldQuit := claudeDesktopQuitApp
-	claudeDesktopIsRunning = func(ctx context.Context) (bool, error) {
-		<-ctx.Done()
-		return false, ctx.Err()
-	}
-	claudeDesktopQuitApp = func(context.Context) error {
-		t.Fatal("quit called after an indeterminate process check")
-		return nil
-	}
-	t.Cleanup(func() {
-		claudeDesktopIsRunning = oldRunning
-		claudeDesktopQuitApp = oldQuit
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	err := c.RestoreForShutdown(ctx)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("RestoreForShutdown error = %v, want deadline exceeded", err)
-	}
-	if !c.UsesOllamaGateway() {
-		t.Fatal("indeterminate initial process check restored the profile")
-	}
-}
-
-func TestClaudeDesktopRestoreForShutdownPreservesProfileWhenExitCheckExpires(t *testing.T) {
-	setTestHome(t, t.TempDir())
-	withClaudeDesktopPlatform(t, "darwin")
-	c := &ClaudeDesktop{}
-	if err := c.ConfigureAutodiscovery(); err != nil {
-		t.Fatal(err)
-	}
-
-	oldRunning := claudeDesktopIsRunning
-	oldQuit := claudeDesktopQuitApp
-	checks := 0
-	claudeDesktopIsRunning = func(ctx context.Context) (bool, error) {
-		checks++
-		if checks == 1 {
-			return true, nil
-		}
-		<-ctx.Done()
-		return false, ctx.Err()
-	}
-	claudeDesktopQuitApp = func(context.Context) error { return nil }
-	t.Cleanup(func() {
-		claudeDesktopIsRunning = oldRunning
-		claudeDesktopQuitApp = oldQuit
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	err := c.RestoreForShutdown(ctx)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("RestoreForShutdown error = %v, want deadline exceeded", err)
-	}
-	if !c.UsesOllamaGateway() {
-		t.Fatal("indeterminate exit process check restored the profile")
-	}
-}
-
 func TestClaudeDesktopRunRejectsExtraArgs(t *testing.T) {
 	withClaudeDesktopPlatform(t, "darwin")
 	err := (&ClaudeDesktop{}).Run("qwen3.5", nil, []string{"--foo"})
@@ -1622,18 +1152,13 @@ func TestClaudeDesktopRunRejectsExtraArgs(t *testing.T) {
 	}
 }
 
-func TestClaudeDesktopConfigureAutodiscoveryPinsGatewayLabels(t *testing.T) {
+func TestClaudeDesktopConfigureAutodiscoveryPinsModels(t *testing.T) {
 	tmpDir := t.TempDir()
 	setTestHome(t, tmpDir)
 	withClaudeDesktopPlatform(t, "darwin")
 	t.Setenv("OLLAMA_API_KEY", "test-api-key")
 
-	claudeDesktopFetchCatalog = func(context.Context, *http.Client, string, string) ([]proxy.ClaudeDesktopCatalogModel, error) {
-		return []proxy.ClaudeDesktopCatalogModel{
-			{ID: "claude-fable-5", DisplayName: "glm-5.2:cloud", AnthropicFamilyTier: "fable", IsFamilyDefault: true},
-			{ID: "claude-opus-5", DisplayName: "kimi-k3:cloud", AnthropicFamilyTier: "opus"},
-		}, nil
-	}
+	models := labelClaudeDesktopModels(map[string]string{"claude-fable-5": "glm-5.2:cloud", "claude-sonnet-4-6": "kimi-k3:cloud"})
 
 	paths, err := claudeDesktopConfigPaths()
 	if err != nil {
@@ -1642,7 +1167,7 @@ func TestClaudeDesktopConfigureAutodiscoveryPinsGatewayLabels(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(paths.profile), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&ClaudeDesktop{}).ConfigureAutodiscovery(); err != nil {
+	if err := (&ClaudeDesktop{models: models}).ConfigureAutodiscovery(); err != nil {
 		t.Fatalf("ConfigureAutodiscovery returned error: %v", err)
 	}
 
@@ -1653,7 +1178,7 @@ func TestClaudeDesktopConfigureAutodiscoveryPinsGatewayLabels(t *testing.T) {
 	}
 	first, _ := entries[0].(map[string]any)
 	if first["name"] != "claude-fable-5" || first["labelOverride"] != "glm-5.2:cloud" {
-		t.Fatalf("pinned route = %v, want the gateway model name on claude-fable-5", first)
+		t.Fatalf("pinned route = %v, want the model name on claude-fable-5", first)
 	}
 	if first["anthropicFamilyTier"] != "fable" || first["isFamilyDefault"] != true {
 		t.Fatalf("pinned tier metadata = %v", first)
@@ -1663,7 +1188,11 @@ func TestClaudeDesktopConfigureAutodiscoveryPinsGatewayLabels(t *testing.T) {
 		t.Fatalf("non-default route should omit isFamilyDefault: %v", second)
 	}
 
-	if err := restoreClaudeDesktopProfile(); err != nil {
+	targets, err := claudeDesktopTargetPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreClaudeDesktopTargets(targets); err != nil {
 		t.Fatalf("restore returned error: %v", err)
 	}
 	restored := claudeDesktopReadJSON(t, paths.profile)

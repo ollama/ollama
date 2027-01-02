@@ -101,7 +101,7 @@ func ParserForName(name string) Parser {
 		return &Olmo3Parser{}
 	case "olmo3-think":
 		return &Olmo3ThinkParser{}
-	case "nemotron-3-nano", "nemotron-3.5-nano":
+	case "nemotron-3-nano", "nemotron-3.5-nano", "nemotron-cascade-3":
 		return &Nemotron3NanoParser{}
 	case "functiongemma":
 		return &FunctionGemmaParser{}

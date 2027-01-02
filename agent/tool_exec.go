@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/ollama/ollama/api"
 )
@@ -21,7 +22,17 @@ type toolCallPlan struct {
 	toolName string
 	args     map[string]any
 	// Snapshot the directory at the start of the batch.
-	workingDir string
+	workingDir    string
+	approvalScope string
+	projectEdit   projectEditor
+}
+
+type projectEditor interface {
+	IsProjectEdit(args map[string]any, workingDir string) bool
+}
+
+type userApprovalTool interface {
+	RequiresUserApproval(scope string) bool
 }
 
 func (s *Session) planToolCall(call api.ToolCall, workingDir string) toolCallPlan {
@@ -99,6 +110,8 @@ func (s *Session) newToolBatch(runID string, opts RunOptions, budget PromptBudge
 func (b *toolBatch) settle(ctx context.Context, plan toolCallPlan, out toolSettlement) error {
 	msg := b.budget.FitToolResult(plan.toolName, plan.call.ID, out.content, b.baseTokens, CeilingThreshold)
 	msg.Images = out.images
+	// A sink failure cannot undo the tool result. Keep it for the aborted run.
+	b.result.messages = append(b.result.messages, msg)
 	if err := b.session.emitIgnoringCanceled(ctx, b.meta.event(&ToolFinished{
 		ToolStatus: out.status,
 		ToolCallID: plan.call.ID,
@@ -110,7 +123,6 @@ func (b *toolBatch) settle(ctx context.Context, plan toolCallPlan, out toolSettl
 	})); err != nil {
 		return err
 	}
-	b.result.messages = append(b.result.messages, msg)
 	b.baseTokens += estimateMessagesTokens([]api.Message{msg})
 	if toolOutputFullyOmitted(msg.Content) {
 		b.result.overflows = append(b.result.overflows, toolOutputOverflow{toolName: plan.toolName, toolCallID: plan.call.ID, content: out.content})
@@ -121,7 +133,7 @@ func (b *toolBatch) settle(ctx context.Context, plan toolCallPlan, out toolSettl
 func (b *toolBatch) cancel(ctx context.Context, plans []toolCallPlan) (toolBatchResult, error) {
 	for _, plan := range plans {
 		if err := b.settle(ctx, plan, toolSkipped(toolSkippedCanceled)); err != nil {
-			return toolBatchResult{}, err
+			return b.result, err
 		}
 	}
 	b.result.stop = toolExecutionCanceled
@@ -133,10 +145,11 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 	workingDir := s.currentWorkingDir()
 	plans := make([]toolCallPlan, 0, len(calls))
 	prompted := make([]bool, len(calls))
-	approvalReq := ApprovalRequest{RunID: runID, WorkingDir: workingDir, Task: latestUserMessageContent(opts.NewMessages)}
+	approvalReq := ApprovalRequest{RunID: runID, WorkingDir: workingDir, Task: taskContent(opts.NewMessages)}
 	if approvalReq.Task == "" {
 		approvalReq.Task = latestUserMessageContent(messages)
 	}
+	mode := sync.OnceValue(func() ApprovalMode { return s.effectiveApprovalMode(ctx) })
 	for i, call := range calls {
 		plan := s.planToolCall(call, workingDir)
 		plans = append(plans, plan)
@@ -144,10 +157,18 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 		if wasDenied || plan.tool == nil || !plan.tool.RequiresApproval(plan.args, workingDir) {
 			continue
 		}
+		if editor, ok := plan.tool.(projectEditor); ok && editor.IsProjectEdit(plan.args, workingDir) && mode() == ApprovalModeReview {
+			plans[i].projectEdit = editor
+			continue
+		}
 		scope := plan.tool.ApprovalScopeIn(plan.args, workingDir)
+		plans[i].approvalScope = scope
 		if !s.allows(scope) {
 			prompted[i] = true
-			approvalReq.AddToolCall(call.ID, plan.toolName, scope, plan.args)
+			pending := approvalReq.AddToolCall(call.ID, plan.toolName, scope, plan.args)
+			if tool, ok := plan.tool.(userApprovalTool); ok {
+				pending.RequireUser = tool.RequiresUserApproval(scope)
+			}
 		}
 	}
 
@@ -169,7 +190,13 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 				return toolBatchResult{}, err
 			}
 		}
-		if !approval.Allowed() {
+		if approval.Decision == DenyCalls {
+			for i, plan := range plans {
+				if prompted[i] {
+					denied[toolArgsKey(plan.toolName, plan.args)] = approval.Reason
+				}
+			}
+		} else if !approval.Allowed() {
 			return b.deny(ctx, plans, prompted, approval, denied)
 		}
 	}
@@ -179,7 +206,7 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 			return b.cancel(ctx, plans[i:])
 		}
 		if err := b.execute(ctx, plan, denied); err != nil {
-			return toolBatchResult{}, err
+			return b.result, err
 		}
 	}
 	if ctx.Err() != nil {
@@ -206,7 +233,7 @@ func (b *toolBatch) deny(ctx context.Context, plans []toolCallPlan, prompted []b
 			out = toolDenied(reason)
 		}
 		if err := b.settle(ctx, plan, out); err != nil {
-			return toolBatchResult{}, err
+			return b.result, err
 		}
 	}
 	if approval.Decision != DenyAndContinue {
@@ -224,6 +251,9 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 	if reason, ok := denied[key]; ok {
 		return b.settle(ctx, plan, toolDenied(reason))
 	}
+	if plan.projectEdit != nil && !plan.projectEdit.IsProjectEdit(plan.args, plan.workingDir) {
+		return b.settle(ctx, plan, toolSkipped("File path changed and now requires approval."))
+	}
 	if err := s.emit(b.meta.event(&ToolStarted{
 		ToolCallID: plan.call.ID,
 		ToolName:   plan.toolName,
@@ -236,6 +266,7 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 	b.result.executed++
 	result, err := s.Tools.Execute(ctx, ToolContext{
 		WorkingDir:     plan.workingDir,
+		ApprovedScope:  plan.approvalScope,
 		SupportsImages: s.SupportsImages,
 		ToolCallID:     plan.call.ID,
 		OutputLimit:    b.budget.previewLimit(plan.toolName, plan.call.ID, b.baseTokens),
@@ -255,7 +286,7 @@ func (s *Session) disabledToolCalls(ctx context.Context, runID string, opts RunO
 	workingDir := s.currentWorkingDir()
 	for _, call := range calls {
 		if err := b.settle(ctx, s.planToolCall(call, workingDir), toolDisabled()); err != nil {
-			return toolBatchResult{}, err
+			return b.result, err
 		}
 	}
 	return b.result, nil
@@ -266,7 +297,7 @@ func (s *Session) skipToolCalls(ctx context.Context, runID string, opts RunOptio
 	workingDir := s.currentWorkingDir()
 	for _, call := range calls {
 		if err := b.settle(ctx, s.planToolCall(call, workingDir), toolSkipped(reason)); err != nil {
-			return nil, err
+			return b.result.messages, err
 		}
 	}
 	return b.result.messages, nil

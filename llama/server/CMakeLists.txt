@@ -20,6 +20,9 @@ endif()
 if(APPLE)
     set(CMAKE_INSTALL_RPATH "@loader_path")
     set(CMAKE_BUILD_RPATH "@loader_path")
+    # Drop local symbols and unused code before signing. Keep the exports
+    # needed by the dynamically loaded Intel CPU backends.
+    add_link_options("$<$<CONFIG:Release>:LINKER:-x,-dead_strip>")
 elseif(NOT WIN32)
     set(CMAKE_INSTALL_RPATH "$ORIGIN")
     set(CMAKE_BUILD_RPATH "$ORIGIN")
@@ -246,6 +249,8 @@ ollama_extract_vendor_license(
     "// SOFTWARE.")
 
 get_property(_reg_text GLOBAL PROPERTY LICENSE_TEXT)
+# Join adjacent raw string literals that llama.cpp splits for MSVC.
+string(REPLACE ")=L=\"\nR\"=L=(" "" _reg_text "${_reg_text}")
 string(REPLACE "R\"=L=(" "" _reg_text "${_reg_text}")
 string(REPLACE ")=L=\"," "\n" _reg_text "${_reg_text}")
 set(_reg_ok TRUE)
@@ -532,6 +537,16 @@ if(OLLAMA_RUNNER_DIR)
 
         # Find the actual ggml-cuda target to get its runtime dependencies
         if(TARGET ggml-cuda)
+            # cudart64_12.dll omits the minor version, and ggml's ARCHS list
+            # doesn't distinguish machine code from PTX-only targets.
+            get_target_property(_cuda_archs ggml-cuda CUDA_ARCHITECTURES)
+            list(JOIN _cuda_archs "\",\"" _cuda_archs)
+            file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cuda.json"
+                "{\"major\":${CUDAToolkit_VERSION_MAJOR},\"minor\":${CUDAToolkit_VERSION_MINOR},"
+                "\"architectures\":[\"${_cuda_archs}\"]}\n")
+            install(FILES "${CMAKE_CURRENT_BINARY_DIR}/cuda.json"
+                DESTINATION "${_base_dest}/${OLLAMA_RUNNER_DIR}" COMPONENT llama-server)
+
             install(TARGETS ggml-cuda
                 RUNTIME_DEPENDENCIES
                     DIRECTORIES ${_cuda_redist_dir} ${CUDAToolkit_BIN_DIR} ${CUDAToolkit_LIBRARY_DIR}

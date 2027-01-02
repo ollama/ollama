@@ -80,7 +80,7 @@ func TestRunThinkingNamesReachServer(t *testing.T) {
 // captureOutput redirects *target (os.Stdout or os.Stderr) to a pipe while fn
 // runs and returns everything written to it. The original file is restored
 // before captureOutput returns.
-func captureOutput(t *testing.T, target **os.File, fn func()) string {
+func captureOutput(t testing.TB, target **os.File, fn func()) string {
 	t.Helper()
 
 	old := *target

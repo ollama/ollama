@@ -151,7 +151,7 @@ func TestCodexAppCLIRestorePreservesSettingsAndHistory(t *testing.T) {
 			quitRequested := false
 			var calls []string
 			reopen := func() error {
-				if app.OllamaConfigured() || app.RestorePending() {
+				if app.OllamaConfigured() || codexAppRestorePending() {
 					t.Error("reopened before restoring the profile")
 				}
 				calls = append(calls, "open")
@@ -250,7 +250,7 @@ func TestCodexAppCLIRestorePreservesSettingsAndHistory(t *testing.T) {
 					t.Errorf("restore changed %s", name)
 				}
 			}
-			if app.OllamaConfigured() || app.RestorePending() {
+			if app.OllamaConfigured() || codexAppRestorePending() {
 				t.Fatal("restore left Ollama configuration or pending cleanup")
 			}
 		})
@@ -425,8 +425,8 @@ func TestCodexAppCLIRestoreLegacyQuit(t *testing.T) {
 				t.Fatalf("quit request did not target the owned legacy PID: %q, %v", request, readErr)
 			}
 			if mode == "exit" {
-				if err != nil || openCalls != 1 || app.OllamaConfigured() || app.RestorePending() {
-					t.Fatalf("restored legacy client: error %v, open calls %d, connected %v, pending %v", err, openCalls, app.OllamaConfigured(), app.RestorePending())
+				if err != nil || openCalls != 1 || app.OllamaConfigured() || codexAppRestorePending() {
+					t.Fatalf("restored legacy client: error %v, open calls %d, connected %v, pending %v", err, openCalls, app.OllamaConfigured(), codexAppRestorePending())
 				}
 				return
 			}
@@ -460,7 +460,7 @@ func TestCodexAppProfileChangeFinishesAfterCommit(t *testing.T) {
 		calls = append(calls, "commit")
 		close(cancel)
 		return nil
-	}, false, true)
+	}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -542,11 +542,10 @@ func TestCodexAppCLIRestoreFailureReopensRunningClient(t *testing.T) {
 }
 
 func TestCodexAppLateLegacyStartRequiresConsent(t *testing.T) {
-	for _, mode := range []string{"restore", "desktop update", "approved restore"} {
+	for _, mode := range []string{"restore", "approved restore"} {
 		t.Run(mode, func(t *testing.T) {
 			app, configPath, _ := codexAppCLIRestoreFixture(t)
 			before := codexAppRestoreFixtureFiles(t, configPath)
-			withCodexAppRouterHealth(t, func() error { return nil })
 			openCalls := 0
 			withCodexAppProcessHooks(t, func() bool { return false },
 				func() error { t.Error("regular app was closed"); return nil },
@@ -557,12 +556,7 @@ func TestCodexAppLateLegacyStartRequiresConsent(t *testing.T) {
 			codexAppProfileIsRunning = func(context.Context) (bool, error) { checks++; return checks > 1 && stops == 0, nil }
 			codexAppStopProfile = func(context.Context) error { stops++; return nil }
 			t.Cleanup(func() { codexAppProfileIsRunning, codexAppStopProfile = oldRunning, oldStop })
-			var err error
-			if mode == "desktop update" {
-				err = app.UpdateOllamaModelsFromDesktop("qwen3:8b", testLaunchModels("qwen3:8b"), false)
-			} else {
-				err = app.RestoreFromDesktop(mode == "approved restore")
-			}
+			err := app.restore(mode == "approved restore", nil, codexAppCLIExitTimeout())
 			if mode == "approved restore" {
 				if err != nil || stops != 1 || openCalls != 1 {
 					t.Fatalf("approved restore: error %v, stops %d, opens %d", err, stops, openCalls)
@@ -576,6 +570,22 @@ func TestCodexAppLateLegacyStartRequiresConsent(t *testing.T) {
 				t.Fatalf("changed files before consent (-before +after):\n%s", diff)
 			}
 		})
+	}
+}
+
+// deadlineOnClose is a context whose deadline passes when the channel closes.
+type deadlineOnClose <-chan struct{}
+
+func (c deadlineOnClose) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c deadlineOnClose) Done() <-chan struct{}       { return c }
+func (c deadlineOnClose) Value(any) any               { return nil }
+
+func (c deadlineOnClose) Err() error {
+	select {
+	case <-c:
+		return context.DeadlineExceeded
+	default:
+		return nil
 	}
 }
 
@@ -597,11 +607,6 @@ func codexAppBlockingCommand(t *testing.T, mode string) (string, chan struct{}, 
 exec "$OLLAMA_TEST_CODEX_COMMAND_EXE" -test.run='^TestCodexAppBlockedCommandHelper$'
 `
 	t.Cleanup(func() {
-		if mode == "timeout" {
-			if _, err := os.Stat(started); err != nil {
-				t.Errorf("timeout did not reach the blocked command: %v", err)
-			}
-		}
 		switch _, err := os.Stat(finished); {
 		case err == nil:
 			t.Error("blocked command ran to completion instead of being interrupted")
@@ -609,23 +614,30 @@ exec "$OLLAMA_TEST_CODEX_COMMAND_EXE" -test.run='^TestCodexAppBlockedCommandHelp
 			t.Errorf("check command completion: %v", err)
 		}
 	})
-	if mode == "timeout" {
-		// Leave room for earlier probes and the shell to start on a busy runner.
-		return script, nil, 2 * time.Second
-	}
-	cancel := make(chan struct{})
+	running := make(chan struct{})
 	go func() {
-		defer close(cancel)
-		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		defer close(running)
+		watchdog, stop := context.WithTimeout(t.Context(), time.Minute)
+		defer stop()
+		for watchdog.Err() == nil {
 			if _, err := os.Stat(started); err == nil {
 				return
 			}
 			time.Sleep(time.Millisecond)
 		}
-		t.Error("command did not start before the cancellation watchdog expired")
+		t.Error("command did not start")
 	}()
-	t.Cleanup(func() { <-cancel })
-	return script, cancel, -1
+	t.Cleanup(func() { <-running })
+	if mode == "cancel" {
+		return script, running, -1
+	}
+	// The deadline passes once the command runs, however long it takes to start.
+	oldWithTimeout := codexAppWithTimeout
+	codexAppWithTimeout = func(context.Context, time.Duration) (context.Context, context.CancelFunc) {
+		return deadlineOnClose(running), func() {}
+	}
+	t.Cleanup(func() { codexAppWithTimeout = oldWithTimeout })
+	return script, nil, codexAppExitTimeout
 }
 
 func TestCodexAppBlockedCommandHelper(t *testing.T) {
