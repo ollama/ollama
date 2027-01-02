@@ -1569,7 +1569,10 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 			resolved[i].Thinking = thinking.Clone()
 		}
 	}
-	if !slices.Contains([]string{"claude", "codex", "opencode", chatGPTIntegrationName, codexAppIntegrationName}, integration) {
+	if !slices.Contains([]string{"claude", "codex", "opencode", "openclaw", chatGPTIntegrationName, codexAppIntegrationName}, integration) {
+		return resolved
+	}
+	if c.apiClient == nil {
 		return resolved
 	}
 	showCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1582,8 +1585,20 @@ func (c *launcherClient) resolveRunModels(ctx context.Context, integration strin
 				continue
 			}
 		}
+		if integration == "openclaw" && len(resolved[i].Capabilities) > 0 {
+			continue
+		}
 		if showCtx.Err() == nil {
 			if show, err := c.apiClient.Show(showCtx, &api.ShowRequest{Model: resolved[i].Name}); err == nil {
+				if len(resolved[i].Capabilities) == 0 && len(show.Capabilities) > 0 {
+					resolved[i].Capabilities = append([]modelpkg.Capability(nil), show.Capabilities...)
+					resolved[i].ToolCapable = slices.Contains(resolved[i].Capabilities, modelpkg.CapabilityTools)
+				}
+				if resolved[i].ContextLength <= 0 {
+					if contextLength, ok := modelInfoContextLength(show.ModelInfo); ok {
+						resolved[i].ContextLength = contextLength
+					}
+				}
 				if show.Thinking.Valid() {
 					resolved[i].Thinking = show.Thinking.Clone()
 				}
