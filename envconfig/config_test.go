@@ -40,6 +40,10 @@ func TestHost(t *testing.T) {
 		"https port":          {"https://1.2.3.4:4321", "https://1.2.3.4:4321"},
 		"proxy path":          {"https://example.com/ollama", "https://example.com:443/ollama"},
 		"ollama.com":          {"ollama.com", "https://ollama.com:443"},
+		"https upper":         {"HTTPS://example.com", "https://example.com:443"},
+		"http mixed":          {"Http://1.2.3.4", "http://1.2.3.4:80"},
+		"https upper port":    {"HTTPS://1.2.3.4:4321", "https://1.2.3.4:4321"},
+		"ollama.com upper":    {"OLLAMA.COM", "https://ollama.com:443"},
 	}
 
 	for name, tt := range cases {

@@ -24,10 +24,15 @@ func Host() *url.URL {
 
 	s := strings.TrimSpace(Var("OLLAMA_HOST"))
 	scheme, hostport, ok := strings.Cut(s, "://")
+	if ok {
+		// URL schemes are case-insensitive, so "HTTPS://host" must get the
+		// https default port instead of falling through to the Ollama port.
+		scheme = strings.ToLower(scheme)
+	}
 	switch {
 	case !ok:
 		scheme, hostport = "http", s
-		if s == "ollama.com" {
+		if strings.EqualFold(s, "ollama.com") {
 			scheme, hostport = "https", "ollama.com:443"
 		}
 	case scheme == "http":
