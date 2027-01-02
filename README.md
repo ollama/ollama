@@ -227,7 +227,7 @@ console.log(response.message.content);
 - [AI Toolkit for VS Code](https://aka.ms/ai-tooklit/ollama-docs) - Microsoft-official VS Code extension
 - [Open Interpreter](https://docs.openinterpreter.com/language-model-setup/local-models/ollama) - Natural language interface for computers
 - [oxi](https://github.com/maziluiosif/oxi) - Native Rust desktop coding agent with editor, Git panel and terminal
-- [ProletariaLLM](https://github.com/tib019/proletaria-llm) - Windows coding agent with persistent agent teams and review before merge (German UI)
+- [ProletariaLLM](https://github.com/tib019/proletaria-llm) - Windows coding agent with persistent agent teams and review before merge (English and German UI)
 
 ### Libraries & SDKs
 
