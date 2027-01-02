@@ -312,7 +312,7 @@ func parseSkill(path, directoryName string) (Skill, error) {
 }
 
 func parseSkillContent(path, directoryName, input string) (Skill, error) {
-	instructions := strings.TrimSpace(input)
+	instructions := strings.TrimSpace(strings.TrimPrefix(input, "\ufeff"))
 	if instructions == "" {
 		return Skill{}, fmt.Errorf("skill %q: %s is empty", directoryName, skillFilename)
 	}

@@ -45,6 +45,17 @@ func TestDiscoverAndLoadSkills(t *testing.T) {
 	}
 }
 
+func TestParseSkillContentWithUTF8BOM(t *testing.T) {
+	const input = "\ufeff---\r\nname: demo\r\ndescription: Test skill.\r\n---\r\nKeep the \ufeff in the body.\r\n"
+	skill, err := parseSkillContent(skillFilename, "demo", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skill.Description != "Test skill." || skill.Instructions != "Keep the \ufeff in the body." {
+		t.Fatalf("skill = %#v", skill)
+	}
+}
+
 func TestDiscoverSkillsSkipsMalformedEntries(t *testing.T) {
 	dir := t.TempDir()
 	writeCatalogSkill(t, dir, "valid", "do the useful thing")
