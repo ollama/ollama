@@ -169,7 +169,17 @@ docker build --build-arg FLAVOR=rocm .
 
 ## Running tests
 
-To run tests, use `go test`:
+On macOS and Windows, build the desktop UI from the repository root before
+running the tests. The Go UI package embeds `app/ui/app/dist`, which is not
+present in a fresh checkout. Skip this step on Linux, where that package is
+not included in the test build.
+
+```shell
+npm --prefix app/ui/app ci
+npm --prefix app/ui/app run build
+```
+
+Then run the Go tests from the repository root:
 
 ```shell
 go test ./...
