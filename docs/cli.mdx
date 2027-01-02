@@ -126,6 +126,22 @@ ollama rm gemma4
 ollama ls
 ```
 
+### Inspect a model
+
+Use a name from `ollama ls` to see the model's architecture, context length, and capabilities.
+
+```
+ollama show gemma4
+```
+
+To see how the model was configured, print its [Modelfile](/modelfile).
+
+```
+ollama show --modelfile gemma4
+```
+
+To inspect a single part of the model, use one of `--parameters`, `--system`, `--template`, or `--license` in place of `--modelfile`.
+
 ### Sign in to Ollama
 
 ```
