@@ -6,12 +6,16 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/store"
 )
 
@@ -292,6 +296,71 @@ func TestRetrySettingsAfterConfigReadFailure(t *testing.T) {
 	}
 }
 
+// TestRestartWaits checks Ollama starts again for a setting only once a reply is
+// done, and that a download goes on after it.
+func TestRestartWaits(t *testing.T) {
+	finish, cut, pulling := make(chan struct{}), make(chan struct{}), make(chan int, 2)
+	pulls := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/show":
+			fmt.Fprint(w, `{"capabilities":["completion"]}`)
+		case "/api/chat":
+			var req api.ChatRequest
+			json.NewDecoder(r.Body).Decode(&req)
+			if len(req.Messages) > 0 && req.Messages[0].Content != namePrompt {
+				fmt.Fprintln(w, `{"message":{"role":"assistant","content":"Once"},"done":false}`)
+				w.(http.Flusher).Flush()
+				<-finish
+			}
+			fmt.Fprintln(w, `{"message":{"role":"assistant","content":" upon a time."},"done":true,"done_reason":"stop"}`)
+		case "/api/pull":
+			pulls++
+			pulling <- pulls
+			if pulls == 1 {
+				<-cut
+				panic(http.ErrAbortHandler)
+			}
+			fmt.Fprintln(w, `{"status":"success"}`)
+		}
+	}))
+	defer ts.Close()
+	answer := sync.OnceFunc(func() { close(finish) })
+	defer answer()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	restarted := make(chan struct{})
+	s.Host.RestartServer = func() {
+		close(restarted)
+		close(cut)
+	}
+
+	download := s.pull("gemma4:e4b", false)
+	<-pulling
+	c := handle[Summary](t, s, "chat.new", nil)
+	handle[any](t, s, "chat.send", map[string]string{"id": c.ID, "text": "a story"})
+	waitFor(t, s, c.ID, func(b Block) bool { return b.Kind == "text" })
+	if o := handle[Ollama](t, s, "ollama.set", map[string]any{"ollama": map[string]bool{"expose": true}}); !o.Waiting {
+		t.Error("the change doesn't say it waits")
+	}
+	select {
+	case <-restarted:
+		t.Fatal("Ollama started again during a reply")
+	case <-time.After(50 * time.Millisecond):
+	}
+	answer()
+	waitDone(t, s, c.ID)
+	<-restarted
+	<-download.done
+	if download.err != nil || len(pulling) != 1 {
+		t.Errorf("the download didn't go on: %v", download.err)
+	}
+	if o := handle[Ollama](t, s, "ollama.get", nil); o.Waiting {
+		t.Error("the change still waits")
+	}
+}
+
 // TestRestarts checks Ollama starts again only for what it reads as it starts.
 func TestRestarts(t *testing.T) {
 	ts := httptest.NewServer(&model{})
@@ -321,6 +390,10 @@ func TestRestarts(t *testing.T) {
 		tt.change(&o)
 		was := restarts
 		handle[any](t, s, "ollama.set", map[string]any{"ollama": o})
+		if err := s.chats.client.answering.Acquire(t.Context(), everything); err != nil {
+			t.Fatal(err)
+		}
+		s.chats.client.answering.Release(everything)
 		if (restarts > was) != tt.want {
 			t.Errorf("changing %s: %d restarts", tt.what, restarts-was)
 		}

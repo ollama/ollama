@@ -60,7 +60,7 @@ func (s *Server) nameChat(id string) {
 	stream := false
 	var out strings.Builder
 	var why string
-	err := s.Client.Chat(ctx, &api.ChatRequest{
+	err := s.chats.client.Chat(ctx, &api.ChatRequest{
 		Model: model,
 		Messages: []api.Message{
 			{Role: "system", Content: namePrompt},

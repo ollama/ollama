@@ -502,6 +502,7 @@ export async function setOllama(change: Partial<Ollama> | "reset") {
   try {
     const saved = await write;
     if (writing === write) keep("ollama", saved);
+    return saved;
   } catch (err) {
     if (writing === write) {
       writing = undefined;

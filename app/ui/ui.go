@@ -106,6 +106,10 @@ type Server struct {
 	// Page calls run concurrently. Each settings change reads and replaces
 	// the same row, then applies it to the chats and host in that order.
 	settingsMu sync.Mutex
+	// restarts counts the times Ollama has started again for a setting, and
+	// restartDue is set while it waits to.
+	restarts   atomic.Int64
+	restartDue atomic.Bool
 
 	mu sync.Mutex
 	// page is the page the app asked to show, until the page asks.
@@ -589,7 +593,7 @@ func (s *Server) warm(model string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := s.Client.Chat(ctx, &api.ChatRequest{Model: model}, func(api.ChatResponse) error { return nil }); err != nil {
+	if err := s.chats.client.Chat(ctx, &api.ChatRequest{Model: model}, func(api.ChatResponse) error { return nil }); err != nil {
 		slog.Debug("couldn't load the model early", "model", model, "error", err)
 	}
 }
@@ -801,7 +805,7 @@ func (s *Server) download(ctx context.Context, name string, p *pull) {
 			s.Events.Emit("model.pull", fields)
 		}
 	}
-	err := s.Client.Pull(ctx, &api.PullRequest{Model: name}, func(r api.ProgressResponse) error {
+	progress := func(r api.ProgressResponse) error {
 		if r.Digest != "" {
 			done[r.Digest], total[r.Digest] = r.Completed, r.Total
 		}
@@ -814,7 +818,17 @@ func (s *Server) download(ctx context.Context, name string, p *pull) {
 		s.mu.Unlock()
 		tell(map[string]any{"completed": c, "total": max(t, size)})
 		return nil
-	})
+	}
+	var err error
+	// It goes on from where it was if Ollama starts again for a setting.
+	for {
+		n := s.restarts.Load()
+		awaitOllama(ctx, s.Client)
+		err = s.Client.Pull(ctx, &api.PullRequest{Model: name}, progress)
+		if err == nil || ctx.Err() != nil || n == s.restarts.Load() {
+			break
+		}
+	}
 	fields := map[string]any{"done": true}
 	if err != nil {
 		why := pullError(err.Error())

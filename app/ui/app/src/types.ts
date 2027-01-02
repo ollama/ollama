@@ -211,6 +211,8 @@ export type Ollama = {
   contextLength: number;
   defaultContextLength?: number;
   autoUpdate: boolean;
+  // waiting says a change applies once the replies under way are done.
+  waiting?: boolean;
 };
 
 // Model is one of the model menu's (catalog.Model).
