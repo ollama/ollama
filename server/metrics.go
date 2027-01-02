@@ -24,6 +24,8 @@ func isInferenceRoute(method, path string) bool {
 	switch path {
 	case "/api/generate", "/api/chat", "/api/embed", "/api/embeddings":
 		return true
+	case "/v1/messages/count_tokens":
+		return false // only estimates, without a model
 	default:
 		return method == http.MethodPost && strings.HasPrefix(path, "/v1/")
 	}

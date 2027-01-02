@@ -179,6 +179,29 @@ func TestMetricsRequests(t *testing.T) {
 	}
 }
 
+// Counting tokens only makes an estimate. No model runs, and the model may be a cloud one.
+func TestMetricsLeaveOutTokenCounts(t *testing.T) {
+	srv := newMetricsServer(t, &Server{sched: InitScheduler(t.Context())})
+	before, _ := scrapeMetrics(t, srv)
+	for _, tt := range []struct {
+		models, body string
+		want         int
+	}{
+		{`{"claude-opus-5":"test:cloud"}`, `{"model":"claude-opus-5","messages":[{"role":"user","content":"hi"}]}`, http.StatusOK},
+		{`{"claude-opus-5":"test:cloud"}`, `{`, http.StatusBadRequest},
+		{"", `{"model":"test","messages":[{"role":"user","content":"hi"}]}`, http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(tt.body))
+		req.Header.Set("X-Ollama-Models", tt.models)
+		w := httptest.NewRecorder()
+		srv.Config.Handler.ServeHTTP(w, req)
+		require.Equal(t, tt.want, w.Code)
+
+		after, _ := scrapeMetrics(t, srv)
+		require.Equal(t, before, after)
+	}
+}
+
 func TestMetricsKeepUploadCleanup(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
