@@ -70,6 +70,7 @@ export function Settings() {
 
   // reset puts every setting on the page back as it was at first.
   const reset = async () => {
+    if (!confirm("Reset all settings to their defaults?")) return;
     setResetting(true);
     try {
       const { waiting } = await setOllama("reset");
