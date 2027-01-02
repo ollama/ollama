@@ -151,7 +151,44 @@ func (l cacheLayout) writeTo(w io.Writer) {
 	}
 }
 
-func cacheIdentity(m *manifest.Manifest, c *prefixCache, layout cacheLayout) (string, string, error) {
+// cacheSource ties a namespace to the model store whose blob lifetime owns it.
+// Different stores cannot share this association: removing one store's final
+// alias must not invalidate checkpoints still owned by another store.
+type cacheSource struct {
+	Blobs   string   `json:"blobs"`
+	Digests []string `json:"digests"`
+}
+
+func cacheModelSource(m *manifest.Manifest) (cacheSource, error) {
+	blobs, err := filepath.Abs(filepath.Join(envconfig.Models(), "blobs"))
+	if err != nil {
+		return cacheSource{}, err
+	}
+	blobs, err = filepath.EvalSymlinks(blobs)
+	if err != nil {
+		return cacheSource{}, err
+	}
+	source := cacheSource{Blobs: blobs}
+	// Inline and legacy manifests need not have a manifest blob. Only record
+	// one that exists; the required layer blobs cover those older layouts.
+	digest := "sha256:" + m.SelectedDigest()
+	if info, err := os.Stat(filepath.Join(blobs, strings.ReplaceAll(digest, ":", "-"))); err == nil && info.Mode().IsRegular() {
+		source.Digests = append(source.Digests, digest)
+		return source, nil
+	}
+	for _, layer := range append([]manifest.Layer{m.Config}, m.Layers...) {
+		if layer.Digest == "" {
+			continue
+		}
+		if err := manifest.ValidateDigest(layer.Digest); err != nil {
+			return cacheSource{}, err
+		}
+		source.Digests = append(source.Digests, layer.Digest)
+	}
+	return source, nil
+}
+
+func cacheIdentity(m *manifest.Manifest, c *prefixCache, layout cacheLayout, source cacheSource) (string, string, error) {
 	runtimeID, err := nativeCacheIdentity()
 	if err != nil {
 		return "", "", err
@@ -162,6 +199,7 @@ func cacheIdentity(m *manifest.Manifest, c *prefixCache, layout cacheLayout) (st
 	if err := json.NewEncoder(h).Encode(m); err != nil {
 		return "", "", err
 	}
+	_ = json.NewEncoder(h).Encode(source)
 	fmt.Fprintln(h, c.draftLookahead, mlx.GPUIsAvailable(), envconfig.Var("MLX_ENABLE_TF32"))
 	layout.writeTo(h)
 	for _, layer := range c.caches {

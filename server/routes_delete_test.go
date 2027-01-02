@@ -132,3 +132,39 @@ func TestDeleteCloudSourceNormalizesToLegacyName(t *testing.T) {
 
 	checkManifestFiles(t)
 }
+
+func TestDeleteQueuesCacheCleanupAfterLastAlias(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_NOPRUNE", "")
+	name := model.ParseName("cache-delete-a")
+	if err := manifest.WriteManifest(name, manifest.Layer{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := manifest.ReadManifestData(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.WriteManifestData(model.ParseName("cache-delete-b"), data); err != nil {
+		t.Fatal(err)
+	}
+	s := Server{sched: &Scheduler{cachePruneCh: make(chan struct{}, 1)}}
+	w := createRequest(t, s.DeleteHandler, api.DeleteRequest{Model: "cache-delete-a"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("first alias removal: %d %s", w.Code, w.Body.String())
+	}
+	select {
+	case <-s.sched.cachePruneCh:
+		t.Fatal("alias removal queued cleanup without removing any blob")
+	default:
+	}
+	w = createRequest(t, s.DeleteHandler, api.DeleteRequest{Model: "cache-delete-b"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("final alias removal: %d %s", w.Code, w.Body.String())
+	}
+	select {
+	case <-s.sched.cachePruneCh:
+	default:
+		t.Fatal("final alias removal did not queue cleanup")
+	}
+}

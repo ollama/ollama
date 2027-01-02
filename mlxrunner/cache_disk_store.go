@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/envconfig"
+	"github.com/ollama/ollama/manifest"
 )
 
 // cacheDiskStore coordinates reservations and eviction across runners. A shared
@@ -107,6 +110,69 @@ func (s *cacheDiskStore) close() {
 		s.lease.Close()
 		s.lease = nil
 	}
+}
+
+func (s *cacheDiskStore) recordSource(ctx context.Context, source cacheSource) error {
+	data, _ := json.Marshal(source)
+	guard, err := s.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer guard.Close()
+	f, err := os.CreateTemp(s.dir, ".pending-model-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filepath.Join(s.dir, ".model"))
+}
+
+// Missing or unreadable metadata keeps the ordinary TTL policy. In particular,
+// an unavailable model disk is not evidence that a model was deleted.
+func removedCacheModel(ctx context.Context, dir string) bool {
+	path := filepath.Join(dir, ".model")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxCheckpointMetadata {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var source cacheSource
+	data, err := io.ReadAll(io.LimitReader(f, maxCheckpointMetadata+1))
+	if err != nil || len(data) > maxCheckpointMetadata || json.Unmarshal(data, &source) != nil || !filepath.IsAbs(source.Blobs) || len(source.Digests) == 0 {
+		return false
+	}
+	for _, digest := range source.Digests {
+		if ctx.Err() != nil || manifest.ValidateDigest(digest) != nil {
+			return false
+		}
+	}
+	if info, err := os.Stat(source.Blobs); err != nil || !info.IsDir() {
+		return false
+	}
+	for _, digest := range source.Digests {
+		if ctx.Err() != nil {
+			return false
+		}
+		_, err := os.Stat(filepath.Join(source.Blobs, strings.ReplaceAll(digest, ":", "-")))
+		if os.IsNotExist(err) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+	}
+	return false
 }
 
 func (s *cacheDiskStore) lock(ctx context.Context) (*os.File, error) {
@@ -232,6 +298,9 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 		}
 		// Cleanup is best effort: entries missed by this scan or shutdown are
 		// reconsidered on the next cleanup pass or server start.
+		// Only global cleanup checks model lifetime. Write admission must not
+		// scan every inactive model's source files, especially on slow disks.
+		removed := s.dir == "" && removable && removedCacheModel(ctx, base)
 		entries, err := os.ReadDir(base)
 		if err != nil {
 			return false, err
@@ -266,6 +335,9 @@ func (s *cacheDiskStore) trim(ctx context.Context, bytes int64, current bool) (b
 				}
 				if info.Size() < 0 || info.Size() > math.MaxInt64-used {
 					return false, fmt.Errorf("invalid KV storage size")
+				}
+				if removed && removeCacheCheckpoint(name, time.Time{}) {
+					continue
 				}
 				used += info.Size()
 				victims = append(victims, victim{name, info.Size(), info.ModTime()})

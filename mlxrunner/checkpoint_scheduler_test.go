@@ -22,14 +22,67 @@ import (
 	"github.com/ollama/ollama/mlxrunner/sample"
 )
 
-func testRunnerCheckpoints(dir string) *runnerCheckpoints {
-	return &runnerCheckpoints{manifest: &manifest.Manifest{}, dir: dir, ready: make(chan struct{}, 1), stores: make(map[string]*checkpointCache), idleAge: time.Hour, diskTTL: checkpointDiskTTL}
+func testRunnerCheckpoints(m *manifest.Manifest, dir string) *runnerCheckpoints {
+	return &runnerCheckpoints{manifest: m, dir: dir, ready: make(chan struct{}, 1), stores: make(map[string]*checkpointCache), idleAge: time.Hour, diskTTL: checkpointDiskTTL}
+}
+
+func TestCheckpointSourceMetadataFailureStillSaves(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
+	ctx := t.Context()
+	root := t.TempDir()
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		mlx.Scoped(func() {
+			c := newPrefixCache(checkpointTestCaches())
+			defer c.close()
+			s := c.beginScore([]int32{1, 2, 3}, nil)
+			checkpointTestFeed(c.caches, s.remaining)
+			s.close()
+			p := testRunnerCheckpoints(cacheManifest, root)
+			defer p.close()
+			source, err := cacheModelSource(cacheManifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtimeID, modelID, err := cacheIdentity(cacheManifest, c, p.layout, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A directory makes source publication fail even when tests run
+			// as a user who can bypass ordinary file permission restrictions.
+			dir := filepath.Join(p.dir, runtimeID+"-"+modelID)
+			if err := os.MkdirAll(filepath.Join(dir, ".model"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			d := p.open(c)
+			if d == nil {
+				t.Fatal("source metadata failure disabled disk persistence")
+			}
+			if removedCacheModel(ctx, dir) {
+				t.Fatal("unavailable source metadata authorized model-removal cleanup")
+			}
+			node := c.activePath[len(c.activePath)-1]
+			p.completed(s)
+			r := &Runner{checkpoints: p}
+			if err := r.flushCheckpoints(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if len(d.saved) != 1 || !d.saved[0].record.matchesNode(node) {
+				t.Fatal("checkpoint was not saved after source metadata failure")
+			}
+			if _, err := os.Stat(d.saved[0].file.Path()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
 }
 
 func TestCheckpointWakeDeadlines(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, name := range []string{"coalesce", "failed", "idle", "warm", "writing", "immediate"} {
 		t.Run(name, func(t *testing.T) {
-			p := testRunnerCheckpoints(t.TempDir())
+			p := testRunnerCheckpoints(cacheManifest, t.TempDir())
 			c := newPrefixCache(nil)
 			c.ensureRoot()
 			tip := c.root.appendChild([]trieKey{1}, 1)
@@ -97,9 +150,11 @@ func TestCheckpointCompletionBeforeWait(t *testing.T) {
 }
 
 func TestCheckpointIdleSchedulerWrites(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	worker := mlxtest.Worker(t)
 	root := t.TempDir()
-	r := &Runner{Model: &cachedRowTestModel{}, parallel: 1, Requests: make(chan queuedRequest), mlxThread: worker, checkpoints: testRunnerCheckpoints(root)}
+	r := &Runner{Model: &cachedRowTestModel{}, parallel: 1, Requests: make(chan queuedRequest), mlxThread: worker, checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- (&batchScheduler{r: r}).run(ctx, ctx.Done()) }()
@@ -151,6 +206,8 @@ func TestCheckpointIdleSchedulerWrites(t *testing.T) {
 }
 
 func TestCheckpointAbortDrainsIO(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, phase := range []string{"open", "write", "publish"} {
 		t.Run(phase, func(t *testing.T) {
 			root := t.TempDir()
@@ -163,7 +220,7 @@ func TestCheckpointAbortDrainsIO(t *testing.T) {
 					s := c.beginScore([]int32{1, 2, 3}, nil)
 					checkpointTestFeed(c.caches, s.remaining)
 					s.close()
-					p := testRunnerCheckpoints(root)
+					p := testRunnerCheckpoints(cacheManifest, root)
 					defer p.close()
 					d := p.open(c)
 					if err := d.start(c, c.activePath[len(c.activePath)-1], nil); err != nil {
@@ -195,7 +252,7 @@ func TestCheckpointAbortDrainsIO(t *testing.T) {
 					}
 					var files int
 					for _, entry := range entries {
-						if entry.Name() == ".active" {
+						if entry.Name() == ".active" || entry.Name() == ".model" {
 							continue
 						}
 						if phase != "publish" || filepath.Ext(entry.Name()) != ".kv" {
@@ -218,6 +275,8 @@ func TestCheckpointAbortDrainsIO(t *testing.T) {
 }
 
 func TestCheckpointFlushSkipsCompactedNodes(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	root := t.TempDir()
@@ -228,7 +287,7 @@ func TestCheckpointFlushSkipsCompactedNodes(t *testing.T) {
 			session := c.beginScore([]int32{1, 2, 3}, nil)
 			checkpointTestFeed(c.caches, session.remaining)
 			session.close()
-			r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+			r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 			defer r.checkpoints.close()
 			r.checkpoints.completed(session)
 			q := r.checkpoints.current(c)
@@ -244,6 +303,8 @@ func TestCheckpointFlushSkipsCompactedNodes(t *testing.T) {
 }
 
 func TestCheckpointFlushDuringCompaction(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, target := range []string{"prompt", "reply", "published-prompt"} {
 		t.Run(target, func(t *testing.T) {
 			ctx := t.Context()
@@ -256,7 +317,7 @@ func TestCheckpointFlushDuringCompaction(t *testing.T) {
 					s.schedulePrefillSnapshots([]int{4})
 					checkpointTestFeed(c.caches, s.remaining)
 					s.close()
-					r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+					r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 					defer r.checkpoints.close()
 					r.checkpoints.completed(s)
 					<-r.checkpoints.ready
@@ -309,9 +370,11 @@ func TestCheckpointFlushDuringCompaction(t *testing.T) {
 }
 
 func TestCheckpointSchedulerShutdown(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	worker := mlxtest.Worker(t)
 	root := t.TempDir()
-	r := &Runner{Model: &cachedRowTestModel{}, parallel: 1, Requests: make(chan queuedRequest), mlxThread: worker, checkpoints: testRunnerCheckpoints(root)}
+	r := &Runner{Model: &cachedRowTestModel{}, parallel: 1, Requests: make(chan queuedRequest), mlxThread: worker, checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -346,7 +409,7 @@ func TestCheckpointSchedulerShutdown(t *testing.T) {
 	}
 	if err := worker.Do(context.Background(), func() error {
 		r.checkpoints.close()
-		r.checkpoints = testRunnerCheckpoints(root)
+		r.checkpoints = testRunnerCheckpoints(cacheManifest, root)
 		defer r.checkpoints.close()
 		c := newPrefixCache(append(r.Model.NewCaches(), cache.NewHiddenCache()))
 		defer c.close()
@@ -381,6 +444,8 @@ func TestCheckpointSchedulerShutdown(t *testing.T) {
 }
 
 func TestCheckpointGenerationSchedulerRestart(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	stepOneLayer(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -391,7 +456,7 @@ func TestCheckpointGenerationSchedulerRestart(t *testing.T) {
 			for round := range 2 {
 				tok := newTestTokenizer(t, []int32{7})
 				m := &schedulingModel{fakeMTPModel: fakeMTPModel{tok: tok}}
-				r := &Runner{Model: m, Tokenizer: tok, Sampler: sample.New(4096), parallel: 2, checkpoints: testRunnerCheckpoints(root)}
+				r := &Runner{Model: m, Tokenizer: tok, Sampler: sample.New(4096), parallel: 2, checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 				s := &batchScheduler{r: r, slots: make([]*batchSlot, 2)}
 				req := request{Ctx: context.Background(), Tokens: slices.Repeat([]int32{2}, 12), Responses: make(chan CompletionResponse, 32), CompletionRequest: CompletionRequest{Options: api.Options{NumPredict: 3}}, SamplerOpts: sample.Options{Temperature: 0}}
 				mlx.Scoped(func() { s.admit(req) })
@@ -493,6 +558,8 @@ func TestCheckpointGenerationSchedulerRestart(t *testing.T) {
 }
 
 func TestCheckpointReadoutSchedulerRestart(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	root := t.TempDir()
@@ -501,7 +568,7 @@ func TestCheckpointReadoutSchedulerRestart(t *testing.T) {
 			var baseline []float32
 			for round := range 2 {
 				m := &cachedRowTestModel{}
-				r := &Runner{Model: m, parallel: 2, checkpoints: testRunnerCheckpoints(root)}
+				r := &Runner{Model: m, parallel: 2, checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 				s := &batchScheduler{r: r, slots: make([]*batchSlot, 2)}
 				input := &model.PreparedRequest{Tokens: []int32{1, 2, 3, 4, 5}}
 				var state *evaluationState
@@ -539,6 +606,8 @@ func TestCheckpointReadoutSchedulerRestart(t *testing.T) {
 }
 
 func TestCheckpointFlushCancellation(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	root := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -549,7 +618,7 @@ func TestCheckpointFlushCancellation(t *testing.T) {
 			s := c.beginScore([]int32{1, 2, 3}, nil)
 			checkpointTestFeed(c.caches, s.remaining)
 			s.close()
-			r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+			r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 			defer r.checkpoints.close()
 			r.checkpoints.completed(s)
 			canceled, stop := context.WithCancel(ctx)
@@ -584,6 +653,8 @@ func TestCheckpointFlushCancellation(t *testing.T) {
 }
 
 func TestCheckpointFlushDiskLimit(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, phase := range []string{"admission", "write"} {
 		t.Run(phase, func(t *testing.T) {
 			root := t.TempDir()
@@ -596,7 +667,7 @@ func TestCheckpointFlushDiskLimit(t *testing.T) {
 					s := c.beginScore([]int32{1, 2, 3}, nil)
 					checkpointTestFeed(c.caches, s.remaining)
 					s.close()
-					r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+					r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 					defer r.checkpoints.close()
 					r.checkpoints.completed(s)
 					d := r.checkpoints.open(c)
@@ -644,6 +715,8 @@ func TestCheckpointFlushDiskLimit(t *testing.T) {
 }
 
 func TestCheckpointFlushContinuesAfterFailure(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, phase := range []string{"admission", "write"} {
 		t.Run(phase, func(t *testing.T) {
 			root := t.TempDir()
@@ -651,7 +724,7 @@ func TestCheckpointFlushContinuesAfterFailure(t *testing.T) {
 			defer cancel()
 			mlxtest.Run(t, func(t *mlxtest.T) {
 				mlx.Scoped(func() {
-					r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+					r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 					defer r.checkpoints.close()
 					var saves []*pendingCheckpoint
 					for _, layers := range [][]cache.Cache{{cache.NewKVCache()}, checkpointTestCaches()} {
@@ -688,6 +761,8 @@ func TestCheckpointFlushContinuesAfterFailure(t *testing.T) {
 }
 
 func TestCheckpointReleaseKeepsUnsavedBranch(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	root := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -695,7 +770,7 @@ func TestCheckpointReleaseKeepsUnsavedBranch(t *testing.T) {
 		mlx.Scoped(func() {
 			c := newPrefixCache(checkpointTestCaches())
 			defer c.close()
-			r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+			r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 			defer r.checkpoints.close()
 			for i, tokens := range [][]int32{{1, 2, 3}, {1, 20, 30}} {
 				s := c.beginScore(tokens, nil)
@@ -733,6 +808,8 @@ func TestCheckpointReleaseKeepsUnsavedBranch(t *testing.T) {
 }
 
 func TestCheckpointReleaseSavedBranches(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, state := range []string{"saved", "removed", "different_prefix", "prefix_only", "longer_only"} {
 		t.Run(state, func(t *testing.T) {
 			root := t.TempDir()
@@ -742,7 +819,7 @@ func TestCheckpointReleaseSavedBranches(t *testing.T) {
 				mlx.Scoped(func() {
 					c := newPrefixCache(checkpointTestCaches())
 					defer c.close()
-					r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+					r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 					defer r.checkpoints.close()
 					conversations := [][]int32{{1, 2, 3}, {1, 20, 30}}
 					var history *savedCheckpoint
@@ -821,6 +898,8 @@ func TestCheckpointReleaseSavedBranches(t *testing.T) {
 }
 
 func TestCheckpointIdleAfterDiskEviction(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, removal := range []string{"none", "budget", "peer"} {
 		t.Run(removal, func(t *testing.T) {
 			root := t.TempDir()
@@ -833,7 +912,7 @@ func TestCheckpointIdleAfterDiskEviction(t *testing.T) {
 					s := c.beginScore([]int32{1, 2, 3}, nil)
 					checkpointTestFeed(c.caches, s.remaining)
 					s.close()
-					r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+					r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 					defer r.checkpoints.close()
 					r.checkpoints.completed(s)
 					if err := r.flushCheckpoints(ctx); err != nil {
@@ -876,12 +955,14 @@ func TestCheckpointIdleAfterDiskEviction(t *testing.T) {
 }
 
 func TestCheckpointPressureReclaimsSavedIdle(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	root := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
-			r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+			r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 			defer r.checkpoints.close()
 			var caches []*prefixCache
 			for i := range 3 {
@@ -936,6 +1017,8 @@ func TestCheckpointPressureReclaimsSavedIdle(t *testing.T) {
 }
 
 func TestCheckpointRetentionPolicyReclaimsSavedIdle(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	root := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -943,7 +1026,7 @@ func TestCheckpointRetentionPolicyReclaimsSavedIdle(t *testing.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("adaptive retention is enabled on Metal")
 		}
-		r := &Runner{parallel: 2, checkpoints: testRunnerCheckpoints(root)}
+		r := &Runner{parallel: 2, checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 		defer r.checkpoints.close()
 		scheduler := &batchScheduler{r: r, snapshotWorkspace: math.MaxInt64 / 2}
 		defer func() {
@@ -985,6 +1068,8 @@ func TestCheckpointRetentionPolicyReclaimsSavedIdle(t *testing.T) {
 }
 
 func TestCheckpointRetentionPressure(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, tc := range []struct {
 		name       string
 		pressure   discover.PressureLevel
@@ -1002,7 +1087,7 @@ func TestCheckpointRetentionPressure(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			mlxtest.Run(t, func(t *mlxtest.T) {
-				r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+				r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 				defer r.checkpoints.close()
 				var caches []*prefixCache
 				for i := range 2 {
@@ -1046,13 +1131,15 @@ func TestCheckpointRetentionPressure(t *testing.T) {
 }
 
 func TestCheckpointWarningPrunesOldHistory(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	root := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		c := nativeRetentionHistory()
 		defer c.close()
-		r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+		r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 		defer r.checkpoints.close()
 		r.checkpoints.completed(&cacheSession{cache: c})
 		if err := r.flushCheckpoints(ctx); err != nil {
@@ -1091,6 +1178,8 @@ func TestCheckpointCriticalPressureWithoutDisk(t *testing.T) {
 }
 
 func TestCheckpointPressureDrainsPending(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, disk := range []string{"available", "locked", "full"} {
 		t.Run(disk, func(t *testing.T) {
 			root := t.TempDir()
@@ -1103,7 +1192,7 @@ func TestCheckpointPressureDrainsPending(t *testing.T) {
 					s := c.beginScore([]int32{1, 2, 3}, nil)
 					checkpointTestFeed(c.caches, s.remaining)
 					s.close()
-					r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+					r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 					defer r.checkpoints.close()
 					r.checkpoints.completed(s)
 					d := r.checkpoints.open(c)
@@ -1146,6 +1235,8 @@ func TestCheckpointPressureDrainsPending(t *testing.T) {
 }
 
 func TestCheckpointReclamationWaitsForReply(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	root := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -1158,7 +1249,7 @@ func TestCheckpointReclamationWaitsForReply(t *testing.T) {
 			s.schedulePrefillSnapshots([]int{4})
 			checkpointTestFeed(c.caches, s.remaining)
 			s.close()
-			r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+			r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 			defer r.checkpoints.close()
 			r.checkpoints.completed(s)
 			d := r.checkpoints.open(c)
@@ -1214,6 +1305,8 @@ func TestCheckpointReclamationWaitsForReply(t *testing.T) {
 }
 
 func TestCheckpointCoalescesCompletedRequests(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	root := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -1221,7 +1314,7 @@ func TestCheckpointCoalescesCompletedRequests(t *testing.T) {
 		mlx.Scoped(func() {
 			c := newPrefixCache(checkpointTestCaches())
 			defer c.close()
-			r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+			r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 			defer r.checkpoints.close()
 			for n := 3; n <= 5; n++ {
 				s := c.beginScore([]int32{1, 2, 3, 4, 5}[:n], nil)
@@ -1262,6 +1355,8 @@ func TestCheckpointCoalescesCompletedRequests(t *testing.T) {
 }
 
 func TestCheckpointPreservesSwitchedConversations(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, phase := range []string{"queued", "writing", "compacted", "writing-compacted"} {
 		t.Run(phase, func(t *testing.T) {
 			ctx := t.Context()
@@ -1270,7 +1365,7 @@ func TestCheckpointPreservesSwitchedConversations(t *testing.T) {
 				mlx.Scoped(func() {
 					c := newPrefixCache(checkpointTestCaches())
 					defer c.close()
-					r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+					r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 					defer r.checkpoints.close()
 					conversations := [][]int32{{1, 2, 3, 4, 5, 6, 7}, {1, 2, 3, 40, 50, 60, 70}}
 					var unlock func()
@@ -1308,7 +1403,7 @@ func TestCheckpointPreservesSwitchedConversations(t *testing.T) {
 						t.Fatal(err)
 					}
 					r.checkpoints.close()
-					r.checkpoints = testRunnerCheckpoints(root)
+					r.checkpoints = testRunnerCheckpoints(cacheManifest, root)
 					defer r.checkpoints.close()
 					c.close()
 					d := r.checkpoints.open(c)
@@ -1348,6 +1443,8 @@ func TestCheckpointPreservesSwitchedConversations(t *testing.T) {
 }
 
 func TestCheckpointAlreadySavedDoesNotWaitForIO(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	root := t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -1355,7 +1452,7 @@ func TestCheckpointAlreadySavedDoesNotWaitForIO(t *testing.T) {
 		mlx.Scoped(func() {
 			c := newPrefixCache(checkpointTestCaches())
 			defer c.close()
-			r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+			r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 			defer r.checkpoints.close()
 			tokens := []int32{1, 2, 3, 4, 5, 6, 7}
 			s := c.beginScore(tokens, nil)
@@ -1394,6 +1491,8 @@ func TestCheckpointAlreadySavedDoesNotWaitForIO(t *testing.T) {
 }
 
 func TestCheckpointPendingSavesYieldToEviction(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	_, cacheManifest := cacheTestModel(t)
 	for _, all := range []bool{false, true} {
 		t.Run(fmt.Sprintf("all=%v", all), func(t *testing.T) {
 			ctx := t.Context()
@@ -1404,7 +1503,7 @@ func TestCheckpointPendingSavesYieldToEviction(t *testing.T) {
 				before := mlx.ActiveMemory()
 				c := newPrefixCache(checkpointTestCaches())
 				defer c.close()
-				r := &Runner{checkpoints: testRunnerCheckpoints(root)}
+				r := &Runner{checkpoints: testRunnerCheckpoints(cacheManifest, root)}
 				defer r.checkpoints.close()
 				for _, token := range []int32{1, 2} {
 					mlx.Scoped(func() {

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -15,10 +16,302 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/ollama/ollama/manifest"
+	"github.com/ollama/ollama/types/model"
 )
 
 func cacheTestNamespace(model string) string {
 	return fmt.Sprintf("%064x-%x", 0, sha256.Sum256([]byte(model)))
+}
+
+func cacheTestModel(t *testing.T) (model.Name, *manifest.Manifest) {
+	t.Helper()
+	config, err := manifest.NewLayer(strings.NewReader("{\"model_format\":\"safetensors\"}"), manifest.MediaTypeImageConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weights, err := manifest.NewLayer(strings.NewReader("model weights"), manifest.MediaTypeImageTensor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := model.ParseName("cache-model")
+	if err := manifest.WriteManifestWithMetadata(name, config, []manifest.Layer{weights}, manifest.RunnerMLX, manifest.FormatSafetensors); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.ParseNamedManifestForRunner(name, manifest.RunnerMLX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return name, m
+}
+
+func TestCacheDiskStoreModelRemovalWaitsForAliasesAndWriters(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	root := t.TempDir()
+	t.Setenv("OLLAMA_KV_CACHE_DIR", root)
+	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "100MiB")
+	t.Setenv("OLLAMA_KV_CACHE_DISK_TTL", "24h")
+	name, m := cacheTestModel(t)
+	data, err := manifest.ReadManifestData(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := model.ParseName("cache-alias")
+	if err := manifest.WriteManifestData(alias, data); err != nil {
+		t.Fatal(err)
+	}
+	source, err := cacheModelSource(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("deleted"), 100<<20, checkpointDiskTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.close)
+	if err := s.recordSource(t.Context(), source); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.dir, "recent.kv")
+	if err := os.WriteFile(path, []byte("checkpoint"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.close()
+	if _, err := manifest.RemoveNamed(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := PruneCache(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("remaining alias lost checkpoint: %v", err)
+	}
+	s, err = openCacheDiskStore(t.Context(), root, cacheTestNamespace("deleted"), 100<<20, checkpointDiskTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.close)
+	peer, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("deleted"), 100<<20, checkpointDiskTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(peer.close)
+	if _, err := manifest.RemoveNamed(alias); err != nil {
+		t.Fatal(err)
+	}
+	s.close()
+	if err := PruneCache(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("live peer lost checkpoint: %v", err)
+	}
+	// An already loaded model may finish a request after its final alias is removed.
+	pending := filepath.Join(peer.dir, ".pending-final")
+	reservation, err := peer.reserveWrite(t.Context(), pending, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := filepath.Join(peer.dir, "late.kv")
+	if err := os.WriteFile(late, []byte("late write"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reservation.Close(); err != nil {
+		t.Fatal(err)
+	}
+	peer.close()
+	if err := PruneCache(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{path, late} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("removed model retained checkpoint %q: %v", path, err)
+		}
+	}
+}
+
+func TestCacheDiskStoreModelRemovalWithSharedTensors(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	root := t.TempDir()
+	t.Setenv("OLLAMA_KV_CACHE_DIR", root)
+	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "100MiB")
+	t.Setenv("OLLAMA_KV_CACHE_DISK_TTL", "24h")
+	name, m := cacheTestModel(t)
+	data, err := manifest.ReadManifestData(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A different manifest retains every dependency, including the config blob.
+	if err := manifest.WriteManifestData(model.ParseName("other-model"), append(data, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	source, err := cacheModelSource(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace("shared-tensors"), 100<<20, checkpointDiskTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.close)
+	if err := s.recordSource(t.Context(), source); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.dir, "recent.kv")
+	if err := os.WriteFile(path, []byte("checkpoint"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.close()
+	removed, err := manifest.RemoveNamed(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 || removed[0] != m.BlobDigest() {
+		t.Fatalf("removed %v, want only manifest %q", removed, m.BlobDigest())
+	}
+	if err := PruneCache(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unreferenced manifest retained checkpoint: %v", err)
+	}
+}
+
+func TestCacheDiskStoreModelRemovalAcrossStores(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("OLLAMA_KV_CACHE_DIR", root)
+	t.Setenv("OLLAMA_KV_CACHE_DISK_SIZE", "100MiB")
+	t.Setenv("OLLAMA_KV_CACHE_DISK_TTL", "24h")
+	modelDirs := []string{t.TempDir(), t.TempDir()}
+	var sources []cacheSource
+	var paths []string
+	for _, dir := range modelDirs {
+		t.Setenv("OLLAMA_MODELS", dir)
+		_, m := cacheTestModel(t)
+		source, err := cacheModelSource(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sources = append(sources, source)
+		s, err := openCacheDiskStore(t.Context(), root, cacheTestNamespace(source.Blobs), 100<<20, checkpointDiskTTL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.close)
+		if err := s.recordSource(t.Context(), source); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(s.dir, "recent.kv")
+		if err := os.WriteFile(path, []byte("checkpoint"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+		s.close()
+	}
+	if sources[0].Blobs == sources[1].Blobs || sources[0].Digests[0] != sources[1].Digests[0] {
+		t.Fatalf("sources do not isolate identical models: %v", sources)
+	}
+	t.Setenv("OLLAMA_MODELS", modelDirs[0])
+	if _, err := manifest.RemoveNamed(model.ParseName("cache-model")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OLLAMA_MODELS", modelDirs[1])
+	if err := PruneCache(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(paths[0]); !os.IsNotExist(err) {
+		t.Fatalf("removed store retained checkpoint: %v", err)
+	}
+	if _, err := os.Stat(paths[1]); err != nil {
+		t.Fatalf("other model store lost checkpoint: %v", err)
+	}
+}
+
+func TestCacheDiskStoreSourcePublication(t *testing.T) {
+	s, err := openCacheDiskStore(t.Context(), t.TempDir(), cacheTestNamespace("source"), 0, checkpointDiskTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	outside := filepath.Join(t.TempDir(), "unrelated")
+	if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.dir, ".model")
+	if err := os.Symlink(outside, path); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	source := cacheSource{Blobs: t.TempDir(), Digests: []string{"sha256:" + strings.Repeat("a", 64)}}
+	if err := s.recordSource(t.Context(), source); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(outside); err != nil || string(data) != "keep" {
+		t.Fatalf("changed symlink target: data=%q, error=%v", data, err)
+	}
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("published metadata is not a regular file: %v", err)
+	}
+	if !removedCacheModel(t.Context(), s.dir) {
+		t.Fatal("published metadata did not identify missing model")
+	}
+}
+
+func TestRemovedCacheModelConservativeMetadata(t *testing.T) {
+	for _, condition := range []string{"removed", "missing metadata", "corrupt metadata", "symlink metadata", "directory metadata", "invalid digest", "unavailable store", "canceled"} {
+		t.Run(condition, func(t *testing.T) {
+			t.Setenv("OLLAMA_MODELS", t.TempDir())
+			name, m := cacheTestModel(t)
+			source, err := cacheModelSource(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			if condition == "invalid digest" {
+				source.Digests = append(source.Digests, "../outside")
+			}
+			data, err := json.Marshal(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if condition == "corrupt metadata" {
+				data = []byte("{")
+			}
+			if condition != "missing metadata" {
+				path := filepath.Join(dir, ".model")
+				if condition == "symlink metadata" {
+					path = filepath.Join(t.TempDir(), "source")
+					if err := os.Symlink(path, filepath.Join(dir, ".model")); err != nil {
+						t.Skipf("symlinks unavailable: %v", err)
+					}
+				}
+				if condition == "directory metadata" {
+					err = os.Mkdir(path, 0o700)
+				} else {
+					err = os.WriteFile(path, data, 0o600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := manifest.RemoveNamed(name); err != nil {
+				t.Fatal(err)
+			}
+			if condition == "unavailable store" {
+				if err := os.Rename(source.Blobs, source.Blobs+"-unmounted"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if condition == "canceled" {
+				cancel()
+			}
+			if got, want := removedCacheModel(ctx, dir), condition == "removed"; got != want {
+				t.Fatalf("removedCacheModel = %v, want %v", got, want)
+			}
+		})
+	}
 }
 
 // Run in a subprocess so the OS, rather than our close path, releases ownership.

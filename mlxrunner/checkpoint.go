@@ -443,8 +443,8 @@ func (j *checkpointWrite) completeIO(result checkpointIOResult) error {
 }
 
 // step stages at most 8 MiB on MLX. A new request or trie compaction can change
-// the borrowed source layout; cancel that file and let maintenance retry from
-// the surviving snapshots.
+// the borrowed source layout; cancel unfinished transfers and let maintenance
+// retry from the surviving snapshots.
 func (d *checkpointCache) step() (bool, error) {
 	j := d.job
 	if j == nil {
@@ -482,12 +482,6 @@ func (d *checkpointCache) step() (bool, error) {
 		d.job = nil
 		return true, nil
 	}
-	// Compaction can merge another node into this one without changing the
-	// request epoch. Its new state no longer belongs to the captured metadata.
-	if j.epoch != j.cache.epoch || j.node.endOffset != len(j.record.Keys) || !checkpointRetained(j.cache, j.node) {
-		d.abort()
-		return true, context.Canceled
-	}
 	for j.layer < len(j.counts) {
 		if j.segment == len(j.counts[j.layer]) {
 			j.layer++
@@ -500,6 +494,8 @@ func (d *checkpointCache) step() (bool, error) {
 		}
 	}
 	if j.layer == len(j.counts) {
+		// All tensor bytes are owned by the file. Publishing no longer
+		// borrows cache state, even if another request has reused the slot.
 		if err := j.record.validate(d.identity, j.cache.caches, j.file.Size()); err != nil {
 			d.abort()
 			return true, err
@@ -527,6 +523,12 @@ func (d *checkpointCache) step() (bool, error) {
 			return checkpointIOResult{metadata: len(metadata), err: reservation.Close()}
 		})
 		return true, nil
+	}
+	// Compaction can merge another node into this one without changing the
+	// request epoch. Its new state no longer belongs to the captured metadata.
+	if j.epoch != j.cache.epoch || j.node.endOffset != len(j.record.Keys) || !checkpointRetained(j.cache, j.node) {
+		d.abort()
+		return true, context.Canceled
 	}
 	states, err := checkpointLayerState(j.cache, j.node, j.layer)
 	// A trie split or merge may change the segment boundaries during I/O.
