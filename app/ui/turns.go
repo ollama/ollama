@@ -262,7 +262,7 @@ func (cs *chats) start(v *view, m message, p Prefs) {
 	b.missed = true
 	ctx, t := v.newTurn(p)
 	t.message = b.ID
-	v.writing, v.note = "", ""
+	v.writing, v.note = nil, ""
 	// A model may use a call's ID again in a later turn.
 	clear(v.calls)
 	cs.changed(v)
@@ -1271,7 +1271,7 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 			cs.changed(v)
 		}
 	case *agent.CompactionStarted:
-		v.writing = ""
+		v.writing = nil
 		t.notice = cs.add(v, Block{Kind: "notice", State: "running", Text: "Summarizing earlier messages", Model: v.info.Model}).ID
 		v.note = "Summarizing earlier messages"
 		cs.changed(v)
@@ -1289,7 +1289,7 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 		cs.changed(v)
 	case *agent.RunError:
 		t.failed = true
-		v.writing = ""
+		v.writing = nil
 		cs.add(v, failure(p.Error, v.info.Model))
 	}
 }
