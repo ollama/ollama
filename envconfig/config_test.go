@@ -148,6 +148,28 @@ func TestOrigins(t *testing.T) {
 			"vscode-webview://*",
 			"vscode-file://*",
 		}},
+		{"http://172.16.0.1, https://192.168.0.1 ,chrome-extension://*", []string{
+			"http://172.16.0.1",
+			"https://192.168.0.1",
+			"chrome-extension://*",
+			"http://localhost",
+			"https://localhost",
+			"http://localhost:*",
+			"https://localhost:*",
+			"http://127.0.0.1",
+			"https://127.0.0.1",
+			"http://127.0.0.1:*",
+			"https://127.0.0.1:*",
+			"http://0.0.0.0",
+			"https://0.0.0.0",
+			"http://0.0.0.0:*",
+			"https://0.0.0.0:*",
+			"app://*",
+			"file://*",
+			"tauri://*",
+			"vscode-webview://*",
+			"vscode-file://*",
+		}},
 		{"http://totally.safe,http://definitely.legit", []string{
 			"http://totally.safe",
 			"http://definitely.legit",
@@ -176,6 +198,23 @@ func TestOrigins(t *testing.T) {
 
 			if diff := cmp.Diff(AllowedOrigins(), tt.expect); diff != "" {
 				t.Errorf("%s: mismatch (-want +got):\n%s", tt.value, diff)
+			}
+		})
+	}
+}
+
+func TestRemotes(t *testing.T) {
+	cases := map[string][]string{
+		"":                         {"ollama.com"},
+		"ollama.com":               {"ollama.com"},
+		"ollama.com,example.com":   {"ollama.com", "example.com"},
+		"ollama.com, example.com ": {"ollama.com", "example.com"},
+	}
+	for value, expect := range cases {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("OLLAMA_REMOTES", value)
+			if diff := cmp.Diff(expect, Remotes()); diff != "" {
+				t.Errorf("mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
