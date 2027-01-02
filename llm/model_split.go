@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -150,20 +151,20 @@ func modelFileSize(path string, model *gguf.Model) uint64 {
 }
 
 // PruneSplitModelDirs removes split-model alias directories older than before.
+// A directory that can't be removed is logged and skipped.
 func PruneSplitModelDirs(root string, before time.Time) error {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return err
 	}
 
-	var errs []error
 	for _, entry := range entries {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), splitModelDirPrefix) {
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil {
-			errs = append(errs, err)
+			slog.Warn("couldn't stat split model directory", "dir", entry.Name(), "error", err)
 			continue
 		}
 		if !info.ModTime().Before(before) {
@@ -171,10 +172,10 @@ func PruneSplitModelDirs(root string, before time.Time) error {
 		}
 		dir := filepath.Join(root, entry.Name())
 		if err := os.RemoveAll(dir); err != nil {
-			errs = append(errs, fmt.Errorf("remove split model directory %q: %w", dir, err))
+			slog.Warn("couldn't remove split model directory", "dir", dir, "error", err)
 		}
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
 func linkSplitModelFile(src, dst string) error {
