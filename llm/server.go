@@ -73,6 +73,9 @@ type LlamaServer interface {
 	Pid() int
 	GetPort() int
 	GetDeviceInfos(ctx context.Context) []ml.DeviceInfo
+	// VRAMReleased reports that a runner which already held size bytes on the
+	// device when this one loaded has since exited.
+	VRAMReleased(id ml.DeviceID, size uint64)
 	HasExited() bool
 	ContextLength() int
 }

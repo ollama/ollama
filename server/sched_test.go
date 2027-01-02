@@ -1471,6 +1471,40 @@ func TestSchedUnloadAllRunners(t *testing.T) {
 	require.True(t, llm2.closeCalled.Load())
 }
 
+func TestSchedUnloadReleasesVRAMToLaterRunners(t *testing.T) {
+	ctx, done := context.WithTimeout(t.Context(), 5*time.Second)
+	defer done()
+	gpu0 := ml.DeviceID{ID: "0", Library: "CUDA"}
+	gpu1 := ml.DeviceID{ID: "1", Library: "CUDA"}
+
+	s := InitScheduler(ctx)
+	s.waitForRecovery = 10 * time.Millisecond
+	s.getGpuFn = getGpuFn
+	s.getSystemInfoFn = getSystemInfoFn
+
+	earlier, later := &mockLlm{}, &mockLlm{}
+	exiting := &mockLlm{vramByGPU: map[ml.DeviceID]uint64{gpu0: 3 * format.GigaByte, gpu1: 1 * format.GigaByte}}
+	runner := &runnerRef{llama: exiting, modelKey: "exiting", loadOrder: 2, gpus: []ml.DeviceID{gpu0, gpu1}}
+	s.loadedMu.Lock()
+	s.loaded["earlier"] = &runnerRef{llama: earlier, modelKey: "earlier", loadOrder: 1}
+	s.loaded["exiting"] = runner
+	s.loaded["later"] = &runnerRef{llama: later, modelKey: "later", loadOrder: 3}
+	s.loadedMu.Unlock()
+
+	go s.processCompleted(ctx)
+	s.expiredCh <- runner
+	select {
+	case <-s.unloadedCh:
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for unload")
+	}
+
+	require.True(t, exiting.closeCalled.Load())
+	// Only the runner that loaded while the memory was in use has counted it as used.
+	require.Equal(t, map[ml.DeviceID]uint64{gpu0: 3 * format.GigaByte, gpu1: 1 * format.GigaByte}, later.released)
+	require.Empty(t, earlier.released)
+}
+
 func TestSchedUnload(t *testing.T) {
 	llm1 := &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}}
 	r1 := &runnerRef{llama: llm1, numParallel: 1}
@@ -2380,6 +2414,8 @@ type mockLlm struct {
 	totalSize         uint64
 	contextLength     int
 	vramByGPU         map[ml.DeviceID]uint64
+	releasedMu        sync.Mutex
+	released          map[ml.DeviceID]uint64
 
 	// loadErr, if non-nil, is returned from Load() to simulate a post-spawn
 	// load failure (e.g. llama-server crashing due to under-predicted VRAM).
@@ -2455,9 +2491,17 @@ func (s *mockLlm) VRAMByGPU(id ml.DeviceID) uint64                    { return s
 func (s *mockLlm) Pid() int                                           { return -1 }
 func (s *mockLlm) GetPort() int                                       { return -1 }
 func (s *mockLlm) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo { return nil }
-func (s *mockLlm) HasExited() bool                                    { return false }
-func (s *mockLlm) GetActiveDeviceIDs() []ml.DeviceID                  { return nil }
-func (s *mockLlm) ContextLength() int                                 { return s.contextLength }
+func (s *mockLlm) VRAMReleased(id ml.DeviceID, size uint64) {
+	s.releasedMu.Lock()
+	defer s.releasedMu.Unlock()
+	if s.released == nil {
+		s.released = make(map[ml.DeviceID]uint64)
+	}
+	s.released[id] += size
+}
+func (s *mockLlm) HasExited() bool                   { return false }
+func (s *mockLlm) GetActiveDeviceIDs() []ml.DeviceID { return nil }
+func (s *mockLlm) ContextLength() int                { return s.contextLength }
 
 func TestRunnerCanBeEvicted(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 500*time.Millisecond)
