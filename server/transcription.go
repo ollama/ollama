@@ -198,16 +198,20 @@ func parseAudioTextForm(r *http.Request, task renderers.AudioTask) (audioTextFor
 		return f, errors.New("to_language is only supported for translations")
 	}
 
-	file, _, err := r.FormFile("file")
+	file, header, err := r.FormFile("file")
 	if err != nil {
 		return f, fmt.Errorf("file is required: %w", err)
 	}
 	defer file.Close()
-	if f.audio, err = io.ReadAll(file); err != nil {
-		return f, fmt.Errorf("failed to read audio file: %w", err)
-	}
-	if len(f.audio) == 0 {
+	if header.Size == 0 {
 		return f, errors.New("audio file is empty")
+	}
+
+	// ParseMultipartForm measured the file under the upload limit.
+	// Read directly into the final buffer to avoid a second full copy.
+	f.audio = make([]byte, header.Size)
+	if _, err := io.ReadFull(file, f.audio); err != nil {
+		return f, fmt.Errorf("failed to read audio file: %w", err)
 	}
 	return f, nil
 }
