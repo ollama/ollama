@@ -207,6 +207,10 @@ func (p *LagunaParser) consumeThinking(done bool) (bool, string) {
 		p.buffer.WriteString(acc[len(acc)-keep:])
 		return emit != "", emit
 	}
+	if keep == 0 && acc != "" {
+		p.buffer.Reset()
+		return true, acc
+	}
 	return false, ""
 }
 
