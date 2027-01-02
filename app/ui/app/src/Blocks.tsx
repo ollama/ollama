@@ -920,6 +920,13 @@ export function action(b: Block): ReactNode {
   const [doing, did, doo] = v[0].split("|");
   const what = v[1];
   switch (b.state) {
+    case "queued":
+      return (
+        <>
+          Queued to {doo}
+          {what}
+        </>
+      );
     case "done":
       return (
         <>
@@ -962,8 +969,15 @@ function askTitle(b: Block): string {
       return "Search the web";
     case "web_fetch":
       return "Read " + site(b);
-    case "bash":
-      return "Run a command";
+    case "bash": {
+      const seconds =
+        typeof b.args?.timeout === "number"
+          ? b.args.timeout
+          : Number(arg(b, "timeout"));
+      return Number.isSafeInteger(seconds) && seconds > 0
+        ? `Run a command (${duration(seconds * 1000)} timeout)`
+        : "Run a command";
+    }
     case "read":
       return "Read " + file;
     case "write":
@@ -1386,8 +1400,8 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
   };
   if (!many) return row(steps[0]);
 
-  const running = steps.filter((s) => s.live || s.block.state === "running");
-  const now = running.at(-1);
+  const running = steps.find((s) => s.live || s.block.state === "running");
+  const now = running ?? steps.find((s) => s.block.state === "queued");
   return (
     <div className="flex min-w-0 flex-col items-start gap-2">
       <button
@@ -1398,16 +1412,11 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
         className={stepButton}
       >
         <span className={`truncate ${chips}`}>
-          {!now ? (
-            stepSummary(steps)
-          ) : open ? (
-            plural(steps.length, "step")
-          ) : (
-            <>
-              {label(now)}
-              {running.length > 1 && ` and ${running.length - 1} more`}
-            </>
-          )}
+          {!now
+            ? stepSummary(steps)
+            : open
+              ? plural(steps.length, "step")
+              : label(now)}
         </span>
         <Icon
           name={open ? "chevron.down" : "chevron.right"}
@@ -1420,8 +1429,8 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
           {steps.map(row)}
         </div>
       ) : (
-        now?.block.kind === "tool" && (
-          <Live key={now.block.id} block={now.block} />
+        running?.block.kind === "tool" && (
+          <Live key={running.block.id} block={running.block} />
         )
       )}
     </div>

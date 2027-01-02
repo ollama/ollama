@@ -77,6 +77,8 @@ type turn struct {
 	ready bool
 	// waiting are the tool calls waiting for the person, by their blocks.
 	waiting map[string]waiting
+	// job is the one command this turn is running, if any.
+	job *job
 	// answer is what the model wrote since its last tool call.
 	answer  strings.Builder
 	failed  bool
@@ -576,7 +578,7 @@ func (cs *chats) approve(id, block string, allow, always bool) error {
 		}
 		delete(v.turn.waiting, id)
 		if b := v.block(id); b != nil {
-			b.State = "running"
+			b.State = "queued"
 			if !allow {
 				b.State = "denied"
 			}
@@ -1019,7 +1021,7 @@ func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, a
 	}
 	s.Tools = &agent.Registry{}
 	if p.Agent {
-		for _, tool := range []agent.Tool{&tools.Read{Outputs: &k.v.outputs}, &editTool{keeper: k}, &writeTool{keeper: k}, &commandTool{Bash: tools.Bash{Outputs: &k.v.outputs}, cs: cs, v: k.v}, &openFolder{cs, k.v, k.t}} {
+		for _, tool := range []agent.Tool{&tools.Read{Outputs: &k.v.outputs}, &editTool{keeper: k}, &writeTool{keeper: k}, &commandTool{Bash: tools.Bash{Outputs: &k.v.outputs}, keeper: k}, &openFolder{cs, k.v, k.t}} {
 			s.Tools.Register(tool)
 		}
 	}
@@ -1159,7 +1161,7 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 	case *agent.ThinkingDelta:
 		cs.write(v, "thinking", p.Thinking)
 	case *agent.ToolOutput:
-		cs.output(v, v.calls[p.ToolCallID], p.Content)
+		cs.output(v, t.job, p.Content)
 	case *agent.ToolStarted:
 		if !t.has(p.ToolName) {
 			break
@@ -1177,8 +1179,8 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 		if b == nil {
 			b = cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "", nil, "")
 		}
-		j := v.jobs[b.ID]
-		delete(v.jobs, b.ID)
+		j := t.job
+		t.job = nil
 		if t.stopped && b.State == "running" {
 			// It ends with the turn, and keeps what it printed.
 			if j != nil {
@@ -1411,7 +1413,7 @@ func (r reviewed) PromptApproval(ctx context.Context, req agent.ApprovalRequest)
 	if r.v.turn != r.t {
 		return a, nil
 	}
-	state := "running"
+	state := "queued"
 	if !a.Allowed() {
 		state = "denied"
 		r.t.refused, r.t.blocked = a.Review.Rationale, req.Calls[0].ToolName

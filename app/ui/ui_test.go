@@ -36,15 +36,17 @@ import (
 // model plays Ollama's server: every reply is "Hello from the model.", and
 // it keeps what it was asked. Asked to name a conversation, it says "Title:
 // Saying hello.", or "None." before anyone has said "again". With command
-// set, asked to "run it", it first asks to run the command, then says hello.
+// set, asked to "run it", it first asks to run the command and any others
+// in the same batch, then says hello.
 // Asked to "read" files, it first asks to read them all at once, and asked to
 // "write" a file, to write what follows its name in it. Told to "say nothing", it
 // does, told to "stop short", it runs out of room, and told to "keep going", it
 // doesn't finish.
 type model struct {
-	mu       sync.Mutex
-	requests []string
-	command  string
+	mu           sync.Mutex
+	requests     []string
+	command      string
+	moreCommands []string
 	// vision says the model sees images.
 	vision atomic.Bool
 	// loaded is the context length it's loaded with, or 0 if it isn't.
@@ -102,11 +104,15 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	data, _ := json.Marshal(req)
 	m.mu.Lock()
 	m.requests = append(m.requests, string(data))
-	command := m.command
+	command, more := m.command, m.moreCommands
 	m.mu.Unlock()
 	if last := req.Messages[len(req.Messages)-1]; command != "" && last.Role == "user" && strings.Contains(last.Content, "run it") {
-		call, _ := json.Marshal(map[string]any{"id": "call_1", "function": map[string]any{"name": shell, "arguments": map[string]any{"command": command}}})
-		fmt.Fprintf(w, `{"model":"fake","message":{"role":"assistant","content":"","tool_calls":[%s]},"done":true,"done_reason":"stop","eval_count":%d}`+"\n", call, m.evals)
+		var calls []map[string]any
+		for i, cmd := range append([]string{command}, more...) {
+			calls = append(calls, map[string]any{"id": fmt.Sprintf("call_%d", i+1), "function": map[string]any{"name": shell, "arguments": map[string]any{"command": cmd}}})
+		}
+		data, _ := json.Marshal(calls)
+		fmt.Fprintf(w, `{"model":"fake","message":{"role":"assistant","content":"","tool_calls":%s},"done":true,"done_reason":"stop","eval_count":%d}`+"\n", data, m.evals)
 		return
 	}
 	if last := req.Messages[len(req.Messages)-1]; last.Role == "user" && strings.HasPrefix(last.Content, "write ") {

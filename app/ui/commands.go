@@ -21,12 +21,12 @@ import (
 // as it runs, and the person can stop it without stopping the reply.
 type commandTool struct {
 	tools.Bash
-	cs *chats
-	v  *view
+	keeper
 }
 
 // job is a command that's running.
 type job struct {
+	block   string
 	stop    context.CancelFunc
 	stopped bool
 	// output is the latest of what it printed, and showing says that's
@@ -40,18 +40,9 @@ func (c *commandTool) Execute(ctx context.Context, tc agent.ToolContext, args ma
 	command, _ := args["command"].(string)
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
-	j := &job{stop: cancel}
 	cs.mu.Lock()
-	block := v.calls[tc.ToolCallID]
-	if v.jobs == nil {
-		v.jobs = make(map[string]*job)
-	}
-	v.jobs[block] = j
-	// How long it's run is from now, not from when it asked.
-	if b := v.block(block); b != nil {
-		b.Time = time.Now().UnixMilli()
-		cs.emit(v, b)
-	}
+	j := &job{block: v.calls[tc.ToolCallID], stop: cancel}
+	c.t.job = j
 	cs.mu.Unlock()
 
 	// One that ran without asking runs as one that can only look.
@@ -62,6 +53,7 @@ func (c *commandTool) Execute(ctx context.Context, tc agent.ToolContext, args ma
 	r, err := c.Bash.Execute(run, tc, args)
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	j.stop = nil
 	if j.stopped {
 		return agent.ToolResult{Content: strings.TrimSpace(r.Content + "\n\n[The user stopped this command.]")}, nil
 	}
@@ -81,10 +73,10 @@ func (cs *chats) stopCommand(id, block string) error {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	var j *job
-	if v := cs.views[id]; v != nil {
-		j = v.jobs[block]
+	if v := cs.views[id]; v != nil && v.turn != nil {
+		j = v.turn.job
 	}
-	if j == nil {
+	if j == nil || j.block != block || j.stop == nil {
 		return errors.New("that command isn't running")
 	}
 	j.stopped = true
@@ -97,8 +89,7 @@ const maxOutput = 16 << 10
 
 // output shows what a running command writes, as it does, ten times a
 // second at most. The lock is held.
-func (cs *chats) output(v *view, block, text string) {
-	j := v.jobs[block]
+func (cs *chats) output(v *view, j *job, text string) {
 	if j == nil {
 		return
 	}
@@ -117,7 +108,7 @@ func (cs *chats) output(v *view, block, text string) {
 		cs.mu.Lock()
 		defer cs.mu.Unlock()
 		j.showing = false
-		b := v.block(block)
+		b := v.block(j.block)
 		if cs.views[v.info.ID] != v || b == nil || b.State != "running" {
 			return
 		}

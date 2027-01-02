@@ -119,6 +119,7 @@ func TestHistorySettlesSteps(t *testing.T) {
 		{Kind: "user", Text: "save it"},
 		{Kind: "tool", Name: "write", State: "waiting"},
 		{Kind: "tool", Name: "bash", State: "running"},
+		{Kind: "tool", Name: "bash", State: "queued"},
 	}
 	kept := toChat(chat{ID: "c1", Created: time.Now()}, blocks)
 	kept.Messages = append(kept.Messages, store.Message{Role: "cut"}, store.Message{
@@ -131,7 +132,7 @@ func TestHistorySettlesSteps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := blockKinds(back); got != "user tool tool end" {
+	if got := blockKinds(back); got != "user tool tool tool end" {
 		t.Errorf("blocks = %s", got)
 	}
 	for _, b := range back {

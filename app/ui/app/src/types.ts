@@ -19,8 +19,8 @@ export type Block = {
   text?: string;
   name?: string;
   args?: Record<string, unknown>;
-  // A tool: waiting, running, done, failed, denied or skipped. A notice:
-  // running, done, failed or skipped.
+  // A tool: waiting, queued, running, done, failed, denied, skipped or stopped.
+  // A notice: running, done, failed or skipped.
   state?: string;
   output?: string;
   review?: Review;

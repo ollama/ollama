@@ -25,9 +25,8 @@ import (
 //
 //   - user: what the person sent
 //   - text, thinking: what the model wrote
-//   - tool: a tool call. State is waiting while it waits for the person,
-//     then running, done, failed, denied or skipped, or stopped for a
-//     command the person stopped.
+//   - tool: a tool call. State is waiting for approval, queued once approved,
+//     running, done, failed, denied, skipped or stopped.
 //   - error: what went wrong. Problem is set when the person can do
 //     something about it, such as sign in.
 //   - notice: something the app did, such as summarize the conversation.
@@ -264,8 +263,6 @@ type view struct {
 	// folder, and from is the folder its worktree was made from.
 	worktree bool
 	from     string
-	// jobs are its commands that are running, by their blocks.
-	jobs map[string]*job
 	// stats are the reply's so far, as in Block.
 	stats *Stats
 	conversation
@@ -279,15 +276,20 @@ func newChats(events *Events, saved func(string, bool), client *api.Client, web 
 func (cs *chats) finish(v *view) {
 	v.writing = nil
 	for i := range v.blocks {
-		if b := &v.blocks[i]; (b.Kind == "tool" || b.Kind == "notice") && (b.State == "running" || b.State == "waiting") {
-			// One the person stopped, with the reply, did run.
-			stopped := b.Kind == "tool" && b.State == "running" && v.info.Status == "stopped"
-			b.State = "skipped"
-			if stopped {
-				b.State = "stopped"
-			}
-			cs.emit(v, b)
+		b := &v.blocks[i]
+		if b.Kind != "tool" && b.Kind != "notice" {
+			continue
 		}
+		state := leftOff(b.State)
+		if state == b.State {
+			continue
+		}
+		// Only a call that started can have been stopped with the reply.
+		if b.Kind == "tool" && b.State == "running" && v.info.Status == "stopped" {
+			state = "stopped"
+		}
+		b.State = state
+		cs.emit(v, b)
 	}
 	if n := len(v.blocks); n > 0 && v.blocks[n-1].Kind == "end" {
 		return
@@ -574,6 +576,10 @@ func (cs *chats) write(v *view, kind, delta string) {
 func (cs *chats) tool(v *view, id, name string, args map[string]any, state string, review *Review, always string) *Block {
 	v.writing = nil
 	if b := v.block(v.calls[id]); b != nil {
+		if state == "running" {
+			// Time the call from when it starts, excluding approval and queueing.
+			b.Time = time.Now().UnixMilli()
+		}
 		b.State = state
 		b.Always = always
 		if review != nil {
