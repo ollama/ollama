@@ -213,6 +213,12 @@ Refer to the section [above](#how-do-i-configure-ollama-server) for how to set e
 
 ## How can I use Ollama with a proxy server?
 
+<Note>
+
+The local Ollama API does not require authentication. If the proxy makes it reachable outside a trusted network, enforce authentication and access controls at the proxy. See [Authentication](/api/authentication).
+
+</Note>
+
 Ollama runs an HTTP server and can be exposed using a proxy server such as Nginx. To do so, configure the proxy to forward requests and optionally set required headers (if not exposing Ollama on the network). For example, with Nginx:
 
 ```nginx
@@ -228,6 +234,12 @@ server {
 
 ## How can I use Ollama with ngrok?
 
+<Note>
+
+Require authentication on the tunnel before allowing public access. The local Ollama API does not authenticate requests. See [Authentication](/api/authentication).
+
+</Note>
+
 Ollama can be accessed using a range of tunneling apps. For example with Ngrok:
 
 ```shell
@@ -235,6 +247,12 @@ ngrok http 11434 --host-header="localhost:11434"
 ```
 
 ## How can I use Ollama with Cloudflare Tunnel?
+
+<Note>
+
+Require authentication on the tunnel before allowing public access. The local Ollama API does not authenticate requests. See [Authentication](/api/authentication).
+
+</Note>
 
 To use Ollama with Cloudflare Tunnel, use the `--url` and `--http-host-header` flags:
 
