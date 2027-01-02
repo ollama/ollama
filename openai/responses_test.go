@@ -446,6 +446,65 @@ func TestFromResponsesRequestMergesMessageAfterFunctionCall(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequestInterleavedFunctionCalls(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		results []string
+		merge   bool
+	}{
+		{"in order", []string{"weather", "time", "date"}, true},
+		{"out of order", []string{"date", "time", "weather"}, true},
+		{"missing earlier result", []string{"time", "date"}, false},
+		{"missing later result", []string{"weather", "time"}, false},
+		{"unrelated result", []string{"weather", "time", "other"}, false},
+		{"duplicate result", []string{"weather", "time", "date", "date"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			items := []ResponsesInputItem{
+				ResponsesInputMessage{Role: "user", Content: []ResponsesContent{ResponsesTextContent{Text: "Plan my trip."}}},
+				ResponsesReasoningInput{Summary: []ResponsesReasoningSummary{{Text: "Check the weather."}}},
+				ResponsesInputMessage{Role: "assistant", Content: []ResponsesContent{ResponsesOutputTextContent{Text: "Checking the forecast."}}},
+				ResponsesFunctionCall{CallID: "weather", Name: "get_weather"},
+				ResponsesFunctionCall{CallID: "time", Name: "get_time"},
+				ResponsesReasoningInput{Summary: []ResponsesReasoningSummary{{Text: "Check the date too."}}},
+				ResponsesInputMessage{Role: "assistant", Content: []ResponsesContent{ResponsesOutputTextContent{Text: "Checking the date."}}},
+				ResponsesFunctionCall{CallID: "date", Name: "get_date"},
+			}
+			for _, id := range tt.results {
+				items = append(items, ResponsesFunctionCallOutput{CallID: id, Output: "result for " + id})
+			}
+			chat, err := FromResponsesRequest(ResponsesRequest{Model: "test", Input: ResponsesInput{Items: items}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			m := chat.Messages
+			if !tt.merge {
+				if len(m) != 3+len(tt.results) || len(m[1].ToolCalls) != 2 || len(m[2].ToolCalls) != 1 {
+					t.Fatalf("unexpected call groups: %#v", m)
+				}
+				return
+			}
+			if len(m) != 2+len(tt.results) || m[1].Role != "assistant" || len(m[1].ToolCalls) != 3 {
+				t.Fatalf("expected one assistant turn with three calls: %#v", m)
+			}
+			if m[1].Content != "Checking the forecast.\nChecking the date." || m[1].Thinking != "Check the weather.\nCheck the date too." {
+				t.Fatalf("assistant = %#v", m[1])
+			}
+			for i, id := range []string{"weather", "time", "date"} {
+				if m[1].ToolCalls[i].ID != id {
+					t.Fatalf("calls = %#v", m[1].ToolCalls)
+				}
+			}
+			for i, id := range tt.results {
+				if m[2+i].ToolCallID != id || m[2+i].Content != "result for "+id {
+					t.Fatalf("results = %#v", m[2:])
+				}
+			}
+		})
+	}
+}
+
 func TestFromResponsesRequestAgentMessage(t *testing.T) {
 	var req ResponsesRequest
 	err := json.Unmarshal([]byte(`{
