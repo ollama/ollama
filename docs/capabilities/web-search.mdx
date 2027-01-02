@@ -162,7 +162,7 @@ Returns an object containing:
 
 #### cURL Request
 
-```python
+```bash
 curl --request POST \
   --url https://ollama.com/api/web_fetch \
   --header "Authorization: Bearer $OLLAMA_API_KEY" \
@@ -183,7 +183,7 @@ curl --request POST \
     "http://ollama.com/models",
     "https://github.com/ollama/ollama"
   ]
-
+}
 ```
 
 #### Python SDK
@@ -338,7 +338,7 @@ Ollama works well with OpenAI's Codex tool.
 
 Add the following configuration to `~/.codex/config.toml`
 
-```python
+```toml
 [mcp_servers.web_search]
 command = "uv"
 args = ["run", "path/to/web-search-mcp.py"]

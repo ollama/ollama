@@ -883,6 +883,8 @@ Final response:
 
 ##### Request
 
+The second message is the one the model returned, with its tool call. The third is the result of that tool call.
+
 ```shell
 curl http://localhost:11434/api/chat -d '{
   "model": "llama3.2",
@@ -891,7 +893,6 @@ curl http://localhost:11434/api/chat -d '{
       "role": "user",
       "content": "what is the weather in Toronto?"
     },
-    // the message from the model appended to history
     {
       "role": "assistant",
       "content": "",
@@ -906,7 +907,6 @@ curl http://localhost:11434/api/chat -d '{
         }
       ]
     },
-    // the tool call result appended to history
     {
       "role": "tool",
       "content": "11 degrees celsius",
