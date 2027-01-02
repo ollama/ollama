@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
 	"net/http"
 	"slices"
 	"strings"
@@ -78,9 +77,39 @@ func (w *BaseWriter) writeError(data []byte) (int, error) {
 	return len(data), nil
 }
 
+func (w *BaseWriter) writeMidStreamError(message string, dataLen int) (int, error) {
+	d, err := json.Marshal(openai.NewError(http.StatusInternalServerError, message))
+	if err != nil {
+		return 0, err
+	}
+	if _, err := w.ResponseWriter.Write([]byte(fmt.Sprintf("data: %s\n\n", d))); err != nil {
+		return 0, err
+	}
+	if _, err := w.ResponseWriter.Write([]byte("data: [DONE]\n\n")); err != nil {
+		return 0, err
+	}
+	return dataLen, nil
+}
+
+func decodeChatResponse(data []byte) (api.ChatResponse, string, error) {
+	var chunk struct {
+		api.ChatResponse
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &chunk); err != nil {
+		return api.ChatResponse{}, "", err
+	}
+	return chunk.ChatResponse, chunk.Error, nil
+}
+
 func (w *ChatWriter) writeResponse(data []byte) (int, error) {
-	var chatResponse api.ChatResponse
-	err := json.Unmarshal(data, &chatResponse)
+	if w.stream {
+		if message, ok := streamErrorMessage(data); ok {
+			return w.writeMidStreamError(message, len(data))
+		}
+	}
+
+	chatResponse, _, err := decodeChatResponse(data)
 	if err != nil {
 		return 0, err
 	}
@@ -185,6 +214,12 @@ func (w *ChatWriter) Write(data []byte) (int, error) {
 }
 
 func (w *CompleteWriter) writeResponse(data []byte) (int, error) {
+	if w.stream {
+		if message, ok := streamErrorMessage(data); ok {
+			return w.writeMidStreamError(message, len(data))
+		}
+	}
+
 	var generateResponse api.GenerateResponse
 	err := json.Unmarshal(data, &generateResponse)
 	if err != nil {
@@ -386,7 +421,7 @@ func CompletionsMiddleware() gin.HandlerFunc {
 		w := &CompleteWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            fmt.Sprintf("cmpl-%d", rand.Intn(999)),
+			id:            openai.GenerateCompletionID(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -479,7 +514,7 @@ func ChatMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 		w := &ChatWriter{
 			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
 			stream:        req.Stream,
-			id:            fmt.Sprintf("chatcmpl-%d", rand.Intn(999)),
+			id:            openai.GenerateChatCompletionID(),
 			streamOptions: req.StreamOptions,
 		}
 
@@ -528,8 +563,8 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 			return len(data), nil
 		}
 	}
-	var chatResponse api.ChatResponse
-	if err := json.Unmarshal(data, &chatResponse); err != nil {
+	chatResponse, _, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
 
@@ -548,8 +583,6 @@ func (w *ResponsesWriter) writeResponse(data []byte) (int, error) {
 	// Non-streaming response
 	w.ResponseWriter.Header().Set("Content-Type", "application/json")
 	response := openai.ToResponse(w.model, w.responseID, w.itemID, chatResponse, w.request)
-	completedAt := time.Now().Unix()
-	response.CompletedAt = &completedAt
 	return len(data), json.NewEncoder(w.ResponseWriter).Encode(response)
 }
 
@@ -653,8 +686,8 @@ func (w *WebSearchResponsesWriter) Write(data []byte) (int, error) {
 		}
 	}
 
-	var response api.ChatResponse
-	if err := json.Unmarshal(data, &response); err != nil {
+	response, _, err := decodeChatResponse(data)
+	if err != nil {
 		return 0, err
 	}
 	if w.inner.stream {
@@ -780,6 +813,7 @@ func (w *WebSearchResponsesWriter) finishStream() error {
 	initial.Message.Thinking = thinkingBuilder.String()
 	initial.Message.ToolCalls = toolCalls
 	initial.Metrics = observed
+	initial.DoneReason = w.buffered[len(w.buffered)-1].DoneReason
 	return w.runAndWrite(initial, call)
 }
 
@@ -794,6 +828,12 @@ func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call ap
 	if err != nil {
 		return w.writeWebSearchError(err, usage)
 	}
+	if final.DoneReason == "length" {
+		// A search requested on a length stop was never executed.
+		final.Message.ToolCalls = slices.DeleteFunc(slices.Clone(final.Message.ToolCalls), func(tc api.ToolCall) bool {
+			return tc.Function.Name == "web_search"
+		})
+	}
 	if w.inner.stream {
 		return w.writeWebSearchStream(final, usage)
 	}
@@ -801,6 +841,15 @@ func (w *WebSearchResponsesWriter) runAndWrite(initial api.ChatResponse, call ap
 }
 
 func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.ChatResponse, call api.ToolCall) (api.ChatResponse, []openai.ResponsesWebSearchCall, api.Metrics, error) {
+	// A search needs another model call even if the tool request stopped normally.
+	limit := optionalIntValue(w.req.MaxOutputTokens)
+	if limit > 0 && initial.EvalCount >= limit {
+		initial.DoneReason = "length"
+	}
+	if initial.DoneReason == "length" {
+		w.finalOutputStreamed = w.streamedInitialOutput
+		return initial, nil, initial.Metrics, nil
+	}
 	messages := append([]api.Message(nil), w.chat.Messages...)
 	tools := append(api.Tools(nil), w.chat.Tools...)
 	usage := initial.Metrics
@@ -924,6 +973,9 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 			buildWebSearchAssistantMessage(current, currentCall),
 			api.Message{Role: "tool", ToolCallID: currentCall.ID, Content: resultContent},
 		)
+		if limit > 0 {
+			w.chat.Options["num_predict"] = limit - usage.EvalCount
+		}
 		var followUp api.ChatResponse
 		var followUpOutputStreamed bool
 		if w.inner.stream {
@@ -934,15 +986,23 @@ func (w *WebSearchResponsesWriter) runLoop(ctx context.Context, initial api.Chat
 		if err != nil {
 			return api.ChatResponse{}, calls, usage, err
 		}
-		usage.PromptEvalCount += followUp.Metrics.PromptEvalCount
-		usage.PromptEvalCachedCount = addOptionalInts(usage.PromptEvalCachedCount, followUp.Metrics.PromptEvalCachedCount)
+		// Each follow-up re-sends the whole conversation, so its prompt already
+		// contains every earlier prompt. Report the latest prompt rather than a
+		// sum so input_tokens reflects the context size, which clients use to
+		// decide when to compact. Each call generates new output tokens.
+		if followUp.Metrics.PromptEvalCount > 0 {
+			usage.PromptEvalCount = followUp.Metrics.PromptEvalCount
+		}
 		usage.EvalCount += followUp.Metrics.EvalCount
 
 		next, hasWebSearch, mixed := findWebSearchToolCall(followUp.Message.ToolCalls)
 		if mixed {
 			slog.Debug("preferring web_search tool call over client tool calls in mixed Responses followup")
 		}
-		if !hasWebSearch {
+		if hasWebSearch && limit > 0 && usage.EvalCount >= limit {
+			followUp.DoneReason = "length"
+		}
+		if !hasWebSearch || followUp.DoneReason == "length" {
 			w.preSearchThinking = preSearchThinking.String()
 			w.preSearchContent = preSearchContent.String()
 			w.otherToolCalls = otherToolCalls
@@ -1075,8 +1135,6 @@ func formatResponsesWebSearchResults(results []api.WebSearchResult) string {
 
 func (w *WebSearchResponsesWriter) writeWebSearchResponse(final api.ChatResponse, calls []openai.ResponsesWebSearchCall, usage api.Metrics) error {
 	response := openai.ToResponse(w.inner.model, w.inner.responseID, w.inner.itemID, final, w.req)
-	completedAt := time.Now().Unix()
-	response.CompletedAt = &completedAt
 	response.Output = buildResponsesWebSearchOutput(response.Output, w.preSearchThinking, w.preSearchContent, calls, w.otherToolCalls)
 	if response.Usage != nil {
 		response.Usage.InputTokens = usage.PromptEvalCount
@@ -1266,8 +1324,8 @@ func ResponsesMiddleware(thinkingLookup ...ThinkingLookup) gin.HandlerFunc {
 
 		c.Request.Body = io.NopCloser(&b)
 
-		responseID := fmt.Sprintf("resp_%d", rand.Intn(999999))
-		itemID := fmt.Sprintf("msg_%d", rand.Intn(999999))
+		responseID := openai.GenerateResponseID()
+		itemID := openai.GenerateMessageID()
 
 		w := &ResponsesWriter{
 			BaseWriter: BaseWriter{ResponseWriter: c.Writer},

@@ -23,6 +23,7 @@ const (
 	CreateSummaryToolName          = "create_summary"
 	compactionSummaryToolName      = "ollama_compaction_summary"
 	compactionOmissionNotice       = "Compaction warning: %d older transcript items were omitted before summarization because the model's context limit was exceeded."
+	compactionFinalInstruction     = "The transcript above is complete. Do not continue it or call any tool it mentions. Call create_summary exactly once now."
 )
 
 // ResponsesCompactionTrigger is the terminal input item sent by current Codex
@@ -805,18 +806,25 @@ func (p *ResponsesCompactionPlan) SummaryRequest(repairError string) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	prompt := `Summarize the conversation for another coding agent. Preserve the goal, decisions, constraints, repository state, changed files, test results, failures, active work, and next actions. After optional tool metadata, each following user message is one ordered transcript item: its JSON input_text describes the source item, and its input_image blocks belong to that item. Use retain_item_ids for exact source items, including images, that cannot safely be paraphrased. Tool calls and results are execution state; do not invent or edit them. Call create_summary exactly once.`
+	prompt := `Summarize the conversation for another coding agent. Preserve the goal, decisions, constraints, repository state, changed files, test results, failures, active work, and next actions. After the optional tool metadata and before the final instruction, each user message is one ordered transcript item: its JSON input_text describes the source item, and its input_image blocks belong to that item. Use retain_item_ids for exact source items, including images, that cannot safely be paraphrased. Tool calls and results are execution state; do not invent or edit them. Call create_summary exactly once.`
 	if p.omittedItems > 0 {
 		prompt += " " + fmt.Sprintf(compactionOmissionNotice, p.omittedItems)
 	}
+
+	// The transcript usually ends mid-turn with a tool call or result, and
+	// tool_choice is not enforced, so a model that sees only the system prompt
+	// may continue the agent loop instead. Restate the task after the
+	// transcript, where it is the last thing the model reads.
+	final := compactionFinalInstruction
 	if repairError != "" {
-		prompt += " Your previous create_summary call was invalid: " + repairError + ". Return one corrected create_summary call."
+		final = "Your previous create_summary call was invalid: " + repairError + ". " + final
 	}
 
 	description := "Return the compact summary and the exact input item references that must remain verbatim."
 	strict := true
 	input := []any{map[string]any{"type": "message", "role": "system", "content": prompt}}
 	input = append(input, transcript...)
+	input = append(input, map[string]any{"type": "message", "role": "user", "content": final})
 	request := map[string]any{
 		"model": p.Model,
 		"input": input,

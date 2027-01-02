@@ -12,7 +12,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/nn"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 func init() {
@@ -72,7 +72,8 @@ type Config struct {
 	QueryScale     float32 `json:"-"`
 
 	NormalizeVisionEmbeddings bool `json:"-"`
-	VisionRoPEInterleaved     bool `json:"-"`
+	RoPEInterleaved           bool `json:"-"`
+	VisionUseIJPosEncoding    bool `json:"-"`
 
 	ImageStartTokenID int32 `json:"-"`
 	ImageEndTokenID   int32 `json:"-"`
@@ -111,6 +112,7 @@ type glimmerHFVisionConfig struct {
 	MergeSize          int32    `json:"merge_size"`
 	PosEmbeddingHeight int32    `json:"pos_emb_height"`
 	PosEmbeddingWidth  int32    `json:"pos_emb_width"`
+	UseIJPosEncoding   bool     `json:"use_ij_pos_encoding"`
 	LayerTypes         []string `json:"layer_types"`
 }
 
@@ -124,6 +126,8 @@ type glimmerHFConfig struct {
 
 func configFromHF(hf glimmerHFConfig) Config {
 	t := hf.TextConfig
+	// HF applies a weightless RMSNorm after embedding lookup. Keep the
+	// table itself raw for draft models that borrow it.
 	cfg := Config{
 		HiddenSize:                t.HiddenSize,
 		NumHiddenLayers:           t.NumHiddenLayers,
@@ -144,11 +148,8 @@ func configFromHF(hf glimmerHFConfig) Config {
 		OutputMultiplier:          t.OutputMultiplier,
 		OutputSoftCapTemp:         t.FinalLogitSoftcapping,
 		TieWordEmbeddings:         t.TieWordEmbeddings,
+		NormalizeTokenEmbeddings:  true,
 		NormalizeVisionEmbeddings: true,
-		// The official HF config omits normalize_tok_embeddings because the HF
-		// checkpoint bakes that norm into the embed table (verified against the
-		// publisher checkpoint: hf == rms_norm(publisher) to bf16 noise), so the
-		// HF path must NOT re-normalize.
 	}
 	for _, theta := range t.LayerRoPETheta {
 		if theta == 0 {
@@ -172,6 +173,7 @@ func configFromHF(hf glimmerHFConfig) Config {
 		cfg.VisionPatchTemporal = v.PatchTemporal
 		cfg.VisionPosEmbeddingGridH = v.PosEmbeddingHeight
 		cfg.VisionPosEmbeddingGridW = v.PosEmbeddingWidth
+		cfg.VisionUseIJPosEncoding = v.UseIJPosEncoding
 		cfg.VisionLayerTypes = v.LayerTypes
 		for i, layerType := range v.LayerTypes {
 			if layerType == "full_attention" {
@@ -250,7 +252,9 @@ func parseConfig(data []byte) (Config, error) {
 		cfg = configFromHF(hf)
 	} else {
 		cfg.NormalizeVisionEmbeddings = cfg.NormalizeTokenEmbeddings
-		cfg.VisionRoPEInterleaved = true
+		// HF permutes both text and vision Q/K weights into split halves.
+		// Only the original flat checkpoints use adjacent pairs.
+		cfg.RoPEInterleaved = true
 		if cfg.HasVision {
 			cfg.VisionLayerTypes = make([]string, cfg.VisionLayers)
 			for i := range cfg.VisionLayerTypes {
@@ -374,31 +378,11 @@ func newModel(root *model.Root) (model.Model, error) {
 		return nil, err
 	}
 
-	if qt := root.QuantType(); qt != "" {
-		cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode = model.QuantizationParams(qt)
-		if gs := root.GroupSize(); gs > 0 {
-			cfg.QuantGroupSize = gs
-		}
-	} else {
-		cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode = model.QuantizationParams("")
-	}
-	cfg.TensorQuant = root.AllTensorQuant()
+	cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode, cfg.TensorQuant = root.Quantization()
 
-	tokData, err := root.Manifest.ReadConfig("tokenizer.json")
+	tok, err := root.LoadTokenizer(configData)
 	if err != nil {
-		return nil, fmt.Errorf("load tokenizer config: %w", err)
-	}
-	tokConfig := &tokenizer.TokenizerConfig{ConfigJSON: configData}
-	if data, err := root.Manifest.ReadConfig("generation_config.json"); err == nil {
-		tokConfig.GenerationConfigJSON = data
-	}
-	if data, err := root.Manifest.ReadConfig("tokenizer_config.json"); err == nil {
-		tokConfig.TokenizerConfigJSON = data
-	}
-
-	tok, err := tokenizer.LoadFromBytesWithConfig(tokData, tokConfig)
-	if err != nil {
-		return nil, fmt.Errorf("parse tokenizer: %w", err)
+		return nil, err
 	}
 	for _, token := range []string{"<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"} {
 		if _, ok := tok.GetSpecialToken(token); !ok {
@@ -643,6 +627,10 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positions *
 	return mlx.Add(h, l.PostFFNNorm.Forward(mlpOut, cfg.PostNormEps))
 }
 
+func (cfg *Config) applyTextRoPE(x, positions *mlx.Array) *mlx.Array {
+	return mlx.RoPEWithBase(x, int(cfg.HeadDim), cfg.RoPEInterleaved, cfg.RopeTheta, 1, positions)
+}
+
 func (a *Attention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positions *mlx.Array, B, L int32, useRope bool, cfg *Config) *mlx.Array {
 	q := mlx.Reshape(a.QProj.Forward(x), B, L, cfg.NumAttentionHeads, cfg.HeadDim)
 	k := mlx.Reshape(a.KProj.Forward(x), B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
@@ -657,8 +645,8 @@ func (a *Attention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positio
 	k = mlx.Transpose(k, 0, 2, 1, 3)
 	v = mlx.Transpose(v, 0, 2, 1, 3)
 	if useRope {
-		q = mlx.RoPEWithBase(q, int(cfg.HeadDim), true, cfg.RopeTheta, 1, positions)
-		k = mlx.RoPEWithBase(k, int(cfg.HeadDim), true, cfg.RopeTheta, 1, positions)
+		q = cfg.applyTextRoPE(q, positions)
+		k = cfg.applyTextRoPE(k, positions)
 	}
 
 	var kv nn.SDPAOption

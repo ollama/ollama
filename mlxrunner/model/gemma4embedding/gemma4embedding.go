@@ -21,7 +21,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/model"
 	"github.com/ollama/ollama/mlxrunner/model/gemma4"
 	"github.com/ollama/ollama/mlxrunner/nn"
-	"github.com/ollama/ollama/mlxrunner/tokenizer"
+	"github.com/ollama/ollama/tokenizer"
 )
 
 func init() {
@@ -73,10 +73,6 @@ type Config struct {
 	EOATokenIndex            int32 `json:"eoa_token_index"`
 	VisionSoftTokensPerImage int32 `json:"vision_soft_tokens_per_image"`
 
-	// Token strings for the bracket markers and soft placeholders; filled
-	// in parseConfig so the runner can expand user text that names one.
-	TokenStrings MediaTokenStrings `json:"-"`
-
 	// Quantization parameters (populated at load).
 	QuantGroupSize int                               `json:"-"`
 	QuantBits      int                               `json:"-"`
@@ -88,14 +84,6 @@ type Config struct {
 	SlidingRopeBase float32 `json:"-"`
 	FullRopeBase    float32 `json:"-"`
 	FullRopeDims    int     `json:"-"` // rotary rank for full layers (head_dim of full layers)
-}
-
-// MediaTokenStrings are the tokenizer spellings of the media marker and
-// placeholder tokens; the runner expands these in user content before
-// tokenizing.
-type MediaTokenStrings struct {
-	BOI, EOI, Image string
-	BOA, EOA, Audio string
 }
 
 type TextConfig struct {
@@ -167,14 +155,6 @@ func parseConfig(configData []byte) (*Config, error) {
 		}
 	}
 
-	// The runner substitutes friendly spellings for the raw special-token
-	// text; both exist in embeddinggemma-2's vocab, and sentence-transformers
-	// accepts either (its prompt template emits the bracketed forms, while
-	// users typing into a curl payload reach the angle forms more easily).
-	cfg.TokenStrings = MediaTokenStrings{
-		BOI: "<|image>", EOI: "<image|>", Image: "<|image|>",
-		BOA: "<|audio>", EOA: "<audio|>", Audio: "<|audio|>",
-	}
 	if cfg.EOATokenID == 0 {
 		cfg.EOATokenID = cfg.EOATokenIndex
 	}
@@ -338,15 +318,7 @@ func newModel(root *model.Root) (model.Model, error) {
 		return nil, err
 	}
 
-	if qt := root.QuantType(); qt != "" {
-		cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode = model.QuantizationParams(qt)
-		if gs := root.GroupSize(); gs > 0 {
-			cfg.QuantGroupSize = gs
-		}
-	} else {
-		cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode = model.QuantizationParams("")
-	}
-	cfg.TensorQuant = root.AllTensorQuant()
+	cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode, cfg.TensorQuant = root.Quantization()
 
 	tokData, err := root.Manifest.ReadConfig("tokenizer.json")
 	if err != nil {

@@ -119,7 +119,8 @@ func eat(s *HarmonyParser) ([]HarmonyEvent, bool) {
 			split := strings.SplitN(s.acc.String(), s.MessageStartTag, 2)
 			before := split[0]
 			if before != "" {
-				slog.Warn("harmony parser: found message start tag in the middle of the content", "content", s.acc.String())
+				slog.Warn("harmony parser: found message start tag in the middle of the content")
+				logutil.Trace("harmony parser: found message start tag in the middle of the content", "content", s.acc.String())
 			}
 			after := split[1]
 			s.acc.Reset()
@@ -218,7 +219,8 @@ func (s *HarmonyParser) parseHeader(raw string) HarmonyHeader {
 
 	// the first token is treated as the role
 	if len(tokens) == 0 {
-		slog.Error("harmony parser: missing role in header", "header", raw)
+		slog.Error("harmony parser: missing role in header")
+		logutil.Trace("harmony parser: missing role in header", "header", raw)
 		return harmonyHeader
 	}
 	role := tokens[0]
@@ -258,6 +260,7 @@ const (
 	harmonyMessageState_Normal harmonyMessageState = iota
 	harmonyMessageState_Thinking
 	harmonyMessageState_ToolCalling
+	harmonyMessageState_Ignored
 )
 
 // HarmonyMessageHandler processes harmony events and accumulates content appropriately.
@@ -297,9 +300,12 @@ func (h *HarmonyMessageHandler) AddContent(content string, toolParser *HarmonyTo
 		switch event := event.(type) {
 		case HarmonyEventHeaderComplete:
 			logutil.Trace("harmony event header complete", "header", event.Header)
+			// Only undeclared python calls use the built-in raw-code format.
+			_, pythonDeclared := h.convertedTools["python"]
+			builtinPython := event.Header.Recipient == "python" && !pythonDeclared
 			switch event.Header.Channel {
 			case "analysis":
-				if event.Header.Recipient != "" {
+				if event.Header.Recipient != "" && !builtinPython {
 					h.state = harmonyMessageState_ToolCalling
 					// event.Header.Recipient is the tool name, something like
 					// "browser.search" for a built-in, or "functions.calc" for a
@@ -309,11 +315,13 @@ func (h *HarmonyMessageHandler) AddContent(content string, toolParser *HarmonyTo
 					h.state = harmonyMessageState_Thinking
 				}
 			case "commentary":
-				if event.Header.Recipient != "" {
+				if event.Header.Recipient != "" && !builtinPython {
 					h.state = harmonyMessageState_ToolCalling
 					toolParser.SetToolName(event.Header.Recipient)
-				} else {
+				} else if event.Header.Recipient == "" {
 					h.state = harmonyMessageState_Normal
+				} else {
+					h.state = harmonyMessageState_Ignored
 				}
 			case "final":
 				h.state = harmonyMessageState_Normal
@@ -335,21 +343,10 @@ func (h *HarmonyMessageHandler) AddContent(content string, toolParser *HarmonyTo
 }
 
 func (h *HarmonyMessageHandler) CreateToolParser() *HarmonyToolCallAccumulator {
-	return &HarmonyToolCallAccumulator{
-		state:           harmonyToolCallState_Normal,
-		currentToolName: nil,
-	}
+	return &HarmonyToolCallAccumulator{}
 }
 
-type harmonyToolCallState int
-
-const (
-	harmonyToolCallState_Normal harmonyToolCallState = iota
-	harmonyToolCallState_ToolCalling
-)
-
 type HarmonyToolCallAccumulator struct {
-	state           harmonyToolCallState
 	acc             strings.Builder
 	currentToolName *string
 }
@@ -364,7 +361,6 @@ func (a *HarmonyToolCallAccumulator) Add(content string) {
 
 func (a *HarmonyToolCallAccumulator) Drain() (*string, string) {
 	str := a.acc.String()
-	a.state = harmonyToolCallState_Normal
 	a.acc.Reset()
 	return a.currentToolName, str
 }
@@ -444,7 +440,8 @@ func (h *HarmonyMessageHandler) Add(s string, done bool) (content string, thinki
 			name = h.FunctionNameMap.OriginalFromConverted(name)
 			var args api.ToolCallFunctionArguments
 			if err := json.Unmarshal([]byte(raw), &args); err != nil {
-				return "", "", nil, fmt.Errorf("error parsing tool call: raw='%s', err=%w", raw, err)
+				logutil.Trace("harmony parser: error parsing tool call", "raw", raw)
+				return "", "", nil, fmt.Errorf("error parsing tool call: %w", err)
 			}
 			calls = append(calls, api.ToolCall{Function: api.ToolCallFunction{Name: name, Arguments: args}})
 		}

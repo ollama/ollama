@@ -42,6 +42,21 @@ func newGemma4ImportTransform(rawConfig json.RawMessage) (quantizePolicy, error)
 func (t gemma4ImportTransform) quantizationType(name string, shape []int32, quantize string) string {
 	base := normalizeQuantType(quantize)
 	switch {
+	case name == "per_layer_model_projection.weight" || strings.HasSuffix(name, ".per_layer_model_projection.weight"):
+		// This shared PLE projection stays at source precision as a conservative
+		// quality policy; the much larger lookup table supplies the memory saving.
+		return ""
+	case name == "embed_tokens_per_layer.weight" || strings.HasSuffix(name, ".embed_tokens_per_layer.weight"):
+		// The large PLE table uses 8-bit precision even for 4-bit imports.
+		// Keep source precision if that family cannot represent the row width.
+		if isVision(name) || isAudioTower(name) || len(shape) != 2 || shape[0] <= 0 || shape[1] <= 0 {
+			return ""
+		}
+		switch base {
+		case "int4", "int8", "nvfp4", "mxfp4", "mxfp8":
+			return promoteEmbedding(shape, base)
+		}
+		return ""
 	case isEmbedTokensWeight(name):
 		// The embedding doubles as the lm_head projection; an 8-bit type keeps
 		// quality close to bf16 (matching GGUF Q6_K) while saving bandwidth.

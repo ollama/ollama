@@ -7,6 +7,63 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
+func TestMolmoWeb2Renderer(t *testing.T) {
+	const action = "<tool_call>\n{\"name\":\"computer_use\",\"arguments\":{\"action\":\"wait\"}}\n</tool_call>"
+	msgs := []api.Message{
+		{Role: "system", Content: "molmoweb"},
+		{Role: "user", Content: "Click Continue."},
+		{Role: "assistant", Content: action},
+		{Role: "user", Images: []api.ImageData{{1}}, Content: "\nHere is the next screenshot."},
+	}
+	want := "<|im_start|>system\nmolmoweb<|im_end|>\n" +
+		"<|im_start|>user\nClick Continue.<|im_end|>\n" +
+		"<|im_start|>assistant\n" + action + "<|im_end|>\n" +
+		"<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>\nHere is the next screenshot.<|im_end|>\n" +
+		"<|im_start|>assistant\n<think>\n\n</think>\n\n"
+	for _, think := range []*api.ThinkValue{nil, {Value: false}, {Value: true}} {
+		got, err := RenderWithRenderer("molmoweb2", msgs, nil, think)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("think=%v: got %q, want %q", think, got, want)
+		}
+
+		const prefix = "<tool_call>"
+		prefilled := append(msgs, api.Message{Role: "assistant", Content: prefix})
+		got, err = RenderWithRenderer("molmoweb2", prefilled, nil, think)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want+prefix {
+			t.Errorf("prefill with think=%v: got %q, want %q", think, got, want+prefix)
+		}
+	}
+	if ThinkingForRenderer("molmoweb2") != nil {
+		t.Error("MolmoWeb2 must not advertise thinking")
+	}
+}
+
+func TestMolmoWeb2RendererReplaysLiteralThinkTags(t *testing.T) {
+	const action = `<tool_call>{"name":"computer_use","arguments":{"action":"type","text":"<think>label</think>"}}</tool_call>`
+	r := &Qwen35Renderer{variant: qwen35RendererMolmoWeb2, emitEmptyThinkOnNoThink: true, useImgTags: true}
+	got, err := r.Render([]api.Message{
+		{Role: "user", Images: []api.ImageData{{1}}, Content: "Type markup."},
+		{Role: "assistant", Content: action},
+		{Role: "user", Images: []api.ImageData{{2}}, Content: "Continue."},
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "<|im_start|>user\n[img-0] Type markup.<|im_end|>\n" +
+		"<|im_start|>assistant\n" + action + "<|im_end|>\n" +
+		"<|im_start|>user\n[img-1] Continue.<|im_end|>\n" +
+		"<|im_start|>assistant\n<think>\n\n</think>\n\n"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestQwen35RendererUsesXMLToolCallingFormat(t *testing.T) {
 	renderer := &Qwen35Renderer{isThinking: true}
 	msgs := []api.Message{

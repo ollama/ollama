@@ -241,8 +241,8 @@ func TestTinyLagunaLoadAndForward(t *testing.T) {
 		m := &Model{
 			Config: &cfg,
 			Layers: []*Layer{
-				{LayerIdx: 0, IsSliding: false},
-				{LayerIdx: 1, IsSliding: true},
+				{IsSliding: false},
+				{IsSliding: true},
 			},
 		}
 		tensors := tinyLagunaTensors()
@@ -315,8 +315,8 @@ func TestTinyLagunaLoadWeightsFusesDenseGateUp(t *testing.T) {
 		m := &Model{
 			Config: &cfg,
 			Layers: []*Layer{
-				{LayerIdx: 0, IsSliding: false},
-				{LayerIdx: 1, IsSliding: true},
+				{IsSliding: false},
+				{IsSliding: true},
 			},
 		}
 		if err := m.LoadWeights(tinyLagunaTensors()); err != nil {
@@ -375,8 +375,8 @@ func TestTinyLagunaLoadWeightsKeepsBF16SourceLayout(t *testing.T) {
 		m := &Model{
 			Config: &cfg,
 			Layers: []*Layer{
-				{LayerIdx: 0, IsSliding: false},
-				{LayerIdx: 1, IsSliding: true},
+				{IsSliding: false},
+				{IsSliding: true},
 			},
 		}
 		if err := m.LoadWeights(tensors); err != nil {
@@ -441,8 +441,8 @@ func TestTinyLagunaLoadWeightsKeepsMixedExpertPrecision(t *testing.T) {
 		m := &Model{
 			Config: cfg,
 			Layers: []*Layer{
-				{LayerIdx: 0, IsSliding: false},
-				{LayerIdx: 1, IsSliding: true},
+				{IsSliding: false},
+				{IsSliding: true},
 			},
 		}
 		if err := m.LoadWeights(tensors); err != nil {
@@ -565,7 +565,7 @@ func TestSwitchMLPFusedGateUpMatchesSeparate(t *testing.T) {
 			DownWeight: makePatternExpertWeight(2, 3, 4, 0.013),
 		}
 		fused := &SwitchMLP{
-			GateUpWeight: fuseExpertStacks(separate.GateWeight, separate.UpWeight, 2),
+			GateUpWeight: model.FuseExpertStacks(separate.GateWeight, separate.UpWeight, 2),
 			DownWeight:   separate.DownWeight,
 		}
 
@@ -594,9 +594,9 @@ func TestSwitchMLPMixedQuantizedGateUpDenseDownMatchesDense(t *testing.T) {
 		mlx.Eval(gateQ, gateScales, upQ, upScales)
 
 		mixed := &SwitchMLP{
-			GateUpWeightQ:          fuseExpertStacks(gateQ, upQ, 1),
-			GateUpScales:           fuseExpertStacks(gateScales, upScales, 1),
-			GateUpBiases:           fuseExpertStacks(gateBiases, upBiases, 1),
+			GateUpWeightQ:          model.FuseExpertStacks(gateQ, upQ, 1),
+			GateUpScales:           model.FuseExpertStacks(gateScales, upScales, 1),
+			GateUpBiases:           model.FuseExpertStacks(gateBiases, upBiases, 1),
 			GateUpBits:             8,
 			GateUpGroupSize:        32,
 			GateUpMode:             "mxfp8",
@@ -658,8 +658,8 @@ func TestSwitchMLPFusedGateUpGlobalScaleMatchesSeparate(t *testing.T) {
 		}
 
 		fused := &SwitchMLP{
-			GateUpWeightQ:     fuseExpertStacks(gateQ, upQ, 1),
-			GateUpScales:      fuseExpertStacks(gateScales, upScales, 1),
+			GateUpWeightQ:     model.FuseExpertStacks(gateQ, upQ, 1),
+			GateUpScales:      model.FuseExpertStacks(gateScales, upScales, 1),
 			GateUpGlobalScale: shared,
 			GateUpBits:        4, GateUpGroupSize: 16, GateUpMode: "nvfp4",
 			DownWeight: downWeight, DownWeightSourceLayout: true,

@@ -12,9 +12,16 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+type nemotronVariant int
+
+const (
+	nemotron3Nano nemotronVariant = iota
+	nemotron35
+	nemotronCascade3
+)
+
 type Nemotron3NanoRenderer struct {
-	// v35 renders the Nemotron 3.5 prompt layout.
-	v35         bool
+	variant     nemotronVariant
 	imageLabels bool
 }
 
@@ -27,7 +34,7 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 	imageOffset := 0
 
 	enableThinking := r.resolveThinking(messages, thinkValue)
-	mediumEffort := r.v35 && thinkValue != nil && thinkValue.IsString() && thinkValue.String() == "medium"
+	mediumEffort := r.variant == nemotron35 && thinkValue != nil && thinkValue.IsString() && thinkValue.String() == "medium"
 
 	// Extract system message if present
 	var systemMessage string
@@ -64,7 +71,8 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 		switch message.Role {
 		case "assistant":
 			content := r.buildContent(message)
-			shouldTruncate := i < lastUserIdx
+			// Cascade 3 retains reasoning from earlier turns, including tool calls.
+			shouldTruncate := r.variant != nemotronCascade3 && i < lastUserIdx
 
 			if len(message.ToolCalls) > 0 {
 				sb.WriteString("<|im_start|>assistant\n")
@@ -81,7 +89,7 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 		case "user", "system":
 			sb.WriteString("<|im_start|>" + message.Role + "\n")
 			content := r.renderMessageContent(message, imageOffset)
-			if !r.v35 {
+			if r.variant == nemotron3Nano {
 				content = strings.TrimSpace(stripThinkToggles(content))
 			} else if message.Role == "user" && i == lastUserIdx && mediumEffort {
 				content += "\n\n{reasoning effort: efficient}"
@@ -97,9 +105,13 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 			content := r.renderMessageContent(message, imageOffset)
 			imageOffset += len(message.Images)
 
-			// A tool message with nothing before it opens no user block.
+			// Consecutive tool responses share one message.
 			if i > 0 && !prevWasTool {
-				sb.WriteString("<|im_start|>user\n")
+				if r.variant == nemotronCascade3 {
+					sb.WriteString("<|im_start|>tool\n")
+				} else {
+					sb.WriteString("<|im_start|>user\n")
+				}
 			}
 			sb.WriteString("<tool_response>\n")
 			sb.WriteString(content)
@@ -115,10 +127,11 @@ func (r *Nemotron3NanoRenderer) Render(messages []api.Message, tools []api.Tool,
 	}
 
 	// Add generation prompt
-	if enableThinking {
-		sb.WriteString("<|im_start|>assistant\n<think>\n")
-	} else {
-		sb.WriteString("<|im_start|>assistant\n<think></think>")
+	sb.WriteString("<|im_start|>assistant\n<think>")
+	if !enableThinking {
+		sb.WriteString("</think>")
+	} else if r.variant != nemotronCascade3 {
+		sb.WriteByte('\n')
 	}
 
 	return sb.String(), nil
@@ -184,8 +197,12 @@ func (r *Nemotron3NanoRenderer) renderTools(tools []api.Tool) string {
 
 func (r *Nemotron3NanoRenderer) buildContent(message api.Message) string {
 	content := nemotron3NanoRenderContent(message.Content)
-	if message.Thinking != "" {
-		if r.v35 {
+	if r.variant == nemotronCascade3 {
+		if thinking := strings.TrimSpace(message.Thinking); thinking != "" {
+			return "<think>" + thinking + "</think>" + strings.TrimSpace(content)
+		}
+	} else if message.Thinking != "" {
+		if r.variant == nemotron35 {
 			return "<think>\n" + message.Thinking + "</think>" + content
 		}
 		return "<think>\n" + message.Thinking + "\n</think>\n" + content
@@ -349,9 +366,8 @@ func nemotron3NanoRenderContent(content any) string {
 
 func (r *Nemotron3NanoRenderer) resolveThinking(messages []api.Message, thinkValue *api.ThinkValue) bool {
 	enableThinking := thinkValue == nil || thinkValue.Bool()
-	// Under v35 only the request controls thinking; "/think" and "/no_think"
-	// in a prompt are ordinary text.
-	if r.v35 {
+	// Only Nano 3 interprets inline /think and /no_think toggles.
+	if r.variant != nemotron3Nano {
 		return enableThinking
 	}
 	for _, message := range messages {
@@ -370,8 +386,7 @@ func (r *Nemotron3NanoRenderer) resolveThinking(messages []api.Message, thinkVal
 
 func (r *Nemotron3NanoRenderer) sanitizeSystemMessage(content string) string {
 	system := nemotron3NanoRenderContent(content)
-	// Under v35 the system message is passed through unaltered.
-	if r.v35 {
+	if r.variant != nemotron3Nano {
 		return system
 	}
 	return stripThinkToggles(system)
@@ -546,7 +561,7 @@ func (r *Nemotron3NanoRenderer) pythonJSON(v any) string {
 
 func (r *Nemotron3NanoRenderer) Thinking() *model.Thinking {
 	values := []any{false, true}
-	if r.v35 {
+	if r.variant == nemotron35 {
 		values = append(values, "medium")
 	}
 	return &model.Thinking{Values: values, Default: true}

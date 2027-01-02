@@ -25,8 +25,7 @@ func runVisionTextModel(t *testing.T, model string) {
 	client, _, cleanup := InitServerConnection(ctx, t)
 	defer cleanup()
 
-	requireCapability(ctx, t, client, model, "vision")
-	pullOrSkip(ctx, t, client, model)
+	setupVisionModel(ctx, t, client, model)
 
 	image, err := base64.StdEncoding.DecodeString(imageEncoding)
 	if err != nil {
@@ -51,9 +50,6 @@ func runVisionTextModel(t *testing.T, model string) {
 		KeepAlive: &api.Duration{Duration: 10 * time.Second},
 	}
 
-	// Preload to skip if we're less than 80% on GPU to avoid extremely slow tests
-	preloadGenerateModel(ctx, t, client, api.GenerateRequest{Model: req.Model})
-	skipIfNotGPULoaded(ctx, t, client, req.Model, 80)
 	DoChat(ctx, t, client, req, []string{"the ollam", "ollamas"}, 240*time.Second, 30*time.Second)
 }
 

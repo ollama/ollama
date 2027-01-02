@@ -148,6 +148,59 @@ func TestClefImportPreservesSourceConfig(t *testing.T) {
 	}
 }
 
+func TestClef2ImportUsesNativeTokenizerAndDecisionMetadata(t *testing.T) {
+	dir := t.TempDir()
+	writeClefSource(t, dir)
+	writeConfigJSON(t, dir, `{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"hidden_size":4,"max_position_embeddings":1048576},"vision_config":{}}`)
+	ranks := []byte("YQ== 0\n")
+	if err := os.WriteFile(filepath.Join(dir, qwen4NativeTokenizer), ranks, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, qwen4NativeTokenizerLayer), []byte(`{"ranks":"c3RhbGU="}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	names, err := SafetensorsConfigFiles(dir)
+	if err != nil || !slices.Contains(names, qwen4NativeTokenizer) || slices.Contains(names, qwen4NativeTokenizerLayer) {
+		t.Fatalf("transfer files = %v, err = %v", names, err)
+	}
+	store := newCaptureStore()
+	var result ManifestInfo
+	err = Create(t.Context(), "clef2-test", dir, PipelineOptions{
+		Renderer:   "clef",
+		Validation: MLXValidationOptions{Force: true, Warning: func(string) {}},
+	}, store, func(_ context.Context, _ string, info ManifestInfo) error {
+		result = info
+		return nil
+	}, func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ModelConfig.ModelFamily != "clef2" || result.ModelConfig.Renderer != "clef" || result.ModelConfig.Parser != "" || !slices.Equal(result.ModelConfig.Capabilities, []string{"decision", "vision"}) {
+		t.Fatalf("incorrect manifest config: %+v", result.ModelConfig)
+	}
+	if _, ok := store.blobs["memory_projection.weight"]; !ok {
+		t.Fatal("head tensor was omitted")
+	}
+	var output struct {
+		Architectures []string `json:"architectures"`
+		Text          struct {
+			MaxPositionEmbeddings int `json:"max_position_embeddings"`
+		} `json:"text_config"`
+	}
+	if err := json.Unmarshal(store.blobs["config.json"], &output); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(output.Architectures, []string{"Clef2ForDecision"}) || output.Text.MaxPositionEmbeddings != 1048576 {
+		t.Fatalf("incorrect runtime config: %s", store.blobs["config.json"])
+	}
+	var tokenizer struct {
+		Ranks []byte `json:"ranks"`
+	}
+	if err := json.Unmarshal(store.blobs["tiktoken.json"], &tokenizer); err != nil || !bytes.Equal(tokenizer.Ranks, ranks) {
+		t.Fatalf("native tokenizer ranks changed during import: %s, err = %v", store.blobs["tiktoken.json"], err)
+	}
+}
+
 func TestClefMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -179,6 +232,28 @@ func TestClefMetadata(t *testing.T) {
 				t.Fatalf("incorrect Clef metadata: %+v", cfg)
 			}
 		})
+	}
+}
+
+func TestClef2RequiredVersion(t *testing.T) {
+	dir := t.TempDir()
+	writeClefSource(t, dir)
+	writeConfigJSON(t, dir, `{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","text_config":{"hidden_size":4,"max_position_embeddings":1048576}}`)
+	if err := os.WriteFile(filepath.Join(dir, qwen4NativeTokenizer), []byte("YQ== 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, requires := range []string{"", SafetensorsMinOllamaVersion} {
+		opts := testPipelineOptions()
+		opts.Renderer = "clef"
+		opts.Requires = requires
+		var got string
+		err := Create(t.Context(), "clef2-test", dir, opts, newCaptureStore(), func(_ context.Context, _ string, info ManifestInfo) error {
+			got = info.ModelConfig.Requires
+			return nil
+		}, func(string) {})
+		if err != nil || got != requires {
+			t.Errorf("requires %q: got %q, %v", requires, got, err)
+		}
 	}
 }
 
