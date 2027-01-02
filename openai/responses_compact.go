@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -885,8 +886,10 @@ func (p *ResponsesCompactionPlan) summaryTranscriptMessages() ([]any, error) {
 
 // Complete validates create_summary and builds the stateless continuation.
 func (p *ResponsesCompactionPlan) Complete(body []byte) (ResponsesCompactionResult, error) {
+	// Log only the rejection category. Validation errors can include model-generated item IDs.
 	var response ResponsesResponse
 	if err := json.Unmarshal(body, &response); err != nil {
+		slog.Debug("compaction summary rejected", "model", p.Model, "reason", "invalid_response")
 		return ResponsesCompactionResult{}, fmt.Errorf("invalid summary response: %w", err)
 	}
 
@@ -897,19 +900,23 @@ func (p *ResponsesCompactionPlan) Complete(body []byte) (ResponsesCompactionResu
 		}
 	}
 	if len(calls) != 1 {
+		slog.Debug("compaction summary rejected", "model", p.Model, "reason", "summary_call_count", "count", len(calls))
 		return ResponsesCompactionResult{}, fmt.Errorf("expected one %s call, got %d", CreateSummaryToolName, len(calls))
 	}
 
 	arguments, ok := calls[0].Arguments.(string)
 	if !ok {
+		slog.Debug("compaction summary rejected", "model", p.Model, "reason", "arguments_not_string")
 		return ResponsesCompactionResult{}, fmt.Errorf("invalid %s arguments: expected a JSON string", CreateSummaryToolName)
 	}
 	var selection summarySelection
 	if err := json.Unmarshal([]byte(arguments), &selection); err != nil {
+		slog.Debug("compaction summary rejected", "model", p.Model, "reason", "invalid_arguments")
 		return ResponsesCompactionResult{}, fmt.Errorf("invalid %s arguments: %w", CreateSummaryToolName, err)
 	}
 	selection.Summary = strings.TrimSpace(selection.Summary)
 	if selection.Summary == "" {
+		slog.Debug("compaction summary rejected", "model", p.Model, "reason", "empty_summary")
 		return ResponsesCompactionResult{}, errors.New("create_summary returned an empty summary")
 	}
 
@@ -920,9 +927,11 @@ func (p *ResponsesCompactionPlan) Complete(body []byte) (ResponsesCompactionResu
 	selected := make(map[string]struct{}, len(selection.RetainItemIDs)+len(p.forcedRefs))
 	for _, ref := range selection.RetainItemIDs {
 		if _, ok := known[ref]; !ok {
+			slog.Debug("compaction summary rejected", "model", p.Model, "reason", "unknown_item")
 			return ResponsesCompactionResult{}, fmt.Errorf("create_summary selected unknown item %q", ref)
 		}
 		if _, duplicate := selected[ref]; duplicate {
+			slog.Debug("compaction summary rejected", "model", p.Model, "reason", "duplicate_item")
 			return ResponsesCompactionResult{}, fmt.Errorf("create_summary selected duplicate item %q", ref)
 		}
 		selected[ref] = struct{}{}
