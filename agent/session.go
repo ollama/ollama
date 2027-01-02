@@ -486,8 +486,11 @@ func (r *run) runCompactionStep(ctx context.Context) error {
 		compactedMessages, compacted, r.compactionSkipNotified, err = r.session.maybeCompact(ctx, r.runID, opts, r.budget, r.messages, r.latest, r.compactionSkipNotified)
 	}
 	r.messages = compactedMessages
-	if compacted && r.verifyAt > 0 {
-		r.verifyAt = len(r.messages)
+	if compacted {
+		r.turnStart = 0
+		if r.verifyAt > 0 {
+			r.verifyAt = len(r.messages)
+		}
 	}
 	if err != nil {
 		r.session.emit(meta.event(&RunError{Error: err.Error()}))

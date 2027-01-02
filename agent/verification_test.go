@@ -252,3 +252,133 @@ func TestAutoVerifyStops(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoVerifyOverflowAfterInterjectAndCompaction(t *testing.T) {
+	// 1. Model executes 5 tools (qualifies for AutoVerify).
+	// 2. Mid-run interjection sets turnStart past the history and resets toolRounds=0.
+	// 3. Model answers with high prompt token count, triggering compaction that shrinks r.messages below turnStart.
+	// 4. Verification request hits context overflow and invokes recoverContext.
+	// 5. Recovery compacts the history and verification completes cleanly.
+	answer := verifyAnswer("All done.")
+	answer.Metrics.PromptEvalCount = 12000
+	client := &scriptedClient{steps: []scriptedStep{
+		{responses: []api.ChatResponse{verifyToolCalls("echo_tool", 5)}},
+		{responses: []api.ChatResponse{answer}},
+		{responses: []api.ChatResponse{verifyAnswer("compacted history")}},
+		{err: api.StatusError{StatusCode: 400, ErrorMessage: "context length exceeded"}},
+		{responses: []api.ChatResponse{verifyAnswer("recovered summary")}},
+		{responses: []api.ChatResponse{verifyAnswer(verificationAck)}},
+	}}
+
+	interjected := false
+	s := Session{
+		Client: client,
+		Tools:  &Registry{},
+		Compactor: &SimpleCompactor{
+			Client: client,
+			Options: CompactionOptions{
+				ContextWindowTokens: 16000,
+				KeepUserTurns:       1,
+				Threshold:           0.5,
+			},
+		},
+		Interject: func([]api.Message) []api.Message {
+			if interjected {
+				return nil
+			}
+			interjected = true
+			return []api.Message{{Role: "user", Content: "also double check"}}
+		},
+	}
+	s.Tools.Register(staticTool{})
+
+	prior := make([]api.Message, 0, 6)
+	for i := range 3 {
+		prior = append(prior,
+			api.Message{Role: "user", Content: fmt.Sprintf("earlier question %d %s", i, strings.Repeat("x", 150))},
+			api.Message{Role: "assistant", Content: fmt.Sprintf("earlier answer %d %s", i, strings.Repeat("y", 150))},
+		)
+	}
+
+	result, err := s.Run(t.Context(), RunOptions{
+		Model:       "writer",
+		AutoVerify:  true,
+		Messages:    prior,
+		NewMessages: []api.Message{{Role: "user", Content: "do work"}},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Status != RunStatusDone {
+		t.Fatalf("status = %s, want %s", result.Status, RunStatusDone)
+	}
+	if len(client.requests) != len(client.steps) {
+		t.Fatalf("requests = %d, want %d", len(client.requests), len(client.steps))
+	}
+	lastMessages := client.requests[len(client.requests)-1].Messages
+	if lastMessages[len(lastMessages)-1].Content != verificationReminder {
+		t.Fatalf("verification reminder missing after recovery: %+v", lastMessages)
+	}
+}
+
+func TestRecoverContextAfterCompactionWithZeroTurnStart(t *testing.T) {
+	// When runCompactionStep compacts with verifyAt == 0, r.turnStart is reset to 0.
+	// A subsequent overflow recovery with !partial && toolRounds == 0 && verifyAt == 0
+	// must fall back to compacting r.messages instead of slicing an empty history [:0].
+	client := &scriptedClient{steps: []scriptedStep{
+		{responses: []api.ChatResponse{verifyAnswer("compacted summary")}},
+		{responses: []api.ChatResponse{verifyAnswer("recovered summary")}},
+	}}
+	s := &Session{
+		Client: client,
+		Compactor: &SimpleCompactor{
+			Client: client,
+			Options: CompactionOptions{
+				ContextWindowTokens: 16000,
+				KeepUserTurns:       1,
+				Threshold:           0.5,
+			},
+		},
+	}
+
+	opts := RunOptions{
+		Model:       "writer",
+		AutoVerify:  false,
+		NewMessages: []api.Message{{Role: "user", Content: "finish the task"}},
+	}
+	r := &run{
+		session: s,
+		runID:   "run-zero-turn-start",
+		opts:    opts,
+		budget:  s.PromptBudget(opts),
+		messages: []api.Message{
+			{Role: "user", Content: "earlier question " + strings.Repeat("x", 150)},
+			{Role: "assistant", Content: "earlier answer " + strings.Repeat("y", 150)},
+			{Role: "user", Content: "finish the task"},
+			{Role: "assistant", Content: "working on it"},
+		},
+		turnStart: 2,
+		latest: api.ChatResponse{
+			Done:    true,
+			Metrics: api.Metrics{PromptEvalCount: 12000},
+		},
+	}
+
+	if err := r.runCompactionStep(t.Context()); err != nil {
+		t.Fatalf("runCompactionStep error: %v", err)
+	}
+	if r.turnStart != 0 || r.verifyAt != 0 {
+		t.Fatalf("after compaction: turnStart=%d verifyAt=%d, want 0 and 0", r.turnStart, r.verifyAt)
+	}
+
+	if !r.recoverContext(t.Context(), false) {
+		t.Fatal("recoverContext failed when turnStart == 0 after compaction")
+	}
+	if len(client.requests) != 2 {
+		t.Fatalf("requests = %d, want 2 (initial compaction + recovery compaction)", len(client.requests))
+	}
+	last := r.messages[len(r.messages)-1]
+	if last.Role != "user" || !strings.Contains(last.Content, "finish the task") || !strings.Contains(last.Content, "Continue the current task from the summary.") {
+		t.Fatalf("unexpected recovery turn message: %+v", last)
+	}
+}
