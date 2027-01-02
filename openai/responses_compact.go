@@ -830,15 +830,15 @@ func (p *ResponsesCompactionPlan) SummaryRequest(repairError string) ([]byte, er
 		"input": input,
 		"tools": []ResponsesTool{{
 			Type: "function", Name: CreateSummaryToolName, Description: &description, Strict: &strict,
-			Parameters: map[string]any{
+			Parameters: json.RawMessage(`{
 				"type": "object",
-				"properties": map[string]any{
-					"summary":         map[string]any{"type": "string"},
-					"retain_item_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"properties": {
+					"retain_item_ids": {"type": "array", "items": {"type": "string"}},
+					"summary": {"type": "string"}
 				},
-				"required":             []string{"summary", "retain_item_ids"},
-				"additionalProperties": false,
-			},
+				"required": ["summary", "retain_item_ids"],
+				"additionalProperties": false
+			}`),
 		}},
 		"tool_choice":         map[string]any{"type": "function", "name": CreateSummaryToolName},
 		"parallel_tool_calls": false,

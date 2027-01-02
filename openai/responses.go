@@ -1,7 +1,6 @@
 package openai
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -582,27 +581,18 @@ type ResponsesText struct {
 // ResponsesTool represents a tool in the Responses API format.
 // Note: This differs from api.Tool which nests fields under "function".
 type ResponsesTool struct {
-	Type         string         `json:"type"` // "function", "namespace", "tool_search", or "web_search"
-	Name         string         `json:"name,omitempty"`
-	Description  *string        `json:"description,omitempty"`
-	Strict       *bool          `json:"strict,omitempty"`
-	Parameters   map[string]any `json:"parameters,omitempty"`
-	Execution    string         `json:"execution,omitempty"`
-	DeferLoading *bool          `json:"defer_loading,omitempty"`
+	Type         string          `json:"type"` // "function", "namespace", "tool_search", or "web_search"
+	Name         string          `json:"name,omitempty"`
+	Description  *string         `json:"description,omitempty"`
+	Strict       *bool           `json:"strict,omitempty"`
+	Parameters   json.RawMessage `json:"parameters,omitempty"`
+	Execution    string          `json:"execution,omitempty"`
+	DeferLoading *bool           `json:"defer_loading,omitempty"`
 
 	// Tools carries a "namespace" declaration's member functions. The
 	// Responses API groups related tools by domain under a namespace tool
 	// whose nested tools array holds the real function definitions.
 	Tools []ResponsesTool `json:"tools,omitempty"`
-}
-
-// UnmarshalJSON preserves numbers in the parameter schema until convertTool
-// decodes it into api.ToolFunctionParameters.
-func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
-	type plain ResponsesTool
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	return dec.Decode((*plain)(t))
 }
 
 type ResponsesRequest struct {
@@ -1156,15 +1146,9 @@ func responsesRequestTools(r ResponsesRequest) []ResponsesTool {
 }
 
 func convertTool(t ResponsesTool) (api.Tool, error) {
-	// Convert parameters from map[string]any to api.ToolFunctionParameters
 	var params api.ToolFunctionParameters
-	if t.Parameters != nil {
-		// Marshal and unmarshal to convert
-		b, err := json.Marshal(t.Parameters)
-		if err != nil {
-			return api.Tool{}, fmt.Errorf("failed to marshal tool parameters: %w", err)
-		}
-		if err := json.Unmarshal(b, &params); err != nil {
+	if len(t.Parameters) > 0 {
+		if err := json.Unmarshal(t.Parameters, &params); err != nil {
 			return api.Tool{}, fmt.Errorf("failed to unmarshal tool parameters: %w", err)
 		}
 	}

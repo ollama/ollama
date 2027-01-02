@@ -659,6 +659,130 @@ func TestFromResponsesRequest_ToolSchemaNumbers(t *testing.T) {
 	}
 }
 
+func TestFromResponsesRequest_ToolSchemaOrder(t *testing.T) {
+	const parameters = `{"type":"object","required":["path","content"],"properties":{"path":{"type":"string"},"content":{"type":"string"},"options":{"type":"object","properties":{"overwrite":{"type":"boolean"},"mode":{"type":"string"}}}}}`
+
+	paths := map[string]func(t *testing.T, tool string) api.ToolFunction{
+		"chat completions": func(t *testing.T, tool string) api.ToolFunction {
+			t.Helper()
+			var req ChatCompletionRequest
+			body := `{"model":"test","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":` + tool + `}]}`
+			if err := json.Unmarshal([]byte(body), &req); err != nil {
+				t.Fatal(err)
+			}
+			chat, err := FromChatRequest(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return chat.Tools[0].Function
+		},
+		"function": func(t *testing.T, tool string) api.ToolFunction {
+			return responsesToolFunction(t, `{"type":"function",`+tool[1:])
+		},
+		"namespace": func(t *testing.T, tool string) api.ToolFunction {
+			return responsesToolFunction(t, `{"type":"namespace","name":"files","tools":[{"type":"function",`+tool[1:]+`]}`)
+		},
+		"tool search": func(t *testing.T, tool string) api.ToolFunction {
+			return responsesToolFunction(t, `{"type":"tool_search",`+tool[1:])
+		},
+	}
+	for name, convert := range paths {
+		t.Run(name, func(t *testing.T) {
+			got, err := json.Marshal(convert(t, `{"name":"write","parameters":`+parameters+`}`).Parameters)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{
+				`"properties":{"path":{"type":"string"},"content":{"type":"string"},"options":`,
+				`"properties":{"overwrite":{"type":"boolean"},"mode":{"type":"string"}}`,
+			} {
+				if !strings.Contains(string(got), want) {
+					t.Errorf("parameters = %s, want %s", got, want)
+				}
+			}
+		})
+	}
+}
+
+func responsesToolFunction(t *testing.T, tool string) api.ToolFunction {
+	t.Helper()
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(`{"model":"test","input":"hi","tools":[`+tool+`]}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	chat, err := FromResponsesRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.Tools) != 1 {
+		t.Fatalf("tools = %#v, want one", chat.Tools)
+	}
+	return chat.Tools[0].Function
+}
+
+func TestResponsesEchoesToolSchemaOrder(t *testing.T) {
+	const schema = `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string","maxLength":9007199254740993}}}`
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(`{"model":"test","input":"hi","tools":[{"type":"function","name":"write","parameters":`+schema+`}]}`), &req); err != nil {
+		t.Fatal(err)
+	}
+
+	response, err := json.Marshal(ToResponse("test", "resp_1", "msg_1", api.ChatResponse{Done: true}, req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(response), `"parameters":`+schema) {
+		t.Errorf("response does not echo the schema as sent:\n%s", response)
+	}
+
+	events := NewResponsesStreamConverter("resp_1", "msg_1", "test", req).Process(api.ChatResponse{Done: true})
+	for _, i := range []int{0, len(events) - 1} {
+		data, err := json.Marshal(events[i].Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), `"parameters":`+schema) {
+			t.Errorf("%s does not echo the schema as sent:\n%s", events[i].Event, data)
+		}
+	}
+}
+
+func TestFromResponsesRequest_ToolParameterForms(t *testing.T) {
+	tests := []struct {
+		name       string
+		parameters string
+		wantErr    bool
+	}{
+		{name: "omitted"},
+		{name: "null", parameters: `,"parameters":null`},
+		{name: "empty", parameters: `,"parameters":{}`},
+		{name: "string", parameters: `,"parameters":"object"`, wantErr: true},
+		{name: "array", parameters: `,"parameters":[]`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var req ResponsesRequest
+			err := json.Unmarshal([]byte(`{"model":"test","input":"hi","tools":[{"type":"function","name":"ping"`+tt.parameters+`}]}`), &req)
+			var chat *api.ChatRequest
+			if err == nil {
+				chat, err = FromResponsesRequest(req)
+			}
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("parameters accepted: %#v", chat.Tools)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := chat.Tools[0].Function; got.Name != "ping" || got.Parameters.Properties.Len() != 0 {
+				t.Errorf("function = %#v, want ping without parameters", got)
+			}
+		})
+	}
+}
+
 func TestFromResponsesRequest_WebSearchTool(t *testing.T) {
 	var req ResponsesRequest
 	if err := json.Unmarshal([]byte(`{
@@ -700,11 +824,7 @@ func TestFromResponsesRequest_ToolSearch(t *testing.T) {
 				Type:        "tool_search",
 				Execution:   "client",
 				Description: &description,
-				Parameters: map[string]any{
-					"type":       "object",
-					"properties": map[string]any{"query": map[string]any{"type": "string"}},
-					"required":   []any{"query"},
-				},
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`),
 			},
 			{Type: "function", Name: "tool_search"},
 			{Type: "function", Name: "exec_command"},
