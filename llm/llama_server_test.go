@@ -268,15 +268,18 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 		{"chat", "/v1/chat/completions", `{"choices":[{"delta":{"content":"partial"}}]}`},
 	}
 	cases := []struct {
-		name    string
-		event   string
-		wantErr string
-		cancel  bool
+		name      string
+		event     string
+		wantErr   string
+		cancel    bool
+		noPartial bool
 	}{
-		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.", false},
-		{"string error", `{"error":"grammar stack is empty"}`, "grammar stack is empty", false},
-		{"missing final chunk", "", "llama-server stream ended without a final response", false},
-		{"canceled between events", "", "", true},
+		{"compute failure", `{"error":{"message":"Compute error."}}`, "Compute error.", false, false},
+		{"string error", `{"error":"grammar stack is empty"}`, "grammar stack is empty", false, false},
+		{"missing final chunk", "", "llama-server stream ended without a final response", false, false},
+		{"canceled between events", "", "", true, false},
+		{"grammar failure before output", `{"error":{"code":500,"message":"Unexpected empty grammar stack","type":"server_error"}}`, "Unexpected empty grammar stack", false, true},
+		{"empty stream", "", "llama-server stream ended without a final response", false, true},
 	}
 
 	for _, stream := range streams {
@@ -296,7 +299,9 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 						<-streamFinished
 						return
 					}
-					fmt.Fprintf(w, "data: %s\n\n", stream.chunk)
+					if !tc.noPartial {
+						fmt.Fprintf(w, "data: %s\n\n", stream.chunk)
+					}
 					if tc.event != "" {
 						fmt.Fprintf(w, "data: %s\n\n", tc.event)
 					}
@@ -349,8 +354,12 @@ func TestLlamaServerStreamFailure(t *testing.T) {
 				} else if err == nil || err.Error() != wantErr {
 					t.Fatalf("error = %v, want %q", err, wantErr)
 				}
-				if done || !slices.Equal(content, []string{"partial"}) {
-					t.Fatalf("content = %q, done = %t; want partial output without a final callback", content, done)
+				wantContent := []string{"partial"}
+				if tc.noPartial {
+					wantContent = nil
+				}
+				if done || !slices.Equal(content, wantContent) {
+					t.Fatalf("content = %q, done = %t; want %q without a final callback", content, done, wantContent)
 				}
 			})
 		}
