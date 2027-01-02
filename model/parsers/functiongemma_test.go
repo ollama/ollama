@@ -307,6 +307,27 @@ func TestFunctionGemmaParser(t *testing.T) {
 			expectedText: "",
 		},
 		{
+			name: "spaces_around_argument_separators",
+			chunks: []string{
+				"<start_function_call>call:create{active: true, ",
+				"config : {tags: [<escape> a, b <escape>, <escape>c<escape>], enabled: false} }<end_function_call>",
+			},
+			expectedCalls: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "create",
+						Arguments: testArgs(map[string]any{
+							"active": true,
+							"config": map[string]any{
+								"tags":    []any{" a, b ", "c"},
+								"enabled": false,
+							},
+						}),
+					},
+				},
+			},
+		},
+		{
 			name: "nested_object_argument",
 			chunks: []string{
 				"<", "start", "_", "function", "_", "call", ">",
