@@ -210,7 +210,6 @@ type llamaServerLaunchConfig struct {
 	modelLayers          uint64
 	adapters             []string
 	opts                 api.Options
-	maxContext           uint64 // set if it's less than the file says
 	numParallel          int
 	kvCacheType          string
 	embedding            bool
@@ -755,15 +754,11 @@ func appendLlamaServerLogArgs(params []string) []string {
 }
 
 func appendContextArgs(params []string, launch llamaServerLaunchConfig) []string {
-	if !launch.config.FitContext {
-		// llama-server splits this between the parallel requests.
-		return append(params, "-c", strconv.Itoa(launch.opts.NumCtx*launch.numParallel))
+	if launch.config.FitContext {
+		return append(params, "--fit-ctx", strconv.Itoa(launch.opts.NumCtx))
 	}
-	params = append(params, "--fit-ctx", strconv.Itoa(launch.opts.NumCtx))
-	if launch.maxContext > 0 {
-		params = append(params, "--override-kv", fmt.Sprintf("%s.context_length=int:%d", launch.modelArch, launch.maxContext))
-	}
-	return params
+	// llama-server splits this between the parallel requests.
+	return append(params, "-c", strconv.Itoa(launch.opts.NumCtx*launch.numParallel))
 }
 
 func appendBatchArgs(params []string, launch llamaServerLaunchConfig) []string {
@@ -1150,9 +1145,6 @@ func NewLlamaServerRunner(
 		gpus:         slices.Clone(gpus),
 		gpuLibs:      slices.Clone(gpuLibs),
 		extraEnvs:    cloneStringMap(serverEnvs),
-	}
-	if kv := f.KV(); kv.ContextLength() < kv.Uint("context_length") {
-		launch.maxContext = kv.ContextLength()
 	}
 
 	s := &llamaServerRunner{

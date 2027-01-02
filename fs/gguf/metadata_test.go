@@ -27,21 +27,6 @@ func writeMetadataFixture(t *testing.T, kv gguftest.KV, tensors []*gguftest.Tens
 	return f.Name()
 }
 
-func TestContextLengthIsWhatTheModelWasTrainedWith(t *testing.T) {
-	for arch, want := range map[string]uint64{"gemma4": 262144, "gemma-embedding2": 8192} {
-		metadata, err := gguf.ReadFileMetadata(writeMetadataFixture(t, gguftest.KV{
-			"general.architecture":   arch,
-			arch + ".context_length": uint32(262144),
-		}, nil), 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := metadata.ContextLength(); got != want {
-			t.Errorf("%s: context length = %d, want %d", arch, got, want)
-		}
-	}
-}
-
 func TestReadFileMetadataSkipsLargeArrays(t *testing.T) {
 	path := writeMetadataFixture(t, gguftest.KV{
 		"general.architecture":          "llama",

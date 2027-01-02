@@ -2347,28 +2347,16 @@ func TestLlamaServerBatchHoldsEmbeddingInput(t *testing.T) {
 }
 
 func TestAppendContextArgs(t *testing.T) {
-	for _, tt := range []struct {
-		name       string
-		fit        bool
-		maxContext uint64
-		want       []string
-	}{
-		{"fixed", false, 8192, []string{"-c", "8192"}}, // for two requests
-		{"automatic", true, 0, []string{"--fit-ctx", "4096"}},
-		{"automatic, less than the file says", true, 8192, []string{"--fit-ctx", "4096", "--override-kv", "gemma-embedding2.context_length=int:8192"}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			got := appendContextArgs(nil, llamaServerLaunchConfig{
-				modelArch:   "gemma-embedding2",
-				opts:        api.Options{Runner: api.Runner{NumCtx: 4096}},
-				numParallel: 2,
-				maxContext:  tt.maxContext,
-				config:      LlamaServerConfig{FitContext: tt.fit},
-			})
-			if !slices.Equal(got, tt.want) {
-				t.Fatalf("appendContextArgs = %v, want %v", got, tt.want)
-			}
-		})
+	launch := llamaServerLaunchConfig{
+		opts:        api.Options{Runner: api.Runner{NumCtx: 4096}},
+		numParallel: 2,
+	}
+	if got := appendContextArgs(nil, launch); !slices.Equal(got, []string{"-c", "8192"}) {
+		t.Errorf("fixed context args = %v, want -c 8192", got)
+	}
+	launch.config.FitContext = true
+	if got := appendContextArgs(nil, launch); !slices.Equal(got, []string{"--fit-ctx", "4096"}) {
+		t.Errorf("automatic context args = %v, want --fit-ctx 4096", got)
 	}
 }
 
