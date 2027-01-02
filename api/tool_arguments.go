@@ -14,15 +14,13 @@ import (
 // moves it within an array. The live map holds all values and mutations.
 type argumentOrder map[reflect.Value][]string
 
-func (t *ToolCallFunctionArguments) decode(data []byte) error {
-	if err := json.Unmarshal(data, t.om); err != nil {
-		return err
-	}
+func (t *ToolCallFunctionArguments) recordOrder(data []byte) error {
 	if bytes.Count(data, []byte{'{'}) < 2 {
 		return nil
 	}
 	order := make(argumentOrder)
 	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	if err := order.record(dec, t.om); err != nil {
 		return err
 	}
@@ -32,8 +30,7 @@ func (t *ToolCallFunctionArguments) decode(data []byte) error {
 	return nil
 }
 
-// Record only object keys. The ordinary decoder above owns all Go values,
-// duplicate-key handling, UTF-8 replacement and numeric errors.
+// Record only object keys. The argument decoder owns the values.
 func (o argumentOrder) record(dec *json.Decoder, live any) error {
 	token, err := dec.Token()
 	if err != nil {

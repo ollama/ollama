@@ -379,3 +379,15 @@ func (t *checkedTransport) CloseIdleConnections() {
 		tr.CloseIdleConnections()
 	}
 }
+
+// Do sends req. Errors name only the host, since the full URL can hold a signature.
+func Do(client *http.Client, req *http.Request) (*http.Response, error) {
+	resp, err := client.Do(req)
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if u, _ := url.Parse(urlErr.URL); u != nil {
+			urlErr.URL = u.Scheme + "://" + u.Host
+		}
+	}
+	return resp, err
+}

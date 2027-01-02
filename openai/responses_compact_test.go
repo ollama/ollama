@@ -1074,3 +1074,19 @@ func TestCompactionMessageAgentMessage(t *testing.T) {
 		t.Fatalf("kind=%q msg=%#v", kind, msg)
 	}
 }
+
+func TestCompactionKeepsArgumentNumbers(t *testing.T) {
+	const args = `{"id":9007199254740993,"items":[{"z":1.0,"a":2}],"text":"5"}`
+	message, _, err := compactionMessage(ResponsesFunctionCall{CallID: "1", Name: "f", Arguments: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := messageToResponsesItems(message, compactionFunctionName{})
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items=%s err=%v", items, err)
+	}
+	var item struct{ Arguments string }
+	if err := json.Unmarshal(items[0], &item); err != nil || item.Arguments != args {
+		t.Errorf("arguments = %s, want %s (err=%v)", item.Arguments, args, err)
+	}
+}

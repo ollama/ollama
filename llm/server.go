@@ -148,11 +148,6 @@ func (s ServerStatus) String() string {
 	}
 }
 
-type ServerStatusResponse struct {
-	Status   ServerStatus `json:"status"`
-	Progress float32      `json:"progress"`
-}
-
 // Request/Response types
 
 const (
@@ -180,7 +175,6 @@ type MediaData struct {
 type Message struct {
 	Role       string
 	Content    string
-	Thinking   string
 	Media      []MediaData
 	ToolCalls  []api.ToolCall
 	ToolName   string
@@ -196,7 +190,6 @@ func MessageFromAPI(msg api.Message) Message {
 	return Message{
 		Role:       msg.Role,
 		Content:    msg.Content,
-		Thinking:   msg.Thinking,
 		Media:      media,
 		ToolCalls:  msg.ToolCalls,
 		ToolName:   msg.ToolName,
@@ -240,6 +233,9 @@ type CompletionRequest struct {
 	// starts in content.
 	ThinkingClose []string
 	FormatFrames  *model.StructuredOutputFrames // MLX framed structured output, when the parser supplies it
+	// Grammar is a GBNF grammar for the whole response, thinking included,
+	// used when there is no Format.
+	Grammar string
 
 	// Logprobs specifies whether to include log probabilities in the response
 	Logprobs bool
@@ -255,6 +251,9 @@ type ChatRequest struct {
 	Options  *api.Options
 	Think    *api.ThinkValue
 	Shift    bool
+
+	// Omit unfinished calls when generation hits a token limit.
+	DropIncompleteToolCalls bool
 
 	Logprobs    bool
 	TopLogprobs int
@@ -278,7 +277,6 @@ type DoneReason int
 const (
 	DoneReasonStop DoneReason = iota
 	DoneReasonLength
-	DoneReasonConnectionClosed
 )
 
 func (d DoneReason) String() string {

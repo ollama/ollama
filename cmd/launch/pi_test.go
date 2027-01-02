@@ -65,20 +65,11 @@ func TestPiRun_InstallLifecycle(t *testing.T) {
 		t.Skip("uses POSIX shell test binaries")
 	}
 
-	writeScript := func(t *testing.T, path, content string) {
-		t.Helper()
-		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	seedPiScript := func(t *testing.T, dir string) {
-		t.Helper()
-		writeScript(t, filepath.Join(dir, "pi"), fmt.Sprintf(`#!/bin/sh
-echo "$1" >> %q
+	const piScript = `#!/bin/sh
+echo "$1" >> "$HOME/pi.log"
 if [ "$1" = "--version" ]; then echo 1.5.2; exit 0; fi
 if [ "$1" = "--no-extensions" ]; then echo ollama-pi-ready; fi
-`, filepath.Join(dir, "pi.log")))
-	}
+`
 	withConfirm := func(t *testing.T, accept bool) {
 		t.Helper()
 		oldConfirm := DefaultConfirmPrompt
@@ -100,22 +91,12 @@ if [ "$1" = "--no-extensions" ]; then echo ollama-pi-ready; fi
 		root := t.TempDir()
 		setTestHome(t, root)
 		t.Setenv("PATH", root)
-		seedPiScript(t, root)
-		piPath := filepath.Join(root, "pi")
-		template, err := os.ReadFile(piPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Remove(piPath); err != nil {
-			t.Fatal(err)
-		}
-		writeScript(t, filepath.Join(root, "npm"), fmt.Sprintf(`#!/bin/sh
-echo "$@" >> %q
-/bin/cat > %q <<'EOS'
-%s
-EOS
-/bin/chmod +x %q
-`, filepath.Join(root, "npm.log"), piPath, template, piPath))
+		linkScript(t, filepath.Join(root, "npm"), `#!/bin/sh
+echo "$@" >> "$HOME/npm.log"
+/bin/cat > "$HOME/pi" <<'EOS'
+`+piScript+`EOS
+/bin/chmod +x "$HOME/pi"
+`)
 		withConfirm(t, true)
 		if err := (&Pi{}).Run("", nil, []string{"--continue"}); err != nil {
 			t.Fatal(err)
@@ -134,7 +115,7 @@ EOS
 		root := t.TempDir()
 		setTestHome(t, root)
 		t.Setenv("PATH", root)
-		writeScript(t, filepath.Join(root, "npm"), "#!/bin/sh\nexit 1\n")
+		linkScript(t, filepath.Join(root, "npm"), "#!/bin/sh\nexit 1\n")
 		withConfirm(t, false)
 		err := (&Pi{}).Run("", nil, nil)
 		if err == nil || !strings.Contains(err.Error(), "pi installation cancelled") {
@@ -147,9 +128,9 @@ EOS
 			root := t.TempDir()
 			setTestHome(t, root)
 			t.Setenv("PATH", root)
-			seedPiScript(t, root)
+			linkScript(t, filepath.Join(root, "pi"), piScript)
 			if npmAvailable {
-				writeScript(t, filepath.Join(root, "npm"), fmt.Sprintf("#!/bin/sh\necho called >> %q\nexit 1\n", filepath.Join(root, "npm.log")))
+				linkScript(t, filepath.Join(root, "npm"), fmt.Sprintf("#!/bin/sh\necho called >> %q\nexit 1\n", filepath.Join(root, "npm.log")))
 			}
 			if err := (&Pi{}).Run("", nil, []string{"--continue"}); err != nil {
 				t.Fatal(err)
@@ -188,9 +169,7 @@ func TestPiRequiresSupportedVersionBeforePluginSetup(t *testing.T) {
 			log := filepath.Join(root, "pi.log")
 			bin := filepath.Join(root, "pi")
 			script := fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\nif [ \"$1\" = \"--version\" ]; then echo %q; exit 0; fi\nexit 1\n", log, tc.version)
-			if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			linkScript(t, bin, script)
 			if tc.accept {
 				if err := checkPiVersion(bin); err != nil {
 					t.Fatal(err)

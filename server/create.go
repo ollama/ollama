@@ -496,7 +496,7 @@ func stageSafetensorsSourceFiles(ctx context.Context, files map[string]string) (
 
 func isSafetensorsMetadataFile(filePath string) bool {
 	switch path.Base(filePath) {
-	case "config.json", "rl_agent_config.json", "joint_head_config.json", "decision_config.json", "decision.json", "joint_config.json", "generation_config.json", "model.safetensors.index.json", "consolidated.safetensors.index.json", "params.json", "tokenizer_config.json", "chat_template.jinja", "tiktoken.model":
+	case "config.json", "rl_agent_config.json", "joint_head_config.json", "decision_config.json", "decision.json", "joint_config.json", "generation_config.json", "model.safetensors.index.json", "consolidated.safetensors.index.json", "params.json", "tekken.json", "tokenizer_config.json", "chat_template.jinja", "tiktoken.model":
 		return true
 	default:
 		return false
@@ -894,7 +894,13 @@ func createModel(ctx context.Context, r api.CreateRequest, name model.Name, base
 						config.Renderer = cmp.Or(config.Renderer, "laguna")
 						config.Parser = cmp.Or(config.Parser, "laguna")
 					case "nemotron_h", "nemotron_h_moe", "nemotron_h_omni":
-						config.Renderer = cmp.Or(config.Renderer, "nemotron-3-nano")
+						// Cascade 3 shares Nano's architecture and output syntax, but
+						// its template gives tool results their own role.
+						renderer := "nemotron-3-nano"
+						if arch == "nemotron_h_moe" && strings.Contains(layer.GGUF.ChatTemplate(), "render_tool_as_user") {
+							renderer = "nemotron-cascade-3"
+						}
+						config.Renderer = cmp.Or(config.Renderer, renderer)
 						config.Parser = cmp.Or(config.Parser, "nemotron-3-nano")
 					}
 				}

@@ -2,7 +2,6 @@ package parsers
 
 import (
 	"context"
-	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"log/slog"
@@ -13,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 	"github.com/ollama/ollama/logutil"
 )
 
@@ -331,6 +331,12 @@ func parseValue(raw string, paramType api.PropertyType) any {
 	return parseTypedToolValue(raw, paramType)
 }
 
+// parseFiniteFloat leaves out NaN and infinity, which JSON can't represent.
+func parseFiniteFloat(s string) (float64, bool) {
+	f, err := strconv.ParseFloat(s, 64)
+	return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
 func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	// Check for null first (case-insensitive) - this takes precedence over any type
 	if strings.ToLower(raw) == "null" {
@@ -365,8 +371,8 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 		// Otherwise try other types
 	}
 
-	// Try integer
-	if typeSet["integer"] {
+	// Try integer. Large whole numbers are exact this way, but not as floats.
+	if typeSet["integer"] || typeSet["number"] {
 		if i, err := strconv.ParseInt(raw, 10, 64); err == nil {
 			// Return as int if it fits in int32, otherwise int64
 			if i >= math.MinInt32 && i <= math.MaxInt32 {
@@ -375,16 +381,16 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 			return i
 		}
 		// If integer is the only type and parsing failed, fall back to string
-		if len(paramType) == 1 {
+		if typeSet["integer"] && len(paramType) == 1 {
 			return raw
 		}
 	}
 
 	// Try number (float)
 	if typeSet["number"] {
-		if f, err := strconv.ParseFloat(raw, 64); err == nil {
+		if f, ok := parseFiniteFloat(raw); ok {
 			// If the number has no decimal part, return as int (matching reference)
-			if f == math.Trunc(f) {
+			if f == math.Trunc(f) && f >= math.MinInt64 && f < 1<<63 {
 				i := int64(f)
 				if i >= math.MinInt32 && i <= math.MaxInt32 {
 					return int(i)
@@ -402,7 +408,7 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	// Try array
 	if typeSet["array"] {
 		var arr []any
-		if err := json.Unmarshal([]byte(raw), &arr); err == nil {
+		if err := toolargs.Unmarshal([]byte(raw), &arr); err == nil {
 			return arr
 		}
 		// If array is the only type and parsing failed, fall back to string
@@ -414,7 +420,7 @@ func parseTypedToolValue(raw string, paramType api.PropertyType) any {
 	// Try object
 	if typeSet["object"] {
 		var obj map[string]any
-		if err := json.Unmarshal([]byte(raw), &obj); err == nil {
+		if err := toolargs.Unmarshal([]byte(raw), &obj); err == nil {
 			return obj
 		}
 		// If object is the only type and parsing failed, fall back to string

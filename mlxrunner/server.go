@@ -22,6 +22,7 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxthread"
 	"github.com/ollama/ollama/mlxrunner/sample"
+	"github.com/ollama/ollama/types/errtypes"
 )
 
 func Execute(args []string) error {
@@ -65,12 +66,18 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 			return fmt.Errorf("MLX not available: %w", err)
 		}
 
-		if mlx.GPUIsAvailable() {
-			if mlx.CUDAIsAvailable() {
-				if err := mlx.CheckCUDADeviceSupport(); err != nil {
-					return fmt.Errorf("MLX CUDA initialization failed: %w", err)
-				}
+		gpu := mlx.GPUIsAvailable()
+		if mlx.CUDAIsAvailable() {
+			// Even the CPU path in a CUDA build uses CUDA managed memory.
+			if !gpu {
+				return errors.New("MLX CUDA initialization failed: no CUDA device available. Check the NVIDIA GPU and driver")
 			}
+			if err := mlx.CheckCUDADeviceSupport(); err != nil {
+				return fmt.Errorf("MLX CUDA initialization failed: %w", err)
+			}
+		}
+
+		if gpu {
 			mlx.SetDefaultDeviceGPU()
 			slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "gpu")
 		} else {
@@ -193,12 +200,7 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 		}
 
 		if err := runner.Prepare(&request); err != nil {
-			var statusErr api.StatusError
-			if errors.As(err, &statusErr) {
-				http.Error(w, statusErr.ErrorMessage, statusErr.StatusCode)
-			} else {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-			}
+			writePrepareError(w, err)
 			return
 		}
 
@@ -216,6 +218,9 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 
 		w.Header().Set("Content-Type", "application/jsonl")
 		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush() // tells the client that a slot took the request
+		}
 		enc := json.NewEncoder(w)
 		for {
 			select {
@@ -288,6 +293,23 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 
 		slog.Log(r.Context(), level, "ServeHTTP", "method", r.Method, "path", r.URL.Path, "took", time.Since(t), "status", recorder.Status())
 	}))
+}
+
+func writePrepareError(w http.ResponseWriter, err error) {
+	var tooLong errtypes.PromptTooLongError
+	var status api.StatusError
+	switch {
+	case errors.As(err, &tooLong) && tooLong.Valid():
+		// Keep any model-specific prefix on the native message.
+		tooLong.Message = err.Error()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(tooLong)
+	case errors.As(err, &status):
+		http.Error(w, status.ErrorMessage, status.StatusCode)
+	default:
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
 }
 
 type statusRecorder struct {

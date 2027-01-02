@@ -33,6 +33,7 @@ func TestNamed(t *testing.T) {
 
 		for k, v := range ss {
 			t.Run(k, func(t *testing.T) {
+				t.Parallel()
 				r, err := Named(v)
 				if err != nil {
 					t.Fatal(err)
@@ -57,6 +58,9 @@ func TestNamed(t *testing.T) {
 				}
 			})
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -693,6 +697,31 @@ func TestTemplatePropertiesJSON(t *testing.T) {
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(got), &parsed); err != nil {
 		t.Errorf("Properties not valid JSON: %s, error: %v", got, err)
+	}
+}
+
+func TestTemplateArgumentNumbers(t *testing.T) {
+	var messages []api.Message
+	const args = `{"count":0,"id":9007199254740993,"items":[{"price":5e-1},"0",1.0000000000000001]}`
+	const input = `[{"role":"assistant","tool_calls":[{"function":{"arguments":` + args + `}}]}]`
+	if err := json.Unmarshal([]byte(input), &messages); err != nil {
+		t.Fatal(err)
+	}
+	tmpl, err := Parse(`{{range .Messages}}{{range .ToolCalls}}{{with .Function.Arguments}}
+		{{- if .count}}nonzero{{end}}{{eq .count 0.0}} {{lt (index .items 0).price 1.0}} {{json .}}
+		{{- end}}{{end}}{{end}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, Values{Messages: messages}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := buf.String(), `true true {"count":0,"id":9007199254740993,"items":[{"price":0.5},"0",1.0000000000000001]}`; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if got := messages[0].ToolCalls[0].Function.Arguments.String(); got != args {
+		t.Errorf("rendering changed arguments to %s", got)
 	}
 }
 

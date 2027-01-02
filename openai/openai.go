@@ -217,13 +217,35 @@ type CompletionChunk struct {
 }
 
 type ToolCall struct {
-	ID       string `json:"id"`
-	Index    int    `json:"index"`
-	Type     string `json:"type"`
-	Function struct {
-		Name      string `json:"name"`
-		Arguments string `json:"arguments"`
-	} `json:"function"`
+	ID       string           `json:"id"`
+	Index    int              `json:"index"`
+	Type     string           `json:"type"`
+	Function toolCallFunction `json:"function"`
+}
+
+type toolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+func (f *toolCallFunction) UnmarshalJSON(data []byte) error {
+	wire := struct {
+		Name      string  `json:"name"`
+		Arguments *string `json:"arguments"`
+	}{Name: f.Name}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	f.Name = wire.Name
+	if wire.Arguments != nil {
+		f.Arguments = *wire.Arguments
+		// Some clients replay calls to parameterless tools with a blank
+		// arguments string. Decode that string as an empty JSON object.
+		if strings.TrimSpace(f.Arguments) == "" {
+			f.Arguments = "{}"
+		}
+	}
+	return nil
 }
 
 type Model struct {

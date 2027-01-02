@@ -324,6 +324,10 @@ func TestPressureCompactsOldCheckpointsWithoutLosingLatestPrefix(t *testing.T) {
 		if !mlx.GPUIsAvailable() {
 			t.Skip("GPU allocator counters required")
 		}
+		// An oversized buffer reused from a previous test would make
+		// the physical allocation larger than the checkpoint's byte count.
+		mlx.DefaultStream().Synchronize()
+		mlx.ClearCache()
 		c := nativeRetentionHistory()
 		defer c.close()
 		frontier := c.activePath[len(c.activePath)-1]
@@ -332,6 +336,7 @@ func TestPressureCompactsOldCheckpointsWithoutLosingLatestPrefix(t *testing.T) {
 		if saved == 0 {
 			t.Fatal("fixture needs an independently owned old sliding state")
 		}
+		mlx.DefaultStream().Synchronize()
 		before, retained := mlx.ActiveMemory(), c.pagedOutBytes
 		t.Logf("before active=%d retained=%d old=%d", before, retained, saved)
 		mlx.ResetPeakMemory()

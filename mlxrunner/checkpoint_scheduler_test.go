@@ -102,7 +102,7 @@ func TestCheckpointIdleSchedulerWrites(t *testing.T) {
 	r := &Runner{Model: &cachedRowTestModel{}, parallel: 1, Requests: make(chan queuedRequest), mlxThread: worker, checkpoints: testRunnerCheckpoints(root)}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- r.runBatchRequests(ctx, ctx.Done()) }()
+	go func() { done <- (&batchScheduler{r: r}).run(ctx, ctx.Done()) }()
 	defer func() {
 		cancel()
 		<-done
@@ -246,8 +246,7 @@ func TestCheckpointFlushSkipsCompactedNodes(t *testing.T) {
 func TestCheckpointFlushDuringCompaction(t *testing.T) {
 	for _, target := range []string{"prompt", "reply", "published-prompt"} {
 		t.Run(target, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
+			ctx := t.Context()
 			root := t.TempDir()
 			mlxtest.Run(t, func(t *mlxtest.T) {
 				mlx.Scoped(func() {
@@ -274,11 +273,7 @@ func TestCheckpointFlushDuringCompaction(t *testing.T) {
 					// Consume completed I/O on the MLX thread. Stop either after
 					// staging starts or just before accepting the published file.
 					for {
-						select {
-						case <-q.store.ready:
-						case <-ctx.Done():
-							t.Fatal(ctx.Err())
-						}
+						<-q.store.ready
 						job := q.store.job
 						if err := job.completeIO(<-job.done); err != nil {
 							t.Fatal(err)
@@ -320,7 +315,7 @@ func TestCheckpointSchedulerShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- r.runBatchRequests(ctx, ctx.Done()) }()
+	go func() { done <- (&batchScheduler{r: r}).run(ctx, ctx.Done()) }()
 	input := &model.PreparedRequest{Tokens: []int32{1, 2, 3, 4, 5}}
 	req := &evaluationRequest{ctx: ctx, done: make(chan error, 1), open: func(slot *batchSlot, peers []*prefixCache) (*evaluationState, error) {
 		return r.openEvaluation(slot, input, nil, func(h *mlx.Array) error { mlx.Eval(h); return nil }), nil

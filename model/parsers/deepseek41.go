@@ -1,11 +1,11 @@
 package parsers
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 )
 
 const (
@@ -155,7 +155,7 @@ func parseDeepSeek41Calls(block string, firstIndex int) ([]api.ToolCall, error) 
 			}
 			var value any = params[:valueEnd]
 			if stringValue == "false" {
-				if err := json.Unmarshal([]byte(params[:valueEnd]), &value); err != nil {
+				if err := toolargs.Unmarshal([]byte(params[:valueEnd]), &value); err != nil {
 					return nil, fmt.Errorf("DeepSeek V4.1 parameter %q: %w", key, err)
 				}
 			} else if stringValue != "true" {

@@ -3311,7 +3311,7 @@ func TestResponsesStreamConverter_FinishMessageItem(t *testing.T) {
 	}
 
 	// buildFinalOutput should include the completed message item
-	output := converter.buildFinalOutput()
+	output := converter.buildFinalOutput("completed")
 	if len(output) != 1 {
 		t.Fatalf("output count = %d, want 1", len(output))
 	}
@@ -3589,6 +3589,43 @@ func TestResponsesStreamConverter_PinsCreatedAt(t *testing.T) {
 	}
 }
 
+func TestResponsesOutputLimit(t *testing.T) {
+	weather := api.ToolCall{ID: "call_1", Function: api.ToolCallFunction{Name: "get_weather"}}
+	for _, tt := range []struct {
+		name              string
+		tools             []api.ToolCall
+		wantMessageStatus string
+	}{
+		{"partial text", nil, "incomplete"},
+		{"text before tool", []api.ToolCall{weather}, "completed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chat := api.ChatResponse{Message: api.Message{Content: "Let me check.", ToolCalls: tt.tools}, Done: true, DoneReason: "length"}
+			resp := ToResponse("m", "resp_1", "msg_1", chat, ResponsesRequest{})
+			if resp.Status != "incomplete" || resp.CompletedAt != nil || resp.IncompleteDetails == nil || resp.IncompleteDetails.Reason != "max_output_tokens" {
+				t.Fatalf("unexpected completion details: %#v", resp)
+			}
+			if len(resp.Output) != 1+len(tt.tools) || resp.Output[0].Status != tt.wantMessageStatus || resp.Output[0].Content[0].Text != chat.Message.Content {
+				t.Fatalf("unexpected output: %#v", resp.Output)
+			}
+
+			events := NewResponsesStreamConverter("resp_1", "msg_1", "m", ResponsesRequest{}).Process(chat)
+			last := events[len(events)-1]
+			if last.Event != "response.incomplete" {
+				t.Fatalf("last event = %s", last.Event)
+			}
+			streamed := last.Data.(map[string]any)["response"].(map[string]any)
+			if streamed["status"] != resp.Status || streamed["completed_at"] != nil || !reflect.DeepEqual(streamed["incomplete_details"], resp.IncompleteDetails) {
+				t.Fatalf("unexpected streamed response: %#v", streamed)
+			}
+			output := streamed["output"].([]any)
+			if len(output) != len(resp.Output) || output[0].(map[string]any)["status"] != tt.wantMessageStatus {
+				t.Fatalf("unexpected streamed output: %#v", output)
+			}
+		})
+	}
+}
+
 func TestToResponse_TextWithToolCalls(t *testing.T) {
 	resp := ToResponse("m", "resp_1", "msg_1", api.ChatResponse{
 		Message: api.Message{
@@ -3617,5 +3654,73 @@ func TestToResponse_TextWithToolCalls(t *testing.T) {
 	want := []string{"reasoning", "message:Let me check.", "function_call:call_1"}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("output mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestResponsesStreamConverter_MultichunkItems(t *testing.T) {
+	c := NewResponsesStreamConverter("resp_test", "msg_test", "test", ResponsesRequest{})
+	var events []ResponsesStreamEvent
+	for _, message := range []api.Message{
+		{Thinking: "look "},
+		{Thinking: "up", Content: "first "},
+		{Content: "answer"},
+		{ToolCalls: []api.ToolCall{{ID: "call_1", Function: api.ToolCallFunction{Name: "search"}}}},
+		{Thinking: "check "},
+		{Thinking: "again", Content: "café "},
+		{Content: "🦙"},
+	} {
+		events = append(events, c.Process(api.ChatResponse{Message: message})...)
+	}
+	events = append(events, c.Process(api.ChatResponse{Done: true})...)
+
+	// Inspect the earlier events after both buffers have been reused.
+	var done []string
+	for _, event := range events {
+		switch event.Event {
+		case "response.output_text.done", "response.reasoning_summary_text.done":
+			done = append(done, event.Data.(map[string]any)["text"].(string))
+		}
+	}
+	want := []string{"look up", "first answer", "check again", "café 🦙"}
+	if diff := cmp.Diff(want, done); diff != "" {
+		t.Fatalf("completed text (-want +got):\n%s", diff)
+	}
+	output := events[len(events)-1].Data.(map[string]any)["response"].(map[string]any)["output"].([]any)
+	if len(output) != 5 {
+		t.Fatalf("output count = %d, want 5", len(output))
+	}
+	var final []string
+	for _, raw := range output {
+		item := raw.(map[string]any)
+		switch item["type"] {
+		case "reasoning":
+			final = append(final, item["encrypted_content"].(string))
+		case "message":
+			final = append(final, item["content"].([]map[string]any)[0]["text"].(string))
+		}
+	}
+	if diff := cmp.Diff(want, final); diff != "" {
+		t.Fatalf("terminal text (-want +got):\n%s", diff)
+	}
+}
+
+func BenchmarkResponsesStreamConverter(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		message api.Message
+	}{
+		{"text", api.Message{Content: "abcd"}},
+		{"reasoning", api.Message{Thinking: "abcd"}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				c := NewResponsesStreamConverter("resp_test", "msg_test", "test", ResponsesRequest{})
+				for range 16384 {
+					c.Process(api.ChatResponse{Message: tc.message})
+				}
+				c.Process(api.ChatResponse{Done: true})
+			}
+		})
 	}
 }

@@ -89,7 +89,7 @@ func rendererForName(name string) Renderer {
 		renderer := &CogitoRenderer{isThinking: true}
 		return renderer
 	case "deepseek3.1":
-		renderer := &DeepSeek3Renderer{IsThinking: true, Variant: Deepseek31}
+		renderer := &DeepSeek3Renderer{IsThinking: true}
 		return renderer
 	case "deepseek-v41":
 		return &DeepSeekV41Renderer{}
@@ -114,9 +114,11 @@ func rendererForName(name string) Renderer {
 	case "nemotron-3-nano":
 		return &Nemotron3NanoRenderer{}
 	case "nemotron-3.5-nano":
-		return &Nemotron3NanoRenderer{v35: true}
+		return &Nemotron3NanoRenderer{variant: nemotron35}
 	case "nemotron-3.5-super":
-		return &Nemotron3NanoRenderer{v35: true, imageLabels: true}
+		return &Nemotron3NanoRenderer{variant: nemotron35, imageLabels: true}
+	case "nemotron-cascade-3":
+		return &Nemotron3NanoRenderer{variant: nemotronCascade3}
 	case "gemma4", "gemma4-small":
 		return &Gemma4Renderer{useImgTags: RenderImgTags}
 	case "gemma4-large":

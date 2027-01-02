@@ -376,7 +376,7 @@ func (b *blobDownload) downloadChunk(ctx context.Context, client *http.Client, r
 			return err
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", part.StartsAt(), part.StopsAt()-1))
-		resp, err := client.Do(req)
+		resp, err := transfer.Do(client, req)
 		if err != nil {
 			return err
 		}

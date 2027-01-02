@@ -2,11 +2,11 @@ package tools
 
 import (
 	"bytes"
-	"encoding/json"
 	"strings"
 	"text/template"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 )
 
 type toolsState int
@@ -24,10 +24,6 @@ type Parser struct {
 	state  toolsState
 	buffer []byte
 	n      int
-}
-
-func (p *Parser) GetBuffer() []byte {
-	return p.buffer
 }
 
 // Tag returns the tool-call tag string the parser looks for in the output
@@ -342,60 +338,33 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 	return nil, 0
 }
 
-// unmarshalToolJSON decodes JSON, retrying with raw control characters inside
-// string literals escaped. Models sometimes copy tabs or newlines from source
-// code into tool arguments without escaping them, which strict JSON rejects.
-func unmarshalToolJSON(data []byte, v any) error {
-	if err := json.Unmarshal(data, v); err != nil {
-		return json.Unmarshal(escapeJSONControlChars(data), v)
+func unmarshalToolJSON(data []byte, dst *map[string]any) error {
+	err := toolargs.Unmarshal(data, dst)
+	if err == nil {
+		return nil
 	}
-	return nil
-}
 
-// escapeJSONControlChars escapes unescaped control characters that appear
-// inside JSON string literals. Bytes outside strings are left untouched.
-func escapeJSONControlChars(data []byte) []byte {
 	const hex = "0123456789abcdef"
-
-	var out []byte
-	inString, escaped := false, false
-	for i, c := range data {
-		if inString && !escaped && c < 0x20 {
-			if out == nil {
-				out = make([]byte, 0, len(data)+8)
-				out = append(out, data[:i]...)
-			}
-			switch c {
-			case '\b':
-				out = append(out, '\\', 'b')
-			case '\t':
-				out = append(out, '\\', 't')
-			case '\n':
-				out = append(out, '\\', 'n')
-			case '\f':
-				out = append(out, '\\', 'f')
-			case '\r':
-				out = append(out, '\\', 'r')
-			default:
-				out = append(out, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
-			}
-		} else if out != nil {
-			out = append(out, c)
-		}
-
+	var repaired []byte
+	start := 0
+	inString := false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
 		switch {
-		case escaped:
-			escaped = false
-		case inString && c == '\\':
-			escaped = true
 		case c == '"':
 			inString = !inString
+		case inString && c == '\\':
+			i++
+		case inString && c < 0x20:
+			repaired = append(repaired, data[start:i]...)
+			repaired = append(repaired, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
+			start = i + 1
 		}
 	}
-	if out == nil {
-		return data
+	if start == 0 {
+		return err
 	}
-	return out
+	return toolargs.Unmarshal(append(repaired, data[start:]...), dst)
 }
 
 // done checks if the parser is done parsing by looking
