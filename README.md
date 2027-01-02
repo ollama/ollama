@@ -337,6 +337,7 @@ console.log(response.message.content);
 - [MindsDB](https://docs.mindsdb.com/integrations/ai-engines/ollama) - Connect Ollama with 200+ data platforms
 - [chromem-go](https://github.com/philippgille/chromem-go/blob/v0.5.0/embed_ollama.go) - Embeddable vector database for Go ([example](https://github.com/philippgille/chromem-go/tree/v0.5.0/examples/rag-wikipedia-ollama))
 - [Kangaroo](https://github.com/dbkangaroo/kangaroo) - AI-powered SQL client
+- [CocoIndex](https://github.com/cocoindex-io/cocoindex) - Incremental indexing for AI pipelines, with Ollama embeddings via LiteLLM ([docs](https://cocoindex.io/docs/ops/litellm/#ollama))
 
 ### Infrastructure & Deployment
 
