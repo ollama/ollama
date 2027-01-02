@@ -295,7 +295,11 @@ func (p *MinistralParser) Add(s string, done bool) (content string, thinking str
 			// Parse JSON arguments
 			var args api.ToolCallFunctionArguments
 			if jsonErr := json.Unmarshal([]byte(e.args), &args); jsonErr != nil {
-				return contentBuilder.String(), thinkingBuilder.String(), toolCalls, jsonErr
+				// Some model outputs contain literal control characters inside
+				// strings. Retry without changing valid JSON or other errors.
+				if retryErr := json.Unmarshal([]byte(escapeJSONControlChars(e.args)), &args); retryErr != nil {
+					return contentBuilder.String(), thinkingBuilder.String(), toolCalls, jsonErr
+				}
 			}
 			toolCalls = append(toolCalls, api.ToolCall{
 				Function: api.ToolCallFunction{
@@ -312,6 +316,37 @@ func (p *MinistralParser) Add(s string, done bool) (content string, thinking str
 	}
 
 	return contentBuilder.String(), thinkingBuilder.String(), toolCalls, nil
+}
+
+// escapeJSONControlChars escapes raw controls inside strings, leaving escaped
+// characters and whitespace outside strings unchanged.
+func escapeJSONControlChars(s string) string {
+	const hex = "0123456789abcdef"
+	var out strings.Builder
+	out.Grow(len(s))
+	inString, escaped := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			case c < 0x20:
+				out.WriteString(`\u00`)
+				out.WriteByte(hex[c>>4])
+				out.WriteByte(hex[c&0xf])
+				continue
+			}
+		} else if c == '"' {
+			inString = true
+		}
+		out.WriteByte(c)
+	}
+	return out.String()
 }
 
 // findJSONEnd finds the index of the closing brace that completes a JSON object.
