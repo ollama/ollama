@@ -43,6 +43,10 @@ type LlmRequest struct {
 	// evict-all-and-retry. Prevents infinite retry on persistent load failures.
 	oomRetryAttempted bool
 
+	// blobsVerified is set once the request's model blobs have passed
+	// OLLAMA_VERIFY_MODELS checks so eviction/OOM retries skip re-verification.
+	blobsVerified bool
+
 	// numCtxAuto is true when NumCtx came from Ollama's automatic VRAM-tier
 	// default rather than explicit request, model, or environment config.
 	numCtxAuto bool
@@ -80,6 +84,7 @@ type Scheduler struct {
 	getGpuFn        func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
 	getSystemInfoFn func() ml.SystemInfo
 	waitForRecovery time.Duration
+	blobVerifier    blobVerifier
 }
 
 // loadedModelsForName returns models still owned by loaded runners. The models
@@ -575,6 +580,17 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	sessionDuration := envconfig.KeepAlive()
 	if req.sessionDuration != nil {
 		sessionDuration = req.sessionDuration.Duration
+	}
+
+	// Verify outside loadedMu so hashing large model blobs does not stall
+	// concurrent lookups of already-loaded runners.
+	if envconfig.VerifyModels() && !req.blobsVerified {
+		if err := s.blobVerifier.verifyModel(req.ctx, req.model); err != nil {
+			slog.Warn("model blob verification failed", "model", req.model.ShortName, "error", err)
+			req.errCh <- err
+			return false
+		}
+		req.blobsVerified = true
 	}
 
 	s.loadedMu.Lock()
