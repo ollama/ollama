@@ -3,6 +3,7 @@ package renderers
 import (
 	"encoding/json"
 	"fmt"
+	"iter"
 	"reflect"
 	"sort"
 	"strconv"
@@ -374,11 +375,11 @@ func (r *Nemotron3NanoRenderer) resolveThinking(messages []api.Message, thinkVal
 		if message.Role != "user" && message.Role != "system" {
 			continue
 		}
-		content := message.Content
-		if strings.Contains(strings.ReplaceAll(content, "</think>", ""), "/think") {
-			enableThinking = true
-		} else if strings.Contains(content, "/no_think") {
-			enableThinking = false
+		for _, toggle := range nemotronThinkToggles(message.Content) {
+			enableThinking = toggle == "/think"
+			if enableThinking {
+				break // /think takes precedence within a single message.
+			}
 		}
 	}
 	return enableThinking
@@ -392,14 +393,36 @@ func (r *Nemotron3NanoRenderer) sanitizeSystemMessage(content string) string {
 	return stripThinkToggles(system)
 }
 
-// stripThinkToggles removes the inline /think and /no_think markers the
-// template deletes once they have been read, while preserving a genuine
-// </think> tag that would otherwise be caught by the /think match.
+// Only standalone switches count. Keep their byte offsets so stripping them
+// leaves paths, tags and the whitespace between words intact.
+func nemotronThinkToggles(s string) iter.Seq2[int, string] {
+	return func(yield func(int, string) bool) {
+		if !strings.Contains(s, "/think") && !strings.Contains(s, "/no_think") {
+			return
+		}
+		pos := 0
+		for word := range strings.FieldsSeq(s) {
+			pos += strings.Index(s[pos:], word)
+			if (word == "/think" || word == "/no_think") && !yield(pos, word) {
+				return
+			}
+			pos += len(word)
+		}
+	}
+}
+
 func stripThinkToggles(s string) string {
-	s = strings.ReplaceAll(s, "</think>", "<_end_think>")
-	s = strings.ReplaceAll(s, "/think", "")
-	s = strings.ReplaceAll(s, "/no_think", "")
-	return strings.ReplaceAll(s, "<_end_think>", "</think>")
+	var b strings.Builder
+	start := 0
+	for i, toggle := range nemotronThinkToggles(s) {
+		b.WriteString(s[start:i])
+		start = i + len(toggle)
+	}
+	if start == 0 {
+		return s
+	}
+	b.WriteString(s[start:])
+	return b.String()
 }
 
 func (r *Nemotron3NanoRenderer) formatPropertyType(propertyType api.PropertyType) string {
