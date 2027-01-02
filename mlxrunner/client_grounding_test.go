@@ -44,7 +44,7 @@ func TestCompletionJSONDocumentRequest(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := <-requests
-			wantGrammar := `{"type":"structural_tag","format":{"type":"json_schema","json_schema":{"type":"object"}}}`
+			wantGrammar := `{"type":"structural_tag","format":{"type":"json_schema","max_whitespace_cnt":22,"json_schema":{"type":"object"}}}`
 			if document {
 				wantGrammar = "null"
 				if grammar := requestGrammar(llm.CompletionRequest{Format: json.RawMessage(`"json"`), JSONDocument: true}); grammar != nil {
