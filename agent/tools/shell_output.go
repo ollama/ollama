@@ -94,19 +94,33 @@ func (o *ShellOutputs) evict() {
 	removeShellLog(old.file)
 }
 
+func currentSource(matches []savedLog) (savedLog, bool) {
+	for i := len(matches) - 1; i >= 0; i-- {
+		if matches[i].current() {
+			return matches[i], true
+		}
+	}
+	return savedLog{}, false
+}
+
 // A new stream may share a prefix with a retained file. Stream that prefix
 // from its handle unless the budget requires evicting the source itself.
-func (o *ShellOutputs) materialize(p *pendingLog, source savedLog) bool {
+func (o *ShellOutputs) materialize(p *pendingLog, sources []savedLog) bool {
+	var source savedLog
+	if p.size > 0 {
+		var ok bool
+		source, ok = currentSource(sources)
+		if !ok {
+			return false
+		}
+	}
 	f, err := os.CreateTemp("", "ollama-output-*.log")
 	if err != nil {
 		return false
 	}
-	p.file = f
 	if p.size == 0 {
+		p.file = f
 		return true
-	}
-	if !source.current() {
-		return false
 	}
 	for o.used+p.size > o.limit() && o.files[0].file != source.file {
 		o.evict()
@@ -114,6 +128,7 @@ func (o *ShellOutputs) materialize(p *pendingLog, source savedLog) bool {
 	if o.used+p.size > o.limit() {
 		buf := make([]byte, p.size)
 		if _, err := source.file.ReadAt(buf, 0); err != nil {
+			removeShellLog(f)
 			return false
 		}
 		o.evict()
@@ -121,7 +136,12 @@ func (o *ShellOutputs) materialize(p *pendingLog, source savedLog) bool {
 	} else {
 		_, err = io.CopyN(f, io.NewSectionReader(source.file, 0, p.size), p.size)
 	}
-	return err == nil
+	if err != nil {
+		removeShellLog(f)
+		return false
+	}
+	p.file = f
+	return true
 }
 
 func (o *ShellOutputs) write(p *pendingLog, data []byte) int {
@@ -132,9 +152,9 @@ func (o *ShellOutputs) write(p *pendingLog, data []byte) int {
 	}
 	data = data[:min(int64(len(data)), o.limit()-p.size)]
 	if p.file == nil {
-		var source savedLog
+		var sources []savedLog
 		if len(p.matches) > 0 {
-			source = p.matches[len(p.matches)-1]
+			sources = slices.Clone(p.matches)
 			p.matches = slices.DeleteFunc(p.matches, func(log savedLog) bool {
 				return !p.matchesBytes(log, data)
 			})
@@ -143,7 +163,7 @@ func (o *ShellOutputs) write(p *pendingLog, data []byte) int {
 			p.size += int64(len(data))
 			return len(data)
 		}
-		if !o.materialize(p, source) {
+		if !o.materialize(p, sources) {
 			return 0
 		}
 	}
@@ -168,10 +188,7 @@ func (o *ShellOutputs) finish(p *pendingLog) string {
 				return log.file.Name()
 			}
 		}
-		if len(p.matches) == 0 || !o.materialize(p, p.matches[len(p.matches)-1]) {
-			if p.file != nil {
-				removeShellLog(p.file)
-			}
+		if len(p.matches) == 0 || !o.materialize(p, p.matches) {
 			return ""
 		}
 	}

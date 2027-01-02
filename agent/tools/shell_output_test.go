@@ -287,3 +287,66 @@ func TestShellOutputShortAndPending(t *testing.T) {
 		t.Fatalf("late completion retained a log: %v", err)
 	}
 }
+
+func TestShellLogMaterializeFallsBackAndCleansUp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cannot unlink an open log on Windows")
+	}
+	t.Run("falls back to another current matching log", func(t *testing.T) {
+		var outputs ShellOutputs
+		defer outputs.Close()
+		captureLog(t, &outputs, "abc-first")
+		second := captureLog(t, &outputs, "abc-second")
+		log := shellLog{outputs: &outputs, threshold: 1}
+		log.Write([]byte("abc-"))
+		if err := os.Remove(second.path); err != nil {
+			t.Fatal(err)
+		}
+		log.Write([]byte("third"))
+		got := log.finish()
+		if got.path == "" {
+			t.Fatal("expected log to materialize from remaining current matching source")
+		}
+		if data, err := os.ReadFile(got.path); err != nil || string(data) != "abc-third" {
+			t.Fatalf("saved log = %q, %v", data, err)
+		}
+	})
+
+	t.Run("finish falls back to another current matching log", func(t *testing.T) {
+		var outputs ShellOutputs
+		defer outputs.Close()
+		captureLog(t, &outputs, "abc-first")
+		second := captureLog(t, &outputs, "abc-second")
+		log := shellLog{outputs: &outputs, threshold: 1}
+		log.Write([]byte("abc-"))
+		if err := os.Remove(second.path); err != nil {
+			t.Fatal(err)
+		}
+		got := log.finish()
+		if got.path == "" {
+			t.Fatal("expected finish to materialize from remaining current matching source")
+		}
+		if data, err := os.ReadFile(got.path); err != nil || string(data) != "abc-" {
+			t.Fatalf("saved log = %q, %v", data, err)
+		}
+	})
+
+	t.Run("failed materialize leaves pending file nil", func(t *testing.T) {
+		var outputs ShellOutputs
+		defer outputs.Close()
+		only := captureLog(t, &outputs, "abc-first")
+		p := outputs.start()
+		if n := outputs.write(p, []byte("abc-")); n != 4 {
+			t.Fatalf("prefix write = %d, want 4", n)
+		}
+		if err := os.Remove(only.path); err != nil {
+			t.Fatal(err)
+		}
+		if n := outputs.write(p, []byte("third")); n != 0 {
+			t.Fatalf("diverged write = %d, want 0", n)
+		}
+		if p.file != nil {
+			t.Fatalf("failed materialize leaked pending file %s", p.file.Name())
+		}
+	})
+}
