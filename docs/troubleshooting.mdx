@@ -81,6 +81,22 @@ If your system is configured with the "noexec" flag where Ollama stores its temp
 
 If Ollama initially works on the GPU in a docker container, but then switches to running on CPU after some period of time with errors in the server log reporting GPU discovery failures, this can be resolved by disabling systemd cgroup management in Docker. Edit `/etc/docker/daemon.json` on the host and add `"exec-opts": ["native.cgroupdriver=cgroupfs"]` to the docker configuration.
 
+## VirtualGL on Linux
+
+If `ollama serve` can see the GPU from your shell but the systemd service cannot,
+check whether your VirtualGL host restricts access to the `vglusers` group.
+If that group exists and your administrator has approved access for the service,
+run `sudo systemctl edit ollama.service` and add this drop-in:
+
+```ini
+[Service]
+SupplementaryGroups=vglusers
+```
+
+Run `sudo systemctl restart ollama.service`, load a model, and check the
+`PROCESSOR` column in `ollama ps`. The drop-in adds the group to the service
+without changing the host's VirtualGL access policy.
+
 ## NVIDIA GPU Discovery
 
 When Ollama starts up, it takes inventory of the GPUs present in the system to determine compatibility and how much VRAM is available. Sometimes this discovery can fail to find your GPUs. In general, running the latest driver will yield the best results.
