@@ -48,6 +48,8 @@ type File struct {
 	file   *os.File
 	reader *bufferedReader
 	bts    []byte
+	// lenBuf is scratch space for reading string lengths without allocating.
+	lenBuf [8]byte
 
 	maxArraySize int
 	byteOrder    binary.ByteOrder
@@ -370,10 +372,10 @@ func readArrayString(f *File, n uint64) (any, error) {
 }
 
 func skipString(f *File) error {
-	length, err := read[uint64](f)
-	if err != nil {
+	if _, err := io.ReadFull(f.reader, f.lenBuf[:]); err != nil {
 		return err
 	}
+	length := f.byteOrder.Uint64(f.lenBuf[:])
 	n, err := checkedLength(length, "string length", MaxStringLength)
 	if err != nil {
 		return err
@@ -382,7 +384,7 @@ func skipString(f *File) error {
 		if n == 0 {
 			return fmt.Errorf("%w version 1 string has zero length", ErrUnsupported)
 		}
-		if _, err := io.CopyN(io.Discard, f.reader, int64(n-1)); err != nil {
+		if _, err := f.reader.Discard(n - 1); err != nil {
 			return err
 		}
 		terminator, err := read[uint8](f)
@@ -394,7 +396,7 @@ func skipString(f *File) error {
 		}
 		return nil
 	}
-	_, err = io.CopyN(io.Discard, f.reader, int64(n))
+	_, err = f.reader.Discard(n)
 	return err
 }
 
