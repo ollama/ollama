@@ -249,6 +249,8 @@ ollama_extract_vendor_license(
     "// SOFTWARE.")
 
 get_property(_reg_text GLOBAL PROPERTY LICENSE_TEXT)
+# Join adjacent raw string literals that llama.cpp splits for MSVC.
+string(REPLACE ")=L=\"\nR\"=L=(" "" _reg_text "${_reg_text}")
 string(REPLACE "R\"=L=(" "" _reg_text "${_reg_text}")
 string(REPLACE ")=L=\"," "\n" _reg_text "${_reg_text}")
 set(_reg_ok TRUE)

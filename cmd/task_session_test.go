@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -55,6 +56,49 @@ func TestLauncherRunsEmbeddingModel(t *testing.T) {
 	}
 }
 
+func BenchmarkHeadlessAgentStream(b *testing.B) {
+	b.Chdir(b.TempDir())
+	home := b.TempDir()
+	b.Setenv("HOME", home)
+	b.Setenv("USERPROFILE", home)
+	b.Setenv("OLLAMA_NO_CLOUD", "true")
+	const chunks = 8192
+	const delta = "abcdefgh"
+	chunk := `{"message":{"role":"assistant","content":"` + delta + `"}}` + "\n"
+	stream := strings.Repeat(chunk, chunks) + `{"done":true}`
+	want := strings.Repeat(delta, chunks) + "\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/chat":
+			io.WriteString(w, stream)
+		case "/api/ps":
+			io.WriteString(w, "{}")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	base, err := url.Parse(server.URL)
+	if err != nil {
+		b.Fatal(err)
+	}
+	client := api.NewClient(base, server.Client())
+	cmd := NewCLI()
+	cmd.SetContext(b.Context())
+	info := &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}
+	opts := runOptions{Model: "writer", Prompt: "hello"}
+	b.ReportAllocs()
+	b.SetBytes(int64(chunks * len(delta)))
+	for b.Loop() {
+		out := captureOutput(b, &os.Stdout, func() {
+			err = runAgentSession(cmd, client, opts, info, "ask", nil)
+		})
+		if err != nil || out != want {
+			b.Fatalf("got %d bytes, want %d, error: %v", len(out), len(want), err)
+		}
+	}
+}
+
 func TestHeadlessRunOutput(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -96,11 +140,18 @@ func TestHeadlessRunOutput(t *testing.T) {
 				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", ToolCalls: calls}})
 				return
 			}
-			if last.Content == "test" {
+			if last.Content == "test" || last.Content == "split" {
+				text := "Running tests."
+				if last.Content == "split" {
+					for _, chunk := range []string{text, "\n", "\n"} {
+						json.NewEncoder(w).Encode(api.ChatResponse{Message: api.Message{Role: "assistant", Content: chunk}})
+					}
+					text = ""
+				}
 				args := api.NewToolCallFunctionArguments()
 				args.Set("command", "go test ./...")
 				call := api.ToolCall{Function: api.ToolCallFunction{Name: (&tools.Bash{}).Name(), Arguments: args}}
-				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: "Running tests.", ToolCalls: []api.ToolCall{call}}})
+				json.NewEncoder(w).Encode(api.ChatResponse{Done: true, Message: api.Message{Role: "assistant", Content: text, ToolCalls: []api.ToolCall{call}}})
 				return
 			}
 			if last.Content == "edit" {
@@ -148,6 +199,7 @@ func TestHeadlessRunOutput(t *testing.T) {
 		{"agent hidden", "hello", []string{"-x", "--yolo", "--think", "--hidethinking", "--verbose"}, "agent"},
 		{"verify", "verify", []string{"-x", "--auto", "--x-auto-verify", "--hidethinking"}, "agent"},
 		{"correction", "correct", []string{"-x", "--permission-mode", "ask", "--x-auto-verify", "--hidethinking"}, "agent\n\nI missed a file."},
+		{"split newlines before tool", "split", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "Running tests.\n\nagent"},
 		{"ask skips", "test", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "Running tests.\n\nagent"},
 		{"auto skips without a reviewer", "test", []string{"-x", "--auto", "--hidethinking"}, "Running tests.\n\nagent"},
 		{"ask prints edits", "edit", []string{"-x", "--permission-mode", "ask", "--hidethinking"}, "agent"},
@@ -179,7 +231,7 @@ func TestHeadlessRunOutput(t *testing.T) {
 			if err != nil || strings.TrimSpace(out) != tc.want || strings.Contains(diagnostics, "first thought") {
 				t.Fatalf("stdout %q, stderr %q, error %v", out, diagnostics, err)
 			}
-			if strings.Contains(diagnostics, "Skipped: go test ./... (") != (tc.stdin == "test") {
+			if strings.Contains(diagnostics, "Skipped: go test ./... (") != (tc.stdin == "test" || tc.stdin == "split") {
 				t.Fatalf("skipped calls on stderr: %q", diagnostics)
 			}
 			if strings.Contains(diagnostics, "Wrote: note.txt\nEdited: note.txt\n") != (tc.stdin == "edit") {
