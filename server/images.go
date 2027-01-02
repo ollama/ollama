@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -61,6 +62,39 @@ type registryOptions struct {
 	Token    string
 
 	CheckRedirect func(req *http.Request, via []*http.Request) error
+
+	tokenMu sync.RWMutex
+}
+
+func (o *registryOptions) getToken() string {
+	if o == nil {
+		return ""
+	}
+	o.tokenMu.RLock()
+	defer o.tokenMu.RUnlock()
+	return o.Token
+}
+
+func (o *registryOptions) setToken(token string) {
+	if o == nil {
+		return
+	}
+	o.tokenMu.Lock()
+	o.Token = token
+	o.tokenMu.Unlock()
+}
+
+func (o *registryOptions) clone() *registryOptions {
+	if o == nil {
+		return nil
+	}
+	return &registryOptions{
+		Insecure:      o.Insecure,
+		Username:      o.Username,
+		Password:      o.Password,
+		Token:         o.getToken(),
+		CheckRedirect: o.CheckRedirect,
+	}
 }
 
 type Model struct {
@@ -1554,7 +1588,7 @@ func downloadWithTransfer(ctx context.Context, n model.Name, layers []manifest.L
 		Repository:        n.DisplayNamespaceModel(),
 		BodyConcurrency:   max(1, int(envconfig.MaxTransferStreams())),
 		Progress:          progress,
-		Token:             regOpts.Token,
+		Token:             regOpts.getToken(),
 		GetToken:          getToken,
 		Logger:            slog.Default(),
 		AllowPrivateHosts: regOpts != nil && regOpts.Insecure,
@@ -1647,7 +1681,7 @@ func pushWithTransfer(ctx context.Context, n model.Name, layers []manifest.Layer
 		SrcDir:            srcDir,
 		BodyConcurrency:   max(1, int(envconfig.MaxTransferStreams())),
 		Progress:          progress,
-		Token:             regOpts.Token,
+		Token:             regOpts.getToken(),
 		GetToken:          getToken,
 		Logger:            slog.Default(),
 		Manifest:          manifestJSON,
@@ -1716,7 +1750,7 @@ func makeRequestWithRetry(ctx context.Context, method string, requestURL *url.UR
 			if err != nil {
 				return nil, err
 			}
-			regOpts.Token = token
+			regOpts.setToken(token)
 			if body != nil {
 				_, err = body.Seek(0, io.SeekStart)
 				if err != nil {
@@ -1785,8 +1819,8 @@ func makeRequest(ctx context.Context, method string, requestURL *url.URL, header
 	}
 
 	if regOpts != nil {
-		if regOpts.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+regOpts.Token)
+		if token := regOpts.getToken(); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
 		} else if regOpts.Username != "" && regOpts.Password != "" {
 			req.SetBasicAuth(regOpts.Username, regOpts.Password)
 		}
