@@ -851,21 +851,20 @@ func createModel(ctx context.Context, r api.CreateRequest, name model.Name, base
 			hasSplitGGUF = true
 			layers = append(layers, layer.splitLayers...)
 		} else {
-			layers = append(layers, layer.Layer)
-		}
-
-		if layer.GGUF != nil {
-			switch layer.MediaType {
-			case "application/vnd.ollama.image.model", manifest.MediaTypeImageDraft:
-				rewritten, changed, err := compatmigrate.RewriteLlama3MetadataLayer(layer.Layer)
+			record := layer.Layer
+			if layer.GGUF != nil && (layer.MediaType == "application/vnd.ollama.image.model" || layer.MediaType == manifest.MediaTypeImageDraft) {
+				rewritten, changed, err := compatmigrate.RewriteLlama3MetadataLayer(record)
 				if err != nil {
 					return err
 				}
 				if changed {
-					layer.Layer = rewritten
+					record = rewritten
 				}
 			}
+			layers = append(layers, record)
+		}
 
+		if layer.GGUF != nil {
 			switch layer.MediaType {
 			case "application/vnd.ollama.image.model":
 				config.ModelFormat = cmp.Or(config.ModelFormat, "gguf")
