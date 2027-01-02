@@ -2126,6 +2126,8 @@ func (opts runOptions) chatRequest() api.ChatRequest {
 	}
 }
 
+const thinkingLengthWarning = "The model reached the length limit while thinking and did not return an answer."
+
 func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
@@ -2153,6 +2155,7 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 	var thinkingContent strings.Builder
 	var latest api.ChatResponse
 	var fullResponse strings.Builder
+	var sawThinking, sawOutput bool
 
 	role := "assistant"
 
@@ -2162,6 +2165,8 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 		}
 
 		latest = response
+		sawThinking = sawThinking || response.Message.Thinking != ""
+		sawOutput = sawOutput || strings.TrimSpace(response.Message.Content) != "" || len(response.Message.ToolCalls) > 0
 
 		role = response.Message.Role
 		if response.Message.Thinking != "" && !opts.HideThinking {
@@ -2206,6 +2211,10 @@ func chat(cmd *cobra.Command, opts runOptions) (*api.Message, error) {
 		}
 		return nil, err
 	}
+	if latest.Done && latest.DoneReason == "length" && sawThinking && !sawOutput {
+		p.StopAndClear()
+		fmt.Fprintln(cmd.ErrOrStderr(), thinkingLengthWarning)
+	}
 
 	if len(opts.Messages) > 0 {
 		fmt.Println()
@@ -2237,6 +2246,7 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 	p.Add("", spinner)
 
 	var latest api.GenerateResponse
+	var sawThinking, sawOutput bool
 
 	generateContext, ok := cmd.Context().Value(generateContextKey("context")).([]int)
 	if !ok {
@@ -2261,6 +2271,8 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 	fn := func(response api.GenerateResponse) error {
 		latest = response
 		content := response.Response
+		sawThinking = sawThinking || response.Thinking != ""
+		sawOutput = sawOutput || strings.TrimSpace(content) != "" || len(response.ToolCalls) > 0
 
 		if response.Response != "" || !opts.HideThinking {
 			p.StopAndClear()
@@ -2323,6 +2335,10 @@ func generate(cmd *cobra.Command, opts runOptions) error {
 
 	if !latest.Done {
 		return nil
+	}
+	if latest.DoneReason == "length" && sawThinking && !sawOutput {
+		p.StopAndClear()
+		fmt.Fprintln(cmd.ErrOrStderr(), thinkingLengthWarning)
 	}
 
 	verbose, err := cmd.Flags().GetBool("verbose")
