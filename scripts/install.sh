@@ -140,6 +140,12 @@ download_and_extract() {
     local dest_dir="$2"
     local filename="$3"
 
+    set --
+    if { [ -L "$dest_dir/bin" ] || [ -L "$dest_dir/lib" ]; } &&
+        $SUDO tar --help 2>&1 | grep -q -- '--keep-directory-symlink'; then
+        set -- --keep-directory-symlink
+    fi
+
     # Check if .tar.zst is available
     if curl --fail --silent --head --location "${url_base}/${filename}.tar.zst${DOWNLOAD_PARAM}" >/dev/null 2>&1; then
         # zst file exists - check if we have zstd tool
@@ -153,7 +159,7 @@ download_and_extract() {
         status "Downloading ${filename}.tar.zst"
         curl --fail --show-error --location --progress-bar \
             "${url_base}/${filename}.tar.zst${DOWNLOAD_PARAM}" | \
-            zstd -d | $SUDO tar -xf - -C "${dest_dir}"
+            zstd -d | $SUDO tar -xf - -C "${dest_dir}" "$@"
         return 0
     fi
 
@@ -161,7 +167,7 @@ download_and_extract() {
     status "Downloading ${filename}.tgz"
     curl --fail --show-error --location --progress-bar \
         "${url_base}/${filename}.tgz${DOWNLOAD_PARAM}" | \
-        $SUDO tar -xzf - -C "${dest_dir}"
+        $SUDO tar -xzf - -C "${dest_dir}" "$@"
 }
 
 for BINDIR in /usr/local/bin /usr/bin /bin; do
