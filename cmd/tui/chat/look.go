@@ -66,8 +66,23 @@ func closeMarks(text string) string {
 	if strings.Count(last, "`")%2 == 1 {
 		return strings.TrimSuffix(text, "`") + map[bool]string{false: "`"}[strings.HasSuffix(last, "`")]
 	}
-	if strings.Count(last, "**")%2 == 1 {
-		return strings.TrimSuffix(text, "**") + map[bool]string{false: "**"}[strings.HasSuffix(last, "**")]
+	bold := findBold(last)
+	if stars := len(last) - len(strings.TrimRight(last, "*")); stars == 2 || stars == 3 {
+		at := len(last) - stars
+		if slices.ContainsFunc(bold.all, func(m boldMark) bool {
+			return m.at == at || m.end == at && stars == 2
+		}) {
+			return closeMarks(text[:len(text)-2]) // What comes next decides what they are.
+		}
+	}
+	for i, n := range bold.open {
+		if start := bold.all[n]; !start.quiet && last[start.at] == '*' {
+			end := len(strings.TrimRight(text, " \t*"))
+			if end <= len(text)-len(last)+start.at {
+				break // It's all marks so far.
+			}
+			return text[:end] + strings.Repeat("**", len(bold.open)-i) + text[end:]
+		}
 	}
 	return text
 }

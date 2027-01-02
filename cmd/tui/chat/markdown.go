@@ -483,6 +483,16 @@ func parseMarkdownInline(line string, style markdownInlineStyle) []markdownInlin
 // parseInline also returns the offset of the first mark that more text could still
 // close, which would change everything after it, or -1.
 func parseInline(line string, at int, style markdownInlineStyle) (out []markdownInlineRune, open int) {
+	bold := findBold(line)
+	bold.start = at
+	out, open = parseMarked(line, at, style, bold)
+	if n := bold.undecided; n >= 0 && (open < 0 || at+n < open) {
+		open = at + n
+	}
+	return out, open
+}
+
+func parseMarked(line string, at int, style markdownInlineStyle, bold boldMarks) (out []markdownInlineRune, open int) {
 	out, open = make([]markdownInlineRune, 0, utf8.RuneCountInString(line)), -1
 	undecided := func(yes bool) {
 		if yes && open < 0 {
@@ -495,7 +505,7 @@ func parseInline(line string, at int, style markdownInlineStyle) (out []markdown
 		}
 	}
 	nested := func(text string, at int, style markdownInlineStyle) {
-		inner, _ := parseInline(text, at, style)
+		inner, _ := parseMarked(text, at, style, bold)
 		out = append(out, inner...)
 	}
 	take := func(rest string) { line, at = rest, at+len(line)-len(rest) }
@@ -526,16 +536,10 @@ func parseInline(line string, at int, style markdownInlineStyle) (out []markdown
 			}
 			undecided(true)
 		}
-		if (strings.HasPrefix(line, "**") || strings.HasPrefix(line, "__")) && canOpenMarkdownStrong(out) {
-			delimiter := line[:2]
-			end := strings.Index(line[2:], delimiter)
-			undecided(end < 0 || line[end+4:] == "") // A third mark can still come.
-			if end >= 0 {
-				if strings.HasPrefix(line[end+4:], delimiter[:1]) {
-					end++ // ***both***: the outer pair closes last.
-				}
-				nested(line[2:end+2], at+2, style|markdownStrong)
-				take(line[end+4:])
+		if strings.HasPrefix(line, "**") || strings.HasPrefix(line, "__") {
+			if end := bold.end(at); end > 0 && end+2 <= len(line) {
+				nested(line[2:end], at+2, style|markdownStrong)
+				take(line[end+2:])
 				continue
 			}
 		}
@@ -613,26 +617,171 @@ func markdownMatchBracket(line string, start int, open, close byte) (int, bool) 
 	return 0, false
 }
 
-// Keep delimiter-like text in bare URLs and identifiers literal.
-func canOpenMarkdownStrong(out []markdownInlineRune) bool {
-	if len(out) == 0 {
-		return true
-	}
-	previous := out[len(out)-1].r
-	return (unicode.IsSpace(previous) || unicode.IsPunct(previous)) && !markdownStrongInURL(out)
+// boldMark is where bold text can start.
+type boldMark struct {
+	at, end  int // where its marks are, and the ones that close it or -1
+	marks    string
+	brackets int  // how many brackets were open there
+	limit    int  // what isn't closed by then isn't bold
+	between  bool // as in (a)**2, with no space on either side
+	quiet    bool // keeps its marks until it's closed
 }
 
-func markdownStrongInURL(out []markdownInlineRune) bool {
-	start := len(out)
-	for start > 0 && !unicode.IsSpace(out[start-1].r) {
-		start--
+type boldMarks struct {
+	start     int // of the line in the source
+	all       []boldMark
+	open      []int  // the ones more text can still close
+	brackets  []rune // the ones open so far
+	undecided int    // the first place more text could change, or -1
+}
+
+// boldReach is how far bold text can go on after marks that raise a doubt about it.
+// The rows from there on can't be printed before it's clear.
+const boldReach = 400
+
+// findBold pairs all the marks of a line in one pass. Marks in code, links and math aren't
+// for bold text, and neither are those in brackets that close first, as in f(**a).
+func findBold(line string) (b boldMarks) {
+	b.undecided = -1
+	if !strings.Contains(line, "**") && !strings.Contains(line, "__") {
+		return b
+	}
+	previous, url, links := ' ', false, strings.Contains(line, "](")
+	for i := 0; i < len(line); {
+		r, size := utf8.DecodeRuneInString(line[i:])
+		if r == '[' && links {
+			if _, rest, ok, _ := markdownLinkLike(line[i:], "["); ok {
+				i, previous, url = len(line)-len(rest), ')', false
+				continue
+			}
+		}
+		switch {
+		case r == '`':
+			if n := strings.IndexByte(line[i+1:], '`'); n >= 0 {
+				size = n + 2
+			} else if len(b.open) > 0 { // The rest can still turn out to be code.
+				b.change(b.all[b.open[0]].at)
+			}
+		case r == '*' && strings.HasPrefix(line[i:], "**"), r == '_' && strings.HasPrefix(line[i:], "__"):
+			size = b.add(line, i, previous, url)
+		case unicode.In(r, unicode.Ps):
+			b.brackets = append(b.brackets, r)
+		case unicode.In(r, unicode.Pe):
+			b.closeBracket(r, line[i+size:])
+		case r == ':' && strings.HasPrefix(line[i:], "://"):
+			url = true
+		}
+		if unicode.IsSpace(r) || r > '~' && unicode.IsPunct(r) {
+			url = false
+		}
+		previous = r
+		i += size
+	}
+	b.expire(len(line))
+	if len(b.open) > 0 {
+		b.change(b.all[b.open[0]].at)
+	}
+	return b
+}
+
+// closeBracket gives up on the marks in a pair of brackets, unless they're closed right
+// after it, as in (**a)**.
+func (b *boldMarks) closeBracket(r rune, rest string) {
+	n := len(b.brackets) - 1
+	if n < 0 || r-b.brackets[n] != 1 && r-b.brackets[n] != 2 { // That's how far apart pairs are.
+		return
+	}
+	b.brackets = b.brackets[:n]
+	for i := len(b.open) - 1; i >= 0 && b.all[b.open[i]].brackets > n; i-- {
+		if marks := b.all[b.open[i]].marks; strings.HasPrefix(rest, marks) || strings.HasPrefix(marks, rest) {
+			return
+		}
+		b.open = b.open[:i]
+	}
+}
+
+func (b *boldMarks) change(at int) {
+	if b.undecided < 0 || at < b.undecided {
+		b.undecided = at
+	}
+}
+
+// expire gives up on the marks that had to be closed before a place.
+func (b *boldMarks) expire(at int) {
+	for len(b.open) > 0 && b.all[b.open[0]].limit < at {
+		b.open = b.open[1:]
+	}
+}
+
+// add closes bold text with the marks at a place, or starts some. It returns how many it used.
+func (b *boldMarks) add(line string, at int, previous rune, url bool) int {
+	b.expire(at)
+	marks := line[at : at+2]
+	next, _ := utf8.DecodeRuneInString(line[at+2:])
+	count := 2
+	for count < 4 && at+count < len(line) && line[at+count] == marks[0] {
+		count++
+	}
+	last := count < 4 && at+count == len(line) // What comes next can change all of it.
+	if last {
+		b.change(at)
+	}
+	wide := func(r rune) bool {
+		return marks == "**" && r > '~' && isWide(string(r), ansi.StringWidth(string(r)))
+	}
+	word := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	closed := strings.ContainsRune(")]},`", previous)
+	between := (word(previous) || closed) && word(next) && !wide(next)
+
+	n := len(b.open) - 1
+	for n >= 0 && b.all[b.open[n]].marks != marks {
+		n--
+	}
+	if n >= 0 && !unicode.IsSpace(previous) && !(word(next) && unicode.In(previous, unicode.Ps, unicode.Pi)) {
+		if start := &b.all[b.open[n]]; at > start.at+2 && !(between && start.between) {
+			if last {
+				b.change(start.at)
+			}
+			b.open, b.brackets = b.open[:n], b.brackets[:min(len(b.brackets), start.brackets)]
+			// The outer pair closes last, in ***both*** and in **bold *both***.
+			after, _ := utf8.DecodeRuneInString(line[at+count:])
+			if start.end = at; count > 2 && line[start.at+2] == marks[0] || count == 3 && !word(after) {
+				start.end++
+				return 3
+			}
+			return 2
+		}
 	}
 
-	var token strings.Builder
-	for _, item := range out[start:] {
-		token.WriteRune(item.r)
+	limit := math.MaxInt
+	if between || len(b.open) > 0 {
+		limit = at + boldReach
 	}
-	return strings.Contains(token.String(), "://")
+	for _, n := range b.open {
+		b.all[n].limit = min(b.all[n].limit, limit)
+	}
+	// Words of Chinese and the like have no spaces around them, so there bold can start
+	// in the middle of a line.
+	edge := at == 0 || unicode.IsSpace(previous) || unicode.IsPunct(previous) || closed
+	if unicode.IsSpace(next) || url || !edge && !wide(previous) && !wide(next) {
+		return 1
+	}
+	b.open = append(b.open, len(b.all))
+	b.all = append(b.all, boldMark{
+		at: at, end: -1, marks: marks, brackets: len(b.brackets), limit: limit,
+		between: between, quiet: between && (closed || unicode.IsDigit(next)),
+	})
+	return 2
+}
+
+// end is how far from a place in the source the marks are that close the ones there, or -1.
+func (b boldMarks) end(at int) int {
+	at -= b.start
+	n, ok := slices.BinarySearchFunc(b.all, at, func(m boldMark, at int) int { return m.at - at })
+	if !ok || b.all[n].end < 0 {
+		return -1
+	}
+	return b.all[n].end - at
 }
 
 func appendMarkdownRunes(out []markdownInlineRune, text string, style markdownInlineStyle) []markdownInlineRune {

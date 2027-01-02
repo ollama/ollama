@@ -33,6 +33,10 @@ func TestAnswersThatWentWrong(t *testing.T) {
 		"a mark closes in an item's next line": "- a\n  **" + strings.Repeat("some words ", 12) + "\n  b** c",
 		"a long line in a quote in a list":     "- a\n  > " + strings.Repeat("some words ", 12) + "**b** c",
 		"a link right after Chinese":           "看https://example.com/some/long/path/to/a/page/that/does/not/fit.md\nb",
+		"marks that aren't for bold text":      "sqrt(x ** 2 + y ** 2) or f(*a, **b) and g(*a, **b) **c `d** e` f** g",
+		"marks in code and math":               "f(**a) and g(**b). 長さ**2 + 幅**2, sin(x)**2 + cos(x)**2, char **argv, (**a `b) c` d** e)***f",
+		"bold text in bold text":               "**bold **nested** text** and **bold **nested** that never ends",
+		"bold text between Chinese words":      "使用API**接口**调用，这是**重要**的内容，共**3**个，**标题：**内容",
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, columns := range []int{16, 60} {
