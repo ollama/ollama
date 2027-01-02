@@ -566,9 +566,15 @@ func TestFindJSONEnd(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := findJSONEnd(tt.input)
-			if result != tt.expected {
-				t.Errorf("findJSONEnd(%q) = %d, want %d", tt.input, result, tt.expected)
+			for split := 0; split <= len(tt.input); split++ {
+				var boundary jsonBoundary
+				first := boundary.findEnd(tt.input[:split])
+				if tt.expected >= split && first != -1 {
+					t.Fatalf("complete before closing delimiter at split %d", split)
+				}
+				if got := boundary.findEnd(tt.input); got != tt.expected {
+					t.Errorf("split %d: end of %q = %d, want %d", split, tt.input, got, tt.expected)
+				}
 			}
 		})
 	}

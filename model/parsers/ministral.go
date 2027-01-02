@@ -43,6 +43,7 @@ func (ministralEventToolCall) isMinistralEvent() {}
 type MinistralParser struct {
 	state              ministralParserState
 	buffer             strings.Builder
+	argsBoundary       jsonBoundary
 	tools              []api.Tool
 	callIndex          int
 	hasThinkingSupport bool
@@ -227,6 +228,7 @@ func (p *MinistralParser) eat() ([]ministralEvent, bool) {
 			p.pendingToolName = toolName
 			p.buffer.Reset()
 			p.buffer.WriteString(after)
+			p.argsBoundary = jsonBoundary{}
 			p.state = ministralCollectingToolArgs
 			return events, true
 		}
@@ -235,7 +237,7 @@ func (p *MinistralParser) eat() ([]ministralEvent, bool) {
 
 	case ministralCollectingToolArgs:
 		bufStr := p.buffer.String()
-		jsonEnd := findJSONEnd(bufStr)
+		jsonEnd := p.argsBoundary.findEnd(bufStr)
 
 		if jsonEnd != -1 {
 			jsonStr := bufStr[:jsonEnd+1]
@@ -312,48 +314,4 @@ func (p *MinistralParser) Add(s string, done bool) (content string, thinking str
 	}
 
 	return contentBuilder.String(), thinkingBuilder.String(), toolCalls, nil
-}
-
-// findJSONEnd finds the index of the closing brace that completes a JSON object.
-// It properly handles nested objects, arrays, and strings (including escaped characters).
-// Returns -1 if the JSON is not yet complete.
-func findJSONEnd(s string) int {
-	depth := 0
-	inString := false
-	escaped := false
-
-	for i, r := range s {
-		if inString {
-			switch {
-			case escaped:
-				// If the previous character was a backslash, skip this character
-				escaped = false
-			case r == '\\':
-				// Mark the next character as escaped
-				escaped = true
-			case r == '"':
-				// End of string literal
-				inString = false
-			}
-			continue
-		}
-
-		switch r {
-		case '"':
-			// Start of string literal
-			inString = true
-		case '{', '[':
-			// Increase nesting level for objects and arrays
-			depth++
-		case '}', ']':
-			// Decrease nesting level
-			depth--
-			if depth == 0 {
-				// Reached the end of the root JSON structure
-				return i
-			}
-		}
-	}
-
-	return -1
 }

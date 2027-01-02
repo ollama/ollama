@@ -24,6 +24,7 @@ const (
 
 type inkling2Parser struct {
 	buffer           string
+	toolJSON         toolJSONBuffer
 	mode             string
 	name             string
 	callIndex        int
@@ -89,7 +90,11 @@ func (*inkling2Parser) PreservedTokens() []string {
 }
 
 func (p *inkling2Parser) Add(s string, done bool) (string, string, []api.ToolCall, error) {
-	p.buffer += s
+	if p.mode == inklingTool {
+		p.buffer = p.toolJSON.append(p.buffer, s)
+	} else {
+		p.buffer += s
+	}
 	var content, thinking strings.Builder
 	var calls []api.ToolCall
 	for len(p.buffer) > 0 {
@@ -107,7 +112,7 @@ func (p *inkling2Parser) Add(s string, done bool) (string, string, []api.ToolCal
 			// The template allows literal control tokens in JSON strings.
 			// Only search for a terminator after the tool call object.
 			tokens = []string{inklingEnd, inklingEndSample}
-			searchFrom = findJSONEnd(p.buffer) + 1
+			searchFrom = p.toolJSON.findEnd(p.buffer) + 1
 			if searchFrom == 0 {
 				if !done {
 					break
@@ -116,6 +121,7 @@ func (p *inkling2Parser) Add(s string, done bool) (string, string, []api.ToolCal
 				var raw json.RawMessage
 				err := json.NewDecoder(strings.NewReader(p.buffer)).Decode(&raw)
 				if err == io.EOF || (err == io.ErrUnexpectedEOF && strings.HasPrefix(strings.TrimSpace(p.buffer), "{")) {
+					p.toolJSON = toolJSONBuffer{}
 					p.buffer = ""
 					break
 				}
@@ -154,6 +160,7 @@ func (p *inkling2Parser) Add(s string, done bool) (string, string, []api.ToolCal
 		case inklingToolError:
 			// The model's tool-error frame is suppressed in Ollama responses.
 		case inklingTool:
+			p.toolJSON = toolJSONBuffer{}
 			var invocation struct {
 				Name *string                       `json:"name"`
 				Args api.ToolCallFunctionArguments `json:"args"`
