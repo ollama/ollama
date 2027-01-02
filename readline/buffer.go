@@ -151,20 +151,32 @@ func (b *Buffer) MoveToStart() {
 
 func (b *Buffer) MoveToEnd() {
 	if b.Pos < b.Buf.Size() {
+		// A wide rune that doesn't fit leaves the final cell of the line
+		// unused. Count those cells just as AddChar does while typing.
+		end := 0
+		for i := 0; i < b.Buf.Size(); i++ {
+			r, _ := b.Buf.Get(i)
+			width := runewidth.RuneWidth(r)
+			if width == 2 && end%b.LineWidth == b.LineWidth-1 {
+				end++
+			}
+			end += width
+		}
+
 		currLine := b.DisplayPos / b.LineWidth
-		totalLines := b.DisplaySize() / b.LineWidth
+		totalLines := end / b.LineWidth
 		if currLine < totalLines {
 			for range totalLines - currLine {
 				fmt.Print(CursorDown)
 			}
-			remainder := b.DisplaySize() % b.LineWidth
+			remainder := end % b.LineWidth
 			fmt.Print(CursorBOL + CursorRightN(len(b.Prompt.prompt())+remainder))
-		} else {
-			fmt.Print(CursorRightN(b.DisplaySize() - b.DisplayPos))
+		} else if end > b.DisplayPos {
+			fmt.Print(CursorRightN(end - b.DisplayPos))
 		}
 
 		b.Pos = b.Buf.Size()
-		b.DisplayPos = b.DisplaySize()
+		b.DisplayPos = end
 	}
 }
 
