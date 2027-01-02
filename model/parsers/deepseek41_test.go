@@ -2,6 +2,7 @@ package parsers
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -111,5 +112,88 @@ func TestDeepSeekV41ParserByteByByte(t *testing.T) {
 	}
 	if content != "Answer" || thinking != "thought" || len(calls) != 1 || calls[0].Function.Name != "clock" {
 		t.Fatalf("parsed = content %q, thinking %q, calls %+v", content, thinking, calls)
+	}
+}
+
+func TestDeepSeekV41ParserStreamedCallsAndReset(t *testing.T) {
+	p := &DeepSeekV41Parser{}
+	p.Init(nil, nil, &api.ThinkValue{Value: false})
+	if _, _, _, err := p.Add("<｜DSML｜ calls><｜DSML｜ invoke name=\"stale\">", false); err != nil {
+		t.Fatalf("partial call: %v", err)
+	}
+
+	// Reinitializing must discard the unfinished buffered block.
+	p.Init(nil, nil, &api.ThinkValue{Value: false})
+	chunks := []string{
+		"<｜DSML｜ calls><｜DSML｜ invoke name=\"first\">",
+		"<｜DSML｜ parameter name=\"data\" string=\"true\">hello ",
+		"world</｜DSML｜ parameter></｜DSML｜ invoke></｜DSM",
+		"L｜ calls> between <｜DSML｜ calls>",
+		"<｜DSML｜ invoke name=\"second\"><｜DSML｜ parameter name=\"data\" string=\"true\">ok",
+		"</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+	}
+	var content string
+	var calls []api.ToolCall
+	for i, chunk := range chunks {
+		c, _, cs, err := p.Add(chunk, i == len(chunks)-1)
+		if err != nil {
+			t.Fatalf("chunk %d: %v", i, err)
+		}
+		content += c
+		calls = append(calls, cs...)
+	}
+	if content != " between " {
+		t.Fatalf("content = %q, want %q", content, " between ")
+	}
+	if len(calls) != 2 {
+		t.Fatalf("calls len = %d, want 2: %+v", len(calls), calls)
+	}
+	if calls[0].Function.Index != 0 || calls[0].Function.Name != "first" {
+		t.Fatalf("first call = %+v", calls[0].Function)
+	}
+	if v, _ := calls[0].Function.Arguments.Get("data"); v != "hello world" {
+		t.Fatalf("first arg = %v, want %q", v, "hello world")
+	}
+	if calls[1].Function.Index != 1 || calls[1].Function.Name != "second" {
+		t.Fatalf("second call = %+v", calls[1].Function)
+	}
+	if v, _ := calls[1].Function.Arguments.Get("data"); v != "ok" {
+		t.Fatalf("second arg = %v, want %q", v, "ok")
+	}
+}
+
+func BenchmarkDeepSeekV41Parser(b *testing.B) {
+	arg := strings.Repeat("line", 1024)
+	call := "</think><｜DSML｜ calls><｜DSML｜ invoke name=\"write\"><｜DSML｜ parameter name=\"data\" string=\"true\">" + arg + "</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"
+	for _, tc := range []struct {
+		name, input string
+		step        int
+	}{
+		{"text", "</think>" + arg, 4},
+		{"whole", call, len(call)},
+		{"stream", call, 4},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				p := &DeepSeekV41Parser{}
+				p.Init(nil, nil, nil)
+				for i := 0; i < len(tc.input); i += tc.step {
+					end := min(i+tc.step, len(tc.input))
+					_, _, calls, err := p.Add(tc.input[i:end], end == len(tc.input))
+					if err != nil {
+						b.Fatal(err)
+					}
+					if end == len(tc.input) && tc.input == call {
+						if len(calls) != 1 {
+							b.Fatal("missing tool call")
+						}
+						if v, _ := calls[0].Function.Arguments.Get("data"); v != arg {
+							b.Fatal("wrong argument")
+						}
+					}
+				}
+			}
+		})
 	}
 }

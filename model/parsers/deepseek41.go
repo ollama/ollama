@@ -27,9 +27,10 @@ const (
 )
 
 type DeepSeekV41Parser struct {
-	state     deepseek41ParserState
-	buffer    string
-	callIndex int
+	state       deepseek41ParserState
+	buffer      string
+	callsBuffer strings.Builder
+	callIndex   int
 }
 
 func (*DeepSeekV41Parser) HasToolSupport() bool     { return true }
@@ -48,6 +49,7 @@ func (p *DeepSeekV41Parser) ThinkingClose() []string {
 
 func (p *DeepSeekV41Parser) Init(tools []api.Tool, lastMessage *api.Message, think *api.ThinkValue) []api.Tool {
 	p.buffer, p.callIndex = "", 0
+	p.callsBuffer.Reset()
 	p.state = deepseek41Reasoning
 	if (think != nil && think.Value != nil && !think.Bool()) || (lastMessage != nil && lastMessage.Role == "assistant") {
 		p.state = deepseek41Content
@@ -56,7 +58,13 @@ func (p *DeepSeekV41Parser) Init(tools []api.Tool, lastMessage *api.Message, thi
 }
 
 func (p *DeepSeekV41Parser) Add(chunk string, done bool) (content, thinking string, calls []api.ToolCall, err error) {
-	p.buffer += chunk
+	searchFrom := 0
+	if p.state == deepseek41Calls && p.callsBuffer.Len() > 0 {
+		searchFrom = max(0, p.callsBuffer.Len()-len(deepseek41CallsClose)+1)
+		p.callsBuffer.WriteString(chunk)
+	} else {
+		p.buffer += chunk
+	}
 	for {
 		switch p.state {
 		case deepseek41Reasoning:
@@ -93,20 +101,33 @@ func (p *DeepSeekV41Parser) Add(chunk string, done bool) (content, thinking stri
 			}
 			return content, thinking, calls, nil
 		case deepseek41Calls:
-			at := strings.Index(p.buffer, deepseek41CallsClose)
-			if at < 0 {
+			block := p.buffer
+			if p.callsBuffer.Len() > 0 {
+				block = p.callsBuffer.String()
+			}
+			idx := strings.Index(block[searchFrom:], deepseek41CallsClose)
+			if idx < 0 {
 				if done {
 					return content, thinking, calls, fmt.Errorf("incomplete DeepSeek V4.1 tool call block")
 				}
+				if p.callsBuffer.Len() == 0 {
+					p.callsBuffer.WriteString(p.buffer)
+					p.buffer = ""
+				}
 				return content, thinking, calls, nil
 			}
-			parsed, parseErr := parseDeepSeek41Calls(p.buffer[:at], p.callIndex)
+			at := searchFrom + idx
+			parsed, parseErr := parseDeepSeek41Calls(block[:at], p.callIndex)
 			if parseErr != nil {
 				return content, thinking, calls, parseErr
 			}
 			calls = append(calls, parsed...)
 			p.callIndex += len(parsed)
-			p.buffer = p.buffer[at+len(deepseek41CallsClose):]
+			// Reset drops the builder's slice reference so later writes cannot mutate
+			// strings returned in parsed calls or stored in p.buffer.
+			p.buffer = block[at+len(deepseek41CallsClose):]
+			p.callsBuffer.Reset()
+			searchFrom = 0
 			p.state = deepseek41Content
 			continue
 		}
