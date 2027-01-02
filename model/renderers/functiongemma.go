@@ -223,6 +223,8 @@ func (r *FunctionGemmaRenderer) formatToolCall(tc api.ToolCall) string {
 
 func (r *FunctionGemmaRenderer) formatArgValue(value any) string {
 	switch v := value.(type) {
+	case nil:
+		return "null"
 	case string:
 		return "<escape>" + v + "<escape>"
 	case bool:

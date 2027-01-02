@@ -512,3 +512,11 @@ func TestFunctionGemmaRenderer(t *testing.T) {
 		})
 	}
 }
+
+func TestFunctionGemmaFormatArgValueNil(t *testing.T) {
+	r := &FunctionGemmaRenderer{}
+
+	assert.Equal(t, "null", r.formatArgValue(nil))
+	assert.Equal(t, "{a:null}", r.formatArgValue(map[string]any{"a": nil}))
+	assert.Equal(t, "[1,null]", r.formatArgValue([]any{1.0, nil}))
+}
