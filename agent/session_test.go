@@ -80,6 +80,7 @@ type cancelAfterToolCallClient struct {
 
 type recordingCompactor struct {
 	requests []CompactionRequest
+	cancel   context.CancelFunc
 }
 
 type oversizedCompactor struct {
@@ -202,8 +203,12 @@ func (c cancelAfterToolCallClient) Chat(ctx context.Context, req *api.ChatReques
 	return context.Canceled
 }
 
-func (c *recordingCompactor) MaybeCompact(_ context.Context, req CompactionRequest) (CompactionResult, error) {
+func (c *recordingCompactor) MaybeCompact(ctx context.Context, req CompactionRequest) (CompactionResult, error) {
 	c.requests = append(c.requests, req)
+	if c.cancel != nil {
+		c.cancel()
+		return CompactionResult{Due: true}, ctx.Err()
+	}
 	result := CompactionResult{Messages: req.Messages, Due: true}
 	if len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].Role == "tool" {
 		result.Messages = CompactionSummaryMessages("tool result summarized", false)
@@ -217,8 +222,8 @@ func (c *recordingCompactor) ContextWindowTokens(options map[string]any) int {
 	return ResolveContextWindowTokens(options, 0)
 }
 func (c *recordingCompactor) Threshold() float64 { return 0 }
-func (c *recordingCompactor) ShouldCompact(_ CompactionRequest) (CompactionTrigger, bool) {
-	return "", false
+func (c *recordingCompactor) ShouldCompact(req CompactionRequest) (CompactionTrigger, bool) {
+	return (&SimpleCompactor{}).ShouldCompact(req)
 }
 
 func (c *oversizedCompactor) MaybeCompact(_ context.Context, req CompactionRequest) (CompactionResult, error) {
@@ -1402,6 +1407,223 @@ func TestSessionCompactsAfterToolResultsBeforeContinuing(t *testing.T) {
 	}
 	if got := result.Messages[len(result.Messages)-1].Content; got != "done after compact" {
 		t.Fatalf("final response = %q", got)
+	}
+}
+
+func TestSessionSkipsCompactionAfterCanceledOrExpiredReply(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		cancelStream bool
+		clientErr    error
+		deadline     bool
+		disabled     bool
+		wantStatus   RunStatus
+		wantErr      error
+	}{
+		{name: "context canceled", cancelStream: true, wantStatus: RunStatusCanceled},
+		{name: "client canceled", clientErr: context.Canceled, wantStatus: RunStatusCanceled},
+		{name: "stream canceled", cancelStream: true, clientErr: context.Canceled, wantStatus: RunStatusCanceled},
+		{name: "expired reply", deadline: true, wantErr: context.DeadlineExceeded},
+		{name: "expired disabled tools", deadline: true, disabled: true, wantErr: context.DeadlineExceeded},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.deadline {
+				var expire context.CancelFunc
+				ctx, expire = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer expire()
+			}
+			response := api.ChatResponse{
+				Message: api.Message{Role: "assistant", Content: "answer"},
+				Metrics: api.Metrics{PromptEvalCount: 900},
+			}
+			if tt.disabled {
+				response.Message.ToolCalls = []api.ToolCall{{
+					ID: "call-1", Function: api.ToolCallFunction{Name: "echo_tool"},
+				}}
+			}
+			client := &fakeClient{responses: [][]api.ChatResponse{
+				{{Message: api.Message{Role: "assistant", Content: "partial "}}, response},
+				{{Message: api.Message{Role: "assistant", Content: "unexpected continuation"}}},
+			}, err: tt.clientErr}
+			compactor := &recordingCompactor{}
+			events := &recordingEventSink{}
+			registry := &Registry{}
+			registry.Register(staticTool{})
+			session := &Session{
+				Client:       client,
+				Tools:        registry,
+				DisableTools: tt.disabled,
+				Compactor:    compactor,
+				EventSinks: []EventSink{events, EventSinkFunc(func(event Event) error {
+					if tt.cancelStream && event.Type() == EventMessageDelta {
+						cancel()
+					}
+					return nil
+				})},
+			}
+			result, err := session.Run(ctx, RunOptions{
+				Model:       "model",
+				NewMessages: []api.Message{{Role: "user", Content: "reply"}},
+				Options:     map[string]any{"num_ctx": 1024},
+			})
+			if !errors.Is(err, tt.wantErr) || result == nil || result.Status != tt.wantStatus {
+				t.Fatalf("Run result = %#v, error = %v, want status %q, error %v", result, err, tt.wantStatus, tt.wantErr)
+			}
+			if len(client.requests) != 1 || len(compactor.requests) != 0 {
+				t.Fatalf("model requests = %d, compaction requests = %d, want 1 and 0", len(client.requests), len(compactor.requests))
+			}
+			if hasEventType(events.events, EventCompactionStarted) || hasEventType(events.events, EventCompactionSkipped) || hasEventType(events.events, EventCompacted) {
+				t.Fatal("compaction events emitted after canceled or expired reply")
+			}
+			if len(result.Messages) < 2 || result.Messages[1].Content != "partial answer" {
+				t.Fatalf("partial reply was not retained: %#v", result.Messages)
+			}
+		})
+	}
+}
+
+func TestSessionCompactionAfterToolBatch(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		tools           []string
+		approval        ApprovalDecision
+		overflow        bool
+		wantStatus      RunStatus
+		wantModelCalls  int
+		wantCompactions int
+	}{
+		{name: "canceled tool", tools: []string{"cancel_tool"}, wantStatus: RunStatusCanceled, wantModelCalls: 1},
+		{name: "canceled batch with overflow", tools: []string{"large_tool", "cancel_tool"}, overflow: true, wantStatus: RunStatusCanceled, wantModelCalls: 1},
+		{name: "denied", tools: []string{"approval_tool"}, approval: Deny, wantStatus: RunStatusDenied, wantModelCalls: 1},
+		{name: "deny and continue", tools: []string{"approval_tool"}, approval: DenyAndContinue, wantStatus: RunStatusDone, wantModelCalls: 2, wantCompactions: 2},
+		{name: "approved", tools: []string{"approval_tool"}, approval: ApproveOnce, wantStatus: RunStatusDone, wantModelCalls: 2, wantCompactions: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			assistant := api.Message{Role: "assistant"}
+			if tt.overflow {
+				assistant.Content = strings.Repeat("output ", 2000)
+			}
+			for i, name := range tt.tools {
+				assistant.ToolCalls = append(assistant.ToolCalls, api.ToolCall{
+					ID: fmt.Sprintf("call-%d", i+1), Function: api.ToolCallFunction{Name: name},
+				})
+			}
+			client := &fakeClient{responses: [][]api.ChatResponse{
+				{{Message: assistant, Metrics: api.Metrics{PromptEvalCount: 3500}}},
+				{{Message: api.Message{Role: "assistant", Content: "done after compact"}}},
+			}}
+			called := false
+			registry := &Registry{}
+			registry.Register(cancelingTool{cancel: cancel})
+			registry.Register(largeTool{})
+			registry.Register(approvalTestTool{called: &called})
+			prompter := &recordingApprovalPrompter{results: []Approval{{Decision: tt.approval, Reason: "user denied"}}}
+			compactor := &recordingCompactor{}
+			events := &recordingEventSink{}
+			session := &Session{
+				Client:           client,
+				Tools:            registry,
+				ApprovalPrompter: prompter,
+				Compactor:        compactor,
+				EventSinks:       []EventSink{events},
+			}
+			opts := RunOptions{
+				Model:       "model",
+				Messages:    []api.Message{{Role: "user", Content: "earlier history"}},
+				NewMessages: []api.Message{{Role: "user", Content: "use tools"}},
+				Options:     map[string]any{"num_ctx": 4096},
+			}
+			result, err := session.Run(ctx, opts)
+			if err != nil || result == nil || result.Status != tt.wantStatus {
+				t.Fatalf("Run result = %#v, error = %v, want status %q", result, err, tt.wantStatus)
+			}
+			if len(client.requests) != tt.wantModelCalls || len(compactor.requests) != tt.wantCompactions {
+				t.Fatalf("model requests = %d, compaction requests = %d, want %d and %d", len(client.requests), len(compactor.requests), tt.wantModelCalls, tt.wantCompactions)
+			}
+			if tt.approval != nil && (len(prompter.requests) != 1 || called != (tt.approval == ApproveOnce) || ctx.Err() != nil) {
+				t.Fatalf("approval requests = %d, tool called = %t, context error = %v", len(prompter.requests), called, ctx.Err())
+			}
+			if tt.wantCompactions == 0 {
+				if hasEventType(events.events, EventCompactionStarted) || hasEventType(events.events, EventCompactionSkipped) || hasEventType(events.events, EventCompacted) {
+					t.Fatal("compaction events emitted after terminal tool batch")
+				}
+				if len(result.Messages) != 3+len(tt.tools) || result.Messages[0].Content != "earlier history" {
+					t.Fatalf("history was not retained: %#v", result.Messages)
+				}
+				for i, call := range assistant.ToolCalls {
+					if msg := result.Messages[3+i]; msg.Role != "tool" || msg.ToolCallID != call.ID {
+						t.Fatalf("missing tool result for %s: %#v", call.ID, msg)
+					}
+				}
+				if tt.overflow {
+					budget := session.PromptBudget(opts)
+					if !toolOutputFullyOmitted(result.Messages[3].Content) || budget.Estimate(result.Messages) < budget.Threshold() {
+						t.Fatal("expected first tool output to overflow the compaction threshold")
+					}
+				}
+				return
+			}
+			if !hasEventType(events.events, EventCompactionStarted) || !hasEventType(events.events, EventCompacted) {
+				t.Fatal("expected compaction after continuing tool batch")
+			}
+			next := client.requests[1].Messages
+			if !strings.Contains(next[len(next)-1].Content, "tool result summarized") {
+				t.Fatalf("next model request did not use compacted history: %#v", next)
+			}
+		})
+	}
+}
+
+func TestSessionCancellationDuringCompaction(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		toolCall bool
+	}{
+		{name: "after tool batch", toolCall: true},
+		{name: "after reply"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			assistant := api.Message{Role: "assistant", Content: "answer"}
+			if tt.toolCall {
+				assistant.ToolCalls = []api.ToolCall{{
+					ID: "call-1", Function: api.ToolCallFunction{Name: "echo_tool"},
+				}}
+			}
+			client := &fakeClient{responses: [][]api.ChatResponse{
+				{{Message: assistant, Metrics: api.Metrics{PromptEvalCount: 900}}},
+				{{Message: api.Message{Role: "assistant", Content: "unexpected continuation"}}},
+			}}
+			registry := &Registry{}
+			registry.Register(staticTool{})
+			compactor := &recordingCompactor{cancel: cancel}
+			events := &recordingEventSink{}
+			session := &Session{
+				Client:     client,
+				Tools:      registry,
+				Compactor:  compactor,
+				EventSinks: []EventSink{events},
+			}
+			result, err := session.Run(ctx, RunOptions{
+				Model:       "model",
+				NewMessages: []api.Message{{Role: "user", Content: "answer"}},
+				Options:     map[string]any{"num_ctx": 1024},
+			})
+			if err != nil || result == nil || result.Status != RunStatusCanceled {
+				t.Fatalf("Run result = %#v, error = %v, want canceled", result, err)
+			}
+			if len(client.requests) != 1 || len(compactor.requests) != 1 {
+				t.Fatalf("model requests = %d, compaction requests = %d, want 1 and 1", len(client.requests), len(compactor.requests))
+			}
+			if !hasEventType(events.events, EventCompactionStarted) || !hasEventType(events.events, EventCompactionSkipped) {
+				t.Fatal("expected compaction to start and be interrupted")
+			}
+		})
 	}
 }
 
