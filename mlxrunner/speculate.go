@@ -500,8 +500,9 @@ type draftCandidates struct {
 	tokens *mlx.Array
 	dist   sampler.Distribution
 	// confidence is the drafter's own probabilities over dist.IDs when the
-	// proposal says nothing about them: a greedy proposal is a point mass.
-	// The confidence cut reads it in place of dist.Probs.
+	// proposal differs from them: a greedy proposal is a point mass, and a
+	// temperature other than 1 sharpens or flattens the rest. The confidence
+	// cut reads it in place of dist.Probs.
 	confidence *mlx.Array
 	// chosen, when set, is chosenProbsGraph built with the proposal, so the
 	// cut reads it without another launch.

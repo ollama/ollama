@@ -465,19 +465,18 @@ func (d *dflashDraftSession) selectCandidates(hidden, logits, current *mlx.Array
 	}
 }
 
-// selectorChoice draws one request's tokens from a selector's candidate scores.
-// A greedy draw is a point mass, so its probabilities are the drafter's
-// softmax, which the confidence cut reads in place of the point mass.
+// selectorChoice draws one request's tokens from a selector's candidate scores
+// at the request's temperature. Its probabilities are the drafter's softmax
+// before temperature, which selectorCandidates turns back into the proposal.
 func (r *Runner) selectorChoice(slotID int, ids, scores *mlx.Array) (*mlx.Array, *mlx.Array) {
-	tokens, dist := r.Sampler.SampleCandidates(slotID, ids, scores)
-	if r.Sampler.Greedy(slotID) {
-		return tokens, mlx.SoftmaxAxis(scores.AsType(mlx.DTypeFloat32), -1, true)
-	}
-	return tokens, dist.Probs
+	tokens, _ := r.Sampler.SampleCandidates(slotID, ids, scores)
+	return tokens, mlx.SoftmaxAxis(scores.AsType(mlx.DTypeFloat32), -1, true)
 }
 
 // selectorCandidates keeps the proposal distribution separate from the
 // drafter confidence used to shorten a block before verification.
+// Confidence is the drafter's softmax at temperature 1: a low temperature
+// sharpens the proposal without making the drafts more likely to be accepted.
 // Under greedy decoding the point mass is rebuilt from the chosen tokens
 // wherever the selector reports its candidate IDs.
 func (r *Runner) selectorCandidates(slotID int, tokens, ids, probs *mlx.Array) *draftCandidates {
@@ -486,6 +485,11 @@ func (r *Runner) selectorCandidates(slotID int, tokens, ids, probs *mlx.Array) *
 		c.confidence = probs
 		chosen := ids.Equal(tokens.Reshape(-1, 1)).AsType(mlx.DTypeInt32).Argmax(-1, true)
 		probs = mlx.Arange(0, float64(ids.Dim(-1)), 1, mlx.DTypeInt32).Equal(chosen).AsType(mlx.DTypeFloat32)
+	} else if t := r.Sampler.Temperature(slotID); t > 0 && t != 1 {
+		if ids != nil {
+			c.confidence = probs
+		}
+		probs = mlx.SoftmaxAxis(mlx.DivScalar(mlx.Log(probs), t), -1, true)
 	}
 	c.dist = sample.Distribution{IDs: ids, Probs: probs}
 	return c
