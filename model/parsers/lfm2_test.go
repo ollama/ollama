@@ -888,7 +888,119 @@ func TestLFM2Parser_parseToolCallsContent(t *testing.T) {
 					Function: api.ToolCallFunction{
 						Name: "bash",
 						Arguments: testArgs(map[string]any{
-							"command": `echo \'hello\'`,
+							"command": "echo 'hello'",
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:    "escape_sequence_newline",
+			content: `write_file(content="line1\nline2\nline3")`,
+			expected: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "write_file",
+						Arguments: testArgs(map[string]any{
+							"content": "line1\nline2\nline3",
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:    "escape_sequence_backslash",
+			content: `echo(path="C:\\Users\\name\\file.txt")`,
+			expected: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "echo",
+						Arguments: testArgs(map[string]any{
+							"path": `C:\Users\name\file.txt`,
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:    "escape_sequence_octal_three_digits_then_digit",
+			content: `echo(path="\1014")`,
+			expected: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "echo",
+						Arguments: testArgs(map[string]any{
+							"path": "A4",
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:    "escape_sequence_double_quote",
+			content: `say(message="He said \"hello\" to me")`,
+			expected: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "say",
+						Arguments: testArgs(map[string]any{
+							"message": `He said "hello" to me`,
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:    "escape_sequence_unicode",
+			content: `greet(text="\u0048\u0065\u006c\u006c\u006f")`,
+			expected: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "greet",
+						Arguments: testArgs(map[string]any{
+							"text": "Hello",
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:    "escape_sequence_hex_utf8",
+			content: `say(text="caf\xe9")`,
+			expected: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "say",
+						Arguments: testArgs(map[string]any{
+							"text": "café",
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:    "escape_sequence_octal_utf8",
+			content: `say(text="\351")`,
+			expected: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "say",
+						Arguments: testArgs(map[string]any{
+							"text": "é",
+						}),
+					},
+				},
+			},
+		},
+		{
+			name:    "escape_sequence_octal_wide",
+			content: `say(text="\400")`,
+			expected: []api.ToolCall{
+				{
+					Function: api.ToolCallFunction{
+						Name: "say",
+						Arguments: testArgs(map[string]any{
+							"text": "\u0100",
 						}),
 					},
 				},
@@ -990,7 +1102,7 @@ func TestLFM2Parser_parseToolCallsContent(t *testing.T) {
 					Function: api.ToolCallFunction{
 						Name: "write_file",
 						Arguments: testArgs(map[string]any{
-							"content": "line1\\nline2\\nline3",
+							"content": "line1\nline2\nline3",
 						}),
 					},
 				},

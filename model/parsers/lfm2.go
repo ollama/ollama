@@ -3,10 +3,12 @@ package parsers
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/toolargs"
@@ -681,7 +683,10 @@ func parsePythonArgValue(s string, i int) (any, int, error) {
 				continue
 			}
 			if s[i] == quote {
-				value := s[start:i]
+				value, err := decodePythonString(s[start:i])
+				if err != nil {
+					return nil, i, err
+				}
 				i++
 				return value, i, nil
 			}
@@ -746,6 +751,113 @@ func parsePythonArgValue(s string, i int) (any, int, error) {
 	token := strings.TrimSpace(s[start:i])
 	value, err := parsePythonLiteral(token)
 	return value, i, err
+}
+
+// decodePythonString decodes Python escape sequences in a quoted string value.
+// It handles \\, \', \", \n, \t, \r, \b, \f, \v, \ooo, \xhh, \uXXXX, and \UXXXXXXXX.
+func decodePythonString(s string) (string, error) {
+	var out strings.Builder
+	out.Grow(len(s))
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch != '\\' {
+			out.WriteByte(ch)
+			continue
+		}
+
+		// Escape sequence: backslash followed by another character.
+		if i+1 >= len(s) {
+			// Trailing backslash at end of string; keep it as-is.
+			out.WriteByte(ch)
+			continue
+		}
+
+		i++ // skip the backslash
+		esc := s[i]
+		switch esc {
+		case '\\':
+			out.WriteByte('\\')
+		case '\'':
+			out.WriteByte('\'')
+		case '"':
+			out.WriteByte('"')
+		case 'n':
+			out.WriteByte('\n')
+		case 't':
+			out.WriteByte('\t')
+		case 'r':
+			out.WriteByte('\r')
+		case 'b':
+			out.WriteByte('\b')
+		case 'f':
+			out.WriteByte('\f')
+		case 'v':
+			out.WriteByte('\v')
+		case 'x':
+			// Hex escape: \xhh
+			if i+2 >= len(s) {
+				return "", errors.New("invalid escape: incomplete \\x sequence")
+			}
+			hex := s[i+1 : i+3]
+			val, err := strconv.ParseUint(hex, 16, 8)
+			if err != nil {
+				return "", fmt.Errorf("invalid escape: \\x%s", hex)
+			}
+			out.WriteRune(rune(val))
+			i += 2
+		case 'u':
+			// Unicode escape: \uXXXX (4 hex digits)
+			if i+4 >= len(s) {
+				return "", errors.New("invalid escape: incomplete \\u sequence")
+			}
+			hex := s[i+1 : i+5]
+			val, err := strconv.ParseUint(hex, 16, 32)
+			if err != nil {
+				return "", fmt.Errorf("invalid escape: \\u%s", hex)
+			}
+			r := rune(val)
+			if r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) || !utf8.ValidRune(r) {
+				return "", fmt.Errorf("invalid escape: \\u%s (not a valid Unicode code point)", hex)
+			}
+			out.WriteRune(r)
+			i += 4
+		case 'U':
+			// Unicode escape: \UXXXXXXXX (8 hex digits)
+			if i+8 >= len(s) {
+				return "", errors.New("invalid escape: incomplete \\U sequence")
+			}
+			hex := s[i+1 : i+9]
+			val, err := strconv.ParseUint(hex, 16, 32)
+			if err != nil {
+				return "", fmt.Errorf("invalid escape: \\U%s", hex)
+			}
+			r := rune(val)
+			if r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) || !utf8.ValidRune(r) {
+				return "", fmt.Errorf("invalid escape: \\U%s (not a valid Unicode code point)", hex)
+			}
+			out.WriteRune(r)
+			i += 8
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			// Octal escape: \ooo (1-3 octal digits)
+			start := i
+			for j := i; j < len(s) && j < start+3 && s[j] >= '0' && s[j] <= '7'; j++ {
+				i = j
+			}
+			octStr := s[start : i+1]
+			val, err := strconv.ParseUint(octStr, 8, 16)
+			if err != nil {
+				return "", fmt.Errorf("invalid escape: \\%s", octStr)
+			}
+			out.WriteRune(rune(val))
+		default:
+			// Unknown escape sequence; keep backslash and character as-is.
+			out.WriteByte('\\')
+			out.WriteByte(esc)
+		}
+	}
+
+	return out.String(), nil
 }
 
 func parsePythonLiteral(token string) (any, error) {
