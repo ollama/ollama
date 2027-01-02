@@ -172,6 +172,7 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 		}
 	}
 
+	var ask AskEach
 	if len(approvalReq.Calls) > 0 {
 		approval, err := s.authorizeToolCalls(ctx, approvalReq)
 		if err != nil {
@@ -190,13 +191,14 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 				return toolBatchResult{}, err
 			}
 		}
+		ask, _ = approval.Decision.(AskEach)
 		if approval.Decision == DenyCalls {
 			for i, plan := range plans {
 				if prompted[i] {
 					denied[toolArgsKey(plan.toolName, plan.args)] = approval.Reason
 				}
 			}
-		} else if !approval.Allowed() {
+		} else if ask == nil && !approval.Allowed() {
 			return b.deny(ctx, plans, prompted, approval, denied)
 		}
 	}
@@ -204,6 +206,25 @@ func (s *Session) executeToolCalls(ctx context.Context, runID string, opts RunOp
 	for i, plan := range plans {
 		if ctx.Err() != nil {
 			return b.cancel(ctx, plans[i:])
+		}
+		if ask != nil && prompted[i] {
+			call := approvalReq.Calls[0]
+			approvalReq.Calls = approvalReq.Calls[1:]
+			// An earlier answer may have covered this one too.
+			if !s.allows(plan.approvalScope) {
+				approval, err := ask(ctx, call)
+				if err != nil {
+					if ctx.Err() != nil {
+						return b.cancel(ctx, plans[i:])
+					}
+					return b.result, err
+				}
+				if approval = s.applyApproval(approval, []ApprovalToolCall{call}); !approval.Allowed() {
+					asked := make([]bool, len(plans)-i)
+					asked[0] = true
+					return b.deny(ctx, plans[i:], asked, approval, denied)
+				}
+			}
 		}
 		if err := b.execute(ctx, plan, denied); err != nil {
 			return b.result, err

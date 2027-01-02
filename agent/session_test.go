@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2163,6 +2164,74 @@ func TestSessionPromptsOnceForApprovalBatch(t *testing.T) {
 	}
 	if len(result.Messages) != 4 || result.Messages[2].Role != "tool" || result.Messages[3].Role != "tool" {
 		t.Fatalf("messages = %#v", result.Messages)
+	}
+}
+
+// Each call of a batch is asked about after the one before it ran. A refusal
+// keeps what ran and skips the rest, and an answer can cover later calls.
+func TestSessionAsksAboutEachCallBeforeItRuns(t *testing.T) {
+	yes, no := Approval{Decision: ApproveOnce}, Approval{Decision: DenyAndContinue, Reason: "declined"}
+	for _, tc := range []struct {
+		name, want string
+		commands   []string
+		answers    []Approval
+		statuses   []ToolStatus
+		nothing    bool
+	}{
+		{"all", "ask a, run a, ask b, run b", []string{"a", "b"}, []Approval{yes, yes}, []ToolStatus{ToolStatusDone, ToolStatusDone}, false},
+		{"refused", "ask a, run a, ask b", []string{"a", "b", "c"}, []Approval{yes, no}, []ToolStatus{ToolStatusDone, ToolStatusDenied, ToolStatusSkipped}, false},
+		{"remembered", "ask a, run a, run a, ask b, run b", []string{"a", "a", "b"}, []Approval{{Decision: ApproveScopes{"bash\x00a"}}, yes}, []ToolStatus{ToolStatusDone, ToolStatusDone, ToolStatusDone}, false},
+		{"other scope", "ask a", []string{"a", "b"}, []Approval{{Decision: ApproveScopes{"bash\x00b"}}}, []ToolStatus{ToolStatusDenied, ToolStatusSkipped}, false},
+		{"nobody to ask", "", []string{"a", "b"}, nil, []ToolStatus{ToolStatusDenied, ToolStatusDenied}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []api.ToolCall
+			for i, command := range tc.commands {
+				args := api.NewToolCallFunctionArguments()
+				args.Set("command", command)
+				calls = append(calls, api.ToolCall{ID: fmt.Sprint(i), Function: api.ToolCallFunction{Name: "bash", Arguments: args}})
+			}
+			var log []string
+			var statuses []ToolStatus
+			ask := AskEach(func(_ context.Context, call ApprovalToolCall) (Approval, error) {
+				log = append(log, fmt.Sprint("ask ", call.Args["command"]))
+				answer := tc.answers[0]
+				tc.answers = tc.answers[1:]
+				return answer, nil
+			})
+			if tc.nothing {
+				ask = nil
+			}
+			registry := &Registry{}
+			registry.Register(namedApprovalTestTool{name: "bash"})
+			session := &Session{
+				Client: &fakeClient{responses: [][]api.ChatResponse{
+					{{Message: api.Message{Role: "assistant", ToolCalls: calls}}},
+					{{Message: api.Message{Role: "assistant", Content: "done"}}},
+				}},
+				Tools:            registry,
+				ApprovalState:    &ApprovalState{},
+				ApprovalPrompter: &recordingApprovalPrompter{results: []Approval{{Decision: ask}}},
+				EventSinks: []EventSink{EventSinkFunc(func(e Event) error {
+					switch p := e.Payload.(type) {
+					case *ToolStarted:
+						log = append(log, fmt.Sprint("run ", p.Args["command"]))
+					case *ToolFinished:
+						statuses = append(statuses, p.ToolStatus)
+					}
+					return nil
+				})},
+			}
+			if _, err := session.Run(t.Context(), RunOptions{Model: "model", NewMessages: []api.Message{{Role: "user", Content: "run them"}}}); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(log, ", "); got != tc.want {
+				t.Errorf("order = %q, want %q", got, tc.want)
+			}
+			if !slices.Equal(statuses, tc.statuses) {
+				t.Errorf("statuses = %v, want %v", statuses, tc.statuses)
+			}
+		})
 	}
 }
 
