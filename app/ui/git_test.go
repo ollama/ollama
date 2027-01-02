@@ -87,6 +87,74 @@ func TestUncommitted(t *testing.T) {
 	}
 }
 
+func TestUncommittedPatches(t *testing.T) {
+	run := func(t *testing.T, dir string, args ...string) {
+		t.Helper()
+		if _, err := git(t.Context(), dir, args...); err != nil {
+			t.Fatal(args, err)
+		}
+	}
+	link := func(t *testing.T, to, path string) {
+		t.Helper()
+		if runtime.GOOS == "windows" {
+			t.Skip("links need a privilege there")
+		}
+		os.Remove(path)
+		if err := os.Symlink(to, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, tt := range map[string]struct {
+		setup       func(t *testing.T, root, sub string)
+		path, patch string
+	}{
+		"color": {func(t *testing.T, root, sub string) {
+			run(t, root, "config", "color.diff", "always")
+		}, "app/a.txt", "@@ -1,2 +1,2 @@\n one\n-two\n+2"},
+		"submodule": {func(t *testing.T, root, sub string) {
+			made, _ := repo(t)
+			lib := filepath.Join(root, "lib")
+			if err := os.Rename(made, lib); err != nil {
+				t.Fatal(err)
+			}
+			run(t, root, "add", "lib")
+			run(t, root, "commit", "--quiet", "-m", "lib")
+			put(t, filepath.Join(lib, "top.txt"), "more\n")
+			run(t, lib, "commit", "--quiet", "-a", "-m", "more")
+			run(t, root, "config", "diff.submodule", "log")
+		}, "lib", "@@ -1 +1 @@\n-Subproject commit "},
+		"link": {func(t *testing.T, root, sub string) {
+			link(t, "gone.txt", filepath.Join(sub, "a.txt"))
+		}, "app/a.txt", "@@ -1,2 +0,0 @@\n-one\n-two\n@@ -0,0 +1 @@\n+gone.txt"},
+		"empty file to link": {func(t *testing.T, root, sub string) {
+			put(t, filepath.Join(sub, "empty.txt"), "")
+			run(t, root, "add", "app/empty.txt")
+			run(t, root, "commit", "--quiet", "-m", "empty")
+			link(t, "gone.txt", filepath.Join(sub, "empty.txt"))
+		}, "app/empty.txt", "@@ -0,0 +1 @@\n+gone.txt"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, sub := repo(t)
+			put(t, filepath.Join(sub, "a.txt"), "one\n2\n")
+			put(t, filepath.Join(root, "top.txt"), "changed\n")
+			tt.setup(t, root, sub)
+			files, _, err := uncommitted(t.Context(), root, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]Changed{}
+			for _, f := range files {
+				got[f.Path] = f
+			}
+			for path, want := range map[string]string{tt.path: tt.patch, "top.txt": "@@ -1 +1 @@\n-top\n+changed"} {
+				if f := got[path]; f.State != "" || !strings.HasPrefix(f.Patch, want) {
+					t.Errorf("%s = %+v, want %q", path, f, want)
+				}
+			}
+		})
+	}
+}
+
 // TestNoCommits checks a repository with no commits yet shows its files as
 // new.
 func TestNoCommits(t *testing.T) {

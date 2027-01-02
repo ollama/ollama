@@ -161,7 +161,7 @@ func uncommitted(ctx context.Context, folder string, patches bool) ([]Changed, i
 			}
 		}
 	}
-	cmd := []string{"diff", base, "--relative", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"}
+	cmd := []string{"diff", base, "--relative", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", "--submodule=short", "--ignore-submodules=dirty"}
 	stat, err := git(ctx, folder, append(cmd, "--numstat", "-z", "--")...)
 	if err != nil {
 		return nil, 0, err
@@ -183,11 +183,21 @@ func uncommitted(ctx context.Context, folder string, patches bool) ([]Changed, i
 		if err != nil {
 			return nil, 0, err
 		}
-		// The diff has the files in the same order.
-		for i, p := range strings.Split(out, "\ndiff --git ") {
-			if i < len(files) {
-				files[i].State, files[i].Patch = hunks(p)
+		// The diff has the files in the same order, but one that became a link,
+		// or was one, is there twice: deleted, then new.
+		i, last := -1, ""
+		for _, p := range strings.Split("\n"+out, "\ndiff --git ")[1:] {
+			name, _, _ := strings.Cut(p, "\n")
+			state, patch := hunks(p)
+			if name != last {
+				i, last = i+1, name
+			} else if state = ""; strings.HasPrefix(files[i].Patch, "@@") && strings.HasPrefix(patch, "@@") {
+				patch = files[i].Patch + "\n" + patch
 			}
+			if i == len(files) {
+				break
+			}
+			files[i].State, files[i].Patch = state, patch
 		}
 	}
 	others, err := git(ctx, folder, "ls-files", "--others", "--exclude-standard", "-z")
