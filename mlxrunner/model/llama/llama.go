@@ -30,6 +30,11 @@ type Config struct {
 	RopeTheta             float32 `json:"rope_theta"`
 	MaxPositionEmbeddings int32   `json:"max_position_embeddings"`
 	TieWordEmbeddings     bool    `json:"tie_word_embeddings"`
+	HeadDim               int32   `json:"head_dim"`
+
+	// Newer transformers releases write rope_parameters instead of rope_scaling.
+	RopeScaling    *nn.RopeParameters `json:"rope_scaling"`
+	RopeParameters *nn.RopeParameters `json:"rope_parameters"`
 
 	// Quantization parameters (set during load based on model quantization).
 	QuantGroupSize int                               `json:"-"`
@@ -38,8 +43,123 @@ type Config struct {
 	TensorQuant    map[string]*model.TensorQuantInfo `json:"-"`
 
 	// Computed fields.
-	HeadDim int32   `json:"-"`
-	Scale   float32 `json:"-"`
+	Scale             float32 `json:"-"`
+	RopeType          string  `json:"-"`
+	RopePositionScale float32 `json:"-"`
+	rope              *nn.RopeParameters
+	// Exported so mlx.Collect keeps it alive after loading.
+	RopeFreqs *mlx.Array `json:"-"`
+}
+
+// parseConfig decodes and validates config.json.
+func parseConfig(data []byte) (*Config, error) {
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+
+	if cfg.HiddenSize <= 0 {
+		return nil, fmt.Errorf("invalid hidden_size: %d", cfg.HiddenSize)
+	}
+	if cfg.NumAttentionHeads <= 0 {
+		return nil, fmt.Errorf("invalid num_attention_heads: %d", cfg.NumAttentionHeads)
+	}
+	if cfg.NumKeyValueHeads <= 0 {
+		cfg.NumKeyValueHeads = cfg.NumAttentionHeads
+	}
+	if cfg.HeadDim < 0 {
+		return nil, fmt.Errorf("invalid head_dim: %d", cfg.HeadDim)
+	}
+	if cfg.HeadDim == 0 {
+		if cfg.HiddenSize%cfg.NumAttentionHeads != 0 {
+			return nil, fmt.Errorf("hidden_size (%d) must be divisible by num_attention_heads (%d)", cfg.HiddenSize, cfg.NumAttentionHeads)
+		}
+		cfg.HeadDim = cfg.HiddenSize / cfg.NumAttentionHeads
+	}
+	if cfg.HeadDim%2 != 0 {
+		return nil, fmt.Errorf("head_dim (%d) must be even for rotary embeddings", cfg.HeadDim)
+	}
+	if cfg.NumAttentionHeads%cfg.NumKeyValueHeads != 0 {
+		return nil, fmt.Errorf("num_attention_heads (%d) must be divisible by num_key_value_heads (%d)", cfg.NumAttentionHeads, cfg.NumKeyValueHeads)
+	}
+
+	// transformers versions differ on which field wins, so reject conflicts.
+	rope := cfg.RopeParameters
+	if rope == nil {
+		rope = cfg.RopeScaling
+	} else if s := cfg.RopeScaling; s != nil && (s.TypeName() != rope.TypeName() || s.Factor != rope.Factor ||
+		s.LowFreqFactor != rope.LowFreqFactor || s.HighFreqFactor != rope.HighFreqFactor ||
+		s.OriginalMaxPositionEmbeddings != rope.OriginalMaxPositionEmbeddings) {
+		return nil, fmt.Errorf("rope_scaling and rope_parameters disagree")
+	}
+	if rope != nil && rope.RopeTheta != 0 {
+		if cfg.RopeTheta != 0 && cfg.RopeTheta != rope.RopeTheta {
+			return nil, fmt.Errorf("rope_theta (%g) disagrees with rope parameters rope_theta (%g)", cfg.RopeTheta, rope.RopeTheta)
+		}
+		cfg.RopeTheta = rope.RopeTheta
+	}
+	if cfg.RopeTheta == 0 {
+		cfg.RopeTheta = 10000
+	}
+	if cfg.RopeTheta < 0 {
+		return nil, fmt.Errorf("invalid rope_theta: %g", cfg.RopeTheta)
+	}
+	if err := cfg.resolveRope(rope); err != nil {
+		return nil, err
+	}
+
+	if cfg.RMSNormEps == 0 {
+		cfg.RMSNormEps = 1e-5
+	}
+	cfg.Scale = float32(1.0 / math.Sqrt(float64(cfg.HeadDim)))
+	return &cfg, nil
+}
+
+// resolveRope validates the rope scaling parameters.
+func (cfg *Config) resolveRope(rope *nn.RopeParameters) error {
+	cfg.RopePositionScale = 1
+	if rope == nil {
+		return nil
+	}
+
+	ropeType := rope.TypeName()
+	if ropeType == "" {
+		if rope.Factor != 0 || rope.LowFreqFactor != 0 || rope.HighFreqFactor != 0 {
+			return fmt.Errorf("rope scaling: scaling parameters given without rope_type")
+		}
+		ropeType = "default"
+	}
+	if ropeType == "default" {
+		return nil
+	}
+	if rope.PartialRotaryFactor != 0 && rope.PartialRotaryFactor != 1 {
+		return fmt.Errorf("rope scaling: partial_rotary_factor %g is not supported for llama", rope.PartialRotaryFactor)
+	}
+	if rope.Factor <= 0 {
+		return fmt.Errorf("rope scaling %q: factor must be positive, got %g", ropeType, rope.Factor)
+	}
+
+	switch ropeType {
+	case "linear":
+		cfg.RopeType = ropeType
+		cfg.RopePositionScale = 1 / rope.Factor
+	case "llama3":
+		if rope.LowFreqFactor <= 0 {
+			return fmt.Errorf("rope scaling llama3: low_freq_factor must be positive, got %g", rope.LowFreqFactor)
+		}
+		if rope.HighFreqFactor <= rope.LowFreqFactor {
+			return fmt.Errorf("rope scaling llama3: high_freq_factor (%g) must be greater than low_freq_factor (%g)", rope.HighFreqFactor, rope.LowFreqFactor)
+		}
+		if rope.OriginalMaxPositionEmbeddings <= 0 {
+			return fmt.Errorf("rope scaling llama3: original_max_position_embeddings must be positive, got %d", rope.OriginalMaxPositionEmbeddings)
+		}
+		cfg.RopeType = ropeType
+		params := *rope
+		cfg.rope = &params
+	default:
+		return fmt.Errorf("rope scaling type %q is not supported for llama (supported: default, linear, llama3)", ropeType)
+	}
+	return nil
 }
 
 // Model is a Llama text model.
@@ -90,39 +210,13 @@ func newModel(root *model.Root) (model.Model, error) {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 
-	var cfg Config
-	if err := json.Unmarshal(configData, &cfg); err != nil {
-		return nil, fmt.Errorf("parse config: %w", err)
+	cfg, err := parseConfig(configData)
+	if err != nil {
+		return nil, err
 	}
-
-	if cfg.HiddenSize <= 0 {
-		return nil, fmt.Errorf("invalid hidden_size: %d", cfg.HiddenSize)
+	if cfg.RopeType == "llama3" {
+		cfg.RopeFreqs = nn.BuildLlama3RopeFreqs(int(cfg.HeadDim), cfg.RopeTheta, cfg.rope)
 	}
-	if cfg.NumAttentionHeads <= 0 {
-		return nil, fmt.Errorf("invalid num_attention_heads: %d", cfg.NumAttentionHeads)
-	}
-	if cfg.NumKeyValueHeads <= 0 {
-		cfg.NumKeyValueHeads = cfg.NumAttentionHeads
-	}
-	if cfg.HiddenSize%cfg.NumAttentionHeads != 0 {
-		return nil, fmt.Errorf("hidden_size (%d) must be divisible by num_attention_heads (%d)", cfg.HiddenSize, cfg.NumAttentionHeads)
-	}
-	if cfg.HeadDim == 0 {
-		cfg.HeadDim = cfg.HiddenSize / cfg.NumAttentionHeads
-	}
-	if cfg.HeadDim <= 0 {
-		return nil, fmt.Errorf("invalid head_dim: %d", cfg.HeadDim)
-	}
-	if cfg.NumAttentionHeads%cfg.NumKeyValueHeads != 0 {
-		return nil, fmt.Errorf("num_attention_heads (%d) must be divisible by num_key_value_heads (%d)", cfg.NumAttentionHeads, cfg.NumKeyValueHeads)
-	}
-	if cfg.RopeTheta == 0 {
-		cfg.RopeTheta = 10000
-	}
-	if cfg.RMSNormEps == 0 {
-		cfg.RMSNormEps = 1e-5
-	}
-	cfg.Scale = float32(1.0 / math.Sqrt(float64(cfg.HeadDim)))
 
 	cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode, cfg.TensorQuant = root.Quantization()
 
@@ -133,7 +227,7 @@ func newModel(root *model.Root) (model.Model, error) {
 
 	m := &Model{
 		Layers: make([]*Layer, cfg.NumHiddenLayers),
-		Config: &cfg,
+		Config: cfg,
 		tok:    tok,
 	}
 
@@ -270,8 +364,8 @@ func (a *Attention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positio
 	v = mlx.Reshape(v, B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
 	v = mlx.Transpose(v, 0, 2, 1, 3)
 
-	q = mlx.RoPEWithBase(q, int(cfg.HeadDim), false, cfg.RopeTheta, 1.0, positions)
-	k = mlx.RoPEWithBase(k, int(cfg.HeadDim), false, cfg.RopeTheta, 1.0, positions)
+	q = mlx.RoPEWithFreqs(q, int(cfg.HeadDim), false, cfg.RopeTheta, cfg.RopePositionScale, positions, cfg.RopeFreqs)
+	k = mlx.RoPEWithFreqs(k, int(cfg.HeadDim), false, cfg.RopeTheta, cfg.RopePositionScale, positions, cfg.RopeFreqs)
 
 	// MLX SDPA supports grouped-query attention directly (Q heads can be a
 	// multiple of K/V heads), so avoid materializing repeated K/V tensors.
