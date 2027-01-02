@@ -294,6 +294,57 @@ func TestWriteBlobsModelOptMXFP8(t *testing.T) {
 	}
 }
 
+func TestWriteBlobsRepackLastDimension(t *testing.T) {
+	for _, tc := range []struct {
+		name, dtype, scale string
+		cols               int32
+		wantErr            bool
+	}{
+		{"nvfp4 divisible", "U8", ".weight_scale_2", 8, false},
+		{"nvfp4 remainder 2", "U8", ".weight_scale_2", 10, true},
+		{"nvfp4 remainder 2 small", "U8", ".weight_scale_2", 6, true},
+		{"mxfp8 divisible", "F8_E4M3", "", 8, false},
+		{"mxfp8 remainder 2", "F8_E4M3", "", 10, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeConfigJSON(t, dir, `{"architectures":["TestModel"]}`)
+			tensors := []*st.TensorData{
+				st.NewTensorDataFromBytes("linear.weight", tc.dtype, []int32{2, tc.cols}, make([]byte, 2*tc.cols)),
+				st.NewTensorDataFromBytes("linear.weight_scale", "U8", []int32{2, 1}, make([]byte, 2)),
+			}
+			if tc.scale != "" {
+				tensors = append(tensors, st.NewTensorDataFromBytes("linear"+tc.scale, "F32", []int32{}, f32le(1)))
+			}
+			createTestSafetensors(t, filepath.Join(dir, "model.safetensors"), tensors)
+
+			inv, err := ReadInventory(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			specs, err := Plan(inv, Classification{Kind: SourcePrequantized}, defaultQuantPolicy{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := newCaptureStore()
+			_, err = WriteBlobs(context.Background(), specs, dir, store)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "linear.weight") || !strings.Contains(err.Error(), "divisible by 4") {
+					t.Fatalf("WriteBlobs() error = %v, want divisibility error naming linear.weight", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("WriteBlobs() error = %v", err)
+			}
+			w := blobHeader(t, store.blobs["linear.weight"])["linear.weight"]
+			if w.Dtype != "U32" || !slices.Equal(w.Shape, []int32{2, tc.cols / 4}) {
+				t.Errorf("weight = %+v, want U32 [2 %d]", w, tc.cols/4)
+			}
+		})
+	}
+}
+
 func TestWriteBlobsModelOptExpertBank(t *testing.T) {
 	for _, tc := range []struct {
 		architecture string
