@@ -24,6 +24,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
 	"github.com/ollama/ollama/model/parsers"
@@ -137,11 +138,29 @@ func TestClientCloseHelper(t *testing.T) {
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	if args[0] == "stuck" {
 		// Model a native operation which does not return after shutdown.
-		time.Sleep(2 * runnerShutdownTimeout)
+		time.Sleep(time.Minute)
+	}
+}
+
+// withShortRunnerDeadlines shortens the shutdown budget for tests and returns
+// a func that restores the previous values. The graceful budget stays generous
+// enough for a race-instrumented helper to start and shut down.
+func withShortRunnerDeadlines() func() {
+	shutdown, terminate, kill := runnerShutdownTimeout, runnerTerminateTimeout, runnerKillTimeout
+	runnerShutdownTimeout = 2 * time.Second
+	runnerTerminateTimeout = 250 * time.Millisecond
+	runnerKillTimeout = 500 * time.Millisecond
+	return func() {
+		runnerShutdownTimeout = shutdown
+		runnerTerminateTimeout = terminate
+		runnerKillTimeout = kill
 	}
 }
 
 func TestClientClose(t *testing.T) {
+	restore := withShortRunnerDeadlines()
+	defer restore()
+
 	for _, mode := range []string{"graceful", "stuck"} {
 		t.Run(mode, func(t *testing.T) {
 			if mode == "stuck" {
@@ -155,24 +174,32 @@ func TestClientClose(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			cmd.Stderr = io.Discard
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer stdin.Close()
+			group := prepareRunner(cmd)
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
 			// Native library initialization can outlast the shutdown timeout
 			// on a busy runner. Start the close test once the helper is ready.
 			if line, err := bufio.NewReader(stdout).ReadString('\n'); err != nil || line != "ready\n" {
-				_ = cmd.Process.Kill()
+				_ = runnerKillSignal(cmd, group)
 				_ = cmd.Wait()
 				t.Fatalf("helper startup: %q, %v", line, err)
 			}
-			c := &Client{cmd: cmd, stdin: stdin, done: make(chan struct{})}
+			c := &Client{cmd: cmd, stdin: stdin, group: group, done: make(chan struct{})}
 			go func() { c.doneErr = cmd.Wait(); close(c.done) }()
-			defer func() { _ = cmd.Process.Kill(); <-c.done }()
+			defer func() {
+				_ = runnerKillSignal(cmd, group)
+				select {
+				case <-c.done:
+				case <-time.After(time.Second):
+				}
+			}()
 			if err := c.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -182,10 +209,21 @@ func TestClientClose(t *testing.T) {
 			if !c.closed || c.cmd != nil || c.stdin != nil {
 				t.Fatalf("incomplete close: closed=%v, command=%v, stdin=%v", c.closed, c.cmd, c.stdin)
 			}
+			if cmd.ProcessState == nil {
+				t.Fatal("runner was not reaped")
+			}
 			if err := c.Close(); err != nil {
 				t.Fatalf("repeat close: %v", err)
 			}
 		})
+	}
+}
+
+func TestClientLoadRejectsSecondRunner(t *testing.T) {
+	cmd := &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}
+	c := &Client{cmd: cmd}
+	if _, err := c.Load(t.Context(), ml.SystemInfo{}, nil, false); err == nil {
+		t.Fatal("expected an error when a runner is already tracked")
 	}
 }
 
