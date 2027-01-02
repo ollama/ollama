@@ -210,6 +210,7 @@ func TestStepsInOneRow(t *testing.T) {
 		"  $ rm -rf build\n    Not allowed.":    bash("rm -rf build", agent.ToolStatusDenied, "The user declined this action."),
 		"  $ ls\n    Skipped.":                  bash("ls", agent.ToolStatusSkipped, ""),
 		"  $ ls b\n    exit status 1\n    no b": bash("ls b", agent.ToolStatusFailed, "Error: exit status 1\n\nno b\n"),
+		"  $ make\n    exit status 2\n    100%\n    error: no rule":                                          bash("make", agent.ToolStatusFailed, "Error: exit status 2\n\n10%\r50%\r100%\r\n\x1b[31merror:\x1b[0m no rule\n"),
 		"  $ make\n    exit status 2\n    1\n    2\n    3\n    4\n    5\n    6\n    7":                       bash("make", agent.ToolStatusFailed, "Error: exit status 2\n\n1\n2\n\n3\n4\n5\n6\n7"),
 		"  $ make\n    exit status 2\n    … 2 more lines (Ctrl+O)\n    3\n    4\n    5\n    6\n    7\n    8": bash("make", agent.ToolStatusFailed, "Error: exit status 2\n\n1\n2\n\n3\n4\n5\n6\n7\n8"),
 		"  Edit a.txt +3 -2\n      one\n    - two\n    + 2\n    + 3\n      …\n    - nine\n    + 9":           other("edit", map[string]any{"path": "a.txt"}, diff),
@@ -262,13 +263,26 @@ func TestDiffBands(t *testing.T) {
 func TestFullCommand(t *testing.T) {
 	args := map[string]any{"command": "make", "description": "Build it", "timeout": 5}
 	for output, want := range map[string]string{
-		"done": "  $ make\n    Build it\n    timeout 5\n\n    done",
-		"":     "  $ make\n    Build it\n    timeout 5",
+		"done":                             "  $ make\n    Build it\n    timeout 5\n\n    done",
+		"\x1b[32mok\x1b[0m\r\n10%\r100%\n": "  $ make\n    Build it\n    timeout 5\n\n    ok\n    100%",
+		"":                                 "  $ make\n    Build it\n    timeout 5",
 	} {
 		e := newChatEntry(chatEntry{role: "tool", detail: "bash", status: agent.ToolStatusDone, args: args, content: output})
 		if got := stripChatANSI(strings.Join(fullStep(e, 80), "\n")); got != want {
 			t.Errorf("got:\n%s\nwant:\n%s", got, want)
 		}
+	}
+}
+
+func TestLiveOutputOfCommand(t *testing.T) {
+	m := openWindow(t, "", 80, 24)
+	m.event(&agent.ToolStarted{ToolName: "bash", Args: map[string]any{"command": "make"}})
+	for _, output := range []string{"r\x9bd\n10%\r50%", "\r100%\r", "\n\x1b[3", "2mdone\x1b[0m\n"} {
+		m.event(&agent.ToolOutput{ToolName: "bash", Content: output})
+	}
+	const want = "  $ make\n    r�d\n    100%\n    done"
+	if got := stripChatANSI(strings.Join(m.transcript.now(80), "\n")); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 

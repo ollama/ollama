@@ -152,7 +152,7 @@ func fullStep(e chatEntry, width int) []string {
 }
 
 func stepOutput(e chatEntry) string {
-	return strings.Trim(strings.ReplaceAll(stripInternalToolTruncationMarkers(ansi.Strip(e.content)), "\t", "    "), "\n")
+	return strings.Trim(strings.ReplaceAll(stripInternalToolTruncationMarkers(e.content), "\t", "    "), "\n")
 }
 
 // stepChanges is what an edit changed.

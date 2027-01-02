@@ -97,6 +97,9 @@ func clipRenderedLine(line string, width int) string {
 
 func newChatEntry(entry chatEntry) chatEntry {
 	entry.label, entry.detail = tui.TerminalText(entry.label), tui.TerminalText(entry.detail)
+	if isShellToolName(entry.detail) {
+		entry.content = plainOutput(entry.content)
+	}
 	entry.content = tui.TerminalText(entry.content)
 	return entry
 }

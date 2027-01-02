@@ -87,7 +87,7 @@ func (m *transcript) now(width int) (rows []string) {
 	if live.running != nil {
 		step := *live.running
 		step.content = live.output
-		rows = append(rows, fullStep(step, width)...)
+		rows = append(rows, fullStep(newChatEntry(step), width)...)
 	}
 	return rows
 }
