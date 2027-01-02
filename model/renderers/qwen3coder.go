@@ -166,9 +166,11 @@ func (r *Qwen3CoderRenderer) Render(messages []api.Message, tools []api.Tool, _ 
 		switch message.Role {
 		case "assistant":
 			if len(message.ToolCalls) > 0 {
-				sb.WriteString(imStartTag + "assistant\n")
-				if message.Content != "" {
-					sb.WriteString(message.Content + "\n")
+				// The template writes the text block only when the trimmed content is
+				// non-empty, so a turn with only tool calls has no blank line.
+				sb.WriteString(imStartTag + "assistant")
+				if content := strings.TrimSpace(message.Content); content != "" {
+					sb.WriteString("\n" + content + "\n")
 				}
 				for _, toolCall := range message.ToolCalls {
 					sb.WriteString("\n<tool_call>\n<function=" + toolCall.Function.Name + ">")
