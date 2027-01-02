@@ -34,6 +34,12 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
 - `003-draft-compute-logs.patch` - prefixes the draft context's compute buffer
   logs with `draft_` so Ollama can track which pool grows after model load.
   Remove it once upstream identifies the context in these messages.
+- `004-multimodal-prompt-segments.patch` - lets `/completion` use the native
+  chat tokenizer for rendered prompts with images. In `prompt_segments`,
+  `content: true` treats text literally and each `null` consumes the next
+  item in `multimodal_data`. Optional `prefix_tokens` preserve a saved
+  generate context, including its BOS. Remove this patch once upstream
+  supports these inputs directly.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under
@@ -137,6 +143,9 @@ git diff -- \
 git diff -- \
     src/llama-context.cpp \
     > /path/to/ollama/llama/compat/003-draft-compute-logs.patch
+git diff -- \
+    tools/server/server-common.cpp \
+    > /path/to/ollama/llama/compat/004-multimodal-prompt-segments.patch
 ```
 
 ## Implementation Notes

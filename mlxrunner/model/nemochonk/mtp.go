@@ -70,6 +70,6 @@ func (m *mtpDraft) Forward(b *batch.Batch, _, draftCaches []cache.Layer) (hidden
 	if len(draftCaches) > 0 {
 		c = draftCaches[0]
 	}
-	hidden = m.MTP.forward(b, m.Embed.Forward(b.InputIDs), b.Hidden, c, m.cfg)
+	hidden = m.MTP.forward(b, (*Model)(m).embed(b, 1), b.Hidden, c, m.cfg)
 	return hidden, hidden
 }

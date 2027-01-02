@@ -104,6 +104,16 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 		}
 	}
 
+	if l.tensors["vision_encoder.patch_conv.weight"] != nil {
+		if cfg.Vision == nil {
+			return fmt.Errorf("nemochonk: vision tensors without a vision_encoder config")
+		}
+		if err := cfg.Vision.Validate(cfg.VocabSize); err != nil {
+			return err
+		}
+		m.Vision = l.vision(cfg.Vision)
+	}
+
 	m.Blocks = make([]*Block, len(cfg.Blocks))
 	for i, spec := range cfg.Blocks {
 		m.Blocks[i] = l.block(spec)

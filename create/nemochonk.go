@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/ollama/ollama/internal/nemochonk"
 )
 
 const nemoChonkArchitecture = "NemoChonkForCausalLM"
@@ -54,6 +56,64 @@ func readMistralNativeConfig(dir string) (sourceModelConfig, json.RawMessage, er
 	return cfg, raw, err
 }
 
+// A text-only export may retain vision_encoder in params.json. Once any
+// vision weights are present, the runner needs the entire tower and adapter,
+// even to load the model for text generation.
+func nemoChonkVision(inv Inventory) (bool, error) {
+	for name := range inv.Tensors {
+		prefix, _, _ := strings.Cut(name, ".")
+		switch prefix {
+		case "vision_encoder", "vision_language_adapter", "patch_merger", "pre_mm_projector_norm":
+			return true, validateNemoChonkVision(inv)
+		}
+	}
+	return false, nil
+}
+
+func validateNemoChonkVision(inv Inventory) error {
+	var cfg struct {
+		VocabSize int32                   `json:"vocab_size"`
+		Vision    *nemochonk.VisionConfig `json:"vision_encoder"`
+	}
+	if err := json.Unmarshal(inv.RawConfig, &cfg); err != nil {
+		return fmt.Errorf("parse NemoChonk vision config: %w", err)
+	}
+	v := cfg.Vision
+	if v == nil {
+		return fmt.Errorf("NemoChonk vision tensors without a vision_encoder config")
+	}
+	if err := v.Validate(cfg.VocabSize); err != nil {
+		return err
+	}
+
+	for _, name := range []string{
+		"vision_encoder.patch_conv.weight", "vision_encoder.ln_pre.weight",
+		"pre_mm_projector_norm.weight", "patch_merger.merging_layer.weight",
+		"vision_language_adapter.w_in.weight", "vision_language_adapter.w_out.weight",
+	} {
+		if !inv.Has(name) {
+			return fmt.Errorf("NemoChonk vision is missing tensor %s", name)
+		}
+	}
+	shape := inv.Tensors["vision_encoder.patch_conv.weight"].Shape
+	if !slices.Equal(shape, []int32{int32(v.Width), int32(v.Channels), int32(v.Patch), int32(v.Patch)}) {
+		return fmt.Errorf("NemoChonk vision_encoder.patch_conv.weight has shape %v", shape)
+	}
+	for i := range v.Layers {
+		prefix := fmt.Sprintf("vision_encoder.transformer.layers.%d.", i)
+		for _, proj := range []string{
+			"attention_norm", "ffn_norm", "attention.wq", "attention.wk", "attention.wv", "attention.wo",
+			"feed_forward.w1", "feed_forward.w2", "feed_forward.w3",
+		} {
+			name := prefix + proj + ".weight"
+			if !inv.Has(name) {
+				return fmt.Errorf("NemoChonk vision is missing tensor %s", name)
+			}
+		}
+	}
+	return nil
+}
+
 // mistralNativeShards lists consolidated*.safetensors, the native shards, for
 // a directory without an index.
 func mistralNativeShards(dir string) ([]string, error) {
@@ -71,18 +131,7 @@ func mistralNativeShards(dir string) ([]string, error) {
 	return files, nil
 }
 
-// nemoChonkSkipped reports tensors the text model does not use: the vision
-// tower and adapter. FP8 block scales are consumed with their weights.
-func nemoChonkSkipped(name string) bool {
-	for _, prefix := range []string{"vision_encoder.", "vision_language_adapter.", "patch_merger.", "pre_mm_projector_norm."} {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// planNemoChonk keeps text tensors under their Mistral names. Weights with an
+// planNemoChonk keeps tensors under their Mistral names. Weights with an
 // FP8 block scale move onto that grid as MXFP8, and each layer's MXFP4 experts
 // are stacked into one bank per projection. With trunk "mxfp8", the remaining
 // BF16 trunk matrices are quantized to MXFP8.
@@ -95,7 +144,7 @@ func planNemoChonk(inv Inventory, trunk string) ([]BlobSpec, error) {
 	var specs []BlobSpec
 	for _, name := range sortedTensorNames(inv) {
 		t := inv.Tensors[name]
-		if nemoChonkSkipped(name) || strings.HasSuffix(name, ".weight_scale") {
+		if strings.HasSuffix(name, ".weight_scale") {
 			continue
 		}
 		if group, idx, proj, ok := nemoChonkExpertName(name); ok {

@@ -111,7 +111,14 @@ func ReadInventory(dir string) (Inventory, error) {
 		return Inventory{}, fmt.Errorf("no model weights found in %s", dir)
 	}
 
-	return Inventory{Dir: dir, Config: cfg, RawConfig: rawConfig, Tensors: tensors}, nil
+	inv := Inventory{Dir: dir, Config: cfg, RawConfig: rawConfig, Tensors: tensors}
+	if cfg.Architecture() == nemoChonkArchitecture {
+		inv.Config.HasVision, err = nemoChonkVision(inv)
+		if err != nil {
+			return Inventory{}, err
+		}
+	}
+	return inv, nil
 }
 
 // SafetensorsWeightFiles returns the source shards and supported sidecars for
