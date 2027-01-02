@@ -474,6 +474,18 @@ func (r *run) runToolStep(ctx context.Context) error {
 }
 
 func (r *run) runCompactionStep(ctx context.Context) error {
+	if r.canceled || (r.toolBatch != nil && r.toolBatch.stop == toolExecutionCanceled) {
+		r.finishCanceled()
+		return nil
+	}
+	if r.toolBatch != nil && r.toolBatch.stop == toolExecutionDenied {
+		r.finishDenied()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	opts := r.opts
 	meta := newEventMetadata(r.runID, opts)
 	var err error
@@ -494,15 +506,11 @@ func (r *run) runCompactionStep(ctx context.Context) error {
 		r.finishError(err)
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if r.toolBatch == nil {
-		if r.canceled {
-			r.finishCanceled()
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if r.interject(true) {
 			r.assistant = api.Message{}
 			r.phase = runPhaseModel
@@ -517,18 +525,11 @@ func (r *run) runCompactionStep(ctx context.Context) error {
 		return nil
 	}
 
-	switch r.toolBatch.stop {
-	case toolExecutionDenied:
-		r.finishDenied()
-	case toolExecutionCanceled:
-		r.finishCanceled()
-	default:
-		r.toolRounds++
-		r.assistant = api.Message{}
-		r.pendingToolCalls = nil
-		r.toolBatch = nil
-		r.phase = runPhaseModel
-	}
+	r.toolRounds++
+	r.assistant = api.Message{}
+	r.pendingToolCalls = nil
+	r.toolBatch = nil
+	r.phase = runPhaseModel
 	return nil
 }
 
