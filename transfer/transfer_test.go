@@ -1152,6 +1152,130 @@ func TestDownloadStallDetection(t *testing.T) {
 	verifyBlob(t, clientDir, blob, data)
 }
 
+func TestDownloadHTTP2WatchdogCause(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name         string
+		stallTimeout time.Duration
+		cancelParent bool
+	}{
+		{name: "stall", stallTimeout: 200 * time.Millisecond},
+		{name: "parent cancellation", stallTimeout: defaultStallTimeout, cancelParent: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			blob, data := createTestBlob(t, t.TempDir(), 10*1024)
+			clientDir := t.TempDir()
+			var requestCount atomic.Int32
+
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor != 2 {
+					t.Errorf("got protocol %s, want HTTP/2", r.Proto)
+					http.Error(w, "want HTTP/2", http.StatusHTTPVersionNotSupported)
+					return
+				}
+				count := requestCount.Add(1)
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
+				w.WriteHeader(http.StatusOK)
+				// Stall the first body GET, after the resolve GET succeeds.
+				if count == 2 {
+					w.Write(data[:1024])
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					return
+				}
+				w.Write(data)
+			}))
+			server.EnableHTTP2 = true
+			server.StartTLS()
+			defer func() {
+				server.CloseClientConnections()
+				server.Close()
+			}()
+
+			client := server.Client()
+			client.CheckRedirect = defaultClient.CheckRedirect
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			var canceledAt time.Time
+			err := Download(ctx, DownloadOptions{
+				Blobs:        []Blob{blob},
+				BaseURL:      server.URL,
+				DestDir:      clientDir,
+				Client:       client,
+				StallTimeout: tt.stallTimeout,
+				Progress: func(completed, total int64) {
+					// Cancel the parent only after the body GET has delivered data.
+					if tt.cancelParent && completed > 0 && canceledAt.IsZero() {
+						canceledAt = time.Now()
+						cancel()
+					}
+				},
+			})
+			if tt.cancelParent {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Download() = %v, want context.Canceled", err)
+				}
+				if canceledAt.IsZero() {
+					t.Fatal("Download returned before parent cancellation")
+				}
+				if elapsed := time.Since(canceledAt); elapsed > time.Second {
+					t.Errorf("Download took %v after cancellation, want at most 1s", elapsed)
+				}
+				if got := requestCount.Load(); got != 2 {
+					t.Errorf("got %d requests, want 2 without retries", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Download failed: %v", err)
+			}
+			if got := requestCount.Load(); got < 4 {
+				t.Fatalf("got %d requests, want resolve and body for both attempts", got)
+			}
+			verifyBlob(t, clientDir, blob, data)
+		})
+	}
+}
+
+func TestDownloadCopyReadCause(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name    string
+		cause   error
+		readErr error
+		want    error
+	}{
+		{name: "slow", cause: errSlow, readErr: context.Canceled, want: errSlow},
+		{name: "stall", cause: errStalled, readErr: context.Canceled, want: errStalled},
+		{name: "read error", readErr: io.ErrUnexpectedEOF, want: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				reader, writer := io.Pipe()
+				defer reader.Close()
+
+				go func() {
+					// Wait until copy is blocked in Read before injecting the error.
+					synctest.Wait()
+					if tt.cause != nil {
+						cancel(tt.cause)
+					}
+					writer.CloseWithError(tt.readErr)
+				}()
+
+				d := &downloader{stallTimeout: defaultStallTimeout}
+				n, err := d.copy(ctx, cancel, io.Discard, reader, io.Discard)
+				if n != 0 || !errors.Is(err, tt.want) {
+					t.Errorf("copy() = (%d, %v), want (0, %v)", n, err, tt.want)
+				}
+			})
+		})
+	}
+}
+
 // ==================== Context Cancellation Tests ====================
 
 func TestDownloadCancellation(t *testing.T) {

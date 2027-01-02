@@ -408,6 +408,12 @@ func (d *downloader) copy(ctx context.Context, cancel context.CancelCauseFunc, d
 			return n.Load(), nil
 		}
 		if err != nil {
+			// HTTP/2 may return context.Canceled instead of the watchdog cause.
+			if ctx.Err() != nil {
+				if c := context.Cause(ctx); c != nil {
+					return n.Load(), c
+				}
+			}
 			return n.Load(), err
 		}
 	}
