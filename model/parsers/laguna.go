@@ -233,15 +233,6 @@ func (p *LagunaParser) consumeContent(done bool) (bool, string, []api.ToolCall, 
 			p.allowLeadingThinkOpen = false
 			return true, content, nil, nil
 		}
-		if !done {
-			overlapLen := overlap(acc, lagunaThinkingOpenTag)
-			if overlapLen > 0 && overlapLen < len(acc) {
-				content := acc[:len(acc)-overlapLen]
-				p.buffer.Reset()
-				p.buffer.WriteString(acc[len(acc)-overlapLen:])
-				return content != "", content, nil, nil
-			}
-		}
 	}
 	if p.thinkingEnabled {
 		trimmed := strings.TrimLeftFunc(acc, unicode.IsSpace)
