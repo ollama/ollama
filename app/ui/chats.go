@@ -16,6 +16,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/sync/semaphore"
+
 	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
@@ -209,7 +211,7 @@ type chats struct {
 	awake func(on bool)
 	up    bool
 
-	client *api.Client
+	client steady
 	// signedOut says the person isn't signed in to ollama.com.
 	signedOut func() bool
 	// fetch downloads a model, and waits for it.
@@ -274,7 +276,7 @@ type view struct {
 }
 
 func newChats(events *Events, saved func(string, bool), client *api.Client, web func() bool) *chats {
-	return &chats{events: events, saved: saved, client: client, web: web, views: make(map[string]*view), deleted: make(map[string]*view)}
+	return &chats{events: events, saved: saved, client: steady{client, semaphore.NewWeighted(everything)}, web: web, views: make(map[string]*view), deleted: make(map[string]*view)}
 }
 
 // finish closes a reply, with the files it changed.

@@ -729,9 +729,9 @@ func TestEditModel(t *testing.T) {
 	}
 }
 
-// TestCloudOff checks that with the cloud off, messages go to a model here, even
-// ones for the model in the cloud that was chosen, which is still the one chosen
-// once it's back on, whatever else has changed.
+// TestCloudOff checks that with the cloud off, a new chat starts with a model
+// here, and one with a model in the cloud keeps it, and says why it can't answer
+// until the cloud's back on.
 func TestCloudOff(t *testing.T) {
 	asked := make(chan string, 1)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -766,12 +766,36 @@ func TestCloudOff(t *testing.T) {
 			t.Errorf("with cloud %v, the model is %q, want %q", on, got, want)
 		}
 		c := handle[Summary](t, s, "chat.new", nil)
-		handle[any](t, s, "chat.send", map[string]string{"id": c.ID, "text": "hi", "model": "glm-5.4:cloud"})
+		if c.Model != want {
+			t.Errorf("with cloud %v, a new chat has %q, want %q", on, c.Model, want)
+		}
+		handle[any](t, s, "chat.send", map[string]string{"id": c.ID, "text": "hi"})
 		if got := <-asked; got != want {
 			t.Errorf("with cloud %v, %q was asked, want %q", on, got, want)
 		}
 		waitDone(t, s, c.ID)
 	}
+
+	id := handle[[]Summary](t, s, "chat.list", nil)[0].ID
+	cloud := func(on bool) {
+		handle[any](t, s, "ollama.set", map[string]any{"ollama": map[string]bool{"cloud": on}})
+	}
+	cloud(false)
+	handle[any](t, s, "chat.send", map[string]string{"id": id, "text": "and again"})
+	if b := waitFor(t, s, id, func(b Block) bool { return b.Kind == "error" }); b.Text != "Cloud is off." || b.Problem.Kind != "cloud" {
+		t.Errorf("with the cloud off, the chat says %q", b.Text)
+	}
+	snap := handle[Snapshot](t, s, "chat.open", map[string]string{"id": id})
+	if snap.Chat.Model != "glm-5.4:cloud" {
+		t.Errorf("with the cloud off, the chat changed to %q", snap.Chat.Model)
+	}
+	cloud(true)
+	said := snap.Blocks[slices.IndexFunc(snap.Blocks, func(b Block) bool { return b.Text == "and again" })]
+	handle[any](t, s, "chat.edit", map[string]string{"id": id, "block": said.ID, "text": said.Text})
+	if got := <-asked; got != "glm-5.4:cloud" {
+		t.Errorf("with the cloud back on, %q was asked", got)
+	}
+	waitDone(t, s, id)
 }
 
 // TestCloudOffAccount checks that with the cloud off, who's signed in is looked

@@ -502,6 +502,7 @@ export async function setOllama(change: Partial<Ollama> | "reset") {
   try {
     const saved = await write;
     if (writing === write) keep("ollama", saved);
+    return saved;
   } catch (err) {
     if (writing === write) {
       writing = undefined;
@@ -576,12 +577,13 @@ const picking = new Map<string, Promise<Prefs>>();
 let changes = 0;
 
 // The app preference supplies the default for a new chat. Each chat
-// starts with its own model, including the last one used in a saved chat.
+// starts with its own model, including the last one used in a saved chat, and
+// keeps it while the cloud is off. Only an empty one goes back to the default.
 export function selection(s: State) {
   const chat = s.open?.chat;
   if (!chat) return s.app?.prefs;
   const pick = s.picks[chat.id] ?? chat;
-  if (s.app?.cloudOff && isCloud(pick.model)) return s.app.prefs;
+  if (s.app?.cloudOff && isCloud(pick.model) && blank(s)) return s.app.prefs;
   return pick;
 }
 

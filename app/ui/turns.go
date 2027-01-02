@@ -22,6 +22,7 @@ import (
 	"github.com/ollama/ollama/agent/tools"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
+	internalcloud "github.com/ollama/ollama/internal/cloud"
 	"github.com/ollama/ollama/internal/modelref"
 )
 
@@ -884,7 +885,7 @@ func awaitOllama(ctx context.Context, client *api.Client) {
 func (cs *chats) agent(ctx context.Context, v *view, t *turn, c chat, m message, history []api.Message) (*agent.RunResult, error) {
 	early := time.AfterFunc(nameAfter, func() { cs.nameEarly(v, t) })
 	defer early.Stop()
-	awaitOllama(ctx, cs.client)
+	awaitOllama(ctx, cs.client.Client)
 	// A model that takes a while to load says so.
 	loading := time.AfterFunc(time.Second, func() {
 		cs.mu.Lock()
@@ -980,6 +981,9 @@ func (cs *chats) session(ctx context.Context, c chat, k keeper) (*agent.Session,
 	// Use the API name from the picker. The agent's cloud/ shorthand
 	// would redirect a local model in a namespace literally named cloud.
 	cloud := catalog.IsCloud(c.Model)
+	if cloud && cs.web != nil && !cs.web() {
+		return nil, agent.RunOptions{}, errors.New(internalcloud.DisabledError(""))
+	}
 	if cloud && cs.signedOut() {
 		return nil, agent.RunOptions{}, errors.New("unauthorized")
 	}
@@ -1072,8 +1076,8 @@ func (cs *chats) setUp(ctx context.Context, c chat, k keeper) (*agent.Session, a
 		}
 	}
 	if web {
-		s.Tools.Register(&search{tools.WebSearch{Client: cs.client}, k})
-		if fetch := (tools.WebFetch{Client: cs.client}); p.Agent {
+		s.Tools.Register(&search{tools.WebSearch{Client: cs.client.Client}, k})
+		if fetch := (tools.WebFetch{Client: cs.client.Client}); p.Agent {
 			s.Tools.Register(&eachFetch{fetch, k})
 		} else {
 			s.Tools.Register(&seenFetch{fetch, k})

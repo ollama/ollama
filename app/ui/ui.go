@@ -106,6 +106,10 @@ type Server struct {
 	// Page calls run concurrently. Each settings change reads and replaces
 	// the same row, then applies it to the chats and host in that order.
 	settingsMu sync.Mutex
+	// restarts counts the times Ollama has started again for a setting, and
+	// restartDue is set while it waits to.
+	restarts   atomic.Int64
+	restartDue atomic.Bool
 
 	mu sync.Mutex
 	// page is the page the app asked to show, until the page asks.
@@ -239,7 +243,7 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 	case "chat.edit":
 		return nil, s.edit(ctx, a.ID, a.Block, a.Text, a.Model, a.Effort)
 	case "chat.compact":
-		p, err := s.messagePrefs(ctx, a.ID, a.Model, a.Effort)
+		p, err := s.messagePrefs(a.ID, a.Model, a.Effort)
 		if err != nil {
 			return nil, err
 		}
@@ -589,14 +593,14 @@ func (s *Server) warm(model string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := s.Client.Chat(ctx, &api.ChatRequest{Model: model}, func(api.ChatResponse) error { return nil }); err != nil {
+	if err := s.chats.client.Chat(ctx, &api.ChatRequest{Model: model}, func(api.ChatResponse) error { return nil }); err != nil {
 		slog.Debug("couldn't load the model early", "model", model, "error", err)
 	}
 }
 
 // messagePrefs uses the model picked for this message, or the chat's own
 // model. Another chat may have changed the default for new chats.
-func (s *Server) messagePrefs(ctx context.Context, id, model, effort string) (Prefs, error) {
+func (s *Server) messagePrefs(id, model, effort string) (Prefs, error) {
 	snap, err := s.open(id)
 	if err != nil {
 		return Prefs{}, err
@@ -607,15 +611,6 @@ func (s *Server) messagePrefs(ctx context.Context, id, model, effort string) (Pr
 	if model == "" {
 		return Prefs{}, errors.New("choose a model for this chat")
 	}
-	if s.cloudOff(model) {
-		// It may be starting again for that, before it can say what's here.
-		awaitOllama(ctx, s.Client)
-		p := s.prefs(ctx)
-		if catalog.IsCloud(p.Model) {
-			return Prefs{}, errors.New("choose a local model for this chat")
-		}
-		return p, nil
-	}
 	p := s.saved()
 	p.Model, p.Effort = model, effort
 	return p, nil
@@ -624,7 +619,7 @@ func (s *Server) messagePrefs(ctx context.Context, id, model, effort string) (Pr
 // send sends a message in a chat, with its files. A chat from history
 // carries on with what was said in it.
 func (s *Server) send(ctx context.Context, id, text string, files []upload, model, effort string) error {
-	p, err := s.messagePrefs(ctx, id, model, effort)
+	p, err := s.messagePrefs(id, model, effort)
 	if err != nil {
 		return err
 	}
@@ -644,7 +639,7 @@ func (s *Server) folderOf(id string) string {
 // edit changes a message, with the files it came with, and has the chat
 // carry on from there.
 func (s *Server) edit(ctx context.Context, id, block, text, model, effort string) error {
-	p, err := s.messagePrefs(ctx, id, model, effort)
+	p, err := s.messagePrefs(id, model, effort)
 	if err != nil {
 		return err
 	}
@@ -810,7 +805,7 @@ func (s *Server) download(ctx context.Context, name string, p *pull) {
 			s.Events.Emit("model.pull", fields)
 		}
 	}
-	err := s.Client.Pull(ctx, &api.PullRequest{Model: name}, func(r api.ProgressResponse) error {
+	progress := func(r api.ProgressResponse) error {
 		if r.Digest != "" {
 			done[r.Digest], total[r.Digest] = r.Completed, r.Total
 		}
@@ -823,7 +818,17 @@ func (s *Server) download(ctx context.Context, name string, p *pull) {
 		s.mu.Unlock()
 		tell(map[string]any{"completed": c, "total": max(t, size)})
 		return nil
-	})
+	}
+	var err error
+	// It goes on from where it was if Ollama starts again for a setting.
+	for {
+		n := s.restarts.Load()
+		awaitOllama(ctx, s.Client)
+		err = s.Client.Pull(ctx, &api.PullRequest{Model: name}, progress)
+		if err == nil || ctx.Err() != nil || n == s.restarts.Load() {
+			break
+		}
+	}
 	fields := map[string]any{"done": true}
 	if err != nil {
 		why := pullError(err.Error())

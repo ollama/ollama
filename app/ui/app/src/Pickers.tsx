@@ -120,6 +120,7 @@ export function ModelMenu() {
   const model = catalogName(useStore(selectedModel));
   const pulls = useStore((s) => s.pulls);
   const [list] = useKept("models");
+  const [o] = useKept("ollama");
   const chats = useStore((s) => s.chats);
   const [open, setOpen] = useState(false);
   const [sub, setSub] = useState<"" | "effort" | "more">("");
@@ -225,7 +226,11 @@ export function ModelMenu() {
         className={`inline-flex h-7 max-w-[280px] items-center gap-1.5 rounded-[8px] px-2.5 text-[13.5px] whitespace-nowrap text-ink transition-colors ${open ? "bg-active" : "hover:bg-hover"}`}
       >
         <span className="truncate">{modelName(model) || "Choose model"}</span>
-        {isCloud(model) && <span className="shrink-0 text-muted">Cloud</span>}
+        {isCloud(model) && (
+          <span className="shrink-0 text-muted">
+            {o?.cloud === false ? "Cloud off" : "Cloud"}
+          </span>
+        )}
         {thinks && !switches && level && level !== "off" && (
           <span className="shrink-0 text-muted @max-[420px]/row:in-[:has(>[aria-label=Folder])]:hidden">
             {effortName(level)}

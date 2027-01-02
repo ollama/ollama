@@ -3,6 +3,8 @@ package catalog
 import (
 	"regexp"
 	"strings"
+
+	internalcloud "github.com/ollama/ollama/internal/cloud"
 )
 
 // Where ollama.com sends people to change plans or billing.
@@ -14,12 +16,12 @@ const (
 )
 
 // Problem is why a request was turned down, when the person can do
-// something about it: sign in, wait for a limit or upgrade, or sort out
+// something about it: turn on cloud, sign in, wait for a limit or upgrade, or sort out
 // billing for Ollama's cloud, or here, download the model, start Ollama, get
 // back online, or choose a smaller model.
 type Problem struct {
-	// Kind is signin, limit, plan, billing, team, missing, server, offline,
-	// memory or stopped.
+	// Kind is cloud, signin, limit, plan, billing, team, missing, server,
+	// offline, memory or stopped.
 	Kind string `json:"kind"`
 	// Reason is the limit reached: session, weekly, monthly, team, or max, the
 	// most the person lets credits be bought for in a month.
@@ -41,6 +43,8 @@ var (
 func ProblemOf(message string) *Problem {
 	m := strings.ToLower(message)
 	switch {
+	case strings.Contains(m, internalcloud.DisabledMessagePrefix):
+		return &Problem{Kind: "cloud"}
 	case strings.Contains(m, "team's usage credit"):
 		return &Problem{Kind: "limit", Reason: "team"}
 	case strings.Contains(m, "monthly max reached"):
@@ -87,6 +91,8 @@ type Notice struct {
 // Notice words p for a model, or for web search, by its name.
 func (p Problem) Notice(name string) Notice {
 	switch p.Kind {
+	case "cloud":
+		return Notice{Title: "Cloud is off", Link: "Turn on cloud"}
 	case "signin":
 		return Notice{Title: "Sign in to use " + name, Detail: "An account is free. Cloud models require a plan or usage credits.", Link: "Sign in"}
 	case "plan":

@@ -3,9 +3,13 @@
 package ui
 
 import (
+	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"runtime"
+
+	"golang.org/x/sync/semaphore"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/version"
@@ -19,6 +23,23 @@ var web = &http.Client{Transport: asApp{}}
 // NewClient returns a client for the Ollama on this computer.
 func NewClient() *api.Client {
 	return api.NewClient(envconfig.Host(), web)
+}
+
+// steady is Ollama, which doesn't start again for a setting while it answers.
+// What's asked once a setting has changed waits for it to.
+type steady struct {
+	*api.Client
+	answering *semaphore.Weighted
+}
+
+const everything = math.MaxInt64
+
+func (c steady) Chat(ctx context.Context, req *api.ChatRequest, fn api.ChatResponseFunc) error {
+	if err := c.answering.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer c.answering.Release(1)
+	return c.Client.Chat(ctx, req, fn)
 }
 
 type asApp struct{}

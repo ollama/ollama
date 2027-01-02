@@ -41,9 +41,9 @@ export function Settings() {
   const change = async (next: Partial<Ollama>) => {
     if (!o) return;
     try {
-      await setOllama(next);
+      const { waiting } = await setOllama(next);
       if (next.cloud !== undefined) up();
-      flash();
+      flash(waiting);
     } catch (err) {
       toast(err);
     }
@@ -70,16 +70,17 @@ export function Settings() {
 
   // reset puts every setting on the page back as it was at first.
   const reset = async () => {
+    if (!confirm("Reset all settings to their defaults?")) return;
     setResetting(true);
     try {
-      await setOllama("reset");
+      const { waiting } = await setOllama("reset");
       showThinking(true);
       const first = {
         agent: false,
         webSearch: false,
         developer: false,
       } as const;
-      if (await setPrefs({ ...first, appearance: "" })) flash();
+      if (await setPrefs({ ...first, appearance: "" })) flash(waiting);
     } catch (err) {
       toast(err);
     }
@@ -304,24 +305,28 @@ export function Settings() {
           role="status"
           className="toast fixed bottom-4 left-[calc(50%+var(--edge,0px)/2)] z-50 m-0 -translate-x-1/2 animate-fade rounded-full px-3.5 py-1.5 text-[13px]"
         >
-          Saved
+          {saved}
         </p>
       )}
     </Page>
   );
 }
 
-// useSaved shows "Saved" for a moment after a change.
-function useSaved(): [boolean, () => void] {
-  const [saved, setSaved] = useState(false);
+// useSaved shows "Saved" for a moment after a change, or if it waits for
+// replies to finish, says so.
+function useSaved(): [string, (waiting?: boolean) => void] {
+  const [saved, setSaved] = useState("");
   const timer = useRef(0);
   useEffect(() => () => clearTimeout(timer.current), []);
   return [
     saved,
-    () => {
-      setSaved(true);
+    (waiting) => {
+      setSaved(waiting ? "Applies when replies finish" : "Saved");
       clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => setSaved(false), 1500);
+      timer.current = window.setTimeout(
+        () => setSaved(""),
+        waiting ? 3000 : 1500,
+      );
     },
   ];
 }

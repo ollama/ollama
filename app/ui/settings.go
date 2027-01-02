@@ -226,6 +226,8 @@ type Ollama struct {
 	DefaultContextLength int `json:"defaultContextLength,omitempty"`
 	// AutoUpdate downloads updates when they're out.
 	AutoUpdate bool `json:"autoUpdate"`
+	// Waiting says a change applies once the replies under way are done.
+	Waiting bool `json:"waiting,omitempty"`
 }
 
 // ollama returns how Ollama runs.
@@ -239,6 +241,7 @@ func (s *Server) ollama(ctx context.Context) (Ollama, error) {
 		return Ollama{}, err
 	}
 	o := ollamaSettings(settings, disabled, source)
+	o.Waiting = s.restartDue.Load()
 	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	if info, err := logged(ctx); err == nil {
@@ -310,12 +313,36 @@ func (s *Server) setOllama(change json.RawMessage) error {
 		s.Host.AutoUpdate(n.AutoUpdateEnabled)
 	}
 	if restart && s.Host.RestartServer != nil {
-		s.Host.RestartServer()
+		s.restart()
 	}
 	if change == nil && err == nil && s.Host.LoginItem != nil {
 		return s.setStartAtLogin(true)
 	}
 	return err
+}
+
+// restart starts Ollama again for its settings, once it's done with the replies
+// under way. Another change meanwhile needs no restart of its own.
+func (s *Server) restart() {
+	answering := s.chats.client.answering
+	again := func() {
+		s.restartDue.Store(false)
+		s.restarts.Add(1)
+		s.Host.RestartServer()
+		go func() {
+			awaitOllama(context.Background(), s.Client)
+			answering.Release(everything)
+		}()
+	}
+	if answering.TryAcquire(everything) {
+		again()
+	} else if s.restartDue.CompareAndSwap(false, true) {
+		go func() {
+			if answering.Acquire(context.Background(), everything) == nil {
+				again()
+			}
+		}()
+	}
 }
 
 // onboarding reports whether the person still has onboarding to do.
