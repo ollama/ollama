@@ -304,6 +304,7 @@ console.log(response.message.content);
 - [LLM-X](https://github.com/mrdjohnson/llm-x) - Progressive web app for LLMs
 - [cmdh](https://github.com/pgibler/cmdh) - Natural language to shell commands
 - [VT](https://github.com/vinhnx/vt.ai) - Minimal multimodal AI chat app
+- [any2llm](https://github.com/ahmetemreapo/any2llm) - Ask local documents and check every quoted page citation
 
 ### Productivity & Apps
 
