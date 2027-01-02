@@ -403,6 +403,79 @@ func TestFunctionGemmaParser(t *testing.T) {
 			},
 			expectedText: "Some text here",
 		},
+		{
+			name: "close_marker_inside_escape_quoted_string",
+			chunks: []string{
+				"<start_function_call>call:say{text:<escape>before <end_function_call> after<escape>}<end_function_call>",
+			},
+			expectedCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "say",
+				Arguments: testArgs(map[string]any{"text": "before <end_function_call> after"}),
+			}}},
+		},
+		{
+			name: "close_marker_inside_escape_quoted_string_chunked",
+			chunks: []string{
+				"<start_function_call>call:say{text:<escape>before <end",
+				"_function_call>",
+				" after<escape>}<end_function_call>",
+			},
+			expectedCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "say",
+				Arguments: testArgs(map[string]any{"text": "before <end_function_call> after"}),
+			}}},
+		},
+		{
+			name: "close_marker_inside_escape_quoted_string_trailing_content",
+			chunks: []string{
+				"<start_function_call>call:say{text:<escape>before <end_function_call> after<escape>}<end_function_call> done.",
+			},
+			expectedCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "say",
+				Arguments: testArgs(map[string]any{"text": "before <end_function_call> after"}),
+			}}},
+			expectedText: " done.",
+		},
+		{
+			name:   "unclosed_escape_with_trailing_content",
+			chunks: []string{"<start_function_call>call:say{text:<escape>hi}<end_function_call> ok"},
+			expectedCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "say",
+				Arguments: testArgs(map[string]any{"text": "<escape>hi"}),
+			}}},
+			expectedText: " ok",
+		},
+		{
+			name: "unclosed_escape_followed_by_another_call",
+			chunks: []string{
+				"<start_function_call>call:say{text:<escape>hi} <end_function_call>",
+				"<start_function_call>call:add{a:1}<end_function_call>",
+				"",
+			},
+			expectedCalls: []api.ToolCall{
+				{Function: api.ToolCallFunction{
+					Name:      "say",
+					Arguments: testArgs(map[string]any{"text": "<escape>hi"}),
+				}},
+				{Function: api.ToolCallFunction{
+					Index:     1,
+					Name:      "add",
+					Arguments: testArgs(map[string]any{"a": int64(1)}),
+				}},
+			},
+		},
+		{
+			name:   "quoted_marker_without_outer_close",
+			chunks: []string{"<start_function_call>call:say{text:<escape>before }<end_function_call> after<escape>}"},
+		},
+		{
+			name:   "unclosed_escape_without_text",
+			chunks: []string{"<start_function_call>call:say{text:<escape>}<end_function_call>"},
+			expectedCalls: []api.ToolCall{{Function: api.ToolCallFunction{
+				Name:      "say",
+				Arguments: testArgs(map[string]any{"text": "<escape>"}),
+			}}},
+		},
 	}
 
 	for _, tt := range tests {
