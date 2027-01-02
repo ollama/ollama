@@ -190,6 +190,12 @@ func (d *mtpDraftSession) queueFrontier(next *mlx.Array) {
 
 func (d *mtpDraftSession) close() {
 	d.flush()
+	d.discard()
+}
+
+func (d *mtpDraftSession) discard() {
+	d.pending.Close()
+	d.pending, d.pendingTokens, d.pendingHiddens, d.pendingCount = nil, nil, nil, 0
 	d.closeMedia()
 	d.setFrontierHidden(nil)
 	d.setHeld(nil, nil)

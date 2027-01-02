@@ -35,6 +35,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 func init() {
@@ -45,15 +46,29 @@ func init() {
 
 var errBuf = C.mlx_last_error()
 
+// CommandBufferError reports a failed Metal command buffer. MLX remains usable.
+type CommandBufferError struct {
+	Message string
+}
+
+func (e *CommandBufferError) Error() string { return "mlx: " + e.Message }
+
 // lastError consumes the captured MLX error, or returns nil when none is
 // pending.
 func lastError() error {
 	if *errBuf == 0 {
 		return nil
 	}
-	err := fmt.Errorf("mlx: %s", C.GoString(errBuf))
+	err := newError(C.GoString(errBuf))
 	*errBuf = 0
 	return err
+}
+
+func newError(msg string) error {
+	if strings.Contains(msg, "Command buffer execution failed") {
+		return &CommandBufferError{Message: msg}
+	}
+	return fmt.Errorf("mlx: %s", msg)
 }
 
 // mlxError returns the MLX error captured by the call that produced v. mlx-c
