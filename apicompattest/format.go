@@ -135,6 +135,10 @@ func decodeObject(problems *problemList, source string, data []byte) (map[string
 		problems.add("%s: not a JSON object: %s", source, data)
 		return nil, false
 	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		problems.add("%s: trailing data after JSON object", source)
+		return nil, false
+	}
 	return object, true
 }
 
