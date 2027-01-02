@@ -23,7 +23,7 @@ import (
 	"github.com/ollama/ollama/api"
 )
 
-func TestParseFileFile(t *testing.T) {
+func TestParseEscapedTripleQuotes(t *testing.T) { input := `FROM model1 TEMPLATE """before \"\"\" after""" SYSTEM hello ` modelfile, err := ParseFile(strings.NewReader(input)) require.NoError(t, err) require.Len(t, modelfile.Commands, 3) assert.Equal(t, `before """ after`, modelfile.Commands[1].Args) assert.Equal(t, "hello", modelfile.Commands[2].Args) roundTripped, err := ParseFile(strings.NewReader(modelfile.String())) require.NoError(t, err) assert.Equal(t, modelfile.Commands, roundTripped.Commands) } func TestParseFileFile(t *testing.T) {
 	input := `
 FROM model1
 ADAPTER adapter1

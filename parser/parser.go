@@ -677,7 +677,7 @@ func parseRuneForState(r rune, cs state) (state, rune, error) {
 func quote(s string) string {
 	if strings.Contains(s, "\n") || strings.HasPrefix(s, " ") || strings.HasSuffix(s, " ") {
 		if strings.Contains(s, "\"") {
-			return `"""` + s + `"""`
+			return `"""` + strings.ReplaceAll(s, `"""`, `\"\"\"`) + `"""`
 		}
 
 		return `"` + s + `"`
@@ -690,7 +690,7 @@ func unquote(s string) (string, bool) {
 	// TODO: single quotes
 	if len(s) >= 3 && s[:3] == `"""` {
 		if len(s) >= 6 && s[len(s)-3:] == `"""` {
-			return s[3 : len(s)-3], true
+			return strings.ReplaceAll(s[3:len(s)-3], `\"\"\"`, `"""`), true
 		}
 
 		return "", false
