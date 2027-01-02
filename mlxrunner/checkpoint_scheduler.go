@@ -509,6 +509,10 @@ func (r *Runner) flushCheckpoints(ctx context.Context) error {
 			for _, q := range p.pending {
 				q.writeAfter = time.Time{}
 			}
+			// A bounded unload should save the most recently used conversations first.
+			slices.SortStableFunc(p.pending, func(a, b *pendingCheckpoint) int {
+				return b.used.Compare(a.used)
+			})
 			mlx.Scoped(func() { p.maintain(nil) })
 			for _, d := range p.stores {
 				pending = pending || d != nil && d.job != nil
