@@ -55,6 +55,25 @@ func TestReadModelAggregatesFiles(t *testing.T) {
 	if got := len(model.Tensors().Items("blk.1.")); got != 1 {
 		t.Fatalf("filtered tensor count = %d, want 1", got)
 	}
+	for _, tc := range []struct {
+		name string
+		list func(...string) []gguf.TensorInfo
+	}{
+		{"Items", model.Tensors().Items},
+		{"TensorInfos", model.KV().TensorInfos},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := tc.list("blk.1.", "blk.0.", "blk.0.attn")
+			var names []string
+			for _, item := range items {
+				names = append(names, item.Name)
+			}
+			want := []string{"blk.0.attn_q.weight", "blk.1.attn_q.weight"}
+			if !slices.Equal(names, want) {
+				t.Fatalf("filtered tensors = %q, want %q", names, want)
+			}
+		})
+	}
 	if got := model.Tensors().Size(); got != 16 {
 		t.Fatalf("tensor size = %d, want 16", got)
 	}
