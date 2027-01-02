@@ -1539,6 +1539,16 @@ func TestCompletionsMiddleware(t *testing.T) {
 			},
 		},
 		{
+			name: "reject scalar stop before generation",
+			body: `{"model":"test-model","prompt":"Hello","stop":42}`,
+			err: openai.ErrorResponse{
+				Error: openai.Error{
+					Message: "invalid type for 'stop' field: float64",
+					Type:    "invalid_request_error",
+				},
+			},
+		},
+		{
 			name: "completions handler error forwarding",
 			body: `{
 				"model": "test-model",
@@ -1572,6 +1582,15 @@ func TestCompletionsMiddleware(t *testing.T) {
 
 			resp := httptest.NewRecorder()
 			router.ServeHTTP(resp, req)
+
+			if tc.err.Error.Message != "" {
+				if resp.Code != http.StatusBadRequest {
+					t.Fatalf("got status %d, want 400", resp.Code)
+				}
+				if capturedRequest != nil {
+					t.Fatal("invalid request reached generation")
+				}
+			}
 
 			var errResp openai.ErrorResponse
 			if resp.Code != http.StatusOK {
