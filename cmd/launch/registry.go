@@ -124,6 +124,25 @@ var integrationSpecs = []*IntegrationSpec{
 		},
 	},
 	{
+		Name:        "mcode",
+		Runner:      &MCode{},
+		Aliases:     []string{"minimax-code", "minimax"},
+		Description: "MiniMax's terminal coding agent",
+		Hidden:      true,
+		Install: IntegrationInstallSpec{
+			CheckInstalled: func() bool {
+				_, err := findMCodeBinary()
+				return err == nil
+			},
+			EnsureInstalled: func() error {
+				_, err := ensureMCodeInstalled()
+				return err
+			},
+			URL:     "https://www.npmjs.com/package/@minimax-ai/code",
+			Command: []string{"npm", "install", "-g", "@minimax-ai/code"},
+		},
+	},
+	{
 		Name:        "muse",
 		Runner:      &Muse{},
 		Aliases:     []string{"muse-code"},
