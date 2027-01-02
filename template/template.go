@@ -579,6 +579,9 @@ func Identifiers(n parse.Node) ([]string, error) {
 			}
 		}
 		return names, nil
+	case *parse.ChainNode:
+		names, err := Identifiers(n.Node)
+		return slices.Concat(names, n.Field), err
 	case *parse.FieldNode:
 		return n.Ident, nil
 	case *parse.VariableNode:

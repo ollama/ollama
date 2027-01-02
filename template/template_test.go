@@ -182,6 +182,11 @@ func TestParse(t *testing.T) {
 			vars:     []string{"prompt", "response", "system", "tools"},
 		},
 		{
+			name:     "IndexedMessage",
+			template: "{{ (index .Messages 0).Content }}",
+			vars:     []string{"content", "messages"},
+		},
+		{
 			name:     "MessagesRange",
 			template: "{{ range .Messages }}{{ .Role }} {{ .Content }}{{ end }}",
 			vars:     []string{"content", "messages", "role"},
@@ -284,6 +289,18 @@ func TestExecuteWithMessages(t *testing.T) {
 		values    Values
 		expected  string
 	}{
+		{
+			"indexed message",
+			[]template{
+				{"chained field", `{{ (index .Messages 0).Content }}`},
+			},
+			Values{
+				Messages: []api.Message{
+					{Role: "user", Content: "Hello"},
+				},
+			},
+			"Hello",
+		},
 		{
 			"mistral",
 			[]template{
