@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -2031,6 +2032,50 @@ func TestOpenAIResponseIDs(t *testing.T) {
 					}
 					seen[id] = true
 				}
+			}
+		})
+	}
+}
+
+func TestIsOpenAIRequest(t *testing.T) {
+	if IsOpenAIRequest(context.Background()) {
+		t.Fatal("expected context.Background() not to be marked as an OpenAI request")
+	}
+
+	gin.SetMode(gin.TestMode)
+	for _, tt := range []struct {
+		name    string
+		path    string
+		handler gin.HandlerFunc
+		body    string
+	}{
+		{
+			name:    "chat completions",
+			path:    "/v1/chat/completions",
+			handler: ChatMiddleware(),
+			body:    `{"model":"test","messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name:    "responses",
+			path:    "/v1/responses",
+			handler: ResponsesMiddleware(),
+			body:    `{"model":"test","input":"hi"}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var marked bool
+			router := gin.New()
+			router.POST(tt.path, tt.handler, func(c *gin.Context) {
+				marked = IsOpenAIRequest(c.Request.Context())
+				c.JSON(http.StatusOK, api.ChatResponse{Done: true, DoneReason: "stop"})
+			})
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("got %d %s, want 200", rec.Code, rec.Body.String())
+			}
+			if !marked {
+				t.Fatalf("expected %s downstream context to have IsOpenAIRequest=true", tt.path)
 			}
 		})
 	}

@@ -3624,7 +3624,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		Logprobs:    req.Logprobs,
 		TopLogprobs: req.TopLogprobs,
 
-		DropIncompleteToolCalls: middleware.IsAnthropicRequest(c.Request.Context()),
+		DropIncompleteToolCalls: middleware.IsAnthropicRequest(c.Request.Context()) || middleware.IsOpenAIRequest(c.Request.Context()),
 	}, truncate)
 	if err != nil {
 		slog.Error("chat template prompt error", "error", err)

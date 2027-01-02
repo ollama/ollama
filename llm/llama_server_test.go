@@ -4414,6 +4414,154 @@ func TestAccumulatedToolCallsAtLimit(t *testing.T) {
 	}
 }
 
+func TestLlamaServerChatDropIncompleteToolCalls(t *testing.T) {
+	tests := []struct {
+		name           string
+		dropIncomplete bool
+		finishReason   string
+		events         []string
+		wantErr        string
+		wantReason     DoneReason
+		wantCalls      []struct {
+			id   string
+			name string
+			args string
+		}
+	}{
+		{
+			name:           "drops truncated tool call at length limit",
+			dropIncomplete: true,
+			finishReason:   "length",
+			events: []string{
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"for i in"}}]}}]}`,
+			},
+			wantReason: DoneReasonLength,
+		},
+		{
+			name:           "keeps earlier complete tool call when later call is truncated",
+			dropIncomplete: true,
+			finishReason:   "length",
+			events: []string{
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"first","arguments":"{}"}}]}}]}`,
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"for i in"}}]}}]}`,
+			},
+			wantReason: DoneReasonLength,
+			wantCalls: []struct {
+				id   string
+				name string
+				args string
+			}{
+				{id: "call_0", name: "first", args: "{}"},
+			},
+		},
+		{
+			name:           "rejects truncated tool call when dropping is disabled",
+			dropIncomplete: false,
+			finishReason:   "length",
+			events: []string{
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"for i in"}}]}}]}`,
+			},
+			wantErr: "invalid tool call arguments",
+		},
+		{
+			name:           "rejects truncated tool call on stop",
+			dropIncomplete: true,
+			finishReason:   "stop",
+			events: []string{
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"for i in"}}]}}]}`,
+			},
+			wantErr: "invalid tool call arguments",
+		},
+		{
+			name:           "rejects malformed tool call arguments at length limit",
+			dropIncomplete: true,
+			finishReason:   "length",
+			events: []string{
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":!}"}}]}}]}`,
+			},
+			wantErr: "invalid tool call arguments",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/health":
+					fmt.Fprint(w, `{"status":"ok"}`)
+				case "/v1/chat/completions":
+					w.Header().Set("Content-Type", "text/event-stream")
+					for _, ev := range tt.events {
+						fmt.Fprintln(w, ev)
+					}
+					fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":%q}],\"timings\":{\"prompt_n\":1,\"prompt_ms\":1,\"predicted_n\":1,\"predicted_ms\":1}}\n", tt.finishReason)
+					fmt.Fprintln(w, `data: [DONE]`)
+				default:
+					t.Errorf("unexpected path: %s", r.URL.Path)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			runner := &llamaServerRunner{
+				port:    srv.Listener.Addr().(*net.TCPAddr).Port,
+				cmd:     fakeRunningCmd(),
+				sem:     semaphore.NewWeighted(1),
+				options: api.Options{Runner: api.Runner{NumCtx: 8}},
+				launch: llamaServerLaunchConfig{
+					config: LlamaServerConfig{ContextShift: true},
+				},
+			}
+
+			var final ChatResponse
+			var gotFinal bool
+			opts := api.DefaultOptions()
+			err := runner.Chat(t.Context(), ChatRequest{
+				Messages:                []api.Message{{Role: "user", Content: "hi"}},
+				Options:                 &opts,
+				Shift:                   true,
+				DropIncompleteToolCalls: tt.dropIncomplete,
+			}, func(resp ChatResponse) {
+				if resp.Done {
+					final = resp
+					gotFinal = true
+				}
+			})
+
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want error containing %q", err, tt.wantErr)
+				}
+				if gotFinal {
+					t.Fatalf("expected no final done response on error, got %+v", final)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !gotFinal {
+				t.Fatal("expected final done response")
+			}
+			if final.DoneReason != tt.wantReason {
+				t.Fatalf("DoneReason = %q, want %q", final.DoneReason, tt.wantReason)
+			}
+			if len(final.Message.ToolCalls) != len(tt.wantCalls) {
+				t.Fatalf("got %d tool calls (%+v), want %v", len(final.Message.ToolCalls), final.Message.ToolCalls, tt.wantCalls)
+			}
+			for i, want := range tt.wantCalls {
+				got := final.Message.ToolCalls[i]
+				gotArgs, err := json.Marshal(got.Function.Arguments)
+				if err != nil {
+					t.Fatalf("marshal tool call %d arguments: %v", i, err)
+				}
+				if got.ID != want.id || got.Function.Name != want.name || string(gotArgs) != want.args {
+					t.Fatalf("tool call %d = {id:%q name:%q args:%s}, want {id:%q name:%q args:%s}", i, got.ID, got.Function.Name, gotArgs, want.id, want.name, want.args)
+				}
+			}
+		})
+	}
+}
+
 func TestLlamaServerChatTemplateKwargs(t *testing.T) {
 	tests := []struct {
 		name  string
