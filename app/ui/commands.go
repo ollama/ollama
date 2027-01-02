@@ -346,7 +346,7 @@ func looking(ctx context.Context, command, folder string) (run string, ok bool) 
 		if a != "" && filepath.Clean(a) == "." && filepath.IsAbs(folder) {
 			a = folder
 		}
-		if err == nil && (&tools.Read{}).RequiresApproval(map[string]any{"path": a}, folder) {
+		if err == nil && (strings.HasPrefix(a, "~/") || (&tools.Read{}).RequiresApproval(map[string]any{"path": a}, folder)) {
 			return "", false
 		}
 		// What isn't there now may be by the time it runs.

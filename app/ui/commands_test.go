@@ -33,6 +33,8 @@ func TestLooksOnly(t *testing.T) {
 	put(t, filepath.Join(folder, "a.txt"), "hi\n")
 	put(t, filepath.Join(folder, ".env"), "KEY=1\n")
 	os.Symlink("/etc/hosts", filepath.Join(folder, "out"))
+	os.MkdirAll(filepath.Join(folder, "~", "project"), 0o755)
+	os.Symlink("/etc/hosts", filepath.Join(folder, "~", "project", "a.txt"))
 
 	for _, command := range []string{
 		"ls", "ls -la", "pwd", "cat a.txt", "head -n 5 a.txt", "wc -l a.txt", "rg TODO", "rg -n 'func main'",
@@ -43,7 +45,7 @@ func TestLooksOnly(t *testing.T) {
 		}
 	}
 	for _, command := range []string{
-		"cat .env", "cat out", "cat /etc/passwd", "cat ../x", "ls ~", "rg --hidden x", "rg -uu x", "rg --pre=sh x",
+		"cat .env", "cat out", "cat '~/project/a.txt'", "cat /etc/passwd", "cat ../x", "ls ~", "rg --hidden x", "rg -uu x", "rg --pre=sh x",
 		"find . -delete", "find . -exec rm {} ;", "find -L .", "git push", "git -c x=y status", "git diff --output=x",
 		"echo hi > a.txt", "ls | sh", "cat $(x)", "rm a.txt", "cat *", "ls; rm a.txt", "npm test", "/bin/ls",
 		"cat 'a.txt", "", "git log --outpu=x", "git diff --ext-d", "git show HEAD:.env", "git log --show-signature",

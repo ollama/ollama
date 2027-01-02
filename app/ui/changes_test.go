@@ -700,7 +700,7 @@ func TestEditScopeFollowsLinks(t *testing.T) {
 	for path, covered := range map[string]bool{
 		"a.txt": true, "src/new/b.go": true, "lib/c.go": true,
 		"docs/hooks/pre-commit": false, "notes": false, "guide": false,
-		"out/x": false, ".git/config": false, "../x": false,
+		"out/x": false, ".git/config": false, "../x": false, "~/x": false, "~/../x": false, "./~/x": true, "~x": true,
 		"AGENTS.md": false, ".bashrc": false, ".vscode/settings.json": false,
 	} {
 		scope := (&writeTool{}).ApprovalScopeIn(map[string]any{"path": path, "content": "x"}, folder)

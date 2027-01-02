@@ -95,8 +95,9 @@ const editsScope = "edits\x00"
 
 func editScope(scope string, args map[string]any, folder string) string {
 	path, _ := args["path"].(string)
+	first, _, _ := strings.Cut(filepath.ToSlash(path), "/")
 	path = filepath.Clean(path)
-	if scope == "" || !filepath.IsLocal(path) || private(path) || tools.ProtectedEdit(path) {
+	if scope == "" || first == "~" || !filepath.IsLocal(path) || private(path) || tools.ProtectedEdit(path) {
 		return scope
 	}
 	base, err := filepath.Abs(folder)

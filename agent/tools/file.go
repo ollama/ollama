@@ -649,6 +649,13 @@ func cleanFilePath(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path parameter is required")
 	}
+	if rest, ok := strings.CutPrefix(path, "~"); ok && (rest == "" || os.IsPathSeparator(rest[0])) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(home, rest)
+	}
 	cleaned := filepath.Clean(path)
 	if cleaned == "." || cleaned == ".." {
 		return "", fmt.Errorf("path escapes working directory")

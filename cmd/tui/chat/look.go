@@ -286,6 +286,11 @@ func newlineChange(before, after string, width int) []string {
 
 func callPath(call agent.ApprovalToolCall, dir string) string {
 	path, _ := rawStringArg(call.Args, "path")
+	if rest, ok := strings.CutPrefix(path, "~"); ok && (rest == "" || os.IsPathSeparator(rest[0])) {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, rest)
+		}
+	}
 	if filepath.IsAbs(path) {
 		return path
 	}
