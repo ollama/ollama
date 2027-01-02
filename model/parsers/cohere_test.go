@@ -266,3 +266,38 @@ func TestCohereParseBareContentBeforeEndOfTurn(t *testing.T) {
 		t.Errorf("content = %q, want %q", content, "plain answer")
 	}
 }
+
+func TestCohereParseActionBeforeTextInSameChunk(t *testing.T) {
+	// When an action block precedes a text/response block in the same chunk,
+	// the parser must process the earliest opener instead of skipping the action.
+	for _, tc := range []struct {
+		name     string
+		openTag  string
+		closeTag string
+	}{
+		{"START_TEXT", "<|START_TEXT|>", "<|END_TEXT|>"},
+		{"START_RESPONSE", "<|START_RESPONSE|>", "<|END_RESPONSE|>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &CohereParser{}
+			think := &api.ThinkValue{Value: false}
+			p.Init(nil, nil, think)
+
+			chunk := `<|START_ACTION|>[{"tool_call_id":"0","tool_name":"get_weather","parameters":{"city":"Paris"}}]<|END_ACTION|>` +
+				tc.openTag + `Checking weather.` + tc.closeTag
+			content, _, calls := cohereAddAll(t, p, []string{chunk})
+			if len(calls) != 1 {
+				t.Fatalf("calls = %d, want 1", len(calls))
+			}
+			if calls[0].Function.Name != "get_weather" {
+				t.Errorf("call name = %q, want %q", calls[0].Function.Name, "get_weather")
+			}
+			if v, ok := calls[0].Function.Arguments.Get("city"); !ok || v != "Paris" {
+				t.Errorf("call city = %v %v, want Paris", v, ok)
+			}
+			if content != "Checking weather." {
+				t.Errorf("content = %q, want %q", content, "Checking weather.")
+			}
+		})
+	}
+}
