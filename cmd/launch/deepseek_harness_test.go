@@ -17,18 +17,20 @@ import (
 )
 
 func TestDeepSeekHarnessRegistry(t *testing.T) {
-	spec, err := LookupIntegrationSpec("deepseek-harness")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if spec.Name != deepSeekHarnessIntegrationName {
-		t.Fatalf("canonical name = %q, want %q", spec.Name, deepSeekHarnessIntegrationName)
-	}
-	if spec.Runner.String() != "DeepSeek Harness" {
-		t.Fatalf("display name = %q", spec.Runner.String())
-	}
-	if got := strings.Join(spec.Install.Command, " "); got != "npm install -g @deepseek-ai/dsh@latest" {
-		t.Fatalf("install command = %q", got)
+	for _, name := range []string{"dsh", "deepseek-harness", "deepseek"} {
+		spec, err := LookupIntegrationSpec(name)
+		if err != nil {
+			t.Fatalf("LookupIntegrationSpec(%q): %v", name, err)
+		}
+		if spec.Name != deepSeekHarnessIntegrationName {
+			t.Fatalf("LookupIntegrationSpec(%q) canonical name = %q, want %q", name, spec.Name, deepSeekHarnessIntegrationName)
+		}
+		if spec.Runner.String() != "DeepSeek Harness" {
+			t.Fatalf("LookupIntegrationSpec(%q) display name = %q", name, spec.Runner.String())
+		}
+		if got := strings.Join(spec.Install.Command, " "); got != "npm install -g @deepseek-ai/dsh@latest" {
+			t.Fatalf("LookupIntegrationSpec(%q) install command = %q", name, got)
+		}
 	}
 }
 
