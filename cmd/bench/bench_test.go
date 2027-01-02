@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -729,6 +730,56 @@ func TestBenchmarkModel_WithImage(t *testing.T) {
 
 	if !strings.Contains(output, "BenchmarkModel/name=test-model") {
 		t.Errorf("Expected benchmark output, got: %s", output)
+	}
+}
+
+func TestBenchmarkModel_ImageValidationPreservesOutput(t *testing.T) {
+	t.Setenv("OLLAMA_HOST", "http://127.0.0.1:1")
+	dir := t.TempDir()
+	image := filepath.Join(dir, "photo.png")
+	report := filepath.Join(dir, "report.csv")
+	alias := filepath.Join(dir, "alias")
+	const original = "original contents"
+	for _, path := range []string{image, report} {
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(image, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name, input, output, wantErr string
+	}{
+		{"same file", image, image, "overwrite"},
+		{"hard link", image, alias, "overwrite"},
+		{"missing image", filepath.Join(dir, "missing.png"), report, "missing.png"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := createTestFlagOptions()
+			*opts.imageFile, opts.outputFile = tt.input, &tt.output
+			*opts.format = "csv"
+			if err := BenchmarkModel(opts); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error = %v, want %q", err, tt.wantErr)
+			}
+			if got, err := os.ReadFile(tt.output); err != nil || string(got) != original {
+				t.Errorf("output changed to %q, err = %v", got, err)
+			}
+		})
+	}
+}
+
+func TestBenchmarkModel_ImageRequiresNativeTransport(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected text-only request")
+		writeMockOpenAIChat(w, `{"usage":{"prompt_tokens":10,"completion_tokens":50}}`)
+	}))
+	defer server.Close()
+	opts := createTestFlagOptions()
+	*opts.imageFile, *opts.openaiURL = "photo.png", server.URL
+	if err := BenchmarkModel(opts); err == nil || !strings.Contains(err.Error(), "-image") {
+		t.Errorf("error = %v, want -image/-openai rejection", err)
 	}
 }
 

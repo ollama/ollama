@@ -219,7 +219,7 @@ use bench in score mode with the broad corpus to evaluate model quality.
 | -seed		| Random seed					| 0 (random)		|
 | -timeout	| Timeout in seconds				| 300			|
 | -p		| Prompt text					| (default story prompt)	|
-| -image	| Image file to include in prompt		| 			|
+| -image	| Image file to include in prompt (native transport only)		| 			|
 | -k		| Keep-alive duration in seconds		| 0			|
 | -format	| Output format (benchstat, csv)		| benchstat		|
 | -output	| Output file for results			| "" (stdout)		|

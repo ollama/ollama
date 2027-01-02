@@ -602,8 +602,13 @@ func validateChatOptions(opts flagOptions) error {
 	if *opts.epochs < 1 || *opts.warmup < 0 || *opts.timeout <= 0 || chatConcurrency(opts) < 1 || chatRetries(opts) < 0 {
 		return errors.New("chat benchmark requires positive epochs, timeout, concurrency and nonnegative warmup, retries")
 	}
-	if opts.runner != nil && *opts.runner != "" && opts.openaiURL != nil && *opts.openaiURL != "" {
-		return errors.New("-runner requires the native transport; OpenAI endpoints have no runner field")
+	if opts.openaiURL != nil && *opts.openaiURL != "" {
+		if opts.runner != nil && *opts.runner != "" {
+			return errors.New("-runner requires the native transport; OpenAI endpoints have no runner field")
+		}
+		if opts.imageFile != nil && *opts.imageFile != "" {
+			return errors.New("-image cannot be combined with -openai")
+		}
 	}
 	// A final round that cannot fill every worker runs at a lower batch size
 	// but still counts toward wall time, which lowers the summary rates.
@@ -633,6 +638,27 @@ func chatRetries(opts flagOptions) int {
 	return *opts.retries
 }
 
+// Check file identity so a symlink or hard link cannot overwrite an input.
+func checkOutput(output string, inputs ...string) error {
+	dest, err := os.Stat(output)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, path := range inputs {
+		source, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if os.SameFile(source, dest) {
+			return fmt.Errorf("output would overwrite input %s", path)
+		}
+	}
+	return nil
+}
+
 func BenchmarkModel(fOpt flagOptions) error {
 	models := strings.Split(*fOpt.models, ",")
 	if fOpt.decisionFile != nil && *fOpt.decisionFile != "" {
@@ -640,6 +666,21 @@ func BenchmarkModel(fOpt flagOptions) error {
 	}
 	if err := validateChatOptions(fOpt); err != nil {
 		return err
+	}
+
+	var imgData api.ImageData
+	var err error
+	if fOpt.imageFile != nil && *fOpt.imageFile != "" {
+		imgData, err = readImage(*fOpt.imageFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: Couldn't read image '%s': %v\n", *fOpt.imageFile, err)
+			return err
+		}
+		if fOpt.outputFile != nil && *fOpt.outputFile != "" {
+			if err := checkOutput(*fOpt.outputFile, *fOpt.imageFile); err != nil {
+				return err
+			}
+		}
 	}
 
 	var out io.Writer = os.Stdout
@@ -658,15 +699,6 @@ func BenchmarkModel(fOpt flagOptions) error {
 		return benchmarkOpenAI(fOpt, models, out)
 	}
 
-	var imgData api.ImageData
-	var err error
-	if *fOpt.imageFile != "" {
-		imgData, err = readImage(*fOpt.imageFile)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "ERROR: Couldn't read image '%s': %v\n", *fOpt.imageFile, err)
-			return err
-		}
-	}
 	client, err := api.ClientFromEnvironment()
 	if err != nil {
 		return err
@@ -1239,7 +1271,7 @@ func main() {
 		seed:         flag.Int("seed", 0, "Random seed"),
 		timeout:      flag.Int("timeout", 60*5, "Timeout in seconds (default 300s)"),
 		prompt:       flag.String("p", DefaultPrompt, "Prompt to use"),
-		imageFile:    flag.String("image", "", "Filename for an image to include"),
+		imageFile:    flag.String("image", "", "Filename for an image to include (native transport only)"),
 		keepAlive:    flag.Float64("k", 0, "Keep alive duration in seconds"),
 		format:       flag.String("format", "benchstat", "Output format [benchstat|csv]"),
 		outputFile:   flag.String("output", "", "Output file for results (stdout if empty)"),
