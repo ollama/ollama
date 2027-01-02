@@ -141,6 +141,10 @@ type WebSearchAnthropicWriter struct {
 	loopBaseOutputTok    int
 	loopResultCh         chan webSearchLoopResult
 
+	// Keep the first assistant turn for the follow-up request if it calls web_search.
+	preSearchText     strings.Builder
+	preSearchThinking strings.Builder
+
 	streamMessageStarted bool
 	streamHasOpenBlock   bool
 	streamOpenBlockIndex int
@@ -223,6 +227,8 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 
 	if !hasWebSearch {
 		if w.stream {
+			w.preSearchText.WriteString(chatResponse.Message.Content)
+			w.preSearchThinking.WriteString(chatResponse.Message.Thinking)
 			if err := w.writePassthroughStreamChunk(chatResponse); err != nil {
 				return 0, err
 			}
@@ -232,6 +238,19 @@ func (w *WebSearchAnthropicWriter) Write(data []byte) (int, error) {
 	}
 
 	if w.stream {
+		// The search chunk can also contain the end of the preface. Stream
+		// that part once, without exposing the server tool as a client call.
+		if chatResponse.Message.Content != "" || chatResponse.Message.Thinking != "" {
+			preface := chatResponse
+			preface.Message.ToolCalls = nil
+			preface.Done = false
+			if err := w.writePassthroughStreamChunk(preface); err != nil {
+				return 0, err
+			}
+		}
+		chatResponse.Message.Content = w.preSearchText.String() + chatResponse.Message.Content
+		chatResponse.Message.Thinking = w.preSearchThinking.String() + chatResponse.Message.Thinking
+
 		// Let the original generation continue to completion while web search runs in parallel.
 		logutil.Trace("anthropic middleware: starting async web_search loop",
 			"tool_call", anthropic.TraceToolCall(webSearchCall),
@@ -293,6 +312,14 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 	currentToolCall := initialToolCall
 
 	var serverContent []anthropic.ContentBlock
+	appendPreface := func(response api.ChatResponse) {
+		response.Message.ToolCalls = nil
+		serverContent = append(serverContent, anthropic.ToMessagesResponse(w.inner.id, response).Content...)
+	}
+	// Only the first turn can have already reached the client.
+	if !w.stream {
+		appendPreface(initialResponse)
+	}
 
 	for loop := 1; loop <= maxLoops; loop++ {
 		query := extractQueryFromToolCall(&currentToolCall)
@@ -397,6 +424,7 @@ func (w *WebSearchAnthropicWriter) runWebSearchLoop(ctx context.Context, initial
 			return finalResponse, nil
 		}
 
+		appendPreface(followUpResponse)
 		currentResponse = followUpResponse
 		currentToolCall = nextToolCall
 	}
