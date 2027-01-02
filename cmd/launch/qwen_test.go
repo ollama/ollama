@@ -18,6 +18,7 @@ func setQwenTestHome(t *testing.T, home string) {
 	t.Helper()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("QWEN_HOME", "")
 }
 
 func TestQwenConfigure(t *testing.T) {
@@ -366,6 +367,87 @@ func TestQwenPaths(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("expected user config path %s, got %s", want, got)
+	}
+}
+
+func TestQwenConfigureHonorsQwenHome(t *testing.T) {
+	tests := []struct {
+		name     string
+		qwenHome func(home, cwd string) string
+		want     func(home, cwd string) string
+	}{
+		{
+			name:     "unset",
+			qwenHome: func(home, cwd string) string { return "" },
+			want:     func(home, cwd string) string { return filepath.Join(home, ".qwen") },
+		},
+		{
+			name:     "absolute",
+			qwenHome: func(home, cwd string) string { return filepath.Join(home, "config", "qwen") },
+			want:     func(home, cwd string) string { return filepath.Join(home, "config", "qwen") },
+		},
+		{
+			name:     "relative",
+			qwenHome: func(home, cwd string) string { return "qwen-config" },
+			want:     func(home, cwd string) string { return filepath.Join(cwd, "qwen-config") },
+		},
+		{
+			name:     "tilde",
+			qwenHome: func(home, cwd string) string { return "~" },
+			want:     func(home, cwd string) string { return home },
+		},
+		{
+			name:     "tilde path",
+			qwenHome: func(home, cwd string) string { return "~/config/qwen" },
+			want:     func(home, cwd string) string { return filepath.Join(home, "config", "qwen") },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Chdir(t.TempDir())
+			cwd, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			setQwenTestHome(t, home)
+			t.Setenv("QWEN_HOME", tt.qwenHome(home, cwd))
+
+			want := filepath.Join(tt.want(home, cwd), "settings.json")
+			if err := os.MkdirAll(filepath.Dir(want), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(want, []byte(`{"ui":{"theme":"GitHub"}}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			q := &Qwen{}
+			if paths := q.Paths(); !slices.Equal(paths, []string{want}) {
+				t.Fatalf("Paths() = %v, want [%s]", paths, want)
+			}
+			if err := q.Configure("qwen3.5"); err != nil {
+				t.Fatal(err)
+			}
+
+			data, err := os.ReadFile(want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg map[string]any
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if got := qwenMap(cfg["model"])["name"]; got != "qwen3.5" {
+				t.Errorf("model.name = %v, want qwen3.5", got)
+			}
+			if got := qwenMap(cfg["ui"])["theme"]; got != "GitHub" {
+				t.Errorf("ui.theme = %v, want GitHub", got)
+			}
+			if got := q.CurrentModel(); got != "qwen3.5" {
+				t.Errorf("CurrentModel() = %q, want qwen3.5", got)
+			}
+		})
 	}
 }
 
