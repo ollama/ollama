@@ -28,10 +28,7 @@ func (c *Client) Score(ctx context.Context, input llm.ScoreRequest) (llm.ScoreRe
 	req.Header.Set("Content-Type", "application/json")
 	res, err := c.client.Do(req)
 	if err != nil {
-		if errMsg := c.status.LastError(); errMsg != "" {
-			return result, fmt.Errorf("mlx runner failed: %s", errMsg)
-		}
-		return result, err
+		return result, c.transportError(ctx, err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {

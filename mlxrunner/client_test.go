@@ -56,6 +56,47 @@ func TestClientCompletionContextError(t *testing.T) {
 	}
 }
 
+func TestClientRequestCancellationWithRunnerError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(*Client, context.Context) error
+	}{
+		{name: "completion", call: func(c *Client, ctx context.Context) error {
+			return c.Completion(ctx, llm.CompletionRequest{}, nil)
+		}},
+		{name: "score", call: func(c *Client, ctx context.Context) error {
+			_, err := c.Score(ctx, llm.ScoreRequest{})
+			return err
+		}},
+		{name: "speech", call: func(c *Client, ctx context.Context) error {
+			return c.Speech(ctx, llm.SpeechRequest{}, nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+				_, _ = io.Copy(io.Discard, req.Body)
+				cancel()
+				<-req.Context().Done()
+			}))
+			defer srv.Close()
+			status := &llm.StatusWriter{}
+			status.SetLastError("MLX: out of memory")
+			client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client(), status: status}
+			if err := tc.call(client, ctx); !errors.Is(err, context.Canceled) || llm.IsOutOfMemory(err) {
+				t.Errorf("canceled request returned %v, want context.Canceled", err)
+			}
+
+			expired, cancelExpired := context.WithTimeout(t.Context(), 0)
+			defer cancelExpired()
+			if err := tc.call(client, expired); !errors.Is(err, context.DeadlineExceeded) || llm.IsOutOfMemory(err) {
+				t.Errorf("expired request returned %v, want context.DeadlineExceeded", err)
+			}
+		})
+	}
+}
+
 func TestClientCompletionTerminalRecord(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
