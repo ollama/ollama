@@ -427,13 +427,13 @@ func avatar(url string) string {
 
 // newer says if ollama.com has a newer version of a model than the one this
 // computer has. Cloud models, and models from other places, are never newer.
-func newer(ctx context.Context, name string) bool {
+//
+// It asks the server for what's installed instead of reading manifests from
+// disk, as the server may use a different models folder than the app. A model
+// the server doesn't report is not newer.
+func newer(ctx context.Context, client *api.Client, name string) bool {
 	n := modelname.ParseName(name)
 	if !n.IsValid() || catalog.IsCloud(name) || n.Host != ollamaHost {
-		return false
-	}
-	m, err := manifest.ParseNamedManifest(n)
-	if err != nil {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -445,10 +445,21 @@ func newer(ctx context.Context, name string) bool {
 	}
 	resp.Body.Close()
 	digest := resp.Header.Get("ollama-content-digest")
-	if resp.StatusCode != http.StatusOK || digest == "" || digest == m.Digest() {
+	if resp.StatusCode != http.StatusOK || digest == "" {
 		return false
 	}
-	// One pulled since it was pushed is as new, whatever its digest.
 	pushed, _ := strconv.ParseInt(resp.Header.Get("ollama-push-time"), 10, 64)
-	return pushed == 0 || m.FileInfo().ModTime().Unix() < pushed
+
+	local, err := client.List(ctx)
+	if err != nil {
+		return false
+	}
+	for _, m := range local.Models {
+		if modelname.ParseName(m.Model).EqualFold(n) {
+			// For a manifest list the server reports the child's digest, which
+			// doesn't match the registry's, so the date is checked too.
+			return m.Digest != digest && (pushed == 0 || m.ModifiedAt.Unix() < pushed)
+		}
+	}
+	return false
 }

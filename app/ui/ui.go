@@ -386,7 +386,7 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		s.pull(a.Model, false)
 		return nil, nil
 	case "model.newer":
-		return map[string]bool{"newer": newer(ctx, a.Model)}, nil
+		return map[string]bool{"newer": newer(ctx, s.Client, a.Model)}, nil
 	case "account":
 		if off, _, _ := s.Store.CloudStatus(); off && !a.Look {
 			return nil, errors.New("the cloud is off")
