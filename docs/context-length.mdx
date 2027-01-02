@@ -8,7 +8,7 @@ With **Auto**, Ollama picks a context length for each model when it loads. Run `
 
 **llama.cpp** picks the largest context that fits in free GPU memory, for embedding models too. A model that loads next to another one can take a shorter context so both stay on the GPU. It keeps that context until it reloads.
 
-Ollama aims for at least 4k tokens per request (16k with tools), up to the model's maximum. If there's too little room for that context and all the model's layers, Ollama tries unloading other models one at a time before moving layers to the CPU. Without a GPU, Ollama aims to fit the model and its context in half of system RAM.
+Ollama aims for at least 4k tokens per request (16k with tools), up to the model's maximum. If there's too little room for that context and all the model's layers, Ollama tries unloading other models one at a time before moving layers to the CPU. Without a GPU, Ollama aims to fit a model and its context in half of system RAM, and the next model in half of what's left.
 
 With **MLX**, the cache grows as the conversation gets longer. On Auto, `ollama ps` shows an estimate of how many tokens fit in memory when the model loads. Longer chats can still work but may slow down.
 

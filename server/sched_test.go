@@ -2086,20 +2086,25 @@ func TestSchedRefitsAfterPartialGPU(t *testing.T) {
 func TestSchedFitsContextToRAMWithoutGPU(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
-		loaded    uint64 // size of another loaded model
+		loaded    *runnerRef
 		free      uint64
 		want      uint64 // RAM the model and its context can use
+		wantShare bool   // takes less context before another model is unloaded
 		wantEvict bool
 	}{
-		{"half the RAM", 0, 7 << 30, 4 << 30, false},
-		{"other apps use most of it", 0, 3 << 30, 3<<30 - 1<<30 - (8<<30)/20, false},
-		{"unloads another model first", 2 << 30, 5 << 30, 5<<30 - 1<<30 - (8<<30)/20, true},
+		{"half the RAM", nil, 7 << 30, 4 << 30, true, false},
+		{"other apps use most of it", nil, 3 << 30, 3<<30 - 1<<30 - (8<<30)/20, true, false},
+		{"next to another model", &runnerRef{totalSize: 2 << 30}, 5 << 30, 5 << 29, true, false},
+		{"no room next to another model", &runnerRef{totalSize: 5 << 30}, 2 << 30, 2<<30 - 1<<30 - (8<<30)/20, false, true},
+		{"no room, the other model is on a GPU", &runnerRef{totalSize: 5 << 30, vramSize: 5 << 30, discreteGPUs: true}, 2 << 30, 2<<30 - 1<<30 - (8<<30)/20, false, false},
+		{"no room, the other model is partly on a GPU", &runnerRef{totalSize: 5 << 30, vramSize: 3 << 30, discreteGPUs: true}, 2 << 30, 2<<30 - 1<<30 - (8<<30)/20, false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := InitScheduler(t.Context())
 			scenario := newScenarioRequestWithContext(t, t.Context(), "model", format.GigaByte, nil, nil, 131072)
-			if tt.loaded > 0 {
-				s.loaded["existing"] = &runnerRef{llama: &mockLlm{}, totalSize: tt.loaded}
+			if tt.loaded != nil {
+				tt.loaded.llama = &mockLlm{}
+				s.loaded["existing"] = tt.loaded
 			}
 			if tt.wantEvict {
 				scenario.srv.loadErr = llm.ErrLoadRequiredFull
@@ -2114,8 +2119,12 @@ func TestSchedFitsContextToRAMWithoutGPU(t *testing.T) {
 
 			// A container that can use 8 GB of a 64 GB machine.
 			info := ml.SystemInfo{PhysicalMemory: 64 << 30, TotalMemory: 8 << 30, FreeMemory: tt.free}
-			require.Equal(t, tt.wantEvict, s.load(scenario.req, info, nil, tt.loaded > 0))
+			require.Equal(t, tt.wantEvict, s.load(scenario.req, info, nil, tt.loaded != nil))
 			require.True(t, got.FitContext)
+			require.Equal(t, tt.wantShare, got.AllowReducedContext)
+			if tt.loaded != nil && !tt.wantShare {
+				require.Equal(t, tt.wantEvict, s.findRunnerToUnload(scenario.req.loadGPUs...) == tt.loaded)
+			}
 			// Fit starts from 64 GB and leaves 1 GB more than it's told to.
 			require.Equal(t, 64<<30-(tt.want+1<<30)+modelFileSize(scenario.req.model.ModelPath), got.ReservedMemory)
 			require.EqualValues(t, 1<<30, got.MaxCacheRAM)
@@ -2411,7 +2420,7 @@ func TestReserveRAMSharedWithGPU(t *testing.T) {
 			}
 			gpus := []ml.DeviceInfo{tt.gpu}
 			config := llm.LlamaServerConfig{FitContext: !tt.explicit, MaxCacheRAM: min(tt.system.TotalMemory/8, llm.DefaultCacheRAM)}
-			require.Equal(t, tt.want, reserveRAM(&config, tt.system, gpus, tt.modelSize)[0].ReservedMemory)
+			require.Equal(t, tt.want, reserveRAM(&config, tt.system, gpus, tt.modelSize, false)[0].ReservedMemory)
 			require.Zero(t, gpus[0].ReservedMemory)
 		})
 	}

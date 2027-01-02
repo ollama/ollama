@@ -5005,17 +5005,19 @@ func TestLoadStopsWithoutFitLogs(t *testing.T) {
 func TestLoadSharingGPU(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
+		gpus      int
 		minimum   int
 		fitted    int
 		layers    int
 		overflow  int
 		wantEvict bool
 	}{
-		{"shorter context", 4096, 58368, 29, 0, false},
-		{"at the minimum", 4096, 4096, 29, 0, false},
-		{"below tools minimum", 16384, 8192, 29, 0, true},
-		{"layers on CPU", 4096, 4096, 27, 0, true},
-		{"experts on CPU", 4096, 4096, 29, 1, true},
+		{"shorter context", 1, 4096, 58368, 29, 0, false},
+		{"at the minimum", 1, 4096, 4096, 29, 0, false},
+		{"below tools minimum", 1, 16384, 8192, 29, 0, true},
+		{"layers on CPU", 1, 4096, 4096, 27, 0, true},
+		{"experts on CPU", 1, 4096, 4096, 29, 1, true},
+		{"no GPU", 0, 4096, 58368, 0, 0, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -5025,6 +5027,7 @@ func TestLoadSharingGPU(t *testing.T) {
 			s := &llamaServerRunner{
 				port:     srv.Listener.Addr().(*net.TCPAddr).Port,
 				cmd:      fakeRunningCmd(),
+				gpus:     make([]ml.DeviceInfo, tt.gpus),
 				metadata: loadTestGGUF(t, gguftest.KV{"general.architecture": "llama", "llama.context_length": uint32(131072)}),
 			}
 			s.launch.config = LlamaServerConfig{FitContext: true, AllowReducedContext: true}
@@ -5033,7 +5036,7 @@ func TestLoadSharingGPU(t *testing.T) {
 			fmt.Fprintln(w, "common_params_fit_impl: cannot meet free memory target of 1024 MiB")
 			fmt.Fprintf(w, "common_params_fit_impl: - CUDA0: %d layers (%d overflowing)\n", tt.layers, tt.overflow)
 			fmt.Fprintf(w, "load_tensors: offloaded %d/29 layers to GPU\n", tt.layers)
-			if s.doesNotFit.Load() != (tt.layers < 29 || tt.overflow > 0) {
+			if s.doesNotFit.Load() != (tt.gpus > 0 && (tt.layers < 29 || tt.overflow > 0)) {
 				t.Fatal("expected to stop before warmup only for CPU spill")
 			}
 			_, err := s.Load(t.Context(), ml.SystemInfo{}, nil, true)

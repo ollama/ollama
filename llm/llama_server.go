@@ -1278,7 +1278,7 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 			s.options.NumCtx = numCtx
 		}
 		s.memoryMu.RLock()
-		onCPU := !s.fullyOffloadedLocked()
+		onCPU := len(s.gpus) > 0 && !s.fullyOffloadedLocked()
 		s.memoryMu.RUnlock()
 		if requireFull && (s.options.NumCtx < minimum || s.launch.config.AllowReducedContext && onCPU) {
 			return nil, errors.Join(ErrLoadRequiredFull, s.stopProcess())
@@ -3272,7 +3272,7 @@ func (w *memoryParsingWriter) parsePlacementLocked(line string) {
 			} else {
 				s.gpuLayers, s.totalLayers = loaded, total
 				// Stop before warmup if even the shorter context moved layers to CPU.
-				if s.launch.config.AllowReducedContext && !s.fullyOffloadedLocked() {
+				if s.launch.config.AllowReducedContext && len(s.gpus) > 0 && !s.fullyOffloadedLocked() {
 					s.doesNotFit.Store(true)
 				}
 			}

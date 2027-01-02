@@ -571,7 +571,7 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 			// memory, don't wait for fit to try progressively fewer GPU layers.
 			config.AllowReducedContext = fitContext && !canSpread && len(loadGpus) > 0 && modelSize <= available
 			config.MaxCacheRAM = min(systemInfo.TotalMemory/8, llm.DefaultCacheRAM)
-			loadGpus = reserveRAM(&config, systemInfo, loadGpus, modelSize)
+			loadGpus = reserveRAM(&config, systemInfo, loadGpus, modelSize, len(s.loaded) > 0)
 			if fitContext {
 				leaveFree := s.leaveFree[schedulerModelKey(req.model)]
 				config.ReservedMemory += leaveFree
@@ -623,10 +623,13 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 		slog.Info("gpu memory", "id", gpu.ID, "library", gpu.Library, "free", format.HumanBytes2(gpu.FreeMemory), "reserved", format.HumanBytes2(gpu.ReservedMemory))
 	}
 
-	// Only a model that shares these GPUs can make room.
+	// Only a model that shares these GPUs, or the RAM without one, can make room.
 	req.loadGPUs = loadGpus
+	if len(loadGpus) == 0 {
+		req.loadGPUs = []ml.DeviceInfo{{Integrated: true}}
+	}
 	mustFit := requireFull && (len(loadGpus) > 0 || fitContext) && !partialOffload &&
-		s.findRunnerToUnload(loadGpus...) != nil
+		s.findRunnerToUnload(req.loadGPUs...) != nil
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, mustFit || canSpread)
 	if err != nil {
@@ -829,7 +832,7 @@ func hasRoomFor(modelSize, available uint64) bool {
 
 // reserveRAM has fit leave RAM free that it doesn't know is needed, without a GPU
 // or on a Linux GPU that shares the RAM. Macs and Windows leave enough already.
-func reserveRAM(config *llm.LlamaServerConfig, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelSize uint64) []ml.DeviceInfo {
+func reserveRAM(config *llm.LlamaServerConfig, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelSize uint64, sharing bool) []ml.DeviceInfo {
 	free := systemInfo.FreeMemory
 	// Room for past prompts, and a twentieth to spare. A context that was asked for
 	// can use that too.
@@ -840,11 +843,17 @@ func reserveRAM(config *llm.LlamaServerConfig, systemInfo ml.SystemInfo, gpus []
 
 	if len(gpus) == 0 {
 		if config.FitContext {
-			// The model and its context can use half of the RAM. Fit starts from all
-			// the RAM in the machine, leaves 1 GB of it, and doesn't count weights
-			// that are rearranged for the CPU.
-			budget := min(systemInfo.TotalMemory/2, free-min(free, keep)) + format.GibiByte
+			// The model and its context can use half of the RAM, or half of what's left
+			// next to other models, which can still need more for past prompts. Fit starts
+			// from all the RAM in the machine, leaves 1 GB of it, and doesn't count
+			// weights that are rearranged for the CPU.
+			budget := min(systemInfo.TotalMemory/2, free-min(free, keep))
+			if sharing {
+				budget = min(budget, free/2)
+			}
+			budget += format.GibiByte
 			config.ReservedMemory = systemInfo.PhysicalMemory - min(systemInfo.PhysicalMemory, budget) + modelSize
+			config.AllowReducedContext = hasRoomFor(modelSize, budget)
 		}
 		return gpus
 	}
@@ -1433,7 +1442,10 @@ func (s *Scheduler) findRunnerToUnload(gpus ...ml.DeviceInfo) *runnerRef {
 	for _, r := range runners {
 		r.refMu.Lock()
 		if len(gpus) == 0 || slices.ContainsFunc(gpus, func(gpu ml.DeviceInfo) bool {
-			return gpu.Integrated || slices.Contains(r.gpus, gpu.DeviceID)
+			if gpu.Integrated { // it shares the RAM
+				return !r.discreteGPUs || r.totalSize > r.vramSize
+			}
+			return slices.Contains(r.gpus, gpu.DeviceID)
 		}) {
 			candidates = append(candidates, candidate{r, min(r.refCount, 1), uint64(r.sessionDuration), r.expiresAt})
 		}
