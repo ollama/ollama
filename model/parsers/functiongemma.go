@@ -61,7 +61,7 @@ func (functionGemmaEventToolCall) isFunctionGemmaEvent() {}
 
 func (p *FunctionGemmaParser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
 	p.buffer.WriteString(s)
-	events := p.parseEvents()
+	events := p.parseEvents(done)
 
 	var toolCalls []api.ToolCall
 	var contentSb strings.Builder
@@ -82,13 +82,13 @@ func (p *FunctionGemmaParser) Add(s string, done bool) (content string, thinking
 	return contentSb.String(), "", toolCalls, nil
 }
 
-func (p *FunctionGemmaParser) parseEvents() []functionGemmaEvent {
+func (p *FunctionGemmaParser) parseEvents(done bool) []functionGemmaEvent {
 	var all []functionGemmaEvent
 
 	keepLooping := true
 	for keepLooping {
 		var events []functionGemmaEvent
-		events, keepLooping = p.eat()
+		events, keepLooping = p.eat(done)
 		if len(events) > 0 {
 			all = append(all, events...)
 		}
@@ -106,33 +106,36 @@ func (p *FunctionGemmaParser) emitWithPartialCheck(bufStr, tag string) (unambigu
 	return bufStr, ""
 }
 
-// findFunctionGemmaClose returns the index of the first <end_function_call>
-// marker that is not inside an <escape>...</escape> quoted string, or -1 if
-// no such marker is present yet. <escape> toggles the quoted state, matching
-// splitArguments, so a close marker embedded in a quoted argument value is
-// skipped. A marker split across chunks is not matched, so the parser keeps
-// waiting for more input.
-func findFunctionGemmaClose(s string) int {
+// findFunctionGemmaClose skips markers quoted by paired <escape> tags.
+func findFunctionGemmaClose(s string, done bool) int {
 	inEscape := false
+	fallback := -1
 	for i := 0; i < len(s); {
-		if strings.HasPrefix(s[i:], "<escape>") {
+		switch {
+		case strings.HasPrefix(s[i:], "<escape>"):
 			inEscape = !inEscape
 			i += len("<escape>")
-			continue
-		}
-		if strings.HasPrefix(s[i:], functionGemmaFunctionCallClose) {
+		case strings.HasPrefix(s[i:], functionGemmaFunctionCallClose):
 			if !inEscape {
 				return i
 			}
+			// A missing quote can still arrive in a later chunk. Only recover
+			// at EOF, and only when the argument list has a closing brace.
+			if done && fallback < 0 && strings.HasSuffix(strings.TrimSpace(s[:i]), "}") {
+				fallback = i
+			}
 			i += len(functionGemmaFunctionCallClose)
-			continue
+		default:
+			i++
 		}
-		i++
+	}
+	if inEscape {
+		return fallback
 	}
 	return -1
 }
 
-func (p *FunctionGemmaParser) eat() ([]functionGemmaEvent, bool) {
+func (p *FunctionGemmaParser) eat(done bool) ([]functionGemmaEvent, bool) {
 	bufStr := p.buffer.String()
 	if bufStr == "" {
 		return nil, false
@@ -160,7 +163,7 @@ func (p *FunctionGemmaParser) eat() ([]functionGemmaEvent, bool) {
 		return nil, false
 
 	case FunctionGemmaCollectingToolCalls:
-		if idx := findFunctionGemmaClose(bufStr); idx >= 0 {
+		if idx := findFunctionGemmaClose(bufStr, done); idx >= 0 {
 			remaining := bufStr[idx+len(functionGemmaFunctionCallClose):]
 			p.buffer.Reset()
 			p.buffer.WriteString(remaining)
@@ -279,7 +282,7 @@ func (p *FunctionGemmaParser) splitArguments(argsStr string) []string {
 // parseValue parses a single value from the FunctionGemma format
 func (p *FunctionGemmaParser) parseValue(value string) any {
 	// Check for escaped string
-	if strings.HasPrefix(value, "<escape>") && strings.HasSuffix(value, "<escape>") {
+	if len(value) >= 2*len("<escape>") && strings.HasPrefix(value, "<escape>") && strings.HasSuffix(value, "<escape>") {
 		// Remove the escape tags
 		return value[8 : len(value)-8]
 	}
