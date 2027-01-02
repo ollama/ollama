@@ -195,19 +195,40 @@ func (r *run) recoverContext(ctx context.Context, partial bool) bool {
 	r.recoveredContext = true
 	history := r.messages
 	var turn []api.Message
-	if !partial && r.toolRounds == 0 {
+	// Interject can advance turnStart while an earlier image is still part of the task.
+	images := userImageCount(r.opts.NewMessages)
+	if !partial && r.toolRounds == 0 && images == userImageCount(r.messages[r.turnStart:]) {
 		history, turn = r.messages[:r.turnStart], r.messages[r.turnStart:]
 	} else {
-		task := taskContent(r.opts.NewMessages)
 		instruction := "Continue the current task from the summary. Do not repeat completed actions."
 		if partial {
 			instruction += " Continue from the last response without repeating text."
 		}
-		turn = []api.Message{{Role: "user", Content: task + "\n" + instruction}}
+		if images == 0 {
+			turn = []api.Message{{Role: "user", Content: taskContent(r.opts.NewMessages)}}
+		} else {
+			// The summary omits images. Keep each one with its original user message.
+			for _, msg := range r.opts.NewMessages {
+				if msg.Role == "user" {
+					turn = append(turn, msg)
+				}
+			}
+		}
+		turn[len(turn)-1].Content += "\n" + instruction
 	}
 	if !r.compactHistory(ctx, history, turn) {
 		return false
 	}
 	r.latest = api.ChatResponse{}
 	return true
+}
+
+func userImageCount(messages []api.Message) int {
+	var count int
+	for _, msg := range messages {
+		if msg.Role == "user" {
+			count += len(msg.Images)
+		}
+	}
+	return count
 }

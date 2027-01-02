@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -128,6 +129,71 @@ func TestSmallContextPreservesCurrentRequest(t *testing.T) {
 			}
 			if n, ok := last.Options["num_predict"].(int); !ok || n <= 0 || n >= 8192 {
 				t.Errorf("num_predict = %v", last.Options)
+			}
+		})
+	}
+}
+
+func TestRecoveryKeepsCurrentAttachments(t *testing.T) {
+	for _, failure := range []string{"length", "overflow after tool", "interjected during tool"} {
+		t.Run(failure, func(t *testing.T) {
+			client := &scriptedClient{}
+			if failure == "length" {
+				client.steps = []scriptedStep{{responses: []api.ChatResponse{{
+					Message: api.Message{Content: "partial answer"}, Done: true, DoneReason: "length",
+				}}}}
+			} else {
+				call := api.ToolCall{ID: "a", Function: api.ToolCallFunction{Name: "echo_tool"}}
+				client.steps = []scriptedStep{
+					{responses: []api.ChatResponse{{Message: api.Message{ToolCalls: []api.ToolCall{call}}, Done: true}}},
+					{err: api.StatusError{StatusCode: 400, ErrorMessage: "input too long for context window"}},
+				}
+			}
+			client.steps = append(client.steps, okStep, okStep) // Summary, then continuation.
+			tools := &Registry{}
+			tools.Register(staticTool{})
+			s := Session{Client: client, Tools: tools, SupportsImages: true, Compactor: &SimpleCompactor{Client: client, Options: CompactionOptions{ContextWindowTokens: 8192}}}
+			current := []api.Message{
+				{Role: "user", Content: "before", Images: []api.ImageData{[]byte("A")}},
+				{Role: "user", Content: "compare with"},
+				{Role: "user", Content: "after", Images: []api.ImageData{[]byte("B")}},
+			}
+			initial := current
+			if failure == "interjected during tool" {
+				initial = current[:1]
+				added := current[1:]
+				s.Interject = func([]api.Message) []api.Message {
+					out := added
+					added = nil
+					return out
+				}
+			}
+			_, err := s.Run(t.Context(), RunOptions{
+				Model: "vision", NewMessages: initial,
+				Messages: []api.Message{{Role: "user", Content: strings.Repeat("old question ", 80), Images: []api.ImageData{[]byte("old")}}},
+			})
+			if err != nil || len(client.requests) != len(client.steps) {
+				t.Fatalf("recovery: requests=%d err=%v", len(client.requests), err)
+			}
+			var got []api.Message
+			for _, msg := range client.requests[len(client.requests)-1].Messages {
+				if msg.Role == "user" || len(msg.Images) > 0 {
+					got = append(got, msg)
+				}
+			}
+			if len(got) != len(current) {
+				t.Fatalf("continuation user messages and attachments = %+v", got)
+			}
+			last := &got[len(got)-1]
+			if !strings.Contains(last.Content, "Continue the current task") {
+				t.Fatal("missing continuation instruction")
+			}
+			last.Content, _, _ = strings.Cut(last.Content, "\n")
+			if !reflect.DeepEqual(got, current) {
+				t.Fatalf("current messages changed: got %+v, want %+v", got, current)
+			}
+			if current[2].Content != "after" {
+				t.Fatal("continuation instruction changed the caller's message")
 			}
 		})
 	}
