@@ -109,7 +109,8 @@ func parseSourceSuffix(raw string) (string, ModelSource, bool) {
 			return raw[:idx], ModelSourceLocal, true
 		}
 
-		if !strings.Contains(suffixRaw, "/") && strings.HasSuffix(suffix, "-cloud") {
+		if !strings.Contains(suffixRaw, "/") && len(suffixRaw) > len("-cloud") &&
+			strings.HasSuffix(suffix, "-cloud") {
 			return raw[:idx+1] + suffixRaw[:len(suffixRaw)-len("-cloud")], ModelSourceCloud, true
 		}
 	}
