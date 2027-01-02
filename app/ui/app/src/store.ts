@@ -80,9 +80,9 @@ export type State = {
   // seen is when each chat last changed while the person was looking at
   // it, so one that finished while they were elsewhere stands out.
   seen: Record<string, string>;
-  // drafts are what's in each chat's message box, by its ID. They go when the app
-  // quits, and an incognito chat's when it does, which leaves null, so that nothing
-  // on its way there is kept.
+  // drafts are what's in each chat's message box, by its ID. A closed
+  // incognito chat or a deletion that can no longer be undone leaves null
+  // so a late file read or failed send can't bring its draft back.
   drafts: Record<string, Draft | null>;
   // attaching counts batches of files still being read for each chat.
   attaching: Record<string, number>;
@@ -597,10 +597,10 @@ function forMessage(id: string) {
     : choice;
 }
 
-function forgetPick(id: string) {
+function forgetInput(id: string) {
   picking.delete(id);
   const { [id]: _, ...picks } = state.picks;
-  set({ picks });
+  set({ picks, drafts: { ...state.drafts, [id]: null } });
 }
 
 export async function refreshState() {
@@ -700,8 +700,7 @@ export async function openChat(id: string, fromTrail = false) {
     for (const e of since) if (e.seq > snap.seq) apply(e);
     // An incognito chat goes once another's open.
     if (was?.incognito && was.id !== id) {
-      forgetPick(was.id);
-      set({ drafts: { ...state.drafts, [was.id]: null } });
+      forgetInput(was.id);
       call("chat.delete", { id: was.id }).catch(() => {});
     }
   } catch (err) {
@@ -1070,7 +1069,7 @@ export async function remove(id: string) {
         await openChat(id);
       },
       () => {
-        forgetPick(id);
+        forgetInput(id);
         void call("chat.forget", { id }).catch(() => {});
       },
     );
