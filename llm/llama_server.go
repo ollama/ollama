@@ -121,18 +121,20 @@ func LlamaServerBatch(f *gguf.Model, opts api.Options) int {
 	return opts.NumCtx
 }
 
-func boundedNumPredict(numPredict, numCtx int) int {
+// boundedNumPredict limits a reply. asked is the context that was asked for, which is
+// less than numCtx if that's automatic.
+func boundedNumPredict(numPredict, asked, numCtx int) int {
 	if numCtx <= 0 {
 		return numPredict
 	}
 	// Ollama's default num_predict=-1 means "generate until a stop condition".
 	// llama-server still needs a finite request budget, so keep open-ended
-	// generations bounded while allowing several full context windows.
-	limit := openEndedGenerationContextMultiplier * numCtx
-	if numPredict < 0 || numPredict > limit {
-		return limit
+	// generations bounded while allowing several full context windows. An automatic
+	// context can be so long that ten of them take hours.
+	if numPredict < 0 {
+		return max(openEndedGenerationContextMultiplier*asked, numCtx)
 	}
-	return numPredict
+	return min(numPredict, openEndedGenerationContextMultiplier*numCtx)
 }
 
 // llamaServerRepeatLastN maps Ollama's repeat_last_n=-1 (the whole context)
@@ -1903,7 +1905,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 	}
 	defer release()
 
-	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.options.NumCtx)
+	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.launch.opts.NumCtx, s.options.NumCtx)
 
 	status, err := s.getServerStatusRetry(ctx)
 	if err != nil {
@@ -2342,7 +2344,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 	}
 	defer release()
 
-	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.options.NumCtx)
+	req.Options.NumPredict = boundedNumPredict(req.Options.NumPredict, s.launch.opts.NumCtx, s.options.NumCtx)
 
 	status, err := s.getServerStatusRetry(ctx)
 	if err != nil {

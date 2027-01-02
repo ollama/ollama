@@ -116,18 +116,22 @@ func TestBoundedNumPredict(t *testing.T) {
 	tests := []struct {
 		name       string
 		numPredict int
+		asked      int
 		numCtx     int
 		want       int
 	}{
-		{name: "open ended gets finite budget", numPredict: -1, numCtx: 2048, want: 20480},
-		{name: "explicit under limit preserved", numPredict: 100, numCtx: 2048, want: 100},
-		{name: "explicit over limit capped", numPredict: 30000, numCtx: 2048, want: 20480},
-		{name: "unknown context unchanged", numPredict: -1, numCtx: 0, want: -1},
+		{name: "open ended gets finite budget", numPredict: -1, asked: 2048, numCtx: 2048, want: 20480},
+		{name: "explicit under limit preserved", numPredict: 100, asked: 2048, numCtx: 2048, want: 100},
+		{name: "explicit over limit capped", numPredict: 30000, asked: 2048, numCtx: 2048, want: 20480},
+		{name: "unknown context unchanged", numPredict: -1, asked: 2048, numCtx: 0, want: -1},
+		{name: "automatic context", numPredict: -1, asked: 4096, numCtx: 8192, want: 40960},
+		{name: "long automatic context", numPredict: -1, asked: 4096, numCtx: 131072, want: 131072},
+		{name: "explicit with an automatic context", numPredict: 200000, asked: 4096, numCtx: 131072, want: 200000},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := boundedNumPredict(tt.numPredict, tt.numCtx); got != tt.want {
-				t.Fatalf("boundedNumPredict(%d, %d) = %d, want %d", tt.numPredict, tt.numCtx, got, tt.want)
+			if got := boundedNumPredict(tt.numPredict, tt.asked, tt.numCtx); got != tt.want {
+				t.Fatalf("boundedNumPredict(%d, %d, %d) = %d, want %d", tt.numPredict, tt.asked, tt.numCtx, got, tt.want)
 			}
 		})
 	}
@@ -4862,6 +4866,7 @@ func noShiftTestServer(t *testing.T, promptTokens int) (*llamaServerRunner, *int
 		sem:     semaphore.NewWeighted(1),
 		options: api.Options{Runner: api.Runner{NumCtx: 8}},
 		launch: llamaServerLaunchConfig{
+			opts:   api.Options{Runner: api.Runner{NumCtx: 8}},
 			config: LlamaServerConfig{ContextShift: true},
 		},
 	}
@@ -4911,7 +4916,7 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 				if err := run(runner, true, &opts); err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
-				if want := boundedNumPredict(-1, 8); *nPredict != want {
+				if want := boundedNumPredict(-1, 8, 8); *nPredict != want {
 					t.Fatalf("n_predict = %d, want %d", *nPredict, want)
 				}
 			})
@@ -4923,7 +4928,7 @@ func TestLlamaServerShiftDisabledOnShiftRunner(t *testing.T) {
 				if err := run(runner, false, &opts); err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
-				if want := boundedNumPredict(-1, 8); *nPredict != want {
+				if want := boundedNumPredict(-1, 8, 8); *nPredict != want {
 					t.Fatalf("n_predict = %d, want %d", *nPredict, want)
 				}
 			})
