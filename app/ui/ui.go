@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/app/catalog"
 	"github.com/ollama/ollama/app/store"
@@ -310,7 +311,7 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		}
 		return s.state(ctx), nil
 	case "ollama.get":
-		return s.ollama(ctx)
+		return s.ollama()
 	case "ollama.set":
 		if len(a.Ollama) == 0 || string(a.Ollama) == "null" {
 			return nil, errors.New("no settings")
@@ -318,12 +319,12 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		if err := s.setOllama(a.Ollama); err != nil {
 			return nil, err
 		}
-		return s.ollama(ctx)
+		return s.ollama()
 	case "ollama.reset":
 		if err := s.setOllama(nil); err != nil {
 			return nil, err
 		}
-		return s.ollama(ctx)
+		return s.ollama()
 	case "startup.set":
 		if s.Host.LoginItem == nil || a.Enabled == nil {
 			return nil, errors.New("can't change startup at login")
@@ -374,11 +375,11 @@ func (s *Server) Handle(ctx context.Context, op string, args json.RawMessage) (a
 		e.Auto = s.auto(ctx, a.Model)
 		return e, nil
 	case "chat.usage":
-		o, err := s.ollama(ctx)
+		o, err := s.ollama()
 		if err != nil {
 			return nil, err
 		}
-		return s.chats.usage(ctx, a.ID, a.Model, cmp.Or(o.ContextLength, o.DefaultContextLength)), nil
+		return s.chats.usage(ctx, a.ID, a.Model, o.ContextLength), nil
 	case "model.warm":
 		go s.warm(a.Model)
 		return nil, nil
@@ -589,7 +590,7 @@ func (s *Server) warm(model string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := s.Client.Chat(ctx, &api.ChatRequest{Model: model}, func(api.ChatResponse) error { return nil }); err != nil {
+	if err := agent.LoadModel(ctx, s.Client, model, nil, s.chats.usesTools(s.saved())); err != nil {
 		slog.Debug("couldn't load the model early", "model", model, "error", err)
 	}
 }

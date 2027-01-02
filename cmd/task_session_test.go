@@ -460,20 +460,21 @@ func TestLoadModelAtStart(t *testing.T) {
 				json.NewEncoder(w).Encode(api.ProcessResponse{Models: []api.ProcessModelResponse{{Name: "writer:latest", Model: "writer:latest", ContextLength: 8192, ExpiresAt: time.Now().Add(time.Hour)}}})
 				return
 			}
-			var req api.GenerateRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || r.URL.Path != "/api/generate" || req.Model != "writer" || req.Prompt != "" {
+			var req api.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || r.URL.Path != "/api/chat" || req.Model != "writer" || len(req.Messages) != 0 || len(req.Tools) != 1 {
 				t.Errorf("%s %+v, %v", r.URL.Path, req, err)
 			}
 			close(loading)
 			select {
 			case <-release:
-				json.NewEncoder(w).Encode(api.GenerateResponse{Done: true})
+				json.NewEncoder(w).Encode(api.ChatResponse{Done: true})
 			case <-r.Context().Done():
 				t.Error("the load was given up")
 			}
 		}))
 		base, _ := url.Parse(server.URL)
-		s := taskSession{client: api.NewClient(base, server.Client()), sessionCtx: t.Context(), info: &api.ShowResponse{}}
+		info := &api.ShowResponse{Capabilities: []model.Capability{model.CapabilityCompletion, model.CapabilityTools}}
+		s := taskSession{client: api.NewClient(base, server.Client()), sessionCtx: t.Context(), info: info}
 		s.opts.Model = "writer"
 		ctx, message := context.WithCancel(t.Context())
 		commit := make(chan func() chatui.SessionState, 1)

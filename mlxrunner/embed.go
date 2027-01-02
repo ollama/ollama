@@ -99,12 +99,12 @@ func (r *Runner) handleEmbed(w http.ResponseWriter, req *http.Request) {
 	resp, err := r.runEmbed(req.Context(), request)
 	if err != nil {
 		if req.Context().Err() == nil {
-			status := http.StatusInternalServerError
 			var statusErr api.StatusError
 			if errors.As(err, &statusErr) {
-				status = statusErr.StatusCode
+				writePrepareError(w, err)
+			} else {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
 			}
-			http.Error(w, err.Error(), status)
 		}
 		return
 	}
@@ -252,11 +252,7 @@ func (r *Runner) runEmbed(ctx context.Context, request embeddingRequest) (embedW
 	}
 
 	if maxLen := r.Model.MaxContextLength(); maxLen > 0 && len(tokens) > maxLen {
-		// 413 distinguishes "input too long" from other 400s so the server's
-		// truncate-and-retry path can tell a real length problem apart from
-		// unrelated validation (media sniffing, marker counts, etc.).
-		return fail(http.StatusRequestEntityTooLarge,
-			fmt.Errorf("the input length (%d tokens) exceeds the context length (%d)", len(tokens), maxLen))
+		return embedWireResponse{}, model.PromptTooLong(len(tokens), maxLen)
 	}
 
 	if prepared == nil {

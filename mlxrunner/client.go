@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,11 +41,12 @@ import (
 type Client struct {
 	port                int
 	modelName           string
+	numCtx              int           // context the user asked for, or 0
+	gpus                []ml.DeviceID // the GPU it runs on, if known
 	contextLength       atomic.Int64
-	softContextLength   int // recommended limit to avoid poor performance
-	numCtxAuto          bool
 	memory              atomic.Uint64
-	embeddingDimensions atomic.Value // []int
+	fullMemory          atomic.Uint64 // what it needs with its full context, 0 if unknown
+	embeddingDimensions atomic.Value  // []int
 	done                chan struct{}
 	doneErr             error // valid after done is closed
 	client              *http.Client
@@ -59,19 +61,19 @@ var runnerShutdownTimeout = 5 * time.Second
 
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
 
-// NewClient prepares a new MLX runner client for LLM models.
+// NewClient prepares a new MLX runner client for LLM models. With a numCtx of 0,
+// it reports the longest context that fits in memory.
 // The subprocess is not started until Load() is called.
-func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Client, error) {
+func NewClient(modelName string, numCtx int) (*Client, error) {
 	if err := CheckRuntime(); err != nil {
 		return nil, err
 	}
 
 	c := &Client{
-		modelName:         modelName,
-		softContextLength: softContextLength,
-		numCtxAuto:        numCtxAuto,
-		done:              make(chan struct{}),
-		client:            http.DefaultClient,
+		modelName: modelName,
+		numCtx:    numCtx,
+		done:      make(chan struct{}),
+		client:    http.DefaultClient,
 	}
 
 	modelManifest, err := manifest.ParseNamedManifest(model.ParseName(modelName))
@@ -102,6 +104,11 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 	defer ticker.Stop()
 
 	for {
+		// It can be running already, if it had to wait for room.
+		if err := c.Ping(ctx); err == nil {
+			slog.Info("mlx runner is ready", "port", c.port)
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -116,10 +123,6 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 			}
 			return errors.New("timeout waiting for mlx runner to start")
 		case <-ticker.C:
-			if err := c.Ping(ctx); err == nil {
-				slog.Info("mlx runner is ready", "port", c.port)
-				return nil
-			}
 		}
 	}
 }
@@ -291,12 +294,7 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		var tooLong errtypes.PromptTooLongError
-		if resp.StatusCode == http.StatusBadRequest && json.Unmarshal(respBody, &tooLong) == nil && tooLong.Valid() {
-			return tooLong
-		}
-		return api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(respBody))}
+		return responseError(resp)
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -342,6 +340,16 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 	return fmt.Errorf("mlx runner stream ended without a final response: %w", io.ErrUnexpectedEOF)
 }
 
+// responseError keeps the token counts if the input was too long.
+func responseError(resp *http.Response) error {
+	body, _ := io.ReadAll(resp.Body)
+	var tooLong errtypes.PromptTooLongError
+	if resp.StatusCode == http.StatusBadRequest && json.Unmarshal(body, &tooLong) == nil && tooLong.Valid() {
+		return tooLong
+	}
+	return api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(body))}
+}
+
 func (c *Client) Chat(ctx context.Context, req llm.ChatRequest, fn func(llm.ChatResponse)) error {
 	return errors.New("MLX runner does not support native llama-server chat")
 }
@@ -352,22 +360,6 @@ func (c *Client) ApplyChatTemplate(ctx context.Context, req llm.ChatRequest) (st
 
 func (c *Client) ContextLength() int {
 	return int(c.contextLength.Load())
-}
-
-func (c *Client) reportedContextLength(modelContextLength int) int {
-	if c.softContextLength > 0 && (modelContextLength == 0 || c.softContextLength < modelContextLength) {
-		return c.softContextLength
-	}
-	return modelContextLength
-}
-
-func (c *Client) parallelContextHint() int {
-	// The VRAM-tier default is a soft limit. Only an explicitly configured
-	// context should reduce the per-slot memory projection.
-	if c.numCtxAuto {
-		return 0
-	}
-	return c.softContextLength
 }
 
 // Detokenize implements llm.LlamaServer.
@@ -432,11 +424,7 @@ func (c *Client) Embedding(ctx context.Context, input string, media [][]byte) ([
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, 0, api.StatusError{
-			StatusCode:   resp.StatusCode,
-			ErrorMessage: strings.TrimSpace(string(body)),
-		}
+		return nil, 0, responseError(resp)
 	}
 
 	var er embedWireResponse
@@ -466,30 +454,70 @@ func (c *Client) HasExited() bool {
 	}
 }
 
-// Load checks whether the model fits in GPU memory and starts the subprocess.
-func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
-	if len(gpus) > 0 {
-		modelSize := c.memory.Load()
-		// We currently only use the first GPU with MLX
-		available := gpus[0].FreeMemory
-		if requireFull && gpus[0].Integrated && systemInfo.FreeMemory > 0 && systemInfo.FreeMemory < available {
-			available = systemInfo.FreeMemory
+// SelectGPU returns the GPU that MLX uses, which is the first one it supports.
+func SelectGPU(gpus []ml.DeviceInfo) ml.DeviceInfo {
+	for _, gpu := range gpus {
+		if gpu.Library == "CUDA" || gpu.Library == "Metal" {
+			return gpu
 		}
-		overhead := gpus[0].MinimumMemory() + envconfig.GpuOverhead()
-		if available > overhead {
-			available -= overhead
-		} else {
-			available = 0
-		}
+	}
+	return gpus[0]
+}
 
-		if modelSize > available {
+// Load starts the model if it fits in GPU memory. With requireFull, its full context
+// has to fit too. MLX only knows how much memory that takes once it has loaded the
+// model, so the model keeps running, and Load can be called again once there is room.
+func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
+	c.mu.Lock()
+	started := c.cmd != nil
+	c.mu.Unlock()
+	if len(gpus) == 0 {
+		if started {
+			return c.gpus, nil
+		}
+		return nil, c.start(0)
+	}
+
+	gpu := SelectGPU(gpus)
+	c.gpus = []ml.DeviceID{gpu.DeviceID}
+	var own uint64 // what it uses itself, which can count as used
+	if started {
+		own = c.currentMemory()
+	}
+	available := min(gpu.FreeMemory+own, gpu.TotalMemory-min(gpu.TotalMemory, gpu.LoadedMemory))
+	if requireFull && gpu.Integrated && systemInfo.FreeMemory > 0 {
+		available = min(available, systemInfo.FreeMemory+own)
+	}
+	overhead := gpu.MinimumMemory() + envconfig.GpuOverhead()
+	available -= min(available, overhead)
+
+	if !started {
+		if modelSize := c.memory.Load(); modelSize > available {
 			if requireFull {
 				return nil, llm.ErrLoadRequiredFull
 			}
 			return nil, fmt.Errorf("model requires %s but only %s are available (after %s overhead)", format.HumanBytes2(modelSize), format.HumanBytes2(available), format.HumanBytes2(overhead))
 		}
+		if err := c.start(gpu.LoadedMemory); err != nil {
+			return nil, err
+		}
 	}
 
+	if requireFull && c.numCtx == 0 {
+		if err := c.WaitUntilRunning(ctx); err != nil {
+			return nil, err
+		}
+		if need := c.fullMemory.Load(); need > available {
+			slog.Info("full context does not fit next to the loaded models", "model", c.modelName, "needs", format.HumanBytes2(need), "available", format.HumanBytes2(available))
+			return nil, llm.ErrLoadRequiredFull
+		}
+	}
+	return c.gpus, nil
+}
+
+// start starts the subprocess. otherModels is how much memory the loaded models use on
+// its GPU.
+func (c *Client) start(otherModels uint64) error {
 	// Find a free port
 	port := 0
 	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
@@ -506,18 +534,18 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	// Get the current executable path
 	exe, err := os.Executable()
 	if err != nil {
-		return nil, fmt.Errorf("unable to lookup executable path: %w", err)
+		return fmt.Errorf("unable to lookup executable path: %w", err)
 	}
 	if eval, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = eval
 	}
 
 	// Spawn subprocess: ollama runner --model <name> --port <port>
-	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()), "--parent-pipe")
+	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.numCtx), "--other-models", strconv.FormatUint(otherModels, 10), "--parent-pipe")
 	cmd.Env = os.Environ()
 	loadedLibraryPath, err := mlx.LoadedLibraryPath()
 	if err != nil {
-		return nil, fmt.Errorf("unable to determine loaded MLX library path: %w", err)
+		return fmt.Errorf("unable to determine loaded MLX library path: %w", err)
 	}
 
 	// Keep Metal weights resident between requests until MLX fixes idle eviction.
@@ -587,24 +615,24 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return nil, errors.New("mlx runner client is closed")
+		return errors.New("mlx runner client is closed")
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, fmt.Errorf("create mlx runner control pipe: %w", err)
+		return fmt.Errorf("create mlx runner control pipe: %w", err)
 	}
 
 	c.status = status
 	slog.Info("starting mlx runner subprocess", "model", c.modelName, "port", c.port)
 	if err := cmd.Start(); err != nil {
 		stdin.Close()
-		return nil, fmt.Errorf("failed to start mlx runner: %w", err)
+		return fmt.Errorf("failed to start mlx runner: %w", err)
 	}
 	if err := llm.AddRunnerToJob(cmd.Process.Pid); err != nil {
 		stdin.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return nil, fmt.Errorf("assign mlx runner to runner job: %w", err)
+		return fmt.Errorf("assign mlx runner to runner job: %w", err)
 	}
 	c.cmd = cmd
 	c.stdin = stdin
@@ -615,7 +643,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 		close(c.done)
 	}()
 
-	return nil, nil
+	return nil
 }
 
 // ModelPath implements llm.LlamaServer.
@@ -638,6 +666,7 @@ type statusResponse struct {
 	Progress      int
 	ContextLength int
 	Memory        uint64
+	FullMemory    uint64
 
 	// EmbeddingDimensions lists the model's trained matryoshka truncation
 	// sizes, when it declares any.
@@ -675,8 +704,9 @@ func (c *Client) Ping(ctx context.Context) error {
 		return err
 	}
 
-	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength)))
+	c.contextLength.Store(int64(status.ContextLength))
 	c.memory.Store(status.Memory)
+	c.fullMemory.Store(status.FullMemory)
 	c.embeddingDimensions.Store(status.EmbeddingDimensions)
 
 	return nil
@@ -755,6 +785,9 @@ func (c *Client) LastMemorySize() (total, vram uint64) {
 
 // VRAMByGPU implements llm.LlamaServer.
 func (c *Client) VRAMByGPU(id ml.DeviceID) uint64 {
+	if len(c.gpus) > 0 && !slices.Contains(c.gpus, id) {
+		return 0
+	}
 	return c.currentMemory()
 }
 

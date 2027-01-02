@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ollama/ollama/agent"
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/modelref"
 	"github.com/ollama/ollama/manifest"
@@ -35,9 +36,9 @@ func loadedContextWindow(ctx context.Context, client *api.Client, model contextM
 }
 
 // loadModelContextLength schedules the model with its default options and reads
-// the context from the loaded runner. An empty prompt only loads the model.
+// the context from the loaded runner.
 func loadModelContextLength(ctx context.Context, client *api.Client, model contextModelRef) (int, error) {
-	if err := client.Generate(ctx, &api.GenerateRequest{Model: model.name}, func(api.GenerateResponse) error { return nil }); err != nil {
+	if err := agent.LoadModel(ctx, client, model.name, nil, true); err != nil {
 		return 0, err
 	}
 

@@ -119,6 +119,9 @@ func ScaledDotProductAttention(b *batch.Batch, q *mlx.Array, scale float32, opts
 		v = cfg.history.V()
 		applier = cfg.history.applier
 	}
+	if b.Attention != nil && applier == nil {
+		b.Attention(q, k, v)
+	}
 
 	inputs := dispatchInputs{
 		batch:   b,

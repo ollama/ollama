@@ -232,7 +232,7 @@ func TestOllamaEditsOnlyChangeSuppliedSettings(t *testing.T) {
 func TestRetrySettingsAfterConfigReadFailure(t *testing.T) {
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()
-	o, err := s.ollama(t.Context())
+	o, err := s.ollama()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +314,7 @@ func TestRestarts(t *testing.T) {
 		{"nothing since", func(*Ollama) {}, false},
 		{"back to the usual place", func(o *Ollama) { o.Models = "" }, true},
 	} {
-		o, err := s.ollama(t.Context())
+		o, err := s.ollama()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -329,7 +329,7 @@ func TestRestarts(t *testing.T) {
 	// The usual place follows OLLAMA_MODELS, whatever else is saved.
 	handle[any](t, s, "prefs.set", map[string]any{"prefs": map[string]bool{"developer": true}})
 	t.Setenv("OLLAMA_MODELS", folder)
-	if o, err := s.ollama(t.Context()); err != nil || o.Models != folder || !o.ModelsDefault {
+	if o, err := s.ollama(); err != nil || o.Models != folder || !o.ModelsDefault {
 		t.Errorf("with OLLAMA_MODELS, models are in %q, %v", o.Models, err)
 	}
 }

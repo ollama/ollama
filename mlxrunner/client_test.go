@@ -24,6 +24,7 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/internal/metrics"
 	"github.com/ollama/ollama/llm"
+	"github.com/ollama/ollama/ml"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/xgrammar"
 	"github.com/ollama/ollama/model/parsers"
@@ -53,6 +54,78 @@ func TestClientCompletionContextError(t *testing.T) {
 	var status api.StatusError
 	if !errors.As(err, &status) || status.StatusCode != 400 || status.ErrorMessage != "input length (4 tokens) exceeds the model's maximum context length (4 tokens)" {
 		t.Fatalf("lost native error: %v", err)
+	}
+}
+
+func TestClientEmbeddingTooLong(t *testing.T) {
+	runner := Runner{Model: &stubEmbeddingModel{}, Tokenizer: newTestTokenizer(t, nil)}
+	srv := httptest.NewServer(http.HandlerFunc(runner.handleEmbed))
+	defer srv.Close()
+	client := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client()}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, _, err := client.Embedding(ctx, strings.Repeat("0123", 3), nil)
+	var tooLong errtypes.PromptTooLongError
+	if !errors.As(err, &tooLong) || tooLong.PromptTokens < 12 || tooLong.ContextLength != 8 {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestClientUsesFirstSupportedGPU(t *testing.T) {
+	amd := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "ROCm", ID: "0"}, TotalMemory: 16 << 30, FreeMemory: 16 << 30}
+	nvidia := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 8 << 30, FreeMemory: 8 << 30}
+	second := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, TotalMemory: 16 << 30, FreeMemory: 16 << 30}
+	c := &Client{client: http.DefaultClient}
+	c.memory.Store(10 << 30)
+
+	gpus := []ml.DeviceInfo{amd, nvidia, second}
+	if _, err := c.Load(t.Context(), ml.SystemInfo{}, gpus, true); !errors.Is(err, llm.ErrLoadRequiredFull) {
+		t.Fatalf("only the first NVIDIA GPU is too small, but Load returned %v", err)
+	}
+	for _, gpu := range gpus {
+		var want uint64
+		if gpu.DeviceID == nvidia.DeviceID {
+			want = 10 << 30
+		}
+		if got := c.VRAMByGPU(gpu.DeviceID); got != want {
+			t.Errorf("uses %d bytes on %v, want %d", got, gpu.DeviceID, want)
+		}
+	}
+}
+
+// A running model shares its GPU only if its full context fits next to the others.
+func TestClientLoadChecksFullContext(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct {
+		name       string
+		library    string
+		free       uint64 // of 24 GiB, next to 4 GiB of other models and 8 GiB of its own
+		numCtx     int
+		fullMemory uint64
+		want       error
+	}{
+		{"fits", "CUDA", 12 * gib, 0, 18 * gib, nil},
+		{"doesn't fit", "CUDA", 12 * gib, 0, 21 * gib, llm.ErrLoadRequiredFull},
+		{"other programs use memory too", "CUDA", 6 * gib, 0, 18 * gib, llm.ErrLoadRequiredFull},
+		{"fits on a Mac", "Metal", 20 * gib, 0, 18 * gib, nil},
+		{"doesn't fit on a Mac", "Metal", 20 * gib, 0, 21 * gib, llm.ErrLoadRequiredFull},
+		{"context length is set", "CUDA", 12 * gib, 4096, 21 * gib, nil},
+		{"doesn't know, like embedding models", "CUDA", 12 * gib, 0, 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				json.NewEncoder(w).Encode(statusResponse{Memory: 8 * gib, FullMemory: tc.fullMemory})
+			}))
+			defer srv.Close()
+			c := &Client{port: srv.Listener.Addr().(*net.TCPAddr).Port, client: srv.Client(), numCtx: tc.numCtx, cmd: &exec.Cmd{}, done: make(chan struct{})}
+			gpu := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: tc.library, ID: "0"}, TotalMemory: 24 * gib, FreeMemory: tc.free, LoadedMemory: 4 * gib}
+			if _, err := c.Load(t.Context(), ml.SystemInfo{}, []ml.DeviceInfo{gpu}, true); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if _, err := c.Load(t.Context(), ml.SystemInfo{}, []ml.DeviceInfo{gpu}, false); err != nil {
+				t.Fatalf("with nothing left to unload: %v", err)
+			}
+		})
 	}
 }
 

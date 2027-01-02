@@ -149,7 +149,7 @@ func TestAvatar(t *testing.T) {
 }
 
 // Auto works with a model in the cloud, or one here with enough parameters
-// and allocated context to review its own calls.
+// that's loaded with enough context to review its own calls, or can be.
 func TestAuto(t *testing.T) {
 	fake := &model{}
 	ts := httptest.NewServer(fake)
@@ -158,22 +158,51 @@ func TestAuto(t *testing.T) {
 	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
 	defer s.Close()
 	for _, tt := range []struct {
-		model      string
-		loaded     int64
-		parameters int64
-		want       bool
+		model           string
+		loaded, longest int64
+		parameters      int64
+		setting         int
+		want            bool
 	}{
-		{"glm-5.4:cloud", 0, 0, true},
-		{"cloud/fake", 0, 32e9, false},
-		{"fake", 128 << 10, 32e9, true},
-		{"fake", 128 << 10, 5.2e9, false},
-		{"fake", 64 << 10, 32e9, false},
-		{"fake", 0, 32e9, false},
+		{"glm-5.4:cloud", 0, 0, 0, 0, true},
+		{"cloud/fake", 0, 0, 32e9, 0, false},
+		{"fake", 128 << 10, 256 << 10, 32e9, 0, true},
+		{"fake", 128 << 10, 256 << 10, 5.2e9, 0, false},
+		{"fake", 64 << 10, 256 << 10, 32e9, 0, false},
+		{"fake", 0, 256 << 10, 32e9, 0, true},
+		{"fake", 0, 256 << 10, 5.2e9, 0, false},
+		{"fake", 0, 256 << 10, 32e9, 64 << 10, false},
+		{"fake", 0, 8 << 10, 32e9, 0, false},
 	} {
 		fake.loaded.Store(tt.loaded)
+		fake.longest.Store(tt.longest)
 		fake.parameters.Store(tt.parameters)
+		handle[Ollama](t, s, "ollama.set", map[string]any{"ollama": map[string]any{"contextLength": tt.setting}})
 		if got := handle[Efforts](t, s, "model.efforts", map[string]string{"model": tt.model}).Auto; got != tt.want {
-			t.Errorf("%s with %d tokens and %d parameters: Auto = %v, want %v", tt.model, tt.loaded, tt.parameters, got, tt.want)
+			t.Errorf("%+v: Auto = %v", tt, got)
+		}
+	}
+}
+
+// A model that will have tools loads with some, as it gets more context then.
+func TestLoadsWithTools(t *testing.T) {
+	fake := &model{}
+	ts := httptest.NewServer(fake)
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	chat := handle[Summary](t, s, "chat.new", nil).ID
+	for _, tt := range []struct{ agent, web bool }{{true, false}, {false, true}, {false, false}} {
+		want := tt.agent || tt.web
+		handle[any](t, s, "prefs.set", map[string]any{"prefs": map[string]bool{"agent": tt.agent, "webSearch": tt.web}})
+		if s.warm("fake"); fake.tools.Load() != want {
+			t.Errorf("%+v: as the person types, loaded with tools = %v", tt, !want)
+		}
+		fake.tools.Store(!want)
+		handle[any](t, s, "chat.send", map[string]string{"id": chat, "text": "hello"})
+		if waitDone(t, s, chat); fake.tools.Load() != want {
+			t.Errorf("%+v: for a message, loaded with tools = %v", tt, !want)
 		}
 	}
 }

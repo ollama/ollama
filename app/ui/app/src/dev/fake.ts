@@ -499,7 +499,6 @@ export function fake(emit: (e: Event) => void) {
     expose: false,
     models: "/Users/alex/.ollama/models",
     contextLength: 0,
-    defaultContextLength: 32768,
     autoUpdate: true,
   };
 

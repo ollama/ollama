@@ -2,36 +2,43 @@
 title: Context length
 ---
 
-Context length is the maximum number of tokens that the model has access to in memory.  
+Context length is how many tokens a model can use at once, including the conversation so far and its reply.
 
-<Note>
-  Ollama defaults to the following context lengths based on VRAM:
-    - < 24 GiB VRAM: 4k context
-    - 24-48 GiB VRAM: 32k context
-    - &gt;= 48 GiB VRAM: 256k context
-</Note>
+With **Auto**, Ollama picks a context length for each model when it loads. Run `ollama ps` to see each model's context length.
 
-Tasks which require large context like web search, agents, and coding tools should be set to at least 64000 tokens.
+**llama.cpp** picks the largest context that fits in free GPU memory, for embedding models too. A model that loads next to another one can take a shorter context so both stay on the GPU. It keeps that context until it reloads.
+
+Ollama aims for at least 4k tokens per request (16k with tools), up to the model's maximum. If there's too little room for that context and all the model's layers, Ollama tries unloading other models one at a time before moving layers to the CPU. Without a GPU, Ollama aims to fit a model and its context in half of system RAM, and the next model in half of what's left.
+
+With **MLX**, the cache grows as the conversation gets longer. On Auto, `ollama ps` shows an estimate of how many tokens fit in memory when the model loads. Longer chats can still work but may slow down.
+
+Web search, agents and coding tools work best with at least 64k tokens. If `ollama ps` shows less, a smaller model leaves more memory for the context.
 
 ## Setting context length
 
-Setting a larger context length will increase the amount of memory required to run a model. Ensure you have enough VRAM available to increase the context length.
+Set `num_ctx` for one request or `OLLAMA_CONTEXT_LENGTH` to change the default. With llama.cpp, each parallel request gets that context, up to the model's maximum. A larger context can move some layers to the CPU and slow down generation.
+
+With MLX, `num_ctx` in a request doesn't load the model again or change what `ollama ps` shows.
+
+For embedding models, the context length limits how much of each input is read. Some take a lot of memory with their full context, so a chat model may not fit next to them. If both load again for every question, set a lower `num_ctx` in the embedding requests, such as 4096.
 
 Cloud models are set to their maximum context length by default.
 
 ### App
 
-Change the slider in the Ollama app under settings to your desired context length.
+Change the slider in the Ollama app under settings to your desired context length, or to **Auto** for the default.
 ![Context length in Ollama app](./images/ollama-settings.png)
 
 ### CLI
-If editing the context length for Ollama is not possible, the context length can also be updated when serving Ollama.  
-```
-OLLAMA_CONTEXT_LENGTH=64000 ollama serve
+
+This starts Ollama with a default context of 32k tokens per request.
+
+```shell
+OLLAMA_CONTEXT_LENGTH=32768 ollama serve
 ```
 
 ### Check allocated context length and model offloading
-For best performance, use the maximum context length for a model, and avoid offloading the model to CPU. Verify the split under `PROCESSOR` using `ollama ps`.
+For best performance, avoid offloading the model to CPU. Verify the split under `PROCESSOR` using `ollama ps`.
 ```
 ollama ps
 ```

@@ -18,7 +18,7 @@ Ollama handles everything automatically:
 4. **Onboarding** — Ollama configures the provider, installs the gateway daemon, sets your model as the primary, and enables OpenClaw's bundled Ollama web search
 5. **Gateway** — Starts in the background and opens the OpenClaw TUI
 
-<Note>OpenClaw requires a larger context window. It is recommended to use a context window of at least 64k tokens if using local models. See [Context length](/context-length) for more information.</Note>
+<Note>With local models, OpenClaw works best with a [context length](/context-length) of 64k or more. Ollama uses the longest one that fits in memory, and `ollama ps` shows it.</Note>
 
 <Note>Previously known as Clawdbot. `ollama launch clawdbot` still works as an alias.</Note>
 

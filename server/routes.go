@@ -12,7 +12,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"math"
 	"math/rand"
 	"net"
 	"net/http"
@@ -22,14 +21,12 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/image/webp"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/auth"
@@ -112,7 +109,6 @@ var mode string = gin.DebugMode
 type Server struct {
 	addr          net.Addr
 	sched         *Scheduler
-	defaultNumCtx int
 	requestLogger *inferenceRequestLogger
 	modelCaches   *modelCaches
 	metrics       metrics.Metrics
@@ -135,26 +131,20 @@ func init() {
 
 var errRequired = errors.New("is required")
 
-func (s *Server) modelOptions(model *Model, requestOpts map[string]any) (api.Options, error) {
-	return s.modelOptionsWithEmbeddingBatchDefault(model, requestOpts, shouldApplyEmbeddingBatchDefault(model, requestOpts))
-}
-
-func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts map[string]any, applyEmbeddingBatchDefault bool) (api.Options, error) {
+func (s *Server) modelOptions(m *Model, requestOpts map[string]any) (api.Options, error) {
 	opts := api.DefaultOptions()
-	if opts.NumCtx == 0 {
-		opts.NumCtx = s.defaultNumCtx
-	}
+	opts.NumBatch = 0 // automatic, unless the model or request sets it
 
 	// api.Options stores defaulted values, so lower layers cannot distinguish
 	// an unset draft_num_predict from the default. Track that while we still
 	// have the raw model/request option maps.
 	draftNumPredictSet := hasOption(requestOpts, "draft_num_predict")
-	if model != nil {
-		draftNumPredictSet = draftNumPredictSet || hasOption(model.Options, "draft_num_predict")
-		if err := opts.FromMap(model.GenerationDefaults); err != nil {
+	if m != nil {
+		draftNumPredictSet = draftNumPredictSet || hasOption(m.Options, "draft_num_predict")
+		if err := opts.FromMap(m.GenerationDefaults); err != nil {
 			return api.Options{}, err
 		}
-		if err := opts.FromMap(model.Options); err != nil {
+		if err := opts.FromMap(m.Options); err != nil {
 			return api.Options{}, err
 		}
 	}
@@ -164,30 +154,16 @@ func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts
 		return api.Options{}, err
 	}
 
-	if applyEmbeddingBatchDefault {
-		opts.NumBatch = llm.DefaultEmbeddingNumBatch
-	}
-
-	if model != nil && model.DraftPath == "" && !draftNumPredictSet {
+	if m != nil && m.DraftPath == "" && !draftNumPredictSet {
 		opts.DraftNumPredict = 0
 	}
 
 	return opts, nil
 }
 
-func shouldApplyEmbeddingBatchDefault(m *Model, requestOpts map[string]any) bool {
-	if m == nil || hasOption(m.Options, "num_batch") || hasOption(requestOpts, "num_batch") {
-		return false
-	}
-	if slices.Contains(m.Config.Capabilities, string(model.CapabilityEmbedding)) {
-		return true
-	}
-	return m.ModelPath != "" && m.CheckCapabilities(model.CapabilityEmbedding) == nil
-}
-
+// hasOption reports whether an option is set. Some clients send null when it isn't.
 func hasOption(opts map[string]any, name string) bool {
-	_, ok := opts[name]
-	return ok
+	return opts[name] != nil
 }
 
 // deprecatedOptions may still be set per request, and reach the runner, but
@@ -200,30 +176,6 @@ func warnDeprecatedOptions(opts map[string]any) {
 			slog.Warn("deprecated option provided", "option", name)
 		}
 	}
-}
-
-func usesAutomaticNumCtx(model *Model, requestOpts map[string]any) bool {
-	if _, ok := requestOpts["num_ctx"]; ok {
-		return false
-	}
-	if model != nil {
-		if _, ok := model.Options["num_ctx"]; ok {
-			return false
-		}
-	}
-	return envconfig.ContextLength() == 0
-}
-
-func usesAutomaticNumBatch(model *Model, requestOpts map[string]any) bool {
-	if _, ok := requestOpts["num_batch"]; ok {
-		return false
-	}
-	if model != nil {
-		if _, ok := model.Options["num_batch"]; ok {
-			return false
-		}
-	}
-	return true
 }
 
 func normalizeRunner(runner string) (string, error) {
@@ -278,18 +230,33 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, fmt.Errorf("%s %w", m.Name, err)
 	}
 
-	numCtxAuto := usesAutomaticNumCtx(m, requestOpts)
-	embeddingBatchDefault := shouldApplyEmbeddingBatchDefault(m, requestOpts)
-	numBatchAuto := usesAutomaticNumBatch(m, requestOpts) && !embeddingBatchDefault
-	opts, err := s.modelOptionsWithEmbeddingBatchDefault(m, requestOpts, embeddingBatchDefault)
+	opts, err := s.modelOptions(m, requestOpts)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+
+	loadOpts := opts
+	if m.IsMLX() && hasOption(requestOpts, "num_ctx") {
+		// It takes any length, so load it with the default. The num_ctx of one request
+		// doesn't matter to others, or to agents that ask how much context there is.
+		defaults, err := s.modelOptions(m, nil)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		loadOpts.NumCtx = defaults.NumCtx
+	}
+	numCtxAuto := loadOpts.NumCtx <= 0 // not set by the request, the model or OLLAMA_CONTEXT_LENGTH
+	if loadOpts.NumCtx <= 0 {
+		loadOpts.NumCtx = minAutoContext
+		if slices.Contains(caps, model.CapabilityTools) {
+			loadOpts.NumCtx = minAutoContextTools
+		}
 	}
 
 	req := metrics.FromContext(ctx)
 	ready := req.Wait()
 	defer ready()
-	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
+	runnerCh, errCh := s.sched.getRunner(ctx, m, loadOpts, keepAlive, numCtxAuto, shift)
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:
@@ -302,6 +269,11 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, ctx.Err()
 	}
 
+	if numCtxAuto && !m.IsMLX() {
+		if numCtx := runner.llama.ContextLength(); numCtx > 0 {
+			opts.NumCtx = numCtx
+		}
+	}
 	return runner.llama, m, &opts, nil
 }
 
@@ -1156,15 +1128,6 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		req.Runner = runner
 	}
 
-	// embedInput is one item from the input list: its text plus whatever
-	// media blobs it carries. Items without media go through the plain
-	// text embed path; items with media go through the runner's media-aware
-	// embed.
-	type embedInput struct {
-		text  string
-		media [][]byte
-	}
-
 	var input []embedInput
 
 	// parseMultimodalItem reads one map-shaped input item. Any of "text",
@@ -1245,12 +1208,12 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
-	r, m, opts, err := s.scheduleRunnerForModel(c.Request.Context(), m, []model.Capability{}, req.Options, req.KeepAlive, nil)
+	ctx := c.Request.Context()
+	e, err := s.newEmbedder(ctx, m, req.Options, req.KeepAlive, req.Truncate == nil || *req.Truncate)
 	if err != nil {
 		handleScheduleError(c, req.Model, err)
 		return
 	}
-
 	checkpointLoaded := time.Now()
 
 	if len(input) == 0 {
@@ -1258,166 +1221,13 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
-
-	adjustTokenLimit := func(tokens []int, limit int) int {
-		if bos := m.metadata.Int("tokenizer.ggml.bos_token_id"); len(tokens) > 0 && tokens[0] != int(bos) && m.metadata.Bool("add_bos_token", true) {
-			limit--
+	embeddings, tokens, err := e.embed(ctx, input)
+	for i := range embeddings {
+		if embeddings[i], err = e.resize(embeddings[i], req.Dimensions); err != nil {
+			break
 		}
-		if eos := m.metadata.Int("tokenizer.ggml.eos_token_id"); len(tokens) > 0 && tokens[len(tokens)-1] != int(eos) && m.metadata.Bool("add_eos_token", true) {
-			limit--
-		}
-		return limit
 	}
-
-	inputTokensAndContext := func(text string) ([]int, int, error) {
-		tokens, err := r.Tokenize(ctx, text)
-		if err != nil {
-			return nil, 0, err
-		}
-
-		// GGUF metadata carries the GGUF context length; safetensors (MLX)
-		// models never populate ggufMetadata, so fall back to the manifest
-		// config's context_length written by create/ from the HF config.
-		ctxLen := int(m.metadata.Int("context_length"))
-		if ctxLen == 0 && m.Config.ModelFormat == "safetensors" {
-			ctxLen = m.Config.ContextLen
-		}
-		if opts.NumCtx > 0 {
-			ctxLen = min(opts.NumCtx, ctxLen)
-		}
-
-		return tokens, adjustTokenLimit(tokens, ctxLen), nil
-	}
-
-	truncateInputToLimit := func(text string, limit int) (string, bool, error) {
-		tokens, ctxLen, err := inputTokensAndContext(text)
-		if err != nil {
-			return "", false, err
-		}
-		if limit > 0 {
-			ctxLen = min(ctxLen, adjustTokenLimit(tokens, limit))
-		}
-
-		if ctxLen <= 0 {
-			return "", false, fmt.Errorf("input after truncation exceeds maximum context length")
-		}
-		if len(tokens) <= ctxLen {
-			return text, false, nil
-		}
-
-		truncated, err := r.Detokenize(ctx, tokens[:ctxLen])
-		if err != nil {
-			return "", false, err
-		}
-		return truncated, true, nil
-	}
-
-	truncateInput := func(text string) (string, bool, error) {
-		return truncateInputToLimit(text, 0)
-	}
-
-	embedWithRetry := func(item embedInput) ([]float32, int, error) {
-		text := item.text
-		if req.Truncate != nil && !*req.Truncate {
-			tokens, ctxLen, err := inputTokensAndContext(text)
-			if err != nil {
-				return nil, 0, err
-			}
-			if ctxLen <= 0 {
-				return nil, 0, fmt.Errorf("input after truncation exceeds maximum context length")
-			}
-			if len(tokens) > ctxLen {
-				return nil, 0, api.StatusError{
-					StatusCode:   http.StatusBadRequest,
-					ErrorMessage: "the input length exceeds the context length",
-				}
-			}
-		} else {
-			var err error
-			text, _, err = truncateInput(text)
-			if err != nil {
-				return nil, 0, err
-			}
-		}
-
-		emb, tokCount, err := r.Embedding(ctx, text, item.media)
-		if err == nil {
-			return emb, tokCount, nil
-		}
-
-		// Only a runner 413 (input over context length) justifies a truncation
-		// retry. Everything else — 400 media validation, marker mismatches,
-		// malformed payloads — belongs to the caller unchanged.
-		var serr api.StatusError
-		if !errors.As(err, &serr) || serr.StatusCode != http.StatusRequestEntityTooLarge {
-			return nil, 0, err
-		}
-		if req.Truncate != nil && !*req.Truncate {
-			return nil, 0, err
-		}
-
-		truncated, ok, terr := truncateInputToLimit(text, opts.NumBatch)
-		if terr != nil {
-			return nil, 0, terr
-		}
-		if !ok {
-			// Nothing to truncate. For plain text that means the runner
-			// rejected input the server-side limit accepted (e.g. a
-			// physical-batch clamp), so keep the truncation-family error the
-			// API contract encodes. For media items the overflow came from
-			// media expansion past the text the truncator sees, so the
-			// runner's 413 is the honest error.
-			if len(item.media) == 0 {
-				return nil, 0, fmt.Errorf("input exceeds maximum context length and cannot be truncated further")
-			}
-			return nil, 0, err
-		}
-
-		return r.Embedding(ctx, truncated, item.media)
-	}
-
-	var g errgroup.Group
-	embeddings := make([][]float32, len(input))
-	var totalTokens uint64
-	for i, item := range input {
-		g.Go(func() error {
-			embedding, tokenCount, err := embedWithRetry(item)
-			if err != nil {
-				return err
-			}
-			// TODO: this first normalization should be done by the model
-			embedding, err = normalize(embedding)
-			if err != nil {
-				return err
-			}
-			if req.Dimensions > 0 {
-				if req.Dimensions > len(embedding) {
-					return fmt.Errorf("dimensions %d exceeds embedding length %d", req.Dimensions, len(embedding))
-				}
-				// If the runner declares a trained matryoshka set, restrict to it.
-				if ed, ok := r.(interface{ EmbeddingDimensions() []int }); ok {
-					if valid := ed.EmbeddingDimensions(); len(valid) > 0 && !slices.Contains(valid, req.Dimensions) {
-						return api.StatusError{
-							StatusCode:   http.StatusBadRequest,
-							ErrorMessage: fmt.Sprintf("dimensions %d not supported by this model; valid values are %v", req.Dimensions, valid),
-						}
-					}
-				}
-				if req.Dimensions < len(embedding) {
-					embedding, err = normalize(embedding[:req.Dimensions])
-					if err != nil {
-						return err
-					}
-				}
-			}
-			embeddings[i] = embedding
-			atomic.AddUint64(&totalTokens, uint64(tokenCount))
-			return nil
-		})
-	}
-
-	if err := g.Wait(); err != nil {
+	if err != nil {
 		s.sched.expireRunnersForRuntimeOOM(m, err)
 		var serr api.StatusError
 		if errors.As(err, &serr) {
@@ -1433,31 +1243,15 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return
 	}
 
-	metrics.FromContext(ctx).Done(int(totalTokens), 0, 0, 0)
+	metrics.FromContext(ctx).Done(tokens, 0, 0, 0)
 	resp := api.EmbedResponse{
 		Model:           req.Model,
 		Embeddings:      embeddings,
 		TotalDuration:   time.Since(checkpointStart),
 		LoadDuration:    checkpointLoaded.Sub(checkpointStart),
-		PromptEvalCount: int(totalTokens),
+		PromptEvalCount: tokens,
 	}
 	c.JSON(http.StatusOK, resp)
-}
-
-func normalize(vec []float32) ([]float32, error) {
-	var sum float32
-	for _, v := range vec {
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return nil, errors.New("embedding contains NaN or Inf values")
-		}
-		sum += v * v
-	}
-
-	norm := float32(1.0 / max(math.Sqrt(float64(sum)), 1e-12))
-	for i := range vec {
-		vec[i] *= norm
-	}
-	return vec, nil
 }
 
 func (s *Server) EmbeddingsHandler(c *gin.Context) {
@@ -1490,9 +1284,13 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 		req.Runner = runner
 	}
 
-	name := modelRef.Name
-
-	r, m, _, err := s.scheduleRunner(c.Request.Context(), name.String(), req.Runner, []model.Capability{}, req.Options, req.KeepAlive, nil)
+	m, err := s.getExistingModelForRunner(modelRef.Name.String(), req.Runner)
+	if err != nil {
+		handleScheduleError(c, req.Model, err)
+		return
+	}
+	ctx := c.Request.Context()
+	e, err := s.newEmbedder(ctx, m, req.Options, req.KeepAlive, false)
 	if err != nil {
 		handleScheduleError(c, req.Model, err)
 		return
@@ -1504,21 +1302,21 @@ func (s *Server) EmbeddingsHandler(c *gin.Context) {
 		return
 	}
 
-	embedding, tokenCount, err := r.Embedding(c.Request.Context(), req.Prompt, nil)
+	embeddings, tokens, err := e.embed(ctx, []embedInput{{text: req.Prompt}})
 	if err != nil {
 		s.sched.expireRunnersForRuntimeOOM(m, err)
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": strings.TrimSpace(err.Error())})
 		return
 	}
 
-	metrics.FromContext(c.Request.Context()).Done(tokenCount, 0, 0, 0)
-	var e []float64
-	for _, v := range embedding {
-		e = append(e, float64(v))
+	metrics.FromContext(ctx).Done(tokens, 0, 0, 0)
+	var embedding []float64
+	for _, v := range embeddings[0] {
+		embedding = append(embedding, float64(v))
 	}
 
 	resp := api.EmbeddingResponse{
-		Embedding: e,
+		Embedding: embedding,
 	}
 	c.JSON(http.StatusOK, resp)
 }
@@ -1901,7 +1699,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 // An automatic context may be reduced when the model is loaded. Its target,
 // or an allocation made for a different request, is not a usable fixed limit.
 func (s *Server) localServingContextLength(m *Model, requestOpts map[string]any) int {
-	if m == nil || m.Config.RemoteHost != "" || m.Config.ModelFormat != "gguf" || usesAutomaticNumCtx(m, requestOpts) {
+	if m == nil || m.Config.RemoteHost != "" || m.Config.ModelFormat != "gguf" {
 		return 0
 	}
 	opts, err := s.modelOptions(m, requestOpts)
@@ -2647,23 +2445,6 @@ func Serve(ln net.Listener) error {
 	// This will log warnings to the log in case we have problems with detected GPUs
 	gpus := discover.GPUDevices(ctx, nil)
 	discover.LogDetails(gpus)
-
-	var totalVRAM uint64
-	for _, gpu := range gpus {
-		totalVRAM += gpu.TotalMemory - envconfig.GpuOverhead()
-	}
-
-	// Set default context based on VRAM tier
-	// Use slightly lower thresholds (47/23 GiB vs. 48/24 GiB) to account for small differences in the exact value
-	switch {
-	case totalVRAM >= 47*format.GibiByte:
-		s.defaultNumCtx = 262144
-	case totalVRAM >= 23*format.GibiByte:
-		s.defaultNumCtx = 32768
-	default:
-		s.defaultNumCtx = 4096
-	}
-	slog.Info("vram-based default context", "total_vram", format.HumanBytes2(totalVRAM), "default_num_ctx", s.defaultNumCtx)
 
 	err = srvr.Serve(ln)
 	// If server is closed from the signal handler, wait for the ctx to be done

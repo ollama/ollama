@@ -45,12 +45,12 @@ func (s *Server) auto(ctx context.Context, model string) bool {
 	}
 	window, allocated := s.chats.window(ctx, show, model, false)
 	if allocated == 0 {
-		// It isn't loaded, so this is what it will be loaded with.
-		o, err := s.ollama(ctx)
+		// It isn't loaded, so this is the most it can be loaded with.
+		o, err := s.ollama()
 		if err != nil {
 			return false
 		}
-		allocated = min(window, cmp.Or(o.ContextLength, o.DefaultContextLength))
+		allocated = min(window, cmp.Or(o.ContextLength, window))
 	}
 	return agent.DefaultReviewer(model, false, allocated, show) != ""
 }
@@ -221,15 +221,14 @@ type Ollama struct {
 	Models        string `json:"models"`
 	ModelsDefault bool   `json:"modelsDefault,omitempty"`
 	// ContextLength is how much of a conversation models see, or 0 for the
-	// default for this computer, DefaultContextLength.
-	ContextLength        int `json:"contextLength"`
-	DefaultContextLength int `json:"defaultContextLength,omitempty"`
+	// most that fits in memory.
+	ContextLength int `json:"contextLength"`
 	// AutoUpdate downloads updates when they're out.
 	AutoUpdate bool `json:"autoUpdate"`
 }
 
 // ollama returns how Ollama runs.
-func (s *Server) ollama(ctx context.Context) (Ollama, error) {
+func (s *Server) ollama() (Ollama, error) {
 	settings, err := s.Store.Settings()
 	if err != nil {
 		return Ollama{}, err
@@ -238,13 +237,7 @@ func (s *Server) ollama(ctx context.Context) (Ollama, error) {
 	if err != nil {
 		return Ollama{}, err
 	}
-	o := ollamaSettings(settings, disabled, source)
-	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-	if info, err := logged(ctx); err == nil {
-		o.DefaultContextLength = info.DefaultContextLength
-	}
-	return o, nil
+	return ollamaSettings(settings, disabled, source), nil
 }
 
 func ollamaSettings(settings store.Settings, disabled bool, source string) Ollama {
