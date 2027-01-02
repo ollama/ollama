@@ -84,7 +84,7 @@ curl http://localhost:11434/api/generate -d '{
 
 ##### Response
 
-A stream of JSON objects is returned:
+A stream of JSON objects in [JSON Lines](https://jsonlines.org/) format is returned, with one JSON object per line:
 
 ```json
 {
@@ -548,7 +548,7 @@ curl http://localhost:11434/api/chat -d '{
 
 ##### Response
 
-A stream of JSON objects is returned:
+A stream of JSON objects in [JSON Lines](https://jsonlines.org/) format is returned, with one JSON object per line:
 
 ```json
 {
@@ -621,7 +621,7 @@ curl http://localhost:11434/api/chat -d '{
 
 ##### Response
 
-A stream of JSON objects is returned:
+A stream of JSON objects in [JSON Lines](https://jsonlines.org/) format is returned, with one JSON object per line:
 
 ```json
 {
@@ -849,7 +849,7 @@ curl http://localhost:11434/api/chat -d '{
 
 ##### Response
 
-A stream of JSON objects is returned:
+A stream of JSON objects in [JSON Lines](https://jsonlines.org/) format is returned, with one JSON object per line:
 
 ```json
 {
@@ -1229,7 +1229,7 @@ curl http://localhost:11434/api/create -d '{
 
 ##### Response
 
-A stream of JSON objects is returned:
+A stream of JSON objects in [JSON Lines](https://jsonlines.org/) format is returned, with one JSON object per line:
 
 ```json
 {"status":"reading model metadata"}
@@ -1262,7 +1262,7 @@ curl http://localhost:11434/api/create -d '{
 
 ##### Response
 
-A stream of JSON objects is returned:
+A stream of JSON objects in [JSON Lines](https://jsonlines.org/) format is returned, with one JSON object per line:
 
 ```json
 {"status":"parsing GGUF"}
@@ -1293,7 +1293,7 @@ curl http://localhost:11434/api/create -d '{
 
 ##### Response
 
-A stream of JSON objects is returned:
+A stream of JSON objects in [JSON Lines](https://jsonlines.org/) format is returned, with one JSON object per line:
 
 ```shell
 {"status":"importing fred (2 tensors)"}
@@ -1554,7 +1554,7 @@ curl http://localhost:11434/api/pull -d '{
 
 #### Response
 
-If `stream` is not specified, or set to `true`, a stream of JSON objects is returned:
+If `stream` is not specified, or set to `true`, a stream of JSON objects in [JSON Lines](https://jsonlines.org/) format is returned, with one JSON object per line:
 
 The first object is the manifest:
 
@@ -1626,7 +1626,7 @@ curl http://localhost:11434/api/push -d '{
 
 #### Response
 
-If `stream` is not specified, or set to `true`, a stream of JSON objects is returned:
+If `stream` is not specified, or set to `true`, a stream of JSON objects in [JSON Lines](https://jsonlines.org/) format is returned, with one JSON object per line:
 
 ```json
 { "status": "retrieving manifest" }
