@@ -673,7 +673,7 @@ func llamaServerLibraryPaths(exe string, gpuLibs []string, envUpdates map[string
 			addPath(dir)
 		}
 	}
-	return adjustPlatformLibraryPaths(libraryPaths, gpuLibs)
+	return adjustPlatformLibraryPaths(libraryPaths, gpuLibs, envUpdates)
 }
 
 func findLlamaServerGPUBackend(dir string) string {

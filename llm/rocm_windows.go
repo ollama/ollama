@@ -15,27 +15,13 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var (
-	windowsROCmRuntimeDLLNames          = []string{"amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"}
-	windowsROCmRuntimeCompanionDLLNames = map[string][]string{
-		"amdhip64_7.dll": {"amd_comgr_3.dll"},
-		"amdhip64_6.dll": {"amd_comgr_2.dll"},
-		"amdhip64.dll":   {"amd_comgr.dll"},
-	}
-)
+const windowsROCmHIPEnv = "OLLAMA_ROCM_HIP"
 
-type windowsROCmRuntimeDLL struct {
-	path         string
-	source       string
-	name         string
-	bundledPath  string
-	bundledVer   windowsFileVersion
-	bundledVerOK bool
-	systemPath   string
-	systemVer    windowsFileVersion
-	systemVerOK  bool
-	systemDir    string
-	bundledDir   string
+// In preference order. Each HIP major uses a specific COMGR DLL.
+var windowsROCmDLLs = []struct{ hip, comgr string }{
+	{"amdhip64_7.dll", "amd_comgr_3.dll"},
+	{"amdhip64_6.dll", "amd_comgr_2.dll"},
+	{"amdhip64.dll", "amd_comgr.dll"},
 }
 
 type windowsFileVersion struct {
@@ -48,174 +34,89 @@ type windowsVersionTranslation struct {
 	codePage uint16
 }
 
-func WindowsROCmRuntimeDLLPath(libDirs []string) (string, error) {
-	choice, err := windowsROCmRuntimeDLLChoice(libDirs)
-	if err != nil {
-		return "", err
+func adjustPlatformLibraryPaths(paths, gpuLibs []string, env map[string]string) []string {
+	// Windows searches System32 before PATH for dependencies of ggml-hip.
+	// Pass the choice to llama-server so it can load HIP before GGML does.
+	env[windowsROCmHIPEnv] = ""
+	backend := env["GGML_BACKEND_PATH"]
+	switch strings.ToLower(filepath.Base(backend)) {
+	case "ggml-hip.dll", "libggml-hip.dll":
+		path, _, err := WindowsROCmRuntimeDLLs(filepath.Dir(backend))
+		if err != nil {
+			slog.Debug("Windows ROCm runtime selection unavailable", "error", err)
+		} else {
+			env[windowsROCmHIPEnv] = path
+		}
 	}
-	return choice.path, nil
-}
-
-func adjustPlatformLibraryPaths(paths, gpuLibs []string) []string {
-	paths = adjustWindowsROCmLibraryPaths(paths, gpuLibs)
 	return adjustWindowsVulkanLibraryPaths(paths, gpuLibs)
 }
 
-func adjustWindowsROCmLibraryPaths(paths, gpuLibs []string) []string {
-	rocmDir := firstWindowsROCmLibDir(gpuLibs)
-	if rocmDir == "" {
-		return paths
-	}
-
-	choice, err := windowsROCmRuntimeDLLChoice(gpuLibs)
+// WindowsROCmRuntimeDLLs returns the absolute HIP and COMGR paths for a GGML
+// backend. Consider only that backend's directory and the Windows driver.
+func WindowsROCmRuntimeDLLs(backendDir string) (hip, comgr string, err error) {
+	backendDir, err = filepath.Abs(backendDir)
 	if err != nil {
-		slog.Debug("windows ROCm runtime selection unavailable", "error", err)
-		return paths
+		return "", "", err
 	}
-
-	slog.Debug("selected windows ROCm runtime",
-		"runtime_source", choice.source,
-		"name", choice.name,
-		"path", choice.path,
-		"bundled", choice.bundledPath,
-		"bundled_version", choice.bundledVer.String(),
-		"system", choice.systemPath,
-		"system_version", choice.systemVer.String(),
-	)
-
-	if choice.source != "system" || choice.systemDir == "" {
-		return paths
-	}
-
-	before := choice.bundledDir
-	if before == "" {
-		before = rocmDir
-	}
-
-	return insertPathBefore(paths, choice.systemDir, before)
-}
-
-// AMD's Windows driver also ships ROCm runtime DLLs in System32. Within the
-// same DLL name/major, use the newer driver or bundled copy; never search the
-// ROCm SDK installation paths.
-func windowsROCmRuntimeDLLChoice(libDirs []string) (windowsROCmRuntimeDLL, error) {
 	systemDir, err := windows.GetSystemDirectory()
 	if err != nil {
-		return windowsROCmRuntimeDLL{}, err
+		return "", "", err
 	}
-	systemDir = filepath.Clean(systemDir)
-
-	for _, name := range windowsROCmRuntimeDLLNames {
-		bundledPath := firstExistingFile(libDirs, name)
-		if bundledPath == "" {
-			continue
-		}
-
-		choice := windowsROCmRuntimeDLL{
-			path:        bundledPath,
-			source:      "bundled",
-			name:        name,
-			bundledPath: bundledPath,
-			bundledDir:  filepath.Dir(bundledPath),
-			systemPath:  filepath.Join(systemDir, name),
-			systemDir:   systemDir,
-		}
-		choice.bundledVer, choice.bundledVerOK = readWindowsFileVersion(choice.bundledPath)
-		if fileExists(choice.systemPath) {
-			choice.systemVer, choice.systemVerOK = readWindowsFileVersion(choice.systemPath)
-			if choice.systemVerOK && choice.bundledVerOK && choice.systemVer.Compare(choice.bundledVer) > 0 {
-				choice.path = choice.systemPath
-				choice.source = "system"
-			}
-		}
-		if choice.source == "system" && !systemROCmCompanionDLLsCompatible(libDirs, choice.name, choice.systemDir) {
-			choice.path = choice.bundledPath
-			choice.source = "bundled"
-		}
-		return choice, nil
-	}
-
-	for _, name := range windowsROCmRuntimeDLLNames {
-		path := filepath.Join(systemDir, name)
-		if !fileExists(path) {
-			continue
-		}
-		choice := windowsROCmRuntimeDLL{
-			path:       path,
-			source:     "system",
-			name:       name,
-			systemPath: path,
-			systemDir:  systemDir,
-		}
-		choice.systemVer, choice.systemVerOK = readWindowsFileVersion(path)
-		return choice, nil
-	}
-
-	return windowsROCmRuntimeDLL{}, errors.New("no amdhip64 runtime DLL found")
+	return windowsROCmRuntimeDLLs(backendDir, systemDir, readWindowsFileVersion)
 }
 
-func systemROCmCompanionDLLsCompatible(libDirs []string, runtimeName, systemDir string) bool {
-	for _, name := range windowsROCmRuntimeCompanionDLLNames[strings.ToLower(runtimeName)] {
-		bundledPath := firstExistingFile(libDirs, name)
-		if bundledPath == "" {
+// The bundled HIP name determines the ABI the backend imports. Only consider
+// the same name from the driver, never a runtime from PATH or an SDK.
+func windowsROCmRuntimeDLLs(
+	backendDir, systemDir string,
+	version func(string) (windowsFileVersion, bool),
+) (hip, comgr string, err error) {
+	for _, dll := range windowsROCmDLLs {
+		bundled := filepath.Join(backendDir, dll.hip)
+		if !fileExists(bundled) {
 			continue
 		}
+		system := filepath.Join(systemDir, dll.hip)
+		preferred := bundled
+		bundledVer, bundledOK := version(bundled)
+		systemVer, systemOK := version(system)
+		if bundledOK && systemOK && systemVer.Compare(bundledVer) > 0 &&
+			systemCOMGRCompatible(backendDir, systemDir, dll.comgr, version) {
+			preferred = system
+		}
+		slog.Debug("preferred Windows ROCm runtime", "path", preferred,
+			"bundled_version", bundledVer.String(), "system_version", systemVer.String())
+		return preferred, filepath.Join(filepath.Dir(preferred), dll.comgr), nil
+	}
 
-		systemPath := filepath.Join(systemDir, name)
-		if !fileExists(systemPath) {
-			slog.Debug("keeping bundled ROCm runtime because system companion DLL is missing",
-				"name", name, "bundled", bundledPath, "system", systemPath)
-			return false
+	for _, dll := range windowsROCmDLLs {
+		hip = filepath.Join(systemDir, dll.hip)
+		comgr = filepath.Join(systemDir, dll.comgr)
+		if fileExists(hip) && fileExists(comgr) {
+			slog.Debug("preferred Windows ROCm runtime", "path", hip)
+			return hip, comgr, nil
 		}
+	}
+	return "", "", errors.New("no HIP and COMGR runtime pair found")
+}
 
-		bundledVer, bundledOK := readWindowsFileVersion(bundledPath)
-		systemVer, systemOK := readWindowsFileVersion(systemPath)
-		if !bundledOK || !systemOK {
-			slog.Debug("keeping bundled ROCm runtime because companion DLL version is unavailable",
-				"name", name, "bundled", bundledPath, "system", systemPath)
-			return false
-		}
-		if systemVer.Compare(bundledVer) < 0 {
-			slog.Debug("keeping bundled ROCm runtime because system companion DLL is older",
-				"name", name,
-				"bundled", bundledPath,
-				"bundled_version", bundledVer.String(),
-				"system", systemPath,
-				"system_version", systemVer.String(),
-			)
-			return false
-		}
+func systemCOMGRCompatible(bundledDir, systemDir, name string, version func(string) (windowsFileVersion, bool)) bool {
+	system := filepath.Join(systemDir, name)
+	if !fileExists(system) {
+		slog.Debug("keeping bundled ROCm runtime because system COMGR is missing", "path", system)
+		return false
+	}
+
+	// Some bundled COMGR builds have no version resource. That alone
+	// shouldn't rule out a newer HIP with a matching driver COMGR.
+	bundledVer, bundledOK := version(filepath.Join(bundledDir, name))
+	systemVer, systemOK := version(system)
+	if !systemOK || (bundledOK && systemVer.Compare(bundledVer) < 0) {
+		slog.Debug("keeping bundled ROCm runtime because system COMGR is unversioned or older",
+			"bundled_version", bundledVer.String(), "system_version", systemVer.String())
+		return false
 	}
 	return true
-}
-
-func firstWindowsROCmLibDir(libDirs []string) string {
-	for _, dir := range libDirs {
-		if dir == "" {
-			continue
-		}
-		base := strings.ToLower(filepath.Base(dir))
-		if strings.Contains(base, "rocm") || strings.Contains(base, "hip") {
-			return filepath.Clean(dir)
-		}
-		if fileExists(filepath.Join(dir, "ggml-hip.dll")) || fileExists(filepath.Join(dir, "libggml-hip.dll")) {
-			return filepath.Clean(dir)
-		}
-	}
-	return ""
-}
-
-func firstExistingFile(dirs []string, name string) string {
-	for _, dir := range dirs {
-		if dir == "" {
-			continue
-		}
-		path := filepath.Join(dir, name)
-		if fileExists(path) {
-			return filepath.Clean(path)
-		}
-	}
-	return ""
 }
 
 func insertPathBefore(paths []string, insert, before string) []string {
