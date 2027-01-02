@@ -665,12 +665,20 @@ func (c *Openclaw) Edit(models []LaunchModel) error {
 		return err
 	}
 
-	// Read into map[string]any to preserve unknown fields
+	// Read into map[string]any to preserve unknown fields. OpenClaw accepts
+	// JSON5 (comments, trailing commas, unquoted keys); never replace a config
+	// we can't parse.
 	config := make(map[string]any)
-	if data, err := os.ReadFile(configPath); err == nil {
-		_ = json.Unmarshal(data, &config)
-	} else if data, err := os.ReadFile(legacyPath); err == nil {
-		_ = json.Unmarshal(data, &config)
+	readPath := configPath
+	raw, readErr := os.ReadFile(configPath)
+	if readErr != nil {
+		readPath = legacyPath
+		raw, readErr = os.ReadFile(legacyPath)
+	}
+	if readErr == nil && strings.TrimSpace(string(raw)) != "" {
+		if err := json.Unmarshal(raw, &config); err != nil {
+			return fmt.Errorf("failed to parse config: %w, at: %s (ollama launch reads this file as plain JSON; if it uses JSON5 comments, trailing commas or unquoted keys, convert it to plain JSON or move it aside)", err, readPath)
+		}
 	}
 
 	// Navigate/create: models.providers.ollama (preserving other providers)
