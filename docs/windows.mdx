@@ -30,10 +30,11 @@ The Ollama install does not require Administrator, and installs in your home dir
 
 ### Changing Install Location
 
-To install the Ollama application in a location different than your home directory, start the installer with the following flag
+Open PowerShell in the folder containing `OllamaSetup.exe`. To install the application in a different directory, pass the destination as a single argument so paths containing spaces work:
 
 ```powershell
-OllamaSetup.exe /DIR="d:\some\location"
+# Run the installer from the current directory with a custom destination.
+.\OllamaSetup.exe "/DIR=D:\Local Apps\Ollama"
 ```
 
 ### Changing Model Location
