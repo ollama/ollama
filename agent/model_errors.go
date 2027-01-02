@@ -35,7 +35,8 @@ func isTransientModelError(err error) bool {
 		case http.StatusRequestTimeout, http.StatusTooManyRequests:
 			return true
 		}
-		return statusErr.StatusCode >= 500
+		// Parse failures have their own correction limit in runModelStep.
+		return statusErr.StatusCode >= 500 && !isToolCallParseError(statusErr)
 	}
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) {
 		return true
