@@ -321,6 +321,7 @@ console.log(response.message.content);
 - [Serene Pub](https://github.com/doolijb/serene-pub) - AI roleplaying app
 - [Mayan EDMS](https://gitlab.com/mayan-edms/mayan-edms) - Document management with Ollama workflows
 - [TagSpaces](https://www.tagspaces.org) - File management with [AI tagging](https://docs.tagspaces.org/ai/)
+- [Ollama settings builder](https://github.com/Th3BatA/ollama-settings-builder) - Web page that writes the commands to save Ollama settings on Mac, Windows, Linux and Docker
 
 ### Observability & Monitoring
 
