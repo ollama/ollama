@@ -203,8 +203,8 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 			t.Fatalf("expected upstream path /api/generate, got %q", capture.path)
 		}
 
-		if !strings.Contains(capture.body, `"model":"kimi-k2.5"`) {
-			t.Fatalf("expected normalized model in upstream body, got %q", capture.body)
+		if !strings.Contains(capture.body, `"model":"kimi-k2.5:cloud"`) {
+			t.Fatalf("expected :cloud suffix in upstream body, got %q", capture.body)
 		}
 		if strings.Contains(capture.body, `"runner"`) {
 			t.Fatalf("expected local-only runner to be omitted from upstream body, got %q", capture.body)
@@ -235,7 +235,7 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 		local := httptest.NewServer(router)
 		defer local.Close()
 
-		reqBody := `{"model":"kimi-k2.5:cloud","messages":[{"role":"user","content":"hello"}],"stream":false,"runner":"bad"}`
+		reqBody := `{"model":"kimi-k2.5:latest:cloud","messages":[{"role":"user","content":"hello"}],"stream":false,"runner":"bad"}`
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, local.URL+"/api/chat", bytes.NewBufferString(reqBody))
 		if err != nil {
 			t.Fatal(err)
@@ -260,8 +260,8 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 			t.Fatalf("expected upstream path /api/chat, got %q", capture.path)
 		}
 
-		if !strings.Contains(capture.body, `"model":"kimi-k2.5"`) {
-			t.Fatalf("expected normalized model in upstream body, got %q", capture.body)
+		if !strings.Contains(capture.body, `"model":"kimi-k2.5:latest:cloud"`) {
+			t.Fatalf("expected :cloud suffix in upstream body, got %q", capture.body)
 		}
 		if strings.Contains(capture.body, `"runner"`) {
 			t.Fatalf("expected local-only runner to be omitted from upstream body, got %q", capture.body)
@@ -400,6 +400,33 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 		}
 	})
 
+	for _, tt := range []struct{ path, want string }{
+		{"/v1/completions", "test-model:latest:cloud"},
+		{"/v1/responses", "test-model:latest:cloud"},
+		{"/v1/embeddings", "test-model:latest"},
+		{"/v1/systemone", "test-model:latest"},
+	} {
+		t.Run(tt.path, func(t *testing.T) {
+			upstream, capture := newUpstream(t, `{}`)
+			defer upstream.Close()
+			withCloudProxyBaseURL(t, upstream.URL)
+			router, err := new(Server).GenerateRoutes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(`{"model":"test-model:latest:cloud","input":"hello"}`))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", w.Code, w.Body)
+			}
+			if got, _ := extractModelField([]byte(capture.body)); got != tt.want {
+				t.Fatalf("forwarded model = %q, want %q", got, tt.want)
+			}
+		})
+	}
+
 	t.Run("v1 chat completions bypasses conversion", func(t *testing.T) {
 		upstreamResponse := `{"id":"chatcmpl_test","object":"chat.completion","usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":9},"completion_tokens":3,"total_tokens":15}}`
 		upstream, capture := newUpstream(t, upstreamResponse)
@@ -447,8 +474,8 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 			t.Fatalf("expected original OpenAI request body, got %q", capture.body)
 		}
 
-		if !strings.Contains(capture.body, `"model":"gpt-oss:120b"`) {
-			t.Fatalf("expected normalized model in upstream body, got %q", capture.body)
+		if !strings.Contains(capture.body, `"model":"gpt-oss:120b:cloud"`) {
+			t.Fatalf("expected :cloud suffix in upstream body, got %q", capture.body)
 		}
 
 		if strings.Contains(capture.body, `"options"`) {
@@ -503,8 +530,8 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 			t.Fatalf("expected original OpenAI request body, got %q", capture.body)
 		}
 
-		if !strings.Contains(capture.body, `"model":"gpt-oss:120b"`) {
-			t.Fatalf("expected normalized model in upstream body, got %q", capture.body)
+		if !strings.Contains(capture.body, `"model":"gpt-oss:120b:cloud"`) {
+			t.Fatalf("expected :cloud suffix in upstream body, got %q", capture.body)
 		}
 
 		if strings.Contains(capture.body, `"options"`) {
@@ -558,8 +585,8 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 			t.Fatalf("expected original Anthropic request body, got %q", capture.body)
 		}
 
-		if !strings.Contains(capture.body, `"model":"kimi-k2.5"`) {
-			t.Fatalf("expected normalized model in upstream body, got %q", capture.body)
+		if !strings.Contains(capture.body, `"model":"kimi-k2.5:cloud"`) {
+			t.Fatalf("expected :cloud suffix in upstream body, got %q", capture.body)
 		}
 
 		if strings.Contains(capture.body, `"options"`) {
@@ -609,8 +636,8 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 			t.Fatalf("expected original Anthropic request body, got %q", capture.body)
 		}
 
-		if !strings.Contains(capture.body, `"model":"kimi-k2.5:latest"`) {
-			t.Fatalf("expected normalized model in upstream body, got %q", capture.body)
+		if !strings.Contains(capture.body, `"model":"kimi-k2.5:latest:cloud"`) {
+			t.Fatalf("expected :cloud suffix in upstream body, got %q", capture.body)
 		}
 
 		if strings.Contains(capture.body, `"options"`) {
@@ -662,8 +689,8 @@ func TestExplicitCloudPassthroughAPIAndV1(t *testing.T) {
 			t.Fatalf("expected upstream path /api/chat for web_search fallback, got %q", capture.path)
 		}
 
-		if !strings.Contains(capture.body, `"model":"gpt-oss:120b"`) {
-			t.Fatalf("expected normalized model in upstream body, got %q", capture.body)
+		if !strings.Contains(capture.body, `"model":"gpt-oss:120b:cloud"`) {
+			t.Fatalf("expected :cloud suffix in upstream body, got %q", capture.body)
 		}
 
 		if !strings.Contains(capture.body, `"num_predict":10`) {
@@ -826,13 +853,24 @@ func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/chat":
 			chatCalls++
+			var req api.ChatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			wantModel := "test-model:cloud"
+			if chatCalls > 1 {
+				wantModel = "test-model:123:cloud"
+			}
+			if req.Model != wantModel {
+				t.Errorf("chat call %d model = %q, want %q", chatCalls, req.Model, wantModel)
+			}
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			if chatCalls == 1 {
-				_, _ = io.WriteString(w, `{"message":{"role":"assistant","tool_calls":[{"id":"call_1","function":{"name":"web_search","arguments":{"query":"latest Ollama release"}}}]},"done":false}`+"\n")
-				_, _ = io.WriteString(w, `{"message":{"role":"assistant"},"done":true,"prompt_eval_count":12,"prompt_eval_cached_count":5,"eval_count":4}`+"\n")
+				_, _ = io.WriteString(w, `{"model":"test-model:123:cloud","message":{"role":"assistant","tool_calls":[{"id":"call_1","function":{"name":"web_search","arguments":{"query":"latest Ollama release"}}}]},"done":false}`+"\n")
+				_, _ = io.WriteString(w, `{"model":"test-model:123:cloud","message":{"role":"assistant"},"done":true,"prompt_eval_count":12,"prompt_eval_cached_count":5,"eval_count":4}`+"\n")
 				return
 			}
-			_, _ = io.WriteString(w, `{"message":{"role":"assistant","content":"Ollama [release](https://ollama.com/release)."},"done":true,"prompt_eval_count":20,"prompt_eval_cached_count":17,"eval_count":6}`)
+			_, _ = io.WriteString(w, `{"model":"test-model:123:cloud","message":{"role":"assistant","content":"Ollama [release](https://ollama.com/release)."},"done":true,"prompt_eval_count":20,"prompt_eval_cached_count":17,"eval_count":6}`)
 		case "/api/web_search":
 			searchCalls++
 			w.Header().Set("Content-Type", "application/json")
@@ -862,7 +900,7 @@ func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 	t.Setenv("OLLAMA_HOST", local.URL)
 
 	reqBody := `{
-		"model":"kimi-k2.5:cloud",
+		"model":"test-model:cloud",
 		"input":"Find the latest Ollama release",
 		"stream":true,
 		"tools":[{"type":"web_search","external_web_access":false}]
@@ -884,6 +922,9 @@ func TestCloudResponsesWebSearchUsesLocalOrchestration(t *testing.T) {
 	}
 	if chatCalls != 2 || searchCalls != 1 {
 		t.Fatalf("chat calls = %d, search calls = %d; want 2 and 1", chatCalls, searchCalls)
+	}
+	if !bytes.Contains(body, []byte(`"model":"test-model:123:cloud"`)) {
+		t.Fatalf("missing resolved model: %s", body)
 	}
 	if !bytes.Contains(body, []byte("response.web_search_call.completed")) || !bytes.Contains(body, []byte("https://ollama.com/release")) {
 		t.Fatalf("missing native web search result and citation: %s", body)
