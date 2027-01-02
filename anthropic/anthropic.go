@@ -539,6 +539,23 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 	thinkingBlocks := 0
 	unknownBlocks := 0
 
+	flushMessage := func() {
+		if textContent.Len() == 0 && len(images) == 0 && len(toolCalls) == 0 && thinking == "" {
+			return
+		}
+		messages = append(messages, api.Message{
+			Role:      role,
+			Content:   textContent.String(),
+			Images:    images,
+			ToolCalls: toolCalls,
+			Thinking:  thinking,
+		})
+		textContent.Reset()
+		images = nil
+		toolCalls = nil
+		thinking = ""
+	}
+
 	for _, block := range msg.Content {
 		switch block.Type {
 		case "text":
@@ -627,11 +644,18 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 
 		case "web_search_tool_result":
 			webSearchToolResultBlocks++
-			toolResults = append(toolResults, api.Message{
+			result := api.Message{
 				Role:       "tool",
 				Content:    formatWebSearchToolResultContent(block.Content),
 				ToolCallID: block.ToolUseID,
-			})
+			}
+			if role == "assistant" {
+				// A single assistant turn can include more searches or an answer after this result.
+				flushMessage()
+				messages = append(messages, result)
+			} else {
+				toolResults = append(toolResults, result)
+			}
 		default:
 			unknownBlocks++
 		}
@@ -641,16 +665,7 @@ func (c *messageConverter) convertMessage(msg MessageParam) ([]api.Message, erro
 		messages = append(messages, toolResults...)
 	}
 
-	if textContent.Len() > 0 || len(images) > 0 || len(toolCalls) > 0 || thinking != "" {
-		m := api.Message{
-			Role:      role,
-			Content:   textContent.String(),
-			Images:    images,
-			ToolCalls: toolCalls,
-			Thinking:  thinking,
-		}
-		messages = append(messages, m)
-	}
+	flushMessage()
 
 	// Add tool results as separate messages.
 	if role != "user" || len(toolResults) == 0 {
