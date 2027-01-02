@@ -913,6 +913,8 @@ func modelFromManifest(n model.Name, mf *manifest.Manifest) (*Model, error) {
 		slog.Warn("model is missing tokenizer.chat_template and Go TEMPLATE support is unavailable; chat responses may be poorly formatted", "model", m.Name, "env", "OLLAMA_GO_TEMPLATE=1")
 	}
 
+	dropInklingNonTerminalStopTokens(m)
+
 	return m, nil
 }
 
@@ -1888,4 +1890,80 @@ func verifyBlob(digest string) error {
 	}
 
 	return nil
+}
+
+// inklingNonTerminalStopTokens are Inkling 2 markers that do not end the
+// assistant turn: markers that open a turn or a frame, and <|end_message|>,
+// which ends each frame inside a turn (the thinking frame, the text frame, and
+// each tool-call frame). Only <|content_model_end_sampling|> ends the turn.
+// Some Hugging Face GGUF repositories publish these markers in the model's
+// stop list. The opening markers end generation on the first generated token
+// and return an empty response, and <|end_message|> ends it after the thinking
+// frame, before the visible answer.
+var inklingNonTerminalStopTokens = map[string]struct{}{
+	"<|message_model|>":                {},
+	"<|content_text|>":                 {},
+	"<|content_thinking|>":             {},
+	"<|message_user|>":                 {},
+	"<|message_system|>":               {},
+	"<|message_user|><|content_text|>": {},
+	"<|end_message|>":                  {},
+}
+
+func isInkling2Model(m *Model) bool {
+	isInkling := func(arch string) bool {
+		return arch == "inkling2" || arch == "inkling2_loop"
+	}
+	if isInkling(m.Config.ModelFamily) || slices.ContainsFunc(m.Config.ModelFamilies, isInkling) {
+		return true
+	}
+	if m.Config.Renderer == "inkling2" || m.Config.Parser == "inkling2" {
+		return true
+	}
+	return isInkling(m.metadata.String("general.architecture"))
+}
+
+// dropInklingNonTerminalStopTokens removes Inkling 2 turn-opening and
+// intra-turn frame-boundary markers from the stop sequences loaded from the
+// model's params layer, leaving only stop sequences that can end the turn,
+// such as <|content_model_end_sampling|>. It runs when the model is loaded, so
+// models pulled before this change are fixed without being pulled again. The
+// filtered list is stored as []any, the type encoding/json produces for a
+// params layer, because Options.FromMap only accepts []any for slices.
+func dropInklingNonTerminalStopTokens(m *Model) {
+	if m == nil || m.Options == nil || !isInkling2Model(m) {
+		return
+	}
+	var stops []string
+	switch v := m.Options["stop"].(type) {
+	case []any:
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return
+			}
+			stops = append(stops, s)
+		}
+	case []string:
+		stops = v
+	case string:
+		stops = []string{v}
+	default:
+		return
+	}
+
+	kept := make([]any, 0, len(stops))
+	for _, s := range stops {
+		if _, drop := inklingNonTerminalStopTokens[s]; !drop {
+			kept = append(kept, s)
+		}
+	}
+	if len(kept) == len(stops) {
+		return
+	}
+	if len(kept) == 0 {
+		delete(m.Options, "stop")
+		return
+	}
+	m.Options["stop"] = kept
 }
