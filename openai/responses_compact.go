@@ -402,6 +402,8 @@ func payloadToResponsesItems(payload OllamaCompactionPayload) ([]json.RawMessage
 func messageToResponsesItems(message api.Message, standaloneName compactionFunctionName) ([]json.RawMessage, error) {
 	var values []any
 	if message.Thinking != "" {
+		// Replay standalone reasoning without an empty message so it can
+		// attach to the next assistant message or tool call.
 		values = append(values, map[string]any{
 			"type":    "reasoning",
 			"summary": []map[string]string{{"type": "summary_text", "text": message.Thinking}},
@@ -442,7 +444,7 @@ func messageToResponsesItems(message api.Message, standaloneName compactionFunct
 				"type": "function_call_output", "call_id": message.ToolCallID, "output": output,
 			})
 		}
-	} else if message.Content != "" || len(message.Images) > 0 || len(message.ToolCalls) == 0 {
+	} else if message.Content != "" || len(message.Images) > 0 || (len(message.ToolCalls) == 0 && message.Thinking == "") {
 		content, err := responsesContentValue(message.Content, message.Images)
 		if err != nil {
 			return nil, err
