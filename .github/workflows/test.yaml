@@ -469,6 +469,11 @@ jobs:
       - name: Run go generate
         run: go generate ./...
 
+      - name: Install GTK and WebKitGTK
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
       - name: Select macOS test packages
         if: runner.os == 'macOS' && needs.changes.outputs.skip_mlx == 'true'
         run: python3 .github/scripts/test_scope.py packages >> "$GITHUB_ENV"
@@ -553,6 +558,11 @@ jobs:
         run: |
           npm ci --prefer-offline
           npm run build
+      - name: Install GTK and WebKitGTK
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
       - name: Select macOS race test packages
         if: runner.os == 'macOS' && needs.changes.outputs.skip_mlx == 'true'
         run: python3 .github/scripts/test_scope.py packages -race >> "$GITHUB_ENV"
