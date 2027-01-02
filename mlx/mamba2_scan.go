@@ -136,7 +136,8 @@ for (int i = 0; i < n_per_t; ++i) {
 for (int t = 0; t < T_val; ++t) {
   int bth = (b_idx * T_val + t) * H + h_idx;
   float dt_raw = static_cast<float>(dt[bth]) + static_cast<float>(dt_bias[h_idx]);
-  float dt_val = logf(1.0f + expf(dt_raw));
+  // Stable softplus: large trained timesteps must not overflow expf().
+  float dt_val = fmaxf(dt_raw, 0.0f) + log1pf(expf(-fabsf(dt_raw)));
   float decay = expf(dt_val * static_cast<float>(a[h_idx]));
   float x_val = static_cast<float>(hidden[bth * D + d_idx]);
 
