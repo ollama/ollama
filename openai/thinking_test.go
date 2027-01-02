@@ -173,3 +173,156 @@ func TestThinkingBooleanOpenAIControls(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeChatTemplatePreservesXHigh(t *testing.T) {
+	native := NativeChatTemplateThinking()
+	if native.Valid() {
+		t.Fatal("native chat template descriptor must stay incomplete")
+	}
+
+	for _, protocol := range []string{"chat", "responses"} {
+		for _, tt := range []struct {
+			name    string
+			effort  string
+			want    any
+			wantErr bool
+		}{
+			{name: "xhigh stays xhigh", effort: "xhigh", want: "xhigh"},
+			{name: "high", effort: "high", want: "high"},
+			{name: "medium", effort: "medium", want: "medium"},
+			{name: "low", effort: "low", want: "low"},
+			{name: "max", effort: "max", want: "max"},
+			{name: "minimal still aliases to low", effort: "minimal", want: "low"},
+			{name: "ultra still aliases to max", effort: "ultra", want: "max"},
+			{name: "none", effort: "none", want: false},
+			{name: "empty", effort: "", want: nil},
+			{name: "future rejected", effort: "future", wantErr: true},
+			{name: "spaced high rejected", effort: " HIGH ", wantErr: true},
+		} {
+			t.Run(protocol+"/"+tt.name, func(t *testing.T) {
+				var got *api.ChatRequest
+				var err error
+				if protocol == "chat" {
+					effort := tt.effort
+					got, err = FromChatRequest(ChatCompletionRequest{
+						Model:           "qwen4-gguf",
+						Messages:        []Message{{Role: "user", Content: "Say OK"}},
+						ReasoningEffort: &effort,
+					}, native)
+				} else {
+					req := ResponsesRequest{Model: "qwen4-gguf", Input: ResponsesInput{Text: "Say OK"}}
+					req.Reasoning.Effort = tt.effort
+					got, err = FromResponsesRequest(req, native)
+				}
+				if tt.wantErr {
+					if err == nil {
+						t.Fatal("expected error")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				var actual any
+				if got.Think != nil {
+					actual = got.Think.Value
+				}
+				if actual != tt.want {
+					t.Fatalf("thinking=%#v, want %#v", actual, tt.want)
+				}
+			})
+		}
+	}
+
+	t.Run("responses explicit xhigh", func(t *testing.T) {
+		req := ResponsesRequest{
+			Model: "qwen4-gguf",
+			Input: ResponsesInput{Text: "Say OK"},
+			Think: &api.ThinkValue{Value: "xhigh"},
+		}
+		req.Reasoning.Effort = "low"
+		got, err := FromResponsesRequest(req, native)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Think == nil || got.Think.Value != "xhigh" {
+			t.Fatalf("thinking=%v, want explicit xhigh", got.Think)
+		}
+	})
+
+	t.Run("responses explicit false wins", func(t *testing.T) {
+		req := ResponsesRequest{
+			Model: "qwen4-gguf",
+			Input: ResponsesInput{Text: "Say OK"},
+			Think: &api.ThinkValue{Value: false},
+		}
+		req.Reasoning.Effort = "xhigh"
+		got, err := FromResponsesRequest(req, native)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Think == nil || got.Think.Value != false {
+			t.Fatalf("thinking=%v, want false", got.Think)
+		}
+	})
+
+	t.Run("nil metadata still aliases xhigh to max", func(t *testing.T) {
+		effort := "xhigh"
+		got, err := FromChatRequest(ChatCompletionRequest{
+			Model:           "legacy",
+			Messages:        []Message{{Role: "user", Content: "Say OK"}},
+			ReasoningEffort: &effort,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Think == nil || got.Think.Value != "max" {
+			t.Fatalf("thinking=%v, want max", got.Think)
+		}
+	})
+
+	t.Run("invalid metadata without xhigh still aliases", func(t *testing.T) {
+		effort := "xhigh"
+		got, err := FromChatRequest(ChatCompletionRequest{
+			Model:           "legacy",
+			Messages:        []Message{{Role: "user", Content: "Say OK"}},
+			ReasoningEffort: &effort,
+		}, &model.Thinking{Values: []any{"high"}, Default: "missing"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Think == nil || got.Think.Value != "max" {
+			t.Fatalf("thinking=%v, want max", got.Think)
+		}
+	})
+
+	t.Run("boolean contract still maps xhigh to true", func(t *testing.T) {
+		effort := "xhigh"
+		got, err := FromChatRequest(ChatCompletionRequest{
+			Model:           "bool",
+			Messages:        []Message{{Role: "user", Content: "Say OK"}},
+			ReasoningEffort: &effort,
+		}, &model.Thinking{Values: []any{false, true}, Default: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Think == nil || got.Think.Value != true {
+			t.Fatalf("thinking=%v, want true", got.Think)
+		}
+	})
+
+	t.Run("renderer contract still keeps xhigh", func(t *testing.T) {
+		effort := "xhigh"
+		got, err := FromChatRequest(ChatCompletionRequest{
+			Model:           "qwen",
+			Messages:        []Message{{Role: "user", Content: "Say OK"}},
+			ReasoningEffort: &effort,
+		}, &model.Thinking{Values: []any{false, "low", "high", "xhigh"}, Default: "high"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Think == nil || got.Think.Value != "xhigh" {
+			t.Fatalf("thinking=%v, want xhigh", got.Think)
+		}
+	})
+}

@@ -613,9 +613,26 @@ func ToModel(r api.ShowResponse, m string) Model {
 	}
 }
 
+// NativeChatTemplateThinking marks a GGUF model that renders with its own
+// chat template. The descriptor is incomplete on purpose: it is not a renderer
+// contract, so legacy aliases still apply. "xhigh" is listed because those
+// templates reject the legacy alias "max" (issue #20598).
+func NativeChatTemplateThinking() *model.Thinking {
+	return &model.Thinking{Values: []any{"xhigh"}}
+}
+
+// preservesNativeChatTemplateXHigh reports whether an incomplete descriptor
+// asked for the embedded template to receive "xhigh" verbatim.
+func preservesNativeChatTemplateXHigh(thinking []*model.Thinking, effort string) bool {
+	if effort != "xhigh" || len(thinking) == 0 || thinking[0] == nil || thinking[0].Valid() {
+		return false
+	}
+	return thinking[0].Supports("xhigh")
+}
+
 // ThinkingFromReasoningEffort preserves model-defined names when metadata is present.
 // Boolean-only models retain the OpenAI on/off controls; models without metadata
-// retain the legacy effort aliases.
+// retain the legacy effort aliases. Native chat templates keep "xhigh".
 func ThinkingFromReasoningEffort(effort string, thinking ...*model.Thinking) (*api.ThinkValue, error) {
 	switch effort {
 	case "":
@@ -624,6 +641,9 @@ func ThinkingFromReasoningEffort(effort string, thinking ...*model.Thinking) (*a
 		return &api.ThinkValue{Value: false}, nil
 	}
 	requestedEffort := effort
+	if preservesNativeChatTemplateXHigh(thinking, requestedEffort) {
+		return &api.ThinkValue{Value: requestedEffort}, nil
+	}
 	switch effort {
 	case "minimal":
 		effort = "low"

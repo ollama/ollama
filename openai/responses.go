@@ -877,7 +877,7 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 			return nil, fmt.Errorf("invalid think value")
 		}
 		if len(thinking) == 0 || !thinking[0].Valid() {
-			if err := api.ValidateLegacyThinking(think); err != nil {
+			if err := api.ValidateLegacyThinking(think); err != nil && !preservesNativeChatTemplateXHigh(thinking, think.String()) {
 				return nil, err
 			}
 		}
