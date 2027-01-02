@@ -167,6 +167,101 @@ func TestResolveRunModelsUsesThinkingDiscovery(t *testing.T) {
 	}
 }
 
+func TestResolveRunModelsCodexAppServingContext(t *testing.T) {
+	for _, integration := range []string{chatGPTIntegrationName, codexAppIntegrationName} {
+		for _, tt := range []struct {
+			name        string
+			model       LaunchModel
+			show        string
+			wantServing int
+			wantThink   bool
+		}{
+			{
+				name:        "explicit local serving context",
+				model:       LaunchModel{Name: "gemma4-fast:latest", ContextLength: 262_144, ServingContextLength: 12_345},
+				show:        `{"serving_context_length":32768,"details":{"format":"gguf"},"capabilities":["completion"],"model_info":{"gemma4.context_length":262144}}`,
+				wantServing: 32_768,
+			},
+			{
+				name:        "automatic context clears stale serving limit",
+				model:       LaunchModel{Name: "gemma4-fast:latest", ContextLength: 262_144, ServingContextLength: 12_345},
+				show:        `{"details":{"format":"gguf"},"capabilities":["completion"],"model_info":{"gemma4.context_length":262144}}`,
+				wantServing: 0,
+			},
+			{
+				name:        "exceeds architecture maximum",
+				model:       LaunchModel{Name: "gemma4-fast:latest", ContextLength: 262_144, ServingContextLength: 12_345},
+				show:        `{"serving_context_length":524288,"model_info":{"gemma4.context_length":262144}}`,
+				wantServing: 0,
+			},
+			{
+				name:        "negative serving context ignored",
+				model:       LaunchModel{Name: "gemma4-fast:latest", ContextLength: 262_144, ServingContextLength: 12_345},
+				show:        `{"serving_context_length":-1}`,
+				wantServing: 0,
+			},
+			{
+				name:        "remote alias ignores serving context but keeps thinking",
+				model:       LaunchModel{Name: "gemma4-fast:latest", ContextLength: 262_144, ServingContextLength: 12_345},
+				show:        `{"serving_context_length":32768,"remote_host":"https://ollama.com","remote_model":"remote","thinking":{"values":[false,true],"default":true}}`,
+				wantServing: 0,
+				wantThink:   true,
+			},
+			{
+				name:        "cloud model ignores serving context but keeps thinking",
+				model:       LaunchModel{Name: "example:cloud", ContextLength: 1_048_576, ServingContextLength: 12_345},
+				show:        `{"serving_context_length":32768,"thinking":{"values":[false,true],"default":true}}`,
+				wantServing: 0,
+				wantThink:   true,
+			},
+		} {
+			t.Run(integration+"/"+tt.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					if req.URL.Path != "/api/show" {
+						t.Errorf("unexpected route: %s", req.URL)
+						http.NotFound(w, req)
+						return
+					}
+					fmt.Fprint(w, tt.show)
+				}))
+				defer server.Close()
+				t.Setenv("OLLAMA_HOST", server.URL)
+				t.Cleanup(func() { serverModelMetadataCache.Delete(tt.model.Name) })
+				u, err := url.Parse(server.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				apiClient := api.NewClient(u, server.Client())
+				input := []LaunchModel{tt.model}
+				client := &launcherClient{
+					apiClient:             apiClient,
+					recommendationsLoaded: true,
+					inventory:             &modelInventory{client: apiClient, loaded: true, models: input},
+				}
+				got := client.resolveRunModels(t.Context(), integration, []string{tt.model.Name})
+				if len(got) != 1 {
+					t.Fatalf("len(models) = %d, want 1", len(got))
+				}
+				if got[0].ServingContextLength != tt.wantServing {
+					t.Fatalf("ServingContextLength = %d, want %d", got[0].ServingContextLength, tt.wantServing)
+				}
+				if got[0].ContextLength != tt.model.ContextLength {
+					t.Fatalf("ContextLength = %d, want %d", got[0].ContextLength, tt.model.ContextLength)
+				}
+				if got[0].claudeContextFormat != "" {
+					t.Fatalf("claudeContextFormat = %q, want empty", got[0].claudeContextFormat)
+				}
+				if tt.wantThink && (got[0].Thinking == nil || !got[0].Thinking.Valid()) {
+					t.Fatalf("Thinking = %+v, want valid refreshed thinking", got[0].Thinking)
+				}
+				if input[0].ServingContextLength != tt.model.ServingContextLength {
+					t.Fatal("mutated model inventory")
+				}
+			})
+		}
+	}
+}
+
 type thinkingDeadlineTransport struct {
 	t     *testing.T
 	calls int
