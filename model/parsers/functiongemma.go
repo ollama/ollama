@@ -142,9 +142,7 @@ func (p *FunctionGemmaParser) eat() ([]functionGemmaEvent, bool) {
 
 			call := p.parseToolCall(split[0])
 
-			if !strings.Contains(remaining, functionGemmaFunctionCallOpen) {
-				p.state = FunctionGemmaCollectingContent
-			}
+			p.state = FunctionGemmaCollectingContent
 			return []functionGemmaEvent{functionGemmaEventToolCall{toolCall: call}}, true
 		}
 		return nil, false
