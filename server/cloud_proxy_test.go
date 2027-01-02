@@ -281,6 +281,50 @@ func TestCloudProxyPreservesHTMLCharacters(t *testing.T) {
 	}
 }
 
+func TestCloudProxyDoesNotForwardAPIKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+
+	var forwarded http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwarded = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer upstream.Close()
+
+	original := cloudProxyBaseURL
+	cloudProxyBaseURL = upstream.URL
+	t.Cleanup(func() { cloudProxyBaseURL = original })
+
+	router, err := (&Server{}).GenerateRoutes()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{"/v1/messages", "/v1/chat/completions"} {
+		t.Run(path, func(t *testing.T) {
+			forwarded = nil
+			body := `{"model":"test-model:cloud","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			req.Header.Set("X-Api-Key", "client-secret")
+			req.Header.Set("Anthropic-Version", "2023-06-01")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected status 200, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			if got := forwarded.Get("X-Api-Key"); got != "" {
+				t.Errorf("X-Api-Key was forwarded to cloud: %q", got)
+			}
+			if got := forwarded.Get("Anthropic-Version"); got != "2023-06-01" {
+				t.Errorf("Anthropic-Version = %q, want 2023-06-01", got)
+			}
+		})
+	}
+}
+
 func TestBuildCloudSignatureChallengeOverwritesExistingTimestamp(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, "https://ollama.com/v1/messages?beta=true&ts=999", nil)
 	if err != nil {

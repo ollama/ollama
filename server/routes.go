@@ -2432,6 +2432,13 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 		"Accept",
 		"X-Requested-With",
 
+		// Anthropic compatibility headers
+		"anthropic-beta",
+		"anthropic-dangerous-direct-browser-access",
+		"anthropic-version",
+		"x-api-key",
+		"x-stainless-helper",
+
 		// OpenAI compatibility headers
 		"OpenAI-Beta",
 		"x-stainless-arch",
