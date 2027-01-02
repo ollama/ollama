@@ -2,12 +2,33 @@ package openai
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/ollama/ollama/api"
 )
+
+func BenchmarkConvertResponsesContent(b *testing.B) {
+	text := strings.Repeat("x", 256)
+	for _, n := range []int{1, 32, 512} {
+		b.Run(fmt.Sprintf("%d_parts", n), func(b *testing.B) {
+			parts := make([]ResponsesContent, n)
+			for i := range parts {
+				parts[i] = ResponsesTextContent{Type: "input_text", Text: text}
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(n * len(text)))
+			for b.Loop() {
+				got, _, err := convertResponsesContent(parts)
+				if err != nil || len(got) != n*len(text) {
+					b.Fatalf("got %d bytes, err = %v", len(got), err)
+				}
+			}
+		})
+	}
+}
 
 func TestResponsesReadableContent(t *testing.T) {
 	const imageNotice = "\n\n[This image is unavailable. Attach the image again, or continue without the image.]\n\n"

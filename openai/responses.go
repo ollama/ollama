@@ -1198,23 +1198,23 @@ func convertInputMessage(m ResponsesInputMessage) (api.Message, error) {
 }
 
 func convertResponsesContent(contents []ResponsesContent) (string, []api.ImageData, error) {
-	var content string
+	parts := make([]string, 0, len(contents))
 	var images []api.ImageData
 
 	for i, c := range contents {
 		switch v := c.(type) {
 		case ResponsesTextContent:
-			content += v.Text
+			parts = append(parts, v.Text)
 		case ResponsesOutputTextContent:
-			content += v.Text
+			parts = append(parts, v.Text)
 		case ResponsesRefusalContent:
-			content += v.Refusal
+			parts = append(parts, v.Refusal)
 		case ResponsesEncryptedContent:
-			content += v.EncryptedContent
+			parts = append(parts, v.EncryptedContent)
 		case ResponsesImageContent:
 			if v.ImageURL == "" {
 				if strings.TrimSpace(v.FileID) != "" {
-					content += "\n\n" + responsesUnavailableImageNotice + "\n\n"
+					parts = append(parts, "\n\n"+responsesUnavailableImageNotice+"\n\n")
 					continue
 				}
 				return "", nil, fmt.Errorf("content[%d]: image input requires image_url as a base64 data URL", i)
@@ -1231,7 +1231,7 @@ func convertResponsesContent(contents []ResponsesContent) (string, []api.ImageDa
 		}
 	}
 
-	return content, images, nil
+	return strings.Join(parts, ""), images, nil
 }
 
 // Response types for the Responses API
