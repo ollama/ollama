@@ -74,16 +74,20 @@ func (h *History) Init() error {
 			continue
 		}
 
-		h.Add(line)
+		h.appendEntry(line)
 	}
 
 	return nil
 }
 
-func (h *History) Add(s string) {
+func (h *History) appendEntry(s string) {
 	h.Buf.Add(s)
 	h.Compact()
 	h.Pos = h.Size()
+}
+
+func (h *History) Add(s string) {
+	h.appendEntry(s)
 	if h.Autosave {
 		_ = h.Save()
 	}
