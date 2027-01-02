@@ -95,8 +95,12 @@ func colorRows(language string, lines []string) []string {
 
 // codeText is code that's still being written. Each line is colored when it ends.
 type codeText struct {
-	language, style string
-	lines, colored  []string
+	fence, language, style string // fence is the line it started with
+	lines, colored         []string
+}
+
+func newCodeText(fence string) *codeText {
+	return &codeText{fence: strings.Clone(fence), language: markdownCodeFenceLanguage(strings.TrimSpace(fence))}
 }
 
 func (c *codeText) add(line string) {
