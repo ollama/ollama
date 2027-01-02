@@ -270,6 +270,7 @@ console.log(response.message.content);
 - [Stakpak](https://github.com/stakpak/agent) - Open source DevOps agent
 - [Hexabot](https://github.com/hexastack/hexabot) - Conversational AI builder
 - [Neuro SAN](https://github.com/cognizant-ai-lab/neuro-san-studio) - Multi-agent orchestration ([docs](https://github.com/cognizant-ai-lab/neuro-san-studio/blob/main/docs/user_guide.md#ollama))
+- [Casama](https://github.com/casama-ai/casama) - AI teammates with sandboxed Linux computers, memory, and human-in-the-loop approvals ([docs](https://docs.casama.ai/guide/bots#local-models))
 
 ### RAG & Knowledge Bases
 
