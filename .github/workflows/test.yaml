@@ -34,8 +34,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Test package selection
-        run: python3 -B -m unittest discover -s .github/scripts -p 'test_scope_test.py'
+      - name: Test workflow scripts
+        run: python3 -B -m unittest discover -s .github/scripts -p '*_test.py'
       - id: scope
         if: github.event_name == 'pull_request'
         run: |
