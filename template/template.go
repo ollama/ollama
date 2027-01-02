@@ -307,8 +307,8 @@ func (t *Template) Execute(w io.Writer, v Values) error {
 // collate messages based on role. consecutive messages of the same role are merged
 // into a single message (except for tool messages which preserve individual metadata).
 // collate also collects and returns all system messages.
-// collate mutates message content adding image tags ([img-%d]) as needed
-// todo(parthsareen): revisit for contextual image support
+// collate copies messages before merging so the caller's slice is unchanged
+// and repeated Execute calls with the same messages render identically.
 func collate(msgs []api.Message) (string, []*api.Message) {
 	var system []string
 	var collated []*api.Message
@@ -321,7 +321,8 @@ func collate(msgs []api.Message) (string, []*api.Message) {
 		if len(collated) > 0 && collated[len(collated)-1].Role == msgs[i].Role && msgs[i].Role != "tool" {
 			collated[len(collated)-1].Content += "\n\n" + msgs[i].Content
 		} else {
-			collated = append(collated, &msgs[i])
+			msg := msgs[i]
+			collated = append(collated, &msg)
 		}
 	}
 
