@@ -42,17 +42,58 @@ func (s *Server) measureRequest(c *gin.Context) {
 	status = c.Writer.Status()
 }
 
+// countHTTP counts requests to every route, not only those for inference.
+func (s *Server) countHTTP(c *gin.Context) {
+	c.Next()
+	status := c.Writer.Status()
+	s.metrics.CountHTTP("all", status)
+	if route := c.FullPath(); route != "" {
+		s.metrics.CountHTTP(routeAction(route), status)
+	}
+}
+
+// routeAction names a route by its last part, so /api/pull is "pull".
+func routeAction(route string) string {
+	switch route {
+	case "/v1/chat/completions":
+		return "chat"
+	case "/v1/embeddings":
+		return "embed"
+	}
+	if strings.Count(route, "/") < 2 {
+		return "head"
+	}
+	return route[strings.LastIndex(route, "/")+1:]
+}
+
 func measureResponse(ctx context.Context, done bool, m api.Metrics) {
 	req := metrics.FromContext(ctx)
 	if !done {
 		req.FirstToken()
 		return
 	}
-	var cached int
-	if m.PromptEvalCachedCount != nil {
-		cached = *m.PromptEvalCachedCount
+	req.Done(m.PromptEvalCount, cachedTokens(m), m.EvalCount, m.EvalDuration)
+}
+
+func cachedTokens(m api.Metrics) int {
+	if m.PromptEvalCachedCount == nil {
+		return 0
 	}
-	req.Done(m.PromptEvalCount, cached, m.EvalCount, m.EvalDuration)
+	return *m.PromptEvalCachedCount
+}
+
+// measureModel records a complete response under the full name of the model, so
+// that it doesn't depend on how clients write it. Embeddings have no reason.
+func (s *Server) measureModel(model *Model, reason string, m api.Metrics) {
+	s.metrics.AddModelUsage(model.ShortName, reason, metrics.ModelUsage{
+		PromptTokens:     m.PromptEvalCount,
+		CachedTokens:     cachedTokens(m),
+		CompletionTokens: m.EvalCount,
+		Total:            m.TotalDuration,
+		Load:             m.LoadDuration,
+		Prompt:           m.PromptEvalDuration,
+		Completion:       m.EvalDuration,
+	})
 }
 
 // lastMemorySize returns a function that never waits for the runner.

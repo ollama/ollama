@@ -132,7 +132,7 @@ func (r *Request) Discard() {
 
 // ModelLoaded records a load and counts the memory of the model until the
 // returned function is called. Each scrape calls size, so it must not block.
-func (r *Request) ModelLoaded(size func() (total, vram uint64)) func() {
+func (r *Request) ModelLoaded(name string, size func() (total, vram uint64)) func() {
 	if r == nil {
 		return func() {}
 	}
@@ -141,9 +141,9 @@ func (r *Request) ModelLoaded(size func() (total, vram uint64)) func() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.models == nil {
-		m.models = make(map[uint64]func() (uint64, uint64))
+		m.models = make(map[uint64]loadedModel)
 	}
-	m.models[id] = size
+	m.models[id] = loadedModel{name, size}
 	return func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()

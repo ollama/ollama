@@ -4,12 +4,19 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ollama/ollama/version"
 )
+
+// started is close enough to the start of the server, as it is set at startup.
+var started = time.Now()
 
 const ContentType = "text/plain; version=0.0.4; charset=utf-8"
 
@@ -22,7 +29,8 @@ var (
 )
 
 // Metrics holds the counts served at /metrics. The zero value is ready to use.
-// Label values are fixed here so that a client can never add a series.
+// Label values are fixed here so that a client can never add a series, except
+// for models and usage, which need an installed model to load or respond.
 type Metrics struct {
 	running, waiting atomic.Int64
 	requests         [len(statuses)]atomic.Uint64
@@ -34,8 +42,17 @@ type Metrics struct {
 	loaded, loadFailed atomic.Uint64
 
 	mu     sync.Mutex
-	models map[uint64]func() (total, vram uint64)
+	models map[uint64]loadedModel
+	usage  map[modelKey]ModelUsage
+	http   map[httpKey]uint64
 }
+
+type loadedModel struct {
+	name string
+	size func() (total, vram uint64)
+}
+
+type memory struct{ gpu, cpu uint64 }
 
 type histogram struct {
 	counts [23]atomic.Uint64
@@ -63,15 +80,23 @@ func (m *Metrics) countStatus(status int) {
 	m.requests[i].Add(1)
 }
 
-func (m *Metrics) memory() (gpu, cpu uint64) {
+// memory adds up models by name, as two can have the same one for a while when
+// a model is replaced, and Prometheus rejects a page with duplicate series.
+func (m *Metrics) memory() (sum memory, byModel map[string]memory) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, size := range m.models {
-		total, vram := size()
-		gpu += vram
-		cpu += total - min(total, vram)
+	byModel = make(map[string]memory)
+	for _, model := range m.models {
+		total, vram := model.size()
+		cpu := total - min(total, vram)
+		sum.gpu += vram
+		sum.cpu += cpu
+		mem := byModel[model.name]
+		mem.gpu += vram
+		mem.cpu += cpu
+		byModel[model.name] = mem
 	}
-	return gpu, cpu
+	return sum, byModel
 }
 
 // Write writes every metric in the Prometheus text format.
@@ -119,10 +144,22 @@ func (m *Metrics) Write(w io.Writer) error {
 	fmt.Fprintf(&b, "ollama_model_loads_total{outcome=\"success\"} %d\n", m.loaded.Load())
 	fmt.Fprintf(&b, "ollama_model_loads_total{outcome=\"error\"} %d\n", m.loadFailed.Load())
 
-	gpu, cpu := m.memory()
+	mem, byModel := m.memory()
 	header("memory_bytes", "gauge", "Memory used by loaded models.")
-	fmt.Fprintf(&b, "ollama_memory_bytes{device=\"gpu\"} %d\n", gpu)
-	fmt.Fprintf(&b, "ollama_memory_bytes{device=\"cpu\"} %d\n", cpu)
+	fmt.Fprintf(&b, "ollama_memory_bytes{device=\"gpu\"} %d\n", mem.gpu)
+	fmt.Fprintf(&b, "ollama_memory_bytes{device=\"cpu\"} %d\n", mem.cpu)
+
+	header("model_memory_bytes", "gauge", "Memory used by each loaded model.")
+	for _, name := range slices.Sorted(maps.Keys(byModel)) {
+		fmt.Fprintf(&b, "ollama_model_memory_bytes{model=%q,device=\"gpu\"} %d\n", name, byModel[name].gpu)
+		fmt.Fprintf(&b, "ollama_model_memory_bytes{model=%q,device=\"cpu\"} %d\n", name, byModel[name].cpu)
+	}
+
+	header("build_info", "gauge", "Start time of the server in Unix seconds, by version.")
+	fmt.Fprintf(&b, "ollama_build_info{version=%q} %d\n", version.Version, started.Unix())
+
+	m.writeModelUsage(&b)
+	m.writeHTTP(&b)
 
 	_, err := w.Write(b.Bytes())
 	return err

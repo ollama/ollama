@@ -54,8 +54,9 @@ func scrapeMetrics(t *testing.T, srv *httptest.Server) (map[string]float64, stri
 		if strings.HasPrefix(lines.Text(), "#") {
 			continue
 		}
-		name, value, ok := strings.Cut(lines.Text(), " ")
-		require.True(t, ok, lines.Text())
+		i := strings.LastIndex(lines.Text(), " ") // label values can have spaces
+		require.Positive(t, i, lines.Text())
+		name, value := lines.Text()[:i], lines.Text()[i+1:]
 		values[name], err = strconv.ParseFloat(value, 64)
 		require.NoError(t, err)
 	}
@@ -85,7 +86,7 @@ func TestMetricsRevealNothing(t *testing.T) {
 	}})
 	srv := newMetricsServer(t, s)
 	before, _ := scrapeMetrics(t, srv)
-	require.Len(t, before, 83)
+	require.Len(t, before, 84)
 
 	post(t, t.Context(), srv.URL+"/api/generate", `{"model":"secret-model","prompt":"secret-prompt"}`)
 	for i := range 1000 {
@@ -94,6 +95,8 @@ func TestMetricsRevealNothing(t *testing.T) {
 	}
 
 	after, body := scrapeMetrics(t, srv)
+	// Series for routes and statuses appear when first used.
+	maps.DeleteFunc(after, func(name string, _ float64) bool { return strings.HasPrefix(name, "http_requests_total{") })
 	require.Equal(t, slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after)))
 	require.EqualValues(t, 1000, after[`ollama_requests_total{status="404"}`])
 	require.NotContains(t, body, "secret")
@@ -254,11 +257,13 @@ func TestMetricsLoads(t *testing.T) {
 	require.EqualValues(t, 1, got[`ollama_model_loads_total{outcome="success"}`])
 	require.EqualValues(t, 70, got[`ollama_memory_bytes{device="gpu"}`])
 	require.EqualValues(t, 30, got[`ollama_memory_bytes{device="cpu"}`])
+	require.EqualValues(t, 70, got[`ollama_model_memory_bytes{model="test:latest",device="gpu"}`])
+	require.EqualValues(t, 30, got[`ollama_model_memory_bytes{model="test:latest",device="cpu"}`])
 
 	post(t, t.Context(), srv.URL+"/api/generate", `{"model":"test","keep_alive":0}`)
 	require.Eventually(t, func() bool {
-		got, _ := scrapeMetrics(t, srv)
-		return got[`ollama_memory_bytes{device="gpu"}`] == 0
+		got, body := scrapeMetrics(t, srv)
+		return got[`ollama_memory_bytes{device="gpu"}`] == 0 && !strings.Contains(body, "ollama_model_memory_bytes{")
 	}, 5*time.Second, time.Millisecond)
 
 	loadErr = errors.New("failed")
@@ -266,4 +271,81 @@ func TestMetricsLoads(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, status)
 	got, _ = scrapeMetrics(t, srv)
 	require.EqualValues(t, 1, got[`ollama_model_loads_total{outcome="error"}`])
+}
+
+type embedRunner struct{ llm.LlamaServer }
+
+func (embedRunner) Embedding(context.Context, string, [][]byte) ([]float32, int, error) {
+	return []float32{1}, 7, nil
+}
+
+func TestMetricsByModel(t *testing.T) {
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	createParserModel(t, &Server{}, "native", "")
+	createParserModel(t, &Server{}, "rendered", "qwen3")
+
+	srv := newMetricsServer(t, newServerWithMockRunner(t, &mockRunner{
+		LlamaServer: embedRunner{},
+		CompletionFn: func(_ context.Context, _ llm.CompletionRequest, fn func(llm.CompletionResponse)) error {
+			fn(llm.CompletionResponse{Done: true, DoneReason: llm.DoneReasonLength, PromptEvalCount: 10, PromptEvalCachedCount: testIntPtr(4), PromptEvalDuration: 2 * time.Second, EvalCount: 5, EvalDuration: time.Second})
+			return nil
+		},
+		ChatFn: func(_ context.Context, _ llm.ChatRequest, fn func(llm.ChatResponse)) error {
+			fn(llm.ChatResponse{Done: true, PromptEvalCount: 20, PromptEvalDuration: 4 * time.Second, EvalCount: 6, EvalDuration: 3 * time.Second})
+			return nil
+		},
+	}))
+	for _, r := range []struct{ path, body string }{
+		{"/api/generate", `{"model":"rendered","prompt":"hi","raw":true}`},
+		{"/api/chat", `{"model":"rendered:latest","messages":[{"role":"user","content":"hi"}]}`},
+		{"/api/chat", `{"model":"native","messages":[{"role":"user","content":"hi"}]}`},
+		{"/api/embed", `{"model":"native","input":"hi"}`},
+	} {
+		status, body := post(t, t.Context(), srv.URL+r.path, r.body)
+		require.Equal(t, http.StatusOK, status, body)
+	}
+
+	got, _ := scrapeMetrics(t, srv)
+	for name, want := range map[string]float64{
+		`ollama_prompt_eval_total{model="rendered:latest",reason="length"}`:                  20,
+		`ollama_prompt_eval_duration_seconds_total{model="rendered:latest",reason="length"}`: 4,
+		`ollama_eval_total{model="rendered:latest",reason="length"}`:                         10,
+		`ollama_eval_duration_seconds_total{model="rendered:latest",reason="length"}`:        2,
+		`ollama_prompt_eval_total{model="native:latest",reason="stop"}`:                      20,
+		`ollama_prompt_eval_duration_seconds_total{model="native:latest",reason="stop"}`:     4,
+		`ollama_eval_total{model="native:latest",reason="stop"}`:                             6,
+		`ollama_eval_duration_seconds_total{model="native:latest",reason="stop"}`:            3,
+		`ollama_prompt_eval_cached_total{model="rendered:latest",reason="length"}`:           8,
+		`ollama_prompt_eval_cached_total{model="native:latest",reason="stop"}`:               0,
+		`ollama_prompt_eval_total{model="native:latest",reason=""}`:                          7,
+	} {
+		require.Equal(t, want, got[name], name)
+	}
+	for _, series := range []string{`model="rendered:latest",reason="length"`, `model="native:latest",reason="stop"`, `model="native:latest",reason=""`} {
+		require.Positive(t, got["ollama_total_duration_seconds_total{"+series+"}"], series)
+		require.Positive(t, got["ollama_load_duration_seconds_total{"+series+"}"], series)
+	}
+}
+
+func TestMetricsHTTPRequests(t *testing.T) {
+	srv := newMetricsServer(t, &Server{sched: InitScheduler(t.Context())})
+	for _, path := range []string{"/", "/api/version", "/unknown/secret"} {
+		resp, err := http.Get(srv.URL + path)
+		require.NoError(t, err)
+		resp.Body.Close()
+	}
+	post(t, t.Context(), srv.URL+"/v1/chat/completions", "{")
+
+	got, body := scrapeMetrics(t, srv)
+	for name, want := range map[string]float64{
+		`http_requests_total{action="all",status="OK",status_code="200"}`:           2,
+		`http_requests_total{action="all",status="Not Found",status_code="404"}`:    1,
+		`http_requests_total{action="all",status="Bad Request",status_code="400"}`:  1,
+		`http_requests_total{action="head",status="OK",status_code="200"}`:          1,
+		`http_requests_total{action="version",status="OK",status_code="200"}`:       1,
+		`http_requests_total{action="chat",status="Bad Request",status_code="400"}`: 1,
+	} {
+		require.Equal(t, want, got[name], name)
+	}
+	require.NotContains(t, body, "secret")
 }

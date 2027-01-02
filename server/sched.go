@@ -814,7 +814,7 @@ iGPUScan:
 			return
 		}
 		slog.Debug("finished setting up", "runner", runner)
-		runner.unloaded = metrics.FromContext(req.ctx).ModelLoaded(lastMemorySize(llama))
+		runner.unloaded = metrics.FromContext(req.ctx).ModelLoaded(req.model.ShortName, lastMemorySize(llama))
 		if runner.pid < 0 {
 			runner.pid = llama.Pid()
 		}
