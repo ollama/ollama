@@ -15,13 +15,14 @@ type trieKey int64
 // Each node stores a compressed edge (multiple tokens) and optional paged-out
 // snapshot data per cache layer.
 type trieNode struct {
-	tokens    []trieKey // compressed edge — multiple tokens per node
-	endOffset int       // cumulative tokens from root to end of this node
-	parent    *trieNode
-	children  []*trieNode
-	lastUsed  time.Time        // for LRU eviction
-	snapshots []cache.Snapshot // per-layer paged-out snapshot data (nil if not paged out)
-	user      bool             // true = explicit restore point (resist auto-merge)
+	branchEpoch uint64    // follows the end state across splits and merges
+	tokens      []trieKey // compressed edge — multiple tokens per node
+	endOffset   int       // cumulative tokens from root to end of this node
+	parent      *trieNode
+	children    []*trieNode
+	lastUsed    time.Time        // for LRU eviction
+	snapshots   []cache.Snapshot // per-layer paged-out snapshot data (nil if not paged out)
+	user        bool             // true = explicit restore point (resist auto-merge)
 }
 
 // startOffset returns the cumulative token offset at the start of this node's edge.
@@ -291,6 +292,7 @@ func mergeWithChild(node *trieNode, caches []cache.Cache, counter *int64) {
 
 	// Inherit user flag from child if child was a user-created snapshot node.
 	node.user = child.user
+	node.branchEpoch = child.branchEpoch
 
 	// Update lastUsed to the more recent of the two.
 	if child.lastUsed.After(node.lastUsed) {
