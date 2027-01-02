@@ -146,9 +146,9 @@ func (d *dflashDraftSession) proposeAhead(features, accepted, residual, bonus *m
 	// seeded stream where drafting after the verification would find it.
 	sampler, slot := spec.r.Sampler, spec.slotID
 	from := sampler.RandomPosition(slot)
+	defer sampler.SetRandomPosition(slot, from)
 	candidates := d.selectBlock(hidden, current, n)
 	to := sampler.RandomPosition(slot)
-	sampler.SetRandomPosition(slot, from)
 	if cut && candidates.dist.IDs != nil && candidates.dist.Probs != nil {
 		candidates.chosen = chosenProbsGraph(candidates)
 	}
@@ -166,8 +166,9 @@ func (d *dflashDraftSession) holdAhead() {
 
 func (d *dflashDraftSession) dropAhead() {
 	if d.ahead != nil {
-		d.ahead.scope.Close()
+		a := d.ahead
 		d.ahead = nil
+		a.scope.Close()
 	}
 }
 
@@ -189,12 +190,20 @@ func (d *dflashDraftSession) adoptAhead(current *mlx.Array, n int) *draftCandida
 	}
 	rows := d.pendingCount
 	d.ahead = nil
-	sampler.SetRandomPosition(slot, a.draws[1])
+	scope := a.scope
+	defer func() {
+		if scope != nil {
+			closeIgnoringPanic(scope.Close)
+		}
+	}()
 	spec.draft.(dflashAheadModel).CommitContext(d.ctxOffset, rows, a.keys, a.values, cache.Layers(spec.draftKV))
+	sampler.SetRandomPosition(slot, a.draws[1])
 	d.dropPending()
 	// The caller owns the proposal as it owns one drafted the usual way.
 	a.scope.Detach(a.candidates.Arrays()...)
-	a.scope.Close()
+	s := scope
+	scope = nil
+	s.Close()
 	return a.candidates
 }
 
@@ -259,10 +268,29 @@ func (d *dflashDraftSession) takePending() *mlx.Array {
 
 // dropPending advances ctxOffset past the buffered rows and releases them.
 func (d *dflashDraftSession) dropPending() {
-	d.pending.Close()
+	p := d.pending
 	d.pending, d.pendingFeatures, d.verified = nil, nil, nil
 	d.ctxOffset += d.pendingCount
 	d.pendingCount = 0
+	p.Close()
+}
+
+// abort releases owned scopes and any unconsumed block schedule while
+// unwinding a panic, without flushing pending rows into partially updated
+// caches.
+func (d *dflashDraftSession) abort() {
+	if d.ahead != nil {
+		closeIgnoringPanic(d.dropAhead)
+	}
+	if d.pending != nil || len(d.pendingFeatures) > 0 || d.verified != nil || d.pendingCount != 0 {
+		p := d.pending
+		d.pending, d.pendingFeatures, d.verified, d.pendingCount = nil, nil, nil, 0
+		closeIgnoringPanic(p.Close)
+	}
+	if d.blockOutstanding {
+		d.blockOutstanding = false
+		discardScheduledSnapshots(d.drafter.spec.draftKV)
+	}
 }
 
 // commitBlock rewinds the round's block out of the draft caches; the caches
@@ -273,17 +301,24 @@ func (d *dflashDraftSession) commitBlock() {
 	if !d.blockOutstanding {
 		return
 	}
-	commitSpeculation(d.drafter.spec.draftKV, 0, 1, d.ctxOffset)
 	d.blockOutstanding = false
+	commitSpeculation(d.drafter.spec.draftKV, 0, 1, d.ctxOffset)
 }
 
 // flush rewinds the round's block, then writes the pending rows in one
 // context-only forward. The block is rewound even when nothing is pending.
 func (d *dflashDraftSession) flush() {
+	completed := false
+	defer func() {
+		if !completed {
+			d.abort()
+		}
+	}()
 	spec := d.drafter.spec
 	d.commitBlock()
 
 	if len(d.pendingFeatures) == 0 {
+		completed = true
 		return
 	}
 	offset := d.ctxOffset
@@ -302,6 +337,7 @@ func (d *dflashDraftSession) flush() {
 		}
 		return state
 	})
+	completed = true
 }
 
 // propose drafts a block after the not-yet-validated current token, one
@@ -314,7 +350,14 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 	if n <= 0 || d.ctxOffset+d.pendingCount == 0 {
 		return nil
 	}
+	completed := false
+	defer func() {
+		if !completed {
+			d.abort()
+		}
+	}()
 	if adopted := d.adoptAhead(current, n); adopted != nil {
+		completed = true
 		return adopted
 	}
 	var candidates *draftCandidates
@@ -329,6 +372,7 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 		candidates = d.selectBlock(hidden, current, n)
 		return candidates.Arrays()
 	})
+	completed = true
 	return candidates
 }
 
@@ -387,10 +431,21 @@ func proposeDFlashBatch(sessions []*dflashDraftSession, current []*mlx.Array, n,
 	spec := sessions[0].drafter.spec
 	draft := spec.draft.(dflashBatchModel)
 	candidates := make([]*draftCandidates, len(sessions))
+	completed := false
+	entered := 0
+	defer func() {
+		if completed {
+			return
+		}
+		for _, session := range sessions[:entered] {
+			session.abort()
+		}
+	}()
 	mlx.ScopedAsyncEval(func() []*mlx.Array {
 		rows := make([]*batch.Batch, len(sessions))
 		caches := make([][]cache.Cache, len(sessions))
 		for i, session := range sessions {
+			entered = i + 1
 			rows[i] = session.prepareBlock(current[i], n)
 			caches[i] = session.drafter.spec.draftKV
 		}
@@ -431,6 +486,7 @@ func proposeDFlashBatch(sessions []*dflashDraftSession, current []*mlx.Array, n,
 		}
 		return arrays
 	})
+	completed = true
 	return candidates
 }
 

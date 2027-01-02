@@ -46,6 +46,8 @@ type aheadSession interface {
 	proposeAhead(features, accepted, residual, bonus *mlx.Array, position, n int, cut bool) (outcome, drafted []*mlx.Array)
 	// holdAhead keeps the proposal past the verification that built it.
 	holdAhead()
+	// dropAhead discards any unconsumed proposal drafted ahead and closes its scope.
+	dropAhead()
 	// committedVerified is committed for a lone round, with every row it
 	// verified, so the next block can be drafted as one drafted ahead is.
 	committedVerified(tokens, features, verified *mlx.Array, position int)
@@ -527,17 +529,28 @@ func (c *draftCandidates) Arrays() []*mlx.Array {
 // captures a rollback point before each draft token's write. Caches that
 // restore by recomputing (the model declared ReplayRollback) schedule one
 // rollback point before the forward instead, and the forward's layer retains
-// the rows to recompute from.
-func scheduleSpeculation(caches []cache.Cache, before, draftCount int) {
+// the rows to recompute from. It returns the subset scheduled by this call
+// and cleans up that subset if a later cache rejects its schedule.
+func scheduleSpeculation(caches []cache.Cache, before, draftCount int) []cache.Cache {
 	offsets := make([]int, draftCount)
 	for i := range offsets {
 		offsets[i] = before + i
 	}
+	scheduled := make([]cache.Cache, 0, len(caches))
+	ok := false
+	defer func() {
+		if !ok {
+			discardScheduledSnapshots(scheduled)
+		}
+	}()
 	for _, c := range caches {
 		if c != nil {
 			c.PrepareSnapshots(offsets)
+			scheduled = append(scheduled, c)
 		}
 	}
+	ok = true
+	return scheduled
 }
 
 // commitSpeculation rolls every cache back to before+accepted, keeping only
@@ -545,30 +558,85 @@ func scheduleSpeculation(caches []cache.Cache, before, draftCount int) {
 // live rewind first (Restore(nil)) and falls back to the captured snapshot.
 func commitSpeculation(caches []cache.Cache, accepted, draftCount, before int) {
 	target := before + accepted
+	taken := 0
+	completed := false
+	defer func() {
+		if !completed && taken < len(caches) {
+			discardScheduledSnapshots(caches[taken:])
+		}
+	}()
+	for i, c := range caches {
+		if c == nil {
+			taken = i + 1
+			continue
+		}
+		snaps := c.TakeSnapshots()
+		taken = i + 1
+		commitCacheSpeculation(c, snaps, accepted, draftCount, target)
+	}
+	completed = true
+}
+
+func commitCacheSpeculation(c cache.Cache, snaps []cache.Snapshot, accepted, draftCount, target int) {
+	defer func() {
+		for _, s := range snaps {
+			if s != nil {
+				closeIgnoringPanic(s.Close)
+			}
+		}
+	}()
+	if accepted < draftCount {
+		// Close the snapshots we won't restore from before restoring: a
+		// snapshot restore on a wrapped RotatingKVCache copies out every
+		// outstanding lazy snapshot before it rebuilds the buffer, so
+		// dropping the unused ones first stops that copy-out from
+		// materializing snapshots we are about to discard anyway.
+		for i, s := range snaps {
+			if s != nil && i != accepted {
+				snaps[i] = nil
+				s.Close()
+			}
+		}
+		if !c.Restore(nil, target) && !c.Restore(snaps[accepted], target) {
+			panic(fmt.Sprintf("speculation: cache restore to %d failed", target))
+		}
+	}
+	for i, s := range snaps {
+		if s != nil {
+			snaps[i] = nil
+			s.Close()
+		}
+	}
+}
+
+// closeIgnoringPanic runs closeFn while unwinding a failure so a secondary
+// close error cannot replace the original panic.
+func closeIgnoringPanic(closeFn func()) {
+	defer func() { _ = recover() }()
+	closeFn()
+}
+
+// discardScheduledSnapshots drops any unconsumed speculative snapshot schedule
+// and closes captured snapshot handles without touching live cache state.
+func discardScheduledSnapshots(caches []cache.Cache) {
 	for _, c := range caches {
 		if c == nil {
 			continue
 		}
-		snaps := c.TakeSnapshots()
-		if accepted < draftCount {
-			// Close the snapshots we won't restore from before restoring: a
-			// snapshot restore on a wrapped RotatingKVCache copies out every
-			// outstanding lazy snapshot before it rebuilds the buffer, so
-			// dropping the unused ones first stops that copy-out from
-			// materializing snapshots we are about to discard anyway.
-			for i, s := range snaps {
-				if s != nil && i != accepted {
-					s.Close()
-					snaps[i] = nil
-				}
-			}
-			if !c.Restore(nil, target) && !c.Restore(snaps[accepted], target) {
-				panic(fmt.Sprintf("speculation: cache restore to %d failed", target))
+		var snaps []cache.Snapshot
+		taken := false
+		for range 2 {
+			closeIgnoringPanic(func() {
+				snaps = c.TakeSnapshots()
+				taken = true
+			})
+			if taken {
+				break
 			}
 		}
-		for _, s := range snaps {
-			if s != nil {
-				s.Close()
+		for _, snapshot := range snaps {
+			if snapshot != nil {
+				closeIgnoringPanic(snapshot.Close)
 			}
 		}
 	}
@@ -632,6 +700,39 @@ func (r *Runner) acceptDrafts(rounds []draftRound, remaining int) []draftOutcome
 	if len(rounds) == 0 {
 		return outcomes
 	}
+	var replay *cache.SpeculativeBatch
+	completed := false
+	var ahead aheadSession
+	scheduled := make([][]cache.Cache, len(rounds))
+	defer func() {
+		if completed {
+			return
+		}
+		// A panic left this verification round incomplete, and the runner
+		// re-panics: close any replay state, discard any held ahead proposal,
+		// abort any DFlash session state, invalidate every round, discard any
+		// undrained rollback schedules, and discard only schedules prepared by
+		// this call.
+		if replay != nil {
+			closeIgnoringPanic(replay.Close)
+		}
+		if ahead != nil {
+			closeIgnoringPanic(ahead.dropAhead)
+		}
+		for _, round := range rounds {
+			if a, ok := round.s.drafter.(interface{ abort() }); ok {
+				closeIgnoringPanic(a.abort)
+			}
+			round.s.failedVerification = true
+			if plan := round.s.pendingRollback; plan != nil {
+				round.s.pendingRollback = nil
+				discardScheduledSnapshots(plan.caches)
+			}
+		}
+		for _, caches := range scheduled {
+			discardScheduledSnapshots(caches)
+		}
+	}()
 	// The verify forward builds over the caches the last round's deferred
 	// rollback restores; the scheduler drains earlier so this is a no-op, but
 	// every other entry (a resumed request's first round) still finds it here.
@@ -652,6 +753,7 @@ func (r *Runner) acceptDrafts(rounds []draftRound, remaining int) []draftOutcome
 			for j := range outcomes {
 				outcomes[j].err = fmt.Errorf("speculation: verification rows have different lengths")
 			}
+			completed = true
 			return outcomes
 		}
 		owners[i] = round.s.spec.targets
@@ -669,6 +771,7 @@ func (r *Runner) acceptDrafts(rounds []draftRound, remaining int) []draftOutcome
 		for i := range outcomes {
 			outcomes[i].err = err
 		}
+		completed = true
 		return outcomes
 	}
 
@@ -676,7 +779,6 @@ func (r *Runner) acceptDrafts(rounds []draftRound, remaining int) []draftOutcome
 	// them once acceptance picks each row's rollback boundary: the scan runs
 	// unsegmented and a rolled-back row recomputes instead of capturing
 	// per-token states. Short drafts keep the cheaper direct captures.
-	var replay *cache.SpeculativeBatch
 	deepest := 0
 	for _, round := range rounds {
 		deepest = max(deepest, round.candidates.tokens.Dim(1))
@@ -686,37 +788,10 @@ func (r *Runner) acceptDrafts(rounds []draftRound, remaining int) []draftOutcome
 	}
 	if replay != nil {
 		layers = replay.Layers
-		defer replay.Close()
 	}
-	resolved := false
-	committed := make([]bool, len(rounds))
 	for i, round := range rounds {
-		scheduleSpeculation(round.s.spec.targets, int(offsets[i])+1, int(lengths[i])-1)
+		scheduled[i] = scheduleSpeculation(round.s.spec.targets, int(offsets[i])+1, int(lengths[i])-1)
 	}
-	defer func() {
-		for i, round := range rounds {
-			if committed[i] {
-				continue
-			}
-			round.s.failedVerification = true
-			if replay != nil && !resolved {
-				// Only a panic leaves a deferred round unresolved, and the
-				// runner re-panics: discard the schedule, touch no cache state.
-				for _, c := range round.s.spec.targets {
-					if c == nil {
-						continue
-					}
-					for _, snapshot := range c.TakeSnapshots() {
-						if snapshot != nil {
-							snapshot.Close()
-						}
-					}
-				}
-				continue
-			}
-			round.s.deferRollback(0, int(lengths[i])-1, int(offsets[i])+1)
-		}
-	}()
 
 	type verification struct {
 		acceptedMask, residualTokens, bonusToken *mlx.Array
@@ -743,7 +818,6 @@ func (r *Runner) acceptDrafts(rounds []draftRound, remaining int) []draftOutcome
 	// verifyArrays counts the leading arrays the acceptance reads when a
 	// proposal drafted behind them follows; ahead is its session.
 	verifyArrays := -1
-	var ahead aheadSession
 	evaluated := mlx.ScopedArrays(func() []*mlx.Array {
 		hidden, aux := r.Model.Forward(forward, layers)
 		auxHiddenSeq = aux
@@ -800,11 +874,11 @@ func (r *Runner) acceptDrafts(rounds []draftRound, remaining int) []draftOutcome
 			mlx.AsyncEval(arrays...)
 			v := &verified[0]
 			if outcome, drafted := d.proposeAhead(aux, v.acceptedMask, v.residualTokens, v.bonusToken, int(offsets[0]), n, s.cutsDrafts()); len(drafted) > 0 {
+				ahead = d
 				mlx.AsyncEval(drafted...)
 				arrays = append(arrays, outcome...)
 				verifyArrays = len(arrays)
 				arrays = append(arrays, drafted...)
-				ahead = d
 			}
 		}
 		return arrays
@@ -872,16 +946,20 @@ func (r *Runner) acceptDrafts(rounds []draftRound, remaining int) []draftOutcome
 		selectedOffsets[i] = int(offsets[i]) + 1 + v.keep
 	}
 	replay.Resolve(selectedOffsets)
-	resolved = true
 	for i, round := range rounds {
 		out, v := &outcomes[i], &verified[i]
 		if out.err != nil {
+			if i == 0 && ahead != nil {
+				ahead.dropAhead()
+				ahead = nil
+			}
+			round.s.failedVerification = true
+			round.s.deferRollback(0, int(lengths[i])-1, int(offsets[i])+1)
 			continue
 		}
 		keep, commitIDs, nextID, done := v.keep, v.commitIDs, v.nextID, v.done
 		before := int(offsets[i])
 		drafts := len(v.draftIDs)
-		committed[i] = true
 		if shared {
 			round.s.deferRollback(keep, drafts, before+1)
 		} else {
@@ -936,6 +1014,12 @@ func (r *Runner) acceptDrafts(rounds []draftRound, remaining int) []draftOutcome
 		}
 		mlx.AsyncEval(state...)
 	}
+	if replay != nil {
+		rb := replay
+		replay = nil
+		rb.Close()
+	}
+	completed = true
 	return outcomes
 }
 
