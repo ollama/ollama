@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { windows } from "./bridge";
+import { hotkey } from "./hotkey";
 import { Layer, Panel, Row } from "./Menu";
 import { archive, exportChat, pin, remove, rename, useStore } from "./store";
 import type { Summary } from "./types";
@@ -53,7 +54,7 @@ export function ChatMenu({
     const keys = (e: KeyboardEvent) => {
       const mod = windows ? e.ctrlKey : e.metaKey;
       const bare = !(e.metaKey || e.ctrlKey || e.altKey);
-      const key = e.key.toUpperCase();
+      const key = hotkey(e).toUpperCase();
       const row = rows.find((row) => row.key === key);
       if (!row || !(bare || (mod && e.shiftKey && /[PA]/.test(key)))) return;
       e.preventDefault();
