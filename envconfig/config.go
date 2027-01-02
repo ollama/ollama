@@ -27,7 +27,7 @@ func Host() *url.URL {
 	switch {
 	case !ok:
 		scheme, hostport = "http", s
-		if s == "ollama.com" {
+		if strings.EqualFold(s, "ollama.com") {
 			scheme, hostport = "https", "ollama.com:443"
 		}
 	case scheme == "http":
