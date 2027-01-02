@@ -138,7 +138,16 @@ func (gemma4EventContent) isGemma4Event()         {}
 func (gemma4EventRawToolCall) isGemma4Event()     {}
 
 func (p *Gemma4Parser) Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error) {
+	previous := p.buffer.Len()
 	p.buffer.WriteString(s)
+	if p.state == Gemma4CollectingToolCall && !done {
+		// A call can only end when this chunk completes a closing tag.
+		// Include a possible partial tag without rescanning the whole argument.
+		start := max(0, previous-len(gemma4ToolCallCloseTag)+1)
+		if !strings.Contains(p.buffer.String()[start:], gemma4ToolCallCloseTag) {
+			return "", "", nil, nil
+		}
+	}
 	events := p.parseEvents(done)
 
 	var toolCalls []api.ToolCall

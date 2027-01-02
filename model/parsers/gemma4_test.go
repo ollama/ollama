@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -790,6 +791,45 @@ func TestGemma4Parser_StreamingToolCall(t *testing.T) {
 
 	if diff := cmp.Diff(expectedToolCalls, finalToolCalls, argsComparer); diff != "" {
 		t.Errorf("tool calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGemma4ParserStreamedCallEnd(t *testing.T) {
+	const start = `<|tool_call>call:record{text:<|"|>a<tool_call|>b<|"|>}`
+	for split := range len(gemma4ToolCallCloseTag) {
+		p := &Gemma4Parser{}
+		p.Init(nil, nil, nil)
+		for _, s := range []string{start, gemma4ToolCallCloseTag[:split]} {
+			if _, _, calls, err := p.Add(s, false); err != nil || len(calls) != 0 {
+				t.Fatalf("split %d: premature result: %v, %v", split, calls, err)
+			}
+		}
+		_, _, calls, err := p.Add(gemma4ToolCallCloseTag[split:], false)
+		if err != nil || len(calls) != 1 {
+			t.Fatalf("split %d: expected a call before EOF, got %v, %v", split, calls, err)
+		}
+		if text, _ := calls[0].Function.Arguments.Get("text"); text != "a<tool_call|>b" {
+			t.Fatalf("split %d: text = %q", split, text)
+		}
+	}
+}
+
+func BenchmarkGemma4StreamedToolCall(b *testing.B) {
+	for _, size := range []int{4, 32} {
+		b.Run(fmt.Sprintf("%dKiB", size), func(b *testing.B) {
+			input := `<|tool_call>call:write{text:<|"|>` + strings.Repeat("abcd", size*256) + `<|"|>}<tool_call|>`
+			b.SetBytes(int64(len(input)))
+			for b.Loop() {
+				p := &Gemma4Parser{}
+				p.Init(nil, nil, nil)
+				for i := 0; i < len(input); i += 4 {
+					end := min(i+4, len(input))
+					if _, _, _, err := p.Add(input[i:end], end == len(input)); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
 	}
 }
 
