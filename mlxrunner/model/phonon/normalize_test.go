@@ -185,3 +185,35 @@ func TestRewriteWord(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeUngroupedCommas(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		// Commas that do not group thousands part numbers.
+		{"Follow steps 1,2,3.", "Follow steps 1, 2, 3."},
+		{"On October 5,2024 we met.", "On October 5, 2024 we met."},
+		{"Rooms 10,20,3000 and 007,008", "Rooms 10, 20, 3 thousand and zero zero seven, zero zero eight"},
+		{"Add 1,3-butadiene, 1,2.5!", "Add 1, 3-butadiene, 1, 2 point 5!"},
+		{"Lines 1234,567 and 0,123", "Lines 12 34, 567 and 0, 123"},
+
+		// Anything glued to the last number stays as written.
+		{"Up 3,5% in 1,5km, 2,5-3,5", "Up 3,5% in 1,5km, 2,5-3,5"},
+
+		// A comma before two digits marks the cents of a price.
+		{"It costs €3,50 or 12,05 €.", "It costs 3 euros and 50 cents or 12 euros and 5 cents."},
+		{"From $3,50-$4,50", "From 3 dollars and 50 cents to 4 dollars and 50 cents"},
+
+		// With a scale, a comma before one or two digits is a decimal mark.
+		{"Worth $1,25 billion or €1,5 million.", "Worth 1 point 25 billion dollars or 1 point 5 million euros."},
+		{"From €1,5m to 2,75bn€, -$3,2k", "From 1 point 5 million euros to 2 point 75 billion euros, minus 3 point 2 thousand dollars"},
+		{"$1,250 billion, $1,2,3 billion", "1 thousand 250 billion dollars, $1,2,3 billion"},
+
+		// Grouped numbers, in lakhs too, stay whole.
+		{"12,345 and 1,234,567.8", "12 thousand 345 and 1 million 234 thousand 567 point 8"},
+		{"12,34,567 and ₹, $1,50,000", "1 million 234 thousand 567 and ₹, 150 thousand dollars"},
+		{"-1,500 and $1,234,", "minus 1 thousand 500 and 1 thousand 234 dollars,"},
+	} {
+		if got := normalizeText(tc.input); got != tc.want {
+			t.Errorf("normalize(%q) = %q; want %q", tc.input, got, tc.want)
+		}
+	}
+}

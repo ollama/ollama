@@ -148,6 +148,24 @@ func numbers(word string) (string, bool) {
 	return "", false
 }
 
+// isGrouped reports whether s is digits whose commas, if any, are where a number
+// has them: in threes, "1,234,567", or in lakhs and crores, "12,34,567".
+func isGrouped(s string) bool {
+	groups := strings.Split(strings.TrimLeft(s, ","), ",")
+	first, last := groups[0], groups[len(groups)-1]
+	if len(groups) == 1 {
+		return allDigits(first)
+	}
+	size := len(groups[1])
+	for _, group := range groups[1 : len(groups)-1] {
+		if len(group) != size {
+			return false
+		}
+	}
+	return allDigits(strings.Join(groups, "")) && first != "" && first[0] != '0' && len(last) == 3 &&
+		(size == 3 && len(first) <= 3 || size == 2 && len(first) <= 2)
+}
+
 // yearStyle reads a four-digit number as a year is read: "1492" is "14 92",
 // "1805" "18 oh 5", "1500" "15 hundred" and "1000" "1 thousand".
 func yearStyle(s string) string {
@@ -192,7 +210,7 @@ func numberWords(word string) (string, string, bool) {
 		end = len(rest)
 	}
 	whole := strings.TrimRight(rest[:end], ",")
-	if whole == "" {
+	if !isGrouped(whole) {
 		return "", "", false
 	}
 	rest = rest[len(whole):]
@@ -376,6 +394,10 @@ func splitScale(amount string) (string, string, bool) {
 }
 
 func withScale(amount, scale string, symbol rune) (string, bool) {
+	// A comma before one or two digits is a decimal mark here: "€1,5 billion".
+	if i := strings.LastIndexByte(amount, ','); i > 0 && isASCIIDigit(rune(amount[i-1])) && len(amount)-i <= 3 && allDigits(amount[i+1:]) {
+		amount = amount[:i] + "." + amount[i+1:]
+	}
 	s, rest, ok := numberWords(amount)
 	if !ok || rest != "" {
 		return "", false
@@ -450,23 +472,20 @@ func ranges(word string) (string, bool) {
 }
 
 // withCents reads an amount with exactly two decimals as units and cents:
-// "$4.59" is "4 dollars and 59 cents", "£1.50" is "1 pound and 50 pence". A
-// currency without a subunit keeps the plain reading.
+// "$4.59" is "4 dollars and 59 cents", "£1.50" is "1 pound and 50 pence". The
+// decimals can follow a comma: "€3,50". A currency without a subunit keeps the
+// plain reading.
 func withCents(amount string, symbol rune) (string, bool) {
 	m := currencies[symbol]
 	if m.subMany == "" {
 		return "", false
 	}
-	i := strings.LastIndexByte(amount, '.')
+	i := strings.LastIndexAny(amount, ".,")
 	if i < 0 {
 		return "", false
 	}
 	whole, cents := amount[:i], amount[i+1:]
-	grouped := true
-	for j, group := range strings.Split(whole, ",") {
-		grouped = grouped && allDigits(group) && (j == 0 && len(group) <= 3 || j > 0 && len(group) == 3)
-	}
-	if !allDigits(whole) && !grouped || len(cents) != 2 || !allDigits(cents) {
+	if !isGrouped(whole) || len(cents) != 2 || !allDigits(cents) {
 		return "", false
 	}
 	whole, _, ok := numberWords(whole)
