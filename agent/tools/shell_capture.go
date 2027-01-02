@@ -46,12 +46,16 @@ func (l *shellLog) Write(p []byte) (int, error) {
 			l.prefix = append(l.prefix, p...)
 			return len(p), nil
 		}
-		l.pending = l.outputs.start()
-		l.capture(l.prefix)
-		l.prefix = nil
+		l.spill()
 	}
 	l.capture(p)
 	return len(p), nil
+}
+
+func (l *shellLog) spill() {
+	l.pending = l.outputs.start()
+	l.capture(l.prefix)
+	l.prefix = nil
 }
 
 func (l *shellLog) capture(p []byte) {

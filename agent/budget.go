@@ -1,6 +1,11 @@
 package agent
 
-import "github.com/ollama/ollama/api"
+import (
+	"encoding/json"
+	"unicode/utf8"
+
+	"github.com/ollama/ollama/api"
+)
 
 type BudgetCeiling int
 
@@ -50,6 +55,12 @@ func (b PromptBudget) previewLimit(toolName, toolCallID string, baseTokens int) 
 
 // FitToolResult counts baseTokens as history already used before this result.
 func (b PromptBudget) FitToolResult(toolName, toolCallID, content string, baseTokens int, ceiling BudgetCeiling) api.Message {
+	msg, _ := b.fitToolResult(toolName, toolCallID, content, baseTokens, ceiling)
+	return msg
+}
+
+// Return the cost too, so later tools in the batch see the same budget.
+func (b PromptBudget) fitToolResult(toolName, toolCallID, content string, baseTokens int, ceiling BudgetCeiling) (api.Message, int) {
 	maxRunes := toolResultLimitRunes(b.contextWindow)
 	budgetTokens := 0
 	switch ceiling {
@@ -58,28 +69,45 @@ func (b PromptBudget) FitToolResult(toolName, toolCallID, content string, baseTo
 	case CeilingContextWindow:
 		budgetTokens = b.contextWindow
 	}
-
 	if budgetTokens <= 0 {
-		return toolMessageWithLimit(toolName, toolCallID, content, maxRunes)
+		return toolMessageWithLimit(toolName, toolCallID, content, maxRunes), 0
 	}
 
-	msg := toolMessageWithLimit(toolName, toolCallID, content, maxRunes)
-	projectedTokens := baseTokens + estimateMessagesTokens([]api.Message{msg})
-	if projectedTokens < budgetTokens {
-		return msg
+	remaining := budgetTokens - baseTokens
+	msg := api.Message{Role: "tool", ToolName: toolName, ToolCallID: toolCallID, Content: content}
+	runes := []rune(content)
+	if len(runes) > maxRunes {
+		msg.Content = renderTruncation(runes, toolResultConfig(maxRunes))
+	}
+	if cost := toolResultTokens(msg); cost < remaining {
+		return msg, cost
 	}
 
-	maxRunes = min(maxRunes, availableToolRunes(toolName, toolCallID, budgetTokens-baseTokens))
-	msg.Content = truncateToolResultContentTo(content, maxRunes)
-	return msg
+	// Escaping can expand a preview beyond the space reserved for plain text.
+	// Refit from the original runes so we never truncate a truncation marker.
+	limit := min(maxRunes, max(0, len(runes)-1), availableToolRunes(toolName, toolCallID, remaining))
+	for {
+		msg.Content = renderTruncation(runes, toolResultConfig(limit))
+		cost := toolResultTokens(msg)
+		if limit == 0 || cost < remaining {
+			return msg, cost
+		}
+		limit = max(limit/2, limit-4*(cost-remaining+1))
+	}
+}
+
+// Estimate the serialized message and its separating comma, as in estimatePromptTokens.
+func toolResultTokens(msg api.Message) int {
+	// A rune-capped preview can still exceed the global limit by its marker.
+	if len(msg.Content) > maxToolResultRunes {
+		msg = sanitizeMessageForRun(msg)
+	}
+	data, _ := json.Marshal(msg) // Only the four string fields are set.
+	return ApproximateTokens(utf8.RuneCount(data) + 1)
 }
 
 func availableToolRunes(toolName, toolCallID string, tokens int) int {
-	overheadTokens := estimateMessagesTokens([]api.Message{{
-		Role:       "tool",
-		ToolName:   toolName,
-		ToolCallID: toolCallID,
-	}})
+	overheadTokens := toolResultTokens(api.Message{Role: "tool", ToolName: toolName, ToolCallID: toolCallID})
 	// Leave room for the truncation marker in the next prompt.
 	return max(0, tokens-overheadTokens-toolTruncationMarkerReserveTokens) * 4
 }

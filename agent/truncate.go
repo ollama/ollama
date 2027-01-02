@@ -54,14 +54,18 @@ func truncateToolResultContent(content string) string {
 }
 
 func truncateToolResultContentTo(content string, maxRunes int) string {
-	return Truncate(content, TruncateConfig{
+	return Truncate(content, toolResultConfig(maxRunes))
+}
+
+func toolResultConfig(maxRunes int) TruncateConfig {
+	return TruncateConfig{
 		MaxRunes:           maxRunes,
 		HeadTail:           true,
 		HeadPct:            75,
 		Label:              "tool output",
 		Hint:               "Use a narrower command, line range, or search query if more detail is needed.",
 		FullOmissionPrefix: toolOutputFullOmissionPrefix,
-	})
+	}
 }
 
 type TruncateConfig struct {
@@ -75,13 +79,18 @@ type TruncateConfig struct {
 
 func Truncate(content string, cfg TruncateConfig) string {
 	runes := []rune(content)
+	if cfg.MaxRunes > 0 && len(runes) <= cfg.MaxRunes {
+		return content
+	}
+	return renderTruncation(runes, cfg)
+}
+
+// renderTruncation builds a preview from the original output, including the omission marker.
+func renderTruncation(runes []rune, cfg TruncateConfig) string {
 	total := len(runes)
 
 	if cfg.MaxRunes <= 0 {
 		return fmt.Sprintf("%s omitted ~%d tokens.%s]", cfg.FullOmissionPrefix, ApproximateTokens(total), truncHint(cfg.Hint))
-	}
-	if total <= cfg.MaxRunes {
-		return content
 	}
 
 	if !cfg.HeadTail {

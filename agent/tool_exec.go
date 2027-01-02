@@ -108,7 +108,7 @@ func (s *Session) newToolBatch(runID string, opts RunOptions, budget PromptBudge
 }
 
 func (b *toolBatch) settle(ctx context.Context, plan toolCallPlan, out toolSettlement) error {
-	msg := b.budget.FitToolResult(plan.toolName, plan.call.ID, out.content, b.baseTokens, CeilingThreshold)
+	msg, cost := b.budget.fitToolResult(plan.toolName, plan.call.ID, out.content, b.baseTokens, CeilingThreshold)
 	msg.Images = out.images
 	// A sink failure cannot undo the tool result. Keep it for the aborted run.
 	b.result.messages = append(b.result.messages, msg)
@@ -123,7 +123,7 @@ func (b *toolBatch) settle(ctx context.Context, plan toolCallPlan, out toolSettl
 	})); err != nil {
 		return err
 	}
-	b.baseTokens += estimateMessagesTokens([]api.Message{msg})
+	b.baseTokens += cost
 	if toolOutputFullyOmitted(msg.Content) {
 		b.result.overflows = append(b.result.overflows, toolOutputOverflow{toolName: plan.toolName, toolCallID: plan.call.ID, content: out.content})
 	}
@@ -270,6 +270,13 @@ func (b *toolBatch) execute(ctx context.Context, plan toolCallPlan, denied map[s
 		SupportsImages: s.SupportsImages,
 		ToolCallID:     plan.call.ID,
 		OutputLimit:    b.budget.previewLimit(plan.toolName, plan.call.ID, b.baseTokens),
+		OutputFits: func(content string, err error) bool {
+			if err != nil {
+				content = toolFailed(err, content).content
+			}
+			msg := b.budget.FitToolResult(plan.toolName, plan.call.ID, content, b.baseTokens, CeilingThreshold)
+			return msg.Content == content
+		},
 		Output: func(chunk string) {
 			_ = s.emit(b.meta.event(&ToolOutput{ToolCallID: plan.call.ID, ToolName: plan.toolName, Content: chunk}))
 		},
