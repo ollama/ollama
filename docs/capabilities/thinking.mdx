@@ -34,6 +34,24 @@ The response includes a top-level `thinking` object:
 - `values: [false]` means the model does not support thinking.
 - If `thinking` is omitted, the model has no thinking metadata. The model might conduct thinking based on its existing behavior.
 
+## Control thinking in the CLI
+
+Use `--think` to request thinking, `--think=false` to turn it off, or a level supported by the model. Models that always think use their lowest level for `--think=false`.
+
+```shell
+ollama run qwen3 --think "What is 17 times 8?"
+ollama run qwen3 --think=false "What is 17 times 8?"
+ollama run gpt-oss --think=low "What is 17 times 8?"
+```
+
+Add `--hidethinking` to hide the trace in the terminal. The model still receives the same thinking setting.
+
+```shell
+ollama run gpt-oss --think=low --hidethinking "What is 17 times 8?"
+```
+
+In an interactive `ollama run` session, use `/set think true` or `/set nothink` for on/off controls. For named levels, use a supported value such as `/set think low`.
+
 ## Enable thinking in API calls
 
 Set the `think` field on a chat or generate request:
