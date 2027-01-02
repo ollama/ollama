@@ -154,7 +154,7 @@ func llamaServerDiscoverDevices(ctx context.Context, libDirs []string, extraEnvs
 		return nil, status, fmt.Errorf("llama-server --list-devices failed: %w", err)
 	}
 
-	nativeDevices, nativeStderr, nativeErr := discoverNativeDevices(ctx, llamaServer, libDirs, extraEnvs)
+	nativeDevices, nativeStderr, nativeErr := probeNativeDevices(ctx, llamaServer, libDirs, extraEnvs)
 	_, _ = status.Write([]byte(nativeStderr))
 	if nativeErr != nil {
 		logNativeProbeFailure(nativeErr, nativeStderr, libDirs)
@@ -510,6 +510,160 @@ func llamaServerBootstrapDevicesWithStatus(ctx context.Context, ollamaLibDirs []
 	}
 
 	return filterUnsupportedROCmDevices(devices, ollamaLibDirs), status, nil
+}
+
+// llamaServerRefreshDevicesWithStatus performs a lightweight free-memory refresh
+// after initial bootstrap has already collected static device capabilities.
+// On Linux/Windows it queries GGML directly via gpu-discover (which preserves
+// PCI IDs in a single subprocess) and falls back to `llama-server --list-devices`
+// when native probing is unavailable or returns no GGML memory entries.
+func llamaServerRefreshDevicesWithStatus(ctx context.Context, ollamaLibDirs []string, extraEnvs map[string]string, neededLibs map[string]bool) ([]ml.DeviceInfo, *llm.StatusWriter, error) {
+	status := llm.NewStatusWriter(llamaServerDiscoveryOutput(ctx))
+	llamaServer, err := llm.FindLlamaServer()
+	if err != nil {
+		slog.Debug("llama-server not available for device refresh", "error", err)
+		return nil, status, err
+	}
+
+	start := time.Now()
+	defer func() {
+		slog.Debug("llama-server device refresh took", "duration", time.Since(start), "libDirs", ollamaLibDirs)
+	}()
+
+	nativeDevices, nativeStderr, nativeErr := probeNativeDevices(ctx, llamaServer, ollamaLibDirs, extraEnvs)
+	_, _ = status.Write([]byte(nativeStderr))
+	var refreshed []ml.DeviceInfo
+	if nativeErr != nil {
+		logNativeProbeFailure(nativeErr, nativeStderr, ollamaLibDirs)
+	} else {
+		refreshed = nativeRefreshDevices(nativeDevices, ollamaLibDirs)
+		if len(refreshed) > 0 && nativeCoversLibraries(refreshed, neededLibs) {
+			return refreshed, status, nil
+		}
+	}
+
+	if ctx.Err() != nil {
+		return refreshed, status, ctx.Err()
+	}
+
+	cmd := exec.CommandContext(ctx, llamaServer, "--list-devices", "--offline", "--verbose")
+	cmd.WaitDelay = llamaServerDiscoveryWaitDelay
+	llm.SetupLlamaServerCommandEnv(cmd, llamaServer, ollamaLibDirs, extraEnvs)
+	listOutput, err := cmd.CombinedOutput()
+	_, _ = status.Write(listOutput)
+	if err != nil {
+		exit := llm.ExitStatusFromError(err)
+		slog.Debug("llama-server --list-devices refresh failed", "error", err, "exit", exit)
+		if len(refreshed) > 0 {
+			return refreshed, status, nil
+		}
+		if exit.Known() {
+			return nil, status, fmt.Errorf("llama-server --list-devices failed: %s", exit)
+		}
+		return nil, status, fmt.Errorf("llama-server --list-devices failed: %w", err)
+	}
+
+	fallback := parseLlamaServerRefreshDevices(string(listOutput), nativeDevices, ollamaLibDirs)
+	if len(refreshed) == 0 {
+		return fallback, status, nil
+	}
+	// Keep authoritative native entries for libraries native probe covered, and
+	// append fallback entries only for libraries native probe did not return.
+	covered := make(map[string]bool, len(refreshed))
+	for _, d := range refreshed {
+		covered[d.Library] = true
+	}
+	for _, d := range fallback {
+		if !covered[d.Library] {
+			refreshed = append(refreshed, d)
+		}
+	}
+	return refreshed, status, nil
+}
+
+func nativeCoversLibraries(refreshed []ml.DeviceInfo, neededLibs map[string]bool) bool {
+	if len(neededLibs) == 0 {
+		return true
+	}
+	covered := make(map[string]bool, len(refreshed))
+	for _, d := range refreshed {
+		covered[d.Library] = true
+	}
+	for lib := range neededLibs {
+		if !covered[lib] {
+			return false
+		}
+	}
+	return true
+}
+
+func nativeRefreshDevices(nativeDevices []nativeProbeDevice, libDirs []string) []ml.DeviceInfo {
+	var devices []ml.DeviceInfo
+	for _, d := range nativeDevices {
+		// Only GGML backend probe entries populate Name and live FreeMemory;
+		// driver/sysfs supplement entries leave Name empty and FreeMemory zero.
+		if d.Name == "" || d.TotalMemory == 0 || d.FreeMemory > d.TotalMemory {
+			continue
+		}
+		lib := normalizeNativeProbeLibrary(d.Library)
+		if lib == "" {
+			continue
+		}
+		devices = append(devices, ml.DeviceInfo{
+			DeviceID: ml.DeviceID{
+				ID:      strconv.Itoa(d.Index),
+				Library: lib,
+			},
+			Name:        d.Name,
+			Description: d.Description,
+			PCIID:       d.DeviceID,
+			TotalMemory: d.TotalMemory,
+			FreeMemory:  d.FreeMemory,
+			LibraryPath: libDirs,
+		})
+	}
+	return devices
+}
+
+func parseLlamaServerRefreshDevices(output string, nativeDevices []nativeProbeDevice, libDirs []string) []ml.DeviceInfo {
+	nativeByIndex := nativeProbeByLibraryIndex(nativeDevices)
+	var devices []ml.DeviceInfo
+	indexByLib := make(map[string]int)
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	for scanner.Scan() {
+		matches := deviceLineRegex.FindStringSubmatch(scanner.Text())
+		if matches == nil {
+			continue
+		}
+		name := matches[1]
+		description := matches[2]
+		totalMiB, _ := strconv.ParseUint(matches[3], 10, 64)
+		freeMiB, _ := strconv.ParseUint(matches[4], 10, 64)
+		library := inferLibrary(name, description)
+		idx := indexByLib[library]
+		indexByLib[library] = idx + 1
+		if totalMiB == 0 || freeMiB > totalMiB {
+			continue
+		}
+		totalBytes := totalMiB * 1024 * 1024
+		dev := ml.DeviceInfo{
+			DeviceID: ml.DeviceID{
+				ID:      strconv.Itoa(idx),
+				Library: library,
+			},
+			Name:        name,
+			Description: description,
+			TotalMemory: totalBytes,
+			FreeMemory:  freeMiB * 1024 * 1024,
+			LibraryPath: libDirs,
+		}
+		if nativeDev, ok := nativeByIndex[library][idx]; ok && nativeDev.DeviceID != "" &&
+			nativeProbeMatchesLlamaServerDevice(library, description, totalBytes, nativeDev) {
+			dev.PCIID = nativeDev.DeviceID
+		}
+		devices = append(devices, dev)
+	}
+	return devices
 }
 
 // Ensure stderrPipe is fully consumed to avoid blocking
