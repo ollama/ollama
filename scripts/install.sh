@@ -302,13 +302,24 @@ if check_gpu nvidia-smi; then
     exit 0
 fi
 
-if ! check_gpu lspci nvidia && ! check_gpu lshw nvidia && ! check_gpu lspci amdgpu && ! check_gpu lshw amdgpu; then
+# An NVIDIA card may have no driver yet, so nvidia-smi alone cannot decide the vendor.
+# Keep mixed NVIDIA/AMD hosts on the NVIDIA path instead of falling into the ROCm branch.
+HAS_NVIDIA_PCI=false
+if check_gpu lspci nvidia || check_gpu lshw nvidia; then
+    HAS_NVIDIA_PCI=true
+fi
+HAS_AMD_PCI=false
+if check_gpu lspci amdgpu || check_gpu lshw amdgpu; then
+    HAS_AMD_PCI=true
+fi
+
+if [ "$HAS_NVIDIA_PCI" = false ] && [ "$HAS_AMD_PCI" = false ]; then
     install_success
     warning "No NVIDIA/AMD GPU detected. Ollama will run in CPU-only mode."
     exit 0
 fi
 
-if check_gpu lspci amdgpu || check_gpu lshw amdgpu; then
+if [ "$HAS_NVIDIA_PCI" = false ] && [ "$HAS_AMD_PCI" = true ]; then
     download_and_extract "https://ollama.com/download" "$OLLAMA_INSTALL_DIR" "ollama-linux-${ARCH}-rocm"
 
     install_success
