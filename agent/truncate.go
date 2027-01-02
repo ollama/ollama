@@ -3,6 +3,7 @@ package agent
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ollama/ollama/api"
 )
@@ -74,9 +75,11 @@ type TruncateConfig struct {
 }
 
 func Truncate(content string, cfg TruncateConfig) string {
-	runes := []rune(content)
-	total := len(runes)
+	if cfg.MaxRunes > 0 && len(content) <= cfg.MaxRunes {
+		return content
+	}
 
+	total := utf8.RuneCountInString(content)
 	if cfg.MaxRunes <= 0 {
 		return fmt.Sprintf("%s omitted ~%d tokens.%s]", cfg.FullOmissionPrefix, ApproximateTokens(total), truncHint(cfg.Hint))
 	}
@@ -84,16 +87,32 @@ func Truncate(content string, cfg TruncateConfig) string {
 		return content
 	}
 
-	if !cfg.HeadTail {
-		head := cfg.MaxRunes
-		omitted := total - head
-		return string(runes[:head]) + TruncMarker(cfg.Label, head, 0, omitted, false, cfg.Hint)
+	head := cfg.MaxRunes
+	if cfg.HeadTail {
+		head = cfg.MaxRunes * cfg.HeadPct / 100
 	}
-
-	head := cfg.MaxRunes * cfg.HeadPct / 100
 	tail := cfg.MaxRunes - head
-	omitted := total - head - tail
-	return string(runes[:head]) + TruncMarker(cfg.Label, head, tail, omitted, true, cfg.Hint) + string(runes[len(runes)-tail:])
+	marker := TruncMarker(cfg.Label, head, tail, total-cfg.MaxRunes, cfg.HeadTail, cfg.Hint)
+
+	// Find the two cuts without allocating a []rune for the entire tool result.
+	left, right := 0, len(content)
+	for range head {
+		_, n := utf8.DecodeRuneInString(content[left:])
+		left += n
+	}
+	for range tail {
+		_, n := utf8.DecodeLastRuneInString(content[:right])
+		right -= n
+	}
+	return truncatedPart(content[:left]) + marker + truncatedPart(content[right:])
+}
+
+// Truncation replaces each invalid UTF-8 byte with its own replacement rune.
+func truncatedPart(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return string([]rune(s))
 }
 
 func truncHint(hint string) string {
