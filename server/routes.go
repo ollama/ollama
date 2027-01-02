@@ -1290,30 +1290,30 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 		return tokens, adjustTokenLimit(tokens, ctxLen), nil
 	}
 
-	truncateInputToLimit := func(text string, limit int) (string, bool, error) {
+	truncateInputToLimit := func(text string, limit int) (string, bool, int, error) {
 		tokens, ctxLen, err := inputTokensAndContext(text)
 		if err != nil {
-			return "", false, err
+			return "", false, 0, err
 		}
 		if limit > 0 {
 			ctxLen = min(ctxLen, adjustTokenLimit(tokens, limit))
 		}
 
 		if ctxLen <= 0 {
-			return "", false, fmt.Errorf("input after truncation exceeds maximum context length")
+			return "", false, ctxLen, fmt.Errorf("input after truncation exceeds maximum context length")
 		}
 		if len(tokens) <= ctxLen {
-			return text, false, nil
+			return text, false, ctxLen, nil
 		}
 
 		truncated, err := r.Detokenize(ctx, tokens[:ctxLen])
 		if err != nil {
-			return "", false, err
+			return "", false, ctxLen, err
 		}
-		return truncated, true, nil
+		return truncated, true, ctxLen, nil
 	}
 
-	truncateInput := func(text string) (string, bool, error) {
+	truncateInput := func(text string) (string, bool, int, error) {
 		return truncateInputToLimit(text, 0)
 	}
 
@@ -1335,9 +1335,14 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			}
 		} else {
 			var err error
-			text, _, err = truncateInput(text)
+			var truncated bool
+			var ctxLen int
+			text, truncated, ctxLen, err = truncateInput(text)
 			if err != nil {
 				return nil, 0, err
+			}
+			if truncated {
+				slog.Warn("truncating embed input which exceeds context length", "context_length", ctxLen)
 			}
 		}
 
@@ -1357,7 +1362,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			return nil, 0, err
 		}
 
-		truncated, ok, terr := truncateInputToLimit(text, opts.NumBatch)
+		truncated, ok, ctxLen, terr := truncateInputToLimit(text, opts.NumBatch)
 		if terr != nil {
 			return nil, 0, terr
 		}
@@ -1373,6 +1378,7 @@ func (s *Server) EmbedHandler(c *gin.Context) {
 			}
 			return nil, 0, err
 		}
+		slog.Warn("truncating embed input which exceeds batch context length", "context_length", ctxLen)
 
 		return r.Embedding(ctx, truncated, item.media)
 	}
@@ -3748,8 +3754,8 @@ func truncateNativeChatMessages(ctx context.Context, m *Model, r llm.LlamaServer
 		}
 	}
 
-	if currMsgIdx > 0 {
-		slog.Debug("truncating native chat messages which exceed context length", "truncated", currMsgIdx)
+	if dropped := currMsgIdx - len(system); dropped > 0 {
+		slog.Warn("truncating native chat messages which exceed context length", "truncated", dropped, "context_length", opts.NumCtx)
 	}
 
 	system = system[:0]

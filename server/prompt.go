@@ -92,8 +92,8 @@ func chatPrompt(ctx context.Context, m *Model, tokenize tokenizeFunc, opts *api.
 		}
 	}
 
-	if currMsgIdx > 0 {
-		slog.Debug("truncating input messages which exceed context length", "truncated", len(msgs[currMsgIdx:]))
+	if dropped := currMsgIdx - len(system); dropped > 0 {
+		slog.Warn("truncating input messages which exceed context length", "truncated", dropped, "context_length", opts.NumCtx)
 	}
 
 	renderMsgs, media, err := imageTaggedMessages(m, msgs, currMsgIdx, false)
