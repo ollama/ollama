@@ -54,7 +54,7 @@ func (p *Qwen3VLParser) PreservedTokens() []string {
 	}
 }
 
-func (p *Qwen3VLParser) setInitialState(lastMessage *api.Message) {
+func (p *Qwen3VLParser) setInitialState(lastMessage *api.Message, thinkValue *api.ThinkValue) {
 	prefill := lastMessage != nil && lastMessage.Role == "assistant"
 	if !p.HasThinkingSupport() {
 		p.state = CollectingContent
@@ -66,12 +66,20 @@ func (p *Qwen3VLParser) setInitialState(lastMessage *api.Message) {
 		return
 	}
 
+	// This parser only backs models whose default is thinking, so an unset
+	// value keeps thinking enabled. An explicit false still has to switch to
+	// content: the model answers without a think block in that case.
+	if thinkValue != nil && !thinkValue.Bool() {
+		p.state = CollectingContent
+		return
+	}
+
 	p.state = CollectingThinkingContent
 }
 
 func (p *Qwen3VLParser) Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool {
 	p.callIndex = 0
-	p.setInitialState(lastMessage)
+	p.setInitialState(lastMessage, thinkValue)
 	return tools
 }
 
