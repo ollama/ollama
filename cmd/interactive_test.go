@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -67,25 +68,63 @@ d:\path with\spaces\thirteen.WEBP some ending
 	assert.Contains(t, res[12], "d:")
 }
 
-// Ensure that file paths wrapped in single quotes are removed with the quotes.
-func TestExtractFileDataRemovesQuotedFilepath(t *testing.T) {
-	dir := t.TempDir()
-	fp := filepath.Join(dir, "img.jpg")
+func writeTestImage(t *testing.T, fp string) {
+	t.Helper()
 	data := make([]byte, 600)
 	copy(data, []byte{
 		0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F',
 		0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		0xff, 0xd9,
 	})
+	if err := os.MkdirAll(filepath.Dir(fp), 0o755); err != nil {
+		t.Fatalf("failed to create test dir: %v", err)
+	}
 	if err := os.WriteFile(fp, data, 0o600); err != nil {
 		t.Fatalf("failed to write test image: %v", err)
 	}
+}
+
+// Ensure that file paths wrapped in single quotes are removed with the quotes.
+func TestExtractFileDataRemovesQuotedFilepath(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "img.jpg")
+	writeTestImage(t, fp)
 
 	input := "before '" + fp + "' after"
 	cleaned, imgs, err := extractFileData(input)
 	assert.NoError(t, err)
 	assert.Len(t, imgs, 1)
 	assert.Equal(t, cleaned, "before  after")
+}
+
+func TestExtractFileDataShellQuotedApostrophe(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "jdoe's photo.jpg")
+	writeTestImage(t, fp)
+
+	// Linux terminals single-quote dragged paths and spell an embedded
+	// apostrophe as '\'' (close quote, escape, reopen).
+	quoted := "'" + strings.ReplaceAll(fp, "'", `'\''`) + "'"
+	input := "describe this " + quoted + " please"
+
+	cleaned, imgs, err := extractFileData(input)
+	assert.NoError(t, err)
+	assert.Len(t, imgs, 1)
+	assert.Equal(t, "describe this  please", cleaned)
+}
+
+func TestExtractFileDataTildeEscapedPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	fp := filepath.Join(home, "Pictures", "CleanShot 2025-04-17 at 21.26.40.png")
+	writeTestImage(t, fp)
+
+	input := `describe ~/Pictures/CleanShot\ 2025-04-17\ at\ 21.26.40.png please`
+	cleaned, imgs, err := extractFileData(input)
+	assert.NoError(t, err)
+	assert.Len(t, imgs, 1)
+	assert.Equal(t, "describe  please", cleaned)
 }
 
 func TestEditInExternalEditorWhitespaceOnly(t *testing.T) {
