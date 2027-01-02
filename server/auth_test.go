@@ -18,6 +18,13 @@ func TestGetAuthorizationTokenRejectsCrossDomain(t *testing.T) {
 		{"https://example.com/token", "localhost:8000", true},
 		{"https://localhost:5000/token", "localhost:5000", false},
 		{"https://localhost:5000/token", "localhost:6000", true},
+		{"https://huggingface.co/api/token", "hf.co", false},
+		{"https://HUGGINGFACE.CO/api/token", "HF.CO", false},
+		{"http://huggingface.co/api/token", "hf.co", true},
+		{"https://huggingface.co:8443/api/token", "hf.co", true},
+		{"https://sub.huggingface.co/api/token", "hf.co", true},
+		{"https://huggingface.co/api/token", "evil.example", true},
+		{"https://evil.example/api/token", "hf.co", true},
 	}
 
 	for _, tt := range tests {
