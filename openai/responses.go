@@ -816,6 +816,8 @@ func FromResponsesRequest(r ResponsesRequest, thinking ...*model.Thinking) (*api
 			}
 			if v.CallID == "" {
 				message.ToolName = qualifyNamespaceToolName(v.Namespace, v.Name)
+			} else {
+				message.ToolName = nameFromToolCallID(messages, v.CallID)
 			}
 			messages = append(messages, message)
 		case ResponsesToolSearchCall:

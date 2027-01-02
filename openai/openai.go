@@ -653,12 +653,12 @@ func ThinkingFromReasoningEffort(effort string, thinking ...*model.Thinking) (*a
 // An optional thinking descriptor preserves model-defined effort names for rendering.
 func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api.ChatRequest, error) {
 	var messages []api.Message
-	for i, msg := range r.Messages {
+	for _, msg := range r.Messages {
 		toolName := ""
 		if strings.ToLower(msg.Role) == "tool" {
 			toolName = msg.Name
 			if toolName == "" && msg.ToolCallID != "" {
-				toolName = nameFromToolCallID(r.Messages[:i], msg.ToolCallID)
+				toolName = nameFromToolCallID(messages, msg.ToolCallID)
 			}
 		}
 		content := msg.Content
@@ -849,7 +849,7 @@ func FromChatRequest(r ChatCompletionRequest, thinking ...*model.Thinking) (*api
 	}, nil
 }
 
-func nameFromToolCallID(messages []Message, toolCallID string) string {
+func nameFromToolCallID(messages []api.Message, toolCallID string) string {
 	// Prefer the closest preceding call when an ID is reused.
 	for i := len(messages) - 1; i >= 0; i-- {
 		msg := messages[i]

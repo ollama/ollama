@@ -26,8 +26,8 @@ func TestResponsesCustomToolHistory(t *testing.T) {
 			{ID: "ordinary", Function: api.ToolCallFunction{Name: "read_file", Arguments: testArgs(map[string]any{"path": "first.txt"})}},
 			{ID: "freeform", Function: api.ToolCallFunction{Name: "workspace.read_note", Arguments: testArgs(map[string]any{"input": "  Read \"note\" at C:\\notes\n\t雪 <marker>\r\n  "})}},
 		}},
-		{Role: "tool", ToolCallID: "freeform", Content: "marker\n雪  "},
-		{Role: "tool", ToolCallID: "ordinary", Content: "first note"},
+		{Role: "tool", ToolName: "workspace.read_note", ToolCallID: "freeform", Content: "marker\n雪  "},
+		{Role: "tool", ToolName: "read_file", ToolCallID: "ordinary", Content: "first note"},
 		{Role: "assistant", Content: "Read both notes."},
 		{Role: "user", Content: "Continue."},
 	}

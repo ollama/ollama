@@ -824,7 +824,7 @@ func TestResponsesForeignCompactionLocalInputs(t *testing.T) {
 			name: "summary between tool call and result", item: `{"type":"function_call","call_id":"call_1","name":"run","arguments":"{}"},{"type":"reasoning","summary":[{"type":"summary_text","text":"Remember kiwi-42"}]},{"type":"function_call_output","call_id":"call_1","output":""},{"role":"user","content":"continue"}`,
 			wantMessages: []api.Message{
 				{Role: "assistant", Thinking: "Remember kiwi-42", ToolCalls: []api.ToolCall{{ID: "call_1", Function: api.ToolCallFunction{Name: "run", Arguments: api.NewToolCallFunctionArguments()}}}},
-				{Role: "tool", ToolCallID: "call_1"},
+				{Role: "tool", ToolName: "run", ToolCallID: "call_1"},
 				{Role: "user", Content: "continue"},
 			},
 			wantPrompt:  []string{"continue"},
