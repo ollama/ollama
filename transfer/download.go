@@ -144,11 +144,7 @@ func download(ctx context.Context, opts DownloadOptions) error {
 	g, ctx := errgroup.WithContext(ctx)
 	for _, blob := range blobs {
 		g.Go(func() error {
-			if err := sem.Acquire(ctx, 1); err != nil {
-				return err
-			}
-			defer sem.Release(1)
-			return d.download(ctx, blob)
+			return d.downloadShared(ctx, blob, sem)
 		})
 	}
 	err := g.Wait()
@@ -163,6 +159,48 @@ func download(ctx context.Context, opts DownloadOptions) error {
 		"max_transfers", max(1, opts.BodyConcurrency),
 	)
 	return err
+}
+
+// Concurrent pulls share the same .tmp file for each destination. Keep one
+// writer through all retries, including partial file cleanup and final rename.
+var activeDownloads sync.Map // absolute destination path -> chan struct{}
+
+func (d *downloader) downloadShared(ctx context.Context, blob Blob, sem *semaphore.Weighted) error {
+	dest, err := filepath.Abs(filepath.Join(d.destDir, digestToPath(blob.Digest)))
+	if err != nil {
+		return err
+	}
+
+	done := make(chan struct{})
+	for {
+		if err := sem.Acquire(ctx, 1); err != nil {
+			return err
+		}
+		writer, loaded := activeDownloads.LoadOrStore(dest, done)
+		if !loaded {
+			break
+		}
+		// Leave capacity for unrelated blobs while another pull owns this file.
+		sem.Release(1)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-writer.(chan struct{}):
+		}
+	}
+	defer sem.Release(1)
+	defer func() {
+		activeDownloads.Delete(dest)
+		close(done)
+	}()
+
+	// The batch's initial cache check may predate another writer's commit.
+	// If that writer failed, retry with this pull's own context and client.
+	if fi, err := os.Stat(dest); err == nil && fi.Size() == blob.Size {
+		d.progress.add(blob.Size)
+		return nil
+	}
+	return d.download(ctx, blob)
 }
 
 func (d *downloader) download(ctx context.Context, blob Blob) error {
