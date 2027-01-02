@@ -417,7 +417,7 @@ func (b *Buffer) DeleteBefore() {
 }
 
 func (b *Buffer) DeleteRemaining() {
-	if b.DisplaySize() > 0 && b.Pos < b.DisplaySize() {
+	if b.Pos < b.Buf.Size() {
 		charsToDel := b.Buf.Size() - b.Pos
 		for range charsToDel {
 			b.Delete()
