@@ -304,6 +304,7 @@ console.log(response.message.content);
 - [LLM-X](https://github.com/mrdjohnson/llm-x) - Progressive web app for LLMs
 - [cmdh](https://github.com/pgibler/cmdh) - Natural language to shell commands
 - [VT](https://github.com/vinhnx/vt.ai) - Minimal multimodal AI chat app
+- [Desearch Web Search for Ollama](https://github.com/Desearch-ai/desearch-py-examples/tree/main/ollama-web-search) - Python CLI that gives a local Ollama model web search and prints an answer with source URLs
 
 ### Productivity & Apps
 
