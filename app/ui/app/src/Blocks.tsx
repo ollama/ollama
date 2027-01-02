@@ -920,13 +920,6 @@ export function action(b: Block): ReactNode {
   const [doing, did, doo] = v[0].split("|");
   const what = v[1];
   switch (b.state) {
-    case "queued":
-      return (
-        <>
-          Queued to {doo}
-          {what}
-        </>
-      );
     case "done":
       return (
         <>
@@ -1401,7 +1394,6 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
   if (!many) return row(steps[0]);
 
   const running = steps.find((s) => s.live || s.block.state === "running");
-  const now = running ?? steps.find((s) => s.block.state === "queued");
   return (
     <div className="flex min-w-0 flex-col items-start gap-2">
       <button
@@ -1412,11 +1404,11 @@ const Steps = memo(function Steps({ steps }: { steps: Step[] }) {
         className={stepButton}
       >
         <span className={`truncate ${chips}`}>
-          {!now
+          {!running
             ? stepSummary(steps)
             : open
               ? plural(steps.length, "step")
-              : label(now)}
+              : label(running)}
         </span>
         <Icon
           name={open ? "chevron.down" : "chevron.right"}

@@ -38,20 +38,17 @@ test("shell approvals show the requested time limit", () => {
 });
 
 test("collapsed steps show output and Stop only for the running command", () => {
-  const next = {
+  const before = { ...command, id: "before", state: "done" };
+  const live = render(before, {
     ...command,
-    id: "next",
-    state: "queued",
+    state: "running",
     args: { command: "make install" },
-  };
-  const live = render(
-    { ...command, state: "running", output: "started" },
-    next,
-  );
-  assert.match(live, /make test/);
+    output: "started",
+  });
+  assert.match(live, /make install/);
   assert.match(live, /started/);
   assert.match(live, />Stop</);
-  const queued = render({ ...command, state: "done" }, next);
-  assert.match(queued, /Queued to run/);
-  assert.doesNotMatch(queued, />Stop</);
+  const asking = render(before, { ...command, state: "waiting" });
+  assert.match(asking, /Ran/);
+  assert.doesNotMatch(asking, />Stop</);
 });

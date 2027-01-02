@@ -130,7 +130,7 @@ func TestEditStopsCommand(t *testing.T) {
 }
 
 // TestStopCommand checks that only the command running now can be stopped.
-// Stopping it lets the next one run. Deleting the chat stops the whole batch.
+// Stopping it goes on to the next one. Deleting the chat stops them all.
 func TestStopCommand(t *testing.T) {
 	fake := &model{command: "echo started; sleep 30", moreCommands: []string{"echo second"}}
 	if runtime.GOOS == "windows" {
@@ -146,10 +146,8 @@ func TestStopCommand(t *testing.T) {
 		t.Helper()
 		id := handle[Summary](t, s, "chat.new", nil).ID
 		handle[any](t, s, "chat.send", map[string]string{"id": id, "text": "run it"})
-		for range 2 {
-			b := waitFor(t, s, id, func(b Block) bool { return b.State == "waiting" })
-			handle[any](t, s, "chat.approve", map[string]any{"id": id, "block": b.ID, "allow": true})
-		}
+		b := waitFor(t, s, id, func(b Block) bool { return b.State == "waiting" })
+		handle[any](t, s, "chat.approve", map[string]any{"id": id, "block": b.ID, "allow": true})
 		waitFor(t, s, id, func(b Block) bool { return b.State == "running" && strings.Contains(b.Output, "started") })
 		return handle[Snapshot](t, s, "chat.open", map[string]string{"id": id})
 	}
@@ -157,14 +155,16 @@ func TestStopCommand(t *testing.T) {
 	t.Run("stop one", func(t *testing.T) {
 		snap := start(t)
 		id := snap.Chat.ID
-		first, second := snap.Blocks[1], snap.Blocks[2]
-		if first.State != "running" || second.State != "queued" {
-			t.Errorf("before stopping: %s, %s", first.State, second.State)
+		first := snap.Blocks[1]
+		if got := blockKinds(snap.Blocks); got != "user tool" || first.State != "running" {
+			t.Errorf("before stopping: %s, %s", got, first.State)
 		}
+		handle[any](t, s, "command.stop", map[string]string{"id": id, "block": first.ID})
+		second := waitFor(t, s, id, func(b Block) bool { return b.State == "waiting" })
 		if s.chats.stopCommand(id, second.ID) == nil {
 			t.Error("stopped a command that hadn't started")
 		}
-		handle[any](t, s, "command.stop", map[string]string{"id": id, "block": first.ID})
+		handle[any](t, s, "chat.approve", map[string]any{"id": id, "block": second.ID, "allow": true})
 		done := waitDone(t, s, id)
 		if done.Blocks[1].State != "stopped" || done.Blocks[2].State != "done" || !strings.Contains(done.Blocks[2].Output, "second") {
 			t.Errorf("after stopping: %+v", done.Blocks)
@@ -180,7 +180,7 @@ func TestStopCommand(t *testing.T) {
 		handle[any](t, s, "chat.delete", args)
 		handle[any](t, s, "chat.restore", args)
 		back := handle[Snapshot](t, s, "chat.open", args)
-		if back.Blocks[1].State != "stopped" || back.Blocks[2].State != "skipped" {
+		if blockKinds(back.Blocks) != "user tool end" || back.Blocks[1].State != "stopped" {
 			t.Errorf("after undo: %+v", back.Blocks)
 		}
 		if s.chats.stopCommand(snap.Chat.ID, snap.Blocks[1].ID) == nil {

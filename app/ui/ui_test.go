@@ -899,8 +899,36 @@ func TestApproval(t *testing.T) {
 	}
 }
 
-// TestAlways checks always allowing a call answers the same ones waiting
-// with it.
+// TestAskEach checks the person is asked about one command at a time, and that
+// declining one keeps what the command before it did.
+func TestAskEach(t *testing.T) {
+	fake := &model{command: "echo one", moreCommands: []string{"echo two", "echo three"}}
+	ts := httptest.NewServer(fake)
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+
+	id := handle[Summary](t, s, "chat.new", nil).ID
+	handle[any](t, s, "chat.send", map[string]string{"id": id, "text": "run it"})
+	for i, allow := range []bool{true, false} {
+		b := waitFor(t, s, id, func(b Block) bool { return b.State == "waiting" })
+		blocks := handle[Snapshot](t, s, "chat.open", map[string]string{"id": id}).Blocks
+		if len(blocks) != i+2 || i > 0 && blocks[i].State != "done" {
+			t.Errorf("asked about command %d with %+v", i+1, blocks)
+		}
+		handle[any](t, s, "chat.approve", map[string]any{"id": id, "block": b.ID, "allow": allow})
+	}
+	blocks := waitDone(t, s, id).Blocks
+	if got := blockKinds(blocks); got != "user tool tool tool text end" {
+		t.Fatalf("blocks = %s", got)
+	}
+	if blocks[1].State != "done" || !strings.Contains(blocks[1].Output, "one") || blocks[2].State != "denied" || blocks[3].State != "skipped" {
+		t.Errorf("after declining the second: %+v", blocks[1:4])
+	}
+}
+
+// TestAlways checks always allowing a call covers the same ones after it.
 func TestAlways(t *testing.T) {
 	ts := httptest.NewServer(&model{})
 	defer ts.Close()

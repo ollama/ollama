@@ -25,8 +25,8 @@ import (
 //
 //   - user: what the person sent
 //   - text, thinking: what the model wrote
-//   - tool: a tool call. State is waiting for approval, queued once approved,
-//     running, done, failed, denied, skipped or stopped.
+//   - tool: a tool call. State is waiting for approval, running, done, failed,
+//     denied, skipped or stopped.
 //   - error: what went wrong. Problem is set when the person can do
 //     something about it, such as sign in.
 //   - notice: something the app did, such as summarize the conversation.
@@ -577,7 +577,7 @@ func (cs *chats) tool(v *view, id, name string, args map[string]any, state strin
 	v.writing = nil
 	if b := v.block(v.calls[id]); b != nil {
 		if state == "running" {
-			// Time the call from when it starts, excluding approval and queueing.
+			// Time the call from when it starts, not from when it asked.
 			b.Time = time.Now().UnixMilli()
 		}
 		b.State = state

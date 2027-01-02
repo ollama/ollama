@@ -490,7 +490,7 @@ func (p pages) name(b *Block) {
 
 // leftOff is how an unfinished step appears once its turn is over.
 func leftOff(state string) string {
-	if state == "waiting" || state == "queued" || state == "running" {
+	if state == "waiting" || state == "running" {
 		return "skipped"
 	}
 	return state

@@ -75,8 +75,10 @@ type turn struct {
 	// tools, goes.
 	p     Prefs
 	ready bool
-	// waiting are the tool calls waiting for the person, by their blocks.
-	waiting map[string]waiting
+	// waiting is the tool call waiting for the person, if any.
+	waiting *waiting
+	// reviews are what Auto review said of calls that haven't ended, by their IDs.
+	reviews map[string]*Review
 	// job is the one command this turn is running, if any.
 	job *job
 	// answer is what the model wrote since its last tool call.
@@ -111,8 +113,8 @@ func (t *turn) has(tool string) bool {
 // waiting is a tool call waiting for an answer. scope is what always
 // allowing it covers, or empty if it can only be allowed once.
 type waiting struct {
-	answers chan bool
-	scope   string
+	block, scope string
+	answer       chan bool
 }
 
 // message is what the person sent.
@@ -190,13 +192,8 @@ func (cs *chats) send(id string, m message, p Prefs) error {
 		v.queue = append(v.queue, queued{id: "q" + strconv.Itoa(v.next), m: m, p: p})
 		cs.queueChanged(v)
 		v.moveOn()
-		for block, w := range t.waiting {
-			delete(t.waiting, block)
-			if b := v.block(block); b != nil {
-				b.State = "denied"
-				cs.emit(v, b)
-			}
-			w.answers <- false
+		if t.waiting != nil {
+			cs.answer(v, false)
 		}
 		return nil
 	}
@@ -235,7 +232,7 @@ func (v *view) folderGone() error {
 // newTurn gives a chat a turn to run. The lock is held.
 func (v *view) newTurn(p Prefs) (context.Context, *turn) {
 	ctx, cancel := context.WithCancel(context.Background())
-	v.turn = &turn{cancel: cancel, done: make(chan struct{}), waiting: make(map[string]waiting), p: p}
+	v.turn = &turn{cancel: cancel, done: make(chan struct{}), p: p}
 	return ctx, v.turn
 }
 
@@ -554,9 +551,8 @@ func (cs *chats) stop(id string) error {
 	return nil
 }
 
-// approve answers a tool call waiting for the person, by its block. always
-// allows calls like it in the chat from now on, such as the same command,
-// and the ones waiting with it.
+// approve answers the tool call waiting for the person, by its block. always
+// allows calls like it in the chat from now on, such as the same command.
 func (cs *chats) approve(id, block string, allow, always bool) error {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
@@ -564,29 +560,29 @@ func (cs *chats) approve(id, block string, allow, always bool) error {
 	if v == nil || v.turn == nil {
 		return errNothingWaiting
 	}
-	w, ok := v.turn.waiting[block]
-	if !ok {
+	w := v.turn.waiting
+	if w == nil || w.block != block {
 		return errNothingWaiting
 	}
-	always = allow && always && w.scope != ""
-	if always {
+	if allow && always {
 		v.approvals.GrantScopes([]string{w.scope})
 	}
-	for id, other := range v.turn.waiting {
-		if id != block && !(always && other.scope == w.scope) {
-			continue
-		}
-		delete(v.turn.waiting, id)
-		if b := v.block(id); b != nil {
-			b.State = "queued"
-			if !allow {
-				b.State = "denied"
-			}
-			cs.emit(v, b)
-		}
-		other.answers <- allow
-	}
+	cs.answer(v, allow)
 	return nil
+}
+
+// answer lets the call that waits run, or not. The lock is held.
+func (cs *chats) answer(v *view, allow bool) {
+	w := v.turn.waiting
+	v.turn.waiting = nil
+	if b := v.block(w.block); b != nil {
+		b.State = "denied"
+		if allow {
+			b.State = "running"
+		}
+		cs.emit(v, b)
+	}
+	w.answer <- allow
 }
 
 // remove stops a chat's turn, and forgets the chat, which it returns.
@@ -1167,7 +1163,7 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 			break
 		}
 		t.answer.Reset()
-		cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "running", nil, "")
+		cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "running", t.reviews[p.ToolCallID], "")
 		v.note = doing(p.ToolName, p.Args)
 		cs.changed(v)
 	case *agent.ToolFinished:
@@ -1177,8 +1173,9 @@ func (cs *chats) event(v *view, t *turn, e agent.Event) {
 		}
 		b := v.block(v.calls[p.ToolCallID])
 		if b == nil {
-			b = cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "", nil, "")
+			b = cs.tool(v, p.ToolCallID, p.ToolName, p.Args, "", t.reviews[p.ToolCallID], "")
 		}
+		delete(t.reviews, p.ToolCallID)
 		j := t.job
 		t.job = nil
 		if t.stopped && b.State == "running" {
@@ -1323,8 +1320,8 @@ func unanswered(model string, full bool) Block {
 }
 
 // asker asks the person about the calls the agent wants to make, on the
-// page, and waits for their answers. A call they don't allow doesn't run,
-// nor do the others it came with, and the model hears so and carries on.
+// page, one at a time, each before it runs. A call they don't allow doesn't
+// run, nor do the ones after it, and the model hears so and carries on.
 // Calls they always allow don't ask again in the chat.
 type asker struct {
 	cs *chats
@@ -1332,53 +1329,45 @@ type asker struct {
 	t  *turn
 }
 
-func (a asker) PromptApproval(ctx context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
+func (a asker) PromptApproval(_ context.Context, req agent.ApprovalRequest) (agent.Approval, error) {
+	return agent.Approval{Decision: agent.AskEach(func(ctx context.Context, call agent.ApprovalToolCall) (agent.Approval, error) {
+		return a.ask(ctx, call, req.DeniedReview)
+	})}, nil
+}
+
+func (a asker) ask(ctx context.Context, call agent.ApprovalToolCall, denied *agent.ReviewDecision) (agent.Approval, error) {
 	cs, v, t := a.cs, a.v, a.t
-	answers := make(chan bool, len(req.Calls))
-	var blocks []string
 	cs.mu.Lock()
 	if v.turn != t {
 		cs.mu.Unlock()
 		return agent.Approval{}, context.Canceled
 	}
-	for _, call := range req.Calls {
-		b := cs.tool(v, call.ToolCallID, call.ToolName, call.Args, "waiting", review(req.DeniedReview), alwaysLabel(call))
-		t.waiting[b.ID] = waiting{answers: answers, scope: call.ApprovalScope}
-		blocks = append(blocks, b.ID)
-	}
-	if len(req.Calls) > 0 {
-		v.note = asking(req.Calls[0].ToolName, req.Calls[0].Args)
-	}
+	b := cs.tool(v, call.ToolCallID, call.ToolName, call.Args, "waiting", review(denied), alwaysLabel(call))
+	w := &waiting{block: b.ID, scope: call.ApprovalScope, answer: make(chan bool, 1)}
+	t.waiting = w
+	v.note = asking(call.ToolName, call.Args)
 	v.info.Status = "waiting"
 	cs.changed(v)
 	cs.notify(v, "Wants to "+lower(v.note))
 	cs.mu.Unlock()
 
-	allow := true
-	for range blocks {
-		select {
-		case allow = <-answers:
-		case <-ctx.Done():
-			return agent.Approval{}, ctx.Err()
-		}
-		if !allow {
-			break
-		}
+	var allow bool
+	select {
+	case allow = <-w.answer:
+	case <-ctx.Done():
+		return agent.Approval{}, ctx.Err()
 	}
 
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	for _, id := range blocks {
-		delete(t.waiting, id)
-	}
 	if v.turn == t {
 		v.info.Status = "working"
 		cs.changed(v)
 	}
 	if !allow {
 		reason := "The user declined this tool call."
-		if r := req.DeniedReview; r != nil && r.Rationale != "" {
-			reason += " " + r.Rationale
+		if denied != nil && denied.Rationale != "" {
+			reason += " " + denied.Rationale
 		}
 		return agent.Approval{Decision: agent.DenyAndContinue, Reason: reason}, nil
 	}
@@ -1413,13 +1402,14 @@ func (r reviewed) PromptApproval(ctx context.Context, req agent.ApprovalRequest)
 	if r.v.turn != r.t {
 		return a, nil
 	}
-	state := "queued"
-	if !a.Allowed() {
-		state = "denied"
+	if _, asks := a.Decision.(agent.AskEach); !asks && !a.Allowed() {
 		r.t.refused, r.t.blocked = a.Review.Rationale, req.Calls[0].ToolName
 	}
+	if r.t.reviews == nil {
+		r.t.reviews = make(map[string]*Review)
+	}
 	for _, call := range req.Calls {
-		r.cs.tool(r.v, call.ToolCallID, call.ToolName, call.Args, state, review(a.Review), "")
+		r.t.reviews[call.ToolCallID] = review(a.Review)
 	}
 	return a, nil
 }
