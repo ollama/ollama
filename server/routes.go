@@ -293,12 +293,16 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	var runner *runnerRef
 	select {
 	case runner = <-runnerCh:
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 	case err = <-errCh:
 		if ctx.Err() == nil && !errors.Is(err, ErrMaxQueue) {
 			req.ModelLoadFailed()
 		}
 		return nil, nil, nil, err
 	case <-ctx.Done():
+		// The scheduler releases any runner it still delivers when ctx is done.
 		return nil, nil, nil, ctx.Err()
 	}
 
@@ -3840,3 +3844,4 @@ func filterThinkTags(msgs []api.Message, m *Model) []api.Message {
 	}
 	return msgs
 }
+
