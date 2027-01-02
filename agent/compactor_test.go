@@ -214,6 +214,41 @@ func TestCompactionRequiresCompleteSmallerSummary(t *testing.T) {
 	}
 }
 
+func TestCompactionKeepsHistoryOnLocalContextOverflow(t *testing.T) {
+	client := &scriptedCompactionClient{errs: []error{
+		api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: "input too long for context window"},
+	}}
+	c := SimpleCompactor{Client: client}
+	old := strings.Repeat("earlier work ", 200)
+	result, err := c.MaybeCompact(t.Context(), CompactionRequest{
+		Model: "model", Messages: []api.Message{{Role: "user", Content: old}}, Force: true,
+	})
+	if err == nil || result.Compacted || len(result.Messages) != 1 || result.Messages[0].Content != old {
+		t.Fatalf("expected original history after overflow, compacted=%t err=%v", result.Compacted, err)
+	}
+	if len(client.requests) != 1 {
+		t.Fatalf("summary requests = %d, want 1", len(client.requests))
+	}
+	req := client.requests[0]
+	if req.Truncate == nil || *req.Truncate || req.Shift == nil || *req.Shift {
+		t.Fatal("local summary allowed truncating or shifting the input")
+	}
+}
+
+func TestCompactionPreservesCloudContextDefaults(t *testing.T) {
+	client := &fakeClient{responses: [][]api.ChatResponse{{{Done: true, Message: api.Message{Content: "done"}}}}}
+	c := SimpleCompactor{Client: client}
+	result, err := c.MaybeCompact(t.Context(), CompactionRequest{
+		Model: "model:cloud", Messages: []api.Message{{Role: "user", Content: strings.Repeat("earlier work ", 200)}}, Force: true,
+	})
+	if err != nil || !result.Compacted {
+		t.Fatalf("cloud summary failed, reason=%q err=%v", result.Reason, err)
+	}
+	if req := client.requests[0]; req.Truncate != nil || req.Shift != nil {
+		t.Fatal("cloud summary overrode context defaults")
+	}
+}
+
 func TestCompactionUsesIndependentOutputBudget(t *testing.T) {
 	client := &fakeClient{responses: [][]api.ChatResponse{{
 		{Message: api.Message{Content: "complete"}},
@@ -353,6 +388,11 @@ func TestSimpleCompactorFallsBackToUnsetThinkWhenThinkFalseUnsupported(t *testin
 	}
 	if len(client.requests) != 3 {
 		t.Fatalf("summary requests = %d, want 3", len(client.requests))
+	}
+	for i, req := range client.requests {
+		if req.Truncate == nil || *req.Truncate || req.Shift == nil || *req.Shift {
+			t.Errorf("local summary request %d allowed truncating or shifting the input", i)
+		}
 	}
 	if client.requests[0].Think != thinkHigh {
 		t.Fatalf("first summary request think = %#v, want original", client.requests[0].Think)
