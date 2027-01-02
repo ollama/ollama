@@ -5,9 +5,31 @@ package updater
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestInstallerArgsDoNotUseRestartManager(t *testing.T) {
+	for _, interactive := range []bool{false, true} {
+		args := installerArgs(interactive, filepath.Join("updates", "upgrade.log"))
+		for _, forbidden := range []string{"/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS"} {
+			if slices.Contains(args, forbidden) {
+				t.Fatalf("interactive=%t: installer args must not contain %s: %v", interactive, forbidden, args)
+			}
+		}
+		if !slices.Contains(args, "/LOG=upgrade.log") {
+			t.Fatalf("interactive=%t: missing log arg: %v", interactive, args)
+		}
+		if !interactive {
+			for _, required := range []string{"/VERYSILENT", "/SUPPRESSMSGBOXES"} {
+				if !slices.Contains(args, required) {
+					t.Fatalf("missing silent installer arg %s: %v", required, args)
+				}
+			}
+		}
+	}
+}
 
 func TestVerifyDownloadRejectsUnsignedWindowsInstaller(t *testing.T) {
 	oldUpdateStageDir := UpdateStageDir
