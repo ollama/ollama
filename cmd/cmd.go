@@ -1482,6 +1482,9 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 		switch header {
 		case "Template", "System", "License":
 			table.SetColWidth(100)
+		case "Parameters":
+			// wrapping would split a quoted value across lines
+			table.SetAutoWrapText(false)
 		}
 
 		table.AppendBulk(rows())
@@ -1612,8 +1615,10 @@ func showInfo(resp *api.ShowResponse, verbose bool, w io.Writer) error {
 		tableRender("Parameters", func() (rows [][]string) {
 			scanner := bufio.NewScanner(strings.NewReader(resp.Parameters))
 			for scanner.Scan() {
-				if text := scanner.Text(); text != "" {
-					rows = append(rows, append([]string{""}, strings.Fields(text)...))
+				if text := strings.TrimSpace(scanner.Text()); text != "" {
+					// keep the value in one column, spaces included
+					name, value, _ := strings.Cut(text, " ")
+					rows = append(rows, []string{"", name, strings.TrimSpace(value)})
 				}
 			}
 			return
