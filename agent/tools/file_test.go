@@ -3,6 +3,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -16,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/ollama/ollama/agent"
+	"github.com/ollama/ollama/api"
 )
 
 func TestEditReplacesUniqueText(t *testing.T) {
@@ -1170,6 +1172,26 @@ func TestReadStartEnd(t *testing.T) {
 	}
 	if result.Content != "two\nthree\n" {
 		t.Fatalf("content = %q", result.Content)
+	}
+}
+
+func TestReadRejectsFractionalJSONLineSelection(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("one\ntwo\nthree\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{
+		`{"path":"note.txt","start":1.99999999999999999}`,
+		`{"path":"note.txt","end":2.00000000000000001}`,
+	} {
+		var args api.ToolCallFunctionArguments
+		if err := json.Unmarshal([]byte(input), &args); err != nil {
+			t.Fatal(err)
+		}
+		_, err := (&Read{}).Execute(t.Context(), agent.ToolContext{WorkingDir: dir}, args.ToMap())
+		if err == nil || !strings.Contains(err.Error(), "must be a whole number") {
+			t.Errorf("read %s: expected integer validation error, got %v", input, err)
+		}
 	}
 }
 
