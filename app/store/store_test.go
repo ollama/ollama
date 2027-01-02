@@ -3,10 +3,14 @@
 package store
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/cmd/config"
 	"github.com/ollama/ollama/internal/onboarding"
@@ -157,15 +161,12 @@ func TestStore(t *testing.T) {
 	})
 
 	t.Run("create and retrieve chat", func(t *testing.T) {
-		chat := NewChat("test-chat-1")
-		chat.Title = "Test Chat"
+		chat := Chat{ID: "test-chat-1", Title: "Test Chat", CreatedAt: time.Now(), Messages: []Message{
+			{Role: "user", Content: "Hello"},
+			{Role: "assistant", Content: "Hi there!", Model: "llama4"},
+		}}
 
-		chat.Messages = append(chat.Messages, NewMessage("user", "Hello", nil))
-		chat.Messages = append(chat.Messages, NewMessage("assistant", "Hi there!", &MessageOptions{
-			Model: "llama4",
-		}))
-
-		if err := s.SetChat(*chat); err != nil {
+		if err := s.SetChat(chat, 0); err != nil {
 			t.Fatalf("failed to save chat: %v", err)
 		}
 
@@ -192,11 +193,9 @@ func TestStore(t *testing.T) {
 	})
 
 	t.Run("list chats", func(t *testing.T) {
-		chat2 := NewChat("test-chat-2")
-		chat2.Title = "Another Chat"
-		chat2.Messages = append(chat2.Messages, NewMessage("user", "Test", nil))
+		chat := Chat{ID: "test-chat-2", Title: "Another Chat", CreatedAt: time.Now(), Messages: []Message{{Role: "user", Content: "Test"}}}
 
-		if err := s.SetChat(*chat2); err != nil {
+		if err := s.SetChat(chat, 0); err != nil {
 			t.Fatalf("failed to save chat: %v", err)
 		}
 
@@ -379,88 +378,46 @@ func TestCLICompletionReachesApp(t *testing.T) {
 	}
 }
 
-func TestClaudeDesktopUsedRoundTrip(t *testing.T) {
+// setupTestStore creates a temporary store for testing
+// TestDeleteWipes checks that nothing of a deleted chat is left in the files.
+func TestDeleteWipes(t *testing.T) {
 	s, cleanup := setupTestStore(t)
 	defer cleanup()
-
-	settings, err := s.Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if settings.ClaudeDesktopUsed {
-		t.Fatal("expected Claude Desktop history to be false by default")
-	}
-
-	settings.ClaudeDesktopUsed = true
-	if err := s.SetSettings(settings); err != nil {
-		t.Fatal(err)
-	}
-
-	loaded, err := s.Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !loaded.ClaudeDesktopUsed {
-		t.Fatal("expected Claude Desktop history to persist")
-	}
-}
-
-func TestCodexDesktopUsedPreservedBySettings(t *testing.T) {
-	s, cleanup := setupTestStore(t)
-	defer cleanup()
-
-	settings, err := s.Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	settings.Browser = true
-	settings.ClaudeDesktopUsed = true
-	settings.CodexDesktopUsed = true
-	if err := s.SetSettings(settings); err != nil {
-		t.Fatal(err)
-	}
-	saved, err := s.Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if saved.CodexDesktopUsed {
-		t.Fatal("ordinary settings save acknowledged the intro")
-	}
-	settings.CodexDesktopUsed = false
-	if saved != settings {
-		t.Fatal("ordinary settings save lost unrelated settings")
-	}
-
-	for range 2 {
-		if err := s.MarkCodexDesktopUsed(); err != nil {
+	for _, id := range []string{"gone", "kept"} {
+		chat := Chat{ID: id, Title: id + "-title", CreatedAt: time.Now()}
+		for i := range 40 {
+			chat.Messages = append(chat.Messages, Message{
+				Role: "user", Content: fmt.Sprintf("%s-words %d %s", id, i, strings.Repeat("x", 300)),
+				Attachments: []File{{Filename: id + "-name.txt", Data: []byte(id + "-file")}},
+			})
+		}
+		if err := s.SetChat(chat, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	saved, err = s.Settings()
-	if err != nil {
+	if err := s.DeleteChat("gone"); err != nil {
 		t.Fatal(err)
 	}
-	want := settings
-	want.CodexDesktopUsed = true
-	if saved != want {
-		t.Fatal("acknowledgment did not preserve unrelated settings")
+	files, err := filepath.Glob(s.DBPath + "*")
+	if err != nil || len(files) == 0 {
+		t.Fatal(files, err)
 	}
-
-	settings.Browser = false
-	if err := s.SetSettings(settings); err != nil {
-		t.Fatal(err)
+	var kept bool
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept = kept || bytes.Contains(b, []byte("kept-words"))
+		if at := bytes.Index(b, []byte("gone-")); at >= 0 {
+			t.Errorf("%s still has %q", filepath.Base(f), b[at:min(at+20, len(b))])
+		}
 	}
-	saved, err = s.Settings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	want.Browser = false
-	if saved != want {
-		t.Fatal("stale settings save lost acknowledgment or the requested setting")
+	if !kept {
+		t.Error("the other chat went too")
 	}
 }
 
-// setupTestStore creates a temporary store for testing
 func setupTestStore(t *testing.T) (*Store, func()) {
 	t.Helper()
 
@@ -478,4 +435,60 @@ func setupTestStore(t *testing.T) (*Store, func()) {
 	}
 
 	return s, cleanup
+}
+
+// TestSetChatFrom checks that saving a chat from one of its messages writes only
+// those after it, and leaves the same chat.
+func TestSetChatFrom(t *testing.T) {
+	s, cleanup := setupTestStore(t)
+	defer cleanup()
+	chat := Chat{ID: "a", CreatedAt: time.Now()}
+	said := func(text string) Message {
+		return Message{Role: "user", Content: text, Attachments: []File{{Filename: text, Data: []byte(text)}}}
+	}
+	ids := func() (ids []int64) {
+		rows, err := s.db.conn.Query("SELECT id FROM messages ORDER BY id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			rows.Scan(&id)
+			ids = append(ids, id)
+		}
+		return ids
+	}
+	var before []int64
+	for _, tt := range []struct {
+		say  []string
+		from int
+	}{{[]string{"1", "2", "3"}, 0}, {[]string{"1", "2", "3!", "4"}, 2}, {[]string{"1"}, 1}, {[]string{"5", "6"}, 0}} {
+		chat.Messages = nil
+		for _, text := range tt.say {
+			chat.Messages = append(chat.Messages, said(text))
+		}
+		if err := s.SetChat(chat, tt.from); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Chat("a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var texts []string
+		for _, m := range got.Messages {
+			texts = append(texts, m.Content)
+			if len(m.Attachments) != 1 || string(m.Attachments[0].Data) != m.Content {
+				t.Errorf("%q has attachments %+v", m.Content, m.Attachments)
+			}
+		}
+		if !slices.Equal(texts, tt.say) {
+			t.Errorf("kept %q, want %q", texts, tt.say)
+		}
+		after := ids()
+		if !slices.Equal(before[:min(tt.from, len(before))], after[:tt.from]) {
+			t.Errorf("saving from %d wrote what's before it: %v, then %v", tt.from, before, after)
+		}
+		before = after
+	}
 }

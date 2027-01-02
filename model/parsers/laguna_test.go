@@ -1,6 +1,7 @@
 package parsers
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/ollama/ollama/api"
@@ -85,7 +86,7 @@ func TestLagunaParserJSONToolCall(t *testing.T) {
 	if got, _ := calls[0].Function.Arguments.Get("location"); got != "Paris" {
 		t.Fatalf("location=%v, want Paris", got)
 	}
-	if got, _ := calls[0].Function.Arguments.Get("days"); got != float64(3) {
+	if got, _ := calls[0].Function.Arguments.Get("days"); got != json.Number("3") {
 		t.Fatalf("days=%v, want 3", got)
 	}
 }

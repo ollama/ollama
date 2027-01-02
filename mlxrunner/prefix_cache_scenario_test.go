@@ -67,6 +67,18 @@ func newHybridEnv() *hybridEnv {
 	return &hybridEnv{pc: pc, draft: draft}
 }
 
+// newWindowEnv mirrors a sliding-window model with a draft, whose own window
+// keeps some more tokens. It can go back a little without a snapshot, and the
+// target's can't.
+func newWindowEnv() *hybridEnv {
+	tr := &snapshotTracker{}
+	return &hybridEnv{pc: &prefixCache{caches: []cache.Cache{
+		&fakeRewindableCache{tracker: tr},
+		&fakeSlidingWindowCache{maxSize: 8, tracker: tr},
+		&fakeSlidingWindowCache{maxSize: 8, spare: 6, tracker: tr},
+	}}}
+}
+
 // kvLayers returns the cache indices whose snapshots are position-sliceable.
 func (e *hybridEnv) kvLayers() []int {
 	var layers []int
@@ -199,8 +211,12 @@ func checkSnapshotCoverage(t *testing.T, pc *prefixCache, kvLayers []int) {
 // unrelated session must not cost the conversation more than that same bound
 // when the next turn returns to it.
 func TestScenarioConversationTurns(t *testing.T) {
+	t.Run("hybrid", func(t *testing.T) { testConversationTurns(t, newHybridEnv()) })
+	t.Run("window", func(t *testing.T) { testConversationTurns(t, newWindowEnv()) })
+}
+
+func testConversationTurns(t *testing.T, e *hybridEnv) {
 	logs := captureWarns(t)
-	e := newHybridEnv()
 	ts := &tokenStream{}
 	begins := &beginLog{t: t, logs: logs}
 

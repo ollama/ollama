@@ -839,6 +839,42 @@ func TestFromMessagesRequest_ThinkingOnlyBlock(t *testing.T) {
 	}
 }
 
+func TestFromMessagesRequest_KeepsEveryThinkingBlock(t *testing.T) {
+	req := MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 1024,
+		Messages: []MessageParam{
+			{Role: "user", Content: textContent("Hello")},
+			{
+				Role: "assistant",
+				Content: []ContentBlock{
+					{Type: "thinking", Thinking: ptr("First thought. ")},
+					{Type: "text", Text: ptr("Partial answer. ")},
+					{Type: "thinking", Thinking: ptr("Second thought. ")},
+					{Type: "tool_use", ID: "call_1", Name: "get_weather", Input: api.NewToolCallFunctionArguments()},
+					{Type: "thinking", Thinking: ptr("Third thought.")},
+				},
+			},
+		},
+	}
+
+	result, err := FromMessagesRequest(req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.Messages) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(result.Messages))
+	}
+
+	got := result.Messages[1]
+	if want := "First thought. Second thought. Third thought."; got.Thinking != want {
+		t.Errorf("thinking = %q, want %q", got.Thinking, want)
+	}
+	if got.Content != "Partial answer. " || len(got.ToolCalls) != 1 {
+		t.Errorf("content = %q with %d tool calls, want the text and one tool call", got.Content, len(got.ToolCalls))
+	}
+}
+
 func TestFromMessagesRequest_ToolUseMissingID(t *testing.T) {
 	req := MessagesRequest{
 		Model:     "test-model",
@@ -1059,6 +1095,13 @@ func TestToMessagesResponse_WithThinking(t *testing.T) {
 	}
 }
 
+func TestToMessagesResponse_EmptyAtLimit(t *testing.T) {
+	result := ToMessagesResponse("msg_123", api.ChatResponse{DoneReason: "model_context_window_exceeded"})
+	if result.Content == nil || len(result.Content) != 0 {
+		t.Fatal("expected an empty content array")
+	}
+}
+
 func TestMapStopReason(t *testing.T) {
 	tests := []struct {
 		reason       string
@@ -1067,8 +1110,12 @@ func TestMapStopReason(t *testing.T) {
 	}{
 		{"stop", false, "end_turn"},
 		{"length", false, "max_tokens"},
+		{"model_context_window_exceeded", false, "model_context_window_exceeded"},
+		{"model_context_window_exceeded", true, "model_context_window_exceeded"},
 		{"stop", true, "tool_use"},
-		{"other", false, "stop_sequence"},
+		{"length", true, "max_tokens"},
+		{"load", false, "end_turn"},
+		{"unload", false, "end_turn"},
 		{"", false, ""},
 	}
 
@@ -1076,6 +1123,34 @@ func TestMapStopReason(t *testing.T) {
 		got := mapStopReason(tt.reason, tt.hasToolCalls)
 		if got != tt.want {
 			t.Errorf("mapStopReason(%q, %v) = %q, want %q", tt.reason, tt.hasToolCalls, got, tt.want)
+		}
+	}
+}
+
+func TestPromptTooLongMessageFullWindow(t *testing.T) {
+	if got := PromptTooLongMessage(16, 16); got != "prompt is too long: 16 tokens > 15 maximum" {
+		t.Fatal(got)
+	}
+}
+
+func TestIsPromptTooLong(t *testing.T) {
+	const remote = "The prompt is too long: 5010, model maximum context length: 4096 (ref: fixture)"
+	for _, tt := range []struct {
+		code    int
+		message string
+		want    bool
+	}{
+		{400, remote, true},
+		{400, "request (5010 tokens) exceeds the available context size (4096 tokens), try increasing it", false},
+		{400, "encoder: input length (4096 tokens) exceeds the model's maximum context length (4096 tokens)", false},
+		{400, "The prompt is too long: 42, model maximum context length: 4096", false},
+		{400, "invalid model: " + remote, false},
+		{400, "invalid tool arguments", false},
+		{500, remote, false},
+	} {
+		err := api.StatusError{StatusCode: tt.code, ErrorMessage: tt.message}
+		if got := IsPromptTooLong(err); got != tt.want {
+			t.Errorf("IsPromptTooLong(%d, %q) = %t, want %t", tt.code, tt.message, got, tt.want)
 		}
 	}
 }
@@ -2169,4 +2244,130 @@ func TestCitation(t *testing.T) {
 	if unmarshaled.CitedText != "Some cited text..." {
 		t.Errorf("cited_text mismatch: expected 'Some cited text...', got %q", unmarshaled.CitedText)
 	}
+}
+
+func TestStreamConverter_ThinkingAfterTextOrToolCallOpensNewBlock(t *testing.T) {
+	collect := func(conv *StreamConverter, responses []api.ChatResponse) []string {
+		var got []string
+		for _, response := range responses {
+			for _, event := range conv.Process(response) {
+				switch data := event.Data.(type) {
+				case ContentBlockStartEvent:
+					got = append(got, fmt.Sprintf("%s:%s:%d", event.Event, data.ContentBlock.Type, data.Index))
+				case ContentBlockDeltaEvent:
+					got = append(got, fmt.Sprintf("%s:%s:%d", event.Event, data.Delta.Type, data.Index))
+				case ContentBlockStopEvent:
+					got = append(got, fmt.Sprintf("%s:%d", event.Event, data.Index))
+				default:
+					got = append(got, event.Event)
+				}
+			}
+		}
+		return got
+	}
+
+	done := api.ChatResponse{
+		Message:    api.Message{Role: "assistant", Content: "The answer."},
+		Done:       true,
+		DoneReason: "stop",
+		Metrics:    api.Metrics{PromptEvalCount: 10, EvalCount: 5},
+	}
+
+	t.Run("thinking after text", func(t *testing.T) {
+		conv := NewStreamConverter("msg_123", "test-model", 0)
+		got := collect(conv, []api.ChatResponse{
+			{Message: api.Message{Role: "assistant", Thinking: "First thought."}},
+			{Message: api.Message{Role: "assistant", Content: "Partial answer."}},
+			{Message: api.Message{Role: "assistant", Thinking: "Second thought."}},
+			done,
+		})
+
+		want := []string{
+			"message_start",
+			"content_block_start:thinking:0",
+			"content_block_delta:thinking_delta:0",
+			"content_block_stop:0",
+			"content_block_start:text:1",
+			"content_block_delta:text_delta:1",
+			"content_block_stop:1",
+			"content_block_start:thinking:2",
+			"content_block_delta:thinking_delta:2",
+			"content_block_stop:2",
+			"content_block_start:text:3",
+			"content_block_delta:text_delta:3",
+			"content_block_stop:3",
+			"message_delta",
+			"message_stop",
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected stream events (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("stream ends right after the second thinking block", func(t *testing.T) {
+		conv := NewStreamConverter("msg_123", "test-model", 0)
+		got := collect(conv, []api.ChatResponse{
+			{Message: api.Message{Role: "assistant", Thinking: "First thought."}},
+			{Message: api.Message{Role: "assistant", Content: "Partial answer."}},
+			{Message: api.Message{Role: "assistant", Thinking: "Second thought."}},
+			{
+				Message:    api.Message{Role: "assistant"},
+				Done:       true,
+				DoneReason: "stop",
+				Metrics:    api.Metrics{PromptEvalCount: 10, EvalCount: 5},
+			},
+		})
+
+		want := []string{
+			"message_start",
+			"content_block_start:thinking:0",
+			"content_block_delta:thinking_delta:0",
+			"content_block_stop:0",
+			"content_block_start:text:1",
+			"content_block_delta:text_delta:1",
+			"content_block_stop:1",
+			"content_block_start:thinking:2",
+			"content_block_delta:thinking_delta:2",
+			"content_block_stop:2",
+			"message_delta",
+			"message_stop",
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected stream events (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("thinking after tool call", func(t *testing.T) {
+		conv := NewStreamConverter("msg_123", "test-model", 0)
+		got := collect(conv, []api.ChatResponse{
+			{Message: api.Message{Role: "assistant", Thinking: "First thought."}},
+			{Message: api.Message{Role: "assistant", ToolCalls: []api.ToolCall{{
+				ID:       "call_1",
+				Function: api.ToolCallFunction{Name: "get_weather", Arguments: api.NewToolCallFunctionArguments()},
+			}}}},
+			{Message: api.Message{Role: "assistant", Thinking: "Second thought."}},
+			done,
+		})
+
+		want := []string{
+			"message_start",
+			"content_block_start:thinking:0",
+			"content_block_delta:thinking_delta:0",
+			"content_block_stop:0",
+			"content_block_start:tool_use:1",
+			"content_block_delta:input_json_delta:1",
+			"content_block_stop:1",
+			"content_block_start:thinking:2",
+			"content_block_delta:thinking_delta:2",
+			"content_block_stop:2",
+			"content_block_start:text:3",
+			"content_block_delta:text_delta:3",
+			"content_block_stop:3",
+			"message_delta",
+			"message_stop",
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("unexpected stream events (-want +got):\n%s", diff)
+		}
+	})
 }

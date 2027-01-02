@@ -2,11 +2,11 @@ package tools
 
 import (
 	"bytes"
-	"encoding/json"
 	"strings"
 	"text/template"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/internal/toolargs"
 )
 
 type toolsState int
@@ -24,10 +24,6 @@ type Parser struct {
 	state  toolsState
 	buffer []byte
 	n      int
-}
-
-func (p *Parser) GetBuffer() []byte {
-	return p.buffer
 }
 
 // Tag returns the tool-call tag string the parser looks for in the output
@@ -273,7 +269,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 				object := buffer[start : i+1]
 
 				var data map[string]any
-				if err := json.Unmarshal(object, &data); err != nil {
+				if err := toolargs.Unmarshal(object, &data); err != nil {
 					// not a valid object, keep looking
 					start = -1
 					continue
@@ -287,7 +283,7 @@ func findArguments(tool *api.Tool, buffer []byte) (map[string]any, int) {
 						}
 						if argsStr, ok := obj[name].(string); ok {
 							var argsData map[string]interface{}
-							if err := json.Unmarshal([]byte(argsStr), &argsData); err == nil {
+							if err := toolargs.Unmarshal([]byte(argsStr), &argsData); err == nil {
 								return argsData, ok
 							}
 						}

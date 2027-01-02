@@ -1,5 +1,6 @@
 ---
 title: Anthropic compatibility
+sidebarTitle: Overview
 ---
 
 Connect Anthropic clients and tools such as Claude Code to Ollama. Ollama supports a subset of the [Anthropic Messages API](https://platform.claude.com/docs/en/api/http/messages/create).
@@ -31,7 +32,7 @@ curl https://ollama.com/v1/messages \
   }'
 ```
 
-Read text blocks from `content`. The cloud endpoint requires `Authorization: Bearer`; it does not accept `x-api-key` alone.
+Read text blocks from `content`. You can also send your Ollama API key in `x-api-key`. A valid `Authorization` credential takes precedence. If the header is missing or empty, or the credential is invalid, Ollama tries `x-api-key`.
 
 Compatible models support messages, streaming, and function calling. Tool-choice controls, deferred tools, and hosted web search are not fully supported.
 
@@ -316,8 +317,16 @@ See the [Claude Code guide](/integrations/claude-code) for Ollama Launch and [di
 - [x] `role`
 - [x] `model`
 - [x] `content` (text, tool_use, thinking blocks)
-- [x] `stop_reason` (end_turn, max_tokens, tool_use)
+- [x] `stop_reason` (end_turn, max_tokens, model_context_window_exceeded, tool_use)
 - [x] `usage` (input_tokens, output_tokens)
+
+#### Context limits
+
+For local models, `/v1/messages` keeps the full conversation. If the prompt leaves no room for a response in the [context window](/context-length), Ollama returns HTTP 400 with an `invalid_request_error` and a `prompt is too long` message. This also applies when `stream` is enabled.
+
+If the prompt fits, generation can start even when `max_tokens` exceeds the remaining space. If the window fills first, Ollama returns the partial response with `stop_reason` set to `model_context_window_exceeded`. Reaching the requested output limit returns `max_tokens`. In a stream, the final `message_delta` event carries the stop reason.
+
+If web search results leave no room to continue, Ollama returns the completed search results with `stop_reason` set to `model_context_window_exceeded`. The client can compact the conversation and retry.
 
 #### Streaming events
 
@@ -330,7 +339,9 @@ See the [Claude Code guide](/integrations/claude-code) for Ollama Launch and [di
 - [x] `ping`
 - [x] `error`
 
-Use `/api/show` to discover a model's supported thinking values and default. `thinking.type: "enabled"` and `"disabled"` act as explicit on/off controls. Models that cannot disable thinking use their lowest supported level for `"disabled"`. When a model uses its metadata to resolve named levels, supported `output_config.effort` names are applied exactly and unsupported names resolve to the model default. Models without metadata keep the existing compatibility behavior, which trims and lowercases effort names and maps `"xhigh"` to `"high"`.
+Errors before streaming begins return an HTTP error. The local server can send an `error` event after streaming begins.
+
+Use `/api/show` to discover a model's supported thinking values and default. `thinking.type: "enabled"` and `"disabled"` act as explicit on/off controls. Models that cannot disable thinking use their lowest supported level for `"disabled"`. With `enabled`, the local server honors `output_config.effort` if the model supports that effort and it keeps thinking on. With `disabled`, the local server applies the model's disabled thinking behavior regardless of `output_config.effort`. When a model uses its metadata to resolve named levels, supported `output_config.effort` names are applied exactly and unsupported names resolve to the model default. Models without metadata keep the existing compatibility behavior, which trims and lowercases effort names and maps `"xhigh"` to `"high"`.
 
 ## Models
 
@@ -377,7 +388,7 @@ curl http://localhost:11434/v1/messages \
 
 ### Behavior differences
 
-- The local server does not validate API keys. Direct cloud inference requires a valid bearer token.
+- The local server does not validate API keys. Direct cloud inference requires a valid Ollama API key.
 - The hosted endpoint rejects `anthropic-version` values older than `2023-06-01`. Use `2023-06-01` in requests.
 - Token counts are approximations based on the underlying model's tokenizer
 
@@ -394,7 +405,6 @@ The following Anthropic API features are not currently supported:
 | Batches API | `/v1/messages/batches` for async batch processing |
 | Citations | `citations` content blocks |
 | PDF support | `document` content blocks with PDF files |
-| Server-sent errors | `error` events during streaming (errors return HTTP status) |
 
 ### Partial support
 

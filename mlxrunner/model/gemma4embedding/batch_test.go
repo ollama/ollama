@@ -2,6 +2,7 @@ package gemma4embedding
 
 import (
 	"math"
+	"os"
 	"slices"
 	"testing"
 
@@ -9,6 +10,15 @@ import (
 	"github.com/ollama/ollama/mlx/mlxtest"
 	"github.com/ollama/ollama/mlxrunner/batch"
 )
+
+// TF32, MLX's float32 matmul default on M5, rounds padded and single-row runs
+// differently. MLX reads this once per process, so it covers the whole package.
+func TestMain(m *testing.M) {
+	if err := os.Setenv("MLX_ENABLE_TF32", "0"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
 
 func TestScatterMediaUsesRequestRow(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {

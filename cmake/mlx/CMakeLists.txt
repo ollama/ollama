@@ -44,6 +44,8 @@ set(OLLAMA_MLX_RPATH)
 
 if(APPLE)
     set(OLLAMA_MLX_RPATH "@loader_path")
+    # Omit local symbols before the linker signs the Mach-O slices.
+    add_link_options("$<$<CONFIG:Release>:LINKER:-x>")
 elseif(WIN32)
     if(OLLAMA_DEPENDENCY_INSTALL_DIR)
         set(OLLAMA_MLX_SHARED_CUDA_INSTALL_DIR "${OLLAMA_DEPENDENCY_INSTALL_DIR}")
@@ -88,6 +90,12 @@ foreach(_cudnn_var CUDNN_INCLUDE_PATH CUDNN_LIBRARY_PATH)
 endforeach()
 add_subdirectory(${OLLAMA_SOURCE_DIR}/mlx ${CMAKE_BINARY_DIR}/mlx)
 
+if(TARGET mlxc)
+    target_compile_options(mlxc PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/FIformat>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:SHELL:-include format>)
+endif()
+
 if(UNIX AND NOT APPLE)
     foreach(_mlx_target mlx mlxc)
         if(TARGET ${_mlx_target})
@@ -104,7 +112,7 @@ endif()
 
 if(NOT OLLAMA_BINARY_XGRAMMAR_LIBRARY)
     include(FetchContent)
-    set(XGRAMMAR_VERSION v0.2.7)
+    set(XGRAMMAR_VERSION v0.2.9)
     FetchContent_Declare(xgrammar
         GIT_REPOSITORY "https://github.com/mlc-ai/xgrammar.git"
         GIT_TAG ${XGRAMMAR_VERSION}

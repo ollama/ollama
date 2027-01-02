@@ -2,10 +2,13 @@ package renderers
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
+
+var indexedImageTag = regexp.MustCompile(`\[img-[0-9]+\]`)
 
 // renderContentWithImageTags preserves the legacy server-side placeholder
 // semantics for explicit [img] tokens: replace placeholders in order, and
@@ -15,10 +18,15 @@ func renderContentWithImageTags(content string, imageCount int, imageOffset int)
 		return content, imageOffset
 	}
 
-	if indexedImageTagPresent(content, imageCount, imageOffset) {
+	if hasAllImageTags(content, imageCount, imageOffset) {
 		return content, imageOffset + imageCount
 	}
 
+	return insertImageTags(content, imageCount, imageOffset)
+}
+
+// An incomplete set can be ordinary text. Place every attachment in that case.
+func insertImageTags(content string, imageCount int, imageOffset int) (string, int) {
 	var prefix strings.Builder
 	for i := range imageCount {
 		imgTag := fmt.Sprintf("[img-%d]", imageOffset+i)
@@ -38,11 +46,11 @@ func renderContentWithImageTags(content string, imageCount int, imageOffset int)
 	return prefix.String() + content, imageOffset + imageCount
 }
 
-// indexedImageTagPresent reports whether content already has a numbered
+// hasAllImageTags reports whether content already has a numbered
 // placeholder for every image in [imageOffset, imageOffset+imageCount).
 // One match is not enough: arr[img-1] is not the tag for image 0, and a
 // two-image message still needs [img-0].
-func indexedImageTagPresent(content string, imageCount, imageOffset int) bool {
+func hasAllImageTags(content string, imageCount, imageOffset int) bool {
 	for i := range imageCount {
 		if !strings.Contains(content, fmt.Sprintf("[img-%d]", imageOffset+i)) {
 			return false
