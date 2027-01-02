@@ -330,7 +330,8 @@ void handle_gemma3n(const llama_model_loader * ml, gguf_context * meta, ggml_con
     if (tok_kid >= 0 && typ_kid >= 0 &&
         gguf_get_kv_type(meta, typ_kid) == GGUF_TYPE_ARRAY &&
         gguf_get_arr_type(meta, typ_kid) == GGUF_TYPE_INT32) {
-        const size_t n = std::min<size_t>(gguf_get_arr_n(meta, typ_kid), target_vocab);
+        // The token list can be shorter than the types; read neither past its end.
+        const size_t n = std::min<size_t>({gguf_get_arr_n(meta, typ_kid), gguf_get_arr_n(meta, tok_kid), target_vocab});
         std::vector<int32_t> types(static_cast<const int32_t *>(gguf_get_arr_data(meta, typ_kid)),
                                    static_cast<const int32_t *>(gguf_get_arr_data(meta, typ_kid)) + n);
         for (size_t i = 0; i < n; ++i) {
@@ -532,10 +533,10 @@ void rename_qwen_ssm_dt_bias_tensors(gguf_context * meta, ggml_context * ctx) {
 
 void collapse_u32_array_to_max(gguf_context * meta, const std::string & key, uint32_t fallback) {
     const int64_t kid = gguf_find_key(meta, key.c_str());
-    if (kid < 0 || gguf_get_kv_type(meta, kid) != GGUF_TYPE_ARRAY) return;
+    const auto * arr = static_cast<const uint32_t *>(typed_arr_data(meta, kid, GGUF_TYPE_UINT32));
+    if (!arr) return;
 
     const size_t n = gguf_get_arr_n(meta, kid);
-    const auto * arr = static_cast<const uint32_t *>(gguf_get_arr_data(meta, kid));
     uint32_t max_value = 0;
     for (size_t i = 0; i < n; ++i) if (arr[i] > max_value) max_value = arr[i];
     if (max_value == 0) max_value = fallback;
@@ -877,8 +878,8 @@ void apply_qwen35_text_fixes(const llama_model_loader * ml, gguf_context * meta,
     {
         const std::string key = kv(".rope.dimension_sections");
         const int64_t kid = gguf_find_key(meta, key.c_str());
-        if (kid >= 0 && gguf_get_arr_n(meta, kid) == 3) {
-            const auto * src = static_cast<const int32_t *>(gguf_get_arr_data(meta, kid));
+        const auto * src = static_cast<const int32_t *>(typed_arr_data(meta, kid, GGUF_TYPE_INT32));
+        if (src && gguf_get_arr_n(meta, kid) == 3) {
             const int32_t padded[4] = { src[0], src[1], src[2], 0 };
             gguf_set_arr_data(meta, key.c_str(), GGUF_TYPE_INT32, padded, 4);
         }
@@ -1429,8 +1430,8 @@ void handle_glmocr(const llama_model_loader * ml, gguf_context * meta,
     // llama.cpp expects a 4-element `rope.dimension_sections`.
     {
         const int64_t kid = gguf_find_key(meta, "glm4.rope.mrope_section");
-        if (kid >= 0 && gguf_get_arr_n(meta, kid) == 3) {
-            const auto * src = static_cast<const int32_t *>(gguf_get_arr_data(meta, kid));
+        const auto * src = static_cast<const int32_t *>(typed_arr_data(meta, kid, GGUF_TYPE_INT32));
+        if (src && gguf_get_arr_n(meta, kid) == 3) {
             const int32_t padded[4] = { src[0], src[1], src[2], 0 };
             gguf_set_arr_data(meta, "glm4.rope.dimension_sections",
                               GGUF_TYPE_INT32, padded, 4);
@@ -1782,8 +1783,8 @@ void handle_qwen25vl(const llama_model_loader * ml, gguf_context * meta,
 
     // Translate mrope_section (3 elems) → dimension_sections (4 elems, padded).
     const int64_t kid = gguf_find_key(meta, "qwen2vl.rope.mrope_section");
-    if (kid >= 0 && gguf_get_arr_n(meta, kid) >= 3) {
-        const auto * src = static_cast<const int32_t *>(gguf_get_arr_data(meta, kid));
+    const auto * src = static_cast<const int32_t *>(typed_arr_data(meta, kid, GGUF_TYPE_INT32));
+    if (src && gguf_get_arr_n(meta, kid) >= 3) {
         const int32_t padded[4] = { src[0], src[1], src[2], 0 };
         gguf_set_arr_data(meta, "qwen2vl.rope.dimension_sections",
                           GGUF_TYPE_INT32, padded, 4);
@@ -2667,18 +2668,18 @@ void handle_glmocr_clip(gguf_context * meta, ggml_context * ctx) {
     // copy them through.
     {
         const int64_t kid = gguf_find_key(meta, "glmocr.vision.image_mean");
-        if (kid >= 0 && !has_key(meta, "clip.vision.image_mean")) {
+        const void * data = typed_arr_data(meta, kid, GGUF_TYPE_FLOAT32);
+        if (data && !has_key(meta, "clip.vision.image_mean")) {
             const size_t n = gguf_get_arr_n(meta, kid);
-            gguf_set_arr_data(meta, "clip.vision.image_mean", GGUF_TYPE_FLOAT32,
-                              gguf_get_arr_data(meta, kid), n);
+            gguf_set_arr_data(meta, "clip.vision.image_mean", GGUF_TYPE_FLOAT32, data, n);
         }
     }
     {
         const int64_t kid = gguf_find_key(meta, "glmocr.vision.image_std");
-        if (kid >= 0 && !has_key(meta, "clip.vision.image_std")) {
+        const void * data = typed_arr_data(meta, kid, GGUF_TYPE_FLOAT32);
+        if (data && !has_key(meta, "clip.vision.image_std")) {
             const size_t n = gguf_get_arr_n(meta, kid);
-            gguf_set_arr_data(meta, "clip.vision.image_std", GGUF_TYPE_FLOAT32,
-                              gguf_get_arr_data(meta, kid), n);
+            gguf_set_arr_data(meta, "clip.vision.image_std", GGUF_TYPE_FLOAT32, data, n);
         }
     }
 
@@ -2985,8 +2986,8 @@ void handle_qwen25vl_clip(gguf_context * meta, ggml_context * ctx) {
     // Derive n_wa_pattern from fullatt_block_indexes[0]+1.
     {
         const int64_t kid = gguf_find_key(meta, "qwen25vl.vision.fullatt_block_indexes");
-        if (kid >= 0 && gguf_get_arr_n(meta, kid) >= 1) {
-            const auto * arr = static_cast<const int32_t *>(gguf_get_arr_data(meta, kid));
+        const auto * arr = static_cast<const int32_t *>(typed_arr_data(meta, kid, GGUF_TYPE_INT32));
+        if (arr && gguf_get_arr_n(meta, kid) >= 1) {
             gguf_set_val_u32(meta, "clip.vision.n_wa_pattern", (uint32_t)(arr[0] + 1));
         }
     }
@@ -3101,9 +3102,8 @@ void handle_qwen3vl_clip(gguf_context * meta, ggml_context * ctx) {
         const uint32_t n_blocks = block_kid >= 0 ? gguf_get_val_u32(meta, block_kid) : 0;
         std::vector<uint8_t> mask(n_blocks);
         const int64_t ds_kid = gguf_find_key(meta, qwen3vl_key(arch.c_str(), ".vision.deepstack_visual_indexes").c_str());
-        if (ds_kid >= 0) {
+        if (const auto * idx = static_cast<const int32_t *>(typed_arr_data(meta, ds_kid, GGUF_TYPE_INT32))) {
             const size_t n = gguf_get_arr_n(meta, ds_kid);
-            const auto * idx = static_cast<const int32_t *>(gguf_get_arr_data(meta, ds_kid));
             for (size_t i = 0; i < n; ++i) {
                 if (idx[i] >= 0 && (uint32_t) idx[i] < n_blocks) mask[idx[i]] = 1;
             }
@@ -3175,9 +3175,8 @@ void handle_qwen3vl_clip(gguf_context * meta, ggml_context * ctx) {
     // (e.g. v.deepstack.8.* for the adapter that fires after layer 8).
     {
         const int64_t ds_kid = gguf_find_key(meta, qwen3vl_key(arch.c_str(), ".vision.deepstack_visual_indexes").c_str());
-        if (ds_kid >= 0) {
+        if (const auto * idx = static_cast<const int32_t *>(typed_arr_data(meta, ds_kid, GGUF_TYPE_INT32))) {
             const size_t n = gguf_get_arr_n(meta, ds_kid);
-            const auto * idx = static_cast<const int32_t *>(gguf_get_arr_data(meta, ds_kid));
             for (size_t i = 0; i < n; ++i) {
                 char from[GGML_MAX_NAME], to[GGML_MAX_NAME];
                 auto rn = [&](const char * leaf_from, const char * leaf_to, const char * suffix) {

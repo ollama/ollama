@@ -95,6 +95,28 @@ func TestGatedDeltaRecurrenceUsesFastUpdate(t *testing.T) {
 	})
 }
 
+// The recurrence launch sizes the y dimension as Dv threads in blocks of
+// min(Dv, 4). Metal dispatches exactly Dv; CUDA rounds up to whole blocks, so
+// a Dv that is not a multiple of the block height leaves a tail of threads
+// addressing value rows past the end. Dv of 5, 6 and 7 leave tails of 3, 2
+// and 1; Dv of 8 leaves none.
+func TestGatedDeltaRecurrenceValueTailMatchesGraph(t *testing.T) {
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		requireGPUKernel(t)
+		for _, Dv := range []int{5, 6, 7, 8} {
+			in := fastGatedDeltaPatternInputs(2, 3, 2, 32, 4, Dv, DTypeFloat32)
+			y, state := gatedDeltaRecurrence(in.q, in.k, in.v, in.gates, in.beta, in.state)
+			wantY, wantState := gatedDeltaRecurrenceGraph(in.q, in.k, in.v, in.gates, in.beta, in.state)
+			if err := requireClose(fmt.Sprintf("Dv=%d y", Dv), y, wantY, gatedDeltaGraphTol); err != nil {
+				t.Error(err)
+			}
+			if err := requireClose(fmt.Sprintf("Dv=%d state", Dv), state, wantState, gatedDeltaGraphTol); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+}
+
 // The decay gate is FP32 even when the projection and output are BF16.
 // Rounding it to BF16 compounds across the recurrent state.
 func TestGatedDeltaDecayPrecision(t *testing.T) {

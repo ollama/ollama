@@ -250,11 +250,15 @@ func decodeSourceFP8Tensor(weight, scale *mlx.Array) (*mlx.Array, error) {
 
 	decoded := mlx.FromFP8(weight, mlx.DTypeBFloat16)
 	dtype := decoded.DType()
-	padBottom := blockRows*sr - rows
-	padSide := blockCols*sc - cols
-	if padBottom > 0 || padSide > 0 {
-		// Pad the bottom/right of the trailing [rows, cols] only.
-		decoded = mlx.PadConstant(decoded, []int{rank - 2, rank - 1}, []int{0, 0}, []int{padBottom, padSide})
+	if rows%blockRows != 0 || cols%blockCols != 0 {
+		// Partial edge blocks: repeat each block's scale over the weight's exact
+		// [rows, cols] rather than padding the weight to whole blocks, which
+		// would grow a degenerate [n, 1, 1] weight 16384x.
+		rowBlocks := mlx.FloorDivideScalar(mlx.Arange(0, float64(rows), 1, mlx.DTypeInt32), blockRows)
+		colBlocks := mlx.FloorDivideScalar(mlx.Arange(0, float64(cols), 1, mlx.DTypeInt32), blockCols)
+		scale = mlx.Take(mlx.Take(scale, rowBlocks, rank-2), colBlocks, rank-1)
+		// Multiplying by an F32 scale promotes the result; keep the decoded dtype.
+		return mlx.Mul(decoded, scale).AsType(dtype), nil
 	}
 
 	// Split each 128x128 block into its own axis pair, scale every block by its
@@ -265,11 +269,5 @@ func decodeSourceFP8Tensor(weight, scale *mlx.Array) (*mlx.Array, error) {
 	scaleB := mlx.ExpandDims(mlx.ExpandDims(scale, len(lead)+1), len(lead)+3)
 	// Multiplying by an F32 scale promotes the result; keep the decoded dtype.
 	decoded = mlx.Mul(decoded, scaleB).AsType(dtype)
-	padded := append(append([]int32(nil), leadI32...), int32(rows+padBottom), int32(cols+padSide))
-	decoded = mlx.Reshape(decoded, padded...)
-	if padBottom > 0 || padSide > 0 {
-		stops := append(append([]int32(nil), leadI32...), int32(rows), int32(cols))
-		decoded = mlx.SliceStartStop(decoded, make([]int32, rank), stops)
-	}
-	return decoded, nil
+	return mlx.Reshape(decoded, append(append([]int32(nil), leadI32...), int32(rows), int32(cols))...), nil
 }

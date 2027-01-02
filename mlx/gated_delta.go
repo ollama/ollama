@@ -103,6 +103,13 @@ auto k_ = k + b_idx * T_val * Hk * Dk + hk_idx * Dk;
 
 // v, y: [B, T, Hv, Dv]
 auto dv_idx = grid_y;
+// Metal dispatches an exact thread count; CUDA rounds the grid up to whole
+// blocks, so a Dv that is not a multiple of blockDim.y leaves a tail here.
+// blockDim.x is 32, so a warp never straddles two dv_idx values and the
+// reductions below still see all 32 lanes.
+if (dv_idx >= Dv) {
+  return;
+}
 auto v_ = v + b_idx * T_val * Hv * Dv + hv_idx * Dv;
 y += b_idx * T_val * Hv * Dv + hv_idx * Dv;
 

@@ -24,6 +24,15 @@ bool has_key(const gguf_context * meta, const char * key) {
     return gguf_find_key(meta, key) >= 0;
 }
 
+const void * typed_arr_data(const gguf_context * meta, int64_t kid, gguf_type type) {
+    if (kid < 0 || gguf_get_kv_type(meta, kid) != GGUF_TYPE_ARRAY) return nullptr;
+
+    const auto is_int32 = [](gguf_type t) { return t == GGUF_TYPE_INT32 || t == GGUF_TYPE_UINT32; };
+    const gguf_type et = gguf_get_arr_type(meta, kid);
+    if (et != type && !(is_int32(et) && is_int32(type))) return nullptr;
+    return gguf_get_arr_data(meta, kid);
+}
+
 void copy_u32_kv(gguf_context * meta, const char * src, const char * dst) {
     if (has_key(meta, dst)) return;
     const int64_t k = gguf_find_key(meta, src);
@@ -125,10 +134,11 @@ void truncate_str_arr(gguf_context * meta, const char * key, size_t new_n) {
 void truncate_data_arr(gguf_context * meta, const char * key,
                        gguf_type elem_type, size_t elem_size, size_t new_n) {
     const int64_t kid = gguf_find_key(meta, key);
-    if (kid < 0 || new_n >= gguf_get_arr_n(meta, kid)) return;
+    const void * data = typed_arr_data(meta, kid, elem_type);
+    if (!data || new_n >= gguf_get_arr_n(meta, kid)) return;
 
     std::vector<uint8_t> copy(elem_size * new_n);
-    std::memcpy(copy.data(), gguf_get_arr_data(meta, kid), elem_size * new_n);
+    std::memcpy(copy.data(), data, elem_size * new_n);
     gguf_set_arr_data(meta, key, elem_type, copy.data(), new_n);
 }
 
