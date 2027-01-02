@@ -4484,6 +4484,93 @@ func TestLlamaServerChatMessageConvertsToolCalls(t *testing.T) {
 	}
 }
 
+func TestLlamaServerChatRequestToolParameters(t *testing.T) {
+	tests := []struct {
+		name     string
+		function string
+		want     string
+	}{
+		{
+			name:     "properties",
+			function: `{"name":"f","parameters":{"type":"object","required":["b"],"properties":{"b":{"type":"string"},"a":{"type":"integer"}}}}`,
+			want:     `{"type":"object","required":["b"],"properties":{"b":{"type":"string"},"a":{"type":"integer"}}}`,
+		},
+		{
+			name:     "empty properties",
+			function: `{"name":"f","parameters":{"type":"object","properties":{}}}`,
+			want:     `{"type":"object","properties":{}}`,
+		},
+		{
+			name:     "no parameters",
+			function: `{"name":"f"}`,
+			want:     `{}`,
+		},
+		{
+			name:     "null parameters",
+			function: `{"name":"f","parameters":null}`,
+			want:     `{}`,
+		},
+		{
+			name:     "empty parameters",
+			function: `{"name":"f","parameters":{}}`,
+			want:     `{}`,
+		},
+		{
+			name:     "no properties",
+			function: `{"name":"f","parameters":{"type":"object"}}`,
+			want:     `{"type":"object"}`,
+		},
+		{
+			name:     "null properties",
+			function: `{"name":"f","parameters":{"type":"object","properties":null}}`,
+			want:     `{"type":"object"}`,
+		},
+		{
+			name:     "other keywords without properties",
+			function: `{"name":"f","parameters":{"anyOf":[{"type":"object"}],"description":"d"}}`,
+			want:     `{"anyOf":[{"type":"object"}],"description":"d"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var tools api.Tools
+			if err := json.Unmarshal([]byte(`[{"type":"function","function":`+tt.function+`}]`), &tools); err != nil {
+				t.Fatal(err)
+			}
+
+			runner := &llamaServerRunner{}
+			request, err := runner.llamaServerChatRequest(ChatRequest{Tools: tools}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var body struct {
+				Tools []struct {
+					Type     string `json:"type"`
+					Function struct {
+						Name       string          `json:"name"`
+						Parameters json.RawMessage `json:"parameters"`
+					} `json:"function"`
+				} `json:"tools"`
+			}
+			if err := json.Unmarshal(data, &body); err != nil {
+				t.Fatal(err)
+			}
+			if len(body.Tools) != 1 || body.Tools[0].Type != "function" || body.Tools[0].Function.Name != "f" {
+				t.Fatalf("tools = %+v, want the function f", body.Tools)
+			}
+			if got := string(body.Tools[0].Function.Parameters); got != tt.want {
+				t.Errorf("parameters = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestLlamaServerChatMessageConvertsMediaParts(t *testing.T) {
 	png := []byte("\x89PNG\r\n\x1a\n")
 	webp, err := base64.StdEncoding.DecodeString("UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ/Y/+ByKi/wEA")

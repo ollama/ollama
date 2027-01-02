@@ -2457,7 +2457,11 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 		"seed":              req.Options.Seed,
 	}
 	if len(req.Tools) > 0 {
-		body["tools"] = req.Tools
+		tools, err := llamaServerChatTools(req.Tools)
+		if err != nil {
+			return nil, err
+		}
+		body["tools"] = tools
 	}
 	if req.Logprobs {
 		body["logprobs"] = true
@@ -2473,6 +2477,42 @@ func (s *llamaServerRunner) llamaServerChatRequest(req ChatRequest, stream bool)
 	}
 
 	return body, nil
+}
+
+// llamaServerChatTools drops the empty type and null properties that
+// api.ToolFunctionParameters writes for fields the client left out.
+// llama-server rejects a schema with null properties.
+func llamaServerChatTools(tools api.Tools) ([]any, error) {
+	converted := make([]any, len(tools))
+	for i, tool := range tools {
+		if tool.Function.Parameters.Properties != nil {
+			converted[i] = tool
+			continue
+		}
+
+		data, err := json.Marshal(tool.Function.Parameters)
+		if err != nil {
+			return nil, err
+		}
+		var parameters map[string]json.RawMessage
+		if err := json.Unmarshal(data, &parameters); err != nil {
+			return nil, err
+		}
+		delete(parameters, "properties")
+		if tool.Function.Parameters.Type == "" {
+			delete(parameters, "type")
+		}
+
+		converted[i] = map[string]any{
+			"type": tool.Type,
+			"function": map[string]any{
+				"name":        tool.Function.Name,
+				"description": tool.Function.Description,
+				"parameters":  parameters,
+			},
+		}
+	}
+	return converted, nil
 }
 
 func llamaServerChatTemplateKwargs(think *api.ThinkValue) map[string]any {
