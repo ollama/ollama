@@ -17,7 +17,7 @@ func responsesRequest(stream bool) []byte {
 	body, err := json.Marshal(map[string]any{
 		"model":  Model,
 		"stream": stream,
-		"input":  "Hi",
+		"input":  firstPrompt,
 		"tools": []any{
 			map[string]any{"type": "function", "name": "get_weather", "description": "Get the weather", "parameters": schema("location")},
 			map[string]any{"type": "function", "name": "get_time", "description": "Get the time", "parameters": schema("timezone")},
@@ -110,14 +110,14 @@ var responsesItemEvents = map[string]bool{
 	"response.function_call_arguments.done":  true,
 }
 
-func checkResponsesStream(problems *problemList, scenario Scenario, body []byte) {
+func checkResponsesStream(problems *problemList, scenario Scenario, body []byte) []any {
 	events, complete := parseSSE(body)
 	if !complete {
 		problems.add("stream ends partway through an event")
 	}
 	if len(events) == 0 {
 		problems.add("stream has no events")
-		return
+		return nil
 	}
 	if events[0].Name != "response.created" {
 		problems.add("first event %q, want response.created", events[0].Name)
@@ -292,4 +292,5 @@ func checkResponsesStream(problems *problemList, scenario Scenario, body []byte)
 		}
 		compareOutput(problems, lastEvent+" output", want, responsesOutput(problems, output))
 	}
+	return doneItems
 }
